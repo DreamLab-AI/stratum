@@ -406,8 +406,9 @@ impl Session {
     /// reported by `/readyz`; its content must be a `stratum-backup`
     /// version 1 manifest naming that node and listing the three backup
     /// files in order; and its signed `audit_checkpoint` must equal the
-    /// response's `checkpoint`. Every printed fact therefore comes from the
-    /// signed manifest. When `expect_node` is given, `/readyz` must report
+    /// response's `checkpoint`. Every printed fact except the backup directory therefore
+    /// comes from the signed manifest; the directory is the node's unsigned
+    /// statement of where it wrote the files. When `expect_node` is given, `/readyz` must report
     /// it before any request is signed.
     ///
     /// # Errors

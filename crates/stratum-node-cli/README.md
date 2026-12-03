@@ -27,8 +27,8 @@ This installs the `stratum` binary. Minimum supported Rust version: 1.89.
 | Option | Environment | Default | Meaning |
 |---|---|---|---|
 | `--url <URL>` | `STRATUM_URL` | `http://127.0.0.1:7460` | The node API. The host must be an IPv4 address in `127.0.0.0/8` in canonical dotted-decimal form (`127.0.0.1`, `127.0.0.2`, …; not `127.1` or zero-padded forms), `[::1]` or `localhost`; anything else, `https://`, user information, queries and fragments are refused. |
-| `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The operator key: one `nsec1…` line in a regular file of mode `0600` or narrower. Symbolic links are refused. |
-| `--json` | | off | Machine-readable output: one JSON value on standard output; errors as one JSON object on standard error. |
+| `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The operator key: one `nsec1…` line in a regular file with no access for group or others (`0600`). Symbolic links are refused. |
+| `--json` | | off | Machine-readable output: one JSON value on standard output; run-time errors as one JSON object on standard error. Command-line usage errors are plain text with exit status 64. |
 
 Proxy environment variables are ignored and redirects are never followed:
 a signed request goes only to the URL it was signed for. `localhost` is
@@ -73,6 +73,7 @@ the owner.
 1. Create the operator key on the machine that will administer the node:
 
    ```sh
+   mkdir -p ~/.config/stratum
    stratum key generate --out ~/.config/stratum/operator.nsec
    export STRATUM_KEY_FILE=~/.config/stratum/operator.nsec
    ```

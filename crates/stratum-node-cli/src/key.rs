@@ -77,8 +77,8 @@ pub fn generate_key_file(path: &Path) -> Result<NostrSecretKey, KeyFileError> {
 
 /// Loads an operator key file written by [`generate_key_file`].
 ///
-/// The file must be a regular file (not a symbolic link) with a mode no
-/// wider than `0600`, holding one `nsec1…` string optionally followed by a
+/// The file must be a regular file (not a symbolic link) with a mode not
+/// open to group or others, holding one `nsec1…` string optionally followed by a
 /// newline. The contents are read into memory that is zeroised afterwards.
 ///
 /// # Errors
