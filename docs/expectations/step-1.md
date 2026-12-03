@@ -101,3 +101,24 @@ All bodies are JSON. Errors use `{"error": {"code": "...", "message": "..."}}`; 
 | Unauthenticated actions (challenge creation, expiry purge) are not audited | Anyone local could grow the log; the challenge cap already bounds them. |
 | Refused requests are not stored for replay | They change nothing and are refused again. |
 | `stratum-signer` arrives in Step 1, not Step 3 | Bootstrap binds a node DID and backups are signed, so the key must exist from first boot. |
+
+## Wire shapes (`/api/v1`)
+
+Field names are exact. DIDs are `did:nostr:<64 hex>`, digests and IDs are lowercase hex, times are Unix seconds, revisions are integers (0 means none). Authenticated requests carry `Authorization: Nostr <base64 event>` as produced by `NostrSecretKey::sign_request` in `stratum-node-core`. Unknown request fields are rejected.
+
+| Route | Request body | 200 response body |
+|---|---|---|
+| `GET /healthz` | — | `{"status":"ok"}` |
+| `GET /readyz` | — | `{"status":"ready"\|"unconfigured"\|"degraded","version":str,"image_digests":{..}\|null,"head_revision":int,"active_revision":int,"public_config_hash":hex\|null,"node_did":did,"api_version":1}` |
+| `GET /api/v1/config/schema` | — | the schema as serialised by `stratum-node-config` |
+| `POST /api/v1/config/preview` | `{"base_revision":int,"changes":[{"path":str,"value":json}]}` | `{"base_revision":int,"text":str,"diff":str,"changes":[..],"strictest_apply_class":str\|null,"errors":[..]}` (members as serialised by `stratum-node-config`) |
+| `POST /api/v1/bootstrap/challenge` | `{"did":did,"base_revision":int,"changes":[..]}` | `{"challenge_id":hex,"claim_body":str,"url":str,"method":"POST","expires_at":int}`; `claim_body` is the exact UTF-8 text to send back as the claim request body |
+| `POST /api/v1/bootstrap/claim` | the `claim_body` bytes verbatim, `Content-Type: application/json`, header `Stratum-Bootstrap-Token: <token>` | `{"administrator":did,"node_did":did,"revision":int,"public_config_hash":hex}` |
+| `GET /api/v1/config` | — | `{"head_revision":int,"active_revision":int,"public_config_hash":hex,"config":{..},"text":str}` (`config` is the public view; `text` is the head TOML) |
+| `POST /api/v1/config/apply` | `{"node":did,"operation_id":str,"base_revision":int,"changes":[..]}` | `{"revision":int,"public_config_hash":hex,"strictest_apply_class":str\|null,"restart_required":bool}` |
+| `GET /api/v1/audit/checkpoint` | — | `{"sequence":int,"tail_hash":hex,"checkpoint":"<seq>:<hex>","node_did":did}` |
+| `POST /api/v1/backup` | `{"node":did,"operation_id":str}` | `{"directory":str,"manifest":{..signed event..},"checkpoint":"<seq>:<hex>"}` |
+
+Errors are `{"error":{"code":str,"message":str}}` with these codes: `bad_request` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409 (stale revision, already bound, operation conflict), `payload_too_large` 413, `unsupported_media_type` 415, `invalid` 422 (adds `"errors":[..]`), `too_many_challenges` 429, `backup_refused` 409, `internal` 500.
+
+The bootstrap token file is `<state_dir>/bootstrap-token` (mode `0600`, 64 lowercase hex characters and a newline), removed once the claim commits. The node key is `<state_dir>/node-key`, the database `<state_dir>/stratum.db`, the projected config `<state_dir>/stratum.toml`. A backup is the directory `<backup_dir>/backup-<unix time>-<8 hex>/` holding exactly `stratum.db`, `stratum.toml`, `node-key.age` and `manifest.json`.
