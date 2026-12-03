@@ -1,0 +1,92 @@
+//! Unauthenticated routes: liveness, readiness, schema, and preview before
+//! binding.
+
+use axum::http::StatusCode;
+use axum::response::Response;
+use stratum_node_config::{preview as preview_changes, schema as config_schema};
+use stratum_node_core::{Revision, UnixTime};
+
+use super::context::RequestCtx;
+use super::error::{json, ApiError};
+use super::parse_body;
+use super::wire::{self, PreviewRequest, PreviewResponse, ReadyResponse};
+use crate::configs;
+use crate::server::App;
+
+/// The HTTP API version `/readyz` reports.
+const API_VERSION: u32 = 1;
+
+pub(super) async fn healthz() -> Response {
+    json(StatusCode::OK, &serde_json::json!({ "status": "ok" }))
+}
+
+pub(super) async fn schema() -> Response {
+    json(StatusCode::OK, config_schema())
+}
+
+pub(super) fn readyz(app: &App, _ctx: &RequestCtx, _now: UnixTime) -> Result<Response, ApiError> {
+    let core = app.core();
+    let store = &core.store;
+    let head = store.head_revision().map_err(|e| ApiError::internal(&e))?;
+    let active = store
+        .active_revision()
+        .map_err(|e| ApiError::internal(&e))?
+        .unwrap_or(Revision::new(0));
+    let bound = store
+        .administrator()
+        .map_err(|e| ApiError::internal(&e))?
+        .is_some();
+    let (status, http_status) = if !core.runtime.degraded.is_empty() {
+        ("degraded", StatusCode::SERVICE_UNAVAILABLE)
+    } else if bound {
+        ("ready", StatusCode::OK)
+    } else {
+        ("unconfigured", StatusCode::OK)
+    };
+    let public_config_hash =
+        (active.get() > 0).then(|| core.runtime.running.public_hash().to_hex());
+    Ok(json(
+        http_status,
+        &ReadyResponse {
+            status,
+            version: env!("CARGO_PKG_VERSION"),
+            image_digests: app.image_digests.as_ref(),
+            head_revision: head,
+            active_revision: active,
+            public_config_hash,
+            node_did: app.node_did,
+            api_version: API_VERSION,
+            restored: core.runtime.restored,
+        },
+    ))
+}
+
+pub(super) fn preview(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
+    let core = app.core();
+    let store = &core.store;
+    if store
+        .administrator()
+        .map_err(|e| ApiError::internal(&e))?
+        .is_some()
+    {
+        ctx.authenticate_admin(store, now)?;
+    }
+    let request: PreviewRequest = parse_body(ctx)?;
+    let base_text = configs::revision_text(store, request.base_revision)
+        .map_err(|e| ApiError::internal(&e))?
+        .ok_or_else(|| ApiError::conflict("base revision does not exist"))?;
+    let changes = wire::changes(request.changes);
+    let result = preview_changes(&base_text, &changes)
+        .map_err(|err| ApiError::invalid(wire::preview_error_list(&err)))?;
+    Ok(json(
+        StatusCode::OK,
+        &PreviewResponse {
+            base_revision: request.base_revision,
+            text: result.text(),
+            diff: result.diff(),
+            changes: result.changes(),
+            strictest_apply_class: result.strictest_apply_class(),
+            errors: result.errors(),
+        },
+    ))
+}

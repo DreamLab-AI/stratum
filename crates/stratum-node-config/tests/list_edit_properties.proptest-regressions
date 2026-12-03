@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 66da778fc97903ef786380804affa7020d330fbebdff84a9420e569bc297e563 # shrinks to (g, first, second) = (GenArray { single_line: false, indent: "  ", opening: false, elements: [GenElement { value: "v2", heads: 1, tail: false, same_line: false }], closing: 2, trailing_comma: false, outer: true }, ["v2", "v1", "v1"], ["v1", "v1", "v2"])
+cc 1d7fd0c2917366c7d335086c55fa906d23c3850c355a51f68239a85cef5c63a8 # shrinks to (g, first, second) = (GenArray { single_line: false, indent: "  ", opening: false, elements: [GenElement { value: "v1", heads: 0, tail: true, same_line: true }, GenElement { value: "v1", heads: 0, tail: true, same_line: false }, GenElement { value: "v3", heads: 2, tail: false, same_line: false }, GenElement { value: "v3", heads: 1, tail: false, same_line: false }], closing: 2, trailing_comma: false, outer: true }, ["v1", "v1", "v3", "v3"], [])

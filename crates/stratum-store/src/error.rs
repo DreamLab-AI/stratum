@@ -60,6 +60,34 @@ pub enum OpenError {
     /// and was opened read-only.
     #[error("file is not a stratum store")]
     NotStratumDatabase,
+    /// The file records an audit encoding version this binary does not
+    /// write, or none at all, usually because a newer binary wrote it.
+    #[error(
+        "audit encoding version {found:?} is not supported (this binary supports {supported})"
+    )]
+    UnsupportedAuditEncoding {
+        /// The version recorded in the file, or `None` when it is missing.
+        found: Option<i64>,
+        /// [`AUDIT_ENCODING_VERSION`](crate::AUDIT_ENCODING_VERSION).
+        supported: u32,
+    },
+    /// The database file, or one of its `-wal` or `-shm` sidecars, grants
+    /// group or other users some access. The store holds the exact
+    /// configuration and stored responses, so it must be owner-only
+    /// (`0600`); fix the mode rather than relax the check.
+    #[error("database file mode {mode:o} grants group or other access")]
+    InsecurePermissions {
+        /// The permission bits found (`st_mode & 0o7777`).
+        mode: u32,
+    },
+    /// The path, or one of its sidecars, is a symbolic link or not a
+    /// regular file.
+    #[error("database path is not a regular file")]
+    NotRegularFile,
+    /// Creating or inspecting the database file failed before SQLite
+    /// opened it.
+    #[error("database file could not be created or inspected ({0:?})")]
+    Io(std::io::ErrorKind),
     /// SQLite refused to switch the database to write-ahead logging, for
     /// example on a filesystem without shared-memory support.
     #[error("database cannot use write-ahead logging")]
@@ -250,8 +278,8 @@ pub enum OperationError {
 }
 
 /// The reasons [`Store::snapshot_into`](crate::Store::snapshot_into) can
-/// fail. On failure no file is left at the destination unless one was
-/// already there.
+/// fail. On failure nothing is left at the destination, and the only files
+/// removed are the private staging files this call created.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SnapshotError {
@@ -261,6 +289,27 @@ pub enum SnapshotError {
     /// The destination path is not valid UTF-8, which SQLite requires.
     #[error("snapshot destination path is not valid utf-8")]
     NonUtf8Path,
+    /// The destination is not a plain file path: it is empty, has no file
+    /// name, contains a NUL byte, or is a form SQLite would reinterpret
+    /// (a `file:` URI or `:memory:`).
+    #[error("snapshot destination is not a plain file path")]
+    InvalidDestination,
+    /// The destination directory is not a directory, is writable by group
+    /// or other users (sticky or not), or is owned by a user other than
+    /// this process's user or root. Another user able to write there could
+    /// swap the staging file, so the snapshot is refused.
+    #[error("snapshot destination directory is not private")]
+    InsecureDirectory,
+    /// The store was opened with
+    /// [`Store::open_read_only`](crate::Store::open_read_only); SQLite
+    /// cannot write `VACUUM INTO` from a query-only connection. Nothing was
+    /// created.
+    #[error("cannot snapshot from a read-only store handle")]
+    ReadOnlyStore,
+    /// SQLite did not switch the copy to a rollback journal, so it would not
+    /// be one self-contained file. Nothing was published.
+    #[error("snapshot copy did not switch to a rollback journal")]
+    JournalMode,
     /// Creating or syncing the destination file failed.
     #[error("snapshot file could not be written")]
     Io(#[source] std::io::Error),

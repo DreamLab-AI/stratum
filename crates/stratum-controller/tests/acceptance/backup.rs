@@ -1,0 +1,305 @@
+//! E1.15: backup refusal, success, interruption and plaintext search.
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+use stratum_controller::{BackupStage, ManualClock, ServeOptions};
+use stratum_node_core::{DidNostr, SignedEvent};
+use stratum_store::Store;
+
+use crate::common::{
+    admin, apply, audit_len, backup_body, bind, bind_with, initial_changes, listing, loopback0,
+    pq_identity, Server, Volume, T0,
+};
+
+/// The node key's 32 raw bytes, read from the keystore file.
+pub(crate) fn node_key_bytes(state: &std::path::Path) -> Vec<u8> {
+    let text = std::fs::read_to_string(state.join("node-key")).expect("keystore");
+    hex::decode(text.lines().nth(1).expect("key line")).expect("hex key")
+}
+
+/// Every encoding of a secret that must never appear.
+pub(crate) fn encodings(raw: &[u8]) -> Vec<Vec<u8>> {
+    let hex_lower = hex::encode(raw);
+    let nsec = bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("nsec").expect("hrp"), raw)
+        .expect("bech32");
+    vec![
+        raw.to_vec(),
+        hex_lower.clone().into_bytes(),
+        hex_lower.to_uppercase().into_bytes(),
+        nsec.into_bytes(),
+        base64::engine::general_purpose::STANDARD
+            .encode(raw)
+            .into_bytes(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(raw)
+            .into_bytes(),
+        base64::engine::general_purpose::STANDARD
+            .encode(&hex_lower)
+            .into_bytes(),
+    ]
+}
+
+pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A bound node whose configuration lists one fresh post-quantum recipient.
+pub(crate) fn node_with_recipient() -> (Volume, Server, String) {
+    let (volume, server) = Server::fresh();
+    let (identity, recipient) = pq_identity();
+    let mut changes = initial_changes(&volume);
+    changes
+        .as_array_mut()
+        .expect("array")
+        .push(json!({"path": "backup.age_recipients", "value": [recipient]}));
+    bind_with(&server, &admin(), &changes);
+    (volume, server, identity)
+}
+
+fn backup_dirs(volume: &Volume) -> Vec<String> {
+    listing(&volume.backups)
+}
+
+/// E1.15: with no recipient the backup is refused, nothing is created, and
+/// the refusal is recorded once as the stored result.
+#[test]
+fn e1_15_no_recipient_refuses_once() {
+    let (volume, server) = Server::fresh();
+    bind(&server, &volume);
+    let before = audit_len(&server.state);
+    let request = server.signed_post(&admin(), "/api/v1/backup", &backup_body(&server, "b1"));
+    let first = server.send(&request);
+    assert_eq!(first.status, 409, "refused: {}", first.text());
+    assert_eq!(first.code(), "backup_refused", "code");
+    assert!(backup_dirs(&volume).is_empty(), "no backup artefacts");
+    assert_eq!(
+        audit_len(&server.state),
+        before + 1,
+        "refusal recorded once"
+    );
+    let repeat = server.send(&request);
+    assert_eq!(
+        (repeat.status, &repeat.body),
+        (first.status, &first.body),
+        "same stored refusal"
+    );
+    let retry =
+        server.send(&server.signed_post(&admin(), "/api/v1/backup", &backup_body(&server, "b1")));
+    assert_eq!(
+        retry.body, first.body,
+        "operation-id retry gets the stored refusal"
+    );
+    assert_eq!(
+        audit_len(&server.state),
+        before + 1,
+        "nothing added by repeats"
+    );
+    let store = Store::open(server.state.join("stratum.db")).expect("store");
+    let refusals = store
+        .audit_entries(0, 1000)
+        .expect("entries")
+        .iter()
+        .filter(|e| e.record().action() == "backup.refused")
+        .count();
+    assert_eq!(refusals, 1, "one refusal record");
+    assert!(backup_dirs(&volume).is_empty(), "still no artefacts");
+}
+
+/// E1.15: a backup holds exactly the four files, a manifest signed by the
+/// node over their hashes and the snapshot's own audit tail, and no
+/// plaintext key bytes.
+#[test]
+fn e1_15_backup_succeeds_and_holds_no_plaintext_key() {
+    let (volume, server, _identity) = node_with_recipient();
+    let request = server.signed_post(&admin(), "/api/v1/backup", &backup_body(&server, "full"));
+    let resp = server.send(&request);
+    assert_eq!(resp.status, 200, "backup: {}", resp.text());
+    let body = resp.json();
+    let dirs = backup_dirs(&volume);
+    assert_eq!(dirs.len(), 1, "one backup directory: {dirs:?}");
+    let name = &dirs[0];
+    assert!(
+        name.starts_with(&format!("backup-{T0}-")) && name.len() == "backup-".len() + 10 + 1 + 8,
+        "name {name}"
+    );
+    let dir = volume.backups.join(name);
+    assert_eq!(
+        body["directory"],
+        dir.display().to_string(),
+        "directory reported"
+    );
+    assert_eq!(
+        listing(&dir),
+        [
+            "manifest.json",
+            "node-key.age",
+            "stratum.db",
+            "stratum.toml"
+        ],
+        "exact files"
+    );
+
+    let event =
+        SignedEvent::from_json(&std::fs::read(dir.join("manifest.json")).expect("manifest"))
+            .expect("signed event");
+    assert_eq!(
+        serde_json::to_value(&event).expect("json"),
+        body["manifest"],
+        "response carries the manifest"
+    );
+    let content = stratum_signer::verify_backup_manifest(&event, &server.node_did)
+        .expect("signed by the node");
+    let manifest: Value = serde_json::from_str(content).expect("manifest json");
+    assert_eq!(manifest["format_version"], 1, "format version");
+    assert_eq!(manifest["node_did"], server.node_did.to_string(), "node");
+    assert_eq!(manifest["config_revision"], 1, "revision");
+    assert_eq!(
+        manifest["audit_checkpoint"], body["checkpoint"],
+        "checkpoint reported"
+    );
+    for file in manifest["files"].as_array().expect("files") {
+        let bytes = std::fs::read(dir.join(file["name"].as_str().expect("name"))).expect("file");
+        assert_eq!(
+            file["size"].as_u64(),
+            Some(u64::try_from(bytes.len()).expect("len")),
+            "size of {}",
+            file["name"]
+        );
+        assert_eq!(
+            file["sha256"],
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
+            "hash of {}",
+            file["name"]
+        );
+    }
+    let snapshot = Store::open_read_only(dir.join("stratum.db")).expect("snapshot");
+    assert_eq!(
+        snapshot.verify_audit().expect("snapshot chain").to_string(),
+        manifest["audit_checkpoint"].as_str().expect("cp"),
+        "checkpoint is the snapshot's own tail"
+    );
+    let config = std::fs::read_to_string(dir.join("stratum.toml")).expect("config");
+    assert_eq!(
+        config,
+        std::fs::read_to_string(volume.state.join("stratum.toml")).expect("head"),
+        "head text exported"
+    );
+
+    let key = node_key_bytes(&volume.state);
+    for file in listing(&dir) {
+        let bytes = std::fs::read(dir.join(&file)).expect("file");
+        for needle in encodings(&key) {
+            assert!(
+                !contains(&bytes, &needle),
+                "{file} holds no encoding of the key"
+            );
+        }
+    }
+    let before = audit_len(&server.state);
+    let repeat = server.send(&request);
+    assert_eq!(repeat.body, resp.body, "repeat returns the stored result");
+    assert_eq!(backup_dirs(&volume).len(), 1, "no second directory");
+    let retry =
+        server.send(&server.signed_post(&admin(), "/api/v1/backup", &backup_body(&server, "full")));
+    assert_eq!(
+        retry.body, resp.body,
+        "operation-id retry returns the stored result"
+    );
+    assert_eq!(
+        backup_dirs(&volume).len(),
+        1,
+        "retry removed its own directory"
+    );
+    assert_eq!(audit_len(&server.state), before, "repeats add nothing");
+}
+
+/// E1.15: a failure at any staging step leaves no partial directory and
+/// records nothing.
+#[test]
+fn e1_15_failure_during_staging_leaves_nothing() {
+    for stage in [
+        BackupStage::Snapshot,
+        BackupStage::Config,
+        BackupStage::Key,
+        BackupStage::Manifest,
+        BackupStage::Rename,
+    ] {
+        let (volume, server, _identity) = node_with_recipient();
+        server.stop();
+        let options = ServeOptions::new(&volume.state)
+            .with_listen(loopback0())
+            .with_backup_fault(stage);
+        let server = Server::try_start_with(options, &ManualClock::new(T0)).expect("start");
+        let before = audit_len(&volume.state);
+        let resp = server.send(&server.signed_post(
+            &admin(),
+            "/api/v1/backup",
+            &backup_body(&server, "f"),
+        ));
+        assert_eq!(resp.status, 500, "{stage:?}: failed: {}", resp.text());
+        assert_eq!(resp.code(), "internal", "{stage:?}: code");
+        assert!(
+            backup_dirs(&volume).is_empty(),
+            "{stage:?}: no partial directory: {:?}",
+            backup_dirs(&volume)
+        );
+        assert_eq!(
+            audit_len(&volume.state),
+            before,
+            "{stage:?}: nothing recorded"
+        );
+    }
+}
+
+/// E1.15: staging directories left by a killed run are removed at start,
+/// and finished backups are kept.
+#[test]
+fn e1_15_stale_staging_is_removed_at_start() {
+    let (volume, server, _identity) = node_with_recipient();
+    let ok =
+        server.send(&server.signed_post(&admin(), "/api/v1/backup", &backup_body(&server, "keep")));
+    assert_eq!(ok.status, 200, "backup");
+    server.stop();
+    let stale = volume.backups.join(".staging-backup-1-deadbeef");
+    std::fs::create_dir(&stale).expect("stale staging");
+    std::fs::write(stale.join("stratum.db"), b"partial").expect("partial file");
+    let _server = Server::start(&volume.state, &ManualClock::new(T0));
+    let names = backup_dirs(&volume);
+    assert_eq!(
+        names.len(),
+        1,
+        "only the finished backup remains: {names:?}"
+    );
+    assert!(names[0].starts_with("backup-"), "finished backup kept");
+}
+
+/// E1.15: a recipient applied later is used live, without a restart.
+#[test]
+fn e1_15_recipient_applied_live() {
+    let (volume, server) = Server::fresh();
+    bind(&server, &volume);
+    let (_identity, recipient) = pq_identity();
+    let resp = apply(
+        &server,
+        &admin(),
+        1,
+        "r",
+        &json!([{"path": "backup.age_recipients", "value": [recipient]}]),
+    );
+    assert_eq!(resp.json()["restart_required"], false, "live class");
+    let backup =
+        server.send(&server.signed_post(&admin(), "/api/v1/backup", &backup_body(&server, "live")));
+    assert_eq!(
+        backup.status,
+        200,
+        "backup with live recipient: {}",
+        backup.text()
+    );
+    let did: DidNostr = backup.json()["manifest"]["pubkey"]
+        .as_str()
+        .map(|hex| format!("did:nostr:{hex}"))
+        .expect("pubkey")
+        .parse()
+        .expect("did");
+    assert_eq!(did, server.node_did, "manifest signed by the node key");
+}

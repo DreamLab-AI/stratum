@@ -24,6 +24,11 @@ pub const AUDIT_HASH_DOMAIN: &[u8] = b"stratum.audit.v1";
 pub const AUDIT_ACTION_MAX_LEN: usize = 64;
 
 /// Action names the store itself writes.
+///
+/// These names are reserved: [`Store::append_audit`](crate::Store::append_audit)
+/// and [`Store::record_operation`](crate::Store::record_operation) refuse
+/// them with [`InvalidActionError`], so a record carrying one was written by
+/// the store operation it names.
 pub mod action {
     /// The first record of every database.
     pub const GENESIS: &str = "store.genesis";
@@ -39,6 +44,17 @@ pub mod action {
     pub const CONFIG_ACTIVATED: &str = "config.activated";
     /// Every outstanding challenge was expired (after a restore).
     pub const CHALLENGES_EXPIRED: &str = "bootstrap.challenges_expired";
+
+    /// Every reserved name above.
+    pub(crate) const RESERVED: [&str; 7] = [
+        GENESIS,
+        NODE_DID_RECORDED,
+        BOOTSTRAP_TOKEN_INSTALLED,
+        ADMINISTRATOR_BOUND,
+        CONFIG_APPLIED,
+        CONFIG_ACTIVATED,
+        CHALLENGES_EXPIRED,
+    ];
 }
 
 /// Who performed an audited action.
@@ -254,8 +270,12 @@ pub enum AuditError {
         /// The sequence number of the offending record.
         sequence: u64,
     },
-    /// A record's bytes do not decode, or carry another sequence number or
-    /// encoding version than its position says.
+    /// A record's bytes do not decode, carry another sequence number or
+    /// encoding version than its position says, or break a rule of the
+    /// chain: sequence 0 must be the genesis record (actor `system`, no node,
+    /// time 0) and no other record may be; action names must be well-formed;
+    /// and once a node DID appears, every later record must carry the same
+    /// one.
     #[error("audit record {sequence} is malformed")]
     Malformed {
         /// The sequence number of the offending record.
@@ -281,9 +301,13 @@ pub enum AuditError {
 }
 
 /// A caller-supplied audit action name that is not 1 to
-/// [`AUDIT_ACTION_MAX_LEN`] bytes of `[a-z0-9._-]`.
+/// [`AUDIT_ACTION_MAX_LEN`] bytes of `[a-z0-9._-]`, or is one of the names
+/// in [`action`] that only the store itself writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("audit action must be 1 to {AUDIT_ACTION_MAX_LEN} bytes of a-z, 0-9, '.', '_' or '-'")]
+#[error(
+    "audit action must be 1 to {AUDIT_ACTION_MAX_LEN} bytes of a-z, 0-9, '.', '_' or '-', \
+     and not a name the store reserves"
+)]
 pub struct InvalidActionError;
 
 /// The reasons [`Store::append_audit`](crate::Store::append_audit) can fail.
@@ -298,6 +322,17 @@ pub enum AppendAuditError {
     Database(#[from] DatabaseError),
 }
 
+/// Checks an action name supplied through a public method: valid syntax and
+/// not reserved.
+pub(crate) fn validate_caller_action(action: &str) -> Result<(), InvalidActionError> {
+    validate_action(action)?;
+    if action::RESERVED.contains(&action) {
+        return Err(InvalidActionError);
+    }
+    Ok(())
+}
+
+/// Checks action-name syntax only.
 pub(crate) fn validate_action(action: &str) -> Result<(), InvalidActionError> {
     let ok = !action.is_empty()
         && action.len() <= AUDIT_ACTION_MAX_LEN
@@ -445,6 +480,30 @@ pub(crate) fn verify_against(
     }
 }
 
+/// Checks what a record says against its position, beyond the hash chain:
+/// sequence 0 is the genesis record (actor `system`, no node, time 0) and no
+/// later record is; every action name is well-formed; and once a node DID
+/// appears, every later record carries that same DID.
+fn semantics_hold(record: &AuditRecord, sequence: u64, node: &mut Option<DidNostr>) -> bool {
+    if sequence == 0 {
+        return record.action == action::GENESIS
+            && record.actor == Actor::System
+            && record.node.is_none()
+            && record.time == UnixTime::from_secs(0);
+    }
+    if record.action == action::GENESIS || validate_action(&record.action).is_err() {
+        return false;
+    }
+    match (*node, record.node) {
+        (Some(seen), Some(this)) => seen == this,
+        (Some(_), None) => false,
+        (None, this) => {
+            *node = this;
+            true
+        }
+    }
+}
+
 /// Verifies every record in order and calls `visit` with each verified
 /// `(sequence, hash)`.
 fn walk(
@@ -457,6 +516,7 @@ fn walk(
     let mut expected: u64 = 0;
     let mut prev = [0u8; 32];
     let mut last: Option<Checkpoint> = None;
+    let mut node: Option<DidNostr> = None;
     while let Some(row) = rows.next().map_err(DatabaseError::from)? {
         let seq: i64 = row.get(0).map_err(DatabaseError::from)?;
         let found = u64::try_from(seq).map_err(|_| AuditError::Malformed { sequence: expected })?;
@@ -473,7 +533,8 @@ fn walk(
         if stored_hash.as_slice() != hash.as_slice() {
             return Err(AuditError::HashMismatch { sequence: found });
         }
-        if decode_record(&record, found).is_none() {
+        let decoded = decode_record(&record, found);
+        if !decoded.is_some_and(|decoded| semantics_hold(&decoded, found, &mut node)) {
             return Err(AuditError::Malformed { sequence: found });
         }
         let digest = Sha256Digest::from_bytes(hash);

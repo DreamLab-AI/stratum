@@ -1,0 +1,46 @@
+[package]
+name = "stratum-controller"
+description = "The Stratum node controller, stratumd: loopback setup API, bootstrap claim, config apply, backup and offline restore"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "stratumd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stratum-node-config.workspace = true
+stratum-node-core.workspace = true
+stratum-signer.workspace = true
+stratum-store.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+age.workspace = true
+base64.workspace = true
+bech32.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

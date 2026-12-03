@@ -193,7 +193,10 @@ fn operation_id_retry_and_conflict() {
         ApplyError::OperationConflict(OperationConflictError),
         "conflict"
     );
-    assert_eq!(state(&store), before, "nothing changed");
+    // The retry is recorded under its own event ID; nothing else changed.
+    let mut expected = before;
+    expected.replay_rows += 1;
+    assert_eq!(state(&store), expected, "only the retry alias was added");
 }
 
 #[test]

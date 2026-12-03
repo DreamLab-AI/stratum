@@ -12,4 +12,5 @@ mod claim;
 mod common;
 mod identity;
 mod open;
+mod review_fixes;
 mod snapshot;

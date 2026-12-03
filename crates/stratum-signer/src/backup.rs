@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use stratum_node_core::DidNostr;
 
-use crate::keystore::{self, Created, KeyMaterial, KeystoreError, KeystoreFormatError};
+use crate::keystore::{self, Created, KeyMaterial, KeystoreError, KeystoreFormatError, StateDir};
 use crate::signer::NodeSigner;
 
 /// The prefix of every recipient string this crate accepts.
@@ -15,6 +15,24 @@ pub const PQ_RECIPIENT_PREFIX: &str = "age1pq1";
 
 /// The prefix of every identity string this crate accepts.
 pub const PQ_IDENTITY_PREFIX: &str = "AGE-SECRET-KEY-PQ-1";
+
+/// The most recipients one backup may be encrypted to.
+///
+/// [`NodeSigner::export_encrypted`] refuses more, and [`import_encrypted`]
+/// refuses an archive whose header names more before `age` parses it, so a
+/// substituted archive cannot make the importer perform an unbounded number
+/// of post-quantum decapsulations. A caller that accepts recipient lists
+/// (for example in configuration) should enforce the same limit up front.
+pub const MAX_BACKUP_RECIPIENTS: usize = 32;
+
+/// The largest encrypted backup [`import_encrypted`] accepts, in bytes.
+///
+/// Derived from [`MAX_BACKUP_RECIPIENTS`]: each post-quantum recipient
+/// stanza is about 1.6 KiB, allowed 2 KiB here, plus 4 KiB for the header
+/// line, MAC and the encrypted keystore. Any archive
+/// [`NodeSigner::export_encrypted`] produces fits. A caller receiving a
+/// backup over the network should refuse a larger body before buffering it.
+pub const MAX_BACKUP_CIPHERTEXT_LEN: usize = MAX_BACKUP_RECIPIENTS * 2048 + 4096;
 
 /// The prefix shared by every native `age` recipient string.
 const AGE_RECIPIENT_PREFIX: &str = "age1";
@@ -124,6 +142,12 @@ pub(crate) fn encrypt(
     if recipients.is_empty() {
         return Err(ExportError::NoRecipients);
     }
+    if recipients.len() > MAX_BACKUP_RECIPIENTS {
+        return Err(ExportError::TooManyRecipients {
+            count: recipients.len(),
+            max: MAX_BACKUP_RECIPIENTS,
+        });
+    }
     let encryptor = age::Encryptor::with_recipients(
         recipients
             .iter()
@@ -149,6 +173,10 @@ pub(crate) fn encrypt(
 ///
 /// # Errors
 ///
+/// Returns [`ImportError::TooLarge`] when the input is longer than
+/// [`MAX_BACKUP_CIPHERTEXT_LEN`] and [`ImportError::TooManyRecipients`] when
+/// its header holds more than [`MAX_BACKUP_RECIPIENTS`] recipient stanzas
+/// (plus one grease stanza); both are checked before `age` sees the input.
 /// Returns [`ImportError::WrongIdentity`] when `identity` is not one of the
 /// archive's recipients, [`ImportError::Corrupt`] when the input is not an
 /// intact `age` file, and [`ImportError::Format`] when the decrypted content
@@ -157,6 +185,7 @@ pub fn import_encrypted(
     ciphertext: &[u8],
     identity: &PqIdentity,
 ) -> Result<StagedKey, ImportError> {
+    check_archive_bounds(ciphertext)?;
     let decryptor = age::Decryptor::new_buffered(ciphertext).map_err(|_| ImportError::Corrupt)?;
     let reader = decryptor
         .decrypt(std::iter::once::<&dyn age::Identity>(&identity.0))
@@ -169,6 +198,42 @@ pub fn import_encrypted(
         .ok_or(ImportError::Format(KeystoreFormatError::Malformed))?;
     let material = KeyMaterial::decode(&plaintext).map_err(ImportError::Format)?;
     Ok(StagedKey { material })
+}
+
+/// The most stanzas an accepted archive header may hold: one per recipient,
+/// plus the single "grease" stanza `age` may add to keep parsers honest.
+const MAX_HEADER_STANZAS: usize = MAX_BACKUP_RECIPIENTS + 1;
+
+/// Refuses an archive that is too long, or whose header holds too many
+/// stanzas, before `age` parses or decapsulates anything.
+///
+/// In the binary `age` v1 format each stanza starts with a line beginning
+/// `-> ` and the header ends at the line beginning `--- `. Stanza bodies are
+/// unpadded base64, which never contains `-`, so counting `\n-> ` before the
+/// first `\n--- ` counts the stanzas exactly. An input without that
+/// terminator is not an intact header and is refused here too.
+fn check_archive_bounds(ciphertext: &[u8]) -> Result<(), ImportError> {
+    if ciphertext.len() > MAX_BACKUP_CIPHERTEXT_LEN {
+        return Err(ImportError::TooLarge {
+            len: ciphertext.len(),
+            max: MAX_BACKUP_CIPHERTEXT_LEN,
+        });
+    }
+    let header_end = ciphertext
+        .windows(5)
+        .position(|window| window == b"\n--- ")
+        .ok_or(ImportError::Corrupt)?;
+    let stanzas = ciphertext[..header_end]
+        .windows(4)
+        .filter(|window| *window == b"\n-> ")
+        .count();
+    if stanzas > MAX_HEADER_STANZAS {
+        return Err(ImportError::TooManyRecipients {
+            count: stanzas,
+            max: MAX_HEADER_STANZAS,
+        });
+    }
+    Ok(())
 }
 
 /// A key decrypted from a backup and held in memory, not yet installed.
@@ -195,15 +260,25 @@ impl StagedKey {
     /// signer for it.
     ///
     /// Creation is exclusive and atomic exactly as for a new key: the file
-    /// appears complete with mode `0600` or not at all.
+    /// appears complete with mode `0600` or not at all, and `Ok` means it
+    /// is durable. After an error the key may nevertheless be in place; a
+    /// retry into the same directory then reports
+    /// [`KeystoreError::AlreadyExists`], and
+    /// [`NodeSigner::load_expecting`] with [`node_did`](Self::node_did)
+    /// confirms it.
     ///
     /// # Errors
     ///
-    /// Returns [`KeystoreError::AlreadyExists`] when a keystore is already
-    /// present, which is never replaced, and [`KeystoreError::Io`] or
+    /// Returns the `StateDir…` [`KeystoreError`] variants when `state_dir`
+    /// is not a trusted directory (nothing is created then),
+    /// [`KeystoreError::AlreadyExists`] when a keystore is already present,
+    /// which is never replaced, [`KeystoreError::UnexpectedMode`] or
+    /// [`KeystoreError::ReplacedDuringCreate`] when the file could not be
+    /// installed safely, and [`KeystoreError::Io`] or
     /// [`KeystoreError::Randomness`] when writing fails.
     pub fn install_into(self, state_dir: &Path) -> Result<NodeSigner, KeystoreError> {
-        match keystore::create_exclusive(state_dir, &self.material)? {
+        let state = StateDir::open(state_dir)?;
+        match keystore::create_exclusive(&state, &self.material)? {
             Created::Written => Ok(NodeSigner::from_material(self.material)),
             Created::AlreadyExists => Err(KeystoreError::AlreadyExists),
         }
@@ -252,6 +327,14 @@ pub enum ExportError {
     /// No recipient was given, so nothing was encrypted.
     #[error("no backup recipient is configured")]
     NoRecipients,
+    /// More than [`MAX_BACKUP_RECIPIENTS`] recipients were given.
+    #[error("{count} backup recipients exceed the limit of {max}")]
+    TooManyRecipients {
+        /// How many recipients were given.
+        count: usize,
+        /// The limit, [`MAX_BACKUP_RECIPIENTS`].
+        max: usize,
+    },
     /// `age` failed to encrypt.
     #[error("age encryption failed")]
     Encryption,
@@ -267,6 +350,25 @@ pub enum ImportError {
     /// The input is not an intact `age` file.
     #[error("the backup is not an intact age file")]
     Corrupt,
+    /// The archive is longer than [`MAX_BACKUP_CIPHERTEXT_LEN`]; it was not
+    /// parsed.
+    #[error("the backup is {len} bytes, more than the limit of {max}")]
+    TooLarge {
+        /// The archive's length in bytes.
+        len: usize,
+        /// The limit, [`MAX_BACKUP_CIPHERTEXT_LEN`].
+        max: usize,
+    },
+    /// The archive's header holds more stanzas than
+    /// [`MAX_BACKUP_RECIPIENTS`] recipients plus one grease stanza; it was
+    /// not parsed further.
+    #[error("the backup header holds {count} stanzas, more than the limit of {max}")]
+    TooManyRecipients {
+        /// How many stanzas the header holds.
+        count: usize,
+        /// The stanza limit, [`MAX_BACKUP_RECIPIENTS`] plus one.
+        max: usize,
+    },
     /// The decrypted content is not a readable keystore.
     #[error("the backup does not hold a readable keystore")]
     Format(#[source] KeystoreFormatError),

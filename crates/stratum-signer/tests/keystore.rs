@@ -277,3 +277,151 @@ fn missing_state_directory_is_an_io_error() {
     assert!(matches!(err, KeystoreError::Io { .. }), "got {err:?}");
     assert!(!missing.exists(), "the directory is not created");
 }
+
+// Review round 2, finding B1: the state directory itself must be trusted
+// before any key operation, and nothing is created in one that is not.
+
+fn state_dir_with_mode(mode: u32) -> (tempfile::TempDir, std::path::PathBuf) {
+    let outer = tempfile::tempdir().expect("tempdir");
+    let state = outer.path().join("state");
+    fs::create_dir(&state).expect("mkdir state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(mode)).expect("chmod state");
+    (outer, state)
+}
+
+#[test]
+fn group_or_world_writable_state_dir_is_refused_and_left_empty() {
+    for mode in [0o777, 0o770, 0o730, 0o703, 0o1777] {
+        let (_outer, state) = state_dir_with_mode(mode);
+        let err = NodeSigner::create_or_load(&state).expect_err("writable state dir");
+        assert!(
+            matches!(err, KeystoreError::StateDirInsecureMode { mode: m } if m == mode),
+            "mode {mode:o}: got {err:?}"
+        );
+        assert!(listing(&state).is_empty(), "mode {mode:o}: nothing created");
+        let err = NodeSigner::load_expecting(&state, &other_did()).expect_err("writable");
+        assert!(
+            matches!(err, KeystoreError::StateDirInsecureMode { .. }),
+            "load_expecting mode {mode:o}: got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn group_readable_state_dir_is_accepted() {
+    let (_outer, state) = state_dir_with_mode(0o750);
+    let did = NodeSigner::create_or_load(&state)
+        .expect("0750 has no group or other write")
+        .node_did();
+    NodeSigner::load_expecting(&state, &did).expect("reload");
+}
+
+#[test]
+fn symlinked_state_dir_is_refused_with_or_without_trailing_slash() {
+    let outer = tempfile::tempdir().expect("tempdir");
+    let real = outer.path().join("real");
+    fs::create_dir(&real).expect("mkdir");
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let link = outer.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+    let mut with_slash = link.clone().into_os_string();
+    with_slash.push("/");
+    for path in [link, with_slash.into()] {
+        let err = NodeSigner::create_or_load(&path).expect_err("symlinked state dir");
+        assert!(
+            matches!(err, KeystoreError::StateDirSymlink),
+            "{}: got {err:?}",
+            path.display()
+        );
+    }
+    assert!(
+        listing(&real).is_empty(),
+        "nothing created through the link"
+    );
+}
+
+#[test]
+fn regular_file_as_state_dir_is_refused() {
+    let outer = tempfile::tempdir().expect("tempdir");
+    let file = outer.path().join("state");
+    fs::write(&file, b"").expect("write");
+    let err = NodeSigner::create_or_load(&file).expect_err("file as state dir");
+    assert!(
+        matches!(err, KeystoreError::StateDirNotDirectory),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn install_into_untrusted_state_dir_is_refused() {
+    let source = tempfile::tempdir().expect("tempdir");
+    let signer = NodeSigner::create_or_load(source.path()).expect("create");
+    let identity: stratum_signer::PqIdentity = {
+        use age::secrecy::ExposeSecret as _;
+        age::pq::Identity::generate()
+            .to_string()
+            .expose_secret()
+            .parse()
+            .expect("identity")
+    };
+    let archive = signer
+        .export_encrypted(&[identity.recipient()])
+        .expect("export");
+    let staged = stratum_signer::import_encrypted(&archive, &identity).expect("import");
+
+    let (_outer, state) = state_dir_with_mode(0o777);
+    let err = staged.install_into(&state).expect_err("writable state dir");
+    assert!(
+        matches!(err, KeystoreError::StateDirInsecureMode { .. }),
+        "got {err:?}"
+    );
+    assert!(listing(&state).is_empty(), "nothing created");
+}
+
+// Review round 2, finding B3: the key file is opened without following a
+// symlink and without blocking, and checked on the open descriptor.
+
+#[test]
+fn fifo_at_keystore_path_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        dir.path().join(KEYSTORE_FILE_NAME),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .expect("mkfifo");
+    let path = dir.path().to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = NodeSigner::load_expecting(&path, &other_did()).map(|s| s.node_did());
+        let _ = tx.send(outcome);
+    });
+    let outcome = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("loading a FIFO must not block");
+    let err = outcome.expect_err("a FIFO is not a keystore");
+    assert!(matches!(err, KeystoreError::NotRegularFile), "got {err:?}");
+}
+
+#[test]
+fn keystore_hard_link_count_and_content_survive_reload() {
+    // A loader that accepts a key leaves exactly the keystore behind and
+    // does not rewrite it (B5: loading only syncs, never writes).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let did = NodeSigner::create_or_load(dir.path())
+        .expect("create")
+        .node_did();
+    let path = dir.path().join(KEYSTORE_FILE_NAME);
+    let before = fs::read(&path).expect("read");
+    let meta = fs::symlink_metadata(&path).expect("stat");
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::nlink(&meta),
+        1,
+        "the temporary link is gone"
+    );
+    NodeSigner::load_expecting(dir.path(), &did).expect("reload");
+    assert_eq!(fs::read(&path).expect("reread"), before, "unchanged");
+}

@@ -1,0 +1,443 @@
+//! E1.16: backup → restore → verify-restore, and one failing test per
+//! rejection. Offline commands run through the `stratumd` binary.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+use stratum_controller::ManualClock;
+use stratum_node_core::{DidNostr, UnsignedEvent};
+use stratum_store::Store;
+
+use crate::backup::node_with_recipient;
+use crate::common::{
+    admin, apply, apply_body, audit_len, backup_body, listing, other, output_text, pq_identity,
+    stratumd, write_0600, Req, Resp, Server, T0,
+};
+
+/// A finished backup: its directory, the identity that decrypts it, the
+/// node DID, an apply request recorded before the backup (for the replay
+/// check) and its response.
+struct Fixture {
+    _volume: crate::common::Volume,
+    work: tempfile::TempDir,
+    backup: PathBuf,
+    identity_file: PathBuf,
+    node: DidNostr,
+    recorded: Req,
+    recorded_response: Resp,
+}
+
+fn fixture() -> Fixture {
+    let (volume, server, identity) = node_with_recipient();
+    let body = apply_body(
+        &server,
+        1,
+        "before-backup",
+        &json!([{"path": "node.name", "value": "backed-up"}]),
+    );
+    let recorded = server
+        .signed_post(&admin(), "/api/v1/config/apply", &body)
+        .host(&server.host());
+    let recorded_response = server.send(&recorded);
+    assert_eq!(recorded_response.status, 200, "apply before backup");
+    let resp = server.send(&server.signed_post(
+        &admin(),
+        "/api/v1/backup",
+        &backup_body(&server, "for-restore"),
+    ));
+    assert_eq!(resp.status, 200, "backup: {}", resp.text());
+    let backup = PathBuf::from(resp.json()["directory"].as_str().expect("directory"));
+    let node = server.node_did;
+    server.stop();
+    let work = tempfile::tempdir().expect("work dir");
+    let identity_file = work.path().join("identity.txt");
+    write_0600(&identity_file, &format!("# test identity\n{identity}\n"));
+    Fixture {
+        _volume: volume,
+        work,
+        backup,
+        identity_file,
+        node,
+        recorded,
+        recorded_response,
+    }
+}
+
+impl Fixture {
+    /// A writable copy of the backup directory.
+    fn copy(&self, name: &str) -> PathBuf {
+        let dest = self.work.path().join(name);
+        std::fs::create_dir(&dest).expect("copy dir");
+        for file in listing(&self.backup) {
+            std::fs::copy(self.backup.join(&file), dest.join(&file)).expect("copy file");
+        }
+        dest
+    }
+
+    fn restore(from: &Path, dest: &Path, identity: &Path, did: &str) -> (bool, String) {
+        let output = stratumd([
+            "restore".as_ref(),
+            "--from".as_ref(),
+            from.as_os_str(),
+            "--state-dir".as_ref(),
+            dest.as_os_str(),
+            "--identity-file".as_ref(),
+            identity.as_os_str(),
+            "--expect-node-did".as_ref(),
+            std::ffi::OsStr::new(did),
+        ]);
+        (output.status.success(), output_text(&output))
+    }
+
+    fn verify(&self, state: &Path, did: &str) -> (bool, String) {
+        let output = stratumd([
+            "verify-restore".as_ref(),
+            "--state-dir".as_ref(),
+            state.as_os_str(),
+            "--expect-node-did".as_ref(),
+            std::ffi::OsStr::new(did),
+            "--backup".as_ref(),
+            self.backup.as_os_str(),
+        ]);
+        (output.status.success(), output_text(&output))
+    }
+
+    /// Restores `from` into a fresh destination and asserts it is refused
+    /// with `reason`, leaving the destination absent and no staging behind.
+    fn refused(&self, from: &Path, identity: &Path, did: &str, reason: &str) {
+        let dest = self.work.path().join("refused-dest");
+        let (ok, text) = Self::restore(from, &dest, identity, did);
+        assert!(!ok, "{reason}: refused: {text}");
+        assert!(text.contains(reason), "reason {reason:?} in: {text}");
+        assert!(!dest.exists(), "{reason}: destination untouched");
+        let leftovers: Vec<String> = listing(self.work.path())
+            .into_iter()
+            .filter(|n| n.starts_with(".stratum-restore-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "{reason}: no staging left: {leftovers:?}"
+        );
+    }
+}
+
+/// E1.16: end to end: backup, restore into an absent directory,
+/// verify-restore, start the restored node.
+#[test]
+fn e1_16_backup_restore_verify_end_to_end() {
+    let f = fixture();
+    let dest = f.work.path().join("restored");
+    let did = f.node.to_string();
+    let (ok, text) = Fixture::restore(&f.backup, &dest, &f.identity_file, &did);
+    assert!(ok, "restore: {text}");
+    assert_eq!(
+        listing(&dest),
+        ["node-key", "stratum.db", "stratum.toml"],
+        "restored state directory"
+    );
+    let (ok, text) = f.verify(&dest, &did);
+    assert!(ok, "verify-restore: {text}");
+    assert!(
+        text.contains("extends backup checkpoint"),
+        "prefix check reported: {text}"
+    );
+
+    let store = Store::open(dest.join("stratum.db")).expect("restored store");
+    let actions: Vec<String> = store
+        .audit_entries(0, 1000)
+        .expect("entries")
+        .iter()
+        .map(|e| e.record().action().to_owned())
+        .collect();
+    assert!(
+        actions.iter().any(|a| a == "bootstrap.challenges_expired"),
+        "challenges expired"
+    );
+    assert_eq!(
+        actions.last().map(String::as_str),
+        Some("node.restored"),
+        "restore recorded last"
+    );
+    assert_eq!(
+        store
+            .outstanding_challenges(stratum_node_core::UnixTime::from_secs(T0))
+            .expect("count"),
+        0,
+        "no challenge"
+    );
+    drop(store);
+
+    let server = Server::start(&dest, &ManualClock::new(T0));
+    assert_eq!(server.node_did, f.node, "same node DID");
+    let ready = server.get("/readyz").json();
+    assert_eq!(ready["status"], "ready", "ready");
+    assert_eq!(ready["restored"], true, "restored flag");
+    assert!(
+        !dest.join("bootstrap-token").exists(),
+        "bootstrap stays closed"
+    );
+    // The replay table was kept: the request recorded before the backup
+    // returns its stored response and executes nothing.
+    let len = audit_len(&dest);
+    // The request carries the original Host header, so its signature still
+    // matches; the store answers it from the replay table.
+    let replay = server.send(&f.recorded);
+    assert_eq!(replay.status, 200, "replay answered: {}", replay.text());
+    assert_eq!(
+        replay.body, f.recorded_response.body,
+        "stored response returned"
+    );
+    assert_eq!(audit_len(&dest), len, "replay executed nothing");
+    // An applied configuration clears the restored flag.
+    let applied = apply(
+        &server,
+        &admin(),
+        2,
+        "after-restore",
+        &json!([{"path": "node.name", "value": "restored"}]),
+    );
+    assert_eq!(
+        applied.status,
+        200,
+        "apply after restore: {}",
+        applied.text()
+    );
+    assert_eq!(
+        server.get("/readyz").json()["restored"],
+        false,
+        "flag cleared"
+    );
+}
+
+/// E1.16: an empty existing destination is accepted.
+#[test]
+fn e1_16_empty_destination_is_accepted() {
+    let f = fixture();
+    let dest = f.work.path().join("empty");
+    std::fs::create_dir(&dest).expect("empty dir");
+    let (ok, text) = Fixture::restore(&f.backup, &dest, &f.identity_file, &f.node.to_string());
+    assert!(ok, "restore into empty dir: {text}");
+}
+
+/// E1.16: a non-empty destination is refused and left untouched.
+#[test]
+fn e1_16_rejects_non_empty_destination() {
+    let f = fixture();
+    let dest = f.work.path().join("busy");
+    std::fs::create_dir(&dest).expect("dir");
+    std::fs::write(dest.join("keep.txt"), b"keep").expect("file");
+    let (ok, text) = Fixture::restore(&f.backup, &dest, &f.identity_file, &f.node.to_string());
+    assert!(
+        !ok && text.contains("not an empty directory"),
+        "refused: {text}"
+    );
+    assert_eq!(listing(&dest), ["keep.txt"], "destination untouched");
+    assert_eq!(
+        std::fs::read(dest.join("keep.txt")).expect("file"),
+        b"keep",
+        "content untouched"
+    );
+}
+
+/// E1.16: an unknown file name is rejected.
+#[test]
+fn e1_16_rejects_unknown_file() {
+    let f = fixture();
+    let from = f.copy("unknown");
+    std::fs::write(from.join("extra.txt"), b"x").expect("extra");
+    f.refused(&from, &f.identity_file, &f.node.to_string(), "unknown file");
+}
+
+/// E1.16: a symlink is rejected.
+#[test]
+fn e1_16_rejects_symlink() {
+    let f = fixture();
+    let from = f.copy("symlink");
+    let target = f.work.path().join("real-config.toml");
+    std::fs::rename(from.join("stratum.toml"), &target).expect("move");
+    std::os::unix::fs::symlink(&target, from.join("stratum.toml")).expect("symlink");
+    f.refused(
+        &from,
+        &f.identity_file,
+        &f.node.to_string(),
+        "symbolic link",
+    );
+}
+
+/// E1.16: a non-regular entry is rejected.
+#[test]
+fn e1_16_rejects_non_regular_file() {
+    let f = fixture();
+    let from = f.copy("dir-entry");
+    std::fs::remove_file(from.join("stratum.toml")).expect("remove");
+    std::fs::create_dir(from.join("stratum.toml")).expect("dir");
+    f.refused(
+        &from,
+        &f.identity_file,
+        &f.node.to_string(),
+        "not a regular file",
+    );
+}
+
+/// E1.16: a missing file is rejected.
+#[test]
+fn e1_16_rejects_missing_file() {
+    let f = fixture();
+    let from = f.copy("missing");
+    std::fs::remove_file(from.join("node-key.age")).expect("remove");
+    f.refused(
+        &from,
+        &f.identity_file,
+        &f.node.to_string(),
+        "missing node-key.age",
+    );
+}
+
+/// E1.16: a hash mismatch is rejected.
+#[test]
+fn e1_16_rejects_hash_mismatch() {
+    let f = fixture();
+    let from = f.copy("hash");
+    let path = from.join("stratum.toml");
+    let mut bytes = std::fs::read(&path).expect("read");
+    let last = bytes.len() - 2;
+    bytes[last] ^= 0x01;
+    std::fs::write(&path, bytes).expect("write");
+    f.refused(
+        &from,
+        &f.identity_file,
+        &f.node.to_string(),
+        "hash of stratum.toml",
+    );
+}
+
+/// E1.16: a size mismatch is rejected.
+#[test]
+fn e1_16_rejects_size_mismatch() {
+    let f = fixture();
+    let from = f.copy("size");
+    let path = from.join("node-key.age");
+    let mut bytes = std::fs::read(&path).expect("read");
+    bytes.push(0);
+    std::fs::write(&path, bytes).expect("write");
+    f.refused(
+        &from,
+        &f.identity_file,
+        &f.node.to_string(),
+        "size of node-key.age",
+    );
+}
+
+/// E1.16: a manifest whose signature no longer verifies is rejected.
+#[test]
+fn e1_16_rejects_bad_manifest_signature() {
+    let f = fixture();
+    let from = f.copy("badsig");
+    let path = from.join("manifest.json");
+    let text = std::fs::read_to_string(&path).expect("read");
+    let tampered = text.replacen("\\\"config_revision\\\":2", "\\\"config_revision\\\":3", 1);
+    assert_ne!(tampered, text, "manifest content altered");
+    std::fs::write(&path, tampered).expect("write");
+    f.refused(
+        &from,
+        &f.identity_file,
+        &f.node.to_string(),
+        "manifest signature is invalid",
+    );
+}
+
+/// E1.16: a valid manifest signed by another key is rejected.
+#[test]
+fn e1_16_rejects_manifest_signed_by_another_did() {
+    let f = fixture();
+    let from = f.copy("resigned");
+    let path = from.join("manifest.json");
+    let original = stratum_node_core::SignedEvent::from_json(&std::fs::read(&path).expect("read"))
+        .expect("event");
+    let resigned = other()
+        .sign_event(
+            &UnsignedEvent::new(30_078, original.created_at())
+                .with_tag(["d", "stratum/backup-manifest/v1"])
+                .with_content(original.content()),
+            &[7; 32],
+        )
+        .expect("sign");
+    std::fs::write(&path, resigned.to_json()).expect("write");
+    f.refused(
+        &from,
+        &f.identity_file,
+        &f.node.to_string(),
+        "manifest is signed by",
+    );
+}
+
+/// E1.16: the wrong expected DID fails restore and verify-restore.
+#[test]
+fn e1_16_wrong_expected_did_fails() {
+    let f = fixture();
+    let wrong = other().public().to_string();
+    f.refused(&f.backup, &f.identity_file, &wrong, "manifest is signed by");
+    let dest = f.work.path().join("ok");
+    let (ok, text) = Fixture::restore(&f.backup, &dest, &f.identity_file, &f.node.to_string());
+    assert!(ok, "restore: {text}");
+    let (ok, text) = f.verify(&dest, &wrong);
+    assert!(!ok, "verify-restore with the wrong DID fails: {text}");
+    assert!(
+        text.contains("does not load for the expected node"),
+        "typed reason: {text}"
+    );
+}
+
+/// E1.16: the wrong identity cannot decrypt the key.
+#[test]
+fn e1_16_rejects_wrong_identity() {
+    let f = fixture();
+    let (identity, _) = pq_identity();
+    let wrong = f.work.path().join("wrong-identity.txt");
+    write_0600(&wrong, &identity);
+    f.refused(
+        &f.backup,
+        &wrong,
+        &f.node.to_string(),
+        "keystore could not be decrypted",
+    );
+}
+
+/// E1.16: an identity file readable by others is refused.
+#[test]
+fn e1_16_rejects_insecure_identity_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fixture();
+    std::fs::set_permissions(&f.identity_file, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod");
+    f.refused(
+        &f.backup,
+        &f.identity_file,
+        &f.node.to_string(),
+        "identity file refused",
+    );
+}
+
+/// E1.16: verify-restore fails when the key is gone or the chain does not
+/// extend the manifest checkpoint.
+#[test]
+fn e1_16_verify_restore_failures() {
+    let f = fixture();
+    let did = f.node.to_string();
+    let dest = f.work.path().join("v");
+    let (ok, text) = Fixture::restore(&f.backup, &dest, &f.identity_file, &did);
+    assert!(ok, "restore: {text}");
+    let conn = rusqlite::Connection::open(dest.join("stratum.db")).expect("sqlite");
+    conn.execute_batch("DELETE FROM audit WHERE seq > 2")
+        .expect("truncate");
+    drop(conn);
+    let (ok, text) = f.verify(&dest, &did);
+    assert!(!ok, "truncated chain fails: {text}");
+    assert!(
+        text.contains("does not extend the manifest checkpoint"),
+        "typed reason: {text}"
+    );
+    std::fs::remove_file(dest.join("node-key")).expect("remove key");
+    let (ok, text) = f.verify(&dest, &did);
+    assert!(!ok, "missing key fails: {text}");
+}

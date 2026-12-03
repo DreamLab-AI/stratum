@@ -78,27 +78,30 @@ impl ConfigDocument {
     /// ```
     pub fn parse(text: &str) -> Result<Self, ValidationErrors> {
         if text.len() > MAX_DOCUMENT_BYTES {
-            return Err(ValidationErrors::from_non_empty(vec![
-                ValidationError::new(
-                    ValidationErrorKind::TooLarge,
-                    None,
-                    format!("document is larger than the {MAX_DOCUMENT_BYTES}-byte limit"),
-                ),
-            ]));
+            return Err(ValidationErrors::one(ValidationError::new(
+                ValidationErrorKind::TooLarge,
+                None,
+                format!("document is larger than the {MAX_DOCUMENT_BYTES}-byte limit"),
+            )));
         }
-        let doc = parse_toml(text).map_err(|e| ValidationErrors::from_non_empty(vec![e]))?;
+        let doc = parse_toml(text).map_err(ValidationErrors::one)?;
         Self::from_toml(text.to_owned(), &doc)
     }
 
     /// Validates an already parsed document whose text is `text`.
     pub(crate) fn from_toml(text: String, doc: &DocumentMut) -> Result<Self, ValidationErrors> {
         let analysis = analyse(doc);
-        if !analysis.errors.is_empty() {
-            return Err(ValidationErrors::from_non_empty(analysis.errors));
+        if let Some(errors) = ValidationErrors::from_vec(analysis.errors) {
+            return Err(errors);
         }
-        let values: Vec<Value> = analysis.values.into_iter().flatten().collect();
-        let config =
-            Config::from_values(&values).map_err(|e| ValidationErrors::from_non_empty(vec![e]))?;
+        // Every field has a value once analysis reports no error; collecting
+        // into `Option` keeps a missing one from shifting later indices.
+        let values: Vec<Value> = analysis
+            .values
+            .into_iter()
+            .collect::<Option<_>>()
+            .expect("analysis without errors yields a value for every field");
+        let config = Config::from_values(&values).map_err(ValidationErrors::one)?;
         Ok(Self {
             text,
             values,

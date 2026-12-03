@@ -1,0 +1,141 @@
+//! E1.11: node key custody across restarts and concurrent starts.
+
+use std::sync::Barrier;
+
+use stratum_controller::{BootError, ManualClock};
+use stratum_signer::KeystoreError;
+
+use crate::common::{bind, listing, read_token, Server, Volume, OTHER_HEX, T0};
+
+fn without_sidecars(names: Vec<String>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm"))
+        .collect()
+}
+
+/// E1.11: the key is 0600 and the DID survives restart.
+#[test]
+fn e1_11_restart_keeps_the_node_did() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (volume, server) = Server::fresh();
+    let did = server.node_did;
+    let key_bytes = std::fs::read(volume.state.join("node-key")).expect("key");
+    let mode = std::fs::metadata(volume.state.join("node-key"))
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "key mode");
+    let clock = server.clock.clone();
+    server.stop();
+    let server = Server::start(&volume.state, &clock);
+    assert_eq!(server.node_did, did, "same DID after restart");
+    assert_eq!(
+        server.get("/readyz").json()["node_did"],
+        did.to_string(),
+        "readyz DID"
+    );
+    assert_eq!(
+        std::fs::read(volume.state.join("node-key")).expect("key"),
+        key_bytes,
+        "key unchanged"
+    );
+}
+
+/// E1.11: a removed key refuses the start and generates nothing.
+#[test]
+fn e1_11_removed_key_refuses_start_and_creates_nothing() {
+    for bound in [false, true] {
+        let (volume, server) = Server::fresh();
+        if bound {
+            bind(&server, &volume);
+        }
+        server.stop();
+        std::fs::remove_file(volume.state.join("node-key")).expect("remove key");
+        let before = without_sidecars(listing(&volume.state));
+        let result = Server::try_start(&volume.state, &ManualClock::new(T0));
+        assert!(
+            matches!(result, Err(BootError::Keystore(KeystoreError::Missing))),
+            "bound={bound}: refused with a missing key: {:?}",
+            result.err()
+        );
+        assert_eq!(
+            without_sidecars(listing(&volume.state)),
+            before,
+            "bound={bound}: nothing created"
+        );
+        assert!(
+            !volume.state.join("node-key").exists(),
+            "bound={bound}: no key generated"
+        );
+    }
+}
+
+/// E1.11: a swapped key refuses the start and is left untouched.
+#[test]
+fn e1_11_swapped_key_refuses_start() {
+    let (volume, server) = Server::fresh();
+    bind(&server, &volume);
+    server.stop();
+    let path = volume.state.join("node-key");
+    std::fs::remove_file(&path).expect("remove key");
+    let swapped = format!("stratum-keystore v1 secp256k1-bip340\n{OTHER_HEX}\n");
+    crate::common::write_0600(&path, &swapped);
+    let before = without_sidecars(listing(&volume.state));
+    let result = Server::try_start(&volume.state, &ManualClock::new(T0));
+    assert!(
+        matches!(
+            result,
+            Err(BootError::Keystore(KeystoreError::KeyMismatch { .. }))
+        ),
+        "refused with another key: {:?}",
+        result.err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("key"),
+        swapped,
+        "swapped key untouched"
+    );
+    assert_eq!(
+        without_sidecars(listing(&volume.state)),
+        before,
+        "nothing created"
+    );
+}
+
+/// E1.11: two controllers started together on one fresh volume agree on
+/// one key, one DID and one bootstrap token.
+#[test]
+fn e1_11_concurrent_start_agrees_on_one_key() {
+    for round in 0..5 {
+        let volume = Volume::new();
+        let barrier = Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let start = || {
+                barrier.wait();
+                Server::try_start(&volume.state, &ManualClock::new(T0))
+            };
+            let ta = scope.spawn(start);
+            let tb = scope.spawn(start);
+            (ta.join().expect("a"), tb.join().expect("b"))
+        });
+        let a = a.unwrap_or_else(|e| panic!("round {round}: a failed: {e:?}"));
+        let b = b.unwrap_or_else(|e| panic!("round {round}: b failed: {e:?}"));
+        assert_eq!(a.node_did, b.node_did, "round {round}: one DID");
+        let names = without_sidecars(listing(&volume.state));
+        assert_eq!(
+            names,
+            ["bootstrap-token", "node-key", "stratum.db"],
+            "round {round}: one key, one token, no temporaries"
+        );
+        // The token in the file is the one the store accepts, via either.
+        assert_eq!(read_token(&volume.state).len(), 64, "round {round}: token");
+        let claimed = bind(if round % 2 == 0 { &a } else { &b }, &volume);
+        assert_eq!(
+            claimed["node_did"],
+            a.node_did.to_string(),
+            "round {round}: claim works"
+        );
+    }
+}

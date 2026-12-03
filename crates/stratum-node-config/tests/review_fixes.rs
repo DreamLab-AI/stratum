@@ -1,5 +1,7 @@
 //! Regression tests for the step-1 cross-vendor code review of this crate
-//! (Part 3 findings P3.1 to P3.3 and note N2; N3 is in `size_limit.rs`).
+//! (Part 3 findings P3.1 to P3.3 and note N2; N3 is in `size_limit.rs`)
+//! and the round-2 review's list-editor findings C2.1 to C2.5. The model
+//! those follow is checked as a property in `list_edit_properties.rs`.
 //! Most of these failed before their fix; the rest guard the new code paths
 //! against over-rejection or regression. The evidence report lists which.
 
@@ -417,4 +419,146 @@ fn n2_syntax_error_never_shows_a_secret_reference() {
         !errors.contains("MARKER"),
         "preview errors leaked: {errors}"
     );
+}
+
+// ---- Round 2, C2: the list editor's comment ownership --------------------
+//
+// The reviewer's reproducers, run through `preview` on `backup.age_recipients`
+// with short placeholder values. The values are not valid recipients, so the
+// preview reports errors; only the edited text is under test here.
+
+/// Applies `list` to a document whose `age_recipients` array is `array` and
+/// returns the edited array text (everything after `age_recipients = `).
+fn edit_array_text(array: &str, list: &[&str]) -> String {
+    let base = format!("schema_version = 1\n[backup]\nage_recipients = {array}\n");
+    let p = preview(&base, &[Change::new(RECIPIENTS, Value::from(list))]).expect("preview");
+    let prefix = "schema_version = 1\n[backup]\nage_recipients = ";
+    let text = p.text();
+    assert!(
+        text.starts_with(prefix),
+        "layout outside the array changed: {text:?}"
+    );
+    let parsed: toml_edit::DocumentMut = text.parse().expect("edited text parses");
+    let got: Vec<&str> = parsed["backup"]["age_recipients"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|v| v.as_str().expect("string"))
+        .collect();
+    assert_eq!(got, list, "edited values");
+    text[prefix.len()..].trim_end_matches('\n').to_owned()
+}
+
+#[test]
+fn c2_1_filling_an_empty_array_keeps_its_comments_once() {
+    let got = edit_array_text("[ # opening\n # closing\n]", &["X"]);
+    assert_eq!(got, "[ # opening\n \"X\",\n # closing\n]", "fill");
+}
+
+#[test]
+fn c2_1_filling_an_empty_single_line_array() {
+    assert_eq!(
+        edit_array_text("[]", &["X", "Y"]),
+        "[\"X\", \"Y\"]",
+        "empty"
+    );
+    assert_eq!(edit_array_text("[ ]", &["X"]), "[\"X\" ]", "spaced");
+    assert_eq!(
+        edit_array_text("[\n]", &["X"]),
+        "[\n    \"X\",\n]",
+        "multiline without comments"
+    );
+}
+
+#[test]
+fn c2_2_removing_an_element_keeps_a_following_head_on_its_own_line() {
+    let got = edit_array_text("[\"A\", \"B\",\n# C head\n\"C\",\n]", &["A", "C"]);
+    assert_eq!(
+        got, "[\"A\",\n# C head\n\"C\",\n]",
+        "C's head stays above C"
+    );
+}
+
+#[test]
+fn c2_2_removing_an_element_keeps_the_closing_comment_on_its_own_line() {
+    let got = edit_array_text("[\"A\", \"B\", # bb\n# closing\n]", &["A"]);
+    assert_eq!(
+        got, "[\"A\",\n# closing\n]",
+        "closing comment stays the array's"
+    );
+}
+
+#[test]
+fn c2_2_removing_the_first_element_keeps_the_next_head_off_the_opening_line() {
+    let got = edit_array_text("[\"A\",\n# B head\n\"B\"]", &["B"]);
+    assert_eq!(
+        got, "[\n# B head\n\"B\"]",
+        "B's head is not moved onto the [ line"
+    );
+}
+
+#[test]
+fn c2_2_a_second_edit_does_not_remove_a_misattached_comment() {
+    // After the first edit `# C head` must still belong to C, so removing A
+    // next must keep it.
+    let first = edit_array_text("[\"A\", \"B\",\n# C head\n\"C\",\n]", &["A", "C"]);
+    let second = edit_array_text(&first, &["C"]);
+    assert_eq!(second, "[\n# C head\n\"C\",\n]", "second edit");
+}
+
+#[test]
+fn c2_3_reordering_moves_each_element_with_its_comments() {
+    let got = edit_array_text("[\n \"A\", # aa\n \"B\", # bb\n]", &["B", "A"]);
+    assert_eq!(got, "[\n \"B\", # bb\n \"A\", # aa\n]", "reorder");
+}
+
+#[test]
+fn c2_3_reordering_moves_head_comments_too() {
+    let got = edit_array_text(
+        "[\n    # about A\n    \"A\",\n    # about B\n    \"B\", # bb\n]",
+        &["B", "A"],
+    );
+    assert_eq!(
+        got, "[\n    # about B\n    \"B\", # bb\n    # about A\n    \"A\",\n]",
+        "reorder with heads"
+    );
+}
+
+#[test]
+fn c2_3_duplicates_match_the_first_unmatched_occurrence() {
+    let got = edit_array_text(
+        "[\n \"A\", # first\n \"A\", # second\n \"B\",\n]",
+        &["B", "A"],
+    );
+    assert_eq!(got, "[\n \"B\",\n \"A\", # first\n]", "first A kept");
+}
+
+#[test]
+fn c2_4_clearing_removes_element_comments_with_their_elements() {
+    // `# only comment` is on A's line, so it belongs to A and goes with it.
+    let got = edit_array_text("[\n \"A\", # only comment\n]", &[]);
+    assert_eq!(got, "[]", "clear");
+}
+
+#[test]
+fn c2_4_clearing_keeps_the_array_comments() {
+    let got = edit_array_text("[ # opening\n \"A\", # aa\n # closing\n]", &[]);
+    assert_eq!(
+        got, "[ # opening\n # closing\n]",
+        "clear keeps array comments"
+    );
+}
+
+#[test]
+fn c2_5_unchanged_list_is_byte_identical() {
+    let got = edit_array_text("[ \"A\",\t\"B\" ]", &["A", "B"]);
+    assert_eq!(got, "[ \"A\",\t\"B\" ]", "unchanged");
+}
+
+#[test]
+fn c2_5_single_line_spacing_is_positional() {
+    let got = edit_array_text("[ \"A\",\t\"B\" ]", &["A", "B", "C"]);
+    assert_eq!(got, "[ \"A\",\t\"B\",\t\"C\" ]", "append");
+    let got = edit_array_text("[ \"A\",\t\"B\" ]", &["B", "A"]);
+    assert_eq!(got, "[ \"B\",\t\"A\" ]", "reorder");
 }

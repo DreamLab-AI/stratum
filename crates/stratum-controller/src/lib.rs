@@ -1,0 +1,158 @@
+//! The Stratum node controller, `stratumd`.
+//!
+//! This internal crate composes `stratum-node-core` (signed requests, claim
+//! bodies), `stratum-node-config` (schema, preview, public hash),
+//! `stratum-store` (the authoritative SQLite state) and `stratum-signer`
+//! (node key custody) into a loopback HTTP API, a setup page and three
+//! offline commands. The `stratumd` binary is a thin `clap` front end over
+//! [`start`], [`restore`], [`verify_restore`] and [`audit_verify`].
+//!
+//! # State directory
+//!
+//! | File | Content |
+//! |---|---|
+//! | `stratum.db` | The store: configuration revisions, administrator binding, challenges, replay table, audit chain. |
+//! | `node-key` | The node keystore, mode `0600`, created exclusively by the signer. |
+//! | `bootstrap-token` | While unbound only: 64 lowercase hex characters and a newline, mode `0600`. Never served over HTTP. |
+//! | `stratum.toml` | A projection of the head revision's exact text. Never read back as state. |
+//!
+//! # Boot order (`stratumd serve`)
+//!
+//! 1. A `--listen` override that is not a loopback address is refused before
+//!    anything is touched (E1.1).
+//! 2. The state directory is created (`0700`) and the store opened.
+//! 3. The node key: if the store records a node DID, the key is loaded with
+//!    `load_expecting`, and a missing or different key refuses the start
+//!    without generating anything (E1.11). Otherwise `create_or_load` runs
+//!    and its DID is recorded with `set_node_did_if_absent`; if another
+//!    process recorded a different DID the start fails closed. Keystore
+//!    temporaries left by a crashed creation are reported, not removed.
+//! 4. The audit chain is verified; a failure makes `/readyz` report
+//!    `degraded`.
+//! 5. Bootstrap: while no administrator is bound, a well-formed token file
+//!    is (re)installed in the store, or a fresh token is created exclusively
+//!    and installed, so concurrent starts converge on one token. Once bound,
+//!    a stale token file is removed. Nothing else is seeded.
+//! 6. `stratum.toml` is reconciled from the head revision: written by
+//!    temporary file, fsync, rename and directory fsync when missing or
+//!    different, with a `config.projection_repaired` audit record (E1.5). A
+//!    failure degrades readiness. A file never changes state and never
+//!    reopens bootstrap.
+//! 7. The head revision becomes active if it is ahead of the active marker
+//!    (non-live changes take effect at the next start).
+//! 8. The listen address is the active configuration's `listen.address`
+//!    (default `127.0.0.1:7460`) unless overridden; it must be loopback.
+//!    Staging directories of interrupted backups are removed.
+//!
+//! # Request pipeline
+//!
+//! Every request passes the loopback policy before routing, and every
+//! response, refusals and unknown routes included, carries
+//! `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`,
+//! `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and
+//! `Referrer-Policy: no-referrer`. No CORS header is ever sent.
+//!
+//! 1. `Host` must be an IPv4 literal in 127.0.0.0/8, `[::1]` or
+//!    `localhost`, with any port (403 otherwise, 400 when absent). `Forwarded` and
+//!    `X-Forwarded-*` are never read.
+//! 2. A present `Origin` must equal `http://<Host>` (403).
+//! 3. Methods other than `GET` and `HEAD` need `Content-Type:
+//!    application/json` (415) and a body within `limits.max_body_bytes`,
+//!    256 KiB by default (413). The body is buffered once.
+//! 4. Authentication: [`stratum_node_core::verify_request`] with the
+//!    injected clock and the trusted URL `http://<Host><path>`; then the
+//!    administrator check. `/healthz`, `/readyz`, `/setup` (and its two
+//!    assets) and the schema are open; preview is open until an
+//!    administrator is bound.
+//! 5. Mutations: a seen event ID returns its stored response first, before
+//!    the token, freshness and already-bound checks; a resend outside the
+//!    clock window is still verified for signature, URL, method and body. The
+//!    change list is previewed on the text of the request's own
+//!    `base_revision` (422 with the validation errors if invalid), the
+//!    request's `node` must be this node (403), and the store's mutation
+//!    entry point decides staleness (409), operation-ID retries and replay,
+//!    so neither can be skipped. Committed results are stored as exact
+//!    response bytes and status, and a repeat returns them (E1.8).
+//! 6. After a commit the projection is written; an apply activates the new
+//!    revision immediately when every field that differs from the running
+//!    configuration is `live`, and otherwise reports `restart_required`.
+//!
+//! # Backup
+//!
+//! `POST /api/v1/backup` with no recipient in the running configuration
+//! records a `backup.refused` operation through the store, whose stored
+//! 409 `backup_refused` response a retry receives again without growing the
+//! audit log, and creates nothing. Otherwise, in
+//! `<backup_dir>/.staging-backup-<time>-<hex>/`: a `VACUUM INTO` snapshot
+//! (`stratum.db`); the head text read from the snapshot (`stratum.toml`);
+//! the keystore encrypted by the signer to the post-quantum recipients
+//! (`node-key.age`); and `manifest.json`, a NIP-78 event signed with
+//! `sign_backup_manifest` whose content is a [`Manifest`]: format version,
+//! node DID, creation time, the snapshot's head revision, the audit
+//! checkpoint read and verified from the snapshot itself, and each file's
+//! name, SHA-256 and size. Files and directory are synced, the directory is
+//! renamed to `backup-<time>-<hex>`, and the parent synced. Only then is the
+//! `backup.created` operation recorded; if the store reports a retry, the
+//! new directory is removed and the stored response returned. A failure at
+//! any step removes the staging directory, and stale staging directories
+//! are removed at start.
+//!
+//! # Restore
+//!
+//! [`restore`] (`stratumd restore`) needs an absent or empty destination,
+//! the backup directory, a `0600` file holding the `AGE-SECRET-KEY-PQ-1…`
+//! identity, and the node DID the operator expects. It lists the backup
+//! (exactly the four names, regular files, no symlinks), copies each file
+//! into a staging directory beside the destination with race-checked opens,
+//! verifies the manifest signature for the expected DID, the file list,
+//! sizes and hashes, decrypts the key in memory and checks its DID, and
+//! checks that the snapshot records that node, that its audit chain
+//! verifies and ends exactly at the manifest checkpoint, and that the
+//! exported text is its head revision. It then installs the database and
+//! key in staging, expires every challenge (the replay table is kept),
+//! appends a `node.restored` audit record, writes the projection, and
+//! renames the staged state directory into place. Any failure removes the
+//! staging directory and leaves the destination untouched. Until an
+//! administrator applies a configuration, `/readyz` reports
+//! `"restored": true` and federation egress is to be treated as disabled
+//! (ADR D08); the flag is derived from the audit log, so it survives
+//! restarts.
+//!
+//! [`verify_restore`] loads the key with `load_expecting`, signs a fresh
+//! random restore-proof challenge and verifies it for the expected DID, and
+//! checks that the restored audit chain verifies and extends the manifest
+//! checkpoint (the restore appends records, so equality would fail).
+//!
+//! # Secrets
+//!
+//! The bootstrap token and key bytes never appear in responses, errors,
+//! `Debug` output or `tracing` events. The token is compared only by the
+//! store, in constant time over digests.
+
+mod api;
+mod backup;
+mod boot;
+mod clock;
+mod configs;
+mod fsutil;
+mod projection;
+mod restore;
+mod server;
+mod token;
+
+pub use api::{BOOTSTRAP_TOKEN_HEADER, CONTENT_SECURITY_POLICY};
+pub use backup::{
+    BackupError, BackupStage, Manifest, ManifestFile, BACKUP_CONFIG, BACKUP_CREATED_ACTION,
+    BACKUP_DATABASE, BACKUP_FILES, BACKUP_FORMAT_NAME, BACKUP_FORMAT_VERSION, BACKUP_KEY,
+    BACKUP_MANIFEST, BACKUP_REFUSED_ACTION,
+};
+pub use boot::{BootError, BACKUP_STAGING_PREFIX, DATABASE_FILE_NAME, DEFAULT_LISTEN};
+pub use clock::{Clock, ManualClock, SystemClock};
+pub use fsutil::ReadFileError;
+pub use projection::{ProjectionError, CONFIG_FILE_NAME, PROJECTION_REPAIRED_ACTION};
+pub use restore::{
+    audit_verify, restore, verify_restore, AuditVerifyError, FileRefusal, RestoreError,
+    RestoreReport, VerifyRestoreError, VerifyRestoreReport, RESTORED_ACTION,
+};
+pub use server::{start, ServeError, ServeOptions, ServerHandle};
+pub use token::{TokenFileError, BOOTSTRAP_TOKEN_FILE_NAME};

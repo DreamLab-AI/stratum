@@ -5,7 +5,7 @@
 <p align="center">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-e8a86b?style=for-the-badge">
   <img alt="Stage: design" src="https://img.shields.io/badge/stage-design-f4d9a0?style=for-the-badge">
-  <img alt="Code: early, four crates" src="https://img.shields.io/badge/code-early%20%C2%B7%204%20crates-5b6fd6?style=for-the-badge">
+  <img alt="Code: early, six crates" src="https://img.shields.io/badge/code-early%20%C2%B7%206%20crates-5b6fd6?style=for-the-badge">
   <a href="LICENSE"><img alt="Licence: AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-3fb8a5?style=for-the-badge"></a>
 </p>
 
@@ -24,7 +24,7 @@
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** Nothing here is installable, nothing is published to crates.io and nothing has been deployed. The repository holds the design and four library crates of the node; no runnable service exists yet. Statements below about what Stratum *does* describe what the design commits to building. Interfaces and the build order may change before the first deployment.
+> **Stratum is a pre-release.** Nothing here is installable, nothing is published to crates.io and nothing has been deployed. The repository holds the design and the six crates of the first build step: a node daemon that can be set up, configured, backed up and restored on loopback only. It has run in tests and on a development machine, not on a host. Statements below about what Stratum *does* describe what the design commits to building. Interfaces and the build order may change before the first deployment.
 
 ## State of the repository
 
@@ -33,11 +33,14 @@
 | Design | Scope, requirements, decisions and domain model under [`docs/design/`](docs/design/). A working draft: the build corrects it as it goes. |
 | Step 1 contract | [`docs/expectations/step-1.md`](docs/expectations/step-1.md), with a log of every change the build has forced, and its [design review](docs/expectations/step-1-design-review.md) by a different model family. |
 | `stratum-node-core` | Built, 104 tests. `did:nostr` identity, typed identifiers, signed-request verification and signing (NIP-98 profile, BIP-340 through `k256`, checked against the published vectors), bootstrap claim bodies. |
-| `stratum-node-config` | Built, 112 tests. `stratum.toml` schema, validation, comment-preserving change preview, public-config hash. |
-| `stratum-store` | Built, 61 tests. SQLite state: config revisions, single-use bootstrap claim, request replay table, hash-chained audit log, snapshot. |
-| `stratum-signer` | Built, 43 tests. Node key custody, purpose-bound signing, backup of the key to post-quantum `age` recipients. |
-| Review | Two independent code reviews by a different model family. [Round 1](docs/reviews/step-1-code-review-core-config.md) (first two crates): eleven defects, fixed with regression tests. [Round 2](docs/reviews/step-1-code-review-round-2.md) (store, signer, the fixes): four high and seventeen medium findings, mostly file-permission and path-race weaknesses against other local processes and comment handling when a config list is edited. **These are open on `main`.** |
-| Not written | The controller (`stratumd`), the `stratum` command-line tool, deployment files, and every later component in the table below. |
+| `stratum-node-config` | Built, 133 tests. `stratum.toml` schema, validation, comment-preserving change preview, public-config hash. |
+| `stratum-node-cli` | Built, 74 tests. The `stratum` operator client: keys, setup, config preview and apply, backup. Refuses any address that is not loopback. |
+| `stratum-store` | Built, 88 tests. SQLite state: config revisions, single-use bootstrap claim, request replay table, hash-chained audit log, snapshot. |
+| `stratum-signer` | Built, 57 tests. Node key custody, purpose-bound signing, backup of the key to post-quantum `age` recipients. |
+| `stratum-controller` | Built, 75 tests. The `stratumd` daemon: loopback HTTP API, setup page, bootstrap claim, config apply, signed backup, restore and its verification. One test drives it with the real `stratum` binary from setup through restore. |
+| Review | Two independent code reviews by a different model family. [Round 1](docs/reviews/step-1-code-review-core-config.md) (first two crates): eleven defects, fixed with regression tests. [Round 2](docs/reviews/step-1-code-review-round-2.md) (store, signer, the fixes): four high and seventeen medium findings, fixed on `main`; four of the fixes close a race or a disk-sync ordering and have no deterministic test. **The fixes, the controller and the client have not yet been reviewed by a second model family.** |
+| Not written | Deployment files, and every later component in the table below. |
+| Not done | The setup page has not been loaded in a real browser. Nothing has run on a host. |
 | Published / deployed | Nothing. |
 
 ## What Stratum is
@@ -172,7 +175,7 @@ Three crates are intended for [crates.io](https://crates.io/). None is published
 |---|---|---|
 | `stratum-node-core` | `did:nostr` types, typed identifiers, signed-request verification, bootstrap claim types | In the repository, unpublished |
 | `stratum-node-config` | Versioned `stratum.toml` schema, validation and change preview | In the repository, unpublished |
-| `stratum-node-cli` | The `stratum` command-line tool | Not written |
+| `stratum-node-cli` | The `stratum` command-line tool | In the repository, unpublished |
 
 The remaining crates in the component table above are internal to the node.
 

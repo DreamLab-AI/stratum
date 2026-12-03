@@ -205,18 +205,24 @@ impl From<rusqlite::Error> for ReplayCheckError {
 struct PriorOperation {
     actor: String,
     digest: Option<Vec<u8>>,
+    action: String,
     status: i64,
     body: Vec<u8>,
 }
 
-/// Looks the request up by event ID, then by operation ID.
+/// Looks the request up by event ID, then by operation ID, inside the
+/// caller's write transaction.
 ///
 /// A seen event ID returns its stored response. A seen operation ID returns
-/// the stored response when the signer and request digest match (a re-signed
-/// retry of the same body) and is a conflict otherwise.
+/// the stored response only when the signer, the request digest and the
+/// action all match: a re-signed retry of the same request to the same
+/// operation. Any other reuse of the operation ID is a conflict. A re-signed
+/// retry is also recorded under its own event ID, with no operation ID, so
+/// [`stored_response`] answers for it; the caller commits that row.
 pub(crate) fn check(
     conn: &Connection,
     mutation: &Mutation,
+    action: &str,
 ) -> Result<ReplayCheck, ReplayCheckError> {
     if let Some(stored) = stored_response(conn, mutation.event_id)? {
         return Ok(ReplayCheck::Replayed(stored));
@@ -226,39 +232,34 @@ pub(crate) fn check(
     };
     let row: Option<PriorOperation> = conn
         .prepare_cached(
-            "SELECT actor, request_sha256, status, response FROM request WHERE operation_id = ?1",
+            "SELECT actor, request_sha256, action, status, response FROM request \
+             WHERE operation_id = ?1",
         )?
         .query_row(params![operation_id.as_str()], |row| {
             Ok(PriorOperation {
                 actor: row.get(0)?,
                 digest: row.get(1)?,
-                status: row.get(2)?,
-                body: row.get(3)?,
+                action: row.get(2)?,
+                status: row.get(3)?,
+                body: row.get(4)?,
             })
         })
         .optional()?;
-    let Some(PriorOperation {
-        actor,
-        digest,
-        status,
-        body,
-    }) = row
-    else {
+    let Some(prior) = row else {
         return Ok(ReplayCheck::Fresh);
     };
-    let same_actor = db::did_from_sql(&actor)? == mutation.actor;
-    let same_body = match (digest, mutation.request_sha256) {
+    let same_actor = db::did_from_sql(&prior.actor)? == mutation.actor;
+    let same_body = match (&prior.digest, mutation.request_sha256) {
         (Some(stored), Some(presented)) => stored.as_slice() == presented.as_bytes().as_slice(),
         _ => false,
     };
-    if same_actor && same_body {
-        Ok(ReplayCheck::Replayed(StoredResponse::new(
-            status_from_sql(status)?,
-            body,
-        )))
-    } else {
-        Err(ReplayCheckError::Conflict)
+    let same_action = prior.action == action;
+    if !(same_actor && same_body && same_action) {
+        return Err(ReplayCheckError::Conflict);
     }
+    let response = StoredResponse::new(status_from_sql(prior.status)?, prior.body);
+    insert(conn, mutation, None, action, &response)?;
+    Ok(ReplayCheck::Replayed(response))
 }
 
 /// Returns the stored response for an event ID, if it was seen.
@@ -284,6 +285,22 @@ pub(crate) fn record(
     action: &str,
     response: &StoredResponse,
 ) -> Result<(), DatabaseError> {
+    insert(
+        conn,
+        mutation,
+        mutation.operation_id.as_ref(),
+        action,
+        response,
+    )
+}
+
+fn insert(
+    conn: &Connection,
+    mutation: &Mutation,
+    operation_id: Option<&OperationId>,
+    action: &str,
+    response: &StoredResponse,
+) -> Result<(), DatabaseError> {
     conn.prepare_cached(
         "INSERT INTO request \
          (event_id, operation_id, actor, request_sha256, action, status, response, recorded_at) \
@@ -291,7 +308,7 @@ pub(crate) fn record(
     )?
     .execute(params![
         &mutation.event_id.as_bytes()[..],
-        mutation.operation_id.as_ref().map(OperationId::as_str),
+        operation_id.map(OperationId::as_str),
         mutation.actor.to_string(),
         mutation.request_sha256.map(|d| d.as_bytes().to_vec()),
         action,

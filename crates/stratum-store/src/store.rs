@@ -1,8 +1,6 @@
 //! The [`Store`] handle and every operation on it.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -12,8 +10,8 @@ use stratum_node_core::{
 use subtle::ConstantTimeEq;
 
 use crate::audit::{
-    self, action, validate_action, Actor, AppendAuditError, AuditDetail, AuditEntry, AuditError,
-    Checkpoint,
+    self, action, validate_caller_action, Actor, AppendAuditError, AuditDetail, AuditEntry,
+    AuditError, Checkpoint,
 };
 use crate::db::{
     self, bytes32_from_sql, did_from_sql, revision_from_sql, revision_to_sql, time_from_sql,
@@ -25,6 +23,7 @@ use crate::error::{
 };
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schema;
+use crate::snapshot;
 
 /// The shortest bootstrap token accepted, in bytes.
 pub const MIN_BOOTSTRAP_TOKEN_LEN: usize = 16;
@@ -235,17 +234,33 @@ impl AppliedRevision {
 impl Store {
     /// Opens the store at `path`, creating it if the file does not exist.
     ///
+    /// A new file is created owner-only (`0600`) whatever the umask, and
+    /// SQLite gives its `-wal`, `-shm` and `-journal` files the same mode.
+    /// An existing file, or any sidecar present, that grants group or other
+    /// users any access is refused, as is a symbolic link as the file
+    /// itself; symbolic links in the directory part of `path` are followed.
+    /// The directory is canonicalised before SQLite sees the path, so it is
+    /// absolute and never read as a URI. The
+    /// directory holding the store should itself be private (`0700`): these
+    /// checks do not defend against another user who can write there.
+    ///
     /// The connection uses write-ahead logging, `synchronous=FULL`, foreign
     /// keys and a [`BUSY_TIMEOUT`](crate::BUSY_TIMEOUT). A fresh file gets
     /// the schema and the genesis audit record in one transaction; two
-    /// processes opening one fresh file create them once.
+    /// processes opening one fresh file create them once. Only a truly empty
+    /// database counts as fresh: no schema objects and a zero
+    /// `application_id` and `user_version`.
     ///
     /// # Errors
     ///
-    /// [`OpenError::UnsupportedSchema`] when the file records another schema
-    /// version, [`OpenError::NotStratumDatabase`] for a foreign SQLite file
-    /// (both before anything is written), [`OpenError::WalUnavailable`] and
-    /// [`OpenError::Database`] for storage failures.
+    /// Each of these is returned before anything is written:
+    /// [`OpenError::InsecurePermissions`] and [`OpenError::NotRegularFile`]
+    /// for the file checks above; [`OpenError::UnsupportedSchema`] or
+    /// [`OpenError::UnsupportedAuditEncoding`] when the file records another
+    /// schema or audit encoding version; [`OpenError::NotStratumDatabase`]
+    /// for a foreign SQLite file. [`OpenError::Io`],
+    /// [`OpenError::WalUnavailable`] and [`OpenError::Database`] report
+    /// storage failures.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, OpenError> {
         let path = path.as_ref();
         Ok(Self {
@@ -259,6 +274,10 @@ impl Store {
     /// [`snapshot_into`](Self::snapshot_into). Every read method works;
     /// every write method fails with a [`DatabaseError`] for which
     /// [`is_read_only`](DatabaseError::is_read_only) is true.
+    ///
+    /// The file checks of [`open`](Self::open) apply. A read-only handle
+    /// cannot take a snapshot: [`snapshot_into`](Self::snapshot_into) fails
+    /// with [`SnapshotError::ReadOnlyStore`].
     ///
     /// # Errors
     ///
@@ -581,7 +600,10 @@ impl Store {
         F: FnOnce(&ClaimReceipt) -> StoredResponse,
     {
         let tx = self.write()?;
-        if let ReplayCheck::Replayed(stored) = mutation::check(&tx, mutation)? {
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, mutation, action::ADMINISTRATOR_BOUND)?
+        {
+            tx.commit()?;
             return Ok(Outcome::Replayed(stored));
         }
         if administrator(&tx)?.is_some() {
@@ -718,7 +740,10 @@ impl Store {
         F: FnOnce(&AppliedRevision) -> StoredResponse,
     {
         let tx = self.write()?;
-        if let ReplayCheck::Replayed(stored) = mutation::check(&tx, mutation)? {
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, mutation, action::CONFIG_APPLIED)?
+        {
+            tx.commit()?;
             return Ok(Outcome::Replayed(stored));
         }
         let admin = administrator(&tx)?.ok_or(ApplyError::NotBound)?;
@@ -833,17 +858,50 @@ impl Store {
     // ----- generic operations and replay ---------------------------------
 
     /// Records an administrator operation whose effect lies outside the
-    /// store, such as a backup, so that it is audited and idempotent.
+    /// store, such as a backup, so that it is audited and its response is
+    /// replayed for a repeat of the request.
     ///
-    /// In one immediate transaction: the replay check, then the signer must
-    /// be the bound administrator; then an audit record with `action` and
-    /// `detail` is appended (with `event_id` and, when set, `operation_id`
-    /// added to the detail, overriding caller keys of those names) and
-    /// `respond`'s response stored.
+    /// In one immediate transaction: the replay check (a seen event ID, or
+    /// the same operation ID from the same signer with the same body digest
+    /// and the same `action`, returns the stored response; any other reuse
+    /// of the operation ID is [`OperationError::OperationConflict`]), then
+    /// the signer must be the bound administrator; then an audit record with
+    /// `action` and `detail` is appended (with `event_id` and, when set,
+    /// `operation_id` added to the detail, overriding caller keys of those
+    /// names) and `respond`'s response stored.
+    ///
+    /// # External effects
+    ///
+    /// What this guarantees: the audit record and the stored response
+    /// commit together or not at all, and once committed, a repeat of the
+    /// request returns that response without calling `respond` or appending
+    /// anything.
+    ///
+    /// What it does not guarantee: anything about the external effect. The
+    /// store cannot see it, so the effect and this record are never one
+    /// atomic step, and there is a crash window whichever comes first:
+    ///
+    /// - effect first, then this call: a crash or a failed commit in between
+    ///   leaves the effect done with no audit record and no stored response,
+    ///   so a retry performs the effect again;
+    /// - this call first, then the effect: a crash in between leaves a
+    ///   recorded success for an effect that never happened, and a retry
+    ///   replays that success without performing it.
+    ///
+    /// A caller must therefore perform the effect first, make it complete
+    /// and durable (synced and published), make it idempotent or
+    /// recognisable by the operation ID so a retry after a crash finds or
+    /// safely repeats it, and only then call this method; if this call fails
+    /// or returns [`Outcome::Replayed`], the caller discards or reconciles
+    /// what it produced. Never perform the effect inside `respond`: it runs
+    /// before the commit, which can still fail. Artefacts left by a crash
+    /// between the effect and this call must be reconciled at restart.
     ///
     /// # Errors
     ///
-    /// One [`OperationError`] variant per refusal above.
+    /// [`OperationError::InvalidAction`] for a malformed action name or one
+    /// the store reserves (see [`action`](crate::action)), and one
+    /// [`OperationError`] variant per refusal above.
     pub fn record_operation<F>(
         &mut self,
         mutation: &Mutation,
@@ -854,9 +912,10 @@ impl Store {
     where
         F: FnOnce(&Checkpoint) -> StoredResponse,
     {
-        validate_action(action)?;
+        validate_caller_action(action)?;
         let tx = self.write()?;
-        if let ReplayCheck::Replayed(stored) = mutation::check(&tx, mutation)? {
+        if let ReplayCheck::Replayed(stored) = mutation::check(&tx, mutation, action)? {
+            tx.commit()?;
             return Ok(Outcome::Replayed(stored));
         }
         let admin = administrator(&tx)?.ok_or(OperationError::NotBound)?;
@@ -904,7 +963,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`AppendAuditError::InvalidAction`] for a bad action name,
+    /// [`AppendAuditError::InvalidAction`] for a malformed action name or
+    /// one the store reserves (see [`action`](crate::action)),
     /// [`AppendAuditError::Database`] for storage failures.
     pub fn append_audit(
         &mut self,
@@ -913,7 +973,7 @@ impl Store {
         action: &str,
         detail: &AuditDetail,
     ) -> Result<Checkpoint, AppendAuditError> {
-        validate_action(action)?;
+        validate_caller_action(action)?;
         let tx = self.write()?;
         let checkpoint = audit::append(&tx, now, actor, action, detail)?;
         tx.commit().map_err(DatabaseError::from)?;
@@ -972,53 +1032,45 @@ impl Store {
     // ----- snapshot ------------------------------------------------------
 
     /// Writes a consistent snapshot of the whole store to `dest` with
-    /// `VACUUM INTO`, then switches the copy to a rollback journal and syncs
-    /// it, so the snapshot is one self-contained file.
+    /// `VACUUM INTO`, as one self-contained, owner-only (`0600`) file in
+    /// rollback-journal mode.
     ///
-    /// The destination is claimed with an exclusive create first, so an
-    /// existing file (even an empty one, which `VACUUM INTO` alone would
-    /// accept) is refused. On failure the file created here is removed.
+    /// `dest` must be a plain file path. A `file:` URI, `:memory:`, an empty
+    /// path or one containing a NUL byte is refused, and every other path has
+    /// its directory canonicalised (symlinks there are followed), so SQLite
+    /// and the filesystem name the same file. The
+    /// destination directory must be private: not writable by group or
+    /// other users and owned by this process's user or root.
+    ///
+    /// The copy is built under a private staging name in the destination
+    /// directory, switched to a rollback journal (the result is checked),
+    /// checked with `PRAGMA quick_check` and synced through the handle held
+    /// since the staging file was created. It is then published with a hard
+    /// link, which never replaces an existing file, the staging name is
+    /// removed and the directory is synced. Nothing appears at `dest` until
+    /// the copy is complete. A crash can leave a
+    /// `.stratum-snapshot-<pid>-<hex>.tmp` file in the directory, never a
+    /// partial file at `dest`.
+    ///
+    /// On failure nothing is left at `dest`, and only the staging file and
+    /// its SQLite sidecars, which this call created, are removed; files that
+    /// were already there, including sidecars of `dest`, are not touched.
     ///
     /// # Errors
     ///
-    /// [`SnapshotError::DestinationExists`], [`SnapshotError::NonUtf8Path`],
-    /// [`SnapshotError::Io`] or [`SnapshotError::Database`].
+    /// [`SnapshotError::ReadOnlyStore`] on a handle from
+    /// [`open_read_only`](Self::open_read_only), before anything is created;
+    /// [`SnapshotError::NonUtf8Path`] or [`SnapshotError::InvalidDestination`]
+    /// for a path refused above; [`SnapshotError::InsecureDirectory`] for a
+    /// directory that is not private; [`SnapshotError::DestinationExists`]
+    /// when anything (even an empty file or a dangling symlink) is at `dest`
+    /// before or at publication; [`SnapshotError::JournalMode`],
+    /// [`SnapshotError::Io`] or [`SnapshotError::Database`] otherwise.
     pub fn snapshot_into(&self, dest: impl AsRef<Path>) -> Result<(), SnapshotError> {
-        let dest = dest.as_ref();
-        let text = dest.to_str().ok_or(SnapshotError::NonUtf8Path)?;
-        match OpenOptions::new().write(true).create_new(true).open(dest) {
-            Ok(file) => drop(file),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                return Err(SnapshotError::DestinationExists);
-            }
-            Err(error) => return Err(SnapshotError::Io(error)),
+        if self.access == Access::ReadOnly {
+            return Err(SnapshotError::ReadOnlyStore);
         }
-        let result = self.write_snapshot(dest, text);
-        if result.is_err() {
-            // Best effort: the file is ours and incomplete.
-            let _ = fs::remove_file(dest);
-            for suffix in ["-wal", "-shm", "-journal"] {
-                let mut side = dest.as_os_str().to_owned();
-                side.push(suffix);
-                let _ = fs::remove_file(PathBuf::from(side));
-            }
-        }
-        result
-    }
-
-    fn write_snapshot(&self, dest: &Path, text: &str) -> Result<(), SnapshotError> {
-        self.conn.execute("VACUUM INTO ?1", params![text])?;
-        let copy = Connection::open(dest)?;
-        let _mode: String =
-            copy.pragma_update_and_check(None, "journal_mode", "delete", |row| row.get(0))?;
-        copy.close()
-            .map_err(|(_, error)| DatabaseError::from(error))?;
-        let file = OpenOptions::new()
-            .read(true)
-            .open(dest)
-            .map_err(SnapshotError::Io)?;
-        file.sync_all().map_err(SnapshotError::Io)?;
-        Ok(())
+        snapshot::write(&self.conn, dest.as_ref())
     }
 }
 

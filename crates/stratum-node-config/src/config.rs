@@ -64,10 +64,16 @@ pub struct Config {
 }
 
 impl Config {
-    /// Builds the typed view from effective values in schema order. Fails
-    /// only if the values do not match the schema, which validation rules out.
+    /// Builds the typed view from effective values in schema order, one per
+    /// schema field. Fails only if a value does not match its field, which
+    /// validation rules out.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `values` does not hold exactly one value per schema field,
+    /// which is a bug in the caller.
     pub(crate) fn from_values(values: &[Value]) -> Result<Self, ValidationError> {
-        let v = Lookup(values);
+        let v = Lookup::new(values).expect("expected one value per schema field");
         let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
         let listen = v.str("listen.address")?;
         Ok(Self {
@@ -143,17 +149,23 @@ impl Config {
 struct Lookup<'v>(&'v [Value]);
 
 impl<'v> Lookup<'v> {
+    /// Wraps `values`, or returns `None` unless it holds exactly one value
+    /// per schema field.
+    fn new(values: &'v [Value]) -> Option<Self> {
+        (values.len() == schema().table().len()).then_some(Self(values))
+    }
+
+    /// Looks up `path`. Only an unknown path fails: [`Lookup::new`] checked
+    /// that every schema field has a value.
     fn get(&self, path: &'static str) -> Result<&'v Value, ValidationError> {
-        schema()
-            .index_of(path)
-            .and_then(|i| self.0.get(i))
-            .ok_or_else(|| {
-                ValidationError::at(
-                    ValidationErrorKind::UnknownKey,
-                    path,
-                    "field is not in the schema",
-                )
-            })
+        let index = schema().index_of(path).ok_or_else(|| {
+            ValidationError::at(
+                ValidationErrorKind::UnknownKey,
+                path,
+                "field is not in the schema",
+            )
+        })?;
+        Ok(&self.0[index])
     }
 
     fn mismatch(path: &'static str, expected: &str) -> ValidationError {
@@ -182,10 +194,96 @@ impl<'v> Lookup<'v> {
             .ok_or_else(|| Self::mismatch(path, "a boolean"))
     }
 
+    /// A non-integer is [`ValidationErrorKind::WrongType`]; an integer
+    /// outside `u32` is [`ValidationErrorKind::OutOfRange`].
     fn u32(&self, path: &'static str) -> Result<u32, ValidationError> {
-        self.get(path)?
+        let i = self
+            .get(path)?
             .as_integer()
-            .and_then(|i| u32::try_from(i).ok())
-            .ok_or_else(|| Self::mismatch(path, "an integer between 0 and 4294967295"))
+            .ok_or_else(|| Self::mismatch(path, "an integer"))?;
+        u32::try_from(i).map_err(|_| {
+            ValidationError::at(
+                ValidationErrorKind::OutOfRange,
+                path,
+                format!("must be between 0 and {}", u32::MAX),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::FieldDescriptor;
+
+    /// The effective values of the default configuration, in schema order.
+    fn defaults() -> Vec<Value> {
+        schema()
+            .fields()
+            .map(FieldDescriptor::default_value)
+            .collect()
+    }
+
+    fn with(path: &str, value: Value) -> Vec<Value> {
+        let mut values = defaults();
+        let i = schema().index_of(path).expect("path in schema");
+        values[i] = value;
+        values
+    }
+
+    #[test]
+    fn integer_outside_u32_is_out_of_range() {
+        for n in [-1, i64::from(u32::MAX) + 1] {
+            let values = with("limits.max_body_bytes", Value::Integer(n));
+            let e = Lookup::new(&values)
+                .expect("full value list")
+                .u32("limits.max_body_bytes")
+                .expect_err("out of range");
+            assert_eq!(e.kind(), ValidationErrorKind::OutOfRange, "{n}");
+            assert_eq!(e.message(), "must be between 0 and 4294967295", "{n}");
+        }
+        let values = with("limits.max_body_bytes", Value::Integer(4_294_967_295));
+        assert_eq!(
+            Lookup::new(&values)
+                .expect("full value list")
+                .u32("limits.max_body_bytes"),
+            Ok(u32::MAX),
+            "upper bound"
+        );
+    }
+
+    #[test]
+    fn non_integer_is_wrong_type() {
+        let values = with("limits.max_body_bytes", Value::from("many"));
+        let e = Lookup::new(&values)
+            .expect("full value list")
+            .u32("limits.max_body_bytes")
+            .expect_err("wrong type");
+        assert_eq!(e.kind(), ValidationErrorKind::WrongType, "kind");
+        assert_eq!(e.message(), "expected an integer", "message");
+    }
+
+    #[test]
+    fn unknown_path_is_unknown_key() {
+        let values = defaults();
+        let e = Lookup::new(&values)
+            .expect("full value list")
+            .get("limits.nope")
+            .expect_err("unknown");
+        assert_eq!(e.kind(), ValidationErrorKind::UnknownKey, "kind");
+    }
+
+    #[test]
+    #[should_panic(expected = "expected one value per schema field")]
+    fn short_value_list_is_a_bug_not_an_unknown_key() {
+        let mut values = defaults();
+        values.pop();
+        let _ = Config::from_values(&values);
+    }
+
+    #[test]
+    fn defaults_build_a_config() {
+        let config = Config::from_values(&defaults()).expect("defaults are valid");
+        assert_eq!(config.max_body_bytes(), 262_144, "default");
     }
 }

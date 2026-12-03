@@ -1,0 +1,178 @@
+//! The JSON error shape and the HTTP status of each error code.
+
+use std::borrow::Cow;
+
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+use stratum_store::StoredResponse;
+
+/// An error response: `{"error":{"code","message"[,"errors"]}}`.
+///
+/// Messages are fixed strings or built from typed errors whose `Display`
+/// carries no request content and no secret.
+#[derive(Debug, Clone)]
+pub(crate) struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: Cow<'static, str>,
+    errors: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct Envelope<'a> {
+    error: Inner<'a>,
+}
+
+#[derive(Serialize)]
+struct Inner<'a> {
+    code: &'a str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    errors: Option<&'a serde_json::Value>,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            errors: None,
+        }
+    }
+
+    pub(crate) fn bad_request(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+
+    pub(crate) fn unauthorized(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
+    pub(crate) fn forbidden(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "forbidden", message)
+    }
+
+    pub(crate) fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", "no such route")
+    }
+
+    pub(crate) fn conflict(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::CONFLICT, "conflict", message)
+    }
+
+    pub(crate) fn payload_too_large() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "request body is too large",
+        )
+    }
+
+    pub(crate) fn unsupported_media_type() -> Self {
+        Self::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "request body must be application/json",
+        )
+    }
+
+    pub(crate) fn invalid(errors: serde_json::Value) -> Self {
+        let mut err = Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid",
+            "configuration is invalid",
+        );
+        err.errors = Some(errors);
+        err
+    }
+
+    pub(crate) fn too_many_challenges() -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_challenges",
+            "too many outstanding challenges",
+        )
+    }
+
+    pub(crate) fn backup_refused() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "backup_refused",
+            "no backup recipient is configured",
+        )
+    }
+
+    /// An internal failure. The cause is logged, not returned.
+    pub(crate) fn internal(cause: &dyn std::fmt::Display) -> Self {
+        tracing::error!(error = %cause, "internal error");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        )
+    }
+
+    /// Returns the HTTP status.
+    pub(crate) fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// Returns the JSON body bytes.
+    pub(crate) fn body(&self) -> Vec<u8> {
+        let envelope = Envelope {
+            error: Inner {
+                code: self.code,
+                message: &self.message,
+                errors: self.errors.as_ref(),
+            },
+        };
+        serde_json::to_vec(&envelope).unwrap_or_else(|_| {
+            br#"{"error":{"code":"internal","message":"internal error"}}"#.to_vec()
+        })
+    }
+
+    /// Returns the error as a response to store for replay.
+    pub(crate) fn stored(&self) -> StoredResponse {
+        StoredResponse::new(self.status.as_u16(), self.body())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        json_bytes(self.status, self.body())
+    }
+}
+
+/// A response with a JSON body.
+pub(crate) fn json_bytes(status: StatusCode, body: Vec<u8>) -> Response {
+    let mut response = (status, body).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// Serialises `value` as a JSON response.
+pub(crate) fn json<T: Serialize>(status: StatusCode, value: &T) -> Response {
+    match serde_json::to_vec(value) {
+        Ok(body) => json_bytes(status, body),
+        Err(err) => ApiError::internal(&err).into_response(),
+    }
+}
+
+/// Serialises `value` as a response to store for replay.
+pub(crate) fn stored_json<T: Serialize>(status: StatusCode, value: &T) -> StoredResponse {
+    match serde_json::to_vec(value) {
+        Ok(body) => StoredResponse::new(status.as_u16(), body),
+        Err(err) => ApiError::internal(&err).stored(),
+    }
+}
+
+/// Turns a stored response back into an HTTP response, byte for byte.
+pub(crate) fn from_stored(stored: StoredResponse) -> Response {
+    let status = StatusCode::from_u16(stored.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    json_bytes(status, stored.into_body())
+}

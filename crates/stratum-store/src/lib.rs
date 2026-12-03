@@ -33,7 +33,8 @@
 //!
 //! 1. the replay check: a seen event ID returns [`Outcome::Replayed`] with
 //!    the stored response and executes nothing; a seen operation ID does the
-//!    same when signer and body digest match, and is
+//!    same when signer, body digest and action all match (and records the
+//!    retry's event ID against the same response), and is
 //!    [`OperationConflictError`] otherwise;
 //! 2. its own checks;
 //! 3. its writes, its audit record and the stored response.
@@ -73,12 +74,25 @@
 //! The chain records what the controller reported; it does not prove the
 //! controller told the truth.
 //!
+//! [`Store::verify_audit`] also checks the chain's rules: sequence 0 is the
+//! genesis record and no other record is, action names are well-formed, and
+//! once a node DID appears every later record carries the same one. The
+//! action names in [`action`] are reserved for the store's own operations.
+//!
+//! # Files
+//!
+//! The database, its sidecars and every snapshot are owner-only (`0600`)
+//! regardless of umask, and opening refuses a file that grants group or
+//! other access. The directories holding them should be private as well;
+//! [`Store::snapshot_into`] refuses a destination directory that is not.
+//!
 //! # Snapshots
 //!
 //! [`Store::snapshot_into`] writes the whole store with `VACUUM INTO`, which
 //! is a consistent point-in-time copy and the entire backup boundary, since
-//! config and bindings live here. [`Store::open_read_only`] opens a snapshot
-//! for verification.
+//! config and bindings live here. The copy is built under a private staging
+//! name and published with a no-replace link only once complete and synced.
+//! [`Store::open_read_only`] opens a snapshot for verification.
 //!
 //! # Example
 //!
@@ -133,6 +147,7 @@ mod db;
 mod error;
 mod mutation;
 mod schema;
+mod snapshot;
 mod store;
 
 pub use audit::{

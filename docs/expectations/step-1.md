@@ -68,6 +68,7 @@ All bodies are JSON. Errors use `{"error": {"code": "...", "message": "..."}}`; 
 | `GET /healthz` | none | Liveness. |
 | `GET /readyz` | none | E1.13. |
 | `GET /setup` | none | Setup page rendered from the schema. |
+| `GET /setup/setup.js`, `GET /setup/setup.css` | none | The setup page's script and style, served same-origin so the fixed content security policy needs no nonce and the page carries no inline script or style. |
 | `GET /api/v1/config/schema` | none | Field table. |
 | `POST /api/v1/config/preview` | none before binding; administrator after | `{base_revision, changes: [{path, value}]}` → E1.3. Pure. |
 | `POST /api/v1/bootstrap/challenge` | none; 409 once bound | `{did, base_revision, changes}` → `{challenge_id, claim_body, url, method, expires_at}`. Validates the initial config first. |
@@ -102,6 +103,13 @@ All bodies are JSON. Errors use `{"error": {"code": "...", "message": "..."}}`; 
 | Refused requests are not stored for replay | They change nothing and are refused again. |
 | `Host` accepts any `127.0.0.0/8` literal, not only `127.0.0.1` | The schema allows any loopback listen address; a node on `127.0.0.2` would otherwise be unreachable. |
 | `stratum-signer` arrives in Step 1, not Step 3 | Bootstrap binds a node DID and backups are signed, so the key must exist from first boot. |
+| Two more unauthenticated routes, `/setup/setup.js` and `/setup/setup.css` | Keeps the content security policy fixed with no nonce and no inline script. |
+| `/readyz` gains `restored` | ADR D08 needs a restored node to say so; deriving it from the audit log needs no new stored state. |
+| `storage.state_dir` has no effect in Step 1; `--state-dir` is authoritative | The state directory must be known before the store holding the configuration can be opened. Step 2 either drops the field or checks it against the running directory at start. |
+| A restored snapshot's tail must equal the manifest checkpoint; `verify-restore` checks the chain extends it | The backup is exactly that state; a running restored node then appends. |
+| The state directory itself must be a real directory owned by the running user and closed to group and other writers; a symbolic link there refuses the start. Symbolic links in its parent path are followed | Round 2 review: key and database files were reachable through a path another local user could swap. The administrator owns the path that leads to the state directory. |
+| The database, its sidecar files and snapshot directories must be closed to group and others, or the store refuses to open | Round 2 review: the audit log and replay table were world-readable under the usual umask. |
+| An operation ID belongs to one action; reusing it for a different outcome is a 409 | Round 2 review: a replay matched on the ID alone. A backup refused for lack of a recipient and retried with the same explicit ID after one is configured therefore conflicts; `stratum` mints a fresh ID unless the operator passes one. |
 
 ## Wire shapes (`/api/v1`)
 
@@ -110,7 +118,7 @@ Field names are exact. DIDs are `did:nostr:<64 hex>`, digests and IDs are lowerc
 | Route | Request body | 200 response body |
 |---|---|---|
 | `GET /healthz` | — | `{"status":"ok"}` |
-| `GET /readyz` | — | `{"status":"ready"\|"unconfigured"\|"degraded","version":str,"image_digests":{..}\|null,"head_revision":int,"active_revision":int,"public_config_hash":hex\|null,"node_did":did,"api_version":1}` |
+| `GET /readyz` | — | `{"status":"ready"\|"unconfigured"\|"degraded","version":str,"image_digests":{..}\|null,"head_revision":int,"active_revision":int,"public_config_hash":hex\|null,"node_did":did,"api_version":1,"restored":bool}` |
 | `GET /api/v1/config/schema` | — | the schema as serialised by `stratum-node-config` |
 | `POST /api/v1/config/preview` | `{"base_revision":int,"changes":[{"path":str,"value":json}]}` | `{"base_revision":int,"text":str,"diff":str,"changes":[..],"strictest_apply_class":str\|null,"errors":[..]}` (members as serialised by `stratum-node-config`) |
 | `POST /api/v1/bootstrap/challenge` | `{"did":did,"base_revision":int,"changes":[..]}` | `{"challenge_id":hex,"claim_body":str,"url":str,"method":"POST","expires_at":int}`; `claim_body` is the exact UTF-8 text to send back as the claim request body |
@@ -127,6 +135,11 @@ Rules both sides rely on:
 - The claim body's `config_sha256` is the SHA-256 of exactly the `text` that preview returns for the same base and changes.
 - Preview echoes the requested `base_revision`, and is accepted signed or unsigned before binding.
 - `/readyz` always carries `node_did` and `api_version`, including while `unconfigured`.
+- `/readyz` `restored` is true from a restore until the next applied configuration. It is derived from the audit log (a `node.restored` record later than the last `config.applied`), so it survives restarts.
+- An apply takes effect at once only when every field that differs from the running document is `live`; otherwise the response says `restart_required: true` and the head becomes active at the next start. The claim activates revision 1 at once.
+- Order on every mutating route: verify the signature, check the administrator, look up the stored response by event ID, preview against the request's own `base_revision`, then let the store decide staleness. A request that is both stale and invalid gets 422.
+- Challenge and claim after binding authenticate first (401 or 403) and answer 409 to the administrator.
+- The setup page never shows the current configuration: it is unauthenticated and the configuration route is not.
 - A repeated signed request is matched by event ID before any token, freshness or already-bound check, so a resend after a lost response returns the stored result.
 - The challenge response's `url` is exactly `http://<Host><claim path>`.
 - In a 422, `errors` sits inside the `error` object.

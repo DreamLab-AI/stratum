@@ -103,6 +103,12 @@ fn foreign_sqlite_file_is_refused() {
     raw(&fx.path)
         .execute("CREATE TABLE notes (body TEXT)", [])
         .expect("foreign table");
+    // Owner-only, so the refusal comes from the content, not the mode.
+    std::fs::set_permissions(
+        &fx.path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("chmod");
     let error = Store::open(&fx.path).expect_err("foreign file");
     assert_eq!(error, OpenError::NotStratumDatabase, "typed refusal");
 }

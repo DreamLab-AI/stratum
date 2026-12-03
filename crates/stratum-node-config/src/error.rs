@@ -98,13 +98,17 @@ pub struct ValidationErrors {
 }
 
 impl ValidationErrors {
-    /// Wraps a list the caller has checked is non-empty.
-    pub(crate) fn from_non_empty(errors: Vec<ValidationError>) -> Self {
-        debug_assert!(
-            !errors.is_empty(),
-            "validation error list must not be empty"
-        );
-        Self { errors }
+    /// A list holding exactly `error`.
+    pub(crate) fn one(error: ValidationError) -> Self {
+        Self {
+            errors: vec![error],
+        }
+    }
+
+    /// Wraps `errors`, or returns `None` when it is empty, so the list can
+    /// never be built empty.
+    pub(crate) fn from_vec(errors: Vec<ValidationError>) -> Option<Self> {
+        (!errors.is_empty()).then_some(Self { errors })
     }
 
     /// Returns the errors as a slice.

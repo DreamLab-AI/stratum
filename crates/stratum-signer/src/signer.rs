@@ -7,7 +7,7 @@ use stratum_node_core::{DidNostr, SignedEvent, UnixTime, UnsignedEvent};
 use zeroize::Zeroizing;
 
 use crate::backup::{self, ExportError, PqRecipient};
-use crate::keystore::{self, Created, KeyMaterial, KeystoreError};
+use crate::keystore::{self, Created, KeyMaterial, KeystoreError, StateDir};
 
 /// The NIP-78 application-specific data kind every signed purpose uses.
 pub const APP_DATA_KIND: u16 = 30_078;
@@ -57,21 +57,31 @@ impl NodeSigner {
     ///
     /// Use this only on a volume with no recorded node DID. When several
     /// processes or threads race on an empty directory, exactly one key is
-    /// written and every caller returns it.
+    /// written and every caller returns it. The returned key is durable on
+    /// disk, so its DID may be recorded. After an error, record nothing: a
+    /// key may have been written, and the next call adopts it.
     ///
     /// # Errors
     ///
-    /// Returns a [`KeystoreError`] when the directory cannot be used, the
-    /// existing file is a symlink, not a regular file, has a mode wider
-    /// than `0600` or cannot be parsed, or the random source fails.
+    /// Returns a `StateDir…` [`KeystoreError`] when `state_dir` is a symlink,
+    /// not a directory, owned by another user or writable by group or
+    /// others (nothing is created then); [`KeystoreError::Symlink`],
+    /// [`KeystoreError::NotRegularFile`], [`KeystoreError::WrongOwner`],
+    /// [`KeystoreError::InsecureMode`] or [`KeystoreError::Format`] when the
+    /// existing file is unusable; [`KeystoreError::UnexpectedMode`] or
+    /// [`KeystoreError::ReplacedDuringCreate`] when a new file could not be
+    /// installed safely; [`KeystoreError::Randomness`] when the random
+    /// source fails; and [`KeystoreError::Io`] for other filesystem
+    /// failures, including a missing directory.
     pub fn create_or_load(state_dir: &Path) -> Result<Self, KeystoreError> {
-        if let Some(material) = keystore::read(state_dir)? {
+        let state = StateDir::open(state_dir)?;
+        if let Some(material) = keystore::read(&state)? {
             return Ok(Self { material });
         }
         let material = KeyMaterial::generate()?;
-        match keystore::create_exclusive(state_dir, &material)? {
+        match keystore::create_exclusive(&state, &material)? {
             Created::Written => Ok(Self { material }),
-            Created::AlreadyExists => keystore::read(state_dir)?
+            Created::AlreadyExists => keystore::read(&state)?
                 .map(|material| Self { material })
                 .ok_or(KeystoreError::Missing),
         }
@@ -81,16 +91,17 @@ impl NodeSigner {
     /// `expected`.
     ///
     /// Use this whenever the node DID is already recorded. It never creates
-    /// or modifies a file.
+    /// or modifies a file; it does sync the file and directory it reads.
     ///
     /// # Errors
     ///
     /// Returns [`KeystoreError::Missing`] when there is no keystore,
     /// [`KeystoreError::KeyMismatch`] when it holds another key, and the
-    /// other [`KeystoreError`] variants as for
+    /// directory and file errors as for
     /// [`create_or_load`](Self::create_or_load).
     pub fn load_expecting(state_dir: &Path, expected: &DidNostr) -> Result<Self, KeystoreError> {
-        let material = keystore::read(state_dir)?.ok_or(KeystoreError::Missing)?;
+        let state = StateDir::open(state_dir)?;
+        let material = keystore::read(&state)?.ok_or(KeystoreError::Missing)?;
         let found = material.did();
         if found != *expected {
             return Err(KeystoreError::KeyMismatch {
@@ -164,8 +175,10 @@ impl NodeSigner {
     ///
     /// # Errors
     ///
-    /// Returns [`ExportError::NoRecipients`] for an empty list, in which
-    /// case nothing is encrypted, and [`ExportError::Encryption`] if `age`
+    /// Returns [`ExportError::NoRecipients`] for an empty list and
+    /// [`ExportError::TooManyRecipients`] for more than
+    /// [`MAX_BACKUP_RECIPIENTS`](crate::MAX_BACKUP_RECIPIENTS), in which
+    /// cases nothing is encrypted, and [`ExportError::Encryption`] if `age`
     /// fails.
     pub fn export_encrypted(&self, recipients: &[PqRecipient]) -> Result<Vec<u8>, ExportError> {
         backup::encrypt(&self.material.encode(), recipients)

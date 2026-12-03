@@ -11,7 +11,8 @@ use age::secrecy::ExposeSecret as _;
 use base64::Engine as _;
 use stratum_signer::{
     import_encrypted, ExportError, ImportError, KeystoreError, NodeSigner, ParseIdentityError,
-    ParseRecipientError, PqIdentity, PqRecipient, KEYSTORE_FILE_NAME,
+    ParseRecipientError, PqIdentity, PqRecipient, KEYSTORE_FILE_NAME, MAX_BACKUP_CIPHERTEXT_LEN,
+    MAX_BACKUP_RECIPIENTS,
 };
 
 /// The X25519 recipient from the `age` crate's own tests: a valid classical
@@ -338,4 +339,119 @@ impl RecipientForTests for PqIdentity {
             .parse()
             .expect("pq recipient round-trips through age")
     }
+}
+
+// Review round 2, finding B6: the archive size and its recipient count are
+// bounded before `age` parses anything.
+
+#[test]
+fn oversized_archive_is_refused_before_parsing() {
+    let identity = fresh_identity();
+    let mut archive = b"age-encryption.org/v1\n".to_vec();
+    archive.resize(MAX_BACKUP_CIPHERTEXT_LEN + 1, b'A');
+    assert_eq!(
+        import_encrypted(&archive, &identity).err(),
+        Some(ImportError::TooLarge {
+            len: MAX_BACKUP_CIPHERTEXT_LEN + 1,
+            max: MAX_BACKUP_CIPHERTEXT_LEN,
+        }),
+        "one byte over the limit"
+    );
+}
+
+/// Copies the first recipient stanza of `archive` `extra` more times into
+/// its header. The MAC no longer matches, which only matters if `age` ever
+/// sees the result.
+fn with_repeated_stanza(archive: &[u8], extra: usize) -> Vec<u8> {
+    let find = |needle: &[u8], from: usize| {
+        archive[from..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|at| at + from)
+    };
+    let start = find(b"\n-> ", 0).expect("a stanza");
+    let end = find(b"\n-> ", start + 1)
+        .into_iter()
+        .chain(find(b"\n--- ", start + 1))
+        .min()
+        .expect("stanza end");
+    let stanza = &archive[start..end];
+    let mut out = archive[..end].to_vec();
+    for _ in 0..extra {
+        out.extend_from_slice(stanza);
+    }
+    out.extend_from_slice(&archive[end..]);
+    out
+}
+
+#[test]
+fn too_many_recipient_stanzas_are_refused_before_parsing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = NodeSigner::create_or_load(dir.path()).expect("create");
+    let identity = fresh_identity();
+    let archive = signer
+        .export_encrypted(&[identity.recipient()])
+        .expect("export");
+    // One recipient plus up to one grease stanza; add enough copies to pass
+    // the limit whether or not `age` added grease.
+    let inflated = with_repeated_stanza(&archive, MAX_BACKUP_RECIPIENTS + 1);
+    assert!(
+        inflated.len() <= MAX_BACKUP_CIPHERTEXT_LEN,
+        "the size limit is not what refuses it: {} bytes",
+        inflated.len()
+    );
+    let err = import_encrypted(&inflated, &identity).expect_err("too many stanzas");
+    assert!(
+        matches!(
+            err,
+            ImportError::TooManyRecipients { count, max }
+                if count > max && max == MAX_BACKUP_RECIPIENTS + 1
+        ),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn export_refuses_more_than_the_recipient_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = NodeSigner::create_or_load(dir.path()).expect("create");
+    let recipient = fresh_identity().recipient();
+    let recipients = vec![recipient; MAX_BACKUP_RECIPIENTS + 1];
+    assert_eq!(
+        signer.export_encrypted(&recipients),
+        Err(ExportError::TooManyRecipients {
+            count: MAX_BACKUP_RECIPIENTS + 1,
+            max: MAX_BACKUP_RECIPIENTS,
+        }),
+        "one over the limit"
+    );
+}
+
+#[test]
+fn archive_at_the_recipient_limit_fits_and_imports() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = NodeSigner::create_or_load(dir.path()).expect("create");
+    let identities: Vec<PqIdentity> = (0..MAX_BACKUP_RECIPIENTS)
+        .map(|_| fresh_identity())
+        .collect();
+    let recipients: Vec<PqRecipient> = identities.iter().map(PqIdentity::recipient).collect();
+    let one = signer
+        .export_encrypted(&recipients[..1])
+        .expect("export to one");
+    let full = signer
+        .export_encrypted(&recipients)
+        .expect("export to the limit");
+    assert!(
+        full.len() <= MAX_BACKUP_CIPHERTEXT_LEN,
+        "{} recipients make {} bytes, over the limit {MAX_BACKUP_CIPHERTEXT_LEN}",
+        MAX_BACKUP_RECIPIENTS,
+        full.len()
+    );
+    // Grease stanzas are at most a few hundred bytes, so this bounds the
+    // size of one post-quantum stanza against the 2 KiB allowance.
+    let per_stanza = (full.len().saturating_sub(one.len())) / (MAX_BACKUP_RECIPIENTS - 1);
+    assert!(per_stanza < 2048, "one stanza is about {per_stanza} bytes");
+    let last = identities.last().expect("identities");
+    let staged = import_encrypted(&full, last).expect("the last recipient decrypts");
+    assert_eq!(staged.node_did(), signer.node_did(), "same key");
 }

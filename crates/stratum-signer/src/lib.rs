@@ -7,8 +7,9 @@
 //! the constructors take a path, never the signing calls. It has no HTTP,
 //! async runtime or database.
 //!
-//! **Platform:** Unix only. File modes, `link(2)` and directory sync are
-//! used directly; the target is Linux.
+//! **Platform:** Unix only. Descriptor-relative calls (`openat`, `linkat`,
+//! `fstat`), file modes and directory sync are used directly, through the
+//! safe `rustix` API; the target is Linux.
 //!
 //! # Custody
 //!
@@ -22,12 +23,38 @@
 //!
 //! The header names the format version ([`KEYSTORE_FORMAT_VERSION`]) and the
 //! key suite ([`KEY_SUITE`]); a newer version is refused, not guessed at.
-//! The file is created exclusively and atomically: written to a uniquely
-//! named temporary opened with `create_new` and mode `0600` (set at
-//! creation, never by a later `chmod`), synced, hard-linked to the final name
-//! (which fails if it exists), and the directory synced. Loading refuses a
-//! symlink, a non-regular file and any mode wider than `0600`. Key bytes come
-//! from the operating system via `getrandom`.
+//! Key bytes come from the operating system via `getrandom`.
+//!
+//! **The state directory is checked first.** Every constructor opens it once
+//! (final component with `O_NOFOLLOW`, after dropping any trailing slash),
+//! requires a real directory owned by the process's effective user with no
+//! group or other write permission, and then works only relative to that
+//! open handle. A directory that fails gets a typed error
+//! ([`KeystoreError::StateDirSymlink`], [`KeystoreError::StateDirNotDirectory`],
+//! [`KeystoreError::StateDirWrongOwner`], [`KeystoreError::StateDirInsecureMode`])
+//! and nothing is created in it. The path leading to it is the caller's
+//! responsibility.
+//!
+//! **Creation is exclusive and atomic.** The key is written to a uniquely
+//! named temporary created with `O_CREAT | O_EXCL | O_NOFOLLOW`, whose mode
+//! is set to exactly `0600` on the descriptor (whatever the umask) and
+//! verified before any key byte is written. It is synced, linked to the
+//! final name with `linkat` through the directory handle (which fails if the
+//! name exists), checked to be the same inode, and the directory synced. A
+//! creator returns `Ok` only after that directory sync.
+//!
+//! **Loading** opens the file relative to the directory handle with
+//! `O_NOFOLLOW | O_NONBLOCK`, so it never follows a symlink or blocks on a
+//! FIFO, and checks type, owner and mode (at most `0600`) on the open
+//! descriptor. Before returning a key it syncs the file and the directory,
+//! so **a key a constructor returns is durable**: the caller may record and
+//! advertise its DID. If a creation fails after the link (for example the
+//! directory sync fails), the error tells the caller not to record the DID;
+//! the file left behind is complete, and the next start adopts it with
+//! [`NodeSigner::create_or_load`].
+//!
+//! The protection is against other users. Processes running as the same
+//! user, and root, can always reach the key.
 //!
 //! # Opening the keystore
 //!
@@ -42,7 +69,10 @@
 //!   creates anything.
 //! - [`import_encrypted`] then [`StagedKey::install_into`]: a restore.
 //!   Decrypts a backup into memory, then installs it with the same exclusive
-//!   creation; an existing keystore is never overwritten.
+//!   creation; an existing keystore is never overwritten. The archive is
+//!   refused before `age` parses it if it is longer than
+//!   [`MAX_BACKUP_CIPHERTEXT_LEN`] or names more than
+//!   [`MAX_BACKUP_RECIPIENTS`] recipients.
 //!
 //! # Purpose separation
 //!
@@ -103,7 +133,8 @@ mod signer;
 
 pub use backup::{
     import_encrypted, ExportError, ImportError, ParseIdentityError, ParseRecipientError,
-    PqIdentity, PqRecipient, StagedKey, PQ_IDENTITY_PREFIX, PQ_RECIPIENT_PREFIX,
+    PqIdentity, PqRecipient, StagedKey, MAX_BACKUP_CIPHERTEXT_LEN, MAX_BACKUP_RECIPIENTS,
+    PQ_IDENTITY_PREFIX, PQ_RECIPIENT_PREFIX,
 };
 pub use keystore::{
     KeystoreError, KeystoreFormatError, KEYSTORE_FILE_NAME, KEYSTORE_FORMAT_VERSION, KEY_SUITE,

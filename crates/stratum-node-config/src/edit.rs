@@ -1,5 +1,6 @@
 //! Change previews: comment-preserving edits, diffs and change lists.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use serde::ser::{Serialize, SerializeStruct, Serializer};
@@ -259,19 +260,43 @@ impl Serialize for Preview {
 /// bytes for the same input. Changes are applied in schema order, whatever
 /// order they are given in. Each edit replaces only the value: comments,
 /// blank lines, key order and the decoration around the value (including a
-/// trailing comment on the same line) are kept. Editing a list keeps the
-/// comments inside it: elements present before and after keep their own
-/// comments (the lines above them and a comment on their own line), a
-/// removed (or replaced) element's comments go with it, new elements follow
-/// the surrounding style, and comments on the `[` line or before the closing
-/// `]` stay with the list. A field absent from the base
-/// is appended to its table, and a missing table is appended to the
+/// trailing comment on the same line) are kept. A field absent from the
+/// base is appended to its table, and a missing table is appended to the
 /// document. A change that leaves the field's effective value unchanged
 /// (counting defaults) is dropped and does not touch the text.
 ///
 /// The base need not be valid, only parseable, so a preview can repair an
 /// invalid document. A change value of the wrong type for its field is
 /// written as given and then reported in [`Preview::errors`].
+///
+/// # Editing a list
+///
+/// A list is edited element by element, so the comments inside it stay with
+/// what they describe:
+///
+/// - **Ownership.** An element owns the comment lines directly above it
+///   (everything between the previous element's line and itself) and the
+///   comment ending its own line; when several elements share a line, that
+///   comment belongs to the last of them. The list itself owns a comment on
+///   the `[` line, the comment lines before the closing `]`, and everything
+///   outside the brackets. In an empty list every comment is the list's.
+/// - **Matching.** Old and new elements are matched by value, each new
+///   element taking the first old element with the same text that is not yet
+///   taken. Reordering therefore moves an element together with its
+///   comments, and of two equal elements the earlier keeps its comments.
+/// - **Survivors** keep their comments exactly once. A **removed** element's
+///   comments are removed with it; replacing an element is removing one and
+///   adding another. **New** elements own no comment and take the
+///   surrounding style: in a multiline list a line of their own at the
+///   existing indentation, in a single-line list the spacing of their
+///   position.
+/// - **The list's own comments** are always kept exactly once, including
+///   when the list is cleared or filled from empty. A comment line is never
+///   joined to another element's line: one that began a line still does.
+/// - An **unchanged** list is left byte-identical.
+/// - The trailing comma is kept; filling an empty multiline list adds one,
+///   and clearing a list removes it and writes `[]` when only whitespace
+///   would remain between the brackets.
 ///
 /// # Errors
 ///
@@ -407,136 +432,259 @@ fn set_value(
 
 /// Rewrites `array` in place to hold `list`, keeping its comments.
 ///
-/// Elements are matched by value with a sequence diff. Policy:
+/// The ownership model, which [`preview`] documents for callers:
 ///
-/// - an element present before and after keeps its own comments: the lines
-///   written above it and a comment on its own line after it;
-/// - a removed element takes its comments with it, and replacing an element
-///   counts as removing it and inserting another;
-/// - a new element takes the surrounding style: in a multiline array, a new
-///   line at the indentation of the existing elements; in a single-line array,
-///   one space after the comma; never a neighbour's comment;
-/// - the array's own decoration belongs to the array and is kept: the text
-///   around the brackets, a comment on the `[` line, any comment before the
-///   closing `]` and the trailing comma. Clearing the array collapses
-///   whitespace-only space inside the brackets to `[]` and drops the trailing
-///   comma, but keeps a comment.
-///
-/// `toml_edit` stores the text between two elements as the *next* element's
-/// prefix, so a comment on element `i`'s line sits in element `i + 1`'s
-/// prefix (or, after the last element, in the array's trailing text, or in
-/// the last element's suffix when there is no trailing comma). Each
-/// element's decoration is therefore re-split into a *head* (the lines above
-/// it, ending in its indentation) and a *tail* (the rest of its own line,
-/// up to and including the newline), and the prefixes are rebuilt from the
-/// new neighbours.
+/// - **Elements.** An element owns its *head*, every line between the end of
+///   the previous element's line (or the `[` line) and itself, which holds
+///   the comment lines written above it and its indentation; the text between
+///   its value and its comma; and its *tail*, the rest of its own line after
+///   the comma, which holds a comment on that line. When elements share a
+///   line, the comment ending it belongs to the last of them.
+/// - **The array.** The array owns the rest of the `[` line (a comment on
+///   it), everything after the last element's line up to `]` (comments
+///   before the closing bracket), and its decoration outside the brackets.
+///   In an empty array, the first line inside the brackets is the `[` line
+///   and the rest is the closing part.
+/// - **Matching.** Old and new elements are matched by value: each new
+///   element takes the first unmatched old element with the same string, so
+///   a reordered element moves with everything it owns. Unmatched old
+///   elements are removed with everything they own; unmatched new elements
+///   own nothing.
+/// - **Layout.** A head or closing part that began a line still begins one:
+///   a newline is inserted before it when the text before it no longer ends
+///   a line, so a comment is never joined to another element's line. In a
+///   multiline array a new element starts a line at the existing
+///   indentation and the line ends after it; in a single-line array it
+///   takes the spacing of its position. Whitespace that separates elements
+///   on one line belongs to the position, not the element, so an unchanged
+///   list is rebuilt byte for byte.
+/// - **Commas.** The trailing comma is kept as it was. Filling an empty
+///   multiline array adds one; clearing an array removes it, and clearing
+///   collapses the brackets to `[]` when nothing but whitespace is left.
 fn edit_array(array: &mut toml_edit::Array, list: &[String]) {
-    let old: Vec<toml_edit::Value> = array.iter().cloned().collect();
-    let old_keys: Vec<Option<&str>> = old.iter().map(toml_edit::Value::as_str).collect();
-    let new_keys: Vec<Option<&str>> = list.iter().map(|s| Some(s.as_str())).collect();
-    let mut source: Vec<Option<usize>> = vec![None; list.len()];
-    for op in similar::capture_diff_slices(similar::Algorithm::Myers, &old_keys, &new_keys) {
-        if let similar::DiffOp::Equal {
-            old_index,
-            new_index,
-            len,
-        } = op
-        {
-            for k in 0..len {
-                source[new_index + k] = Some(old_index + k);
+    let layout = ArrayLayout::parse(array);
+    let rendered = layout.render(list);
+    let decor = array.decor().clone();
+    *array = rendered;
+    *array.decor_mut() = decor;
+}
+
+/// A run of text that precedes an element's value or the closing `]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lead {
+    text: String,
+    /// The text began a line in the old array.
+    starts_line: bool,
+}
+
+/// An old element and the text it owns.
+#[derive(Debug, Clone)]
+struct Element {
+    value: toml_edit::Value,
+    head: Lead,
+    before_comma: String,
+    tail: String,
+}
+
+/// An array split into the text each element and the array itself own.
+#[derive(Debug, Clone)]
+struct ArrayLayout {
+    opening: String,
+    elements: Vec<Element>,
+    closing: Lead,
+    trailing_comma: bool,
+    multiline: bool,
+}
+
+impl ArrayLayout {
+    fn parse(array: &toml_edit::Array) -> Self {
+        let values: Vec<&toml_edit::Value> = array.iter().collect();
+        let n = values.len();
+        let trailing_comma = n > 0 && array.trailing_comma();
+        let mut opening = String::new();
+        let mut elements: Vec<Element> = Vec::with_capacity(n);
+        for (i, v) in values.iter().enumerate() {
+            let (line_end, rest) = split_first_line(raw(v.decor().prefix()));
+            match elements.last_mut() {
+                Some(previous) => line_end.clone_into(&mut previous.tail),
+                None => line_end.clone_into(&mut opening),
             }
-        }
-    }
-
-    let trailing = raw(Some(array.trailing())).to_owned();
-    let trailing_comma = array.trailing_comma();
-    let multiline =
-        old.iter().any(|v| raw(v.decor().prefix()).contains('\n')) || trailing.contains('\n');
-    let indent = element_indent(&old, &trailing);
-
-    // Split the old decoration into the `[` line, per-element heads, tails
-    // and suffixes, and what follows the last element's line.
-    let mut opening = String::new();
-    let mut heads = Vec::with_capacity(old.len());
-    let mut tails = vec![String::new(); old.len()];
-    let mut suffixes: Vec<String> = old
-        .iter()
-        .map(|v| raw(v.decor().suffix()).to_owned())
-        .collect();
-    for (i, v) in old.iter().enumerate() {
-        let (line_end, head) = split_first_line(raw(v.decor().prefix()));
-        if i == 0 {
-            line_end.clone_into(&mut opening);
-        } else {
-            line_end.clone_into(&mut tails[i - 1]);
-        }
-        heads.push(head.to_owned());
-    }
-    let after_last = match (old.len().checked_sub(1), trailing_comma) {
-        (None, _) => {
-            let (line_end, rest) = split_first_line(&trailing);
-            line_end.clone_into(&mut opening);
-            rest.to_owned()
-        }
-        (Some(end), true) => {
-            let (line_end, rest) = split_first_line(&trailing);
-            line_end.clone_into(&mut tails[end]);
-            rest.to_owned()
-        }
-        (Some(end), false) => {
-            // Without a trailing comma, the text up to `]` is the last
-            // element's suffix.
-            let suffix = std::mem::take(&mut suffixes[end]);
-            let (line_end, rest) = split_first_line(&suffix);
-            line_end.clone_into(&mut tails[end]);
-            rest.to_owned()
-        }
-    };
-
-    array.clear();
-    let mut previous_tail = opening.clone();
-    for (j, s) in list.iter().enumerate() {
-        let position_head = if j == 0 { "" } else { " " };
-        let (mut element, head, tail) = if let Some(i) = source[j] {
-            let mut v = old[i].clone();
-            v.decor_mut().set_suffix(suffixes[i].as_str());
-            let head = if !multiline && is_blank(&heads[i]) {
-                position_head.to_owned()
+            let before_comma = if i + 1 < n || trailing_comma {
+                raw(v.decor().suffix()).to_owned()
             } else {
-                heads[i].clone()
+                String::new()
             };
-            (v, head, tails[i].clone())
-        } else {
-            let mut v = toml_edit::Value::from(s.as_str());
-            v.decor_mut().set_suffix("");
-            if multiline {
-                (v, indent.clone(), "\n".to_owned())
-            } else {
-                (v, position_head.to_owned(), String::new())
-            }
+            let mut value = (*v).clone();
+            value.decor_mut().clear();
+            elements.push(Element {
+                value,
+                head: Lead {
+                    text: rest.to_owned(),
+                    starts_line: !line_end.is_empty(),
+                },
+                before_comma,
+                tail: String::new(),
+            });
+        }
+        // The text after the last element's comma, or, without a trailing
+        // comma, after its value (stored as its suffix).
+        let last_gap = match values.last() {
+            Some(last) if !trailing_comma => raw(last.decor().suffix()),
+            _ => raw(Some(array.trailing())),
         };
-        element
-            .decor_mut()
-            .set_prefix(format!("{previous_tail}{head}"));
-        array.push_formatted(element);
-        previous_tail = tail;
+        let (line_end, rest) = split_first_line(last_gap);
+        match elements.last_mut() {
+            Some(last) => line_end.clone_into(&mut last.tail),
+            None => line_end.clone_into(&mut opening),
+        }
+        let closing = Lead {
+            text: rest.to_owned(),
+            starts_line: !line_end.is_empty(),
+        };
+        let multiline = opening.contains('\n')
+            || closing.text.contains('\n')
+            || elements.iter().any(|e| {
+                e.head.text.contains('\n') || e.before_comma.contains('\n') || e.tail.contains('\n')
+            });
+        Self {
+            opening,
+            elements,
+            closing,
+            trailing_comma,
+            multiline,
+        }
     }
 
-    if list.is_empty() {
-        array.set_trailing_comma(false);
-        let inside = format!("{opening}{after_last}");
-        array.set_trailing(if is_blank(&inside) {
-            String::new()
+    /// Builds the array for `list` (without the decoration outside the
+    /// brackets, which the caller keeps).
+    fn render(&self, list: &[String]) -> toml_edit::Array {
+        let mut unmatched: HashMap<&str, VecDeque<&Element>> = HashMap::new();
+        for e in &self.elements {
+            if let Some(s) = e.value.as_str() {
+                unmatched.entry(s).or_default().push_back(e);
+            }
+        }
+        let indent = self.indent();
+        let mut out = toml_edit::Array::new();
+        let mut pending = self.opening.clone();
+        let mut last_before_comma = String::new();
+        for (position, s) in list.iter().enumerate() {
+            let survivor = unmatched.get_mut(s.as_str()).and_then(VecDeque::pop_front);
+            let (mut value, head, before_comma, tail) = if let Some(e) = survivor {
+                (
+                    e.value.clone(),
+                    e.head.clone(),
+                    e.before_comma.as_str(),
+                    e.tail.as_str(),
+                )
+            } else {
+                let head = Lead {
+                    text: if self.multiline {
+                        indent.clone()
+                    } else {
+                        String::new()
+                    },
+                    starts_line: self.multiline,
+                };
+                let tail = if self.multiline { "\n" } else { "" };
+                (toml_edit::Value::from(s.as_str()), head, "", tail)
+            };
+            self.place_head(&mut pending, &head, position, &indent);
+            value.decor_mut().set_prefix(std::mem::take(&mut pending));
+            value.decor_mut().set_suffix(before_comma);
+            out.push_formatted(value);
+            before_comma.clone_into(&mut last_before_comma);
+            tail.clone_into(&mut pending);
+        }
+
+        place_after_line_break(&mut pending, &self.closing);
+        if list.is_empty() {
+            if !self.elements.is_empty() && is_blank(&pending) {
+                pending.clear();
+            }
+            out.set_trailing(pending);
+            out.set_trailing_comma(false);
+            return out;
+        }
+        let trailing_comma = if self.elements.is_empty() {
+            self.multiline
         } else {
-            inside
-        });
-    } else if trailing_comma {
-        array.set_trailing(format!("{previous_tail}{after_last}"));
-    } else if let Some(last) = array.iter_mut().last() {
-        let own = raw(last.decor().suffix()).to_owned();
-        last.decor_mut()
-            .set_suffix(format!("{own}{previous_tail}{after_last}"));
+            self.trailing_comma
+        };
+        if trailing_comma {
+            out.set_trailing(pending);
+        } else if let Some(last) = out.iter_mut().last() {
+            last.decor_mut()
+                .set_suffix(format!("{last_before_comma}{pending}"));
+        }
+        out.set_trailing_comma(trailing_comma);
+        out
     }
+
+    /// Appends an element's head to `pending`, the text since the previous
+    /// comma (or the `[`), applying the layout rules.
+    fn place_head(&self, pending: &mut String, head: &Lead, position: usize, indent: &str) {
+        let spacing_only = !head.text.contains('\n') && is_blank(&head.text);
+        if !spacing_only {
+            place_after_line_break(pending, head);
+        } else if pending.ends_with('\n') {
+            pending.push_str(if head.starts_line { &head.text } else { indent });
+        } else if head.starts_line {
+            pending.push('\n');
+            pending.push_str(&head.text);
+        } else {
+            pending.push_str(self.spacing(position));
+        }
+    }
+
+    /// The whitespace before the value at `position` on a shared line: the
+    /// old array's spacing at that position, else the spacing of its last
+    /// position after the first, else none for the first and one space for
+    /// the rest.
+    fn spacing(&self, position: usize) -> &str {
+        fn same_line(e: &Element) -> Option<&str> {
+            (!e.head.starts_line).then_some(e.head.text.as_str())
+        }
+        if let Some(s) = self.elements.get(position).and_then(same_line) {
+            return s;
+        }
+        if position == 0 {
+            return "";
+        }
+        self.elements
+            .iter()
+            .skip(1)
+            .rev()
+            .find_map(same_line)
+            .unwrap_or(" ")
+    }
+
+    /// The indentation for a new element in a multiline array: that of the
+    /// first old element that begins a line, else that of a comment before
+    /// `]`, else four spaces.
+    fn indent(&self) -> String {
+        let after_newline = |s: &str| s.rfind('\n').map_or(s, |i| &s[i + 1..]).to_owned();
+        if let Some(e) = self.elements.iter().find(|e| e.head.starts_line) {
+            return after_newline(&e.head.text);
+        }
+        let first_line = self.closing.text.split('\n').next().unwrap_or_default();
+        if self.closing.starts_line && !is_blank(first_line) {
+            return first_line
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+        }
+        "    ".to_owned()
+    }
+}
+
+/// Appends `lead` to `pending`, first ending the current line if `lead`
+/// began a line in the old array and `pending` does not end one now.
+fn place_after_line_break(pending: &mut String, lead: &Lead) {
+    if lead.starts_line && !pending.ends_with('\n') {
+        pending.push('\n');
+    }
+    pending.push_str(&lead.text);
 }
 
 /// Splits `s` after its first newline: the end of the current line
@@ -558,23 +706,6 @@ fn is_blank(s: &str) -> bool {
     s.chars().all(char::is_whitespace)
 }
 
-/// The indentation of the existing elements of a multiline array: the text
-/// after the last newline of the first element prefix that has one, else the
-/// indentation of the first line inside the trailing space, else four spaces.
-fn element_indent(old: &[toml_edit::Value], trailing: &str) -> String {
-    let after_newline = |p: &str| p.rfind('\n').map(|i| p[i + 1..].to_owned());
-    old.iter()
-        .find_map(|v| after_newline(raw(v.decor().prefix())))
-        .or_else(|| {
-            trailing.split('\n').nth(1).map(|line| {
-                line.chars()
-                    .take_while(|c| *c == ' ' || *c == '\t')
-                    .collect()
-            })
-        })
-        .unwrap_or_else(|| "    ".to_owned())
-}
-
 fn unified_diff(old: &str, new: &str) -> String {
     if old == new {
         return String::new();
@@ -584,4 +715,116 @@ fn unified_diff(old: &str, new: &str) -> String {
         .context_radius(DIFF_CONTEXT_LINES)
         .header(DIFF_FILE_NAME, DIFF_FILE_NAME)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Parses `a = <array>` and returns the document.
+    fn doc_of(array: &str) -> DocumentMut {
+        format!("a = {array}\n").parse().expect("test input parses")
+    }
+
+    fn array_mut(doc: &mut DocumentMut) -> &mut toml_edit::Array {
+        doc["a"]
+            .as_value_mut()
+            .and_then(toml_edit::Value::as_array_mut)
+            .expect("an array")
+    }
+
+    fn strings(doc: &DocumentMut) -> Vec<String> {
+        doc["a"]
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|v| v.as_str().expect("a string").to_owned())
+            .collect()
+    }
+
+    /// Edits the array in `a = <array>` to `list` and returns the text.
+    fn edited(array: &str, list: &[String]) -> String {
+        let mut doc = doc_of(array);
+        edit_array(array_mut(&mut doc), list);
+        doc.to_string()
+    }
+
+    #[test]
+    fn unchanged_list_is_rebuilt_byte_for_byte() {
+        for array in [
+            "[ \"A\",\t\"B\" ]",
+            "[]",
+            "[ ]",
+            "[\n]",
+            "[ # opening\n # closing\n]",
+            "[\"A\", \"B\",\n# C head\n\"C\",\n]",
+            "[\n    # head\n    \"A\" , # tail\n\n    \"B\"\n    # closing\n] # outer",
+            "[\"A\" # before the comma\n, \"B\"]",
+        ] {
+            let doc = doc_of(array);
+            let list = strings(&doc);
+            assert_eq!(edited(array, &list), doc.to_string(), "{array:?}");
+        }
+    }
+
+    /// Gaps that can stand between tokens of an array, comments and blank
+    /// lines included.
+    fn gap() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just(String::new()),
+            Just(" ".to_owned()),
+            Just("\t".to_owned()),
+            Just("\n".to_owned()),
+            Just("\n\n  ".to_owned()),
+            (0u8..100).prop_map(|n| format!(" # c{n}\n")),
+            (0u8..100).prop_map(|n| format!("\n  # c{n}\n  ")),
+        ]
+    }
+
+    /// Arbitrary layouts: a gap before each value, between each value and its
+    /// comma, and before `]`, with an optional trailing comma.
+    fn any_array() -> impl Strategy<Value = String> {
+        (
+            proptest::collection::vec(((0u8..4), gap(), gap()), 0..6),
+            any::<bool>(),
+            gap(),
+        )
+            .prop_map(|(items, trailing_comma, closing)| {
+                let mut out = String::from("[");
+                let n = items.len();
+                for (i, (v, before, after)) in items.iter().enumerate() {
+                    out.push_str(before);
+                    out.push_str(&toml_edit::Value::from(format!("v{v}")).to_string());
+                    out.push_str(after);
+                    if i + 1 < n || trailing_comma {
+                        out.push(',');
+                    }
+                }
+                out.push_str(&closing);
+                out.push(']');
+                out
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+
+        #[test]
+        fn any_layout_rebuilds_unchanged_and_edits_to_valid_toml(
+            array in any_array(),
+            list in proptest::collection::vec((0u8..5).prop_map(|v| format!("v{v}")), 0..7),
+        ) {
+            let doc = doc_of(&array);
+            let same = strings(&doc);
+            prop_assert_eq!(edited(&array, &same), doc.to_string(), "identity");
+
+            let text = edited(&array, &list);
+            let reparsed: DocumentMut = text
+                .parse()
+                .map_err(|e| TestCaseError::fail(format!("{e}: {text:?}")))?;
+            prop_assert_eq!(strings(&reparsed), list, "values of {:?}", text);
+        }
+    }
 }
