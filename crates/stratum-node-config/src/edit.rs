@@ -261,9 +261,10 @@ impl Serialize for Preview {
 /// blank lines, key order and the decoration around the value (including a
 /// trailing comment on the same line) are kept. Editing a list keeps the
 /// comments inside it: elements present before and after keep their own
-/// comments and layout, a removed (or replaced) element's comments go with
-/// it, new elements follow the surrounding style, and a comment before the
-/// closing `]` stays with the list. A field absent from the base
+/// comments (the lines above them and a comment on their own line), a
+/// removed (or replaced) element's comments go with it, new elements follow
+/// the surrounding style, and comments on the `[` line or before the closing
+/// `]` stay with the list. A field absent from the base
 /// is appended to its table, and a missing table is appended to the
 /// document. A change that leaves the field's effective value unchanged
 /// (counting defaults) is dropped and does not touch the text.
@@ -408,18 +409,27 @@ fn set_value(
 ///
 /// Elements are matched by value with a sequence diff. Policy:
 ///
-/// - an element present before and after keeps its own decoration, which
-///   holds the comment lines written above it;
+/// - an element present before and after keeps its own comments: the lines
+///   written above it and a comment on its own line after it;
 /// - a removed element takes its comments with it, and replacing an element
 ///   counts as removing it and inserting another;
 /// - a new element takes the surrounding style: in a multiline array, a new
 ///   line at the indentation of the existing elements; in a single-line array,
 ///   one space after the comma; never a neighbour's comment;
 /// - the array's own decoration belongs to the array and is kept: the text
-///   around the brackets, any comment before the closing `]`, the trailing
-///   comma and, without a trailing comma, the whitespace after the last
-///   element. Clearing the array collapses whitespace-only space inside the
-///   brackets to `[]` and drops the trailing comma, but keeps a comment.
+///   around the brackets, a comment on the `[` line, any comment before the
+///   closing `]` and the trailing comma. Clearing the array collapses
+///   whitespace-only space inside the brackets to `[]` and drops the trailing
+///   comma, but keeps a comment.
+///
+/// `toml_edit` stores the text between two elements as the *next* element's
+/// prefix, so a comment on element `i`'s line sits in element `i + 1`'s
+/// prefix (or, after the last element, in the array's trailing text, or in
+/// the last element's suffix when there is no trailing comma). Each
+/// element's decoration is therefore re-split into a *head* (the lines above
+/// it, ending in its indentation) and a *tail* (the rest of its own line,
+/// up to and including the newline), and the prefixes are rebuilt from the
+/// new neighbours.
 fn edit_array(array: &mut toml_edit::Array, list: &[String]) {
     let old: Vec<toml_edit::Value> = array.iter().cloned().collect();
     let old_keys: Vec<Option<&str>> = old.iter().map(toml_edit::Value::as_str).collect();
@@ -438,51 +448,104 @@ fn edit_array(array: &mut toml_edit::Array, list: &[String]) {
         }
     }
 
-    let multiline = old.iter().any(|v| raw(v.decor().prefix()).contains('\n'))
-        || raw(Some(array.trailing())).contains('\n');
-    let indent = element_indent(&old, raw(Some(array.trailing())));
-    // Without a trailing comma, the text between the last element and `]`
-    // is stored as that element's suffix; it belongs to the array.
-    let closing = if array.trailing_comma() {
-        None
-    } else {
-        old.last()
-            .map(|v| raw(v.decor().suffix()).to_owned())
-            .filter(|s| !s.is_empty())
+    let trailing = raw(Some(array.trailing())).to_owned();
+    let trailing_comma = array.trailing_comma();
+    let multiline =
+        old.iter().any(|v| raw(v.decor().prefix()).contains('\n')) || trailing.contains('\n');
+    let indent = element_indent(&old, &trailing);
+
+    // Split the old decoration into the `[` line, per-element heads, tails
+    // and suffixes, and what follows the last element's line.
+    let mut opening = String::new();
+    let mut heads = Vec::with_capacity(old.len());
+    let mut tails = vec![String::new(); old.len()];
+    let mut suffixes: Vec<String> = old
+        .iter()
+        .map(|v| raw(v.decor().suffix()).to_owned())
+        .collect();
+    for (i, v) in old.iter().enumerate() {
+        let (line_end, head) = split_first_line(raw(v.decor().prefix()));
+        if i == 0 {
+            line_end.clone_into(&mut opening);
+        } else {
+            line_end.clone_into(&mut tails[i - 1]);
+        }
+        heads.push(head.to_owned());
+    }
+    let after_last = match (old.len().checked_sub(1), trailing_comma) {
+        (None, _) => {
+            let (line_end, rest) = split_first_line(&trailing);
+            line_end.clone_into(&mut opening);
+            rest.to_owned()
+        }
+        (Some(end), true) => {
+            let (line_end, rest) = split_first_line(&trailing);
+            line_end.clone_into(&mut tails[end]);
+            rest.to_owned()
+        }
+        (Some(end), false) => {
+            // Without a trailing comma, the text up to `]` is the last
+            // element's suffix.
+            let suffix = std::mem::take(&mut suffixes[end]);
+            let (line_end, rest) = split_first_line(&suffix);
+            line_end.clone_into(&mut tails[end]);
+            rest.to_owned()
+        }
     };
-    let last_old = old.len().checked_sub(1);
 
     array.clear();
+    let mut previous_tail = opening.clone();
     for (j, s) in list.iter().enumerate() {
-        let element = if let Some(i) = source[j] {
+        let position_head = if j == 0 { "" } else { " " };
+        let (mut element, head, tail) = if let Some(i) = source[j] {
             let mut v = old[i].clone();
-            if closing.is_some() && Some(i) == last_old {
-                v.decor_mut().set_suffix("");
-            }
-            if !multiline && is_blank(raw(v.decor().prefix())) {
-                v.decor_mut().set_prefix(if j == 0 { "" } else { " " });
-            }
-            v
+            v.decor_mut().set_suffix(suffixes[i].as_str());
+            let head = if !multiline && is_blank(&heads[i]) {
+                position_head.to_owned()
+            } else {
+                heads[i].clone()
+            };
+            (v, head, tails[i].clone())
         } else {
             let mut v = toml_edit::Value::from(s.as_str());
-            if multiline {
-                v.decor_mut().set_prefix(format!("\n{indent}"));
-            } else {
-                v.decor_mut().set_prefix(if j == 0 { "" } else { " " });
-            }
             v.decor_mut().set_suffix("");
-            v
+            if multiline {
+                (v, indent.clone(), "\n".to_owned())
+            } else {
+                (v, position_head.to_owned(), String::new())
+            }
         };
+        element
+            .decor_mut()
+            .set_prefix(format!("{previous_tail}{head}"));
         array.push_formatted(element);
+        previous_tail = tail;
     }
 
     if list.is_empty() {
         array.set_trailing_comma(false);
-        if is_blank(raw(Some(array.trailing()))) {
-            array.set_trailing("");
-        }
-    } else if let (Some(closing), Some(last)) = (closing, array.iter_mut().last()) {
-        last.decor_mut().set_suffix(closing);
+        let inside = format!("{opening}{after_last}");
+        array.set_trailing(if is_blank(&inside) {
+            String::new()
+        } else {
+            inside
+        });
+    } else if trailing_comma {
+        array.set_trailing(format!("{previous_tail}{after_last}"));
+    } else if let Some(last) = array.iter_mut().last() {
+        let own = raw(last.decor().suffix()).to_owned();
+        last.decor_mut()
+            .set_suffix(format!("{own}{previous_tail}{after_last}"));
+    }
+}
+
+/// Splits `s` after its first newline: the end of the current line
+/// (including the newline) and the rest. Without a newline the whole of `s`
+/// is the rest.
+fn split_first_line(s: &str) -> (&str, &str) {
+    match s.find('\n') {
+        Some(i) => s.split_at(i + 1),
+        None => ("", s),
     }
 }
 

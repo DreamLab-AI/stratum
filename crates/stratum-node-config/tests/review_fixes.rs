@@ -1,6 +1,7 @@
 //! Regression tests for the step-1 cross-vendor code review of this crate
-//! (Part 3 findings P3.1 to P3.3 and note N2; N3 is in `size_limit.rs`). Each test failed
-//! before its fix.
+//! (Part 3 findings P3.1 to P3.3 and note N2; N3 is in `size_limit.rs`).
+//! Most of these failed before their fix; the rest guard the new code paths
+//! against over-rejection or regression. The evidence report lists which.
 
 mod common;
 
@@ -254,6 +255,67 @@ fn p3_2_without_a_trailing_comma_the_closing_space_stays_at_the_end() {
         pq(2)
     );
     assert_eq!(text, want, "closing newline follows the new last element");
+}
+
+/// `comma` is `","` for a trailing comma after the last element, or `""`.
+fn same_line_base(comma: &str) -> String {
+    format!(
+        "schema_version = 1\n[backup]\nage_recipients = [\n    \"{}\", # primary\n    \"{}\"{comma} # offline\n]\n",
+        pq(0),
+        pq(1)
+    )
+}
+
+fn recipients_doc(inner: &str) -> String {
+    format!("schema_version = 1\n[backup]\nage_recipients = [{inner}]\n")
+}
+
+#[test]
+fn p3_2_same_line_comment_moves_with_its_element_on_removal() {
+    let text = edit_recipients(&same_line_base(","), &[pq(0)]);
+    let want = recipients_doc(&format!("\n    \"{}\", # primary\n", pq(0)));
+    assert_eq!(text, want, "second removed");
+    let text = edit_recipients(&same_line_base(","), &[pq(1)]);
+    let want = recipients_doc(&format!("\n    \"{}\", # offline\n", pq(1)));
+    assert_eq!(text, want, "first removed");
+}
+
+#[test]
+fn p3_2_same_line_comment_stays_put_on_insertion() {
+    let text = edit_recipients(&same_line_base(","), &[pq(0), pq(2), pq(1)]);
+    let want = recipients_doc(&format!(
+        "\n    \"{}\", # primary\n    \"{}\",\n    \"{}\", # offline\n",
+        pq(0),
+        pq(2),
+        pq(1)
+    ));
+    assert_eq!(text, want, "inserted between");
+}
+
+#[test]
+fn p3_2_same_line_comment_without_a_trailing_comma() {
+    let text = edit_recipients(&same_line_base(""), &[pq(0), pq(1), pq(2)]);
+    let want = recipients_doc(&format!(
+        "\n    \"{}\", # primary\n    \"{}\", # offline\n    \"{}\"\n",
+        pq(0),
+        pq(1),
+        pq(2)
+    ));
+    assert_eq!(text, want, "appended after the commented last element");
+    let text = edit_recipients(&same_line_base(""), &[pq(0)]);
+    let want = recipients_doc(&format!("\n    \"{}\" # primary\n", pq(0)));
+    assert_eq!(text, want, "commented last element removed");
+}
+
+#[test]
+fn p3_2_comment_on_the_opening_bracket_line_stays() {
+    let base = recipients_doc(&format!(" # keystore recipients\n    \"{}\",\n", pq(0)));
+    let text = edit_recipients(&base, &[pq(1)]);
+    let want = recipients_doc(&format!(" # keystore recipients\n    \"{}\",\n", pq(1)));
+    assert_eq!(
+        text, want,
+        "opening comment kept when its first element is replaced"
+    );
 }
 
 #[test]

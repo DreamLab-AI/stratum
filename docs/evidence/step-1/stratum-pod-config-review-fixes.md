@@ -1,4 +1,13 @@
-# stratum-pod-config: cross-vendor review fixes
+# stratum-pod-config (now stratum-node-config): cross-vendor review fixes
+
+> **Rename and commit.** The first round of these fixes was made in
+> `crates/stratum-pod-config`. The lead then committed it in `770c39d` and
+> renamed the crate to `crates/stratum-node-config`. A follow-up fix
+> (section 2a) was made after that, in the renamed crate. It is
+> **uncommitted** in the working tree: `src/edit.rs` and
+> `tests/review_fixes.rs`. The final gates below ran against
+> `-p stratum-node-config`. The earlier wording in this report keeps the
+> old name where it describes the first round.
 
 Scope: `crates/stratum-pod-config` only. The fixes answer
 `docs/reviews/step-1-code-review-core-config.md`, Part 3: findings P3.1 to
@@ -212,6 +221,60 @@ of `preview`:
 - `p3_2_without_a_trailing_comma_the_closing_space_stays_at_the_end`
 - `p3_2_single_line_arrays_stay_single_line`
 
+## 2a. P3.2 follow-up: comments on an element's own line
+
+**Gap found by review before sign-off.** In `toml_edit` 0.25.21, the text
+between two array elements is stored as the *next* element's prefix. A
+throwaway probe against the pinned version printed the decoration for
+`[\n    "R0", # primary\n    "R1", # offline\n]`:
+
+- R0: prefix `"\n    "`, suffix `""`;
+- R1: prefix `" # primary\n    "`, suffix `""`;
+- `trailing`: `" # offline\n"`.
+
+Without a trailing comma, the last line's comment is in the last element's
+suffix instead: `" # offline\n"`, with `trailing` empty.
+
+The first `edit_array` treated each prefix as belonging to its own element.
+On removal it therefore attached `# offline` to R0. On insertion it gave
+the new element R0's `# primary`.
+
+**Fix (uncommitted).** `edit_array` re-splits each element's decoration.
+The **tail** is the rest of the element's own line, up to and including
+the newline. It is taken from the first line of the next element's prefix,
+or, for the last element, from the first line of `trailing` (with a
+trailing comma) or of its suffix (without one). The **head** is what
+remains of its own prefix: the lines above it plus its indentation.
+
+The first line of element 0's prefix is the `[` line and belongs to the
+array. Whatever follows the last element's line also belongs to the array:
+a comment before `]` and the closing whitespace.
+
+Prefixes are rebuilt as the previous output element's tail (or the `[`
+line) followed by this element's head. New elements in a multiline array
+get the indentation as their head and `\n` as their tail. In a single-line
+array no newline exists, so tails are empty and behaviour is unchanged.
+
+The policy now reads: a surviving element keeps the lines above it **and a
+comment on its own line**, and a comment on the `[` line stays with the
+array. This is documented on `preview` and on `edit_array`.
+
+**New tests.** All four failed against the first implementation (`7
+passed; 4 failed` in `--test review_fixes p3_2`) and pass now:
+
+- `p3_2_same_line_comment_moves_with_its_element_on_removal`. This removes
+  the second element, then separately the first.
+- `p3_2_same_line_comment_stays_put_on_insertion`
+- `p3_2_same_line_comment_without_a_trailing_comma`. This appends after
+  the commented last element, then removes it.
+- `p3_2_comment_on_the_opening_bracket_line_stays`
+
+The seven earlier P3.2 tests pass unchanged under the new model.
+
+The module doc of `tests/review_fixes.rs` used to say every test failed
+before its fix. It was corrected to say that most did, and that the rest
+guard the new paths.
+
 ## 3. P3.3: canonical IPv6 origin
 
 **Implementation.** In `rules::canonical_origin`, the bracketed host must
@@ -317,19 +380,22 @@ No behaviour changed.
 | A `Syntax` error message no longer carries the parser's description after `: ` | behaviour |
 | `backup.age_recipients` accepts only structurally valid `age1pq1…` recipients, with new messages (section 1) | behaviour; contract change already recorded in `docs/expectations/step-1.md` |
 | `node.canonical_origin` refuses a non-canonical IPv6 literal with a new message | behaviour |
-| `preview` keeps comments inside an edited list (section 2) | behaviour |
+| `preview` keeps comments inside an edited list, including same-line and `[`-line comments (sections 2 and 2a) | behaviour |
 | Schema descriptions of `backup.age_recipients` and `node.canonical_origin` | text, also served by the schema endpoint |
 | Docs on `Change`, `Preview`, `preview`, `ConfigDocument::parse`, `Config::age_recipients` and the crate root | docs |
 | New dependency `bech32` (workspace `0.12`). `Cargo.lock` gains one line, under `stratum-pod-config` | manifest |
 
 No public signature exposes a `bech32`, `toml_edit` or `similar` type.
 
-## Gates (run from the workspace root, after the last edit)
+## Gates (run from the workspace root, after the last edit, renamed crate)
 
 | Gate | Result |
 |---|---|
-| `cargo fmt -p stratum-pod-config -- --check` | exit 0, no output |
-| `cargo clippy -p stratum-pod-config --all-targets -- -D warnings` | exit 0, no warnings |
-| `cargo test -p stratum-pod-config` | exit 0: unit 5, preview 20, properties 4, public_hash 7, review_fixes 20, schema 8, size_limit 4, validation 26, doctests 14; 0 failed |
-| `RUSTDOCFLAGS="-D warnings" cargo doc -p stratum-pod-config --no-deps` | exit 0, no warnings |
-| `cargo package -p stratum-pod-config --allow-dirty` | exit 0: 26 files packaged, and the verify build compiled. `tests/common/mod.rs` and `tests/data/age-pq-recipients.txt` are included |
+| `cargo fmt -p stratum-node-config -- --check` | exit 0, no output |
+| `cargo clippy -p stratum-node-config --all-targets -- -D warnings` | exit 0, no warnings |
+| `cargo test -p stratum-node-config` | exit 0: unit 5, preview 20, properties 4, public_hash 7, review_fixes 24, schema 8, size_limit 4, validation 26, doctests 14; 112 passed, 0 failed |
+| `RUSTDOCFLAGS="-D warnings" cargo doc -p stratum-node-config --no-deps` | exit 0, no warnings |
+| `cargo package -p stratum-node-config --allow-dirty` | exit 0: 26 files packaged, and the verify build compiled. `tests/common/mod.rs` and `tests/data/age-pq-recipients.txt` are included |
+
+The first round's gates passed under the old package name with the same
+commands. At that point review_fixes had 20 tests.
