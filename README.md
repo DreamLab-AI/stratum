@@ -5,12 +5,12 @@
 <p align="center">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-e8a86b?style=for-the-badge">
   <img alt="Stage: design" src="https://img.shields.io/badge/stage-design-f4d9a0?style=for-the-badge">
-  <img alt="Code: none yet" src="https://img.shields.io/badge/code-none%20yet-5b6fd6?style=for-the-badge">
+  <img alt="Code: early, two crates" src="https://img.shields.io/badge/code-early%20%C2%B7%202%20crates-5b6fd6?style=for-the-badge">
   <a href="LICENSE"><img alt="Licence: AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-3fb8a5?style=for-the-badge"></a>
 </p>
 
 <p align="center">
-  <img alt="Rust, planned" src="https://img.shields.io/badge/Rust-planned-b7410e?style=flat-square&logo=rust&logoColor=white">
+  <img alt="Rust 1.89 or later" src="https://img.shields.io/badge/Rust-1.89%2B-b7410e?style=flat-square&logo=rust&logoColor=white">
   <img alt="Solid pods with WAC" src="https://img.shields.io/badge/Solid-pods%20%2B%20WAC-7c4dff?style=flat-square&logo=solid&logoColor=white">
   <img alt="Identity: did:nostr" src="https://img.shields.io/badge/identity-did%3Anostr-8e44ad?style=flat-square">
   <img alt="Auth: NIP-98" src="https://img.shields.io/badge/auth-NIP--98-8e44ad?style=flat-square">
@@ -24,7 +24,19 @@
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release and contains no code yet.** This repository holds the design: scope, requirements, architecture decisions and domain model. Nothing here is installable, nothing has been deployed, and every statement below about what Stratum *does* describes what the design commits to building. Interfaces, crate names and the build order may all change before the first deployment.
+> **Stratum is a pre-release.** Nothing here is installable, nothing is published to crates.io and nothing has been deployed. The repository holds the design and the first two library crates of the node; no runnable service exists yet. Statements below about what Stratum *does* describe what the design commits to building. Interfaces, crate names and the build order may all change before the first deployment.
+
+## State of the repository
+
+| Area | Now |
+|---|---|
+| Design | Scope, requirements, decisions and domain model under [`docs/design/`](docs/design/). A working draft: the build corrects it as it goes. |
+| Step 1 contract | [`docs/expectations/step-1.md`](docs/expectations/step-1.md), with its [design review](docs/expectations/step-1-design-review.md) by a different model family. |
+| `stratum-pod-core` | Built. `did:nostr` identity, typed identifiers, signed-request verification and signing (NIP-98 profile, BIP-340 through `k256`, checked against the published vectors), bootstrap claim bodies. 89 tests pass. |
+| `stratum-pod-config` | Built. `stratum.toml` schema, validation, comment-preserving change preview, public-config hash. 84 tests pass. |
+| Review | An independent code review of both crates found no way round signature checking and eleven lesser defects. They are not yet fixed on `main`. |
+| CI | Format, lints, tests, docs, a build on Rust 1.89 and a dependency licence and source check all pass on `main`. |
+| Everything else | Not on `main`: the store, signer, controller, command-line tool and every later component in the table below. |
 
 ## What Stratum is
 
@@ -150,15 +162,15 @@ Each step ends with an acceptance run on the target host. Nothing is ticked beca
 - [ ] **Step 5 · Knowledge and full restore.** Obsidian sync, per-member VisionClaw isolation, forum-governed ontology changes and a full-stack restore test.
 - [ ] **Step 4a-live · Agentbox exchange.** Deferred until the Agentbox-side federation work lands. Blocks nothing above.
 
-## Planned crates
+## Crates
 
-Three crates are intended for [crates.io](https://crates.io/); none is published yet.
+Three crates are intended for [crates.io](https://crates.io/). None is published, and the names will change before first publication.
 
-| Crate | Purpose |
-|---|---|
-| `stratum-pod-core` | `did:nostr` types, typed identifiers, NIP-98 verification, capability-token claim types |
-| `stratum-pod-config`, `stratum-pod-cli` | Versioned `stratum.toml` schema and the `stratum` command-line tool |
-| `stratum-pod-sdk` | Typed client that applications use to reach a pod through the per-lease proxy |
+| Crate | Purpose | State |
+|---|---|---|
+| `stratum-pod-core` | `did:nostr` types, typed identifiers, signed-request verification, bootstrap claim types | In the repository, unpublished |
+| `stratum-pod-config` | Versioned `stratum.toml` schema, validation and change preview | In the repository, unpublished |
+| `stratum-pod-cli` | The `stratum` command-line tool | Not written |
 
 The remaining crates in the component table above are internal to the node.
 
