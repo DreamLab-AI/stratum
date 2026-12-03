@@ -40,7 +40,7 @@ Out of scope for Step 1: pods, the gate, tenants, invitations, workers, federati
 
 | ID | Expectation | Check |
 |---|---|---|
-| E1.1 | A fresh volume boots into `unconfigured` and serves on loopback only. A non-loopback bind address is refused at start-up. Requests with a non-loopback `Host`, a foreign `Origin` or a non-JSON body are refused. | Integration tests for the bind refusal and each header case. |
+| E1.1 | A fresh volume boots into `unconfigured` and serves on loopback only. A non-loopback bind address is refused at start-up unless `--bind-private-network` is given with `--listen` (for a container whose port is published on the host's loopback address only). Requests with a non-loopback `Host`, a foreign `Origin` or a non-JSON body are refused. | Integration tests for the bind refusal and each header case. |
 | E1.2 | Every config field has a type, default, description and apply class (`live`, `restart`, `redeploy`); the schema endpoint, setup page and CLI read the same table. | Unit test walks the schema. |
 | E1.3 | Preview returns a unified text diff of the TOML, a structured change list in schema order with secret references redacted (the text diff is faithful and shows the reference, which names a secret and is not one), each change's apply class, the strictest class overall, and every validation error. It writes no domain state and performs no filesystem, network or secret-resolution work. | Test: revision, file bytes and audit length are identical before and after; preview compiles without filesystem or network dependencies. |
 | E1.4 | Apply is guarded by `base_revision`: stale gives 409, invalid gives 422, and in both the head revision is unchanged. Two applies racing on the same base produce exactly one new revision. | Tests for each, including the race. |
@@ -103,6 +103,9 @@ All bodies are JSON. Errors use `{"error": {"code": "...", "message": "..."}}`; 
 | Refused requests are not stored for replay | They change nothing and are refused again. |
 | `Host` accepts any `127.0.0.0/8` literal, not only `127.0.0.1` | The schema allows any loopback listen address; a node on `127.0.0.2` would otherwise be unreachable. |
 | `stratum-signer` arrives in Step 1, not Step 3 | Bootstrap binds a node DID and backups are signed, so the key must exist from first boot. |
+| `backup.age_recipients` holds at most 32 recipients | Round 3 review: the signer refuses more, so a longer list validated and then failed every backup. |
+| `stratum setup` and `sign-challenge` take `--expect-node <did>`; without it the client trusts whatever answers on the loopback port | Round 3 review: Step 1 has no TLS, so a local process holding the port while the node is down could collect the bootstrap token. The node prints its DID at start so the operator can pin it. |
+| The setup page shows no current configuration and no absolute path | Round 3 review: it is unauthenticated, and it showed the node name and the state directory. |
 | `stratumd serve --bind-private-network` lets `--listen` take a non-loopback address | A daemon bound to loopback inside a container cannot be reached through a published port. The flag is the operator's statement that the network namespace is private and the port is published on the host's loopback address only. The `Host` and `Origin` rules are unchanged, and the configuration field stays loopback-only. |
 | Two more unauthenticated routes, `/setup/setup.js` and `/setup/setup.css` | Keeps the content security policy fixed with no nonce and no inline script. |
 | `/readyz` gains `restored` | ADR D08 needs a restored node to say so; deriving it from the audit log needs no new stored state. |
