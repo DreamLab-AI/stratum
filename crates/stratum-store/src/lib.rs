@@ -1,0 +1,153 @@
+//! The durable state of a Stratum node, in one SQLite file.
+//!
+//! This is an internal crate of the Stratum controller. It is a synchronous
+//! library with no clock, no network, no key material and no signature
+//! verification: the controller verifies signed requests with
+//! `stratum-pod-core` and passes the verified facts in as a [`Mutation`],
+//! and every time is a [`UnixTime`](stratum_pod_core::UnixTime) parameter.
+//! Config text is opaque: the caller validates it before storing it.
+//!
+//! # Tables
+//!
+//! | Table | Holds |
+//! |---|---|
+//! | `meta` | `schema_version` ([`DB_SCHEMA_VERSION`]) and `audit_encoding_version` ([`AUDIT_ENCODING_VERSION`]). The file header's `application_id` is [`APPLICATION_ID`]. |
+//! | `node_identity` | At most one row: the node DID, recorded once. |
+//! | `bootstrap_token` | At most one row: the SHA-256 of the single-use bootstrap token. Never the token. Deleted when a claim commits. |
+//! | `challenge` | Outstanding bootstrap challenges: the exact claim body bytes and the exact initial config text each commits to. |
+//! | `administrator` | At most one row: the bound administrator DID. The single-row constraint makes a second binding impossible. |
+//! | `config_revision` | Every config revision from 1, as exact TOML text with its SHA-256. The highest is the head; revision 0 means none. |
+//! | `config_state` | One row: the active-revision marker, set separately from the head. |
+//! | `request` | The replay table: each committed request's event ID and optional operation ID, mapped to the stored response status and body. Never pruned, including on restore. |
+//! | `audit` | The hash-chained audit log, one row per record. |
+//!
+//! # Transactions
+//!
+//! Every write is one `BEGIN IMMEDIATE` transaction, so concurrent writers
+//! from any number of handles or processes are serialised and each sees the
+//! last committed state; the second of two racing claims finds an
+//! administrator bound, and the second of two racing applies on one base
+//! finds its base stale. Each request-driven mutation ([`Store::claim`],
+//! [`Store::apply_config`], [`Store::record_operation`]) runs, inside its
+//! one transaction:
+//!
+//! 1. the replay check: a seen event ID returns [`Outcome::Replayed`] with
+//!    the stored response and executes nothing; a seen operation ID does the
+//!    same when signer and body digest match, and is
+//!    [`OperationConflictError`] otherwise;
+//! 2. its own checks;
+//! 3. its writes, its audit record and the stored response.
+//!
+//! A failure at any step, including the audit insert or the response insert,
+//! rolls everything back. A refused request is not recorded in the replay
+//! table: it changed nothing, and repeating it is refused again for the same
+//! reason or a stronger one.
+//!
+//! Other writes ([`Store::set_node_did_if_absent`],
+//! [`Store::install_bootstrap_token`], [`Store::set_active_revision`],
+//! [`Store::expire_all_challenges`], [`Store::append_audit`]) also append
+//! their audit record in the same transaction. Challenge creation and
+//! expired-challenge purging are not audited, because they are reachable
+//! without authentication.
+//!
+//! # Audit chain
+//!
+//! Each record is stored as the exact bytes that were hashed: compact JSON
+//! with the fields, in this order, `v` ([`AUDIT_ENCODING_VERSION`]), `seq`,
+//! `time`, `node` (the node DID or `null`), `actor` (`"system"`,
+//! `"operator"` or a `did:nostr`), `action` and `detail` (a string map with
+//! keys in byte order). Its hash is
+//! `SHA-256("stratum.audit.v1" ‖ prev_hash ‖ record_bytes)`, where
+//! `prev_hash` is the previous record's hash, or 32 zero bytes for the
+//! genesis record at sequence 0. Genesis is written when the file is created,
+//! before any node DID exists, so its `node` is `null` and its `time` is 0.
+//!
+//! [`Store::verify_audit`] recomputes every hash from the stored bytes and
+//! checks the links, the contiguous sequence and each record's own `seq`, so
+//! it detects an edited, removed, inserted or reordered record. It cannot
+//! detect records removed from the end, and the chain is unkeyed: anyone who
+//! can rewrite the whole file can build a fresh valid chain. Against that it
+//! protects only the prefix up to a [`Checkpoint`] held elsewhere (the signed
+//! backup manifest, or the value an operator keeps from
+//! `stratum audit checkpoint`), which [`Store::verify_audit_against`] checks.
+//! The chain records what the controller reported; it does not prove the
+//! controller told the truth.
+//!
+//! # Snapshots
+//!
+//! [`Store::snapshot_into`] writes the whole store with `VACUUM INTO`, which
+//! is a consistent point-in-time copy and the entire backup boundary, since
+//! config and bindings live here. [`Store::open_read_only`] opens a snapshot
+//! for verification.
+//!
+//! # Example
+//!
+//! ```
+//! use stratum_pod_core::{
+//!     ChallengeId, ClaimBody, ClaimFields, EventId, NostrSecretKey, Revision, Sha256Digest,
+//!     UnixTime,
+//! };
+//! use stratum_store::{Mutation, Outcome, StoredResponse, Store};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let dir = tempfile::tempdir()?;
+//! let mut store = Store::open(dir.path().join("stratum.db"))?;
+//! let now = UnixTime::from_secs(1_700_000_000);
+//! let node = NostrSecretKey::from_hex(&"06".repeat(32))?.public();
+//! let admin = NostrSecretKey::from_hex(&"07".repeat(32))?.public();
+//!
+//! store.set_node_did_if_absent(node, now)?;
+//! store.install_bootstrap_token(b"a-high-entropy-bootstrap-token", now)?;
+//!
+//! let config = "[node]\nname = \"pod\"\n";
+//! let body = ClaimBody::new(ClaimFields {
+//!     nonce: ChallengeId::from_bytes([9; 16]),
+//!     node,
+//!     claimant: admin,
+//!     expires_at: UnixTime::from_secs(1_700_000_300),
+//!     base_revision: Revision::new(0),
+//!     config_sha256: Sha256Digest::of(config.as_bytes()),
+//! });
+//! store.create_challenge(&body, config, now, 16)?;
+//!
+//! // The controller has verified the signed claim request.
+//! let mutation = Mutation::new(EventId::from_bytes([1; 32]), admin, now)
+//!     .with_request_sha256(body.sha256());
+//! let token = Some(&b"a-high-entropy-bootstrap-token"[..]);
+//! let first = store.claim(&mutation, &body, token, |receipt| {
+//!     StoredResponse::new(200, format!("{{\"revision\":{}}}", receipt.revision()).into_bytes())
+//! })?;
+//! assert!(matches!(first, Outcome::Fresh { .. }));
+//!
+//! // A repeat of the same request returns the stored response.
+//! let again = store.claim(&mutation, &body, None, |_| unreachable!())?;
+//! assert!(again.is_replayed());
+//! assert_eq!(again.response(), first.response());
+//! assert_eq!(store.config_text(Revision::new(1))?.as_deref(), Some(config));
+//! # Ok(())
+//! # }
+//! ```
+
+mod audit;
+mod db;
+mod error;
+mod mutation;
+mod schema;
+mod store;
+
+pub use audit::{
+    action, Actor, AppendAuditError, AuditDetail, AuditEntry, AuditError, AuditRecord, Checkpoint,
+    InvalidActionError, ParseCheckpointError, AUDIT_ACTION_MAX_LEN, AUDIT_ENCODING_VERSION,
+    AUDIT_HASH_DOMAIN,
+};
+pub use db::DatabaseError;
+pub use error::{
+    ActivateError, ApplyError, ChallengeError, ClaimError, OpenError, OperationError,
+    SnapshotError, TokenError,
+};
+pub use mutation::{Mutation, OperationConflictError, Outcome, StoredResponse};
+pub use schema::{APPLICATION_ID, BUSY_TIMEOUT, DB_SCHEMA_VERSION};
+pub use store::{
+    Administrator, AppliedRevision, Challenge, ClaimReceipt, NodeDidRecord, Store, TokenInstall,
+    MIN_BOOTSTRAP_TOKEN_LEN,
+};

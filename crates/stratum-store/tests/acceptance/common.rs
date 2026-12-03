@@ -1,0 +1,189 @@
+//! Shared fixtures: keys, claim bodies, prepared stores and state probes.
+
+use std::path::{Path, PathBuf};
+
+use stratum_pod_core::{
+    ChallengeId, ClaimBody, ClaimFields, DidNostr, EventId, NostrSecretKey, OperationId, Revision,
+    Sha256Digest, UnixTime,
+};
+use stratum_store::{ClaimReceipt, Mutation, Outcome, Store, StoredResponse};
+use tempfile::TempDir;
+
+pub(crate) const T0: u64 = 1_700_000_000;
+pub(crate) const TTL: u64 = 300;
+pub(crate) const TOKEN: &[u8] = b"bootstrap-token-0123456789abcdef";
+pub(crate) const CONFIG: &str = "# seed\n[node]\nname = \"pod\"\n";
+pub(crate) const MAX_CHALLENGES: usize = 16;
+
+pub(crate) fn now() -> UnixTime {
+    UnixTime::from_secs(T0)
+}
+
+pub(crate) fn at(offset: u64) -> UnixTime {
+    UnixTime::from_secs(T0 + offset)
+}
+
+pub(crate) fn did(byte: u8) -> DidNostr {
+    NostrSecretKey::from_hex(&format!("{byte:02x}").repeat(32))
+        .expect("fixed test key is valid")
+        .public()
+}
+
+pub(crate) fn node() -> DidNostr {
+    did(6)
+}
+
+pub(crate) fn admin() -> DidNostr {
+    did(7)
+}
+
+pub(crate) fn other() -> DidNostr {
+    did(8)
+}
+
+pub(crate) fn event(byte: u8) -> EventId {
+    EventId::from_bytes([byte; 32])
+}
+
+pub(crate) fn op(text: &str) -> OperationId {
+    text.parse().expect("fixed operation id is valid")
+}
+
+/// A temporary directory holding one store path.
+pub(crate) struct Fixture {
+    pub(crate) dir: TempDir,
+    pub(crate) path: PathBuf,
+}
+
+pub(crate) fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("stratum.db");
+    Fixture { dir, path }
+}
+
+/// A store with the node DID recorded and the bootstrap token installed.
+pub(crate) fn prepared(path: &Path) -> Store {
+    let mut store = Store::open(path).expect("open store");
+    store
+        .set_node_did_if_absent(node(), now())
+        .expect("record node did");
+    store
+        .install_bootstrap_token(TOKEN, now())
+        .expect("install token");
+    store
+}
+
+pub(crate) fn body_for(nonce: u8, claimant: DidNostr, config: &str) -> ClaimBody {
+    ClaimBody::new(ClaimFields {
+        nonce: ChallengeId::from_bytes([nonce; 16]),
+        node: node(),
+        claimant,
+        expires_at: at(TTL),
+        base_revision: Revision::new(0),
+        config_sha256: Sha256Digest::of(config.as_bytes()),
+    })
+}
+
+/// Issues a challenge for `claimant` and returns the claim body.
+pub(crate) fn issue(store: &mut Store, nonce: u8, claimant: DidNostr) -> ClaimBody {
+    let body = body_for(nonce, claimant, CONFIG);
+    store
+        .create_challenge(&body, CONFIG, now(), MAX_CHALLENGES)
+        .expect("create challenge");
+    body
+}
+
+pub(crate) fn claim_mutation(
+    event_byte: u8,
+    signer: DidNostr,
+    body: &ClaimBody,
+    time: UnixTime,
+) -> Mutation {
+    Mutation::new(event(event_byte), signer, time).with_request_sha256(body.sha256())
+}
+
+pub(crate) fn claim_response(receipt: &ClaimReceipt) -> StoredResponse {
+    StoredResponse::new(
+        200,
+        format!(
+            "{{\"administrator\":\"{}\",\"revision\":{}}}",
+            receipt.administrator(),
+            receipt.revision()
+        )
+        .into_bytes(),
+    )
+}
+
+/// A store whose administrator is bound by event 1, with revision 1.
+pub(crate) fn bound(path: &Path) -> (Store, StoredResponse) {
+    let mut store = prepared(path);
+    let body = issue(&mut store, 1, admin());
+    let outcome = store
+        .claim(
+            &claim_mutation(1, admin(), &body, now()),
+            &body,
+            Some(TOKEN),
+            claim_response,
+        )
+        .expect("claim");
+    let Outcome::Fresh { response, .. } = outcome else {
+        panic!("first claim must be fresh");
+    };
+    (store, response)
+}
+
+pub(crate) fn apply_mutation(
+    event_byte: u8,
+    signer: DidNostr,
+    operation: &str,
+    body: &[u8],
+) -> Mutation {
+    Mutation::new(event(event_byte), signer, at(10))
+        .with_operation_id(op(operation))
+        .with_request_sha256(Sha256Digest::of(body))
+}
+
+pub(crate) fn raw(path: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(path).expect("raw connection");
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .expect("busy timeout");
+    conn
+}
+
+pub(crate) fn audit_len(store: &Store) -> u64 {
+    store
+        .verify_audit()
+        .expect("audit chain verifies")
+        .sequence()
+        + 1
+}
+
+/// Everything a refused bootstrap or apply must leave untouched.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct State {
+    pub(crate) administrator: Option<DidNostr>,
+    pub(crate) head: Revision,
+    pub(crate) token: bool,
+    pub(crate) challenges: usize,
+    pub(crate) audit_len: u64,
+    pub(crate) replay_rows: i64,
+}
+
+pub(crate) fn state(store: &Store) -> State {
+    let replay_rows: i64 = raw(store.path())
+        .query_row("SELECT count(*) FROM request", [], |row| row.get(0))
+        .expect("count replay rows");
+    State {
+        administrator: store
+            .administrator()
+            .expect("read administrator")
+            .map(|a| a.did()),
+        head: store.head_revision().expect("read head"),
+        token: store.has_bootstrap_token().expect("read token"),
+        challenges: store
+            .outstanding_challenges(now())
+            .expect("count challenges"),
+        audit_len: audit_len(store),
+        replay_rows,
+    }
+}

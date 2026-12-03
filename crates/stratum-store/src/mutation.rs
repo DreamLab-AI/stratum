@@ -1,0 +1,307 @@
+//! The request context every mutating operation takes, the stored response
+//! and the replay table.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use stratum_pod_core::{DidNostr, EventId, OperationId, Sha256Digest, UnixTime, VerifiedRequest};
+
+use crate::db::{self, time_to_sql, DatabaseError};
+
+/// The verified facts about one mutating request.
+///
+/// The controller verifies the signed request with `stratum-pod-core` and
+/// builds a `Mutation` from the result. Every mutating store method takes
+/// one, checks the replay table first in the same transaction as the
+/// mutation, and records the response there on success, so the replay check
+/// cannot be skipped or separated from the write it guards.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_pod_core::{EventId, NostrSecretKey, OperationId, Sha256Digest, UnixTime};
+/// use stratum_store::Mutation;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let admin = NostrSecretKey::from_hex(&"07".repeat(32))?.public();
+/// let body = br#"{"node":"...","operation_id":"apply-1"}"#;
+/// let mutation = Mutation::new(EventId::from_bytes([1; 32]), admin, UnixTime::from_secs(1_700_000_000))
+///     .with_request_sha256(Sha256Digest::of(body))
+///     .with_operation_id("apply-1".parse::<OperationId>()?);
+/// assert_eq!(mutation.actor(), admin);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mutation {
+    event_id: EventId,
+    actor: DidNostr,
+    now: UnixTime,
+    request_sha256: Option<Sha256Digest>,
+    operation_id: Option<OperationId>,
+}
+
+impl Mutation {
+    /// Builds a context from a verified event ID, its signer and the current
+    /// time.
+    pub fn new(event_id: EventId, actor: DidNostr, now: UnixTime) -> Self {
+        Self {
+            event_id,
+            actor,
+            now,
+            request_sha256: None,
+            operation_id: None,
+        }
+    }
+
+    /// Builds a context from a request verified by
+    /// [`stratum_pod_core::verify_request`]: its event ID, signer and
+    /// payload digest.
+    pub fn from_verified(request: &VerifiedRequest, now: UnixTime) -> Self {
+        Self {
+            event_id: request.event_id(),
+            actor: request.signer(),
+            now,
+            request_sha256: request.payload(),
+            operation_id: None,
+        }
+    }
+
+    /// Sets the SHA-256 of the request body, which decides whether a reused
+    /// operation ID is a retry or a conflict.
+    #[must_use]
+    pub fn with_request_sha256(mut self, digest: Sha256Digest) -> Self {
+        self.request_sha256 = Some(digest);
+        self
+    }
+
+    /// Sets the operation ID carried in the request body.
+    #[must_use]
+    pub fn with_operation_id(mut self, operation_id: OperationId) -> Self {
+        self.operation_id = Some(operation_id);
+        self
+    }
+
+    /// Returns the verified event ID.
+    pub fn event_id(&self) -> EventId {
+        self.event_id
+    }
+
+    /// Returns the verified signer.
+    pub fn actor(&self) -> DidNostr {
+        self.actor
+    }
+
+    /// Returns the time the caller supplied.
+    pub fn now(&self) -> UnixTime {
+        self.now
+    }
+
+    /// Returns the SHA-256 of the request body, if set.
+    pub fn request_sha256(&self) -> Option<Sha256Digest> {
+        self.request_sha256
+    }
+
+    /// Returns the operation ID, if set.
+    pub fn operation_id(&self) -> Option<&OperationId> {
+        self.operation_id.as_ref()
+    }
+}
+
+/// The response the controller sent for a committed mutation, stored so a
+/// repeat of the same request returns it byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StoredResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+impl StoredResponse {
+    /// Wraps an HTTP status code and the exact response body bytes.
+    pub fn new(status: u16, body: Vec<u8>) -> Self {
+        Self { status, body }
+    }
+
+    /// Returns the HTTP status code.
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Returns the exact response body bytes.
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Consumes the response and returns the body bytes.
+    pub fn into_body(self) -> Vec<u8> {
+        self.body
+    }
+}
+
+/// The result of a mutating store method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome<T> {
+    /// The mutation executed and committed now.
+    Fresh {
+        /// What the mutation produced.
+        value: T,
+        /// The response that was stored with it.
+        response: StoredResponse,
+    },
+    /// The request was seen before. Nothing executed; this is the response
+    /// stored when it first committed.
+    Replayed(StoredResponse),
+}
+
+impl<T> Outcome<T> {
+    /// Returns the response to send, fresh or stored.
+    pub fn response(&self) -> &StoredResponse {
+        match self {
+            Self::Fresh { response, .. } | Self::Replayed(response) => response,
+        }
+    }
+
+    /// Consumes the outcome and returns the response to send.
+    pub fn into_response(self) -> StoredResponse {
+        match self {
+            Self::Fresh { response, .. } | Self::Replayed(response) => response,
+        }
+    }
+
+    /// Returns `true` when nothing executed because the request was seen
+    /// before.
+    pub fn is_replayed(&self) -> bool {
+        matches!(self, Self::Replayed(_))
+    }
+}
+
+/// An operation ID that was already used by a different request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("operation id already used by a different request")]
+pub struct OperationConflictError;
+
+pub(crate) enum ReplayCheck {
+    Fresh,
+    Replayed(StoredResponse),
+}
+
+pub(crate) enum ReplayCheckError {
+    Conflict,
+    Database(DatabaseError),
+}
+
+impl From<DatabaseError> for ReplayCheckError {
+    fn from(error: DatabaseError) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<rusqlite::Error> for ReplayCheckError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+/// A stored request found by its operation ID.
+struct PriorOperation {
+    actor: String,
+    digest: Option<Vec<u8>>,
+    status: i64,
+    body: Vec<u8>,
+}
+
+/// Looks the request up by event ID, then by operation ID.
+///
+/// A seen event ID returns its stored response. A seen operation ID returns
+/// the stored response when the signer and request digest match (a re-signed
+/// retry of the same body) and is a conflict otherwise.
+pub(crate) fn check(
+    conn: &Connection,
+    mutation: &Mutation,
+) -> Result<ReplayCheck, ReplayCheckError> {
+    if let Some(stored) = stored_response(conn, mutation.event_id)? {
+        return Ok(ReplayCheck::Replayed(stored));
+    }
+    let Some(operation_id) = &mutation.operation_id else {
+        return Ok(ReplayCheck::Fresh);
+    };
+    let row: Option<PriorOperation> = conn
+        .prepare_cached(
+            "SELECT actor, request_sha256, status, response FROM request WHERE operation_id = ?1",
+        )?
+        .query_row(params![operation_id.as_str()], |row| {
+            Ok(PriorOperation {
+                actor: row.get(0)?,
+                digest: row.get(1)?,
+                status: row.get(2)?,
+                body: row.get(3)?,
+            })
+        })
+        .optional()?;
+    let Some(PriorOperation {
+        actor,
+        digest,
+        status,
+        body,
+    }) = row
+    else {
+        return Ok(ReplayCheck::Fresh);
+    };
+    let same_actor = db::did_from_sql(&actor)? == mutation.actor;
+    let same_body = match (digest, mutation.request_sha256) {
+        (Some(stored), Some(presented)) => stored.as_slice() == presented.as_bytes().as_slice(),
+        _ => false,
+    };
+    if same_actor && same_body {
+        Ok(ReplayCheck::Replayed(StoredResponse::new(
+            status_from_sql(status)?,
+            body,
+        )))
+    } else {
+        Err(ReplayCheckError::Conflict)
+    }
+}
+
+/// Returns the stored response for an event ID, if it was seen.
+pub(crate) fn stored_response(
+    conn: &Connection,
+    event_id: EventId,
+) -> Result<Option<StoredResponse>, DatabaseError> {
+    let row: Option<(i64, Vec<u8>)> = conn
+        .prepare_cached("SELECT status, response FROM request WHERE event_id = ?1")?
+        .query_row(params![&event_id.as_bytes()[..]], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    row.map(|(status, body)| Ok(StoredResponse::new(status_from_sql(status)?, body)))
+        .transpose()
+}
+
+/// Records the response for a committed mutation in the caller's
+/// transaction.
+pub(crate) fn record(
+    conn: &Connection,
+    mutation: &Mutation,
+    action: &str,
+    response: &StoredResponse,
+) -> Result<(), DatabaseError> {
+    conn.prepare_cached(
+        "INSERT INTO request \
+         (event_id, operation_id, actor, request_sha256, action, status, response, recorded_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    .execute(params![
+        &mutation.event_id.as_bytes()[..],
+        mutation.operation_id.as_ref().map(OperationId::as_str),
+        mutation.actor.to_string(),
+        mutation.request_sha256.map(|d| d.as_bytes().to_vec()),
+        action,
+        i64::from(response.status),
+        response.body,
+        time_to_sql(mutation.now)?,
+    ])?;
+    Ok(())
+}
+
+fn status_from_sql(status: i64) -> Result<u16, DatabaseError> {
+    u16::try_from(status).map_err(|_| DatabaseError::corrupt("response status"))
+}

@@ -4,6 +4,10 @@ Source requirements: R01, R15 (bootstrap part) and R10 (minimal part) in [PRD](.
 
 Revision 2 (3 December 2026) incorporates a cross-vendor design review; the original findings and their dispositions are in [step-1-design-review.md](step-1-design-review.md).
 
+## Status of this contract
+
+This is a working draft that the build is distilling. Where two statements here disagree, or the code shows a statement cannot hold, the build lead resolves it by the trust boundary below and the simpler mechanism, changes the text, and logs it under [Contract changes](#contract-changes). Only choices that are irreversible or belong to the owner (licence, publication, anything on a host) go back to the owner.
+
 ## Trust boundary
 
 Step 1 defends against other local processes on the host, malicious web pages in the operator's browser, replayed or forged requests, crashes at any write boundary, and tampering with a backup in transit or at rest. It does not defend against root on the host (ADR D12). Memory dumps and swap are outside what the secret-handling checks can prove.
@@ -14,10 +18,10 @@ Step 1 defends against other local processes on the host, malicious web pages in
 |---|---|---|
 | `stratum-pod-core` | yes | `DidNostr`, typed identifiers, the signed-request profile verifier (NIP-98) and bootstrap claim types. No I/O, no clock: time, expected method, trusted URL, body bytes and policy are all parameters. |
 | `stratum-pod-config` | yes | Versioned `stratum.toml` schema with a documented default for every field, comment-preserving patcher, semantic validator, apply classes, change preview, public-config hash. No network, no filesystem, no secret resolution. |
-| `stratum-pod-cli` | yes | The `stratum` binary: `status`, `setup`, `sign-challenge`, `config`, `audit`, `backup`, `restore`, `verify-restore`. |
+| `stratum-pod-cli` | yes | The `stratum` binary, a client of the loopback API that holds the operator's key: `status`, `setup`, `sign-challenge`, `config`, `audit checkpoint`, `backup`. It depends only on the two published libraries, so it can be installed from crates.io on any machine. |
 | `stratum-store` | no | SQLite: config revisions (authoritative), administrator binding, challenges, replay and operation tables, hash-chained audit; `VACUUM INTO` snapshot. |
 | `stratum-signer` | no | Node key generation, custody and purpose-specific signing as an in-process library behind a narrow interface. It moves behind a socket in Step 3; arriving now is a deliberate change from the original build order. |
-| `stratum-controller` | no | Loopback HTTP API and setup page, readiness, bootstrap claim, config apply, backup. |
+| `stratum-controller` | no | The `stratum-node` binary. `serve`: loopback HTTP API and setup page, readiness, bootstrap claim, config apply, backup. Offline commands that touch the state volume directly and so need the store and the node key: `restore`, `verify-restore`, `audit verify`. |
 
 Out of scope for Step 1: pods, the gate, tenants, invitations, workers, federation, the public origin, capability tokens, administrator rotation. There is **no rebind path** in Step 1: a lost administrator key means restore or reinstall, and nothing may later reuse the bootstrap route as a recovery route.
 
@@ -51,7 +55,7 @@ Out of scope for Step 1: pods, the gate, tenants, invitations, workers, federati
 | E1.13 | `/readyz` returns 200 with `ready`, 200 with `unconfigured`, and 503 with `degraded`, plus version, image digests (or `null` when the environment supplies none), head and active config revisions, public-config hash and node DID. The public hash is SHA-256 over the version line `stratum.public-config.v1` followed by the canonical TOML of the effective config with defaults filled and secret-reference fields removed; the canonical form is defined in `stratum-pod-config`. | Field tests; a secret-reference change leaves the hash unchanged; a default-only change in a new schema version changes it. |
 | E1.14 | Editing, removing or reordering an audit record is detected, and truncation is detected against a checkpoint. | Tamper tests on a copied database. |
 | E1.15 | `stratum backup` produces the snapshot, the exported config, the `age`-encrypted keystore and a signed manifest of SHA-256 hashes with the audit tail hash taken from the snapshot itself. With no recipient configured it creates no backup artefacts and records the failure in the audit log. An interrupted run leaves no partial backup directory. | Both paths; a kill during staging; a search of the archive for plaintext key bytes. |
-| E1.16 | `stratum restore` validates in staging, rejects unknown file names, symlinks, a hash mismatch or a bad manifest signature, and leaves the destination untouched on failure. It expires every outstanding challenge and keeps the replay table. `verify-restore --expect-node-did` passes only if the restored key signs a fresh domain-separated challenge for that DID and the audit chain matches the manifest tail. | End-to-end test; one failing test per rejection; a wrong expected DID fails. |
+| E1.16 | `stratum-node restore` validates in staging, rejects unknown file names, symlinks, a hash mismatch or a bad manifest signature, and leaves the destination untouched on failure. It expires every outstanding challenge and keeps the replay table. `verify-restore --expect-node-did` passes only if the restored key signs a fresh domain-separated challenge for that DID and the audit chain matches the manifest tail. | End-to-end test; one failing test per rejection; a wrong expected DID fails. |
 | E1.17 | The three published crates declare `rust-version`, build docs with no warnings, document every public item, keep invariant-carrying fields private with validated constructors and matching `Deserialize`, mark public enums and error types `#[non_exhaustive]`, and expose no dependency-specific crypto, TOML or HTTP type in a public signature. Sibling dependencies use exact `=` pre-release versions. | `cargo doc` with `RUSTDOCFLAGS=-D warnings`, `cargo test --doc`, `cargo package` build of each crate outside the workspace, and a review of `cargo public-api`-style output. |
 | E1.18 | The HP image builds `stratum-pod-core`, `stratum-pod-config` and `stratum-pod-cli` from crates.io with a committed lock file; only the unpublished internal crates come from the repository. Setup is driven only through the setup page or `stratum`. | The deployment lock file names `registry+https://github.com/rust-lang/crates.io-index` with checksums for the three crates; the acceptance transcript contains no hand-edited `stratum.toml`. |
 
@@ -80,3 +84,15 @@ All bodies are JSON. Errors use `{"error": {"code": "...", "message": "..."}}`; 
 - Secrets have hand-written redacting `Debug`, are zeroised on drop, and do not implement `Clone` or `Serialize`.
 - Library errors are typed (`thiserror`), `Send + Sync + 'static`, lowercase messages. Applications use `anyhow`.
 - Every dependency is declared once in `[workspace.dependencies]`.
+
+## Contract changes
+
+| Change | Why |
+|---|---|
+| `payload` tag: "exactly one" became "at most one, mandatory with a body, refused without" | A request with no body has nothing to hash. |
+| Public-config hash covers a version line as well as the canonical TOML | A later format change must not collide with an old hash. |
+| Preview's text diff shows secret references; the structured change list redacts them | A reference names a secret and is not one; a diff that hides lines is not a diff. |
+| `backup.age_recipients` accepts post-quantum recipients only | ADR D14 said so; the field description did not. Found by the cross-vendor code review. |
+| Clock-skew window can be tightened by policy but never widened past 60 s | The profile fixes the window; a setter that widens it contradicts the profile. |
+| The CLI is a client only; `restore`, `verify-restore` and `audit verify` moved to `stratum-node` | A crate published to crates.io cannot depend on the unpublished store and signer, and those commands act on the state volume, not the API. |
+| `stratum-signer` arrives in Step 1, not Step 3 | Bootstrap binds a node DID and backups are signed, so the key must exist from first boot. |

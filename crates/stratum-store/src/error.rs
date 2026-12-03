@@ -1,0 +1,282 @@
+//! One error type per operation family. Each wraps [`DatabaseError`] for
+//! storage failures and adds the domain refusals the caller can act on.
+
+use stratum_pod_core::Revision;
+
+use crate::audit::InvalidActionError;
+use crate::db::DatabaseError;
+use crate::mutation::{OperationConflictError, ReplayCheckError};
+
+/// Implements `From<rusqlite::Error>` through [`DatabaseError`], so no
+/// SQLite message reaches a `Display` implementation.
+macro_rules! database_from {
+    ($($error:ty),* $(,)?) => {
+        $(
+            impl From<rusqlite::Error> for $error {
+                fn from(error: rusqlite::Error) -> Self {
+                    Self::Database(DatabaseError::from(error))
+                }
+            }
+        )*
+    };
+}
+
+/// Implements `From<ReplayCheckError>` for operation errors that carry an
+/// `OperationConflict` variant.
+macro_rules! replay_from {
+    ($($error:ty),* $(,)?) => {
+        $(
+            impl From<ReplayCheckError> for $error {
+                fn from(error: ReplayCheckError) -> Self {
+                    match error {
+                        ReplayCheckError::Conflict => Self::OperationConflict(OperationConflictError),
+                        ReplayCheckError::Database(error) => Self::Database(error),
+                    }
+                }
+            }
+        )*
+    };
+}
+
+/// The reasons [`Store::open`](crate::Store::open) and
+/// [`Store::open_read_only`](crate::Store::open_read_only) can fail.
+///
+/// On [`UnsupportedSchema`](Self::UnsupportedSchema) and
+/// [`NotStratumDatabase`](Self::NotStratumDatabase) the file is left exactly
+/// as it was.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum OpenError {
+    /// The file records a schema version this binary does not support,
+    /// usually because a newer binary wrote it.
+    #[error("database schema version {found} is not supported (this binary supports {supported})")]
+    UnsupportedSchema {
+        /// The version recorded in the file.
+        found: i64,
+        /// [`DB_SCHEMA_VERSION`](crate::DB_SCHEMA_VERSION).
+        supported: u32,
+    },
+    /// The file is an SQLite database but not a Stratum store, or is empty
+    /// and was opened read-only.
+    #[error("file is not a stratum store")]
+    NotStratumDatabase,
+    /// SQLite refused to switch the database to write-ahead logging, for
+    /// example on a filesystem without shared-memory support.
+    #[error("database cannot use write-ahead logging")]
+    WalUnavailable,
+    /// The database could not be opened or read.
+    #[error("database error")]
+    Database(#[source] DatabaseError),
+}
+
+impl From<DatabaseError> for OpenError {
+    fn from(error: DatabaseError) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// The reasons
+/// [`Store::install_bootstrap_token`](crate::Store::install_bootstrap_token)
+/// can fail.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum TokenError {
+    /// An administrator is bound; bootstrap is closed for good.
+    #[error("an administrator is already bound")]
+    AlreadyBound,
+    /// The token is shorter than
+    /// [`MIN_BOOTSTRAP_TOKEN_LEN`](crate::MIN_BOOTSTRAP_TOKEN_LEN) bytes.
+    #[error("bootstrap token is too short")]
+    TooShort,
+    /// The database rejected the operation.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+/// The reasons [`Store::create_challenge`](crate::Store::create_challenge)
+/// can fail.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ChallengeError {
+    /// An administrator is bound; bootstrap is closed for good.
+    #[error("an administrator is already bound")]
+    AlreadyBound,
+    /// No node DID has been recorded yet, so no claim can name this node.
+    #[error("node identity is not recorded")]
+    NodeDidUnset,
+    /// The claim body names a different node from the recorded node DID.
+    #[error("claim body names a different node")]
+    NodeMismatch,
+    /// The claim body's `config_sha256` is not the SHA-256 of the config text.
+    #[error("claim body does not commit to the given config text")]
+    ConfigDigestMismatch,
+    /// The claim body's expiry is not after the current time.
+    #[error("challenge expiry is not in the future")]
+    AlreadyExpired,
+    /// The claim body's base revision is not the head revision.
+    #[error("base revision {base} is not the head revision {head}")]
+    StaleBase {
+        /// The base revision in the claim body.
+        base: Revision,
+        /// The current head revision.
+        head: Revision,
+    },
+    /// The maximum number of outstanding, unexpired challenges is reached.
+    #[error("too many outstanding challenges (maximum {max})")]
+    TooManyOutstanding {
+        /// The maximum the caller supplied.
+        max: usize,
+    },
+    /// A challenge with this identifier already exists.
+    #[error("challenge id already exists")]
+    DuplicateChallenge,
+    /// The database rejected the operation.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+/// The reasons [`Store::claim`](crate::Store::claim) can refuse a claim.
+/// Every refusal rolls back: nothing is bound, consumed or recorded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ClaimError {
+    /// An administrator is already bound.
+    #[error("an administrator is already bound")]
+    AlreadyBound,
+    /// No bootstrap token was presented.
+    #[error("bootstrap token is missing")]
+    TokenMissing,
+    /// The presented token does not match, or no unconsumed token exists.
+    #[error("bootstrap token is not valid")]
+    TokenRejected,
+    /// No challenge with the claim body's nonce exists (never issued,
+    /// already used, or purged).
+    #[error("challenge is unknown")]
+    UnknownChallenge,
+    /// The challenge's expiry is at or before the current time.
+    #[error("challenge has expired")]
+    ChallengeExpired,
+    /// The presented claim body is not byte-identical to the issued one.
+    #[error("claim body differs from the issued challenge")]
+    BodyMismatch,
+    /// The request signer is not the claimant the body names.
+    #[error("request signer is not the claimant")]
+    ClaimantMismatch,
+    /// The claim body names a node other than the recorded node DID, or no
+    /// node DID is recorded.
+    #[error("claim body names a different node")]
+    NodeMismatch,
+    /// The claim body's base revision is no longer the head revision.
+    #[error("base revision {base} is not the head revision {head}")]
+    StaleBase {
+        /// The base revision in the claim body.
+        base: Revision,
+        /// The current head revision.
+        head: Revision,
+    },
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+/// The reasons [`Store::apply_config`](crate::Store::apply_config) can
+/// refuse an apply. Every refusal leaves the head revision unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ApplyError {
+    /// No administrator is bound yet.
+    #[error("no administrator is bound")]
+    NotBound,
+    /// The request signer is not the bound administrator.
+    #[error("request signer is not the administrator")]
+    NotAdministrator,
+    /// `base_revision` is not the head revision.
+    #[error("base revision {base} is not the head revision {head}")]
+    Stale {
+        /// The base revision presented.
+        base: Revision,
+        /// The current head revision.
+        head: Revision,
+    },
+    /// The revision counter cannot advance.
+    #[error("revision counter is exhausted")]
+    RevisionOverflow,
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+/// The reasons
+/// [`Store::set_active_revision`](crate::Store::set_active_revision) can
+/// fail.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ActivateError {
+    /// No revision with this number exists.
+    #[error("revision {0} does not exist")]
+    UnknownRevision(Revision),
+    /// The database rejected the operation.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+/// The reasons
+/// [`Store::record_operation`](crate::Store::record_operation) can refuse
+/// an operation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum OperationError {
+    /// No administrator is bound yet.
+    #[error("no administrator is bound")]
+    NotBound,
+    /// The request signer is not the bound administrator.
+    #[error("request signer is not the administrator")]
+    NotAdministrator,
+    /// The action name is not acceptable.
+    #[error(transparent)]
+    InvalidAction(#[from] InvalidActionError),
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+/// The reasons [`Store::snapshot_into`](crate::Store::snapshot_into) can
+/// fail. On failure no file is left at the destination unless one was
+/// already there.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SnapshotError {
+    /// Something already exists at the destination path.
+    #[error("snapshot destination already exists")]
+    DestinationExists,
+    /// The destination path is not valid UTF-8, which SQLite requires.
+    #[error("snapshot destination path is not valid utf-8")]
+    NonUtf8Path,
+    /// Creating or syncing the destination file failed.
+    #[error("snapshot file could not be written")]
+    Io(#[source] std::io::Error),
+    /// SQLite failed to write the snapshot.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+database_from!(
+    TokenError,
+    ChallengeError,
+    ClaimError,
+    ApplyError,
+    ActivateError,
+    OperationError,
+    SnapshotError,
+);
+
+replay_from!(ClaimError, ApplyError, OperationError);
