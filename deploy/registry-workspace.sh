@@ -1,0 +1,37 @@
+#!/bin/sh
+# Builds the deployment workspace: the internal crates from this repository,
+# with stratum-node-core and stratum-node-config taken from crates.io instead
+# of from their directories here.
+#
+# The image build and the deployment lock file (deploy/Cargo.lock) both use
+# this script, so the lock always describes exactly what the image compiles.
+#
+# Usage: registry-workspace.sh <repository root> <output directory>
+set -eu
+
+src=$1
+out=$2
+
+mkdir -p "$out/crates"
+for crate in stratum-store stratum-signer stratum-controller; do
+    cp -R "$src/crates/$crate" "$out/crates/$crate"
+done
+
+# Same manifest as the repository's, with two changes: only the internal
+# crates are members, and the two published libraries lose their `path`, so
+# cargo resolves them from the registry.
+sed \
+    -e 's|^members = .*|members = ["crates/stratum-store", "crates/stratum-signer", "crates/stratum-controller"]|' \
+    -e 's|, path = "crates/stratum-node-core"||' \
+    -e 's|, path = "crates/stratum-node-config"||' \
+    "$src/Cargo.toml" > "$out/Cargo.toml"
+
+# Fail loudly if the manifest changed shape and a substitution did not apply.
+if grep -q 'crates/stratum-node-' "$out/Cargo.toml"; then
+    echo "registry-workspace.sh: a published crate is still referenced by path" >&2
+    exit 1
+fi
+grep -q '^members = \["crates/stratum-store"' "$out/Cargo.toml" || {
+    echo "registry-workspace.sh: the members line was not rewritten" >&2
+    exit 1
+}

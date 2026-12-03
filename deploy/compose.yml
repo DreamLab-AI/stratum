@@ -1,0 +1,32 @@
+# Stratum node, Step 1: one container, reachable only from the host itself.
+#
+#   docker compose -f deploy/compose.yml up -d --build
+#
+# The port is published on the host's loopback address only. Do not change
+# the "127.0.0.1:" prefix: Step 1 has no TLS and no remote access.
+
+name: stratum
+
+services:
+  node:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: stratum-node:0.1.0-alpha.1
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7460:7460"
+    volumes:
+      - state:/var/lib/stratum
+      - backup:/var/backups/stratum
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  state:
+  backup:
