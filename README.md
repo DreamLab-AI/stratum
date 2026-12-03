@@ -36,7 +36,7 @@
 | `stratum-node-config` | Built, 112 tests. `stratum.toml` schema, validation, comment-preserving change preview, public-config hash. |
 | `stratum-store` | Built, 61 tests. SQLite state: config revisions, single-use bootstrap claim, request replay table, hash-chained audit log, snapshot. |
 | `stratum-signer` | Built, 43 tests. Node key custody, purpose-bound signing, backup of the key to post-quantum `age` recipients. |
-| Review | One independent [code review](docs/reviews/step-1-code-review-core-config.md) of the first two crates: no way round signature checking, eleven lesser defects, all fixed with regression tests. The fixes, the store and the signer have not yet had an independent review. |
+| Review | Two independent code reviews by a different model family. [Round 1](docs/reviews/step-1-code-review-core-config.md) (first two crates): eleven defects, fixed with regression tests. [Round 2](docs/reviews/step-1-code-review-round-2.md) (store, signer, the fixes): four high and seventeen medium findings, mostly file-permission and path-race weaknesses against other local processes and comment handling when a config list is edited. **These are open on `main`.** |
 | Not written | The controller (`stratumd`), the `stratum` command-line tool, deployment files, and every later component in the table below. |
 | Published / deployed | Nothing. |
 
