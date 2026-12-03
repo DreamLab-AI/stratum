@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::backup::BackupStage;
-use crate::boot::{self, BootError, Runtime};
+use crate::boot::{self, BootError, OverrideScope, Runtime};
 use crate::clock::{Clock, SystemClock};
 
 /// Options for [`start`].
@@ -20,6 +20,7 @@ use crate::clock::{Clock, SystemClock};
 pub struct ServeOptions {
     state_dir: PathBuf,
     listen: Option<SocketAddr>,
+    override_scope: OverrideScope,
     clock: Arc<dyn Clock>,
     image_digests: Option<BTreeMap<String, String>>,
     backup_fault: Option<BackupStage>,
@@ -32,6 +33,7 @@ impl ServeOptions {
         Self {
             state_dir: state_dir.into(),
             listen: None,
+            override_scope: OverrideScope::LoopbackOnly,
             clock: Arc::new(SystemClock),
             image_digests: None,
             backup_fault: None,
@@ -39,10 +41,34 @@ impl ServeOptions {
     }
 
     /// Overrides the listen address (for tests and port forwarding). It must
-    /// still be a loopback address.
+    /// still be a loopback address unless
+    /// [`with_bind_private_network`](Self::with_bind_private_network) is set.
     #[must_use]
     pub fn with_listen(mut self, addr: SocketAddr) -> Self {
         self.listen = Some(addr);
+        self
+    }
+
+    /// Asserts that the network namespace is private, so that the address
+    /// given to [`with_listen`](Self::with_listen) may be a non-loopback
+    /// address such as `0.0.0.0:7460`. Off by default.
+    ///
+    /// This exists for containers: a port published by the container runtime
+    /// is forwarded to the container's own interface, never to its loopback
+    /// address, so a daemon bound to loopback inside the container cannot be
+    /// reached. Set it only where the port is not reachable from other
+    /// machines, for example a container whose port is published on the
+    /// host's loopback address alone (`127.0.0.1:7460:7460`).
+    ///
+    /// It changes nothing else. The `Host` header must still be a loopback
+    /// name or literal, `Origin` must still match it, and the security
+    /// headers, body cap and authentication are unchanged. It has no effect
+    /// without a [`with_listen`](Self::with_listen) override: the configured
+    /// `listen.address` is always required to be loopback. A non-loopback
+    /// bind is logged at `warn` level when the server starts.
+    #[must_use]
+    pub fn with_bind_private_network(mut self) -> Self {
+        self.override_scope = OverrideScope::PrivateNetwork;
         self
     }
 
@@ -175,7 +201,9 @@ impl ServerHandle {
     }
 }
 
-/// Boots the state directory and starts serving on loopback.
+/// Boots the state directory and starts serving on loopback (or, with
+/// [`ServeOptions::with_bind_private_network`], on the given override
+/// address).
 ///
 /// The boot sequence runs on a blocking thread; the listener is bound only
 /// after it succeeds, so a refused start binds nothing.
@@ -187,7 +215,8 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     let now = options.clock.now();
     let state_dir = options.state_dir.clone();
     let listen = options.listen;
-    let booted = tokio::task::spawn_blocking(move || boot::boot(&state_dir, listen, now))
+    let scope = options.override_scope;
+    let booted = tokio::task::spawn_blocking(move || boot::boot(&state_dir, listen, scope, now))
         .await
         .map_err(|_| BootError::Interrupted)??;
     let max_body =
@@ -197,6 +226,12 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         .await
         .map_err(BootError::Bind)?;
     let addr = listener.local_addr().map_err(BootError::Bind)?;
+    if !addr.ip().is_loopback() {
+        tracing::warn!(
+            %addr,
+            "listening on a non-loopback address; the caller has asserted that the network is private and the port is published only on the host's loopback address"
+        );
+    }
     let app = App(Arc::new(AppInner {
         core: Mutex::new(Core {
             store: booted.store,

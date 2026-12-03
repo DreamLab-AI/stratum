@@ -37,7 +37,7 @@
 | `stratum-node-cli` | Built, 74 tests. The `stratum` operator client: keys, setup, config preview and apply, backup. Refuses any address that is not loopback. |
 | `stratum-store` | Built, 88 tests. SQLite state: config revisions, single-use bootstrap claim, request replay table, hash-chained audit log, snapshot. |
 | `stratum-signer` | Built, 57 tests. Node key custody, purpose-bound signing, backup of the key to post-quantum `age` recipients. |
-| `stratum-controller` | Built, 75 tests. The `stratumd` daemon: loopback HTTP API, setup page, bootstrap claim, config apply, signed backup, restore and its verification. One test drives it with the real `stratum` binary from setup through restore. |
+| `stratum-controller` | Built, 78 tests. The `stratumd` daemon: loopback HTTP API, setup page, bootstrap claim, config apply, signed backup, restore and its verification. One test drives it with the real `stratum` binary from setup through restore. |
 | Review | Two independent code reviews by a different model family. [Round 1](docs/reviews/step-1-code-review-core-config.md) (first two crates): eleven defects, fixed with regression tests. [Round 2](docs/reviews/step-1-code-review-round-2.md) (store, signer, the fixes): four high and seventeen medium findings, fixed on `main`; four of the fixes close a race or a disk-sync ordering and have no deterministic test. **The fixes, the controller and the client have not yet been reviewed by a second model family.** |
 | Not written | Deployment files, and every later component in the table below. |
 | Not done | The setup page has not been loaded in a real browser. Nothing has run on a host. |

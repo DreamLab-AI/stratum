@@ -19,7 +19,10 @@
 //! # Boot order (`stratumd serve`)
 //!
 //! 1. A `--listen` override that is not a loopback address is refused before
-//!    anything is touched (E1.1).
+//!    anything is touched (E1.1), unless the caller asserted a private
+//!    network namespace with `--bind-private-network`
+//!    ([`ServeOptions::with_bind_private_network`]); such a bind is logged at
+//!    `warn` level.
 //! 2. The state directory is created (`0700`) and the store opened.
 //! 3. The node key: if the store records a node DID, the key is loaded with
 //!    `load_expecting`, and a missing or different key refuses the start
@@ -41,7 +44,8 @@
 //! 7. The head revision becomes active if it is ahead of the active marker
 //!    (non-live changes take effect at the next start).
 //! 8. The listen address is the active configuration's `listen.address`
-//!    (default `127.0.0.1:7460`) unless overridden; it must be loopback.
+//!    (default `127.0.0.1:7460`) unless overridden; the configured address
+//!    must be loopback, whatever the flag says.
 //!    Staging directories of interrupted backups are removed.
 //!
 //! # Request pipeline

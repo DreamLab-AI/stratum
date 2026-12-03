@@ -35,7 +35,9 @@ const KEY_TEMP_PREFIX: &str = ".node-key.tmp-";
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BootError {
-    /// The listen address is not a loopback address (E1.1).
+    /// The listen address is not a loopback address (E1.1). A `--listen`
+    /// override is exempt only when private-network binding was asserted
+    /// ([`ServeOptions::with_bind_private_network`](crate::ServeOptions::with_bind_private_network)).
     #[error("listen address {0} is not a loopback address")]
     NonLoopbackListen(SocketAddr),
     /// The state directory could not be created.
@@ -100,6 +102,17 @@ pub(crate) struct Booted {
     pub(crate) listen: SocketAddr,
 }
 
+/// Which addresses a listen override may name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OverrideScope {
+    /// Loopback addresses only (the default, E1.1).
+    #[default]
+    LoopbackOnly,
+    /// Any address: the caller asserted that the network namespace is
+    /// private (`--bind-private-network`).
+    PrivateNetwork,
+}
+
 /// Checks that `addr` is a loopback address.
 pub(crate) fn require_loopback(addr: SocketAddr) -> Result<(), BootError> {
     if addr.ip().is_loopback() {
@@ -111,13 +124,19 @@ pub(crate) fn require_loopback(addr: SocketAddr) -> Result<(), BootError> {
 
 /// Runs the boot sequence on `state_dir`. See the crate documentation for
 /// the order and the reasons for it.
+///
+/// `scope` governs the `listen` override only; the configured
+/// `listen.address` is always required to be loopback.
 pub(crate) fn boot(
     state_dir: &Path,
     listen: Option<SocketAddr>,
+    scope: OverrideScope,
     now: UnixTime,
 ) -> Result<Booted, BootError> {
     if let Some(addr) = listen {
-        require_loopback(addr)?;
+        if scope == OverrideScope::LoopbackOnly {
+            require_loopback(addr)?;
+        }
     }
     fsutil::create_dir_all(state_dir).map_err(BootError::StateDir)?;
     let mut store = Store::open(state_dir.join(DATABASE_FILE_NAME)).map_err(BootError::Store)?;
@@ -156,8 +175,14 @@ pub(crate) fn boot(
         _ => BootError::InvalidStoredConfig(head.get()),
     })?;
 
-    let listen = listen.unwrap_or_else(|| running.config().listen_address());
-    require_loopback(listen)?;
+    // An override was checked against `scope` before anything was touched.
+    let listen = if let Some(addr) = listen {
+        addr
+    } else {
+        let addr = running.config().listen_address();
+        require_loopback(addr)?;
+        addr
+    };
     clean_backup_staging(running.config().backup_dir());
     Ok(Booted {
         store,

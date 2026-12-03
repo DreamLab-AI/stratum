@@ -1,6 +1,7 @@
 //! `stratumd`: the Stratum node controller binary.
 //!
-//! `serve` runs the loopback API; `restore`, `verify-restore` and
+//! `serve` runs the loopback API (`--bind-private-network` lets a container
+//! bind its own interface; see `ServeOptions::with_bind_private_network`); `restore`, `verify-restore` and
 //! `audit verify` act on a state directory with no server running. See the
 //! `stratum_controller` crate documentation for each procedure.
 
@@ -34,9 +35,20 @@ enum Command {
         /// The state directory.
         #[arg(long)]
         state_dir: PathBuf,
-        /// Listen address override; must be a loopback address.
+        /// Listen address override; must be a loopback address unless
+        /// --bind-private-network is given.
         #[arg(long)]
         listen: Option<SocketAddr>,
+        /// Allow --listen to be a non-loopback address such as 0.0.0.0:7460.
+        ///
+        /// For containers, where a published port reaches the container's own
+        /// interface and never its loopback. Giving this flag states that the
+        /// network namespace is private and the port is published only on the
+        /// host's loopback address. Use it only where the port cannot be
+        /// reached from other machines. Requests must still name a loopback
+        /// Host; nothing else is relaxed. Requires --listen.
+        #[arg(long, requires = "listen")]
+        bind_private_network: bool,
     },
     /// Restore a backup into an absent or empty state directory.
     Restore {
@@ -86,6 +98,13 @@ enum AuditCommand {
     },
 }
 
+/// Whether `--listen` may name a non-loopback address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenScope {
+    LoopbackOnly,
+    PrivateNetwork,
+}
+
 fn out(line: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{line}");
 }
@@ -109,10 +128,13 @@ async fn shutdown_signal() -> Result<()> {
     Ok(())
 }
 
-fn serve(state_dir: PathBuf, listen: Option<SocketAddr>) -> Result<()> {
+fn serve(state_dir: PathBuf, listen: Option<SocketAddr>, scope: ListenScope) -> Result<()> {
     let mut options = ServeOptions::new(state_dir).with_image_digests(image_digests()?);
     if let Some(addr) = listen {
         options = options.with_listen(addr);
+    }
+    if scope == ListenScope::PrivateNetwork {
+        options = options.with_bind_private_network();
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -133,7 +155,18 @@ fn serve(state_dir: PathBuf, listen: Option<SocketAddr>) -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Serve { state_dir, listen } => serve(state_dir, listen),
+        Command::Serve {
+            state_dir,
+            listen,
+            bind_private_network,
+        } => {
+            let scope = if bind_private_network {
+                ListenScope::PrivateNetwork
+            } else {
+                ListenScope::LoopbackOnly
+            };
+            serve(state_dir, listen, scope)
+        }
         Command::Restore {
             from,
             state_dir,

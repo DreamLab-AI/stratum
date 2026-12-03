@@ -103,6 +103,7 @@ All bodies are JSON. Errors use `{"error": {"code": "...", "message": "..."}}`; 
 | Refused requests are not stored for replay | They change nothing and are refused again. |
 | `Host` accepts any `127.0.0.0/8` literal, not only `127.0.0.1` | The schema allows any loopback listen address; a node on `127.0.0.2` would otherwise be unreachable. |
 | `stratum-signer` arrives in Step 1, not Step 3 | Bootstrap binds a node DID and backups are signed, so the key must exist from first boot. |
+| `stratumd serve --bind-private-network` lets `--listen` take a non-loopback address | A daemon bound to loopback inside a container cannot be reached through a published port. The flag is the operator's statement that the network namespace is private and the port is published on the host's loopback address only. The `Host` and `Origin` rules are unchanged, and the configuration field stays loopback-only. |
 | Two more unauthenticated routes, `/setup/setup.js` and `/setup/setup.css` | Keeps the content security policy fixed with no nonce and no inline script. |
 | `/readyz` gains `restored` | ADR D08 needs a restored node to say so; deriving it from the audit log needs no new stored state. |
 | `storage.state_dir` has no effect in Step 1; `--state-dir` is authoritative | The state directory must be known before the store holding the configuration can be opened. Step 2 either drops the field or checks it against the running directory at start. |

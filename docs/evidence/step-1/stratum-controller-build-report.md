@@ -165,3 +165,72 @@ Preview itself returns 200 with a non-empty `errors` array for an invalid result
 - **The setup page was not loaded in a real browser** (CSP enforcement, fetch with `Origin`); only its markup and assets were checked over HTTP. The command syntax it prints was exercised through the real CLI (see Interop), but not by copying from a rendered page.
 - **`stratum.db` is created with mode `0644`** by `stratum-store` (process umask), unlike the `0600` key and token files. The state directory is `0700`, so other users cannot reach it, but the store crate might want to create its file `0600` itself.
 - **MSRV 1.89** not compiled; the toolchain here is 1.99.
+
+## Private-network bind flag
+
+**Why.** E1.1 refuses any non-loopback listen address. Inside a container that makes the daemon unreachable, because a published port is forwarded to the container's own interface and never to its loopback. `deploy/Dockerfile` starts `stratumd serve --state-dir /var/lib/stratum/state --listen 0.0.0.0:7460 --bind-private-network`, and `deploy/compose.yml` publishes the port on `127.0.0.1` only. This matches the row already in [Contract changes](../../expectations/step-1.md#contract-changes). Neither deploy file nor the expectations were edited.
+
+### What changed (only `crates/stratum-controller`)
+
+- **`stratumd serve --bind-private-network`**: a boolean flag, off by default, declared with `requires = "listen"`. Its `--help` text explains:
+  - it is for containers;
+  - giving it states that the network namespace is private and the port is published only on the host's loopback address;
+  - it must only be used where the port cannot be reached from other machines;
+  - requests must still name a loopback `Host`, and nothing else is relaxed.
+- **`ServeOptions::with_bind_private_network()`**: a documented builder method that takes no argument, because the workspace lint `fn_params_excessive_bools` forbids bool parameters. Internally it sets a crate-private `OverrideScope::{LoopbackOnly, PrivateNetwork}`, which `boot::boot` receives in place of a bool.
+- **`boot::boot`**:
+  - An override under `LoopbackOnly` is refused before anything is touched, as before. `BootError::NonLoopbackListen` and its message are unchanged.
+  - Under `PrivateNetwork` the override is accepted.
+  - With no override, the configured `listen.address` is always checked for loopback, whatever the scope. `stratum-node-config` is untouched, and its schema still allows loopback only.
+- **`start()`**: after binding, if the bound address is not loopback, one `warn` line is logged with the address: `listening on a non-loopback address; the caller has asserted that the network is private and the port is published only on the host's loopback address addr=0.0.0.0:7460`. It contains no secrets.
+- **Unchanged**: the request policy (`Host` must be a loopback name or a 127.0.0.0/8 literal, `Origin` must match it, CSP and security headers, body cap, authentication). `api/policy.rs` has no diff.
+- **Docs updated**: `lib.rs` boot order (steps 1 and 8), the `main.rs` module doc and `--listen` help, the `ServeOptions::with_listen` and `start()` rustdoc, and the `BootError::NonLoopbackListen` rustdoc.
+
+### Decision: the flag without `--listen`
+
+- **Binary**: it is an argument error. `clap` rejects it with exit code 2, names `--listen`, and creates nothing. The flag only exempts the override, so on its own it would mean nothing, and a silent no-op would hide a mistaken command line.
+- **Library**: `with_bind_private_network()` without `with_listen` has no effect, and the configured address is still required to be loopback. The rustdoc says so. A library refusal would add an error variant for a case the CLI already makes unreachable.
+
+### Tests (`tests/acceptance/policy.rs`)
+
+1. **Refusal without the flag**: `e1_1_non_loopback_bind_is_refused` (library: `0.0.0.0:0`, `192.0.2.1:7460`, `[::]:0`, nothing created) and `e1_1_binary_refuses_non_loopback_listen` (binary). Both pass unchanged.
+2. **`e1_1_private_network_flag_binds_non_loopback`**:
+   - binds `0.0.0.0:0` with the flag and asserts the bound IP is the unspecified address;
+   - connects over `127.0.0.1:<port>` and gets 200 `unconfigured` from `/readyz`, with `Host: 127.0.0.1:<port>` and with `Host: localhost:<port>`, security headers present;
+   - asserts that a captured `WARN` line names the bound address.
+3. **`e1_1_private_network_flag_keeps_host_policy`**:
+   - same server; the `Host` values `172.17.0.2:7460`, `172.17.0.2:<port>`, `0.0.0.0:<port>`, `192.0.2.1` and `evil.example:7460` each get 403 `forbidden` with the security headers;
+   - a foreign `Origin` (`http://172.17.0.2:7460`) gets 403.
+4. **`e1_1_private_network_flag_requires_listen`**: `stratumd serve --state-dir … --bind-private-network` exits 2, the output names `--listen`, and the state directory is not created.
+
+**Test 3 catches a broken check.** I inserted `if !authority.is_empty() { return true; }` at the top of `is_loopback_authority` and ran `cargo test -p stratum-controller --test acceptance e1_1_private_network_flag_keeps_host_policy`:
+
+```
+panicked at crates/stratum-controller/tests/acceptance/policy.rs:143:9:
+assertion `left == right` failed: host 172.17.0.2:7460 refused
+  left: 200
+ right: 403
+test result: FAILED. 0 passed; 1 failed; ...
+```
+
+I then restored it with `git checkout -- src/api/policy.rs`; `git diff --quiet` passes. I ran this on the final code (and earlier on the first draft).
+
+**Manual binary check (final build).** No automated test covers the binary's success path with the flag, which is the Dockerfile `CMD`. I ran `stratumd serve --listen 0.0.0.0:17461 --bind-private-network` on a scratch volume:
+- stdout: `listening on http://0.0.0.0:17461`
+- the `WARN` line above appeared on stderr
+- `curl http://127.0.0.1:17461/readyz` gave 200
+- the same request with `-H 'Host: 172.17.0.2:17461'` gave 403
+
+Pitfall: the bite run's test build relinks `target/debug/stratumd` with the broken check, and restoring the source does not rebuild the binary. A first probe after the bite run therefore got 200 for the foreign host from that stale binary. After `cargo build` it got 403. The final check above ran on a freshly built binary, and no `stratumd` process was left running.
+
+### Gate results (workspace root, output read)
+
+| Gate | Result |
+|---|---|
+| `cargo fmt -p stratum-controller -- --check` | clean (exit 0) |
+| `cargo clippy -p stratum-controller --all-targets -- -D warnings` | clean (exit 0). A first run failed on `fn_params_excessive_bools` (bool parameters on `boot` and the builder) and on clippy's match-to-`if let` lint; both are fixed by the enum refactor. |
+| `cargo test -p stratum-controller` | lib unit 3, `stratumd` bin unit 0, acceptance 74 (71 before, plus the 3 new tests), doc-tests 1: 78 passed, 0 failed |
+| `RUSTDOCFLAGS="-D warnings" cargo doc -p stratum-controller --no-deps` | clean (exit 0) |
+| `cargo test --workspace --no-fail-fast` | exit 0: 535 passed, 0 failed across 44 test binaries |
+
+The workspace `README.md` still says `stratum-controller` has 75 tests; it now has 78. I didn't change it because it is outside this task's edit scope.

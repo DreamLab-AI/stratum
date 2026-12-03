@@ -1,9 +1,13 @@
 //! E1.1: loopback-only bind and the request policy.
 
+use std::net::{Ipv4Addr, SocketAddr};
+
 use serde_json::json;
 use stratum_controller::{BootError, ManualClock, ServeOptions};
 
-use crate::common::{listing, output_text, stratumd, Req, Resp, Server, Volume, T0};
+use crate::common::{
+    captured, listing, output_text, send, stratumd, Req, Resp, Server, Volume, T0,
+};
 
 fn assert_security_headers(resp: &Resp, what: &str) {
     assert_eq!(
@@ -74,6 +78,99 @@ fn e1_1_binary_refuses_non_loopback_listen() {
     assert!(
         output_text(&output).contains("not a loopback address"),
         "reason printed: {}",
+        output_text(&output)
+    );
+    assert!(listing(&volume.state).is_empty(), "nothing created");
+}
+
+/// Starts a server on `0.0.0.0:0` with private-network binding asserted and
+/// returns it with the `127.0.0.1` address of its port.
+fn private_network_server() -> (Volume, Server, SocketAddr) {
+    let volume = Volume::new();
+    let options = ServeOptions::new(&volume.state)
+        .with_listen("0.0.0.0:0".parse().expect("addr"))
+        .with_bind_private_network();
+    let server = Server::try_start_with(options, &ManualClock::new(T0))
+        .unwrap_or_else(|err| panic!("server start: {err:?}"));
+    assert!(
+        server.addr.ip().is_unspecified(),
+        "bound to {}, not the unspecified address",
+        server.addr
+    );
+    let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), server.addr.port());
+    (volume, server, local)
+}
+
+/// E1.1 with `--bind-private-network`: a non-loopback override is bound and
+/// serves a request naming a loopback `Host`; the bind is logged at `warn`.
+#[test]
+fn e1_1_private_network_flag_binds_non_loopback() {
+    let (_volume, server, local) = private_network_server();
+    let ready = send(local, &Req::get("/readyz"));
+    assert_eq!(ready.status, 200, "readyz status: {}", ready.text());
+    assert_eq!(ready.json()["status"], "unconfigured", "readyz body");
+    assert_security_headers(&ready, "readyz over the private-network bind");
+    let localhost = send(
+        local,
+        &Req::get("/readyz").host(&format!("localhost:{}", local.port())),
+    );
+    assert_eq!(localhost.status, 200, "localhost host accepted");
+    let log = String::from_utf8_lossy(&captured()).into_owned();
+    assert!(
+        log.lines().any(|line| line.contains("WARN")
+            && line.contains(&server.addr.to_string())
+            && line.contains("asserted that the network is private")),
+        "warn line naming {} logged",
+        server.addr
+    );
+}
+
+/// E1.1 with `--bind-private-network`: the `Host` and `Origin` rules are
+/// unchanged, so a non-loopback `Host` (such as the container's own address)
+/// is still refused.
+#[test]
+fn e1_1_private_network_flag_keeps_host_policy() {
+    let (_volume, _server, local) = private_network_server();
+    let port = local.port();
+    for host in [
+        "172.17.0.2:7460".to_owned(),
+        format!("172.17.0.2:{port}"),
+        format!("0.0.0.0:{port}"),
+        "192.0.2.1".to_owned(),
+        "evil.example:7460".to_owned(),
+    ] {
+        let resp = send(local, &Req::get("/readyz").host(&host));
+        assert_eq!(resp.status, 403, "host {host} refused");
+        assert_eq!(resp.code(), "forbidden", "host {host} code");
+        assert_security_headers(&resp, &host);
+    }
+    let foreign = send(
+        local,
+        &Req::get("/readyz").header("Origin", "http://172.17.0.2:7460"),
+    );
+    assert_eq!(foreign.status, 403, "foreign origin refused");
+}
+
+/// `--bind-private-network` without `--listen` is an argument error: the
+/// flag only exempts the override, so alone it would mean nothing.
+#[test]
+fn e1_1_private_network_flag_requires_listen() {
+    let volume = Volume::new();
+    let output = stratumd([
+        "serve",
+        "--state-dir",
+        volume.state.to_str().expect("utf-8"),
+        "--bind-private-network",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "usage error exit: {}",
+        output_text(&output)
+    );
+    assert!(
+        output_text(&output).contains("--listen"),
+        "names the missing argument: {}",
         output_text(&output)
     );
     assert!(listing(&volume.state).is_empty(), "nothing created");
