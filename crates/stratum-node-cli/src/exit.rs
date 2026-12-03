@@ -22,6 +22,7 @@
 //! | 19 | Server error `backup_refused` |
 //! | 20 | Server error `internal` |
 //! | 21 | A server error code this client does not know |
+//! | 22 | Server error `request_timeout` |
 //! | 64 | Invalid command line |
 
 /// Success. For `status`, the node is `ready`.
@@ -65,6 +66,9 @@ pub const BACKUP_REFUSED: u8 = 19;
 pub const INTERNAL: u8 = 20;
 /// A server error code this client does not know.
 pub const UNKNOWN_SERVER_ERROR: u8 = 21;
+/// Server error `request_timeout` (HTTP 408): the node gave up waiting for
+/// the request to arrive.
+pub const REQUEST_TIMEOUT: u8 = 22;
 /// The command line could not be parsed.
 pub const USAGE: u8 = 64;
 
@@ -76,6 +80,7 @@ pub const USAGE: u8 = 64;
 /// use stratum_node_cli::exit;
 ///
 /// assert_eq!(exit::for_server_code("conflict"), exit::CONFLICT);
+/// assert_eq!(exit::for_server_code("request_timeout"), exit::REQUEST_TIMEOUT);
 /// assert_eq!(exit::for_server_code("something_new"), exit::UNKNOWN_SERVER_ERROR);
 /// ```
 pub fn for_server_code(code: &str) -> u8 {
@@ -91,6 +96,7 @@ pub fn for_server_code(code: &str) -> u8 {
         "too_many_challenges" => TOO_MANY_CHALLENGES,
         "backup_refused" => BACKUP_REFUSED,
         "internal" => INTERNAL,
+        "request_timeout" => REQUEST_TIMEOUT,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

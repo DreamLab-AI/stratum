@@ -190,6 +190,7 @@ writes none); `sign-challenge` warns if the file ends in whitespace.
 | 19 | `backup_refused` |
 | 20 | `internal` |
 | 21 | A server error code this client does not know |
+| 22 | `request_timeout` |
 | 64 | Invalid command line |
 
 Server errors are printed as `code: message`, with any validation errors

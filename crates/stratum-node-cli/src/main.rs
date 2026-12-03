@@ -28,7 +28,7 @@ Exit codes:
   13  not_found              14  conflict              15  payload_too_large
   16  unsupported_media_type 17  invalid (also an invalid preview)
   18  too_many_challenges    19  backup_refused        20  internal
-  21  unknown server error code
+  21  unknown server error code                    22  request_timeout
   64  invalid command line
 
 Server errors are printed as `code: message`.";

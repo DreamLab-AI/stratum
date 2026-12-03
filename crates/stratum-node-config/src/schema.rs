@@ -461,7 +461,8 @@ static FIELDS: &[FieldDescriptor] = &[
         description: "Directory holding the node's store, keystore and bootstrap token. \
             It must be an absolute, normalised POSIX path (starting with /, no trailing \
             slash, no empty, . or .. components) and must neither equal, contain nor lie \
-            inside storage.backup_dir.",
+            inside storage.backup_dir. In this release the daemon takes its state \
+            directory from the --state-dir flag and does not read this field.",
         apply_class: ApplyClass::Restart,
         rule: Some(rules::absolute_path),
     },
