@@ -1,0 +1,82 @@
+# Step 1 expectations: unconfigured boot, setup, identity, minimal recovery
+
+Source requirements: R01, R15 (bootstrap part) and R10 (minimal part) in [PRD](../design/PRD.md); decisions D08, D12 and D14 in [ADR](../design/ADR.md). This file is the contract the Step 1 crates are built and accepted against. An expectation is met only when its named check has been run and its output read.
+
+Revision 2 (3 December 2026) incorporates a cross-vendor design review; the original findings and their dispositions are in [step-1-design-review.md](step-1-design-review.md).
+
+## Trust boundary
+
+Step 1 defends against other local processes on the host, malicious web pages in the operator's browser, replayed or forged requests, crashes at any write boundary, and tampering with a backup in transit or at rest. It does not defend against root on the host (ADR D12). Memory dumps and swap are outside what the secret-handling checks can prove.
+
+## Scope
+
+| Crate | Published | Step 1 content |
+|---|---|---|
+| `stratum-pod-core` | yes | `DidNostr`, typed identifiers, the signed-request profile verifier (NIP-98) and bootstrap claim types. No I/O, no clock: time, expected method, trusted URL, body bytes and policy are all parameters. |
+| `stratum-pod-config` | yes | Versioned `stratum.toml` schema with a documented default for every field, comment-preserving patcher, semantic validator, apply classes, change preview, public-config hash. No network, no filesystem, no secret resolution. |
+| `stratum-pod-cli` | yes | The `stratum` binary: `status`, `setup`, `sign-challenge`, `config`, `audit`, `backup`, `restore`, `verify-restore`. |
+| `stratum-store` | no | SQLite: config revisions (authoritative), administrator binding, challenges, replay and operation tables, hash-chained audit; `VACUUM INTO` snapshot. |
+| `stratum-signer` | no | Node key generation, custody and purpose-specific signing as an in-process library behind a narrow interface. It moves behind a socket in Step 3; arriving now is a deliberate change from the original build order. |
+| `stratum-controller` | no | Loopback HTTP API and setup page, readiness, bootstrap claim, config apply, backup. |
+
+Out of scope for Step 1: pods, the gate, tenants, invitations, workers, federation, the public origin, capability tokens, administrator rotation. There is **no rebind path** in Step 1: a lost administrator key means restore or reinstall, and nothing may later reuse the bootstrap route as a recovery route.
+
+## Fixed design choices
+
+- **SQLite is authoritative.** Config revisions live in the store as exact TOML text. `stratum.toml` on disk is a projection written after commit (temporary file, fsync, rename) and reconciled from the store at boot. A missing, corrupt or hand-edited file never changes state and never reopens bootstrap.
+- **Bootstrap needs entitlement as well as a key.** At first boot the controller writes a high-entropy single-use bootstrap token to a `0600` file in the state volume and never serves it over HTTP. Whoever can read that file is the owner.
+- **One immutable claim body.** The server returns the exact bytes to sign. They bind the nonce, node DID, claimant DID, expiry, base revision and the SHA-256 of the initial config text. The client returns them verbatim. No unsigned field affects what is committed.
+- **Signed-request profile** (stricter than NIP-98 requires): kind 27235; exactly one `u`, one `method` and one `payload` tag (duplicates rejected); `payload` mandatory for every request with a body; event ID and BIP-340 signature verified; `created_at` within ±60 s of server time; every mutating body carries `node` (this node's DID) and `operation_id`, so a request cannot be replayed against another installation. Event IDs are recorded durably: a repeat of the same event returns the stored result of that operation and executes nothing.
+- **Loopback request policy.** `Host` must be a loopback literal (`127.0.0.1`, `[::1]` or `localhost`) with any port, which defeats DNS rebinding and tolerates SSH forwarding to a different local port. The signed `u` must equal `http://<that Host><path>` exactly; `Forwarded` headers are ignored. A present `Origin` must match the same authority. No CORS. JSON content type required. Responses carry `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'` and `X-Content-Type-Options: nosniff`. Bodies are capped at 256 KiB and outstanding challenges at 16.
+- **Audit records** are stored as exact bytes. `hash = SHA-256("stratum.audit.v1" ‖ prev_hash ‖ record_bytes)`, with a sequence number, the node DID and a genesis record. The mutation and its audit record commit in one transaction; if the audit insert fails the mutation fails. The chain detects edits, removal and reordering. Against someone who can rewrite the whole database it only protects the prefix up to a checkpoint held elsewhere: the signed backup manifest and the value printed by `stratum audit checkpoint`, which the operator keeps.
+- **Backups are authenticated.** The manifest is signed by the node key as a NIP-78 application-data event. `verify-restore` requires the expected node DID as an argument from the operator; a DID read only from the backup proves nothing. Because config and bindings live in the store, one `VACUUM INTO` is the whole snapshot boundary. The backup is a flat directory of fixed file names built in a staging directory and renamed into place.
+- **Versioned formats.** The crate API, HTTP API (`/api/v1`), `stratum.toml` schema, database schema, audit encoding, public-config hash and backup format each carry their own version constant. Unknown config fields are rejected. A newer on-disk version than the binary supports refuses to start.
+
+## Expectations
+
+| ID | Expectation | Check |
+|---|---|---|
+| E1.1 | A fresh volume boots into `unconfigured` and serves on loopback only. A non-loopback bind address is refused at start-up. Requests with a non-loopback `Host`, a foreign `Origin` or a non-JSON body are refused. | Integration tests for the bind refusal and each header case. |
+| E1.2 | Every config field has a type, default, description and apply class (`live`, `restart`, `redeploy`); the schema endpoint, setup page and CLI read the same table. | Unit test walks the schema. |
+| E1.3 | Preview returns a unified text diff of the TOML, a structured change list in schema order with secret references redacted, each change's apply class, the strictest class overall, and every validation error. It writes no domain state and performs no filesystem, network or secret-resolution work. | Test: revision, file bytes and audit length are identical before and after; preview compiles without filesystem or network dependencies. |
+| E1.4 | Apply is guarded by `base_revision`: stale gives 409, invalid gives 422, and in both the head revision is unchanged. Two applies racing on the same base produce exactly one new revision. | Tests for each, including the race. |
+| E1.5 | A crash between store commit and file projection is repaired at next boot from the store. A corrupt or hand-edited file is overwritten from the store and noted in the audit log. Bootstrap stays closed whenever an administrator binding exists. | Tests that write the file wrongly or remove it, then boot. |
+| E1.6 | Applying an edit preserves comments and key order. | Round-trip test with a commented seed. |
+| E1.7 | Binding needs the bootstrap token and a valid signature over the claim body. Each of these fails and binds nothing: wrong or missing token, second claim, replayed event, expired challenge, wrong URL, wrong method, bad signature, altered body, body naming another node. Two concurrent valid claimants yield exactly one administrator. An invalid initial config does not consume the challenge. | One test per case; BIP-340 published vectors in `stratum-pod-core`. |
+| E1.8 | The claim, the first config revision, token consumption and the audit record commit together. A client whose response was lost can repeat the same signed request and receives the stored result. | Test repeats the identical request and compares responses and audit length. |
+| E1.9 | After binding, every route except `/healthz`, `/readyz`, `/setup` and the schema needs a valid signed request from the bound administrator. | Table-driven test over every route, before and after binding, with no header, a second key and the administrator. |
+| E1.10 | A mutating request replayed against a second installation with the same administrator and URL is refused. A request outside the ±60 s window is refused. | Two-instance test; clock-boundary tests with injected time. |
+| E1.11 | The node key is created exclusively with mode `0600` and survives restart. If the store records a node DID and the keystore is missing or holds a different key, the controller refuses to start and generates nothing. Two controllers started together on one fresh volume produce one key. | Restart, mismatch and concurrent-start tests. |
+| E1.12 | Secret bytes never appear in API responses, error bodies, `Debug` output, CLI output or captured `tracing` output, including on error paths. | Test drives every route and CLI command including failures and searches all captured output for the secret bytes in hex, bech32 and base64. |
+| E1.13 | `/readyz` returns 200 with `ready`, 200 with `unconfigured`, and 503 with `degraded`, plus version, image digests (or `null` when the environment supplies none), head and active config revisions, public-config hash and node DID. The public hash is SHA-256 of the canonical TOML of the effective config with defaults filled and secret-reference fields removed. | Field tests; a secret-reference change leaves the hash unchanged; a default-only change in a new schema version changes it. |
+| E1.14 | Editing, removing or reordering an audit record is detected, and truncation is detected against a checkpoint. | Tamper tests on a copied database. |
+| E1.15 | `stratum backup` produces the snapshot, the exported config, the `age`-encrypted keystore and a signed manifest of SHA-256 hashes with the audit tail hash taken from the snapshot itself. With no recipient configured it creates no backup artefacts and records the failure in the audit log. An interrupted run leaves no partial backup directory. | Both paths; a kill during staging; a search of the archive for plaintext key bytes. |
+| E1.16 | `stratum restore` validates in staging, rejects unknown file names, symlinks, a hash mismatch or a bad manifest signature, and leaves the destination untouched on failure. It expires every outstanding challenge and keeps the replay table. `verify-restore --expect-node-did` passes only if the restored key signs a fresh domain-separated challenge for that DID and the audit chain matches the manifest tail. | End-to-end test; one failing test per rejection; a wrong expected DID fails. |
+| E1.17 | The three published crates declare `rust-version`, build docs with no warnings, document every public item, keep invariant-carrying fields private with validated constructors and matching `Deserialize`, mark public enums and error types `#[non_exhaustive]`, and expose no dependency-specific crypto, TOML or HTTP type in a public signature. Sibling dependencies use exact `=` pre-release versions. | `cargo doc` with `RUSTDOCFLAGS=-D warnings`, `cargo test --doc`, `cargo package` build of each crate outside the workspace, and a review of `cargo public-api`-style output. |
+| E1.18 | The HP image builds `stratum-pod-core`, `stratum-pod-config` and `stratum-pod-cli` from crates.io with a committed lock file; only the unpublished internal crates come from the repository. Setup is driven only through the setup page or `stratum`. | The deployment lock file names `registry+https://github.com/rust-lang/crates.io-index` with checksums for the three crates; the acceptance transcript contains no hand-edited `stratum.toml`. |
+
+## HTTP contract (loopback, Step 1)
+
+All bodies are JSON. Errors use `{"error": {"code": "...", "message": "..."}}`; messages never echo request content as HTML.
+
+| Method and path | Auth | Purpose |
+|---|---|---|
+| `GET /healthz` | none | Liveness. |
+| `GET /readyz` | none | E1.13. |
+| `GET /setup` | none | Setup page rendered from the schema. |
+| `GET /api/v1/config/schema` | none | Field table. |
+| `POST /api/v1/config/preview` | none before binding; administrator after | `{base_revision, changes: [{path, value}]}` → E1.3. Pure. |
+| `POST /api/v1/bootstrap/challenge` | none; 409 once bound | `{did, base_revision, changes}` → `{challenge_id, claim_body, url, method, expires_at}`. Validates the initial config first. |
+| `POST /api/v1/bootstrap/claim` | signed request by the claimed DID, plus the bootstrap token in the `Stratum-Bootstrap-Token` header | Body is `claim_body` verbatim. Binds the administrator and commits the first revision. |
+| `GET /api/v1/config` | administrator | Public effective config, head and active revision, public hash. |
+| `POST /api/v1/config/apply` | administrator | `{node, operation_id, base_revision, changes}` → new revision, or 409 / 422. |
+| `GET /api/v1/audit/checkpoint` | administrator | Sequence number and tail hash. |
+| `POST /api/v1/backup` | administrator | `{node, operation_id}` → signed manifest. |
+
+## Rules for every crate
+
+- Edition 2021, `unsafe_code = "deny"`, the workspace lint table, `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, warning-free docs.
+- Cryptography comes from maintained crates only and is checked against published vectors. No bespoke token, envelope or key-wrapping format.
+- Secrets have hand-written redacting `Debug`, are zeroised on drop, and do not implement `Clone` or `Serialize`.
+- Library errors are typed (`thiserror`), `Send + Sync + 'static`, lowercase messages. Applications use `anyhow`.
+- Every dependency is declared once in `[workspace.dependencies]`.

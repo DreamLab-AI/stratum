@@ -133,7 +133,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 - **Workers.** Containers run on a rootless daemon reserved for tenant workloads, with no Docker socket anywhere a tenant process can reach.
 - **Model traffic.** API-key providers and local models go through the gateway with budgets. Subscription logins such as Claude Code talk to their vendor directly; the design confines them with an egress allowlist and reports them as unmetered.
 
-The full reasoning is in [ADR.md](ADR.md), decisions D12 to D14.
+The full reasoning is in [ADR.md](docs/design/ADR.md), decisions D12 to D14.
 
 ## Roadmap
 
@@ -168,14 +168,14 @@ These are working design records, not user documentation. Guides, operator runbo
 
 | Document | Contents |
 |---|---|
-| [scope.md](scope.md) | What is being built, component ownership and the build order |
-| [PRD.md](PRD.md) | People, journeys, release requirements and acceptance tests |
-| [ADR.md](ADR.md) | Architecture decisions D01 to D14 |
-| [DDD.md](DDD.md) | Domain model, aggregates and lifecycles |
-| [agent-runtime.md](agent-runtime.md) | Agent sessions, instruction tiers, skills, memory and model routing |
-| [knowledge-and-history.md](knowledge-and-history.md) | Vault sync, graph projection, ontology governance and history |
-| [inventory.md](inventory.md) | Source inventory of Agentbox components and protocol edges |
-| [diagram-review.md](diagram-review.md) | Review notes on the design diagrams |
+| [scope.md](docs/design/scope.md) | What is being built, component ownership and the build order |
+| [PRD.md](docs/design/PRD.md) | People, journeys, release requirements and acceptance tests |
+| [ADR.md](docs/design/ADR.md) | Architecture decisions D01 to D14 |
+| [DDD.md](docs/design/DDD.md) | Domain model, aggregates and lifecycles |
+| [agent-runtime.md](docs/design/agent-runtime.md) | Agent sessions, instruction tiers, skills, memory and model routing |
+| [knowledge-and-history.md](docs/design/knowledge-and-history.md) | Vault sync, graph projection, ontology governance and history |
+| [inventory.md](docs/design/inventory.md) | Source inventory of Agentbox components and protocol edges |
+| [diagram-review.md](docs/design/diagram-review.md) | Review notes on the design diagrams |
 
 Some links inside these documents point at sibling checkouts on the author's machine and will not resolve on GitHub.
 
