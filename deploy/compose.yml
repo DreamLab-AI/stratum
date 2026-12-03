@@ -17,8 +17,9 @@ services:
     ports:
       - "127.0.0.1:7460:7460"
     volumes:
+      # Node state and, by default, backups (storage.backup_dir). Copy backups
+      # off this volume: a backup beside the state it protects is not one.
       - state:/var/lib/stratum
-      - backup:/var/backups/stratum
     read_only: true
     tmpfs:
       - /tmp
@@ -29,4 +30,3 @@ services:
 
 volumes:
   state:
-  backup:

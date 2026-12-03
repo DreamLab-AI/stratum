@@ -23,7 +23,7 @@
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** Nothing is published to crates.io and nothing is deployed. The first build step exists and runs from source on loopback only; everything after it is design. Sections below that describe what Stratum *does* beyond that step describe what the design commits to building, and interfaces may change.
+> **Stratum is a pre-release.** The first build step exists, at `0.1.0-alpha.1`, and runs on loopback only; everything after it is design. Sections below that describe what Stratum *does* beyond that step describe what the design commits to building, and interfaces may change.
 
 ## What works today
 
@@ -38,6 +38,40 @@ The first build step: a node you can start, claim, configure, back up and restor
 | **Backup and restore** | A backup is a signed manifest, the database, the configuration, and the node key encrypted to post-quantum `age` recipients. Restore is offline and is verified before the node is trusted again. |
 
 Not here yet: members, pods, the gate, workers, federation, TLS or any remote access. See the [roadmap](#roadmap).
+
+<p align="center">
+  <img src="assets/screenshots/setup-page-fresh-node.png" alt="The setup page of a fresh, unconfigured node: its DID, status, and the first configuration fields with their descriptions and defaults." width="720">
+</p>
+<p align="center"><sub>The setup page of a fresh node, served on loopback. It never handles a private key: it describes each field and prints the <code>stratum</code> commands to run. <a href="assets/screenshots/setup-page-claimed-node.png">The same page after the node is claimed.</a></sub></p>
+
+Claiming that node from the command line:
+
+```console
+$ stratum setup --token-file ./bootstrap-token --expect-node did:nostr:c662ba2e… --set node.name=trial-node
+-name = "stratum"
++name = "trial-node"
+changes:
+  node.name: "stratum" -> "trial-node" (live)
+claim body:
+  node: did:nostr:c662ba2e…
+  claimant: did:nostr:e9223d40…
+  config sha256: 58b821e9…
+the claim binds did:nostr:e9223d40… as the administrator of did:nostr:c662ba2e…
+revision: 1
+$ stratum status
+status: ready
+revision: head 1, active 1
+```
+
+<sub>Output shortened; the keys are throwaway.</sub>
+
+### Try it in a container
+
+```sh
+docker compose -f deploy/compose.yml up -d --build
+```
+
+One container, published on the host's loopback address only. [deploy/README.md](deploy/README.md) covers claiming the node, backup and restore.
 
 ### Try it from source
 
@@ -152,7 +186,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 | Pod access | Operator-wide | Per member, by owner-signed grant |
 | Key custody | Operator and agent keys on the box | Member keys stay on member devices |
 | Build | Nix flake | Digest-pinned OCI images and Compose |
-| Status | Running | First build step; unpublished |
+| Status | Running | First build step, alpha |
 
 **Federation with Agentbox is deferred.** Stratum's side is designed and will be proved against a fixture peer running Agentbox's unmodified bridge binary. The live exchange waits for changes on the Agentbox side: a peer relay, client mesh mode and an allowlist that can be reloaded at runtime.
 
@@ -184,13 +218,13 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 
 ## Crates
 
-Three crates are intended for [crates.io](https://crates.io/); none is published yet. The other three are internal to the node.
+Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.1`. The other three are internal to the node.
 
 | Crate | Purpose | |
 |---|---|---|
-| [`stratum-node-core`](crates/stratum-node-core) | `did:nostr` identity, typed identifiers, signed-request signing and verification, bootstrap claim types | For crates.io |
-| [`stratum-node-config`](crates/stratum-node-config) | Versioned `stratum.toml` schema, validation, change preview and public-config hash | For crates.io |
-| [`stratum-node-cli`](crates/stratum-node-cli) | The `stratum` command-line client | For crates.io |
+| [`stratum-node-core`](crates/stratum-node-core) | `did:nostr` identity, typed identifiers, signed-request signing and verification, bootstrap claim types | [crates.io](https://crates.io/crates/stratum-node-core) · [docs.rs](https://docs.rs/stratum-node-core) |
+| [`stratum-node-config`](crates/stratum-node-config) | Versioned `stratum.toml` schema, validation, change preview and public-config hash | [crates.io](https://crates.io/crates/stratum-node-config) · [docs.rs](https://docs.rs/stratum-node-config) |
+| [`stratum-node-cli`](crates/stratum-node-cli) | The `stratum` command-line client | [crates.io](https://crates.io/crates/stratum-node-cli) · [docs.rs](https://docs.rs/stratum-node-cli) |
 | [`stratum-store`](crates/stratum-store) | SQLite state: configuration revisions, bootstrap claim, replay table, audit log, snapshots | Internal |
 | [`stratum-signer`](crates/stratum-signer) | Node key custody, purpose-bound signing, encrypted key backup | Internal |
 | [`stratum-controller`](crates/stratum-controller) | The `stratumd` daemon | Internal |

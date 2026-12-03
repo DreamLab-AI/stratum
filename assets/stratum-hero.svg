@@ -73,7 +73,7 @@
     <g class="pill">
       <rect x="66" y="258" width="430" height="34" rx="17" fill="#e8a86b" fill-opacity=".14" stroke="#e8a86b" stroke-opacity=".8"/>
       <circle cx="86" cy="275" r="5" fill="#e8a86b"/>
-      <text x="102" y="280" class="mono" font-size="13.5" font-weight="700" letter-spacing="1.6" fill="#f4d9a0">PRE-RELEASE · FIRST BUILD STEP · UNPUBLISHED</text>
+      <text x="102" y="280" class="mono" font-size="13.5" font-weight="700" letter-spacing="1.6" fill="#f4d9a0">PRE-RELEASE · FIRST BUILD STEP · ALPHA</text>
     </g>
 
     <!-- the stack -->

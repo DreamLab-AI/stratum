@@ -36,9 +36,9 @@ RUN cargo install stratum-node-cli --version "=0.1.0-alpha.1" --locked --root /o
  && archive=$(find "$CARGO_HOME/registry/cache" -name 'stratum-node-cli-0.1.0-alpha.1.crate') \
  && echo "$(cat /src/deploy/stratum-node-cli.sha256)  $archive" | sha256sum -c -
 
-# Volume roots owned by the unprivileged runtime user. A new named volume
-# takes its ownership and mode from these.
-RUN install -d -o 65532 -g 65532 -m 0700 /vol/state /vol/backup
+# Volume root owned by the unprivileged runtime user. A new named volume
+# takes its ownership and mode from it.
+RUN install -d -o 65532 -g 65532 -m 0700 /vol/state
 
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
@@ -46,10 +46,9 @@ FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57
 COPY --from=build /build/target/release/stratumd /usr/local/bin/stratumd
 COPY --from=build /out/bin/stratum /usr/local/bin/stratum
 COPY --from=build --chown=65532:65532 /vol/state /var/lib/stratum
-COPY --from=build --chown=65532:65532 /vol/backup /var/backups/stratum
 
 USER 65532:65532
-VOLUME ["/var/lib/stratum", "/var/backups/stratum"]
+VOLUME ["/var/lib/stratum"]
 EXPOSE 7460
 
 # stratumd refuses any address that is not loopback unless told the network
