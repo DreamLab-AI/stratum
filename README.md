@@ -244,6 +244,8 @@ These are design records, not user documentation. Guides, operator runbooks and 
 | [inventory.md](docs/design/inventory.md) | Source inventory of Agentbox components and protocol edges |
 | [diagram-review.md](docs/design/diagram-review.md) | Review notes on the design diagrams |
 | [step-1.md](docs/expectations/step-1.md) | What the first build step must do, and its HTTP interface |
+| [docs/crates/](docs/crates/) | One page per crate: what it is for, what it promises, what it leaves out |
+| [docs/diagrams/](docs/diagrams/README.md) | Diagrams of the first build step, each citing the code it was drawn from, with a register of known limits |
 
 Some links inside these documents point at sibling checkouts on the author's machine and will not resolve on GitHub.
 

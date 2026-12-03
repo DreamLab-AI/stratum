@@ -1,0 +1,17 @@
+{
+  "areas": {
+    "published": "PUB",
+    "node": "NODE",
+    "flows": "FLOW",
+    "deploy": "DEP"
+  },
+  "coverageRoots": [
+    "crates/stratum-node-core/src",
+    "crates/stratum-node-config/src",
+    "crates/stratum-node-cli/src",
+    "crates/stratum-store/src",
+    "crates/stratum-signer/src",
+    "crates/stratum-controller/src",
+    "deploy"
+  ]
+}

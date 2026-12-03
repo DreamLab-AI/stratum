@@ -1,0 +1,100 @@
+# stratum-controller
+
+The node controller and its binary, `stratumd`. Unpublished (`publish = false`): it depends on the internal store and signer crates, so it is built from this repository, never installed from crates.io.
+
+Diagrams: [the controller](../diagrams/node/03-controller.md) · [bootstrap claim end to end](../diagrams/flows/01-bootstrap-claim.md) · [backup and restore end to end](../diagrams/flows/02-backup-restore.md) · [container deployment](../diagrams/deploy/01-container-deployment.md)
+
+## What it is for
+
+`stratumd` is the program that runs the node. It owns the state directory, serves a loopback-only HTTP API and setup page, and carries out the three operations that act on the state volume directly rather than through the API: restore, verify-restore and audit verification.
+
+It composes four libraries and adds no protocol of its own:
+
+| Library | What the controller uses it for |
+|---|---|
+| `stratum-node-core` | Verifying signed requests, building and checking the bootstrap claim body, DIDs and identifiers |
+| `stratum-node-config` | The schema, change preview, validation, apply classes and the public-config hash |
+| `stratum-store` | The SQLite database: configuration revisions, administrator binding, challenges, replay table, audit chain, snapshots |
+| `stratum-signer` | Creating and holding the node key, signing backup manifests and restore proofs, encrypting the key for backup |
+
+## State directory
+
+| File | Content |
+|---|---|
+| `stratum.db` | The store. The only source of truth for configuration and bindings. |
+| `node-key` | The node keystore, mode `0600`, created exclusively. |
+| `bootstrap-token` | Present only while the node is unclaimed: 64 lowercase hex characters and a newline, mode `0600`. Never served over HTTP. |
+| `stratum.toml` | A copy of the current configuration revision for people to read. Never read back as state. |
+
+The state directory must be a real directory owned by the running user and closed to group and other writers.
+
+## Commands
+
+| Command | Flags | What it does |
+|---|---|---|
+| `stratumd serve` | `--state-dir <dir>` (required); `--listen <addr>` (optional override); `--bind-private-network` (requires `--listen`) | Boots the state directory and serves the API. Prints `listening on http://<addr> node <did>` once bound, so the operator can pin the node DID with `stratum setup --expect-node`. Stops cleanly on Ctrl-C or SIGTERM. |
+| `stratumd restore` | `--from <backup dir>`, `--state-dir <dir>` (absent or empty), `--identity-file <file>` (a `0600` file holding the post-quantum `age` identity), `--expect-node-did <did>` | Validates the backup completely in a staging directory and installs it only if every check passes. Prints the restored node DID, the backup checkpoint and the new checkpoint. |
+| `stratumd verify-restore` | `--state-dir <dir>`, `--expect-node-did <did>`, `--backup <backup dir>` | Proves the restored key signs a fresh challenge for the expected DID and that the restored audit chain extends the backup's checkpoint. |
+| `stratumd audit verify` | `--state-dir <dir>`, `--checkpoint <seq>:<hex>` (optional) | Verifies the audit chain, and that it extends a checkpoint the operator kept. Prints the current checkpoint. |
+
+Exit status: 0 on success; 1 when a command refuses or fails (for `restore`, the destination is then untouched); 2 for a usage error; 3 from `restore` only, when the restored directory was installed but the final directory sync failed ("installed, durability not confirmed"; run `sync`, then `verify-restore`).
+
+`--listen` must be a loopback address unless `--bind-private-network` is given. That flag exists for containers, where a published port reaches the container's own interface; it states that the network namespace is private and the port is published on the host's loopback address only. It relaxes nothing else. The `listen.address` field in the configuration is always loopback-only.
+
+If the environment variable `STRATUM_IMAGE_DIGESTS` holds a JSON object of image name to digest, `/readyz` reports it; otherwise it reports `null`. A malformed value refuses the start.
+
+## HTTP routes
+
+All under the loopback policy below. Request and response shapes are in the contract, `docs/expectations/step-1.md`.
+
+| Route | Who may call it |
+|---|---|
+| `GET /healthz`, `GET /readyz` | anyone on loopback |
+| `GET /setup`, `GET /setup/setup.js`, `GET /setup/setup.css` | anyone on loopback |
+| `GET /api/v1/config/schema` | anyone on loopback |
+| `POST /api/v1/config/preview` | anyone until the node is claimed, then the administrator |
+| `POST /api/v1/bootstrap/challenge` | anyone until claimed; afterwards 401 or 403 to others and 409 to the administrator |
+| `POST /api/v1/bootstrap/claim` | a request signed by the claimant, with the bootstrap token in `Stratum-Bootstrap-Token` |
+| `GET /api/v1/config`, `POST /api/v1/config/apply` | the administrator |
+| `GET /api/v1/audit/checkpoint`, `POST /api/v1/backup` | the administrator |
+
+Any other path, or a known path with the wrong method, is 404.
+
+## What a request passes
+
+1. At most 64 connections are served at once; a request head must arrive within 10 seconds of the connection opening or of the previous response, or the connection is closed.
+2. `Host` must be exactly one loopback literal (any address in 127.0.0.0/8, `[::1]` or `localhost`) with any port. `Forwarded` and `X-Forwarded-*` are ignored.
+3. A present `Origin` must equal `http://` followed by that `Host`. No CORS headers are ever sent.
+4. Requests with a body need `Content-Type: application/json`, a body within `limits.max_body_bytes` (256 KiB by default) and the body within 10 seconds.
+5. Signed requests are checked against `http://<Host><path>`, the method and the SHA-256 of the body, within ±60 seconds of the node's clock.
+
+Every response, refusals included, carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+
+Mutating routes are checked in this order: signature, administrator, stored response by event ID (a repeat gets the stored result and executes nothing), the body's `node` field, preview against the request's own base revision, then the store decides staleness and operation-ID reuse.
+
+## Invariants it holds
+
+- The configuration file on disk never changes state. At start it is compared with the database and rewritten if missing, different or unreadable, and the repair is recorded in the audit log.
+- Once the store records a node DID, a missing or different key refuses the start; no new key is ever generated over an existing identity.
+- Bootstrap stays closed whenever an administrator is bound; any token file found then is removed.
+- A refused start binds no socket; a non-loopback `--listen` without the private-network flag is refused before the state directory is touched.
+- A configuration change takes effect at once only when every field that differs from the running configuration is live-class; otherwise the response says `restart_required` and the change takes effect at the next start.
+- `/readyz` reports `restored: true` from a restore until the next applied configuration, derived from the audit log, so it survives restarts.
+- The bootstrap token and key bytes never appear in responses, errors, `Debug` output or logs.
+
+## What it deliberately does not do
+
+- No TLS and no remote access. The API is for the local operator only; Step 1 has no way for a client to authenticate the node beyond its DID, which `/readyz` reports unsigned.
+- No administrator rotation and no rebind route. A lost administrator key means restore or reinstall.
+- No secret resolution: secret references in the configuration are stored and redacted, never resolved.
+- `storage.state_dir` in the configuration has no effect in Step 1; `--state-dir` is authoritative.
+- Leftover temporary key files from a crashed key creation are reported at start and left for the operator to remove while no controller runs.
+- No federation, pods, tenants or gate. `federation.egress_enabled` is stored but nothing acts on it yet.
+
+## Known limits
+
+- Activating revision 1 is a separate step after the claim commits. If it fails, the node runs on the seed configuration and reports `degraded` until the next start activates the revision.
+- A failed activation keeps `/readyz` at `degraded` until restart, even if a later activation succeeds.
+- Requests are handled one at a time under one lock. A backup holds that lock while it builds the snapshot, encrypts the key and signs the manifest, so every other request, `/readyz` included, waits for it.
+- A crash after a backup directory is published but before the operation is recorded leaves a complete, valid backup that the node has no record of.
+- Start-up removes leftover backup staging directories without coordinating with a backup running in another process on the same state.
