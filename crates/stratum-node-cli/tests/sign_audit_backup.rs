@@ -50,6 +50,8 @@ fn sign_challenge_prints_a_header_that_verifies_offline() {
             "http://127.0.0.1:9",
             &[
                 "sign-challenge",
+                "--expect-node",
+                &support::node_did_text(),
                 "--claim-body-file",
                 path.to_str().expect("utf8"),
                 "--url",
@@ -80,6 +82,8 @@ fn sign_challenge_json_and_trailing_newline_warning() {
         &[
             "--json",
             "sign-challenge",
+            "--expect-node",
+            &support::node_did_text(),
             "--claim-body-file",
             path.to_str().expect("utf8"),
         ],
@@ -112,6 +116,8 @@ fn sign_challenge_refuses_another_claimant_or_an_expired_body() {
         "http://127.0.0.1:7460",
         &[
             "sign-challenge",
+            "--expect-node",
+            &support::node_did_text(),
             "--claim-body-file",
             path.to_str().expect("utf8"),
         ],
@@ -125,6 +131,8 @@ fn sign_challenge_refuses_another_claimant_or_an_expired_body() {
         "http://127.0.0.1:7460",
         &[
             "sign-challenge",
+            "--expect-node",
+            &support::node_did_text(),
             "--claim-body-file",
             path.to_str().expect("utf8"),
         ],
@@ -139,6 +147,8 @@ fn sign_challenge_refuses_another_claimant_or_an_expired_body() {
         "http://127.0.0.1:7460",
         &[
             "sign-challenge",
+            "--expect-node",
+            &support::node_did_text(),
             "--claim-body-file",
             path.to_str().expect("utf8"),
         ],

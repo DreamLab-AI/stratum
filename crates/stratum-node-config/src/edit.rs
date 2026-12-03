@@ -183,7 +183,10 @@ pub struct Preview {
 
 impl Preview {
     /// Returns the edited TOML text. Outside the edited values it is
-    /// byte-identical to the base, comments and blank lines included.
+    /// byte-identical to the base, comments and blank lines included, for a
+    /// base that uses one line ending throughout. A base with mixed line
+    /// endings is written with the ending of its first line break; see
+    /// [`preview`].
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -264,6 +267,17 @@ impl Serialize for Preview {
 /// base is appended to its table, and a missing table is appended to the
 /// document. A change that leaves the field's effective value unchanged
 /// (counting defaults) is dropped and does not touch the text.
+///
+/// # Line endings
+///
+/// The edited text uses the base's line ending: CRLF when the first line
+/// break of `base_text` is CRLF, LF otherwise (including a base with no line
+/// break). Every line of the edited text, inserted or kept, ends that way, so
+/// a CRLF document stays entirely CRLF and its diff shows only the lines an
+/// edit changed. A base that mixes endings is the one case where unedited
+/// lines can change: they are rewritten with the ending of its first line
+/// break. When no change takes effect the base is returned verbatim, mixed
+/// endings included.
 ///
 /// The base need not be valid, only parseable, so a preview can repair an
 /// invalid document. A change value of the wrong type for its field is
@@ -367,7 +381,7 @@ pub fn preview(base_text: &str, changes: &[Change]) -> Result<Preview, PreviewEr
     let text = if list.is_empty() {
         base_text.to_owned()
     } else {
-        doc.to_string()
+        LineEnding::of(base_text).apply(doc.to_string())
     };
     if text.len() > MAX_DOCUMENT_BYTES {
         return Err(too_large);
@@ -387,6 +401,44 @@ pub fn preview(base_text: &str, changes: &[Change]) -> Result<Preview, PreviewEr
         errors,
         document,
     })
+}
+
+/// The line break an edited document is written with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEnding {
+    Lf,
+    CrLf,
+}
+
+impl LineEnding {
+    /// The ending of the first line break in `text`, or LF when it has none.
+    fn of(text: &str) -> Self {
+        match text.find('\n') {
+            Some(i) if text[..i].ends_with('\r') => Self::CrLf,
+            _ => Self::Lf,
+        }
+    }
+
+    /// Rewrites every line break of `text` with this ending.
+    ///
+    /// `toml_edit` writes LF after every key, table header and decoration it
+    /// emits, whatever the source used, so its output is LF apart from any
+    /// CRLF kept inside the raw text of a multi-line string. Both kinds are
+    /// first folded to LF and then expanded. A carriage return can only
+    /// appear in valid TOML as part of a CRLF line break, so nothing else is
+    /// touched; and no string field of the schema accepts a line break inside
+    /// its value, so the conversion cannot change a valid document's values.
+    fn apply(self, text: String) -> String {
+        let lf = if text.contains('\r') {
+            text.replace("\r\n", "\n")
+        } else {
+            text
+        };
+        match self {
+            Self::Lf => lf,
+            Self::CrLf => lf.replace('\n', "\r\n"),
+        }
+    }
 }
 
 /// Writes `value` into the document, keeping the old value's decoration.

@@ -24,8 +24,11 @@ pub const DATABASE_FILE_NAME: &str = "stratum.db";
 /// The listen address used before any configuration exists.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7460";
 
-/// Prefix of the staging directories a backup builds in; any left at start
-/// are the remains of an interrupted run and are removed.
+/// Prefix of the staging directories a backup builds in. A backup stages in
+/// `<backup_dir>/.staging-backup-<unix time>-<8 lowercase hex>/`; at start,
+/// only entries matching exactly that name, that are directories (not
+/// symbolic links) and that the running user owns are removed as the remains
+/// of an interrupted run. Anything else beginning `.staging-` is left alone.
 pub const BACKUP_STAGING_PREFIX: &str = ".staging-";
 
 /// Prefix of the keystore temporaries a crashed key creation can leave.
@@ -238,24 +241,72 @@ fn report_key_temporaries(state_dir: &Path) {
     }
 }
 
+/// Whether `name` is exactly a staging directory name a backup creates:
+/// [`BACKUP_STAGING_PREFIX`], `backup-`, 1 to 20 decimal digits (the Unix
+/// time), `-` and 8 lowercase hex digits.
+pub(crate) fn is_backup_staging_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(BACKUP_STAGING_PREFIX)
+        .and_then(|rest| rest.strip_prefix(crate::backup::BACKUP_DIR_PREFIX))
+    else {
+        return false;
+    };
+    let Some((time, suffix)) = rest.split_once('-') else {
+        return false;
+    };
+    (1..=20).contains(&time.len())
+        && time.bytes().all(|b| b.is_ascii_digit())
+        && suffix.len() == 8
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Removes staging directories left in the backup directory by an
-/// interrupted backup.
+/// interrupted backup: only entries whose name matches
+/// [`is_backup_staging_name`] exactly, that are directories rather than
+/// symbolic links, and that are owned by the running user (round 3 review
+/// A22). Nothing is removed when the backup directory itself is owned by
+/// another user or is writable by group or others.
 fn clean_backup_staging(backup_dir: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let euid = rustix::process::geteuid().as_raw();
+    // In a backup directory another user can write to, that user could
+    // rename one of the operator's finished backups (owned by this user) to
+    // a staging name and have it deleted here; such a directory is outside
+    // the trust boundary, so nothing in it is removed.
+    let Ok(dir_meta) = std::fs::metadata(backup_dir) else {
+        return;
+    };
+    if dir_meta.uid() != euid || dir_meta.mode() & 0o022 != 0 {
+        tracing::warn!(
+            "backup directory is not owned by this user or is writable by others; stale staging directories are not removed"
+        );
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(backup_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(BACKUP_STAGING_PREFIX) {
+        let Some(text) = name.to_str() else { continue };
+        if !is_backup_staging_name(text) {
             continue;
         }
         let path: PathBuf = entry.path();
+        let ours = std::fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.file_type().is_dir() && meta.uid() == euid);
+        if !ours {
+            tracing::warn!(dir = %text, "entry named like backup staging is not a directory this user owns; left in place");
+            continue;
+        }
         match std::fs::remove_dir_all(&path) {
             Ok(()) => {
-                tracing::warn!(dir = %name.to_string_lossy(), "removed staging directory of an interrupted backup");
+                tracing::warn!(dir = %text, "removed staging directory of an interrupted backup");
             }
             Err(err) => {
-                tracing::error!(dir = %name.to_string_lossy(), error = %err, "could not remove stale backup staging directory");
+                tracing::error!(dir = %text, error = %err, "could not remove stale backup staging directory");
             }
         }
     }
@@ -289,4 +340,37 @@ pub(crate) fn restored_since_last_apply(store: &Store) -> Result<bool, AuditErro
         (Some(_), None) => true,
         (None, _) => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_backup_staging_name;
+
+    #[test]
+    fn staging_names_match_exactly() {
+        for good in [
+            ".staging-backup-1-deadbeef",
+            ".staging-backup-1764720000-0123abcd",
+            ".staging-backup-0-00000000",
+        ] {
+            assert!(is_backup_staging_name(good), "matches: {good}");
+        }
+        for bad in [
+            ".staging-import",
+            ".staging-",
+            ".staging-backup-",
+            ".staging-backup-1-",
+            ".staging-backup--deadbeef",
+            ".staging-backup-1-DEADBEEF",
+            ".staging-backup-1-deadbeef0",
+            ".staging-backup-1-deadbee",
+            ".staging-backup-x-deadbeef",
+            ".staging-backup-1-deadbeef/",
+            ".staging-backup-123456789012345678901-deadbeef",
+            "staging-backup-1-deadbeef",
+            "backup-1-deadbeef",
+        ] {
+            assert!(!is_backup_staging_name(bad), "does not match: {bad}");
+        }
+    }
 }

@@ -3,6 +3,13 @@
 //! `default-src 'self'` policy needs no inline exception. The page never
 //! handles a private key; it previews changes and prints the `stratum`
 //! commands that claim and apply.
+//!
+//! The page is unauthenticated, so it shows nothing from the current
+//! configuration and no absolute path (round 3 review A30 and X1): only the
+//! schema (each field's default, description and apply class), the node
+//! DID, the status, the head revision number and, while unbound, the token
+//! file's name relative to the state directory. The printed commands use
+//! the placeholders `ADMIN_KEY_FILE` and `STATE_DIR`.
 
 use std::fmt::Write as _;
 
@@ -118,6 +125,9 @@ fn field_section(out: &mut String, field: &FieldDescriptor) {
 }
 
 /// `GET /setup`.
+///
+/// Shows no current configuration value and no absolute path; see the
+/// module documentation.
 pub(super) fn page(app: &App, ctx: &RequestCtx, _now: UnixTime) -> Result<Response, ApiError> {
     let core = app.core();
     let head = core
@@ -129,10 +139,17 @@ pub(super) fn page(app: &App, ctx: &RequestCtx, _now: UnixTime) -> Result<Respon
         .administrator()
         .map_err(|e| ApiError::internal(&e))?
         .is_some();
-    let node_name = core.runtime.running.config().node_name().to_owned();
     drop(core);
     let status = if bound { "ready" } else { "unconfigured" };
-    let token_path = app.state_dir.join(BOOTSTRAP_TOKEN_FILE_NAME);
+    let token_row = if bound {
+        String::new()
+    } else {
+        format!(
+            "<dt>Bootstrap token</dt><dd><code>{}</code> in the node's state directory \
+             (<code>stratumd serve --state-dir</code>)</dd>",
+            escape(BOOTSTRAP_TOKEN_FILE_NAME)
+        )
+    };
     let mut html = String::with_capacity(16 * 1024);
     let _ = write!(
         html,
@@ -141,16 +158,15 @@ pub(super) fn page(app: &App, ctx: &RequestCtx, _now: UnixTime) -> Result<Respon
          <body data-head=\"{head}\" data-bound=\"{bound}\" data-host=\"{host}\" data-token-file=\"{token}\">\
          <h1>Stratum node setup</h1>\
          <dl class=\"status\"><dt>Node</dt><dd><code>{did}</code></dd>\
-         <dt>Name</dt><dd>{name}</dd>\
          <dt>Status</dt><dd id=\"status\">{status}</dd>\
-         <dt>Head revision</dt><dd>{head}</dd></dl>\
+         <dt>Head revision</dt><dd>{head}</dd>{token_row}</dl>\
          <p class=\"note\">This page never handles a private key. Choose the fields to set, preview the change, \
          then run the printed <code>stratum</code> commands on a machine that holds the administrator key.</p>\
          <form id=\"fields\">",
         host = escape(&ctx.host),
-        token = escape(&token_path.display().to_string()),
+        token = escape(BOOTSTRAP_TOKEN_FILE_NAME),
         did = escape(&app.node_did.to_string()),
-        name = escape(&node_name),
+        token_row = token_row,
     );
     for field in schema().fields() {
         field_section(&mut html, field);
@@ -228,8 +244,9 @@ const SCRIPT: &str = r##""use strict";
   function commands(changes) {
     var lines = [];
     if (!bound) {
-      lines.push("# Claim this node and commit the initial configuration:");
-      lines.push("stratum setup --url " + url + " --key-file ADMIN_KEY_FILE --token-file " + quote(tokenFile) + setArgs(changes));
+      lines.push("# Claim this node and commit the initial configuration");
+      lines.push("# (STATE_DIR is the node's state directory, ADMIN_KEY_FILE the administrator key):");
+      lines.push("stratum setup --url " + url + " --key-file ADMIN_KEY_FILE --token-file " + quote("STATE_DIR/" + tokenFile) + setArgs(changes));
     } else {
       lines.push("# Apply the change as the administrator:");
       lines.push("stratum config apply --url " + url + " --key-file ADMIN_KEY_FILE" + setArgs(changes));

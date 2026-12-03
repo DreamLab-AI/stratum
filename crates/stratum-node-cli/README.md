@@ -26,12 +26,16 @@ This installs the `stratum` binary. Minimum supported Rust version: 1.89.
 
 | Option | Environment | Default | Meaning |
 |---|---|---|---|
-| `--url <URL>` | `STRATUM_URL` | `http://127.0.0.1:7460` | The node API. The host must be `127.0.0.1`, `[::1]` or `localhost`; anything else, `https://`, user information, queries and fragments are refused. |
+| `--url <URL>` | `STRATUM_URL` | `http://127.0.0.1:7460` | The node API. The host must be an IPv4 address in `127.0.0.0/8` in canonical dotted-decimal form (`127.0.0.1`, `127.0.0.2`, …; not `127.1` or zero-padded forms), `[::1]` or `localhost`; anything else, `https://`, user information, queries and fragments are refused. |
 | `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The operator key: one `nsec1…` line in a regular file of mode `0600` or narrower. Symbolic links are refused. |
 | `--json` | | off | Machine-readable output: one JSON value on standard output; errors as one JSON object on standard error. |
 
 Proxy environment variables are ignored and redirects are never followed:
-a signed request goes only to the URL it was signed for.
+a signed request goes only to the URL it was signed for. `localhost` is
+never looked up: `stratum` connects to `127.0.0.1` and still sends
+`Host: localhost:<port>` and signs the `localhost` URL, so neither
+`/etc/hosts` nor a resolver can send a request off the machine. A node that
+listens only on IPv6 must be addressed as `[::1]`.
 
 ## Commands
 
@@ -44,10 +48,10 @@ a signed request goes only to the URL it was signed for.
 | `stratum config show` | The effective configuration, head and active revisions and public-config hash (signed). |
 | `stratum config preview --set path=value …` | The diff, the change list, each change's apply class and the strictest class, without changing anything. Signed when a key file is given (the node requires it once bound). |
 | `stratum config apply --set path=value … [--base-revision n] [--operation-id id] [--yes]` | Previews, prints the diff and the strictest apply class, then applies on the same base revision after confirmation: `--yes`, or an answer on the terminal. Without either it applies nothing and exits 6. A random operation ID is generated when none is given and printed so a retry can reuse it. |
-| `stratum setup --token-file <path> [--set path=value …] [--resume-file <file>] [--yes]` | The bootstrap claim; see below. |
-| `stratum sign-challenge --claim-body-file <file> --url <claim url>` | Offline signing: prints the `Authorization` header value for the claim body and URL. No network. |
+| `stratum setup --token-file <path> [--set path=value …] [--expect-node <did>] [--show-text] [--resume-file <file>] [--yes]` | The bootstrap claim; see below. Without `--set`, the node is claimed with its seed configuration unchanged. |
+| `stratum sign-challenge --claim-body-file <file> --expect-node <did> [--url <claim url>]` | Offline signing: prints the `Authorization` header value for the claim body and URL. Refuses a body for another claimant or another node than `--expect-node`, or an expired one. No network. |
 | `stratum audit checkpoint` | Prints the audit checkpoint `<seq>:<hex>` and the node DID (signed). |
-| `stratum backup [--operation-id id]` | Asks the node for a backup and prints the directory and checkpoint, after verifying that the returned manifest event is validly signed, is a NIP-78 (kind 30078) event, and is authored by the node DID from `/readyz` (signed). |
+| `stratum backup [--operation-id id] [--expect-node <did>]` | Asks the node for a backup and prints the directory, checkpoint and configuration revision (signed). Before printing, the returned manifest event must be validly signed, of NIP-78 kind 30078 and authored by the node DID from `/readyz` (and that DID must be `--expect-node` when given); its content must be a `stratum-backup` version 1 manifest naming that node and listing `stratum.db`, `stratum.toml` and `node-key.age`; and its signed `audit_checkpoint` must equal the printed checkpoint. |
 
 ### Values for `--set`
 
@@ -79,22 +83,40 @@ the owner.
    stratum status
    ```
 
-3. Claim it, with any initial configuration:
+3. Claim it, with any initial configuration (or none: without `--set` the
+   seed configuration is committed unchanged). `stratumd` logs its node DID
+   when it starts listening (`stratumd listening … node=did:nostr:…`); pass
+   it as `--expect-node`:
 
    ```sh
    sudo -E stratum setup --token-file /var/lib/stratum/state/bootstrap-token \
-       --set node.name=alpha
+       --expect-node did:nostr:<node hex> --set node.name=alpha
    ```
 
-   `stratum` previews the initial configuration and shows the diff, asks the
-   node for a challenge, and checks the claim body it receives before
+   With `--expect-node`, `stratum` sends nothing but `GET /readyz` until
+   the node reports that DID, so the bootstrap token never goes to another
+   node. **Without it, setup trusts whatever answers on the loopback port**:
+   a local process that holds the port while `stratumd` is down would
+   receive the token. `/readyz` is not signed, so the pin stops a wrong URL
+   or a responder that does not know the DID, not an impostor that has
+   learned it; Step 1 has no TLS.
+
+   `stratum` derives the initial configuration itself: the seed text of
+   `stratum-node-config` (the text of revision 0) with the `--set` changes
+   applied. It asks the node for a preview of the same changes and stops
+   unless the node's text and diff equal its own byte for byte, then shows
+   its own diff and change list. `--show-text` also prints the whole text.
+   It then asks the node for a challenge and checks the claim body before
    signing anything: it must name this key as claimant and the node DID
    reported by `/readyz`, must not have expired, must answer the challenge,
-   must be based on the node's head revision, and its `config_sha256` must
-   be the SHA-256 of the configuration text just previewed. The claim URL
+   must be based on revision 0, and its `config_sha256` must be the SHA-256
+   of exactly that locally derived text, the text shown. The claim URL
    must be this client's own `/api/v1/bootstrap/claim` with method `POST`.
    It then shows the claim fields and asks for confirmation (or takes
-   `--yes`).
+   `--yes`). Because the text comes from the client's own copy of
+   `stratum-node-config`, the client and `stratumd` must be built on the
+   same version of it; if they differ, setup stops with exit 7 and signs
+   nothing.
 
    The signed request, the claim body and the token are saved to the resume
    file (default `<key file>.setup-resume`, mode `0600`, created exclusively)
@@ -107,6 +129,8 @@ the owner.
    the claim returns its stored result. The token is taken from the resume
    file, since the node deletes its token file once the claim commits. A 4xx
    answer deletes the resume file: the identical request can never succeed.
+   With `--expect-node`, the saved claim must name that node and `/readyz`
+   must report it before the saved request is resent.
 
 5. Keep `stratum audit checkpoint` output somewhere the node cannot write.
 
@@ -124,8 +148,16 @@ curl -s http://127.0.0.1:7460/api/v1/bootstrap/challenge \
 
 # On the key's machine: sign the exact bytes for the claim URL.
 stratum sign-challenge --claim-body-file claim.json \
+    --expect-node did:nostr:<node hex> \
     --url http://127.0.0.1:7460/api/v1/bootstrap/claim
 ```
+
+`sign-challenge` refuses a body that names another claimant, a node other
+than `--expect-node` (taken from `stratumd`'s start-up log, never from the
+file), or has expired, and it signs only for `/api/v1/bootstrap/claim`. It
+cannot check the configuration hash or base revision offline: those are
+signed as the node issued them, so review the challenge response before
+signing, or use `stratum setup`, which checks them.
 
 Then send `claim.json` verbatim to the claim URL with the printed
 `Authorization` header, `Content-Type: application/json` and the token in
@@ -165,11 +197,23 @@ listed below. Text from the node has control characters escaped.
 ## Secrets
 
 The operator secret is read into memory that is zeroised afterwards and is
-never printed, logged or put in an error, in any encoding. The bootstrap
-token is never printed either. Both are checked by the test suite, which
-runs every command, including failures, and searches the captured output for
-the secret in hex, `nsec`, bech32 payload and base64 forms, and for the
-token.
+never printed, logged or put in an error, in any encoding; it is never sent
+to the node either. The bootstrap token is never printed: once read, every
+line `stratum` writes, including error text and JSON that came from the
+node, has the token (in either letter case, and its base64 forms) replaced
+by `<redacted>`, so a node that echoes it back cannot make the CLI show it.
+The claim result is printed from its checked fields only. Both are checked
+by the test suite, which runs every command, including failures and nodes
+that reflect the token, and searches the captured output for the secret in
+hex, `nsec`, bech32 payload and base64 forms, and for the token.
+
+Key, resume, token and claim body files are opened once with `O_NOFOLLOW`
+and `O_NONBLOCK`, and their type, mode and (for the key and resume files)
+owner are checked on the open descriptor, so a symbolic link or a FIFO
+swapped in at the path is refused without blocking. The key and resume
+files must belong to the user running `stratum`, except under root, so
+`sudo -E stratum setup` works with the operator's own key file. A resume
+file written under `sudo` belongs to root: rerun the resend with `sudo` too.
 
 ## Library
 

@@ -274,8 +274,9 @@ pub enum AuditError {
     /// encoding version than its position says, or break a rule of the
     /// chain: sequence 0 must be the genesis record (actor `system`, no node,
     /// time 0) and no other record may be; action names must be well-formed;
-    /// and once a node DID appears, every later record must carry the same
-    /// one.
+    /// the node DID may first appear only on a single `node.did_recorded`
+    /// record by `system` whose detail is exactly that DID; and every later
+    /// record must carry the same DID.
     #[error("audit record {sequence} is malformed")]
     Malformed {
         /// The sequence number of the offending record.
@@ -482,8 +483,16 @@ pub(crate) fn verify_against(
 
 /// Checks what a record says against its position, beyond the hash chain:
 /// sequence 0 is the genesis record (actor `system`, no node, time 0) and no
-/// later record is; every action name is well-formed; and once a node DID
-/// appears, every later record carries that same DID.
+/// later record is; every action name is well-formed; the node DID enters
+/// the chain only through one `node.did_recorded` record; and once it has,
+/// every later record carries that same DID.
+///
+/// The introduction must look exactly as the store writes it (see
+/// `Store::set_node_did_if_absent`): action `node.did_recorded`, actor
+/// `system`, the record's `node` set, and a detail of exactly
+/// `{"did": <that DID>}`. A DID appearing first on any other record, a
+/// `node.did_recorded` without a node or with another detail, and a second
+/// `node.did_recorded` all fail verification (round 3 review C-A3).
 fn semantics_hold(record: &AuditRecord, sequence: u64, node: &mut Option<DidNostr>) -> bool {
     if sequence == 0 {
         return record.action == action::GENESIS
@@ -494,12 +503,21 @@ fn semantics_hold(record: &AuditRecord, sequence: u64, node: &mut Option<DidNost
     if record.action == action::GENESIS || validate_action(&record.action).is_err() {
         return false;
     }
+    let introduces = record.action == action::NODE_DID_RECORDED;
     match (*node, record.node) {
-        (Some(seen), Some(this)) => seen == this,
+        (Some(seen), Some(this)) => seen == this && !introduces,
         (Some(_), None) => false,
-        (None, this) => {
-            *node = this;
-            true
+        (None, None) => !introduces,
+        (None, Some(this)) => {
+            let did = this.to_string();
+            let well_formed = introduces
+                && record.actor == Actor::System
+                && record.detail.len() == 1
+                && record.detail.get("did") == Some(&did);
+            if well_formed {
+                *node = Some(this);
+            }
+            well_formed
         }
     }
 }

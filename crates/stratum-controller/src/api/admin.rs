@@ -76,11 +76,10 @@ pub(super) fn config(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
 pub(super) fn apply(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let mut core = app.core();
     let Core { store, runtime } = &mut *core;
-    let verified = match ctx.authenticate_mutation(store, now)? {
+    let verified = match ctx.authenticate_mutation(store, now, require_admin)? {
         Mutating::Stored(response) => return Ok(from_stored(response)),
         Mutating::Fresh(verified) => verified,
     };
-    require_admin(store, &verified)?;
     let request: ApplyRequest = parse_body(ctx)?;
     if request.node != app.node_did {
         return Err(ApiError::forbidden("request names another node"));
@@ -157,14 +156,30 @@ pub(super) fn checkpoint(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<R
 }
 
 /// `POST /api/v1/backup` (E1.15).
+///
+/// Order: signature, administrator, stored response by event ID, `node`,
+/// then the recipient check. With no recipient the refusal is recorded as
+/// the operation's stored result and nothing is built.
+///
+/// Otherwise the backup directory is built and published **before** the
+/// operation ID is admitted by the store (round 3 review A10, accepted as
+/// it stands): `record_operation` decides replay and conflict only after
+/// [`backup::create`] has run. When the store answers with a stored response
+/// (a retry of the same operation under a fresh signature) or refuses the
+/// operation ID, the directory this request just built is surplus and is
+/// removed, and the stored response or the refusal is returned. The cost
+/// is wasted work on such a retry; a crash between publishing the
+/// directory and recording the operation leaves one complete, valid but
+/// unrecorded backup directory, and a retry builds another. This is the
+/// store's A6 integration limit (external effects are not atomic with the
+/// replay record) as seen from this handler.
 pub(super) fn backup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let mut core = app.core();
     let Core { store, runtime } = &mut *core;
-    let verified = match ctx.authenticate_mutation(store, now)? {
+    let verified = match ctx.authenticate_mutation(store, now, require_admin)? {
         Mutating::Stored(response) => return Ok(from_stored(response)),
         Mutating::Fresh(verified) => verified,
     };
-    require_admin(store, &verified)?;
     let request: BackupRequest = parse_body(ctx)?;
     if request.node != app.node_did {
         return Err(ApiError::forbidden("request names another node"));

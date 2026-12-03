@@ -3,20 +3,24 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize as _;
 use serde_json::{json, Value as Json};
+use stratum_node_config::{schema, Change};
 use stratum_node_core::{ClaimBody, DidNostr, Sha256Digest};
 
+use crate::changes::parse_changes;
 use crate::client::{self, Client};
 use crate::error::CliError;
 use crate::exit;
+use crate::output::sanitize;
 use crate::private_file;
 use crate::resume::ResumeRecord;
 use crate::session::{
-    changes_from, claim_json, invalid_preview, readyz, request_preview, to_body, Session,
+    check_expected_node, claim_json, invalid_preview, readyz, request_preview, to_body, Session,
     SetupOptions, CHALLENGE, CLAIM,
 };
 use crate::token::BootstrapToken;
-use crate::wire::{ChallengeRequest, ChallengeResponse, ClaimResponse};
+use crate::wire::{ChallengeRequest, ChallengeResponse, ClaimResponse, PreviewResponse};
 
 /// The suffix appended to the key file path for the default resume file.
 const RESUME_SUFFIX: &str = ".setup-resume";
@@ -24,20 +28,28 @@ const RESUME_SUFFIX: &str = ".setup-resume";
 impl Session {
     /// `stratum setup --token-file <path> [--set path=value …]`: claims an
     /// unconfigured node for the operator key and commits the initial
-    /// configuration.
+    /// configuration. With no `--set`, the node is claimed with its seed
+    /// configuration unchanged.
     ///
     /// The flow:
     ///
     /// 1. Read the bootstrap token and `/readyz`, which must report
-    ///    `unconfigured`, and take the node DID from it.
-    /// 2. Preview the initial changes and show the diff; stop if the result
-    ///    is invalid.
+    ///    `unconfigured` at revision 0, and take the node DID from it. With
+    ///    [`SetupOptions::expect_node`], that DID must be the expected one,
+    ///    or setup stops before anything else is sent.
+    /// 2. Derive the initial configuration locally: the seed text of
+    ///    `stratum-node-config` (the text of revision 0) with the changes
+    ///    applied. Preview the same changes on the node; its `text` and
+    ///    `diff` must equal the local ones byte for byte. Show the local
+    ///    diff and change list (and with [`SetupOptions::show_text`] the
+    ///    whole text); stop if the result is invalid.
     /// 3. Request a challenge for this key's DID and the same changes.
     /// 4. Check the returned claim body locally: it must name this
     ///    claimant and the node from `/readyz`, must not have expired, must
     ///    answer the challenge ID and base revision, its `config_sha256` must
-    ///    be the SHA-256 of the previewed text, and the claim URL must be this
-    ///    client's own `/api/v1/bootstrap/claim` URL with method `POST`.
+    ///    be the SHA-256 of the locally derived text (so the hash covers
+    ///    exactly the text shown), and the claim URL must be this client's
+    ///    own `/api/v1/bootstrap/claim` URL with method `POST`.
     /// 5. Show the claim fields and ask for confirmation (or `--yes`).
     /// 6. Sign the body verbatim, save the signed request with the token to
     ///    the resume file (`0600`, created exclusively), then send it with
@@ -48,14 +60,18 @@ impl Session {
     ///
     /// If a resume file exists, steps 1 to 6 are skipped and the saved
     /// request is resent byte for byte, so that a node which committed the
-    /// claim but lost the response returns its stored result. The resume
+    /// claim but lost the response returns its stored result. With
+    /// [`SetupOptions::expect_node`], the saved body must name that node and
+    /// `/readyz` must report it before the saved request is resent. The resume
     /// file is kept after a transport failure, a protocol error or a 5xx
     /// response, and deleted after success or any 4xx, which the identical
     /// request can never turn into a success.
     ///
     /// # Errors
     ///
-    /// [`CliError::Refused`] for any failed local check,
+    /// [`CliError::Refused`] for any failed local check (including a node
+    /// other than the expected one, or a node preview that differs from
+    /// the local derivation),
     /// [`CliError::NotConfirmed`], [`CliError::InvalidPreview`], token, key
     /// and resume-file errors, and transport, protocol and server errors.
     pub fn setup(&self, options: &SetupOptions) -> Result<u8, CliError> {
@@ -86,20 +102,46 @@ impl Session {
                 source,
             }
         })?;
-        let changes = changes_from(&options.sets)?;
+        // No --set is allowed: the node is then claimed with its seed
+        // configuration, and the change list is sent as `[]`.
+        let changes =
+            parse_changes(&options.sets).map_err(|err| CliError::Usage(err.to_string()))?;
 
         let ready = readyz(client)?;
+        check_expected_node(ready.node_did, options.expect_node.as_ref())?;
         if ready.status != "unconfigured" {
             return Err(CliError::Refused(format!(
                 "the node reports status {:?}, not \"unconfigured\": it has already been set up",
-                crate::output::sanitize(&ready.status)
+                sanitize(&ready.status)
+            )));
+        }
+        if ready.head_revision != SEED_REVISION {
+            return Err(CliError::Refused(format!(
+                "the node reports itself unconfigured at revision {}, not {SEED_REVISION}",
+                ready.head_revision
             )));
         }
         let node = ready.node_did;
-        let base = ready.head_revision;
+        let base = SEED_REVISION;
 
-        let (preview, preview_raw) = request_preview(client, base, &changes, None)?;
+        let (preview, preview_raw) = derive_initial(&changes)?;
+        let (remote, _remote_raw) = request_preview(client, base, &changes, None)?;
+        if remote.text != preview.text || remote.diff != preview.diff {
+            return Err(CliError::Refused(
+                "the node's preview of the initial configuration differs from the one this client \
+                 derives from its own stratum-node-config seed; the node and the client may be \
+                 built on different versions; nothing was signed"
+                    .to_owned(),
+            ));
+        }
         self.show_preview(&preview)?;
+        if options.show_text {
+            self.output().line(&format!(
+                "configuration text (sha256 {}), exactly as the claim binds it:",
+                Sha256Digest::of(preview.text.as_bytes())
+            ))?;
+            self.output().line(sanitize(&preview.text).trim_end())?;
+        }
         if !preview.errors.is_empty() {
             self.output()
                 .json(&json!({ "preview": preview_raw, "claimed": false }))?;
@@ -162,7 +204,7 @@ impl Session {
             return Err(CliError::Usage(format!(
                 "the saved claim in {} is for {}, not {claim_url}; pass the matching --url",
                 resume_path.display(),
-                crate::output::sanitize(&record.url)
+                sanitize(&record.url)
             )));
         }
         let body = ClaimBody::parse(record.claim_body.as_bytes()).map_err(|err| {
@@ -177,6 +219,15 @@ impl Session {
                 body.claimant(),
                 key.public()
             )));
+        }
+        if let Some(expected) = &options.expect_node {
+            if body.node() != *expected {
+                return Err(CliError::Refused(format!(
+                    "the saved claim is for node {}, not the expected {expected}",
+                    body.node()
+                )));
+            }
+            check_expected_node(readyz(client)?.node_did, Some(expected))?;
         }
         if !options.sets.is_empty() {
             self.output().note(
@@ -225,7 +276,7 @@ impl Session {
             return Err(response.into_error());
         }
         let parsed = response.into_json::<ClaimResponse>();
-        let (claimed, raw) = match parsed {
+        let (claimed, _raw) = match parsed {
             Ok(ok) => ok,
             Err(err) => {
                 self.keep_note(resume_path)?;
@@ -248,7 +299,14 @@ impl Session {
             "public config hash: {}",
             claimed.public_config_hash
         ))?;
-        Ok(raw)
+        // Built from the checked fields only: anything else the node put in
+        // the response (such as an echo of the token) is not repeated.
+        Ok(json!({
+            "administrator": claimed.administrator,
+            "node_did": claimed.node_did,
+            "revision": claimed.revision,
+            "public_config_hash": claimed.public_config_hash,
+        }))
     }
 
     /// Tells the operator the resume file was kept for a retry.
@@ -258,6 +316,24 @@ impl Session {
             resume_path.display()
         ))
     }
+}
+
+/// The revision an unconfigured node reports: none committed, so its text
+/// is the seed configuration.
+const SEED_REVISION: u64 = 0;
+
+/// Derives the initial configuration locally: the seed text of
+/// `stratum-node-config` with `changes` applied, in the preview wire shape
+/// (and as JSON for `--json` output).
+fn derive_initial(changes: &[Change]) -> Result<(PreviewResponse, Json), CliError> {
+    let preview = stratum_node_config::preview(&schema().seed_text(), changes)
+        .map_err(|err| CliError::Usage(format!("the initial configuration: {err}")))?;
+    let mut value = serde_json::to_value(&preview)
+        .map_err(|err| CliError::Local(format!("encoding the preview failed: {err}")))?;
+    value["base_revision"] = json!(SEED_REVISION);
+    let typed = PreviewResponse::deserialize(&value)
+        .map_err(|err| CliError::Local(format!("reading the local preview failed: {err}")))?;
+    Ok((typed, value))
 }
 
 /// Deletes the resume file.
@@ -293,7 +369,7 @@ fn check_challenge(
     if challenge.url != claim_url {
         return Err(CliError::Refused(format!(
             "the challenge names claim url {}, not {claim_url}",
-            crate::output::sanitize(&challenge.url)
+            sanitize(&challenge.url)
         )));
     }
     let body = ClaimBody::parse(challenge.claim_body.as_bytes())

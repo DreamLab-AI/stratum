@@ -12,7 +12,9 @@
 //! - the array's own comments (the `[` line, the lines before `]`, and the
 //!   comment after `]`) appear exactly once and in place;
 //! - no comment is duplicated, merged with another comment, or placed on a
-//!   line where it would read as another element's.
+//!   line where it would read as another element's;
+//! - a document written with CRLF line endings (half the cases) keeps CRLF
+//!   on every line, and an LF document gains no carriage return.
 //!
 //! Ownership follows the documented model: the `k`-th occurrence of a value
 //! in the new list takes the `k`-th occurrence in the old one, with its
@@ -61,6 +63,14 @@ struct GenArray {
     closing: usize,
     trailing_comma: bool,
     outer: bool,
+    endings: Endings,
+}
+
+/// The line ending the generated document is written with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Endings {
+    Lf,
+    CrLf,
 }
 
 fn gen_element() -> impl Strategy<Value = GenElement> {
@@ -87,9 +97,19 @@ fn gen_array() -> impl Strategy<Value = GenArray> {
         0usize..3,
         any::<bool>(),
         any::<bool>(),
+        prop_oneof![Just(Endings::Lf), Just(Endings::CrLf)],
     )
         .prop_map(
-            |(single_line, indent, opening, mut elements, closing, trailing_comma, outer)| {
+            |(
+                single_line,
+                indent,
+                opening,
+                mut elements,
+                closing,
+                trailing_comma,
+                outer,
+                endings,
+            )| {
                 // Make the generated layout well formed: a comment ends its
                 // line, so the next element cannot share it, and head lines
                 // start a line, so an element with heads cannot share one.
@@ -120,6 +140,7 @@ fn gen_array() -> impl Strategy<Value = GenArray> {
                     closing: if single_line { 0 } else { closing },
                     trailing_comma,
                     outer,
+                    endings,
                 }
             },
         )
@@ -314,6 +335,24 @@ fn comments_above(lines: &[Line], at: usize) -> Vec<String> {
     }
     run.reverse();
     run
+}
+
+/// Checks that every line break of `text` has the generated ending, then
+/// checks the LF form of `text` against `model`.
+fn check_with_endings(text: &str, model: &Model, endings: Endings) -> Result<(), TestCaseError> {
+    if endings == Endings::CrLf {
+        prop_assert!(
+            !text.replace("\r\n", "").contains('\n'),
+            "a line break of a CRLF document is not CRLF: {text:?}"
+        );
+        check(&text.replace("\r\n", "\n"), model)
+    } else {
+        prop_assert!(
+            !text.contains('\r'),
+            "an LF document gained a carriage return: {text:?}"
+        );
+        check(text, model)
+    }
 }
 
 /// Checks the edited document `text` against `model`.
@@ -521,19 +560,20 @@ proptest! {
 
     #[test]
     fn list_edits_keep_every_comment_with_its_owner((g, first, second) in case()) {
-        let (base, model) = render(&g);
-        check(&base, &model)?;
+        let (lf_base, model) = render(&g);
+        let base = if g.endings == Endings::CrLf { lf_base.replace('\n', "\r\n") } else { lf_base };
+        check_with_endings(&base, &model, g.endings)?;
 
         let text1 = apply(&base, &first)?;
         let model1 = model.edit(&first);
-        check(&text1, &model1)?;
+        check_with_endings(&text1, &model1, g.endings)?;
         if first == model.values() {
             prop_assert_eq!(&text1, &base, "unchanged list must be byte-identical");
         }
 
         let text2 = apply(&text1, &second)?;
         let model2 = model1.edit(&second);
-        check(&text2, &model2)?;
+        check_with_endings(&text2, &model2, g.endings)?;
         if second == first {
             prop_assert_eq!(&text2, &text1, "unchanged list must be byte-identical");
         }

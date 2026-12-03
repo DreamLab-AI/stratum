@@ -145,7 +145,13 @@ fn no_command_ever_prints_the_secret_or_the_token() {
             ],
             &["audit", "checkpoint"],
             &["backup"],
-            &["sign-challenge", "--claim-body-file", &key_file],
+            &[
+                "sign-challenge",
+                "--claim-body-file",
+                &key_file,
+                "--expect-node",
+                &support::node_did_text(),
+            ],
             &[
                 "setup",
                 "--token-file",

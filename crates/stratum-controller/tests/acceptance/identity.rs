@@ -139,3 +139,38 @@ fn e1_11_concurrent_start_agrees_on_one_key() {
         );
     }
 }
+
+/// Round 3 review X3: `stratumd serve` prints the node DID on its start-up
+/// line, so the operator can pin it with `stratum setup --expect-node`.
+/// Before the fix the line read only `listening on http://<addr>`.
+#[test]
+fn x3_serve_prints_the_node_did_at_start() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Command, Stdio};
+
+    let volume = Volume::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stratumd"))
+        .args(["serve", "--state-dir"])
+        .arg(&volume.state)
+        .args(["--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn stratumd serve");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut line = String::new();
+    let read = BufReader::new(stdout).read_line(&mut line);
+    let _ = child.kill();
+    let _ = child.wait();
+    read.expect("start-up line");
+    let store = stratum_store::Store::open(volume.state.join("stratum.db")).expect("store");
+    let did = store.node_did().expect("read").expect("node DID recorded");
+    assert!(
+        line.starts_with("listening on http://127.0.0.1:"),
+        "start-up line: {line}"
+    );
+    assert!(
+        line.trim_end().ends_with(&format!(" node {did}")),
+        "start-up line names the node DID {did}: {line}"
+    );
+}

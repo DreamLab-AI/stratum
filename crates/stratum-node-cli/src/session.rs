@@ -16,8 +16,9 @@ use crate::output::{sanitize, Output};
 use crate::private_file::{self, ModePolicy};
 use crate::url::LoopbackUrl;
 use crate::wire::{
-    ApplyRequest, ApplyResponse, BackupRequest, BackupResponse, CheckpointResponse, ConfigResponse,
-    PreviewRequest, PreviewResponse, Readyz,
+    ApplyRequest, ApplyResponse, BackupManifest, BackupRequest, BackupResponse, CheckpointResponse,
+    ConfigResponse, PreviewRequest, PreviewResponse, Readyz, BACKUP_FILES, BACKUP_FORMAT,
+    BACKUP_FORMAT_VERSION,
 };
 
 /// `GET` route: readiness.
@@ -85,6 +86,14 @@ pub struct SetupOptions {
     pub resume_file: Option<PathBuf>,
     /// Whether to ask before claiming.
     pub confirmation: Confirmation,
+    /// The node DID the operator expects (`--expect-node`), as `stratumd`
+    /// printed it at start. When given, the bootstrap token is sent only if
+    /// `/readyz` reports this DID and the claim body names it. When `None`,
+    /// setup trusts whatever answers on the loopback port.
+    pub expect_node: Option<DidNostr>,
+    /// Also print the full configuration text whose SHA-256 the claim
+    /// binds (`--show-text`).
+    pub show_text: bool,
 }
 
 /// One node, one optional operator key file and one output format: the
@@ -388,21 +397,34 @@ impl Session {
         Ok(exit::OK)
     }
 
-    /// `stratum backup`: asks the node for a backup and prints its directory
-    /// and checkpoint, after checking that the returned manifest event's
-    /// signature verifies and that its author is the node DID reported by
-    /// `/readyz`. Signed.
+    /// `stratum backup [--expect-node <did>]`: asks the node for a backup
+    /// and prints its directory, checkpoint and configuration revision.
+    /// Signed.
+    ///
+    /// Before anything is printed, the returned manifest event must verify
+    /// (ID and signature), be of kind 30078 and be authored by the node DID
+    /// reported by `/readyz`; its content must be a `stratum-backup`
+    /// version 1 manifest naming that node and listing the three backup
+    /// files in order; and its signed `audit_checkpoint` must equal the
+    /// response's `checkpoint`. Every printed fact therefore comes from the
+    /// signed manifest. When `expect_node` is given, `/readyz` must report
+    /// it before any request is signed.
     ///
     /// # Errors
     ///
-    /// [`CliError::Refused`] for a manifest that fails verification,
-    /// `backup_refused` when the node has no backup recipient, and key,
-    /// transport, protocol and server errors.
-    pub fn backup(&self, operation_id_arg: Option<&str>) -> Result<u8, CliError> {
+    /// [`CliError::Refused`] for a manifest that fails verification or a
+    /// node other than `expect_node`, `backup_refused` when the node has no
+    /// backup recipient, and key, transport, protocol and server errors.
+    pub fn backup(
+        &self,
+        operation_id_arg: Option<&str>,
+        expect_node: Option<&DidNostr>,
+    ) -> Result<u8, CliError> {
         let operation_id = operation_id(operation_id_arg)?;
         let key = self.key()?;
         let client = self.client()?;
         let ready = readyz(&client)?;
+        check_expected_node(ready.node_did, expect_node)?;
         self.output.note(&format!(
             "operation id: {operation_id} (to retry after a lost response, pass --operation-id {operation_id})"
         ))?;
@@ -433,9 +455,13 @@ impl Session {
                 "backup checkpoint is not of the form <seq>:<64 hex>".to_owned(),
             ));
         }
+        let content =
+            check_manifest_content(manifest.content(), ready.node_did, &backup.checkpoint)?;
         let report = json!({
             "operation_id": operation_id.as_str(),
             "node_did": ready.node_did,
+            "config_revision": content.config_revision,
+            "created_at": content.created_at,
             "backup": raw,
         });
         self.output.json(&report)?;
@@ -443,6 +469,8 @@ impl Session {
             .line(&format!("directory: {}", sanitize(&backup.directory)))?;
         self.output
             .line(&format!("checkpoint: {}", backup.checkpoint))?;
+        self.output
+            .line(&format!("config revision: {}", content.config_revision))?;
         self.output.line(&format!(
             "manifest: event {} signed by the node {}",
             manifest.id(),
@@ -451,28 +479,47 @@ impl Session {
         Ok(exit::OK)
     }
 
-    /// `stratum sign-challenge --claim-body-file <file> --url <claim url>`:
+    /// `stratum sign-challenge --claim-body-file <file> --expect-node <did>`:
     /// signs a claim body offline and prints the `Authorization` header
     /// value for it. No network.
     ///
-    /// The URL is the session URL: used as is when it has a path, or with
-    /// `/api/v1/bootstrap/claim` appended when it is a bare origin. It must
-    /// equal the `url` the challenge response named. The file's bytes are
-    /// signed exactly as they are, so a trailing newline added by an editor
-    /// makes the signature fail at the node; a warning is printed if one is
+    /// Before signing, the body must name this key as claimant and
+    /// `expect_node` as the node, and must not have expired. The expected
+    /// node comes from the operator (`stratumd` prints its node DID at
+    /// start), never from the file, so a substituted claim file for another
+    /// node is refused. The configuration hash and base revision in the body
+    /// cannot be checked offline: they are signed as the node issued them.
+    /// `stratum setup` checks them against its own derivation; prefer it
+    /// when the node is reachable.
+    ///
+    /// The URL is the session URL: a bare origin gets
+    /// `/api/v1/bootstrap/claim` appended, and a URL with a path must end in
+    /// exactly that path, so no other route can be signed. It must equal
+    /// the `url` the challenge response named. The file's bytes are signed
+    /// exactly as they are, so a trailing newline added by an editor makes
+    /// the signature fail at the node; a warning is printed if one is
     /// present.
     ///
     /// # Errors
     ///
-    /// [`CliError::Refused`] when the body names another claimant or has
-    /// expired, [`CliError::FileContents`] when it is not a claim body, and
-    /// key and file errors.
-    pub fn sign_challenge(&self, claim_body_file: &Path) -> Result<u8, CliError> {
+    /// [`CliError::Usage`] for a URL with another path,
+    /// [`CliError::Refused`] when the body names another claimant or node or
+    /// has expired, [`CliError::FileContents`] when it is not a claim body,
+    /// and key and file errors.
+    pub fn sign_challenge(
+        &self,
+        claim_body_file: &Path,
+        expect_node: &DidNostr,
+    ) -> Result<u8, CliError> {
         let key = self.key()?;
         let url = if self.url.is_origin() {
             self.url.join(CLAIM)
-        } else {
+        } else if self.url.path() == CLAIM {
             self.url.to_url_string()
+        } else {
+            return Err(CliError::Usage(format!(
+                "sign-challenge signs only for the claim route: --url must be an origin or end in {CLAIM}"
+            )));
         };
         let bytes = private_file::read(claim_body_file, CLAIM_BODY_FILE_LIMIT, ModePolicy::Any)
             .map_err(|source| CliError::File {
@@ -495,7 +542,7 @@ impl Session {
                 key.public()
             )));
         }
-        body.check(client::now()?, &body.node(), &key.public())
+        body.check(client::now()?, expect_node, &key.public())
             .map_err(|err| CliError::Refused(err.to_string()))?;
         let authorization = client::sign(&key, "POST", &url, Some(body.as_bytes()))?;
         if self.output.is_json() {
@@ -645,6 +692,70 @@ pub(crate) fn readyz(client: &Client) -> Result<Readyz, CliError> {
         )));
     }
     Ok(ready)
+}
+
+/// Refuses `actual` unless it is the node DID the operator expects, when
+/// one was given.
+pub(crate) fn check_expected_node(
+    actual: DidNostr,
+    expected: Option<&DidNostr>,
+) -> Result<(), CliError> {
+    match expected {
+        Some(expected) if *expected != actual => Err(CliError::Refused(format!(
+            "the node at this url reports {actual}, not the expected {expected}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Checks the content of a validly signed backup manifest event against
+/// the node and the response's checkpoint, and returns it.
+fn check_manifest_content(
+    content: &str,
+    node: DidNostr,
+    checkpoint: &str,
+) -> Result<BackupManifest, CliError> {
+    let not_manifest =
+        || CliError::Refused("the signed event is not a stratum backup manifest".to_owned());
+    let value: Json = serde_json::from_str(content).map_err(|_| not_manifest())?;
+    if value.get("format").and_then(Json::as_str) != Some(BACKUP_FORMAT) {
+        return Err(not_manifest());
+    }
+    let version = value.get("format_version").and_then(Json::as_u64);
+    if version != Some(BACKUP_FORMAT_VERSION) {
+        return Err(CliError::Refused(format!(
+            "the backup manifest has format version {}; this client reads version {BACKUP_FORMAT_VERSION}",
+            version.map_or_else(|| "none".to_owned(), |v| v.to_string())
+        )));
+    }
+    let manifest = BackupManifest::deserialize(&value).map_err(|_| not_manifest())?;
+    if manifest.format != BACKUP_FORMAT || manifest.format_version != BACKUP_FORMAT_VERSION {
+        return Err(not_manifest());
+    }
+    if manifest.node_did != node {
+        return Err(CliError::Refused(format!(
+            "the backup manifest is for node {}, not {node}",
+            manifest.node_did
+        )));
+    }
+    if manifest.audit_checkpoint != checkpoint {
+        return Err(CliError::Refused(format!(
+            "the signed manifest's audit checkpoint {} differs from the reported {checkpoint}",
+            sanitize(&manifest.audit_checkpoint)
+        )));
+    }
+    if !manifest
+        .files
+        .iter()
+        .map(|file| file.name.as_str())
+        .eq(BACKUP_FILES)
+    {
+        return Err(CliError::Refused(format!(
+            "the backup manifest does not list exactly {}",
+            BACKUP_FILES.join(", ")
+        )));
+    }
+    Ok(manifest)
 }
 
 /// Sends a preview request.

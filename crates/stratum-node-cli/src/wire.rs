@@ -135,6 +135,46 @@ pub(crate) struct BackupResponse {
     pub(crate) checkpoint: String,
 }
 
+/// The name in a backup manifest's `format` member.
+pub(crate) const BACKUP_FORMAT: &str = "stratum-backup";
+
+/// The only backup manifest `format_version` this client reads.
+pub(crate) const BACKUP_FORMAT_VERSION: u64 = 1;
+
+/// The files a backup manifest lists, in its fixed order.
+pub(crate) const BACKUP_FILES: [&str; 3] = ["stratum.db", "stratum.toml", "node-key.age"];
+
+/// The content of the signed backup manifest event: the controller's
+/// format (`stratum-backup`, version 1).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BackupManifest {
+    pub(crate) format: String,
+    pub(crate) format_version: u64,
+    pub(crate) node_did: DidNostr,
+    pub(crate) created_at: UnixTime,
+    pub(crate) config_revision: u64,
+    pub(crate) audit_checkpoint: String,
+    pub(crate) files: Vec<ManifestFile>,
+}
+
+/// One file listed in a [`BackupManifest`].
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManifestFile {
+    pub(crate) name: String,
+    #[expect(
+        dead_code,
+        reason = "parsed to check the format; checked by stratumd restore"
+    )]
+    pub(crate) sha256: Sha256Digest,
+    #[expect(
+        dead_code,
+        reason = "parsed to check the format; checked by stratumd restore"
+    )]
+    pub(crate) size: u64,
+}
+
 /// The error envelope every failing route returns.
 ///
 /// The contract says an `invalid` error "adds `errors`" without saying at

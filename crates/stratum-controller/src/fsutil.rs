@@ -3,9 +3,11 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use stratum_node_core::Sha256Digest;
 
@@ -135,9 +137,6 @@ pub enum ReadFileError {
         /// The limit in bytes.
         max: u64,
     },
-    /// The file was replaced between inspection and opening.
-    #[error("file changed while it was being opened")]
-    Changed,
     /// The file could not be read.
     #[error("file could not be read")]
     Io(#[source] io::Error),
@@ -153,33 +152,37 @@ pub(crate) struct ReadRules {
 }
 
 /// Opens `path` as a regular file without following a symlink at the final
-/// component: `lstat`, then open, then compare device and inode so a file
-/// swapped in between is refused.
+/// component, then checks type, mode and size on the open handle.
+///
+/// The open uses `O_NOFOLLOW` (a symlink is refused, never followed),
+/// `O_NONBLOCK` (a FIFO swapped in cannot stall the open waiting for a
+/// writer) and `O_NOCTTY`; every check then runs on the descriptor with
+/// `fstat`, so there is no window between check and use. This is the
+/// pattern `stratum-signer` uses for the keystore (round 3 review A20).
 pub(crate) fn open_regular(path: &Path, rules: ReadRules) -> Result<(File, u64), ReadFileError> {
-    let before = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(ReadFileError::Missing),
-        Err(err) => return Err(ReadFileError::Io(err)),
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Err(ReadFileError::Missing),
+        Err(Errno::LOOP) => return Err(ReadFileError::Symlink),
+        // A socket cannot be opened at all; it is not a regular file either.
+        Err(Errno::NXIO) => return Err(ReadFileError::NotRegularFile),
+        Err(err) => return Err(ReadFileError::Io(err.into())),
     };
-    if before.file_type().is_symlink() {
-        return Err(ReadFileError::Symlink);
-    }
-    if !before.file_type().is_file() {
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(ReadFileError::Io)?;
+    if !meta.file_type().is_file() {
         return Err(ReadFileError::NotRegularFile);
     }
-    let mode = before.permissions().mode() & 0o777;
+    let mode = meta.permissions().mode() & 0o777;
     if rules.owner_only && mode & 0o077 != 0 {
         return Err(ReadFileError::InsecureMode { mode });
     }
-    if before.len() > rules.max_len {
+    if meta.len() > rules.max_len {
         return Err(ReadFileError::TooLarge { max: rules.max_len });
     }
-    let file = File::open(path).map_err(ReadFileError::Io)?;
-    let after = file.metadata().map_err(ReadFileError::Io)?;
-    if after.dev() != before.dev() || after.ino() != before.ino() || !after.is_file() {
-        return Err(ReadFileError::Changed);
-    }
-    Ok((file, before.len()))
+    Ok((file, meta.len()))
 }
 
 /// Reads a whole regular file under `rules`.
@@ -270,5 +273,131 @@ impl Drop for DirGuard {
         if let Some(path) = self.0.take() {
             let _ = fs::remove_dir_all(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use rustix::fs::{FileType, Mode, CWD};
+
+    use super::{open_regular, ReadFileError, ReadRules};
+
+    const RULES: ReadRules = ReadRules {
+        owner_only: false,
+        max_len: 1024,
+    };
+
+    fn mkfifo(path: &Path) {
+        rustix::fs::mknodat(CWD, path, FileType::Fifo, Mode::from_raw_mode(0o600), 0)
+            .expect("mkfifo");
+    }
+
+    /// Runs `open_regular` on a thread and fails the test, rather than
+    /// hanging it, if the open blocks.
+    fn open_promptly(path: &Path) -> Result<u64, ReadFileError> {
+        let (tx, rx) = mpsc::channel();
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_regular(&path, RULES).map(|(_, len)| len));
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("open_regular returned without blocking")
+    }
+
+    /// A20: the open itself refuses a FIFO without blocking. Before the fix
+    /// the type was checked with `lstat` and the file then opened with a
+    /// plain blocking `open`, so a FIFO swapped in between those two calls
+    /// blocked the open waiting for a writer. That race cannot be staged
+    /// deterministically; this test runs the open step alone on a FIFO.
+    #[test]
+    fn fifo_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let fifo = dir.path().join("manifest.json");
+        mkfifo(&fifo);
+        assert!(
+            matches!(open_promptly(&fifo), Err(ReadFileError::NotRegularFile)),
+            "fifo refused"
+        );
+    }
+
+    /// A20: a symlink at the final component is refused by the open, even
+    /// when it points at a FIFO or a regular file.
+    #[test]
+    fn symlinks_are_refused_by_the_open() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let fifo = dir.path().join("fifo");
+        mkfifo(&fifo);
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"content").expect("file");
+        for target in [&fifo, &file] {
+            let link = dir.path().join(format!(
+                "link-to-{}",
+                target.file_name().expect("name").to_string_lossy()
+            ));
+            std::os::unix::fs::symlink(target, &link).expect("symlink");
+            assert!(
+                matches!(open_promptly(&link), Err(ReadFileError::Symlink)),
+                "symlink to {} refused",
+                target.display()
+            );
+        }
+    }
+
+    /// The checks run on the handle: a regular file within the rules opens,
+    /// a missing one is `Missing`, an oversized one `TooLarge`, and a
+    /// group-readable one is refused under `owner_only`.
+    #[test]
+    fn regular_file_rules_apply_on_the_handle() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"content").expect("file");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        assert_eq!(open_promptly(&file).expect("opens"), 7, "length");
+        assert!(
+            matches!(
+                open_regular(
+                    &file,
+                    ReadRules {
+                        owner_only: true,
+                        max_len: 1024
+                    }
+                ),
+                Err(ReadFileError::InsecureMode { mode: 0o640 })
+            ),
+            "group-readable refused for owner-only reads"
+        );
+        assert!(
+            matches!(
+                open_regular(
+                    &file,
+                    ReadRules {
+                        owner_only: false,
+                        max_len: 3
+                    }
+                ),
+                Err(ReadFileError::TooLarge { max: 3 })
+            ),
+            "oversized refused"
+        );
+        assert!(
+            matches!(
+                open_promptly(&dir.path().join("absent")),
+                Err(ReadFileError::Missing)
+            ),
+            "missing"
+        );
+        assert!(
+            matches!(
+                open_promptly(dir.path()),
+                Err(ReadFileError::NotRegularFile)
+            ),
+            "a directory is not a regular file"
+        );
     }
 }

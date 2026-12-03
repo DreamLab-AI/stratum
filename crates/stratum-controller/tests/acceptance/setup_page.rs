@@ -98,19 +98,66 @@ fn e1_2_setup_page_renders_every_field() {
     );
 }
 
-/// The page escapes the node name, the one piece of operator text it shows.
+/// Round 3 review A30 and X1: the unauthenticated page shows nothing from
+/// the current configuration and no absolute path, before or after
+/// binding. A configured node name (with markup in it) appears neither raw
+/// nor escaped; the token file is named relative to the state directory;
+/// the request's `Host` is still shown only as validated. Before the fix
+/// the page showed the escaped node name and the token file's absolute
+/// path.
 #[test]
-fn setup_page_escapes_dynamic_text() {
+fn a30_setup_page_shows_no_configuration_and_no_absolute_path() {
     let (volume, server) = Server::fresh();
+    let state_text = volume.state.to_str().expect("utf-8 path").to_owned();
+    let volume_text = volume.dir.path().to_str().expect("utf-8 path").to_owned();
+
+    let before = server.get("/setup").text();
+    assert!(
+        before.contains("data-token-file=\"bootstrap-token\""),
+        "token file named relative to the state directory: {before}"
+    );
+    assert!(
+        before.contains("<code>bootstrap-token</code> in the node's state directory"),
+        "token file shown by name"
+    );
+
     let mut changes = initial_changes(&volume);
     changes.as_array_mut().expect("array")[1] =
-        json!({"path": "node.name", "value": "<b>x</b>&\"'"});
+        json!({"path": "node.name", "value": "<b>a30-secret</b>&\"'"});
     bind_with(&server, &admin(), &changes);
-    let page = server.get("/setup").text();
-    assert!(!page.contains("<b>x</b>"), "raw markup absent");
+    let after = server.get("/setup").text();
+
+    for (when, page) in [("before binding", &before), ("after binding", &after)] {
+        assert!(
+            !page.contains("a30-secret"),
+            "{when}: configured node name absent, raw or escaped"
+        );
+        assert!(
+            !page.contains(&state_text) && !page.contains(&volume_text),
+            "{when}: no absolute path ({state_text})"
+        );
+        assert!(
+            !page.contains(volume.backups.to_str().expect("utf-8 path")),
+            "{when}: configured backup directory absent"
+        );
+        assert!(
+            page.contains(&server.node_did.to_string()),
+            "{when}: node DID shown"
+        );
+    }
+    assert!(after.contains(">ready<"), "status shown after binding");
     assert!(
-        page.contains("&lt;b&gt;x&lt;/b&gt;&amp;&quot;&#39;"),
-        "escaped name present"
+        after.contains("<dt>Head revision</dt><dd>1</dd>"),
+        "head revision shown after binding"
+    );
+    assert!(
+        !after.contains("<dt>Bootstrap token</dt>"),
+        "no token row once bound"
+    );
+    let js = server.get("/setup/setup.js").text();
+    assert!(
+        js.contains("quote(\"STATE_DIR/\" + tokenFile)"),
+        "the printed setup command uses the STATE_DIR placeholder"
     );
     let evil = server.send(&crate::common::Req::get("/setup").host("localhost:1"));
     assert!(

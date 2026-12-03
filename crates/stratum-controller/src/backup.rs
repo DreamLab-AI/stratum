@@ -8,8 +8,21 @@ use stratum_node_core::{DidNostr, Revision, SignedEvent, UnixTime};
 use stratum_signer::{NodeSigner, PqRecipient};
 use stratum_store::{Checkpoint, Store};
 
+// The configuration crate refuses recipient lists the signer cannot encrypt
+// to. The two limits are separate constants in separate crates; this fails
+// the build if they ever differ.
+const _: () = assert!(
+    stratum_node_config::MAX_BACKUP_RECIPIENTS == stratum_signer::MAX_BACKUP_RECIPIENTS,
+    "the configuration and signer recipient limits differ"
+);
+
 use crate::boot::BACKUP_STAGING_PREFIX;
 use crate::fsutil::{self, DirGuard};
+
+/// Prefix of a finished backup directory's name:
+/// `backup-<unix time>-<8 lowercase hex>`. Its staging directory carries
+/// [`BACKUP_STAGING_PREFIX`] in front.
+pub(crate) const BACKUP_DIR_PREFIX: &str = "backup-";
 
 /// Version of the backup directory format and its manifest.
 pub const BACKUP_FORMAT_VERSION: u32 = 1;
@@ -188,7 +201,7 @@ pub(crate) fn create(
 ) -> Result<CreatedBackup, BackupError> {
     fsutil::create_dir_all(backup_dir).map_err(io_step("directory creation"))?;
     let name = format!(
-        "backup-{}-{}",
+        "{BACKUP_DIR_PREFIX}{}-{}",
         now.as_secs(),
         fsutil::random_hex(4).map_err(io_step("naming"))?
     );

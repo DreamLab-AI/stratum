@@ -303,3 +303,84 @@ fn e1_15_recipient_applied_live() {
         .expect("did");
     assert_eq!(did, server.node_did, "manifest signed by the node key");
 }
+
+/// Round 3 review A22: start-up removes only directories named exactly as
+/// a backup's staging directory and owned by this user. Other entries that
+/// merely begin `.staging-` (a hand-made directory, near-miss names, a
+/// regular file, a symbolic link to a directory) are kept, contents and
+/// all. Before the fix every `.staging-*` entry was removed.
+#[test]
+fn a22_start_up_removes_only_exact_staging_directories() {
+    let (volume, server, _identity) = node_with_recipient();
+    server.stop();
+    std::fs::create_dir_all(&volume.backups).expect("backup directory");
+    let exact = volume.backups.join(".staging-backup-1-deadbeef");
+    std::fs::create_dir(&exact).expect("stale staging");
+    std::fs::write(exact.join("stratum.db"), b"partial").expect("partial file");
+    let elsewhere = volume.dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("link target");
+    std::fs::write(elsewhere.join("keep"), b"keep").expect("target content");
+    let mut kept = Vec::new();
+    for dir in [
+        ".staging-import",
+        ".staging-backup-1-DEADBEEF",
+        ".staging-backup-1-deadbeef0",
+        ".staging-backup-x-deadbeef",
+    ] {
+        let path = volume.backups.join(dir);
+        std::fs::create_dir(&path).expect("unrelated directory");
+        std::fs::write(path.join("data"), b"keep").expect("unrelated content");
+        kept.push(dir);
+    }
+    std::fs::write(volume.backups.join(".staging-backup-2-deadbeef"), b"keep")
+        .expect("regular file with a staging name");
+    kept.push(".staging-backup-2-deadbeef");
+    std::os::unix::fs::symlink(
+        &elsewhere,
+        volume.backups.join(".staging-backup-3-deadbeef"),
+    )
+    .expect("symlink with a staging name");
+    kept.push(".staging-backup-3-deadbeef");
+
+    let _server = Server::start(&volume.state, &ManualClock::new(T0));
+    let names = backup_dirs(&volume);
+    assert!(
+        !names.iter().any(|n| n == ".staging-backup-1-deadbeef"),
+        "the exact staging directory is removed: {names:?}"
+    );
+    for name in &kept {
+        assert!(names.iter().any(|n| n == name), "{name} kept: {names:?}");
+    }
+    for dir in &kept[..4] {
+        assert_eq!(
+            std::fs::read(volume.backups.join(dir).join("data")).expect("content kept"),
+            b"keep",
+            "{dir} contents kept"
+        );
+    }
+    assert_eq!(
+        std::fs::read(elsewhere.join("keep")).expect("link target kept"),
+        b"keep",
+        "symlink target untouched"
+    );
+}
+
+/// Round 3 review A22: in a backup directory other users can write to, a
+/// staging-named directory may be the operator's own finished backup
+/// renamed by someone else, so start-up removes nothing there.
+#[test]
+fn a22_no_clean_up_in_a_backup_directory_others_can_write() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (volume, server, _identity) = node_with_recipient();
+    server.stop();
+    std::fs::create_dir_all(&volume.backups).expect("backup directory");
+    let exact = volume.backups.join(".staging-backup-1-deadbeef");
+    std::fs::create_dir(&exact).expect("staging-named directory");
+    std::fs::set_permissions(&volume.backups, std::fs::Permissions::from_mode(0o777))
+        .expect("chmod");
+    let _server = Server::start(&volume.state, &ManualClock::new(T0));
+    std::fs::set_permissions(&volume.backups, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod back");
+    assert!(exact.is_dir(), "nothing removed from a shared directory");
+}

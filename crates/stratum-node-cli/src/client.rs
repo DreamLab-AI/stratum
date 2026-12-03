@@ -95,6 +95,12 @@ impl Response {
 /// straight to the loopback socket, and a signed request is never replayed
 /// to another URL. `Host` is always sent as `<host>:<port>` so the URL the
 /// node rebuilds from it equals the URL that was signed.
+///
+/// The URL handed to ureq names the address literal from
+/// [`LoopbackUrl::connect_host`], never `localhost`, so no name lookup
+/// happens: the default resolver turns a literal into its address without
+/// asking the system resolver. The signed URL and `Host` keep the host as
+/// the operator wrote it.
 #[derive(Debug)]
 pub(crate) struct Client {
     origin: LoopbackUrl,
@@ -121,9 +127,26 @@ impl Client {
         }
     }
 
-    /// Returns the absolute URL of `path` on this origin.
+    /// Returns the absolute URL of `path` on this origin, as signed and as
+    /// the node rebuilds it from `Host`.
     pub(crate) fn url(&self, path: &str) -> String {
         self.origin.join(path)
+    }
+
+    /// Returns the URL to dial for `url`, a URL on this origin: the same
+    /// path on the address literal the origin connects to.
+    fn connect_url(&self, url: &str) -> Result<String, CliError> {
+        let origin = self.origin.join("");
+        let path = url
+            .strip_prefix(&origin)
+            .filter(|path| path.starts_with('/'))
+            .ok_or_else(|| {
+                CliError::Local(format!(
+                    "refusing to send a request for {} through a client for {origin}",
+                    sanitize(url)
+                ))
+            })?;
+        Ok(connect_url(&self.origin, path))
     }
 
     /// Sends `GET path`, signed by `key` when given.
@@ -133,7 +156,10 @@ impl Client {
         key: Option<&NostrSecretKey>,
     ) -> Result<Response, CliError> {
         let url = self.url(path);
-        let mut request = self.agent.get(&url).header("Host", self.origin.authority());
+        let mut request = self
+            .agent
+            .get(connect_url(&self.origin, path))
+            .header("Host", self.origin.authority());
         if let Some(key) = key {
             let authorization = sign(key, "GET", &url, None)?;
             request = request.header("Authorization", authorization);
@@ -167,7 +193,7 @@ impl Client {
     ) -> Result<Response, CliError> {
         let mut request = self
             .agent
-            .post(url)
+            .post(self.connect_url(url)?)
             .header("Host", self.origin.authority())
             .header("Content-Type", JSON);
         if let Some(value) = authorization {
@@ -199,6 +225,11 @@ impl Client {
             })?;
         Ok(Response { status, body })
     }
+}
+
+/// Returns `http://<connect host>:<port><path>` for `origin`.
+fn connect_url(origin: &LoopbackUrl, path: &str) -> String {
+    format!("http://{}:{}{path}", origin.connect_host(), origin.port())
 }
 
 /// Maps a transport failure; nothing but the URL and the error kind is kept.
@@ -243,4 +274,48 @@ pub(crate) fn sign(
     let aux = random_32()?;
     key.sign_request(&ExpectedRequest::new(method, url, body), now()?, &aux)
         .map_err(|err| CliError::Local(format!("signing the request failed: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(url: &str) -> Client {
+        Client::new(url.parse().expect("valid url"))
+    }
+
+    #[test]
+    fn localhost_is_dialled_as_127_0_0_1_and_signed_as_localhost() {
+        let client = client("http://localhost:7460");
+        assert_eq!(client.url("/readyz"), "http://localhost:7460/readyz");
+        assert_eq!(
+            client
+                .connect_url("http://localhost:7460/api/v1/bootstrap/claim")
+                .expect("same origin"),
+            "http://127.0.0.1:7460/api/v1/bootstrap/claim"
+        );
+    }
+
+    #[test]
+    fn literals_are_dialled_as_written() {
+        for (origin, url) in [
+            ("http://127.0.0.2:80", "http://127.0.0.2:80/readyz"),
+            ("http://[::1]:7460", "http://[::1]:7460/readyz"),
+        ] {
+            let client = client(origin);
+            assert_eq!(client.connect_url(url).expect("same origin"), url);
+        }
+    }
+
+    #[test]
+    fn a_url_on_another_origin_is_never_dialled() {
+        let client = client("http://localhost:7460");
+        assert!(client
+            .connect_url("http://localhost:7461/api/v1/bootstrap/claim")
+            .is_err());
+        assert!(client
+            .connect_url("http://localhost:74601/api/v1/bootstrap/claim")
+            .is_err());
+        assert!(client.connect_url("http://192.0.2.1:7460/x").is_err());
+    }
 }

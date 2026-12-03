@@ -41,7 +41,9 @@
 //!
 //! `backup.age_recipients` accepts only post-quantum hybrid age recipients
 //! (`age1pq1…`), checked structurally (lowercase Bech32, checksum, padding,
-//! key length) without depending on `age`.
+//! key length) without depending on `age`. The list holds at most
+//! [`MAX_BACKUP_RECIPIENTS`] (32) entries, the most a Stratum node encrypts a
+//! backup to.
 //!
 //! # Examples
 //!
@@ -79,7 +81,10 @@ pub use document::{ConfigDocument, MAX_DOCUMENT_BYTES};
 pub use edit::{preview, Change, FieldChange, Preview, REDACTED};
 pub use error::{PreviewError, ValidationError, ValidationErrorKind, ValidationErrors};
 pub use public::{PublicConfig, PublicHash, PublicIter, PUBLIC_HASH_VERSION};
-pub use schema::{schema, ApplyClass, FieldDescriptor, Fields, Schema, ValueType, SCHEMA_VERSION};
+pub use schema::{
+    schema, ApplyClass, FieldDescriptor, Fields, Schema, ValueType, MAX_BACKUP_RECIPIENTS,
+    SCHEMA_VERSION,
+};
 pub use value::Value;
 
 /// Compiles and runs the README example as a doctest.

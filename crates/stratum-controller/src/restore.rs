@@ -47,8 +47,13 @@ pub struct FileRefusal {
     pub reason: ReadFileError,
 }
 
-/// Why `stratumd restore` refused. The destination is untouched in every
-/// case.
+/// Why `stratumd restore` refused, or that it installed without being able
+/// to confirm durability.
+///
+/// The destination is untouched in every case except
+/// [`RestoreError::InstalledUnconfirmed`], which is reported only after the
+/// single rename that installs the restored state directory, when the
+/// following sync of the parent directory failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RestoreError {
@@ -159,12 +164,28 @@ pub enum RestoreError {
     /// The staged store could not be prepared.
     #[error("staged store could not be prepared: {0}")]
     StagedStore(String),
-    /// A filesystem step failed.
+    /// A filesystem step failed. The destination is untouched.
     #[error("restore {step} failed")]
     Io {
         /// The step.
         step: &'static str,
         /// The cause.
+        #[source]
+        source: io::Error,
+    },
+    /// **Installed, durability not confirmed.** Every check passed and the
+    /// restored state directory was renamed into place, so the destination
+    /// now holds the restored state, but syncing the parent directory
+    /// afterwards failed: after a crash or power loss the rename may not
+    /// survive. The restore is not undone (a rollback after a durability
+    /// error could not restore the old guarantee either). Run `sync`, check
+    /// the destination with `stratumd verify-restore`, and restore again
+    /// into an empty directory if it is missing.
+    #[error("restore installed the state directory, but its durability could not be confirmed")]
+    InstalledUnconfirmed {
+        /// What was installed.
+        report: Box<RestoreReport>,
+        /// The failed sync.
         #[source]
         source: io::Error,
     },
@@ -309,10 +330,17 @@ fn manifest_checkpoint(manifest: &Manifest) -> Result<Checkpoint, RestoreError> 
 /// See the crate documentation for the procedure. `now` stamps the restore
 /// audit record.
 ///
+/// The rename of the staged state directory onto the destination is the
+/// commit point. Before it, the staged directory and the parent directory
+/// are synced, so a failure there leaves the destination untouched; after
+/// it, the parent is synced once more to make the rename durable.
+///
 /// # Errors
 ///
 /// One [`RestoreError`] variant per refusal; the destination is untouched
-/// and the staging directory removed in every case.
+/// and the staging directory removed in every case but one:
+/// [`RestoreError::InstalledUnconfirmed`] means the restored state **was
+/// installed** and only the final directory sync failed.
 pub fn restore(
     from: &Path,
     state_dir: &Path,
@@ -407,13 +435,47 @@ pub fn restore(
     let checkpoint = finish_staged_store(&state, &event, backup_checkpoint, now)?;
     projection::write(&state, &config_text).map_err(io_step("configuration projection"))?;
     fsutil::sync_dir(&state).map_err(io_step("staging sync"))?;
-
-    fs::rename(&state, state_dir).map_err(io_step("install"))?;
+    fsutil::sync_dir(&staging).map_err(io_step("staging sync"))?;
     fsutil::sync_dir(&parent).map_err(io_step("parent sync"))?;
-    Ok(RestoreReport {
+
+    let report = RestoreReport {
         node_did: *expected,
         backup_checkpoint,
         checkpoint,
+    };
+    match install(&state, state_dir, &parent, fsutil::sync_dir)? {
+        Installed::Durable => Ok(report),
+        Installed::Unconfirmed(source) => Err(RestoreError::InstalledUnconfirmed {
+            report: Box::new(report),
+            source,
+        }),
+    }
+}
+
+/// How [`install`] ended once the rename had succeeded.
+#[derive(Debug)]
+enum Installed {
+    /// The parent directory was synced after the rename.
+    Durable,
+    /// The rename happened, but syncing the parent failed.
+    Unconfirmed(io::Error),
+}
+
+/// Renames the staged `state` directory onto `dest` (the commit point),
+/// then syncs `parent` with `sync_parent`. An error is returned only when
+/// the rename itself fails, which leaves `dest` untouched; a failed sync
+/// after it is [`Installed::Unconfirmed`], never an error, because `dest`
+/// has already changed.
+fn install(
+    state: &Path,
+    dest: &Path,
+    parent: &Path,
+    sync_parent: fn(&Path) -> io::Result<()>,
+) -> Result<Installed, RestoreError> {
+    fs::rename(state, dest).map_err(io_step("install"))?;
+    Ok(match sync_parent(parent) {
+        Ok(()) => Installed::Durable,
+        Err(err) => Installed::Unconfirmed(err),
     })
 }
 
@@ -616,4 +678,70 @@ pub fn audit_verify(
         None => store.verify_audit(),
     }
     .map_err(AuditVerifyError::Chain)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::Path;
+
+    use super::{install, Installed, RestoreError};
+
+    fn failing_sync(_: &Path) -> io::Result<()> {
+        Err(io::Error::other("injected sync failure"))
+    }
+
+    /// A21: a sync failure after the install rename is reported as
+    /// "installed, durability not confirmed", never as a refusal that
+    /// would claim the destination is untouched. Before the fix the same
+    /// sequence returned `RestoreError::Io { step: "parent sync" }` although
+    /// the destination had been replaced. The old code had no seam to inject
+    /// the sync failure, so this test could not be run against it.
+    #[test]
+    fn sync_failure_after_rename_reports_installed() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let staged = dir.path().join(".stratum-restore-test").join("state");
+        std::fs::create_dir_all(&staged).expect("staged state");
+        std::fs::write(staged.join("stratum.db"), b"restored").expect("staged file");
+        let dest = dir.path().join("state");
+        std::fs::create_dir(&dest).expect("empty destination");
+
+        let outcome = install(&staged, &dest, dir.path(), failing_sync).expect("renamed");
+        assert!(
+            matches!(outcome, Installed::Unconfirmed(_)),
+            "reported as installed without confirmed durability: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("stratum.db")).expect("installed file"),
+            b"restored",
+            "the destination holds the restored state"
+        );
+    }
+
+    /// A21: a failed rename leaves the destination untouched and is an
+    /// ordinary refusal.
+    #[test]
+    fn failed_rename_leaves_destination_untouched() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let staged = dir.path().join("missing-state");
+        let dest = dir.path().join("state");
+        std::fs::create_dir(&dest).expect("destination");
+        std::fs::write(dest.join("keep"), b"keep").expect("existing file");
+        let outcome = install(&staged, &dest, dir.path(), failing_sync);
+        assert!(
+            matches!(
+                outcome,
+                Err(RestoreError::Io {
+                    step: "install",
+                    ..
+                })
+            ),
+            "refused before the commit point: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("keep")).expect("kept"),
+            b"keep",
+            "destination untouched"
+        );
+    }
 }

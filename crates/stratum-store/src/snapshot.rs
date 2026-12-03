@@ -35,6 +35,7 @@ pub(crate) fn write(conn: &Connection, dest: &Path) -> Result<(), SnapshotError>
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(SnapshotError::Io(error)),
     }
+    target.refuse_sidecars()?;
     let staging = Staging::create(&target.dir)?;
     staging.check_directory_owner(&target.dir)?;
     fill(conn, &staging)?;
@@ -75,11 +76,30 @@ impl Target {
             .parent()
             .ok_or(SnapshotError::InvalidDestination)?
             .to_path_buf();
+        // Closed to group and others entirely, as the contract requires of
+        // snapshot directories (round 3 review C-A1): not only unwritable
+        // but unreadable and unsearchable, so other users cannot list or
+        // watch snapshot activity.
         let meta = fs::metadata(&dir).map_err(SnapshotError::Io)?;
-        if !meta.is_dir() || meta.permissions().mode() & 0o022 != 0 {
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
             return Err(SnapshotError::InsecureDirectory);
         }
         Ok(Self { dest, dir })
+    }
+
+    /// Refuses when a SQLite sidecar of the destination name (`-wal`,
+    /// `-shm`, `-journal`) already exists, without touching it. Published
+    /// beside one, the snapshot would fail the store's own open checks or,
+    /// worse, be read together with a stale journal (round 3 review C-A2).
+    fn refuse_sidecars(&self) -> Result<(), SnapshotError> {
+        for suffix in SIDECARS {
+            match fs::symlink_metadata(with_suffix(&self.dest, suffix)) {
+                Ok(_) => return Err(SnapshotError::SidecarExists),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(SnapshotError::Io(error)),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -179,6 +199,9 @@ impl Staging {
             return Err(replaced());
         }
         self.file.sync_all().map_err(SnapshotError::Io)?;
+        // Checked again just before publication; a sidecar created in the
+        // short window after this is the directory owner's own doing.
+        target.refuse_sidecars()?;
         match fs::hard_link(&self.path, &target.dest) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -338,6 +361,47 @@ mod tests {
             b"replacement",
             "a file that is not the staging inode is not removed"
         );
+    }
+
+    /// C-A1: a snapshot directory must be closed to group and others
+    /// entirely. Before the fix only group or other *write* access was
+    /// refused, so `0755` and `0750` were accepted.
+    #[test]
+    fn directory_open_to_group_or_others_is_refused() {
+        let dir = private_dir();
+        let dest = dir.path().join("snapshot.db");
+        for mode in [0o755, 0o750, 0o705, 0o710, 0o701] {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).expect("chmod");
+            assert!(
+                matches!(
+                    Target::resolve(&dest),
+                    Err(SnapshotError::InsecureDirectory)
+                ),
+                "mode {mode:o} refused"
+            );
+        }
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert!(Target::resolve(&dest).is_ok(), "0700 accepted");
+    }
+
+    /// C-A2: an existing sidecar of the destination name refuses the
+    /// snapshot and is left as it was. Before the fix only the destination
+    /// itself was checked.
+    #[test]
+    fn existing_destination_sidecar_is_refused_and_kept() {
+        let dir = private_dir();
+        let target = Target::resolve(&dir.path().join("snapshot.db")).expect("target");
+        for suffix in SIDECARS {
+            let side = with_suffix(&target.dest, suffix);
+            fs::write(&side, b"leftover").expect("leftover sidecar");
+            assert!(
+                matches!(target.refuse_sidecars(), Err(SnapshotError::SidecarExists)),
+                "{suffix} refused"
+            );
+            assert_eq!(fs::read(&side).expect("kept"), b"leftover", "{suffix} kept");
+            fs::remove_file(&side).expect("clean up");
+        }
+        assert!(target.refuse_sidecars().is_ok(), "no sidecar, no refusal");
     }
 
     #[test]

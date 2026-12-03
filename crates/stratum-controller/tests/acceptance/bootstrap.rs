@@ -530,3 +530,68 @@ fn e1_8_resend_after_the_clock_window_returns_stored_result() {
     ));
     assert_eq!(server.send(&tampered).status, 401, "altered resend refused");
 }
+
+/// Round 3 review A11: when activating revision 1 fails after the claim
+/// commits, readiness reports `degraded` and the process keeps running the
+/// configuration the store's active marker names (none: the seed), instead
+/// of the claimed one. The claimed configuration names a backup recipient,
+/// so a backup tells which configuration is running: before the fix it was
+/// built (the claimed configuration was installed in memory); now it is
+/// refused for lack of a recipient. A restart activates the head and heals.
+#[test]
+fn a11_failed_activation_after_claim_keeps_memory_and_store_consistent() {
+    use stratum_controller::ManualClock;
+
+    use crate::common::{backup_body, bind_with, pq_identity, T0};
+
+    let (volume, server) = Server::fresh();
+    let conn = rusqlite::Connection::open(volume.state.join("stratum.db")).expect("sqlite");
+    conn.execute_batch(
+        "CREATE TRIGGER fail_activation BEFORE UPDATE OF active_revision ON config_state \
+         BEGIN SELECT RAISE(ABORT, 'injected activation failure'); END;",
+    )
+    .expect("trigger");
+    let (_identity, recipient) = pq_identity();
+    let mut changes = initial_changes(&volume);
+    changes
+        .as_array_mut()
+        .expect("array")
+        .push(json!({"path": "backup.age_recipients", "value": [recipient]}));
+    bind_with(&server, &admin(), &changes);
+
+    let ready = server.get("/readyz");
+    assert_eq!(ready.status, 503, "degraded: {}", ready.text());
+    assert_eq!(ready.json()["status"], "degraded", "status");
+    assert_eq!(ready.json()["head_revision"], 1, "claim committed");
+    assert_eq!(ready.json()["active_revision"], 0, "activation failed");
+    assert_eq!(
+        ready.json()["public_config_hash"],
+        Value::Null,
+        "no active configuration"
+    );
+    let backup =
+        server.send(&server.signed_post(&admin(), "/api/v1/backup", &backup_body(&server, "a11")));
+    assert_eq!(
+        (backup.status, backup.code()),
+        (409, "backup_refused".to_owned()),
+        "the claimed configuration is not running: {}",
+        backup.text()
+    );
+
+    server.stop();
+    conn.execute_batch("DROP TRIGGER fail_activation")
+        .expect("drop trigger");
+    drop(conn);
+    let server = Server::start(&volume.state, &ManualClock::new(T0));
+    let ready = server.get("/readyz");
+    assert_eq!(ready.json()["status"], "ready", "healed at restart");
+    assert_eq!(ready.json()["active_revision"], 1, "head activated");
+    let backup =
+        server.send(&server.signed_post(&admin(), "/api/v1/backup", &backup_body(&server, "a11b")));
+    assert_eq!(
+        backup.status,
+        200,
+        "claimed configuration now running: {}",
+        backup.text()
+    );
+}

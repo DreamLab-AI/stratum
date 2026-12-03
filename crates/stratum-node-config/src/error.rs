@@ -36,6 +36,7 @@ pub enum ValidationErrorKind {
 /// The message is lowercase, has no trailing punctuation and never contains
 /// the value of a secret-reference field.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+#[non_exhaustive]
 pub struct ValidationError {
     kind: ValidationErrorKind,
     path: Option<String>,
@@ -93,6 +94,7 @@ impl std::error::Error for ValidationError {}
 /// unknown keys in document order, then field errors in schema order, then
 /// cross-field conflicts. Serialises as a JSON array of errors.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ValidationErrors {
     errors: Vec<ValidationError>,
 }

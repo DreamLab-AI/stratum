@@ -4,6 +4,7 @@
 use std::net::{Ipv6Addr, SocketAddr};
 
 use crate::recipient;
+use crate::schema::MAX_BACKUP_RECIPIENTS;
 use crate::value::Value;
 
 /// Longest accepted `node.name`, in characters.
@@ -166,10 +167,18 @@ pub(crate) fn distinct_dirs(state_dir: &str, backup_dir: &str) -> Result<(), Str
     }
 }
 
-/// Every entry must be an age post-quantum hybrid recipient (ADR D14); see
-/// [`crate::recipient`] for exactly what is checked.
+/// At most [`MAX_BACKUP_RECIPIENTS`] entries, each an age post-quantum
+/// hybrid recipient (ADR D14); see [`crate::recipient`] for exactly what is
+/// checked. The count is checked first, so a list that is too long is
+/// reported as such whatever its entries hold.
 pub(crate) fn age_recipients(value: &Value) -> Result<(), String> {
     let list = value.as_string_list().unwrap_or_default();
+    if list.len() > MAX_BACKUP_RECIPIENTS {
+        return Err(format!(
+            "must hold at most {MAX_BACKUP_RECIPIENTS} recipients, found {}",
+            list.len()
+        ));
+    }
     for (i, r) in list.iter().enumerate() {
         recipient::check_post_quantum(r).map_err(|e| format!("entry {} {}", i + 1, e.message()))?;
     }

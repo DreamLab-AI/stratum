@@ -294,12 +294,21 @@ pub enum SnapshotError {
     /// (a `file:` URI or `:memory:`).
     #[error("snapshot destination is not a plain file path")]
     InvalidDestination,
-    /// The destination directory is not a directory, is writable by group
-    /// or other users (sticky or not), or is owned by a user other than
-    /// this process's user or root. Another user able to write there could
-    /// swap the staging file, so the snapshot is refused.
+    /// The destination directory is not a directory, grants group or other
+    /// users any access (mode `& 0o077` non-zero; sticky or not), or is
+    /// owned by a user other than this process's user or root. Another user
+    /// able to write there could swap the staging file, and one able to read
+    /// or search it could watch snapshot activity, so the snapshot is
+    /// refused.
     #[error("snapshot destination directory is not private")]
     InsecureDirectory,
+    /// A SQLite sidecar of the destination name (`-wal`, `-shm` or
+    /// `-journal`) already exists. A snapshot published beside it would be
+    /// refused by [`Store::open_read_only`](crate::Store::open_read_only) or
+    /// read with a stale journal, so nothing is published; the sidecar is
+    /// left untouched for the owner to inspect and remove.
+    #[error("a sidecar file of the snapshot destination already exists")]
+    SidecarExists,
     /// The store was opened with
     /// [`Store::open_read_only`](crate::Store::open_read_only); SQLite
     /// cannot write `VACUUM INTO` from a query-only connection. Nothing was

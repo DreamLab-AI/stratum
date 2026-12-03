@@ -46,9 +46,20 @@
 //! 8. The listen address is the active configuration's `listen.address`
 //!    (default `127.0.0.1:7460`) unless overridden; the configured address
 //!    must be loopback, whatever the flag says.
-//!    Staging directories of interrupted backups are removed.
+//!    Staging directories of interrupted backups are removed: only entries
+//!    named exactly `.staging-backup-<unix time>-<8 lowercase hex>` that are
+//!    directories (not symbolic links) owned by the running user, and only
+//!    when the backup directory is this user's and not writable by others.
 //!
 //! # Request pipeline
+//!
+//! Reading a request before authentication is bounded: at most
+//! [`MAX_CONNECTIONS`] connections are served at once (further clients wait
+//! in the listen backlog), a request head must arrive within
+//! [`REQUEST_HEAD_TIMEOUT`] of accept or of the previous response (the
+//! connection is closed otherwise, which also closes idle kept-alive
+//! connections), and a body within [`REQUEST_BODY_TIMEOUT`] of its head
+//! (408 `request_timeout` otherwise).
 //!
 //! Every request passes the loopback policy before routing, and every
 //! response, refusals and unknown routes included, carries
@@ -68,9 +79,12 @@
 //!    administrator check. `/healthz`, `/readyz`, `/setup` (and its two
 //!    assets) and the schema are open; preview is open until an
 //!    administrator is bound.
-//! 5. Mutations: a seen event ID returns its stored response first, before
-//!    the token, freshness and already-bound checks; a resend outside the
-//!    clock window is still verified for signature, URL, method and body. The
+//! 5. Mutations: on administrator routes the order is signature, then the
+//!    administrator check, then the stored response by event ID; on the
+//!    claim, signature, then the stored response (there is no administrator
+//!    yet). A seen event ID returns its stored response before the token,
+//!    freshness and already-bound checks; a resend outside the clock window
+//!    is still verified for signature, URL, method and body. The
 //!    change list is previewed on the text of the request's own
 //!    `base_revision` (422 with the validation errors if invalid), the
 //!    request's `node` must be this node (403), and the store's mutation
@@ -116,7 +130,12 @@
 //! key in staging, expires every challenge (the replay table is kept),
 //! appends a `node.restored` audit record, writes the projection, and
 //! renames the staged state directory into place. Any failure removes the
-//! staging directory and leaves the destination untouched. Until an
+//! staging directory and leaves the destination untouched, with one
+//! exception: if syncing the parent directory fails *after* that rename,
+//! the restore reports [`RestoreError::InstalledUnconfirmed`] ("installed,
+//! durability not confirmed"; `stratumd restore` prints the report, warns
+//! and exits with status 3). Files in the backup are opened with
+//! `O_NOFOLLOW | O_NONBLOCK` and checked on the open handle. Until an
 //! administrator applies a configuration, `/readyz` reports
 //! `"restored": true` and federation egress is to be treated as disabled
 //! (ADR D08); the flag is derived from the audit log, so it survives
@@ -139,6 +158,7 @@ mod boot;
 mod clock;
 mod configs;
 mod fsutil;
+mod listener;
 mod projection;
 mod restore;
 mod server;
@@ -153,6 +173,7 @@ pub use backup::{
 pub use boot::{BootError, BACKUP_STAGING_PREFIX, DATABASE_FILE_NAME, DEFAULT_LISTEN};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use fsutil::ReadFileError;
+pub use listener::{MAX_CONNECTIONS, REQUEST_BODY_TIMEOUT, REQUEST_HEAD_TIMEOUT};
 pub use projection::{ProjectionError, CONFIG_FILE_NAME, PROJECTION_REPAIRED_ACTION};
 pub use restore::{
     audit_verify, restore, verify_restore, AuditVerifyError, FileRefusal, RestoreError,

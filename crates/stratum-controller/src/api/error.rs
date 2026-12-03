@@ -70,6 +70,16 @@ impl ApiError {
         )
     }
 
+    /// The request body did not arrive within the body deadline
+    /// ([`crate::REQUEST_BODY_TIMEOUT`] by default).
+    pub(crate) fn request_timeout() -> Self {
+        Self::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "request_timeout",
+            "request body was not received in time",
+        )
+    }
+
     pub(crate) fn unsupported_media_type() -> Self {
         Self::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,

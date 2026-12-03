@@ -1039,8 +1039,10 @@ impl Store {
     /// path or one containing a NUL byte is refused, and every other path has
     /// its directory canonicalised (symlinks there are followed), so SQLite
     /// and the filesystem name the same file. The
-    /// destination directory must be private: not writable by group or
-    /// other users and owned by this process's user or root.
+    /// destination directory must be private: no access at all for group or
+    /// other users (mode `0700` or narrower) and owned by this process's
+    /// user or root. No SQLite sidecar of `dest` (`-wal`, `-shm`,
+    /// `-journal`) may exist.
     ///
     /// The copy is built under a private staging name in the destination
     /// directory, switched to a rollback journal (the result is checked),
@@ -1062,9 +1064,12 @@ impl Store {
     /// [`open_read_only`](Self::open_read_only), before anything is created;
     /// [`SnapshotError::NonUtf8Path`] or [`SnapshotError::InvalidDestination`]
     /// for a path refused above; [`SnapshotError::InsecureDirectory`] for a
-    /// directory that is not private; [`SnapshotError::DestinationExists`]
+    /// directory that grants group or others any access (`0o077`) or that
+    /// another user owns; [`SnapshotError::DestinationExists`]
     /// when anything (even an empty file or a dangling symlink) is at `dest`
-    /// before or at publication; [`SnapshotError::JournalMode`],
+    /// before or at publication; [`SnapshotError::SidecarExists`] when
+    /// `dest-wal`, `dest-shm` or `dest-journal` exists before or at
+    /// publication (it is left untouched); [`SnapshotError::JournalMode`],
     /// [`SnapshotError::Io`] or [`SnapshotError::Database`] otherwise.
     pub fn snapshot_into(&self, dest: impl AsRef<Path>) -> Result<(), SnapshotError> {
         if self.access == Access::ReadOnly {

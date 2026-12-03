@@ -15,7 +15,8 @@ fn non_loopback_urls_are_refused_before_any_connection() {
     for url in [
         "http://192.0.2.10:7460",
         "http://10.0.0.1:7460",
-        "http://127.0.0.2:7460",
+        "http://128.0.0.1:7460",
+        "http://127.1:7460",
         "http://example.org:7460",
         "http://localhost.example.org:7460",
         "http://[::2]:7460",
@@ -125,7 +126,7 @@ fn parse_errors_name_the_reason() {
         Err(ParseUrlError::NotHttp)
     );
     assert_eq!(
-        "http://127.0.0.3".parse::<LoopbackUrl>(),
+        "http://128.0.0.3".parse::<LoopbackUrl>(),
         Err(ParseUrlError::NotLoopback)
     );
     assert_eq!(

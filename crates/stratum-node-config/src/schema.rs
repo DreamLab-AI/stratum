@@ -15,6 +15,26 @@ use crate::value::Value;
 /// A document must carry `schema_version = 1`; any other value is rejected.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// The largest number of entries `backup.age_recipients` may hold.
+///
+/// A Stratum node encrypts its keystore to every listed recipient in each
+/// backup and refuses to write a backup to more than 32 of them, so a longer
+/// list is rejected here, when the configuration is validated, rather than
+/// at backup time. The field's [`FieldDescriptor::description`] states the
+/// same limit.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_config::{schema, Value, MAX_BACKUP_RECIPIENTS};
+///
+/// let field = schema().field("backup.age_recipients").expect("field exists");
+/// let too_many = vec!["age1pq1…".to_owned(); MAX_BACKUP_RECIPIENTS + 1];
+/// let err = field.validate(&Value::from(too_many)).unwrap_err();
+/// assert_eq!(err.message(), "must hold at most 32 recipients, found 33");
+/// ```
+pub const MAX_BACKUP_RECIPIENTS: usize = 32;
+
 /// When a changed field takes effect.
 ///
 /// The variants are ordered from least to most disruptive, so the strictest
@@ -462,8 +482,8 @@ static FIELDS: &[FieldDescriptor] = &[
         description: "age public keys the keystore is encrypted to in each backup. Every \
             entry must be a post-quantum hybrid age recipient (ML-KEM-768 with X25519, as \
             written by age 0.13 and later), a lowercase Bech32 string beginning with age1pq1; \
-            classical age1 recipients are refused. While the list is empty, backups are \
-            refused.",
+            classical age1 recipients are refused. The list holds at most 32 entries. While \
+            the list is empty, backups are refused.",
         apply_class: ApplyClass::Live,
         rule: Some(rules::age_recipients),
     },

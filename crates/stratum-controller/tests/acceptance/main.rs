@@ -12,6 +12,7 @@ mod cli;
 mod common;
 mod config;
 mod identity;
+mod limits;
 mod policy;
 mod projection;
 mod readiness;

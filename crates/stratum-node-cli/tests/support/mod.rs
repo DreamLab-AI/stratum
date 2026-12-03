@@ -54,6 +54,11 @@ pub fn now() -> UnixTime {
     )
 }
 
+/// Returns the fake node's DID as text, for `--expect-node`.
+pub fn node_did_text() -> String {
+    key(NODE_SECRET_HEX).public().to_string()
+}
+
 /// Returns the key for a hex secret.
 pub fn key(hex: &str) -> NostrSecretKey {
     NostrSecretKey::from_hex(hex).expect("valid test key")
@@ -135,6 +140,21 @@ pub enum Tamper {
     ConfigHash,
     ClaimUrl,
     NonceMismatch,
+    /// Preview and challenge use a text with an extra change the diff and
+    /// change list do not show; the claim hash matches that text.
+    PreviewText,
+}
+
+/// How the fake node echoes the bootstrap token it received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reflect {
+    None,
+    /// In the claim error's message and validation details.
+    InError,
+    /// In an extra member of a successful claim response.
+    InSuccess,
+    /// As a mistyped member, so the client's decoding error quotes it.
+    InMistypedField,
 }
 
 /// How the fake node signs the backup manifest.
@@ -143,6 +163,15 @@ pub enum Manifest {
     NodeKey,
     OtherKey,
     BadSignature,
+    /// Validly signed by the node, but the content is not a manifest.
+    UnrelatedContent,
+    /// Validly signed by the node, with another `format`.
+    WrongFormat,
+    /// Validly signed by the node, naming another node in its content.
+    WrongNodeInContent,
+    /// Validly signed by the node, with an `audit_checkpoint` other than the
+    /// response's `checkpoint`.
+    CheckpointMismatch,
 }
 
 /// Mutable state of the fake node.
@@ -163,6 +192,7 @@ pub struct NodeState {
     /// Route path → forced (status, body).
     pub overrides: HashMap<String, (u16, String)>,
     pub token_valid: bool,
+    pub reflect: Reflect,
 }
 
 /// A fake node on an ephemeral loopback port.
@@ -175,7 +205,12 @@ pub struct FakeNode {
 impl FakeNode {
     /// Starts an unconfigured node.
     pub fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake node");
+        Self::start_on("127.0.0.1")
+    }
+
+    /// Starts an unconfigured node listening on `ip`, an ephemeral port.
+    pub fn start_on(ip: &str) -> Self {
+        let listener = TcpListener::bind((ip, 0)).expect("bind fake node");
         let port = listener.local_addr().expect("addr").port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(NodeState {
@@ -192,6 +227,7 @@ impl FakeNode {
             stored: HashMap::new(),
             overrides: HashMap::new(),
             token_valid: true,
+            reflect: Reflect::None,
         }));
         let (reqs, st) = (Arc::clone(&requests), Arc::clone(&state));
         thread::spawn(move || {
@@ -412,6 +448,9 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
             };
             let mut value = serde_json::to_value(&p).expect("preview json");
             value["base_revision"] = json!(body.base_revision);
+            if st.tamper == Tamper::PreviewText {
+                value["text"] = json!(lie_text(p.text()));
+            }
             Some((200, value.to_string()))
         }
         ("POST", "/api/v1/bootstrap/challenge") => {
@@ -449,6 +488,8 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
                 base_revision: Revision::new(body.base_revision),
                 config_sha256: if st.tamper == Tamper::ConfigHash {
                     Sha256Digest::of(b"something else")
+                } else if st.tamper == Tamper::PreviewText {
+                    Sha256Digest::of(lie_text(p.text()).as_bytes())
                 } else {
                     Sha256Digest::of(p.text().as_bytes())
                 },
@@ -486,6 +527,19 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
             let Some(signer) = req.signer else {
                 return error(401, "unauthorized", "signature required");
             };
+            let received = req
+                .header("stratum-bootstrap-token")
+                .unwrap_or("")
+                .to_owned();
+            if st.reflect == Reflect::InError {
+                return Some((
+                    401,
+                    json!({"error": {"code": "unauthorized",
+                        "message": format!("token {received} / {} refused", received.to_uppercase()),
+                        "errors": [{"path": received, "message": format!("was {received}")}]}})
+                    .to_string(),
+                ));
+            }
             let event = event_id(req);
             if let Some(stored) = st.stored.get(&event) {
                 return Some(stored.clone());
@@ -508,16 +562,18 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
             st.admin = Some(signer);
             "ready".clone_into(&mut st.status);
             st.head_revision = 1;
-            let response = (
-                200,
-                json!({
-                    "administrator": signer,
-                    "node_did": st.node_key.public(),
-                    "revision": 1,
-                    "public_config_hash": public_hash(&st.text),
-                })
-                .to_string(),
-            );
+            let mut answer = json!({
+                "administrator": signer,
+                "node_did": st.node_key.public(),
+                "revision": 1,
+                "public_config_hash": public_hash(&st.text),
+            });
+            match st.reflect {
+                Reflect::InSuccess => answer["echo"] = json!(received),
+                Reflect::InMistypedField => answer["revision"] = json!(received),
+                Reflect::None | Reflect::InError => {}
+            }
+            let response = (200, answer.to_string());
             st.stored.insert(event, response.clone());
             if st.drop_next_claim_response {
                 st.drop_next_claim_response = false;
@@ -609,13 +665,16 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
             }
             let signer = match st.manifest {
                 Manifest::OtherKey => key(OTHER_SECRET_HEX),
-                Manifest::NodeKey | Manifest::BadSignature => key(NODE_SECRET_HEX),
+                _ => key(NODE_SECRET_HEX),
             };
+            let tail = "cd".repeat(32);
+            let checkpoint = format!("6:{tail}");
+            let content = manifest_content(st.manifest, &signer.public(), &checkpoint);
             let event = signer
                 .sign_event(
                     &UnsignedEvent::new(30078, now())
                         .with_tag(["d", "stratum.backup.v1"])
-                        .with_content("{\"files\":{}}"),
+                        .with_content(content),
                     &[1; 32],
                 )
                 .expect("sign manifest");
@@ -623,19 +682,49 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
             if st.manifest == Manifest::BadSignature {
                 manifest["content"] = json!("{\"files\":{\"tampered\":true}}");
             }
-            let tail = "cd".repeat(32);
             Some((
                 200,
                 json!({
                     "directory": "/var/lib/stratum/backups/backup-1-0a0b0c0d",
                     "manifest": manifest,
-                    "checkpoint": format!("6:{tail}"),
+                    "checkpoint": checkpoint,
                 })
                 .to_string(),
             ))
         }
         _ => error(404, "not_found", "no such route"),
     }
+}
+
+/// The text a lying node claims: `text` with a node name nobody asked for.
+fn lie_text(text: &str) -> String {
+    let changed = preview(text, &[Change::new("node.name", "smuggled")]).expect("lie preview");
+    changed.text().to_owned()
+}
+
+/// The manifest content for `kind`, in the controller's format (build
+/// report decision 12) unless `kind` asks for a defect.
+fn manifest_content(kind: Manifest, signer: &DidNostr, checkpoint: &str) -> String {
+    let file = |name: &str| json!({"name": name, "sha256": "ef".repeat(32), "size": 10});
+    let mut content = json!({
+        "format": "stratum-backup",
+        "format_version": 1,
+        "node_did": signer,
+        "created_at": now(),
+        "config_revision": 3,
+        "audit_checkpoint": checkpoint,
+        "files": [file("stratum.db"), file("stratum.toml"), file("node-key.age")],
+    });
+    match kind {
+        Manifest::UnrelatedContent => content = json!({"files": {}}),
+        Manifest::WrongFormat => content["format"] = json!("something-else"),
+        Manifest::WrongNodeInContent => content["node_did"] = json!(key(OTHER_SECRET_HEX).public()),
+        Manifest::CheckpointMismatch => {
+            content["audit_checkpoint"] = json!(format!("5:{}", "ab".repeat(32)));
+        }
+        Manifest::NodeKey | Manifest::OtherKey | Manifest::BadSignature => {}
+    }
+    content.to_string()
 }
 
 /// Returns the event ID inside a request's `Authorization` header.

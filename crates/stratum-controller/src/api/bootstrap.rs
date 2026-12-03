@@ -8,7 +8,7 @@ use stratum_node_config::preview as preview_changes;
 use stratum_node_core::{ChallengeId, ClaimBody, ClaimFields, Sha256Digest, UnixTime};
 use stratum_store::{Actor, ChallengeError, ClaimError, Mutation, Outcome};
 
-use super::context::{Mutating, RequestCtx};
+use super::context::{no_authorisation, Mutating, RequestCtx};
 use super::error::{from_stored, json, stored_json, ApiError};
 use super::parse_body;
 use super::wire::{self, ChallengeRequest, ChallengeResponse, ClaimResponse};
@@ -110,10 +110,23 @@ pub(super) fn challenge(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Re
 }
 
 /// `POST /api/v1/bootstrap/claim`.
+///
+/// Order (the claim's own, documented in the contract): signature, then the
+/// stored response by event ID (so a resend after a lost response gets the
+/// stored result before any token, freshness or already-bound check), then,
+/// once bound, 403 for a signer who is not the administrator, then the
+/// store's claim checks.
+///
+/// After the claim commits, revision 1 is activated. Only when activation
+/// succeeds does the running configuration in memory become revision 1; if
+/// it fails, readiness reports `degraded` and the process keeps running
+/// the configuration that matches the store's active marker (round 3
+/// review A11), until the next start activates the head. The projection
+/// mirrors the head revision either way.
 pub(super) fn claim(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let mut core = app.core();
     let Core { store, runtime } = &mut *core;
-    let verified = match ctx.authenticate_mutation(store, now)? {
+    let verified = match ctx.authenticate_mutation(store, now, no_authorisation)? {
         Mutating::Stored(response) => return Ok(from_stored(response)),
         Mutating::Fresh(verified) => verified,
     };
@@ -153,17 +166,23 @@ pub(super) fn claim(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
             if let Err(err) = token::remove(&app.state_dir) {
                 tracing::error!(error = %err, "bootstrap token file could not be removed");
             }
-            if let Err(err) = store.set_active_revision(
+            let activated = match store.set_active_revision(
                 value.revision(),
                 now,
                 Actor::Principal(value.administrator()),
             ) {
-                tracing::error!(error = %err, "first revision could not be activated");
-                runtime.degraded.insert("activation");
-            }
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::error!(error = %err, "first revision could not be activated");
+                    runtime.degraded.insert("activation");
+                    false
+                }
+            };
             if let Some(doc) = initial {
                 project(app, runtime, doc.text());
-                runtime.running = doc;
+                if activated {
+                    runtime.running = doc;
+                }
             }
             Ok(from_stored(response))
         }

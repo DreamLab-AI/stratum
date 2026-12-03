@@ -4,6 +4,14 @@ description = "Versioned stratum.toml schema, comment-preserving editor, semanti
 keywords = ["config", "toml", "schema", "stratum", "solid"]
 categories = ["config", "parser-implementations"]
 readme = "README.md"
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE",
+    "/src/**/*.rs",
+    "/tests/**/*.rs",
+    "/tests/data/**",
+]
 documentation = "https://docs.rs/stratum-node-config"
 version.workspace = true
 edition.workspace = true

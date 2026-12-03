@@ -2,7 +2,7 @@
 //! routing, and the security headers added to every response.
 
 use axum::body::{to_bytes, Body};
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 
 use super::context::RequestCtx;
 use super::error::ApiError;
+use crate::listener::Connection;
 use crate::server::App;
 
 /// The `Content-Security-Policy` every response carries.
@@ -121,11 +122,13 @@ async fn admit(app: &App, request: Request) -> Result<Request, ApiError> {
         if declared.is_some_and(|len| len > u64::try_from(app.max_body).unwrap_or(u64::MAX)) {
             return Err(ApiError::payload_too_large());
         }
-        Some(
-            to_bytes(body, app.max_body)
-                .await
-                .map_err(|_| ApiError::payload_too_large())?,
-        )
+        // Before authentication: the read is bounded in size (above) and in
+        // time, and the listener bounds how many run at once.
+        match tokio::time::timeout(app.body_timeout, to_bytes(body, app.max_body)).await {
+            Ok(Ok(bytes)) => Some(bytes),
+            Ok(Err(_)) => return Err(ApiError::payload_too_large()),
+            Err(_) => return Err(ApiError::request_timeout()),
+        }
     } else {
         None
     };
@@ -161,7 +164,18 @@ pub(crate) fn secure(response: &mut Response) {
 }
 
 /// The middleware: admit or refuse, then secure the response.
+///
+/// A request reaching it has a complete head, so the connection's head
+/// deadline is stopped while the request is handled and restarted once the
+/// response is ready (see [`crate::listener`]).
 pub(crate) async fn enforce(State(app): State<App>, request: Request, next: Next) -> Response {
+    let gate = request
+        .extensions()
+        .get::<ConnectInfo<Connection>>()
+        .map(|info| std::sync::Arc::clone(&info.0 .0));
+    if let Some(gate) = &gate {
+        gate.disarm();
+    }
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let mut response = match admit(&app, request).await {
@@ -173,5 +187,8 @@ pub(crate) async fn enforce(State(app): State<App>, request: Request, next: Next
     };
     secure(&mut response);
     tracing::info!(%method, %path, status = response.status().as_u16(), "request");
+    if let Some(gate) = &gate {
+        gate.arm();
+    }
     response
 }

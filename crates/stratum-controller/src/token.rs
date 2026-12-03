@@ -132,8 +132,27 @@ pub(crate) fn ensure(
             Created::AlreadyExists => read(state_dir)?.ok_or(TokenFileError::Malformed)?,
         }
     };
+    install(store, state_dir, &token, now)
+}
+
+/// Records `token`'s digest in the store. If an administrator was bound
+/// since [`ensure`] checked (another controller completed a claim and
+/// removed the file in between, after which this one wrote a fresh file),
+/// the store refuses with `AlreadyBound`; the token file is then stale and
+/// is removed, with the directory synced, before reporting success, so no
+/// token file outlives the binding (round 3 review A12).
+fn install(
+    store: &mut Store,
+    state_dir: &Path,
+    token: &Token,
+    now: UnixTime,
+) -> Result<(), TokenFileError> {
     match store.install_bootstrap_token(token.0.as_bytes(), now) {
-        Ok(_) | Err(TokenError::AlreadyBound) => Ok(()),
+        Ok(_) => Ok(()),
+        Err(TokenError::AlreadyBound) => {
+            tracing::info!("administrator bound while preparing bootstrap; token file discarded");
+            remove(state_dir).map_err(TokenFileError::Io)
+        }
         Err(err) => Err(TokenFileError::Store(err)),
     }
 }
@@ -152,7 +171,53 @@ pub(crate) fn remove(state_dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Token;
+    use stratum_node_core::{NostrSecretKey, UnixTime};
+    use stratum_store::Store;
+
+    use super::{install, read, Token, BOOTSTRAP_TOKEN_FILE_NAME};
+    use crate::fsutil::{self, Created};
+
+    /// A12: a controller that wrote a fresh token file and then finds the
+    /// node bound (a racing claim completed in between) removes the file.
+    /// Before the fix `AlreadyBound` was treated as success and the file
+    /// stayed behind.
+    #[test]
+    fn token_written_after_a_racing_claim_is_removed() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let state = dir.path();
+        let mut store = Store::open(state.join("stratum.db")).expect("store");
+        // The racing claim, as it leaves the database: an administrator row
+        // (written directly, with foreign keys off so no revision is needed).
+        let admin = NostrSecretKey::from_hex(
+            "b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfef",
+        )
+        .expect("BIP-340 vector key 1")
+        .public();
+        let conn = rusqlite::Connection::open(state.join("stratum.db")).expect("sqlite");
+        conn.pragma_update(None, "foreign_keys", false)
+            .expect("foreign keys off");
+        conn.execute(
+            "INSERT INTO administrator (id, did, bound_at, revision) VALUES (1, ?1, 0, 1)",
+            [admin.to_string()],
+        )
+        .expect("bind");
+        drop(conn);
+        // The losing controller had seen no administrator and no file, and
+        // wrote a fresh token.
+        let fresh = Token::generate().expect("token");
+        assert_eq!(
+            fsutil::create_exclusive(state, BOOTSTRAP_TOKEN_FILE_NAME, &fresh.file_bytes())
+                .expect("write"),
+            Created::Written,
+            "fresh token file written"
+        );
+        install(&mut store, state, &fresh, UnixTime::from_secs(1)).expect("install");
+        assert!(
+            !state.join(BOOTSTRAP_TOKEN_FILE_NAME).exists(),
+            "no token file once bound"
+        );
+        assert!(read(state).expect("read").is_none(), "nothing left to read");
+    }
 
     #[test]
     fn token_debug_is_redacted() {

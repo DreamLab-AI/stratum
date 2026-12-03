@@ -19,7 +19,10 @@ const TOKEN_FILE_LIMIT: usize = 256;
 /// The node writes it to `<state_dir>/bootstrap-token` at first boot and never
 /// serves it over HTTP; whoever can read that file is the owner. The value
 /// is held in zeroising memory, has a redacting `Debug`, and is neither
-/// `Clone`, `Display` nor `Serialize`.
+/// `Clone`, `Display` nor `Serialize`. Reading a token also registers it
+/// for redaction: for the rest of the process, everything written through
+/// [`Output`](crate::Output) has the token (in either letter case, and its
+/// base64 forms) replaced by `<redacted>`, including text a node sends back.
 ///
 /// # Examples
 ///
@@ -64,7 +67,12 @@ impl BootstrapToken {
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let valid = text.len() == TOKEN_HEX_LEN
             && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        valid.then(|| Self(Zeroizing::new(text.to_owned())))
+        if !valid {
+            return None;
+        }
+        // From here on, nothing this process writes can show the token.
+        crate::redact::register_hex_secret(text);
+        Some(Self(Zeroizing::new(text.to_owned())))
     }
 
     /// Returns the token text, for the request header and the resume file.

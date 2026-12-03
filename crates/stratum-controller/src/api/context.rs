@@ -73,18 +73,28 @@ impl RequestCtx {
         self.verify(now).map_err(|err| self.refusal(err))
     }
 
-    /// Authenticates a mutating request, answering a repeat from the replay
-    /// table before any other check.
+    /// Authenticates a mutating request in the contract's order: verify the
+    /// signature, then `authorise` the signer, then look up a stored
+    /// response by event ID.
+    ///
+    /// Administrator routes pass [`require_admin`] as `authorise`, so a
+    /// signer who is not the administrator is refused (403) before the
+    /// replay table is consulted. The claim route, which has no
+    /// administrator to check yet, passes [`no_authorisation`]; its own
+    /// already-bound and token checks run in the store after the lookup.
     ///
     /// A request whose event ID has a stored response gets that response,
     /// even when it is now outside the clock window: everything except
     /// freshness (signature, URL, method, payload) is still verified, by
-    /// re-running the verifier at the event's own `created_at`. A request
-    /// with no stored response must be fresh.
+    /// re-running the verifier at the event's own `created_at`, and the
+    /// signer must still pass `authorise`. A request with no stored
+    /// response must be fresh; an unseen stale request gets the freshness
+    /// refusal (401) whoever signed it.
     pub(crate) fn authenticate_mutation(
         &self,
         store: &Store,
         now: UnixTime,
+        authorise: fn(&Store, &VerifiedRequest) -> Result<(), ApiError>,
     ) -> Result<Mutating, ApiError> {
         let stored = |verified: &VerifiedRequest| {
             store
@@ -92,17 +102,22 @@ impl RequestCtx {
                 .map_err(|e| ApiError::internal(&e))
         };
         match self.verify(now) {
-            Ok(verified) => Ok(match stored(&verified)? {
-                Some(response) => Mutating::Stored(response),
-                None => Mutating::Fresh(verified),
-            }),
+            Ok(verified) => {
+                authorise(store, &verified)?;
+                Ok(match stored(&verified)? {
+                    Some(response) => Mutating::Stored(response),
+                    None => Mutating::Fresh(verified),
+                })
+            }
             Err(Some(
                 err @ (VerifyRequestError::CreatedTooLongAgo { created_at, .. }
                 | VerifyRequestError::CreatedTooFarInFuture { created_at, .. }),
             )) => {
                 if let Ok(verified) = self.verify(created_at) {
-                    if let Some(response) = stored(&verified)? {
-                        return Ok(Mutating::Stored(response));
+                    if authorise(store, &verified).is_ok() {
+                        if let Some(response) = stored(&verified)? {
+                            return Ok(Mutating::Stored(response));
+                        }
                     }
                 }
                 Err(self.refusal(Some(err)))
@@ -131,6 +146,16 @@ pub(crate) enum Mutating {
     Fresh(VerifiedRequest),
     /// A repeat: the stored response of the earlier request.
     Stored(StoredResponse),
+}
+
+/// The `authorise` step of [`RequestCtx::authenticate_mutation`] for the
+/// claim route: nothing to check before the replay lookup.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the authorise signature of authenticate_mutation"
+)]
+pub(crate) fn no_authorisation(_: &Store, _: &VerifiedRequest) -> Result<(), ApiError> {
+    Ok(())
 }
 
 /// Refuses unless `verified` was signed by the bound administrator.

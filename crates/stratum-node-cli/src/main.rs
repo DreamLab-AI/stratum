@@ -11,6 +11,7 @@ use stratum_node_cli::{
     exit, ApplyOptions, Confirmation, LoopbackUrl, Output, OutputFormat, Session, SetupOptions,
     DEFAULT_URL,
 };
+use stratum_node_core::DidNostr;
 
 /// The exit-code table shown at the end of `--help`.
 const EXIT_CODES: &str = "\
@@ -40,8 +41,10 @@ Server errors are printed as `code: message`.";
 #[derive(Debug, Parser)]
 #[command(name = "stratum", version, after_help = EXIT_CODES)]
 struct Cli {
-    /// Node API URL; the host must be 127.0.0.1, `[::1]` or localhost (no
-    /// TLS in Step 1). For sign-challenge: the exact claim URL.
+    /// Node API URL; the host must be an address in 127.0.0.0/8 (such as
+    /// 127.0.0.1), `[::1]` or localhost, which is dialled as 127.0.0.1
+    /// without a name lookup (no TLS in Step 1). For sign-challenge: the
+    /// claim URL.
     #[arg(long, global = true, env = "STRATUM_URL", default_value = DEFAULT_URL)]
     url: LoopbackUrl,
 
@@ -76,13 +79,22 @@ enum Command {
     Setup(SetupArgs),
     /// Sign a claim body offline and print the Authorization header value.
     ///
-    /// Uses --url as the claim URL: as given when it has a path, otherwise
-    /// with /api/v1/bootstrap/claim appended. It must equal the `url` in the
-    /// challenge response. No network access.
+    /// Refuses a body that names another claimant, another node than
+    /// --expect-node, or has expired. The configuration hash in the body
+    /// cannot be checked offline and is signed as issued; `stratum setup`
+    /// checks it. Uses --url as the claim URL: a bare origin gets
+    /// /api/v1/bootstrap/claim appended, and a URL with a path must end in
+    /// exactly that path. It must equal the `url` in the challenge
+    /// response. No network access.
     SignChallenge {
         /// File holding the claim body bytes exactly as the node issued them.
         #[arg(long, value_name = "FILE")]
         claim_body_file: PathBuf,
+
+        /// The node DID the claim must name, as stratumd printed it at start
+        /// (never taken from the claim file).
+        #[arg(long, value_name = "DID")]
+        expect_node: DidNostr,
     },
     /// Audit log operations.
     Audit {
@@ -94,6 +106,10 @@ enum Command {
         /// Operation ID to reuse when retrying; random when omitted.
         #[arg(long, value_name = "ID")]
         operation_id: Option<String>,
+
+        /// Refuse unless /readyz reports this node DID.
+        #[arg(long, value_name = "DID")]
+        expect_node: Option<DidNostr>,
     },
 }
 
@@ -169,9 +185,20 @@ struct SetupArgs {
     #[arg(long, value_name = "FILE")]
     token_file: PathBuf,
 
-    /// An initial configuration change (as for `config apply`).
+    /// An initial configuration change (as for `config apply`); optional:
+    /// with none, the node is claimed with its seed configuration.
     #[arg(long = "set", value_name = "PATH=VALUE")]
     sets: Vec<String>,
+
+    /// The node DID stratumd printed at start. The bootstrap token is sent
+    /// only if /readyz reports it. Without it, setup trusts whatever answers
+    /// on the loopback port.
+    #[arg(long, value_name = "DID")]
+    expect_node: Option<DidNostr>,
+
+    /// Also print the full configuration text whose SHA-256 the claim binds.
+    #[arg(long)]
+    show_text: bool,
 
     /// Where the signed claim is saved before sending (0600); defaults to
     /// KEY_FILE.setup-resume. If it exists, it is resent unchanged.
@@ -257,12 +284,20 @@ fn main() -> ExitCode {
             token_file: args.token_file,
             sets: args.sets,
             resume_file: args.resume_file,
+            expect_node: args.expect_node,
+            show_text: args.show_text,
         }),
-        Command::SignChallenge { claim_body_file } => session.sign_challenge(&claim_body_file),
+        Command::SignChallenge {
+            claim_body_file,
+            expect_node,
+        } => session.sign_challenge(&claim_body_file, &expect_node),
         Command::Audit {
             command: AuditCommand::Checkpoint,
         } => session.audit_checkpoint(),
-        Command::Backup { operation_id } => session.backup(operation_id.as_deref()),
+        Command::Backup {
+            operation_id,
+            expect_node,
+        } => session.backup(operation_id.as_deref(), expect_node.as_ref()),
     };
     match result {
         Ok(code) => ExitCode::from(code),

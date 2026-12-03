@@ -3,11 +3,15 @@
 //! Results go to standard output: human-readable lines, or one JSON value
 //! under `--json`. Notes, prompts and errors go to standard error. Text
 //! that came from the node is passed through [`sanitize`] first so that a
-//! response cannot drive the terminal with control sequences.
+//! response cannot drive the terminal with control sequences, and every
+//! string written is passed through `redact` so that a registered secret
+//! (the bootstrap token) never reaches the terminal, even when the node
+//! echoes it back.
 
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 
 use crate::error::CliError;
+use crate::redact::redact;
 
 /// How results are written to standard output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,7 +27,9 @@ pub enum OutputFormat {
 /// The terminal writer used by every command.
 ///
 /// Writing goes through locked handles with `write!`, so a closed pipe is
-/// reported as an error rather than a panic.
+/// reported as an error rather than a panic. Every string written, error
+/// reports included, first has any registered secret replaced by
+/// `<redacted>` (see [`BootstrapToken`](crate::BootstrapToken)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Output {
     format: OutputFormat,
@@ -51,10 +57,7 @@ impl Output {
         if self.is_json() {
             return Ok(());
         }
-        let mut out = io::stdout().lock();
-        writeln!(out, "{text}")
-            .and_then(|()| out.flush())
-            .map_err(|err| write_error(&err))
+        write_line(&mut io::stdout().lock(), text)
     }
 
     /// Writes one line to standard output in every format: for results that
@@ -64,10 +67,7 @@ impl Output {
         reason = "kept on Output so every terminal write goes through the one writer"
     )]
     pub(crate) fn value_line(self, text: &str) -> Result<(), CliError> {
-        let mut out = io::stdout().lock();
-        writeln!(out, "{text}")
-            .and_then(|()| out.flush())
-            .map_err(|err| write_error(&err))
+        write_line(&mut io::stdout().lock(), text)
     }
 
     /// Writes `value` as pretty JSON to standard output under `--json`. Does
@@ -78,10 +78,7 @@ impl Output {
         }
         let text = serde_json::to_string_pretty(value)
             .map_err(|err| CliError::Local(format!("encoding output failed: {err}")))?;
-        let mut out = io::stdout().lock();
-        writeln!(out, "{text}")
-            .and_then(|()| out.flush())
-            .map_err(|err| write_error(&err))
+        write_line(&mut io::stdout().lock(), &text)
     }
 
     /// Writes a note to standard error in every format.
@@ -90,10 +87,7 @@ impl Output {
         reason = "kept on Output so every terminal write goes through the one writer"
     )]
     pub(crate) fn note(self, text: &str) -> Result<(), CliError> {
-        let mut err = io::stderr().lock();
-        writeln!(err, "{text}")
-            .and_then(|()| err.flush())
-            .map_err(|err| write_error(&err))
+        write_line(&mut io::stderr().lock(), text)
     }
 
     /// Asks a yes/no question on standard error and reads the answer from
@@ -110,7 +104,7 @@ impl Output {
         }
         {
             let mut err = io::stderr().lock();
-            write!(err, "{question} [y/N] ")
+            write!(err, "{} [y/N] ", redact(question))
                 .and_then(|()| err.flush())
                 .map_err(|err| write_error(&err))?;
         }
@@ -143,11 +137,11 @@ impl Output {
                 },
                 "exit_code": error.exit_code(),
             });
-            let _written = writeln!(err, "{value}");
+            let _written = writeln!(err, "{}", redact(&value.to_string()));
         } else {
-            let _written = writeln!(err, "error: {message}");
+            let _written = writeln!(err, "{}", redact(&format!("error: {message}")));
             for detail in error.details() {
-                let _detail = writeln!(err, "  {detail}");
+                let _detail = writeln!(err, "{}", redact(&format!("  {detail}")));
             }
         }
         let _flushed = err.flush();
@@ -164,6 +158,13 @@ fn chain(error: &CliError) -> String {
         source = cause.source();
     }
     message
+}
+
+/// Writes `text` with secrets redacted, a newline, and flushes.
+fn write_line(out: &mut impl io::Write, text: &str) -> Result<(), CliError> {
+    writeln!(out, "{}", redact(text))
+        .and_then(|()| out.flush())
+        .map_err(|err| write_error(&err))
 }
 
 /// Maps an output failure.

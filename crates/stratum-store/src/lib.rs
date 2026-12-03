@@ -75,8 +75,10 @@
 //! controller told the truth.
 //!
 //! [`Store::verify_audit`] also checks the chain's rules: sequence 0 is the
-//! genesis record and no other record is, action names are well-formed, and
-//! once a node DID appears every later record carries the same one. The
+//! genesis record and no other record is, action names are well-formed, the
+//! node DID is introduced only by a single `node.did_recorded` record (by
+//! `system`, with exactly that DID in its detail), and every later record
+//! carries the same DID. The
 //! action names in [`action`] are reserved for the store's own operations.
 //!
 //! # Files

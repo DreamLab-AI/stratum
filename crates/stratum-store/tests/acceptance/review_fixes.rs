@@ -624,3 +624,141 @@ fn symlinked_parent_directory_is_followed() {
         .expect("snapshot via symlinked dir");
     Store::open_read_only(link.join("snap.db")).expect("read-only via symlinked dir");
 }
+
+// ----- round 3: C-A1, C-A2 -------------------------------------------------
+
+#[test]
+fn c_a1_snapshot_refuses_a_directory_others_can_read() {
+    let fx = fixture();
+    let store = prepared(&fx.path);
+    let dir = fx.dir.path().join("readable");
+    fs::create_dir(&dir).expect("mkdir");
+    for mode in [0o755, 0o750, 0o711] {
+        set_mode(&dir, mode);
+        assert!(
+            matches!(
+                store.snapshot_into(dir.join("snapshot.db")),
+                Err(SnapshotError::InsecureDirectory)
+            ),
+            "mode {mode:o} refused"
+        );
+    }
+    assert!(listing(&dir).is_empty(), "nothing written");
+    set_mode(&dir, 0o700);
+    store
+        .snapshot_into(dir.join("snapshot.db"))
+        .expect("0700 accepted");
+}
+
+#[test]
+fn c_a2_snapshot_refuses_an_existing_destination_sidecar() {
+    let fx = fixture();
+    let store = prepared(&fx.path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let dir = fx.dir.path().join(format!("out{suffix}"));
+        fs::create_dir(&dir).expect("mkdir");
+        set_mode(&dir, 0o700);
+        let leftover = dir.join(format!("snapshot.db{suffix}"));
+        fs::write(&leftover, b"leftover").expect("leftover sidecar");
+        set_mode(&leftover, 0o644);
+        assert!(
+            matches!(
+                store.snapshot_into(dir.join("snapshot.db")),
+                Err(SnapshotError::SidecarExists)
+            ),
+            "{suffix}: refused"
+        );
+        assert_eq!(
+            listing(&dir),
+            [format!("snapshot.db{suffix}")],
+            "{suffix}: nothing published, no temporaries left"
+        );
+        assert_eq!(
+            fs::read(&leftover).expect("kept"),
+            b"leftover",
+            "{suffix}: leftover untouched"
+        );
+    }
+}
+
+// ----- round 3: C-A3 --------------------------------------------------------
+
+/// C-A3: the node DID enters the chain only through one `node.did_recorded`
+/// record by `system` whose detail is exactly `{"did": <that DID>}`. Each
+/// case appends one correctly hashed record after genesis (or after the
+/// real `node.did_recorded`); before the fix the first non-null node was
+/// adopted from any record, and `node.did_recorded` itself was not checked.
+#[test]
+fn c_a3_node_did_is_introduced_only_by_node_did_recorded() {
+    let n = node();
+    let o = other();
+    let fresh_cases = [
+        (
+            "DID first appears on another action",
+            format!(
+                r#"{{"v":1,"seq":SEQ,"time":1,"node":"{n}","actor":"system","action":"x.y","detail":{{}}}}"#
+            ),
+        ),
+        (
+            "node.did_recorded without a node",
+            format!(
+                r#"{{"v":1,"seq":SEQ,"time":1,"node":null,"actor":"system","action":"node.did_recorded","detail":{{"did":"{n}"}}}}"#
+            ),
+        ),
+        (
+            "node.did_recorded naming another DID in its detail",
+            format!(
+                r#"{{"v":1,"seq":SEQ,"time":1,"node":"{n}","actor":"system","action":"node.did_recorded","detail":{{"did":"{o}"}}}}"#
+            ),
+        ),
+        (
+            "node.did_recorded with extra detail",
+            format!(
+                r#"{{"v":1,"seq":SEQ,"time":1,"node":"{n}","actor":"system","action":"node.did_recorded","detail":{{"did":"{n}","x":"y"}}}}"#
+            ),
+        ),
+        (
+            "node.did_recorded by a non-system actor",
+            format!(
+                r#"{{"v":1,"seq":SEQ,"time":1,"node":"{n}","actor":"operator","action":"node.did_recorded","detail":{{"did":"{n}"}}}}"#
+            ),
+        ),
+    ];
+    for (case, record) in &fresh_cases {
+        let fx = fixture();
+        drop(Store::open(&fx.path).expect("open"));
+        append_raw(&fx.path, record);
+        assert_eq!(
+            Store::open(&fx.path).expect("open").verify_audit(),
+            Err(AuditError::Malformed { sequence: 1 }),
+            "{case}"
+        );
+    }
+
+    let fx = fixture();
+    drop(prepared(&fx.path));
+    append_raw(
+        &fx.path,
+        &format!(
+            r#"{{"v":1,"seq":SEQ,"time":1,"node":"{n}","actor":"system","action":"node.did_recorded","detail":{{"did":"{n}"}}}}"#
+        ),
+    );
+    assert_eq!(
+        Store::open(&fx.path).expect("open").verify_audit(),
+        Err(AuditError::Malformed { sequence: 3 }),
+        "a second node.did_recorded"
+    );
+
+    let fx = fixture();
+    drop(Store::open(&fx.path).expect("open"));
+    append_raw(
+        &fx.path,
+        &format!(
+            r#"{{"v":1,"seq":SEQ,"time":1,"node":"{n}","actor":"system","action":"node.did_recorded","detail":{{"did":"{n}"}}}}"#
+        ),
+    );
+    assert!(
+        Store::open(&fx.path).expect("open").verify_audit().is_ok(),
+        "a well-formed introduction verifies"
+    );
+}

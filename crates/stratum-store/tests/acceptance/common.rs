@@ -55,8 +55,14 @@ pub(crate) struct Fixture {
     pub(crate) path: PathBuf,
 }
 
+/// The directory is made `0700`: the store requires a snapshot directory
+/// closed to group and others, and tests snapshot into it.
 pub(crate) fn fixture() -> Fixture {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let dir = tempfile::tempdir().expect("temporary directory");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("private temporary directory");
     let path = dir.path().join("stratum.db");
     Fixture { dir, path }
 }

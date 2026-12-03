@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use stratum_node_core::DidNostr;
 use stratum_signer::NodeSigner;
@@ -14,6 +15,9 @@ use tokio::task::JoinHandle;
 use crate::backup::BackupStage;
 use crate::boot::{self, BootError, OverrideScope, Runtime};
 use crate::clock::{Clock, SystemClock};
+use crate::listener::{
+    Connection, Limited, MAX_CONNECTIONS, REQUEST_BODY_TIMEOUT, REQUEST_HEAD_TIMEOUT,
+};
 
 /// Options for [`start`].
 #[derive(Debug, Clone)]
@@ -24,6 +28,8 @@ pub struct ServeOptions {
     clock: Arc<dyn Clock>,
     image_digests: Option<BTreeMap<String, String>>,
     backup_fault: Option<BackupStage>,
+    head_timeout: Duration,
+    body_timeout: Duration,
 }
 
 impl ServeOptions {
@@ -37,6 +43,8 @@ impl ServeOptions {
             clock: Arc::new(SystemClock),
             image_digests: None,
             backup_fault: None,
+            head_timeout: REQUEST_HEAD_TIMEOUT,
+            body_timeout: REQUEST_BODY_TIMEOUT,
         }
     }
 
@@ -94,6 +102,18 @@ impl ServeOptions {
         self
     }
 
+    /// Replaces the deadlines for reading a request head and a request body,
+    /// [`REQUEST_HEAD_TIMEOUT`](crate::REQUEST_HEAD_TIMEOUT) and
+    /// [`REQUEST_BODY_TIMEOUT`](crate::REQUEST_BODY_TIMEOUT) by default. For
+    /// tests of the deadlines, which would otherwise wait ten seconds; the
+    /// `stratumd` binary always uses the defaults.
+    #[must_use]
+    pub fn with_read_timeouts(mut self, head: Duration, body: Duration) -> Self {
+        self.head_timeout = head;
+        self.body_timeout = body;
+        self
+    }
+
     /// Returns the state directory.
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
@@ -119,6 +139,8 @@ pub(crate) struct AppInner {
     pub(crate) image_digests: Option<BTreeMap<String, String>>,
     pub(crate) backup_fault: Option<BackupStage>,
     pub(crate) max_body: usize,
+    /// Deadline for reading a request body before authentication.
+    pub(crate) body_timeout: Duration,
 }
 
 /// Cheap handle on [`AppInner`].
@@ -244,8 +266,10 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         image_digests: options.image_digests,
         backup_fault: options.backup_fault,
         max_body,
+        body_timeout: options.body_timeout,
     }));
-    let router = crate::api::router(app);
+    let router = crate::api::router(app).into_make_service_with_connect_info::<Connection>();
+    let listener = Limited::new(listener, MAX_CONNECTIONS, options.head_timeout);
     let (tx, rx) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         axum::serve(listener, router)

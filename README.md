@@ -1,11 +1,10 @@
 <p align="center">
-  <img src="assets/stratum-hero.svg" alt="Stratum: a multi-tenant sovereign node. Five stacked layers: tenants, gate, pods, signer, workers. Pre-release, design stage." width="100%">
+  <img src="assets/stratum-hero.svg" alt="Stratum: a multi-tenant sovereign node. Five stacked layers: tenants, gate, pods, signer, workers. Pre-release, first build step." width="100%">
 </p>
 
 <p align="center">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-e8a86b?style=for-the-badge">
-  <img alt="Stage: design" src="https://img.shields.io/badge/stage-design-f4d9a0?style=for-the-badge">
-  <img alt="Code: early, six crates" src="https://img.shields.io/badge/code-early%20%C2%B7%206%20crates-5b6fd6?style=for-the-badge">
+  <img alt="Stage: build step 1 of 5" src="https://img.shields.io/badge/stage-build%20step%201%20of%205-f4d9a0?style=for-the-badge">
   <a href="LICENSE"><img alt="Licence: AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-3fb8a5?style=for-the-badge"></a>
 </p>
 
@@ -24,28 +23,44 @@
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** Nothing here is installable, nothing is published to crates.io and nothing has been deployed. The repository holds the design and the six crates of the first build step: a node daemon that can be set up, configured, backed up and restored on loopback only. It has run in tests and on a development machine, not on a host. Statements below about what Stratum *does* describe what the design commits to building. Interfaces and the build order may change before the first deployment.
+> **Stratum is a pre-release.** Nothing is published to crates.io and nothing is deployed. The first build step exists and runs from source on loopback only; everything after it is design. Sections below that describe what Stratum *does* beyond that step describe what the design commits to building, and interfaces may change.
 
-## State of the repository
+## What works today
 
-| Area | Now |
+The first build step: a node you can start, claim, configure, back up and restore, reachable only from the machine it runs on.
+
+| | |
 |---|---|
-| Design | Scope, requirements, decisions and domain model under [`docs/design/`](docs/design/). A working draft: the build corrects it as it goes. |
-| Step 1 contract | [`docs/expectations/step-1.md`](docs/expectations/step-1.md), with a log of every change the build has forced, and its [design review](docs/expectations/step-1-design-review.md) by a different model family. |
-| `stratum-node-core` | Built, 104 tests. `did:nostr` identity, typed identifiers, signed-request verification and signing (NIP-98 profile, BIP-340 through `k256`, checked against the published vectors), bootstrap claim bodies. |
-| `stratum-node-config` | Built, 133 tests. `stratum.toml` schema, validation, comment-preserving change preview, public-config hash. |
-| `stratum-node-cli` | Built, 74 tests. The `stratum` operator client: keys, setup, config preview and apply, backup. Refuses any address that is not loopback. |
-| `stratum-store` | Built, 88 tests. SQLite state: config revisions, single-use bootstrap claim, request replay table, hash-chained audit log, snapshot. |
-| `stratum-signer` | Built, 57 tests. Node key custody, purpose-bound signing, backup of the key to post-quantum `age` recipients. |
-| `stratum-controller` | Built, 78 tests. The `stratumd` daemon: loopback HTTP API, setup page, bootstrap claim, config apply, signed backup, restore and its verification. One test drives it with the real `stratum` binary from setup through restore. |
-| Review | Three independent code reviews by a different model family. [Round 1](docs/reviews/step-1-code-review-core-config.md): eleven defects, fixed. [Round 2](docs/reviews/step-1-code-review-round-2.md): four high and seventeen medium findings, fixed; four of those fixes close a race or a disk-sync ordering and have no deterministic test. [Round 3](docs/reviews/step-1-code-review-round-3.md), the release gate over the daemon, the client and the round-2 fixes: no high, two medium and twenty-two low findings, four of them marked as blocking publication. **Round 3 findings are open on `main`.** |
-| Not written | Deployment files, and every later component in the table below. |
-| Not done | The setup page has not been loaded in a real browser. Nothing has run on a host. |
-| Published / deployed | Nothing. |
+| **`stratumd`** | The node daemon. Creates the node's identity on first start, serves a setup page and a small HTTP API on loopback, and keeps its state in SQLite with a tamper-evident audit log. |
+| **`stratum`** | The operator's command-line client. Generates the administrator key, claims a fresh node with a one-time bootstrap token, previews and applies configuration changes, and takes backups. |
+| **Signed requests** | Every administrative request is signed by the administrator's key and checked by the node. There are no passwords and no sessions. |
+| **Configuration** | Changes are previewed as a diff, applied as numbered revisions, and written back to a commented `stratum.toml` without losing the comments. |
+| **Backup and restore** | A backup is a signed manifest, the database, the configuration, and the node key encrypted to post-quantum `age` recipients. Restore is offline and is verified before the node is trusted again. |
+
+Not here yet: members, pods, the gate, workers, federation, TLS or any remote access. See the [roadmap](#roadmap).
+
+### Try it from source
+
+Needs Rust 1.89 or later.
+
+```sh
+cargo build --release
+./target/release/stratumd serve --state-dir ./state --listen 127.0.0.1:7460
+```
+
+In a second terminal:
+
+```sh
+./target/release/stratum key generate --out ./operator.nsec
+./target/release/stratum --key-file ./operator.nsec setup --token-file ./state/bootstrap-token
+./target/release/stratum status
+```
+
+The setup page is at `http://127.0.0.1:7460/setup`. The client's own [README](crates/stratum-node-cli/README.md) covers configuration changes, backup and restore.
 
 ## What Stratum is
 
-Stratum is a design for a small, self-hosted node that several people share without sharing authority. One administrator runs the host, approves software and admits members by invitation. Each member owns a [Solid](https://solidproject.org/) pod, holds their own keys, and decides which approved applications and agents may read or write their data.
+Stratum is a small, self-hosted node that several people share without sharing authority. One administrator runs the host, approves software and admits members by invitation. Each member owns a [Solid](https://solidproject.org/) pod, holds their own keys, and decides which approved applications and agents may read or write their data.
 
 It is the multi-tenant sibling of [Agentbox](https://github.com/DreamLab-AI/agentbox), which gives one operator a sovereign agent container. Agentbox answers "how does one person run their agents on their own terms?" Stratum asks the next question: how do a handful of people do that on one machine, when none of them should have to trust the others, and the operator's power should be stated plainly instead of hidden.
 
@@ -137,7 +152,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 | Pod access | Operator-wide | Per member, by owner-signed grant |
 | Key custody | Operator and agent keys on the box | Member keys stay on member devices |
 | Build | Nix flake | Digest-pinned OCI images and Compose |
-| Status | Running | Design only |
+| Status | Running | First build step; unpublished |
 
 **Federation with Agentbox is deferred.** Stratum's side is designed and will be proved against a fixture peer running Agentbox's unmodified bridge binary. The live exchange waits for changes on the Agentbox side: a peer relay, client mesh mode and an allowlist that can be reloaded at runtime.
 
@@ -154,7 +169,7 @@ The full reasoning is in [ADR.md](docs/design/ADR.md), decisions D12 to D14.
 
 ## Roadmap
 
-Each step ends with an acceptance run on the target host. Nothing is ticked because nothing has been built.
+Each step ends with an acceptance run on the target host, and is ticked only after that run.
 
 - [ ] **Step 0 · Preflight.** Choose storage and ports, create the tunnel and canonical origin, install the rootless Docker daemon.
 - [ ] **Step 1 · Fresh install.** Boot an unconfigured, supply-chain-pinned Compose project and configure it only through the setup interface and CLI. Minimal backup and restore.
@@ -169,19 +184,20 @@ Each step ends with an acceptance run on the target host. Nothing is ticked beca
 
 ## Crates
 
-Three crates are intended for [crates.io](https://crates.io/). None is published.
+Three crates are intended for [crates.io](https://crates.io/); none is published yet. The other three are internal to the node.
 
-| Crate | Purpose | State |
+| Crate | Purpose | |
 |---|---|---|
-| `stratum-node-core` | `did:nostr` types, typed identifiers, signed-request verification, bootstrap claim types | In the repository, unpublished |
-| `stratum-node-config` | Versioned `stratum.toml` schema, validation and change preview | In the repository, unpublished |
-| `stratum-node-cli` | The `stratum` command-line tool | In the repository, unpublished |
-
-The remaining crates in the component table above are internal to the node.
+| [`stratum-node-core`](crates/stratum-node-core) | `did:nostr` identity, typed identifiers, signed-request signing and verification, bootstrap claim types | For crates.io |
+| [`stratum-node-config`](crates/stratum-node-config) | Versioned `stratum.toml` schema, validation, change preview and public-config hash | For crates.io |
+| [`stratum-node-cli`](crates/stratum-node-cli) | The `stratum` command-line client | For crates.io |
+| [`stratum-store`](crates/stratum-store) | SQLite state: configuration revisions, bootstrap claim, replay table, audit log, snapshots | Internal |
+| [`stratum-signer`](crates/stratum-signer) | Node key custody, purpose-bound signing, encrypted key backup | Internal |
+| [`stratum-controller`](crates/stratum-controller) | The `stratumd` daemon | Internal |
 
 ## Design documents
 
-These are working design records, not user documentation. Guides, operator runbooks and API references will be written after the first deployment lands.
+These are design records, not user documentation. Guides, operator runbooks and API references follow the first deployment.
 
 | Document | Contents |
 |---|---|
@@ -193,12 +209,13 @@ These are working design records, not user documentation. Guides, operator runbo
 | [knowledge-and-history.md](docs/design/knowledge-and-history.md) | Vault sync, graph projection, ontology governance and history |
 | [inventory.md](docs/design/inventory.md) | Source inventory of Agentbox components and protocol edges |
 | [diagram-review.md](docs/design/diagram-review.md) | Review notes on the design diagrams |
+| [step-1.md](docs/expectations/step-1.md) | What the first build step must do, and its HTTP interface |
 
 Some links inside these documents point at sibling checkouts on the author's machine and will not resolve on GitHub.
 
 ## Contributing
 
-It is early. The most useful contribution right now is a challenge to the design: open an issue naming the decision (for example "ADR D07") and what you think is wrong with it. Code contributions will make sense once Step 1 exists.
+It is early. The most useful contribution right now is a challenge to the design: open an issue naming the decision (for example "ADR D07") and what you think is wrong with it. Security reports go through [private vulnerability reporting](SECURITY.md).
 
 ## Licence
 

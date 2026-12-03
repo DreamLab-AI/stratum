@@ -13,13 +13,19 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
-use stratum_controller::{Clock as _, ServeOptions, SystemClock};
+use stratum_controller::{Clock as _, RestoreError, RestoreReport, ServeOptions, SystemClock};
 use stratum_node_core::DidNostr;
 use stratum_store::Checkpoint;
 
 /// Environment variable holding a JSON object of image name to digest,
 /// reported by `/readyz`.
 const IMAGE_DIGESTS_ENV: &str = "STRATUM_IMAGE_DIGESTS";
+
+/// Exit status of `stratumd restore` when the restored state directory was
+/// installed but the final directory sync failed
+/// (`RestoreError::InstalledUnconfirmed`). Distinct from 1 (refused,
+/// destination untouched) and 2 (usage error).
+const EXIT_INSTALLED_UNCONFIRMED: u8 = 3;
 
 #[derive(Debug, Parser)]
 #[command(name = "stratumd", version, about = "Stratum node controller")]
@@ -144,7 +150,13 @@ fn serve(state_dir: PathBuf, listen: Option<SocketAddr>, scope: ListenScope) -> 
         let handle = stratum_controller::start(options)
             .await
             .context("stratumd refused to start")?;
-        out(&format!("listening on http://{}", handle.local_addr()));
+        // The node DID is printed so the operator can pin it with
+        // `stratum setup --expect-node <did>`.
+        out(&format!(
+            "listening on http://{} node {}",
+            handle.local_addr(),
+            handle.node_did()
+        ));
         shutdown_signal().await?;
         handle
             .shutdown()
@@ -153,7 +165,13 @@ fn serve(state_dir: PathBuf, listen: Option<SocketAddr>, scope: ListenScope) -> 
     })
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn print_restore_report(report: &RestoreReport) {
+    out(&format!("restored {}", report.node_did));
+    out(&format!("backup checkpoint {}", report.backup_checkpoint));
+    out(&format!("checkpoint {}", report.checkpoint));
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Serve {
             state_dir,
@@ -165,27 +183,36 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 ListenScope::LoopbackOnly
             };
-            serve(state_dir, listen, scope)
+            serve(state_dir, listen, scope).map(|()| ExitCode::SUCCESS)
         }
         Command::Restore {
             from,
             state_dir,
             identity_file,
             expect_node_did,
-        } => {
-            let report = stratum_controller::restore(
-                &from,
-                &state_dir,
-                &identity_file,
-                &expect_node_did,
-                SystemClock.now(),
-            )
-            .context("restore refused")?;
-            out(&format!("restored {}", report.node_did));
-            out(&format!("backup checkpoint {}", report.backup_checkpoint));
-            out(&format!("checkpoint {}", report.checkpoint));
-            Ok(())
-        }
+        } => match stratum_controller::restore(
+            &from,
+            &state_dir,
+            &identity_file,
+            &expect_node_did,
+            SystemClock.now(),
+        ) {
+            Ok(report) => {
+                print_restore_report(&report);
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(RestoreError::InstalledUnconfirmed { report, source }) => {
+                print_restore_report(&report);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "stratumd: warning: the restored state directory is installed, but syncing \
+                     its parent directory failed ({source}); run sync, then check it with \
+                     stratumd verify-restore"
+                );
+                Ok(ExitCode::from(EXIT_INSTALLED_UNCONFIRMED))
+            }
+            Err(err) => Err(anyhow::Error::new(err).context("restore refused")),
+        },
         Command::VerifyRestore {
             state_dir,
             expect_node_did,
@@ -204,7 +231,7 @@ fn run(cli: Cli) -> Result<()> {
                 report.backup_checkpoint
             ));
             out(&format!("checkpoint {}", report.checkpoint));
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Audit {
             command:
@@ -216,7 +243,7 @@ fn run(cli: Cli) -> Result<()> {
             let tail = stratum_controller::audit_verify(&state_dir, checkpoint)
                 .context("audit verification failed")?;
             out(&format!("audit chain verified; checkpoint {tail}"));
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -227,7 +254,7 @@ fn main() -> ExitCode {
         .with_max_level(tracing::Level::INFO)
         .init();
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             let _ = writeln!(std::io::stderr().lock(), "stratumd: error: {err:#}");
             ExitCode::FAILURE

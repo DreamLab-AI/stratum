@@ -324,3 +324,75 @@ fn e1_9_unrelated_key_is_refused_after_binding() {
     let resp = server.send(&server.signed_get(&key(THIRD_HEX), "/api/v1/audit/checkpoint"));
     assert_eq!(resp.status, 403, "third key refused");
 }
+
+/// The event ID (32 bytes) inside a request's `Authorization: Nostr …`
+/// header.
+fn event_id_of(req: &Req) -> Vec<u8> {
+    use base64::Engine as _;
+
+    let header = req
+        .headers
+        .iter()
+        .find(|(name, _)| name == "Authorization")
+        .map(|(_, value)| value.clone())
+        .expect("authorization header");
+    let encoded = header.strip_prefix("Nostr ").expect("Nostr scheme");
+    let event: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64"),
+    )
+    .expect("event json");
+    hex::decode(event["id"].as_str().expect("id")).expect("hex id")
+}
+
+/// Round 3 review X4: on administrator routes the order is signature, then
+/// administrator, then the stored response by event ID. A stored response
+/// planted in the replay table under a non-administrator's event ID (no
+/// real path stores one, since only the administrator's requests are
+/// recorded) must not be returned: the signer is refused first. Before the
+/// fix the stored response was looked up, and returned, before the
+/// administrator check.
+#[test]
+fn x4_administrator_is_checked_before_the_stored_response() {
+    let (volume, server) = Server::fresh();
+    bind(&server, &volume);
+    let conn = rusqlite::Connection::open(volume.state.join("stratum.db")).expect("sqlite");
+    for (path, body, action) in [
+        (
+            "/api/v1/config/apply",
+            apply_body(&server, 1, "x4-apply", &json!([])),
+            "config.applied",
+        ),
+        (
+            "/api/v1/backup",
+            backup_body(&server, "x4-backup"),
+            "backup.created",
+        ),
+    ] {
+        let request = server.signed_post(&other(), path, &body);
+        conn.execute(
+            "INSERT INTO request (event_id, operation_id, actor, request_sha256, action, status, \
+             response, recorded_at) VALUES (?1, NULL, ?2, NULL, ?3, 200, ?4, ?5)",
+            rusqlite::params![
+                event_id_of(&request),
+                other().public().to_string(),
+                action,
+                br#"{"planted":true}"#.to_vec(),
+                i64::try_from(T0).expect("time"),
+            ],
+        )
+        .expect("plant a stored response");
+        let resp = server.send(&request);
+        assert_eq!(
+            (resp.status, resp.code()),
+            (403, "forbidden".to_owned()),
+            "{path}: signer refused before the replay lookup: {}",
+            resp.text()
+        );
+        assert!(
+            !resp.text().contains("planted"),
+            "{path}: planted response not returned"
+        );
+    }
+}

@@ -8,9 +8,10 @@
 //! it never sees the node key or the node's state volume, except that
 //! `stratum setup` reads the bootstrap token file the operator points it at.
 //!
-//! - **URLs.** [`LoopbackUrl`] accepts `http://` URLs whose host is
-//!   `127.0.0.1`, `[::1]` or `localhost`, and nothing else: Step 1 has no
-//!   TLS.
+//! - **URLs.** [`LoopbackUrl`] accepts `http://` URLs whose host is an
+//!   IPv4 address in `127.0.0.0/8`, `[::1]` or `localhost`, and nothing
+//!   else: Step 1 has no TLS. `localhost` is connected to `127.0.0.1`
+//!   without a name lookup.
 //! - **Operator keys.** [`generate_key_file`] writes a fresh key as one
 //!   `nsec1…` line to a file created exclusively with mode `0600`;
 //!   [`load_key_file`] refuses symbolic links and modes wider than `0600`.
@@ -54,6 +55,7 @@ pub mod exit;
 mod key;
 mod output;
 mod private_file;
+mod redact;
 mod resume;
 mod session;
 mod setup;
