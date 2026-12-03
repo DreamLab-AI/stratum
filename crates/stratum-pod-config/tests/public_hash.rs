@@ -1,0 +1,184 @@
+//! The public view, its canonical encoding and its hash.
+
+use stratum_pod_config::{preview, schema, Change, ConfigDocument, Value};
+
+fn seed_doc() -> ConfigDocument {
+    ConfigDocument::parse(&schema().seed_text()).expect("seed validates")
+}
+
+fn edited(changes: &[Change]) -> ConfigDocument {
+    preview(&schema().seed_text(), changes)
+        .expect("preview")
+        .into_document()
+        .expect("valid edit")
+}
+
+#[test]
+fn canonical_text_of_the_defaults_is_pinned() {
+    assert_eq!(
+        seed_doc().public_config().canonical_text(),
+        "schema_version = 1
+backup.age_recipients = []
+federation.egress_enabled = false
+limits.max_body_bytes = 262144
+limits.max_outstanding_challenges = 16
+listen.address = \"127.0.0.1:7460\"
+node.canonical_origin = \"\"
+node.name = \"stratum\"
+storage.backup_dir = \"/var/lib/stratum/backups\"
+storage.state_dir = \"/var/lib/stratum/state\"
+",
+        "canonical text"
+    );
+}
+
+#[test]
+fn canonical_text_is_valid_toml() {
+    let text = edited(&[
+        Change::new("node.name", "quote \" and \\ and é"),
+        Change::new(
+            "backup.age_recipients",
+            Value::from(&["age1a", "age1b"][..]),
+        ),
+    ])
+    .public_config()
+    .canonical_text();
+    let parsed: toml_edit::DocumentMut = text.parse().expect("canonical text parses as toml");
+    assert_eq!(
+        parsed["node"]["name"].as_str(),
+        Some("quote \" and \\ and é"),
+        "string round-trips through the canonical encoding"
+    );
+}
+
+#[test]
+fn public_hash_of_the_defaults_is_pinned() {
+    let doc = seed_doc();
+    let hash = doc.public_hash();
+    assert_eq!(hash.to_hex().len(), 64, "hex length");
+    assert_eq!(hash.to_string(), hash.to_hex(), "display is hex");
+    // Pinned so an accidental change to the encoding is caught; a deliberate
+    // change must bump PUBLIC_HASH_VERSION. The value was computed outside
+    // this crate by piping the documented prefix line and the canonical text
+    // from `canonical_text_of_the_defaults_is_pinned` through `sha256sum`.
+    assert_eq!(
+        hash.to_hex(),
+        PINNED_DEFAULT_HASH,
+        "default public hash changed"
+    );
+    let json = serde_json::to_value(hash).expect("serialises");
+    assert_eq!(
+        json,
+        serde_json::json!(hash.to_hex()),
+        "hash serialises as hex"
+    );
+}
+
+const PINNED_DEFAULT_HASH: &str =
+    "d2a4cf51f5b8422ea5adaeac44625c5008aa46cd108c3e6feb8438247d16ec23";
+
+#[test]
+fn secret_reference_is_excluded_from_view_and_hash() {
+    let a = edited(&[Change::new("secrets.pod_admin_key_ref", "keystore:one")]);
+    let b = edited(&[Change::new("secrets.pod_admin_key_ref", "keystore:two")]);
+    assert_eq!(a.public_hash(), seed_doc().public_hash(), "set vs empty");
+    assert_eq!(a.public_hash(), b.public_hash(), "one vs two");
+    assert_eq!(
+        a.public_config().get("secrets.pod_admin_key_ref"),
+        None,
+        "absent"
+    );
+    assert!(
+        !a.public_config().canonical_text().contains("keystore"),
+        "not in canonical text"
+    );
+    let json = serde_json::to_value(a.public_config()).expect("serialises");
+    assert!(!json.to_string().contains("keystore"), "not in json");
+    assert_eq!(json["schema_version"], 1, "json carries the schema version");
+    assert_eq!(json["listen.address"], "127.0.0.1:7460", "dotted keys");
+    assert_eq!(
+        a.public_config().len(),
+        schema().fields().filter(|f| !f.is_secret_ref()).count(),
+        "every other field present"
+    );
+}
+
+#[test]
+fn changing_any_public_field_changes_the_hash() {
+    let base = seed_doc().public_hash();
+    let changes = [
+        Change::new("node.name", "other"),
+        Change::new("node.canonical_origin", "https://pod.example.org"),
+        Change::new("listen.address", "127.0.0.1:7461"),
+        Change::new("storage.state_dir", "/srv/state"),
+        Change::new("storage.backup_dir", "/srv/backups"),
+        Change::new("backup.age_recipients", Value::from(&["age1x"][..])),
+        Change::new("federation.egress_enabled", true),
+        Change::new("limits.max_body_bytes", 1024),
+        Change::new("limits.max_outstanding_challenges", 1),
+    ];
+    let public_fields = schema().fields().filter(|f| !f.is_secret_ref()).count();
+    assert_eq!(changes.len(), public_fields, "one change per public field");
+    let mut seen = vec![base];
+    for change in changes {
+        let hash = edited(std::slice::from_ref(&change)).public_hash();
+        assert!(!seen.contains(&hash), "{change:?} must give a new hash");
+        seen.push(hash);
+    }
+}
+
+#[test]
+fn hash_depends_on_effective_values_not_text() {
+    let explicit = seed_doc();
+    let implicit = ConfigDocument::parse("schema_version = 1\n").expect("minimal");
+    let reordered = ConfigDocument::parse(
+        "schema_version = 1\n[limits]\nmax_outstanding_challenges = 16\n# c\n[node]\nname = \"stratum\"\n",
+    )
+    .expect("reordered");
+    assert_eq!(
+        explicit.public_hash(),
+        implicit.public_hash(),
+        "defaults filled"
+    );
+    assert_eq!(
+        explicit.public_hash(),
+        reordered.public_hash(),
+        "layout ignored"
+    );
+}
+
+#[test]
+fn encoding_is_injective_across_delimiters() {
+    // Values that would collide under a naive `path=value` or comma-joined
+    // encoding must hash differently.
+    let pairs = [
+        (
+            vec![Change::new(
+                "backup.age_recipients",
+                Value::from(&["age1a\", \"age1b"][..]),
+            )],
+            vec![Change::new(
+                "backup.age_recipients",
+                Value::from(&["age1a", "age1b"][..]),
+            )],
+        ),
+        (
+            vec![Change::new("node.name", "a\" node.name = \"b")],
+            vec![Change::new("node.name", "a")],
+        ),
+        (
+            vec![Change::new("node.name", "x\\")],
+            vec![Change::new("node.name", "x\\\\")],
+        ),
+    ];
+    for (left, right) in pairs {
+        let l = edited(&left);
+        let r = edited(&right);
+        assert_ne!(
+            l.public_config().canonical_text(),
+            r.public_config().canonical_text(),
+            "{left:?} vs {right:?}"
+        );
+        assert_ne!(l.public_hash(), r.public_hash(), "{left:?} vs {right:?}");
+    }
+}

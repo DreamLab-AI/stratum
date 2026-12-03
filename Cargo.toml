@@ -1,0 +1,91 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2021"
+rust-version = "1.89"
+license = "AGPL-3.0-only"
+repository = "https://github.com/DreamLab-AI/stratum"
+homepage = "https://github.com/DreamLab-AI/stratum"
+authors = ["DreamLab AI"]
+
+# Every dependency is declared here once; members write `foo.workspace = true`.
+# Sibling crates are pinned exactly because pre-release versions are not
+# semver-compatible with one another.
+[workspace.dependencies]
+stratum-pod-core = { version = "=0.1.0-alpha.1", path = "crates/stratum-pod-core" }
+stratum-pod-config = { version = "=0.1.0-alpha.1", path = "crates/stratum-pod-config" }
+
+# `age` 0.13 is the first release with post-quantum hybrid recipients
+# (`age::pq`); the X25519 and SSH APIs sit behind `legacy` and are left off.
+age = { version = "0.13", default-features = false }
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive"] }
+getrandom = "0.3"
+rusqlite = { version = "0.43", features = ["bundled"] }
+tempfile = "3"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+bech32 = "0.12"
+hex = "0.4"
+k256 = { version = "0.14", default-features = false, features = ["std", "schnorr"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+similar = "3"
+subtle = "2"
+thiserror = "2"
+toml = "1"
+toml_edit = "0.25"
+zeroize = { version = "1", features = ["derive"] }
+
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+missing_panics_doc = "warn"
+missing_errors_doc = "warn"
+missing_assert_message = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+exhaustive_enums = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+as_conversions = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
