@@ -3,36 +3,45 @@
 //! setup, status, config apply, a refused and a successful backup, then an
 //! offline restore and verify-restore of that backup.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use stratum_controller::ServeOptions;
 
 use crate::common::{listing, loopback0, output_text, pq_identity, stratumd, write_0600, Server};
 
-/// Builds the `stratum` binary into this test run's target directory and
-/// returns its path.
+/// Builds the `stratum` binary and returns the path cargo reports for it.
+///
+/// The path is read from cargo's JSON messages, not guessed from this test
+/// executable's location: the layout of the target directory differs between
+/// cargo versions.
 fn stratum_binary() -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let status = Command::new(cargo)
+    let output = Command::new(cargo)
         .args([
             "build",
             "--quiet",
+            "--message-format=json",
             "-p",
             "stratum-node-cli",
             "--bin",
             "stratum",
         ])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
+        .output()
         .expect("run cargo build");
-    assert!(status.success(), "the stratum client builds");
-    let exe = std::env::current_exe().expect("test executable");
-    let profile_dir = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target profile directory");
-    let binary = profile_dir.join("stratum");
+    assert!(
+        output.status.success(),
+        "the stratum client builds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let binary = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter(|message| message["target"]["name"] == "stratum")
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .expect("cargo reports the stratum executable");
     assert!(binary.is_file(), "stratum binary at {}", binary.display());
     binary
 }
