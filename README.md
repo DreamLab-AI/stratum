@@ -33,7 +33,7 @@
 | Design | Scope, requirements, decisions and domain model under [`docs/design/`](docs/design/). A working draft: the build corrects it as it goes. |
 | Step 1 contract | [`docs/expectations/step-1.md`](docs/expectations/step-1.md), with a log of every change the build has forced, and its [design review](docs/expectations/step-1-design-review.md) by a different model family. |
 | `stratum-node-core` | Built, 104 tests. `did:nostr` identity, typed identifiers, signed-request verification and signing (NIP-98 profile, BIP-340 through `k256`, checked against the published vectors), bootstrap claim bodies. |
-| `stratum-node-config` | Built, 108 tests. `stratum.toml` schema, validation, comment-preserving change preview, public-config hash. |
+| `stratum-node-config` | Built, 112 tests. `stratum.toml` schema, validation, comment-preserving change preview, public-config hash. |
 | `stratum-store` | Built, 61 tests. SQLite state: config revisions, single-use bootstrap claim, request replay table, hash-chained audit log, snapshot. |
 | `stratum-signer` | Built, 43 tests. Node key custody, purpose-bound signing, backup of the key to post-quantum `age` recipients. |
 | Review | One independent [code review](docs/reviews/step-1-code-review-core-config.md) of the first two crates: no way round signature checking, eleven lesser defects, all fixed with regression tests. The fixes, the store and the signer have not yet had an independent review. |
