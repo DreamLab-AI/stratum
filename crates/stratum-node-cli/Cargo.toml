@@ -1,0 +1,42 @@
+[package]
+name = "stratum-node-cli"
+description = "The `stratum` operator client for Stratum pod nodes: operator key files, bootstrap claim, signed config apply, audit checkpoint and backup over the loopback API"
+keywords = ["nostr", "nip-98", "cli", "stratum", "solid"]
+categories = ["command-line-utilities", "authentication"]
+readme = "README.md"
+documentation = "https://docs.rs/stratum-node-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lib]
+name = "stratum_node_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stratum"
+path = "src/main.rs"
+
+[dependencies]
+stratum-node-core.workspace = true
+stratum-node-config.workspace = true
+bech32.workspace = true
+clap = { workspace = true, features = ["env"] }
+getrandom.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

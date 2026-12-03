@@ -31,7 +31,7 @@ Out of scope for Step 1: pods, the gate, tenants, invitations, workers, federati
 - **Bootstrap needs entitlement as well as a key.** At first boot the controller writes a high-entropy single-use bootstrap token to a `0600` file in the state volume and never serves it over HTTP. Whoever can read that file is the owner.
 - **One immutable claim body.** The server returns the exact bytes to sign. They bind the nonce, node DID, claimant DID, expiry, base revision and the SHA-256 of the initial config text. The client returns them verbatim. No unsigned field affects what is committed.
 - **Signed-request profile** (stricter than NIP-98 requires): kind 27235; exactly one `u` and one `method` tag and at most one `payload` tag (duplicates rejected); `payload` mandatory for every request with a body and refused on a request without one; event ID and BIP-340 signature verified; `created_at` within ±60 s of server time; every mutating body carries `node` (this node's DID) and `operation_id` (the claim body carries its single-use challenge nonce in that role), so a request cannot be replayed against another installation. Event IDs are recorded durably: a repeat of the same event returns the stored result of that operation and executes nothing.
-- **Loopback request policy.** `Host` must be a loopback literal (`127.0.0.1`, `[::1]` or `localhost`) with any port, which defeats DNS rebinding and tolerates SSH forwarding to a different local port. The signed `u` must equal `http://<that Host><path>` exactly; `Forwarded` headers are ignored. A present `Origin` must match the same authority. No CORS. JSON content type required. Responses carry `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'` and `X-Content-Type-Options: nosniff`. Bodies are capped at 256 KiB and outstanding challenges at 16.
+- **Loopback request policy.** `Host` must be a loopback literal (any address in `127.0.0.0/8`, `[::1]` or `localhost`) with any port, which defeats DNS rebinding and tolerates SSH forwarding to a different local port. The signed `u` must equal `http://<that Host><path>` exactly; `Forwarded` headers are ignored. A present `Origin` must match the same authority. No CORS. JSON content type required. Responses carry `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'` and `X-Content-Type-Options: nosniff`. Bodies are capped at 256 KiB and outstanding challenges at 16.
 - **Audit records** are stored as exact bytes. `hash = SHA-256("stratum.audit.v1" ‖ prev_hash ‖ record_bytes)`, with a sequence number, the node DID and a genesis record. The mutation and its audit record commit in one transaction; if the audit insert fails the mutation fails. The chain detects edits, removal and reordering. Against someone who can rewrite the whole database it only protects the prefix up to a checkpoint held elsewhere: the signed backup manifest and the value printed by `stratum audit checkpoint`, which the operator keeps.
 - **Backups are authenticated.** The manifest is signed by the node key as a NIP-78 application-data event. `verify-restore` requires the expected node DID as an argument from the operator; a DID read only from the backup proves nothing. Because config and bindings live in the store, one `VACUUM INTO` is the whole snapshot boundary. The backup is a flat directory of fixed file names built in a staging directory and renamed into place.
 - **Versioned formats.** The crate API, HTTP API (`/api/v1`), `stratum.toml` schema, database schema, audit encoding, public-config hash and backup format each carry their own version constant. Unknown config fields are rejected. A newer on-disk version than the binary supports refuses to start.
@@ -100,6 +100,7 @@ All bodies are JSON. Errors use `{"error": {"code": "...", "message": "..."}}`; 
 | A refused backup is a recorded operation, not a bare audit append | Otherwise a retried request grows the log. |
 | Unauthenticated actions (challenge creation, expiry purge) are not audited | Anyone local could grow the log; the challenge cap already bounds them. |
 | Refused requests are not stored for replay | They change nothing and are refused again. |
+| `Host` accepts any `127.0.0.0/8` literal, not only `127.0.0.1` | The schema allows any loopback listen address; a node on `127.0.0.2` would otherwise be unreachable. |
 | `stratum-signer` arrives in Step 1, not Step 3 | Bootstrap binds a node DID and backups are signed, so the key must exist from first boot. |
 
 ## Wire shapes (`/api/v1`)
@@ -120,5 +121,14 @@ Field names are exact. DIDs are `did:nostr:<64 hex>`, digests and IDs are lowerc
 | `POST /api/v1/backup` | `{"node":did,"operation_id":str}` | `{"directory":str,"manifest":{..signed event..},"checkpoint":"<seq>:<hex>"}` |
 
 Errors are `{"error":{"code":str,"message":str}}` with these codes: `bad_request` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409 (stale revision, already bound, operation conflict), `payload_too_large` 413, `unsupported_media_type` 415, `invalid` 422 (adds `"errors":[..]`), `too_many_challenges` 429, `backup_refused` 409, `internal` 500.
+
+Rules both sides rely on:
+
+- The claim body's `config_sha256` is the SHA-256 of exactly the `text` that preview returns for the same base and changes.
+- Preview echoes the requested `base_revision`, and is accepted signed or unsigned before binding.
+- `/readyz` always carries `node_did` and `api_version`, including while `unconfigured`.
+- A repeated signed request is matched by event ID before any token, freshness or already-bound check, so a resend after a lost response returns the stored result.
+- The challenge response's `url` is exactly `http://<Host><claim path>`.
+- In a 422, `errors` sits inside the `error` object.
 
 The bootstrap token file is `<state_dir>/bootstrap-token` (mode `0600`, 64 lowercase hex characters and a newline), removed once the claim commits. The node key is `<state_dir>/node-key`, the database `<state_dir>/stratum.db`, the projected config `<state_dir>/stratum.toml`. A backup is the directory `<backup_dir>/backup-<unix time>-<8 hex>/` holding exactly `stratum.db`, `stratum.toml`, `node-key.age` and `manifest.json`.

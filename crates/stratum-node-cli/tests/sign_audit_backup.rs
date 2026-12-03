@@ -1,0 +1,274 @@
+//! `stratum sign-challenge` (offline), `stratum audit checkpoint` and
+//! `stratum backup` with manifest verification.
+
+mod support;
+
+use stratum_node_cli::exit;
+use stratum_node_core::{
+    verify_request, ChallengeId, ClaimBody, ClaimFields, ExpectedRequest, RequestPolicy, Revision,
+    Sha256Digest, UnixTime,
+};
+use support::{
+    assert_headers, assert_signed_by_operator, key, now, write_mode, FakeNode, Fixture, Manifest,
+    NODE_SECRET_HEX, OPERATOR_SECRET_HEX, OTHER_SECRET_HEX,
+};
+
+/// Writes a claim body naming `claimant_hex`'s key and returns it.
+fn claim_file(
+    fx: &Fixture,
+    claimant_hex: &str,
+    expires_in: i64,
+    trailing: &str,
+) -> (std::path::PathBuf, ClaimBody) {
+    let expires = now()
+        .as_secs()
+        .checked_add_signed(expires_in)
+        .expect("time");
+    let body = ClaimBody::new(ClaimFields {
+        nonce: ChallengeId::from_bytes([3; 16]),
+        node: key(NODE_SECRET_HEX).public(),
+        claimant: key(claimant_hex).public(),
+        expires_at: UnixTime::from_secs(expires),
+        base_revision: Revision::new(0),
+        config_sha256: Sha256Digest::of(b"schema_version = 1\n"),
+    });
+    let path = fx.path("claim.json");
+    let mut bytes = body.as_bytes().to_vec();
+    bytes.extend_from_slice(trailing.as_bytes());
+    write_mode(&path, &bytes, 0o644);
+    (path, body)
+}
+
+#[test]
+fn sign_challenge_prints_a_header_that_verifies_offline() {
+    let fx = Fixture::new();
+    let (path, body) = claim_file(&fx, OPERATOR_SECRET_HEX, 300, "");
+    let claim_url = "http://127.0.0.1:7460/api/v1/bootstrap/claim";
+    // Port 9 has no listener: the command must not need the network.
+    for url in [claim_url, "http://127.0.0.1:7460"] {
+        let run = fx.run(
+            "http://127.0.0.1:9",
+            &[
+                "sign-challenge",
+                "--claim-body-file",
+                path.to_str().expect("utf8"),
+                "--url",
+                url,
+            ],
+        );
+        assert_eq!(run.code, 0, "{url}: {}", run.stderr);
+        let header = run.stdout.trim_end();
+        assert_eq!(run.stdout.lines().count(), 1, "stdout is the header only");
+        let verified = verify_request(
+            header,
+            &ExpectedRequest::new("POST", claim_url, Some(body.as_bytes())),
+            now(),
+            &RequestPolicy::new(),
+        )
+        .expect("verifies");
+        assert_eq!(verified.signer(), key(OPERATOR_SECRET_HEX).public());
+        assert!(run.stderr.contains("claimant:"), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn sign_challenge_json_and_trailing_newline_warning() {
+    let fx = Fixture::new();
+    let (path, _) = claim_file(&fx, OPERATOR_SECRET_HEX, 300, "\n");
+    let run = fx.run(
+        "http://127.0.0.1:7460",
+        &[
+            "--json",
+            "sign-challenge",
+            "--claim-body-file",
+            path.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("ends in whitespace"), "{}", run.stderr);
+    let value = run.json();
+    assert_eq!(value["url"], "http://127.0.0.1:7460/api/v1/bootstrap/claim");
+    assert_eq!(value["method"], "POST");
+    let header = value["authorization"].as_str().expect("header");
+    let bytes = std::fs::read(&path).expect("read");
+    verify_request(
+        header,
+        &ExpectedRequest::new(
+            "POST",
+            "http://127.0.0.1:7460/api/v1/bootstrap/claim",
+            Some(&bytes),
+        ),
+        now(),
+        &RequestPolicy::new(),
+    )
+    .expect("signed over the exact file bytes");
+}
+
+#[test]
+fn sign_challenge_refuses_another_claimant_or_an_expired_body() {
+    let fx = Fixture::new();
+    let (path, _) = claim_file(&fx, OTHER_SECRET_HEX, 300, "");
+    let run = fx.run(
+        "http://127.0.0.1:7460",
+        &[
+            "sign-challenge",
+            "--claim-body-file",
+            path.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(run.code, i32::from(exit::REFUSED), "stderr: {}", run.stderr);
+    assert!(run.stdout.is_empty(), "no header printed");
+
+    let fx = Fixture::new();
+    let (path, _) = claim_file(&fx, OPERATOR_SECRET_HEX, -5, "");
+    let run = fx.run(
+        "http://127.0.0.1:7460",
+        &[
+            "sign-challenge",
+            "--claim-body-file",
+            path.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(run.code, i32::from(exit::REFUSED), "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("expired"), "{}", run.stderr);
+
+    let fx = Fixture::new();
+    let path = fx.path("junk.json");
+    write_mode(&path, b"{\"version\":1}", 0o644);
+    let run = fx.run(
+        "http://127.0.0.1:7460",
+        &[
+            "sign-challenge",
+            "--claim-body-file",
+            path.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(run.code, i32::from(exit::FAILURE), "stderr: {}", run.stderr);
+}
+
+#[test]
+fn audit_checkpoint_is_a_signed_get() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let run = fx.run(&node.url(), &["audit", "checkpoint"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        format!("5:{}\nnode: {}\n", "ab".repeat(32), node.did())
+    );
+    let requests = node.take();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].request_line,
+        "GET /api/v1/audit/checkpoint HTTP/1.1"
+    );
+    assert_headers(&requests[0], node.port, &["authorization"]);
+    assert_signed_by_operator(&requests[0]);
+}
+
+#[test]
+fn audit_checkpoint_with_another_key_is_unauthorized() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    node.with(|st| st.admin = Some(key(OTHER_SECRET_HEX).public()));
+    let run = fx.run(&node.url(), &["audit", "checkpoint"]);
+    assert_eq!(
+        run.code,
+        i32::from(exit::UNAUTHORIZED),
+        "stderr: {}",
+        run.stderr
+    );
+}
+
+#[test]
+fn backup_verifies_the_manifest_and_prints_directory_and_checkpoint() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let run = fx.run(&node.url(), &["backup", "--operation-id", "backup-1"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        run.stdout
+            .contains("directory: /var/lib/stratum/backups/backup-1-0a0b0c0d"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains(&format!("checkpoint: 6:{}", "cd".repeat(32))),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains(&node.did().to_string()),
+        "{}",
+        run.stdout
+    );
+
+    let requests = node.take();
+    let lines: Vec<&str> = requests.iter().map(|r| r.request_line.as_str()).collect();
+    assert_eq!(
+        lines,
+        ["GET /readyz HTTP/1.1", "POST /api/v1/backup HTTP/1.1"]
+    );
+    let backup = &requests[1];
+    assert_headers(
+        backup,
+        node.port,
+        &["authorization", "content-type", "content-length"],
+    );
+    assert_signed_by_operator(backup);
+    assert_eq!(
+        String::from_utf8_lossy(&backup.body),
+        format!(r#"{{"node":"{}","operation_id":"backup-1"}}"#, node.did())
+    );
+}
+
+#[test]
+fn backup_refuses_a_manifest_from_another_key_or_with_a_bad_signature() {
+    for (manifest, needle) in [
+        (Manifest::OtherKey, "not by the node"),
+        (Manifest::BadSignature, "not a validly signed"),
+    ] {
+        let fx = Fixture::new();
+        let node = FakeNode::start_bound();
+        node.with(|st| st.manifest = manifest);
+        let run = fx.run(&node.url(), &["backup"]);
+        assert_eq!(
+            run.code,
+            i32::from(exit::REFUSED),
+            "{manifest:?}: {}",
+            run.stderr
+        );
+        assert!(run.stderr.contains(needle), "{manifest:?}: {}", run.stderr);
+        assert!(run.stdout.is_empty(), "{manifest:?}");
+    }
+}
+
+#[test]
+fn backup_refused_by_the_node_exits_19() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    node.with(|st| st.backup_refused = true);
+    let run = fx.run(&node.url(), &["backup"]);
+    assert_eq!(
+        run.code,
+        i32::from(exit::BACKUP_REFUSED),
+        "stderr: {}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("backup_refused: no backup recipient"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("operation id: op-"), "{}", run.stderr);
+}
+
+#[test]
+fn backup_rejects_a_bad_operation_id_before_sending() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let run = fx.run(&node.url(), &["backup", "--operation-id", "has space"]);
+    assert_eq!(run.code, i32::from(exit::USAGE), "stderr: {}", run.stderr);
+    assert!(node.take().is_empty());
+}
