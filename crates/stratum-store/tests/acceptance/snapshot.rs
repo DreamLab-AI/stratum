@@ -1,6 +1,6 @@
 //! Snapshots with `VACUUM INTO` and restore support (E1.15, E1.16).
 
-use stratum_pod_core::Revision;
+use stratum_node_core::Revision;
 use stratum_store::{Actor, SnapshotError, Store};
 
 use crate::common::{

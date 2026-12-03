@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use stratum_pod_core::{
+use stratum_node_core::{
     ChallengeId, ClaimBody, DidNostr, EventId, Revision, Sha256Digest, UnixTime,
 };
 use subtle::ConstantTimeEq;
@@ -47,7 +47,7 @@ enum Access {
 /// # Examples
 ///
 /// ```
-/// use stratum_pod_core::{NostrSecretKey, Revision, UnixTime};
+/// use stratum_node_core::{NostrSecretKey, Revision, UnixTime};
 /// use stratum_store::{NodeDidRecord, Store};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {

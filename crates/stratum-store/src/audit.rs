@@ -6,7 +6,7 @@ use std::fmt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use stratum_pod_core::{DidNostr, Sha256Digest, UnixTime};
+use stratum_node_core::{DidNostr, Sha256Digest, UnixTime};
 
 use crate::db::{self, from_sql_int, to_sql_int, DatabaseError};
 

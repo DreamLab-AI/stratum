@@ -4,7 +4,7 @@
 use std::sync::Barrier;
 use std::thread;
 
-use stratum_pod_core::{ClaimBody, ClaimFields, Revision};
+use stratum_node_core::{ClaimBody, ClaimFields, Revision};
 use stratum_store::{action, Actor, ClaimError, Outcome, Store, StoredResponse};
 
 use crate::common::{

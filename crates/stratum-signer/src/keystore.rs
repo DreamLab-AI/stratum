@@ -6,7 +6,7 @@ use std::io::{self, Read, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use stratum_pod_core::{DidNostr, NostrSecretKey, ParseKeyError};
+use stratum_node_core::{DidNostr, NostrSecretKey, ParseKeyError};
 use zeroize::Zeroizing;
 
 /// The name of the keystore file inside the caller's state directory.
@@ -39,7 +39,7 @@ const MAX_KEYGEN_ATTEMPTS: usize = 16;
 const ALLOWED_MODE_BITS: u32 = 0o600;
 
 /// The secret key in two forms: raw bytes for export, and the parsed signing
-/// key from `stratum-pod-core`, which deliberately offers no export.
+/// key from `stratum-node-core`, which deliberately offers no export.
 pub(crate) struct KeyMaterial {
     bytes: Zeroizing<[u8; 32]>,
     key: NostrSecretKey,

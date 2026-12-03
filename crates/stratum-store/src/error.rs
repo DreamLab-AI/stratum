@@ -1,7 +1,7 @@
 //! One error type per operation family. Each wraps [`DatabaseError`] for
 //! storage failures and adds the domain refusals the caller can act on.
 
-use stratum_pod_core::Revision;
+use stratum_node_core::Revision;
 
 use crate::audit::InvalidActionError;
 use crate::db::DatabaseError;

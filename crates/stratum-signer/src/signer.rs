@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::Path;
 
-use stratum_pod_core::{DidNostr, SignedEvent, UnixTime, UnsignedEvent};
+use stratum_node_core::{DidNostr, SignedEvent, UnixTime, UnsignedEvent};
 use zeroize::Zeroizing;
 
 use crate::backup::{self, ExportError, PqRecipient};
@@ -172,14 +172,14 @@ impl NodeSigner {
     }
 
     fn sign(&self, event: &UnsignedEvent) -> Result<SignedEvent, SignError> {
-        let mut last = stratum_pod_core::SignError::ZeroNonce;
+        let mut last = stratum_node_core::SignError::ZeroNonce;
         for _ in 0..MAX_SIGN_ATTEMPTS {
             let mut aux = Zeroizing::new([0u8; 32]);
             getrandom::fill(aux.as_mut_slice()).map_err(|_| SignError::Randomness)?;
             match self.material.key().sign_event(event, &aux) {
                 Ok(signed) => return Ok(signed),
-                Err(stratum_pod_core::SignError::ZeroNonce) => {
-                    last = stratum_pod_core::SignError::ZeroNonce;
+                Err(stratum_node_core::SignError::ZeroNonce) => {
+                    last = stratum_node_core::SignError::ZeroNonce;
                 }
                 Err(other) => return Err(SignError::Event(other)),
             }
@@ -297,7 +297,7 @@ pub enum SignError {
     Randomness,
     /// The event could not be signed.
     #[error("cannot sign event")]
-    Event(#[source] stratum_pod_core::SignError),
+    Event(#[source] stratum_node_core::SignError),
 }
 
 /// The reasons a signed event fails a purpose check.

@@ -62,10 +62,10 @@ The controller owns orchestration state. The pod service owns resource bytes and
 
 | Data | Authoritative store | External contract |
 |---|---|---|
-| Deployment policy and approved admin identity | Revisioned TOML with separate `stratum-signer` custody (node & app keys only) | Local loopback setup (SSH forward, NIP-07 / `stratum sign-challenge`), NIP-98 API/CLI (`stratum-pod-cli`), validate, diff and atomic apply |
+| Deployment policy and approved admin identity | Revisioned TOML with separate `stratum-signer` custody (node & app keys only) | Local loopback setup (SSH forward, NIP-07 / `stratum sign-challenge`), NIP-98 API/CLI (`stratum-node-cli`), validate, diff and atomic apply |
 | Invitations, membership lifecycle, capacity reservations, sessions | Controller SQLite database (with `authority_rev` for session invalidation) | Admin NIP-98 issue/revoke/inspect; subject single-use nonce challenge, redeem and poll |
 | Canonical resource, ACL, export | Internal-only `solid-pod-rs` (`/pods/<64-hex>/`, `open_registrations = false`) behind Stratum pod ingress gate | Authenticated Solid HTTP (forwarded NIP-98); client-signed `.acl`; version-checked writes; LDP-traversal owner export (`stratum export`, `.tar.zst` + SHA-256 manifest) |
-| Release metadata, installation revisions, leases | Controller SQLite database; immutable OCI package digest; per-installation app keys in `stratum-signer` | Admin catalogue; tenant install, client-signed consent, run, status, per-lease `stratum-pod-proxy` (`stratum-pod-sdk`), and disable |
+| Release metadata, installation revisions, leases | Controller SQLite database; immutable OCI package digest; per-installation app keys in `stratum-signer` | Admin catalogue; tenant install, client-signed consent, run, status, per-lease `stratum-pod-proxy` (`stratum-node-sdk`), and disable |
 | Peer configuration and delivery state | Peer policy declared dynamically in TOML; queued envelopes and `(sender_did, recipient_did, rumor_id)` receipts in controller SQLite | Admin peer policy plus signed wire exchange |
 | Audit and recovery | Append-only hash-chained audit records; quiesced `VACUUM INTO` + hashed `backup-manifest.json` covering SQLite DB, pod data volume, `stratum.toml`, public bindings, the `age`-encrypted signer keystore and the audit tail hash (and per-tenant `pg_dump` once introduced) | Scoped status, admin incident inspection, `stratum backup`/`restore`/`verify-restore` with egress paused until verified |
 

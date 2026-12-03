@@ -4,7 +4,7 @@
 use std::fmt;
 
 use rusqlite::Connection;
-use stratum_pod_core::{DidNostr, Revision, UnixTime};
+use stratum_node_core::{DidNostr, Revision, UnixTime};
 
 /// A failure in the underlying database, or stored data that does not decode.
 ///

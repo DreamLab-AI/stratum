@@ -3,8 +3,8 @@
 //! This is an internal crate of the Stratum controller. It is a synchronous
 //! library with no clock, no network, no key material and no signature
 //! verification: the controller verifies signed requests with
-//! `stratum-pod-core` and passes the verified facts in as a [`Mutation`],
-//! and every time is a [`UnixTime`](stratum_pod_core::UnixTime) parameter.
+//! `stratum-node-core` and passes the verified facts in as a [`Mutation`],
+//! and every time is a [`UnixTime`](stratum_node_core::UnixTime) parameter.
 //! Config text is opaque: the caller validates it before storing it.
 //!
 //! # Tables
@@ -83,7 +83,7 @@
 //! # Example
 //!
 //! ```
-//! use stratum_pod_core::{
+//! use stratum_node_core::{
 //!     ChallengeId, ClaimBody, ClaimFields, EventId, NostrSecretKey, Revision, Sha256Digest,
 //!     UnixTime,
 //! };

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use stratum_pod_core::{
+use stratum_node_core::{
     ChallengeId, ClaimBody, ClaimFields, DidNostr, EventId, NostrSecretKey, OperationId, Revision,
     Sha256Digest, UnixTime,
 };

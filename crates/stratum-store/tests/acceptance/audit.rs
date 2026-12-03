@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use stratum_pod_core::Sha256Digest;
+use stratum_node_core::Sha256Digest;
 use stratum_store::{
     action, Actor, AppendAuditError, AuditDetail, AuditError, Checkpoint, InvalidActionError,
     Store, AUDIT_HASH_DOMAIN,

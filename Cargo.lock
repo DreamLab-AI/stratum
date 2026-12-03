@@ -1613,9 +1613,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "stratum-pod-config"
+name = "stratum-node-config"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "bech32",
  "proptest",
  "serde",
  "serde_json",
@@ -1626,7 +1627,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "stratum-pod-core"
+name = "stratum-node-core"
 version = "0.1.0-alpha.1"
 dependencies = [
  "base64",
@@ -1650,7 +1651,7 @@ dependencies = [
  "bech32",
  "getrandom 0.3.4",
  "hex",
- "stratum-pod-core",
+ "stratum-node-core",
  "tempfile",
  "thiserror 2.0.21",
  "zeroize",
@@ -1664,7 +1665,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "stratum-pod-core",
+ "stratum-node-core",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",

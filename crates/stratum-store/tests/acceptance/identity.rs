@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Barrier;
 use std::thread;
 
-use stratum_pod_core::Sha256Digest;
+use stratum_node_core::Sha256Digest;
 use stratum_store::{action, NodeDidRecord, Store, TokenError, TokenInstall};
 
 use crate::common::{admin, bound, did, fixture, now, other, raw, TOKEN};
@@ -47,7 +47,6 @@ fn node_did_is_recorded_once() {
 #[test]
 fn racing_processes_agree_on_one_node_did() {
     let fx = fixture();
-    drop(Store::open(&fx.path).expect("create"));
     let barrier = Barrier::new(8);
     let results: Vec<NodeDidRecord> = thread::scope(|scope| {
         let handles: Vec<_> = (0..8u8)
@@ -55,8 +54,10 @@ fn racing_processes_agree_on_one_node_did() {
                 let barrier = &barrier;
                 let path = &fx.path;
                 scope.spawn(move || {
-                    let mut store = Store::open(path).expect("open");
+                    // Open and record race together on a file that does not
+                    // exist yet: the first-boot sequence.
                     barrier.wait();
+                    let mut store = Store::open(path).expect("open");
                     store
                         .set_node_did_if_absent(did(10 + i), now())
                         .expect("record")

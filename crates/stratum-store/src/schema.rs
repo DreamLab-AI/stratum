@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
-use stratum_pod_core::UnixTime;
+use stratum_node_core::UnixTime;
 
 use crate::audit::{self, action, Actor, AuditDetail, AUDIT_ENCODING_VERSION};
 use crate::db::DatabaseError;

@@ -56,8 +56,8 @@
 //! | [`NodeSigner::sign_backup_manifest`] | 30078 | `["d", "stratum/backup-manifest/v1"]` | [`verify_backup_manifest`] |
 //! | [`NodeSigner::sign_restore_proof`] | 30078 | `["d", "stratum/restore-proof/v1"]`, `["challenge", <hex>]` | [`verify_restore_proof`] |
 //!
-//! The verifiers take the expected node [`DidNostr`](stratum_pod_core::DidNostr)
-//! and need no key. BIP-340 signing itself is done by `stratum-pod-core`
+//! The verifiers take the expected node [`DidNostr`](stratum_node_core::DidNostr)
+//! and need no key. BIP-340 signing itself is done by `stratum-node-core`
 //! (via `k256`), with auxiliary randomness drawn here from `getrandom`.
 //!
 //! # Post-quantum posture and its limit
@@ -80,7 +80,7 @@
 //! # Example
 //!
 //! ```
-//! use stratum_pod_core::UnixTime;
+//! use stratum_node_core::UnixTime;
 //! use stratum_signer::{verify_backup_manifest, NodeSigner};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {

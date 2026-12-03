@@ -4,7 +4,7 @@
 use std::sync::Barrier;
 use std::thread;
 
-use stratum_pod_core::{Revision, Sha256Digest};
+use stratum_node_core::{Revision, Sha256Digest};
 use stratum_store::{
     action, ActivateError, Actor, ApplyError, AuditDetail, OperationConflictError, OperationError,
     Outcome, Store, StoredResponse,

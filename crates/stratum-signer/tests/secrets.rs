@@ -7,7 +7,7 @@ use std::path::Path;
 
 use age::secrecy::ExposeSecret as _;
 use base64::Engine as _;
-use stratum_pod_core::{NostrSecretKey, UnixTime};
+use stratum_node_core::{NostrSecretKey, UnixTime};
 use stratum_signer::{import_encrypted, NodeSigner, PqIdentity, KEYSTORE_FILE_NAME};
 
 /// Every text encoding of `bytes` an output must not contain.

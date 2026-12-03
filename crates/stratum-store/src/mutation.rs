@@ -2,13 +2,13 @@
 //! and the replay table.
 
 use rusqlite::{params, Connection, OptionalExtension};
-use stratum_pod_core::{DidNostr, EventId, OperationId, Sha256Digest, UnixTime, VerifiedRequest};
+use stratum_node_core::{DidNostr, EventId, OperationId, Sha256Digest, UnixTime, VerifiedRequest};
 
 use crate::db::{self, time_to_sql, DatabaseError};
 
 /// The verified facts about one mutating request.
 ///
-/// The controller verifies the signed request with `stratum-pod-core` and
+/// The controller verifies the signed request with `stratum-node-core` and
 /// builds a `Mutation` from the result. Every mutating store method takes
 /// one, checks the replay table first in the same transaction as the
 /// mutation, and records the response there on success, so the replay check
@@ -17,7 +17,7 @@ use crate::db::{self, time_to_sql, DatabaseError};
 /// # Examples
 ///
 /// ```
-/// use stratum_pod_core::{EventId, NostrSecretKey, OperationId, Sha256Digest, UnixTime};
+/// use stratum_node_core::{EventId, NostrSecretKey, OperationId, Sha256Digest, UnixTime};
 /// use stratum_store::Mutation;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -53,7 +53,7 @@ impl Mutation {
     }
 
     /// Builds a context from a request verified by
-    /// [`stratum_pod_core::verify_request`]: its event ID, signer and
+    /// [`stratum_node_core::verify_request`]: its event ID, signer and
     /// payload digest.
     pub fn from_verified(request: &VerifiedRequest, now: UnixTime) -> Self {
         Self {

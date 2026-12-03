@@ -1,0 +1,629 @@
+//! One test per validation rule and per error path of `ConfigDocument::parse`.
+
+mod common;
+
+use common::{pq, CLASSICAL_RECIPIENT};
+use stratum_node_config::{ConfigDocument, ValidationError, ValidationErrorKind as Kind};
+
+/// Parses `body` after a valid `schema_version` line and returns the errors.
+fn errors_for(body: &str) -> Vec<ValidationError> {
+    let text = format!("schema_version = 1\n{body}");
+    match ConfigDocument::parse(&text) {
+        Ok(_) => Vec::new(),
+        Err(errors) => errors.into_vec(),
+    }
+}
+
+/// Asserts `body` yields exactly one error with this path and kind, and
+/// returns its message.
+fn single(body: &str, path: &str, kind: Kind) -> String {
+    let errors = errors_for(body);
+    assert_eq!(
+        errors.len(),
+        1,
+        "expected one error for {body:?}, got {errors:?}"
+    );
+    let e = &errors[0];
+    assert_eq!(e.path(), Some(path), "path for {body:?}");
+    assert_eq!(e.kind(), kind, "kind for {body:?}: {e}");
+    e.message().to_owned()
+}
+
+fn accepts(body: &str) {
+    let errors = errors_for(body);
+    assert!(
+        errors.is_empty(),
+        "expected {body:?} to validate, got {errors:?}"
+    );
+}
+
+#[test]
+fn syntax_error_reports_line_and_column() {
+    let errors = ConfigDocument::parse("schema_version = 1\n[node\n")
+        .expect_err("syntax error")
+        .into_vec();
+    assert_eq!(errors.len(), 1, "one syntax error");
+    assert_eq!(errors[0].kind(), Kind::Syntax, "kind");
+    assert_eq!(errors[0].path(), None, "document-level");
+    assert!(
+        errors[0]
+            .message()
+            .starts_with("invalid toml at line 2, column "),
+        "message: {}",
+        errors[0].message()
+    );
+}
+
+#[test]
+fn duplicate_keys_are_syntax_errors() {
+    let errors = errors_for("[node]\nname = \"a\"\nname = \"b\"\n");
+    assert_eq!(errors.len(), 1, "one error");
+    assert_eq!(errors[0].kind(), Kind::Syntax, "kind");
+}
+
+#[test]
+fn missing_schema_version() {
+    let errors = ConfigDocument::parse("[node]\nname = \"a\"\n")
+        .expect_err("missing version")
+        .into_vec();
+    assert_eq!(errors.len(), 1, "one error");
+    assert_eq!(errors[0].kind(), Kind::MissingSchemaVersion, "kind");
+    assert_eq!(errors[0].path(), Some("schema_version"), "path");
+}
+
+#[test]
+fn empty_text_is_missing_schema_version() {
+    let errors = ConfigDocument::parse("").expect_err("empty").into_vec();
+    assert_eq!(errors[0].kind(), Kind::MissingSchemaVersion, "kind");
+}
+
+#[test]
+fn unsupported_schema_version() {
+    for v in ["0", "2", "-1"] {
+        let errors = ConfigDocument::parse(&format!("schema_version = {v}\n"))
+            .expect_err("bad version")
+            .into_vec();
+        assert_eq!(errors.len(), 1, "one error for {v}");
+        assert_eq!(
+            errors[0].kind(),
+            Kind::UnsupportedSchemaVersion,
+            "kind for {v}"
+        );
+        assert_eq!(
+            errors[0].message(),
+            format!("unsupported schema version {v}; this library supports 1"),
+            "message"
+        );
+    }
+}
+
+#[test]
+fn schema_version_of_wrong_type() {
+    let errors = ConfigDocument::parse("schema_version = \"1\"\n")
+        .expect_err("string version")
+        .into_vec();
+    assert_eq!(errors[0].kind(), Kind::WrongType, "kind");
+    assert_eq!(errors[0].path(), Some("schema_version"), "path");
+}
+
+#[test]
+fn unknown_top_level_key_and_table() {
+    single("colour = \"red\"\n", "colour", Kind::UnknownKey);
+    single("[extra]\nx = 1\n", "extra", Kind::UnknownKey);
+}
+
+#[test]
+fn unknown_key_in_known_table() {
+    let msg = single(
+        "[node]\nnickname = \"x\"\n",
+        "node.nickname",
+        Kind::UnknownKey,
+    );
+    assert_eq!(msg, "unknown key", "message");
+}
+
+#[test]
+fn nested_table_inside_section_is_unknown() {
+    single("[node.extra]\nx = 1\n", "node.extra", Kind::UnknownKey);
+}
+
+#[test]
+fn section_that_is_not_a_table() {
+    let msg = single("node = 5\n", "node", Kind::WrongType);
+    assert_eq!(msg, "expected a table", "message");
+    single(
+        "[[limits]]\nmax_body_bytes = 2048\n",
+        "limits",
+        Kind::WrongType,
+    );
+}
+
+#[test]
+fn dotted_keys_and_inline_tables_are_accepted() {
+    accepts("node.name = \"dotted\"\n");
+    accepts("limits = { max_body_bytes = 2048 }\n");
+    let errors = errors_for("limits = { max_body_bytes = 1 }\n");
+    assert_eq!(
+        errors[0].kind(),
+        Kind::OutOfRange,
+        "inline table still validated"
+    );
+}
+
+#[test]
+fn wrong_types_name_expected_and_found() {
+    let cases = [
+        (
+            "[node]\nname = 3\n",
+            "node.name",
+            "expected a string, found an integer",
+        ),
+        (
+            "[federation]\negress_enabled = \"yes\"\n",
+            "federation.egress_enabled",
+            "expected a boolean, found a string",
+        ),
+        (
+            "[limits]\nmax_body_bytes = 2048.0\n",
+            "limits.max_body_bytes",
+            "expected an integer, found a float",
+        ),
+        (
+            "[backup]\nage_recipients = \"age1x\"\n",
+            "backup.age_recipients",
+            "expected a list of strings, found a string",
+        ),
+        (
+            "[backup]\nage_recipients = [1]\n",
+            "backup.age_recipients",
+            "expected a list of strings, found an array containing non-string elements",
+        ),
+        (
+            "[node]\nname = 1979-05-27\n",
+            "node.name",
+            "expected a string, found a datetime",
+        ),
+        (
+            "[node.name]\nx = 1\n",
+            "node.name",
+            "expected a string, found a table",
+        ),
+        (
+            "[secrets]\npod_admin_key_ref = false\n",
+            "secrets.pod_admin_key_ref",
+            "expected a string, found a boolean",
+        ),
+    ];
+    for (body, path, message) in cases {
+        let got = single(body, path, Kind::WrongType);
+        assert_eq!(got, message, "message for {body:?}");
+    }
+}
+
+#[test]
+fn integer_ranges_are_inclusive() {
+    accepts("[limits]\nmax_body_bytes = 1024\nmax_outstanding_challenges = 1\n");
+    accepts("[limits]\nmax_body_bytes = 1048576\nmax_outstanding_challenges = 64\n");
+    let msg = single(
+        "[limits]\nmax_body_bytes = 1023\n",
+        "limits.max_body_bytes",
+        Kind::OutOfRange,
+    );
+    assert_eq!(msg, "must be between 1024 and 1048576", "message");
+    single(
+        "[limits]\nmax_body_bytes = 1048577\n",
+        "limits.max_body_bytes",
+        Kind::OutOfRange,
+    );
+    single(
+        "[limits]\nmax_outstanding_challenges = 0\n",
+        "limits.max_outstanding_challenges",
+        Kind::OutOfRange,
+    );
+    single(
+        "[limits]\nmax_outstanding_challenges = 65\n",
+        "limits.max_outstanding_challenges",
+        Kind::OutOfRange,
+    );
+}
+
+#[test]
+fn node_name_rules() {
+    accepts("[node]\nname = \"Node One ✓\"\n");
+    let path = "node.name";
+    assert_eq!(
+        single("[node]\nname = \"\"\n", path, Kind::InvalidValue),
+        "must not be empty",
+        "empty"
+    );
+    let long = "x".repeat(65);
+    assert_eq!(
+        single(
+            &format!("[node]\nname = \"{long}\"\n"),
+            path,
+            Kind::InvalidValue
+        ),
+        "must be at most 64 characters",
+        "long"
+    );
+    accepts(&format!("[node]\nname = \"{}\"\n", "é".repeat(64)));
+    assert_eq!(
+        single("[node]\nname = \"a\\tb\"\n", path, Kind::InvalidValue),
+        "must not contain control characters",
+        "control"
+    );
+}
+
+#[test]
+fn canonical_origin_accepts_empty_and_https_origins() {
+    for origin in [
+        "",
+        "https://pod.example.org",
+        "https://pod.example.org:8443",
+        "https://192.0.2.1",
+        "https://[2001:db8::1]",
+        "https://[2001:db8::1]:8443",
+        "https://localhost",
+    ] {
+        accepts(&format!("[node]\ncanonical_origin = \"{origin}\"\n"));
+    }
+}
+
+#[test]
+fn canonical_origin_rejections() {
+    let path = "node.canonical_origin";
+    let cases = [
+        ("http://pod.example.org", "must start with \"https://\""),
+        ("pod.example.org", "must start with \"https://\""),
+        (
+            "https://pod.example.org/",
+            "must be an origin with no path, query, fragment or trailing slash",
+        ),
+        (
+            "https://pod.example.org/app",
+            "must be an origin with no path, query, fragment or trailing slash",
+        ),
+        (
+            "https://pod.example.org?x=1",
+            "must be an origin with no path, query, fragment or trailing slash",
+        ),
+        (
+            "https://pod.example.org#top",
+            "must be an origin with no path, query, fragment or trailing slash",
+        ),
+        (
+            "https://user@pod.example.org",
+            "must not contain user information",
+        ),
+        (
+            "https://Pod.Example.org",
+            "must name a valid lowercase host",
+        ),
+        ("https://", "must name a valid lowercase host"),
+        ("https://-bad.example", "must name a valid lowercase host"),
+        ("https://a..b", "must name a valid lowercase host"),
+        ("https://[not-ipv6]", "must name a valid lowercase host"),
+        ("https://[::1", "has an unterminated ipv6 literal"),
+        ("https://[::1]x", "has text after the ipv6 literal"),
+        (
+            "https://pod.example.org:0",
+            "must have a port between 1 and 65535",
+        ),
+        (
+            "https://pod.example.org:65536",
+            "must have a port between 1 and 65535",
+        ),
+        (
+            "https://pod.example.org:",
+            "must have a port between 1 and 65535",
+        ),
+        (
+            "https://pod.example.org:08443",
+            "must have a port between 1 and 65535",
+        ),
+        (
+            "https://pod.example.org:443",
+            "must omit the default port 443",
+        ),
+        (
+            "https://pod example.org",
+            "must not contain whitespace or control characters",
+        ),
+    ];
+    for (origin, message) in cases {
+        let got = single(
+            &format!("[node]\ncanonical_origin = \"{origin}\"\n"),
+            path,
+            Kind::InvalidValue,
+        );
+        assert_eq!(got, message, "message for {origin:?}");
+    }
+}
+
+#[test]
+fn listen_address_must_be_loopback() {
+    for addr in ["127.0.0.1:7460", "127.0.0.2:1", "[::1]:7460"] {
+        accepts(&format!("[listen]\naddress = \"{addr}\"\n"));
+    }
+    let path = "listen.address";
+    for addr in ["0.0.0.0:7460", "192.0.2.1:7460", "[::]:7460"] {
+        let msg = single(
+            &format!("[listen]\naddress = \"{addr}\"\n"),
+            path,
+            Kind::InvalidValue,
+        );
+        assert_eq!(msg, "must use a loopback ip address", "message for {addr}");
+    }
+    for addr in ["localhost:7460", "127.0.0.1", "127.0.0.1:99999", ""] {
+        let msg = single(
+            &format!("[listen]\naddress = \"{addr}\"\n"),
+            path,
+            Kind::InvalidValue,
+        );
+        assert!(
+            msg.starts_with("must be a socket address"),
+            "message for {addr:?}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn storage_dirs_must_be_absolute_normalised_paths() {
+    accepts("[storage]\nstate_dir = \"/srv/s\"\nbackup_dir = \"/srv/b\"\n");
+    let cases = [
+        (
+            "relative/dir",
+            "must be an absolute path starting with \"/\"",
+        ),
+        ("", "must be an absolute path starting with \"/\""),
+        ("/", "must not be the filesystem root"),
+        ("/srv/b/", "must not end with \"/\""),
+        ("/srv//b", "must not contain empty components"),
+        ("/srv/./b", "must not contain \".\" or \"..\" components"),
+        ("/srv/../b", "must not contain \".\" or \"..\" components"),
+        ("/srv/\\u0000b", "must not contain control characters"),
+    ];
+    for (dir, message) in cases {
+        let got = single(
+            &format!("[storage]\nbackup_dir = \"{dir}\"\n"),
+            "storage.backup_dir",
+            Kind::InvalidValue,
+        );
+        assert_eq!(got, message, "message for {dir:?}");
+        single(
+            &format!("[storage]\nstate_dir = \"{dir}\"\n"),
+            "storage.state_dir",
+            Kind::InvalidValue,
+        );
+    }
+}
+
+#[test]
+fn storage_dirs_must_differ_and_not_nest() {
+    let path = "storage.backup_dir";
+    let cases = [
+        ("/srv/x", "/srv/x", "must differ from storage.state_dir"),
+        (
+            "/srv/x",
+            "/srv/x/backups",
+            "must not lie inside storage.state_dir",
+        ),
+        (
+            "/srv/x/state",
+            "/srv/x",
+            "must not contain storage.state_dir",
+        ),
+    ];
+    for (state, backup, message) in cases {
+        let got = single(
+            &format!("[storage]\nstate_dir = \"{state}\"\nbackup_dir = \"{backup}\"\n"),
+            path,
+            Kind::Conflict,
+        );
+        assert_eq!(got, message, "message for {state} / {backup}");
+    }
+    // A shared prefix that is not a path component is not nesting.
+    accepts("[storage]\nstate_dir = \"/srv/x\"\nbackup_dir = \"/srv/xy\"\n");
+}
+
+#[test]
+fn conflict_is_not_reported_when_a_dir_is_already_invalid() {
+    let errors = errors_for("[storage]\nstate_dir = \"/srv/x/\"\nbackup_dir = \"/srv/x/\"\n");
+    let kinds: Vec<Kind> = errors.iter().map(ValidationError::kind).collect();
+    assert_eq!(
+        kinds,
+        [Kind::InvalidValue, Kind::InvalidValue],
+        "no conflict"
+    );
+}
+
+#[test]
+fn age_recipients_must_be_post_quantum() {
+    accepts(&format!(
+        "[backup]\nage_recipients = [\"{}\", \"{}\"]\n",
+        pq(0),
+        pq(1)
+    ));
+    accepts("[backup]\nage_recipients = []\n");
+    let msg = single(
+        &format!(
+            "[backup]\nage_recipients = [\"{}\", \"ssh-ed25519 AAAA\"]\n",
+            pq(0)
+        ),
+        "backup.age_recipients",
+        Kind::InvalidValue,
+    );
+    assert_eq!(
+        msg, "entry 2 must be a post-quantum age recipient beginning with \"age1pq1\"",
+        "message"
+    );
+    let msg = single(
+        &format!("[backup]\nage_recipients = [\"{CLASSICAL_RECIPIENT}\"]\n"),
+        "backup.age_recipients",
+        Kind::InvalidValue,
+    );
+    assert!(
+        msg.starts_with("entry 1 is a classical age recipient"),
+        "{msg}"
+    );
+    single(
+        "[backup]\nage_recipients = [\"age1\"]\n",
+        "backup.age_recipients",
+        Kind::InvalidValue,
+    );
+}
+
+#[test]
+fn secret_ref_rules_never_echo_the_value() {
+    accepts("[secrets]\npod_admin_key_ref = \"keystore:pod-admin\"\n");
+    let msg = single(
+        "[secrets]\npod_admin_key_ref = \"has space-SECRETMARK\"\n",
+        "secrets.pod_admin_key_ref",
+        Kind::InvalidValue,
+    );
+    assert_eq!(
+        msg, "must not contain whitespace or control characters",
+        "message"
+    );
+    assert!(!msg.contains("SECRETMARK"), "value not echoed");
+}
+
+#[test]
+fn every_error_is_reported_not_just_the_first() {
+    let body = "\
+colour = 1
+[node]
+name = \"\"
+canonical_origin = \"http://x\"
+extra = true
+[listen]
+address = \"0.0.0.0:1\"
+[limits]
+max_body_bytes = 1
+max_outstanding_challenges = \"many\"
+[storage]
+state_dir = \"/a\"
+backup_dir = \"/a\"
+";
+    let errors =
+        ConfigDocument::parse(&format!("schema_version = 9\n{body}")).expect_err("many errors");
+    let got: Vec<(Option<&str>, Kind)> = errors.iter().map(|e| (e.path(), e.kind())).collect();
+    assert_eq!(
+        got,
+        [
+            (Some("schema_version"), Kind::UnsupportedSchemaVersion),
+            (Some("colour"), Kind::UnknownKey),
+            (Some("node.extra"), Kind::UnknownKey),
+            (Some("node.name"), Kind::InvalidValue),
+            (Some("node.canonical_origin"), Kind::InvalidValue),
+            (Some("listen.address"), Kind::InvalidValue),
+            (Some("limits.max_body_bytes"), Kind::OutOfRange),
+            (Some("limits.max_outstanding_challenges"), Kind::WrongType),
+            (Some("storage.backup_dir"), Kind::Conflict),
+        ],
+        "all errors in report order"
+    );
+    assert_eq!(errors.len(), 9, "count");
+    assert!(
+        errors
+            .to_string()
+            .starts_with("invalid configuration (9 errors); schema_version: "),
+        "display: {errors}"
+    );
+}
+
+#[test]
+fn messages_are_lowercase_without_trailing_punctuation() {
+    let body = "colour = 1\n[node]\nname = \"\"\n[limits]\nmax_body_bytes = 1\n";
+    for text in [
+        format!("schema_version = 3\n{body}"),
+        "[node\n".to_owned(),
+        String::new(),
+    ] {
+        let errors = ConfigDocument::parse(&text).expect_err("errors");
+        for e in &errors {
+            let m = e.message();
+            let first = m.chars().next().expect("non-empty message");
+            assert!(!first.is_uppercase(), "message starts lowercase: {m}");
+            assert!(!m.ends_with('.'), "no trailing full stop: {m}");
+        }
+    }
+}
+
+#[test]
+fn errors_serialise_with_path_kind_and_message() {
+    let errors =
+        ConfigDocument::parse("schema_version = 1\n[node]\nname = \"\"\n").expect_err("invalid");
+    let json = serde_json::to_value(&errors).expect("serialises");
+    assert_eq!(
+        json,
+        serde_json::json!([
+            {"kind": "invalid_value", "path": "node.name", "message": "must not be empty"}
+        ]),
+        "json shape"
+    );
+}
+
+#[test]
+fn typed_config_reflects_document() {
+    let recipient = pq(0);
+    let doc = ConfigDocument::parse(&format!(
+        "schema_version = 1
+[node]
+name = \"alpha\"
+canonical_origin = \"https://pod.example.org\"
+[listen]
+address = \"[::1]:9000\"
+[storage]
+state_dir = \"/srv/state\"
+backup_dir = \"/srv/backups\"
+[backup]
+age_recipients = [\"{recipient}\"]
+[secrets]
+pod_admin_key_ref = \"keystore:pod-admin\"
+[federation]
+egress_enabled = true
+[limits]
+max_body_bytes = 4096
+max_outstanding_challenges = 3
+",
+    ))
+    .expect("valid document");
+    let c = doc.config();
+    assert_eq!(c.node_name(), "alpha", "name");
+    assert_eq!(
+        c.canonical_origin(),
+        Some("https://pod.example.org"),
+        "origin"
+    );
+    assert_eq!(
+        c.listen_address(),
+        "[::1]:9000".parse::<std::net::SocketAddr>().expect("addr"),
+        "listen"
+    );
+    assert_eq!(c.state_dir(), std::path::Path::new("/srv/state"), "state");
+    assert_eq!(
+        c.backup_dir(),
+        std::path::Path::new("/srv/backups"),
+        "backup"
+    );
+    assert_eq!(c.age_recipients(), [recipient], "recipients");
+    assert_eq!(
+        c.pod_admin_key_ref()
+            .map(stratum_node_config::SecretRef::as_str),
+        Some("keystore:pod-admin"),
+        "secret ref"
+    );
+    assert!(c.federation_egress_enabled(), "egress");
+    assert_eq!(c.max_body_bytes(), 4096, "body");
+    assert_eq!(c.max_outstanding_challenges(), 3, "challenges");
+    let debug = format!("{doc:?}");
+    assert!(
+        !debug.contains("keystore:pod-admin"),
+        "debug redacts: {debug}"
+    );
+    assert!(
+        debug.contains("SecretRef(<redacted>)"),
+        "debug marks redaction"
+    );
+}

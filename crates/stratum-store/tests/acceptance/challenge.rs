@@ -1,6 +1,6 @@
 //! Challenge creation, limits, fetch and expiry.
 
-use stratum_pod_core::{ChallengeId, ClaimBody, ClaimFields, Revision, Sha256Digest};
+use stratum_node_core::{ChallengeId, ClaimBody, ClaimFields, Revision, Sha256Digest};
 use stratum_store::{action, Actor, ChallengeError, Store};
 
 use crate::common::{

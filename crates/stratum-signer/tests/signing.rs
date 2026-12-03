@@ -1,7 +1,7 @@
 //! Purpose-specific signing: manifests and restore proofs verify for the
 //! right DID only, and neither verifies as the other (E1.15, E1.16).
 
-use stratum_pod_core::{DidNostr, NostrSecretKey, SignedEvent, UnixTime, UnsignedEvent};
+use stratum_node_core::{DidNostr, NostrSecretKey, SignedEvent, UnixTime, UnsignedEvent};
 use stratum_signer::{
     verify_backup_manifest, verify_restore_proof, NodeSigner, SignError, VerifyEventError,
     APP_DATA_KIND, BACKUP_MANIFEST_DOMAIN, MAX_CHALLENGE_LEN, MIN_CHALLENGE_LEN,

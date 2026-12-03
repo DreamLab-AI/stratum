@@ -6,7 +6,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
-use stratum_pod_core::{DidNostr, NostrSecretKey};
+use stratum_node_core::{DidNostr, NostrSecretKey};
 use stratum_signer::{KeystoreError, KeystoreFormatError, NodeSigner, KEYSTORE_FILE_NAME};
 
 fn listing(dir: &Path) -> Vec<String> {

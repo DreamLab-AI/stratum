@@ -5,7 +5,7 @@
 <p align="center">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-e8a86b?style=for-the-badge">
   <img alt="Stage: design" src="https://img.shields.io/badge/stage-design-f4d9a0?style=for-the-badge">
-  <img alt="Code: early, two crates" src="https://img.shields.io/badge/code-early%20%C2%B7%202%20crates-5b6fd6?style=for-the-badge">
+  <img alt="Code: early, four crates" src="https://img.shields.io/badge/code-early%20%C2%B7%204%20crates-5b6fd6?style=for-the-badge">
   <a href="LICENSE"><img alt="Licence: AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-3fb8a5?style=for-the-badge"></a>
 </p>
 
@@ -24,19 +24,21 @@
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** Nothing here is installable, nothing is published to crates.io and nothing has been deployed. The repository holds the design and the first two library crates of the node; no runnable service exists yet. Statements below about what Stratum *does* describe what the design commits to building. Interfaces, crate names and the build order may all change before the first deployment.
+> **Stratum is a pre-release.** Nothing here is installable, nothing is published to crates.io and nothing has been deployed. The repository holds the design and four library crates of the node; no runnable service exists yet. Statements below about what Stratum *does* describe what the design commits to building. Interfaces and the build order may change before the first deployment.
 
 ## State of the repository
 
 | Area | Now |
 |---|---|
 | Design | Scope, requirements, decisions and domain model under [`docs/design/`](docs/design/). A working draft: the build corrects it as it goes. |
-| Step 1 contract | [`docs/expectations/step-1.md`](docs/expectations/step-1.md), with its [design review](docs/expectations/step-1-design-review.md) by a different model family. |
-| `stratum-pod-core` | Built. `did:nostr` identity, typed identifiers, signed-request verification and signing (NIP-98 profile, BIP-340 through `k256`, checked against the published vectors), bootstrap claim bodies. 89 tests pass. |
-| `stratum-pod-config` | Built. `stratum.toml` schema, validation, comment-preserving change preview, public-config hash. 84 tests pass. |
-| Review | An independent code review of both crates found no way round signature checking and eleven lesser defects. They are not yet fixed on `main`. |
-| CI | Format, lints, tests, docs, a build on Rust 1.89 and a dependency licence and source check all pass on `main`. |
-| Everything else | Not on `main`: the store, signer, controller, command-line tool and every later component in the table below. |
+| Step 1 contract | [`docs/expectations/step-1.md`](docs/expectations/step-1.md), with a log of every change the build has forced, and its [design review](docs/expectations/step-1-design-review.md) by a different model family. |
+| `stratum-node-core` | Built, 104 tests. `did:nostr` identity, typed identifiers, signed-request verification and signing (NIP-98 profile, BIP-340 through `k256`, checked against the published vectors), bootstrap claim bodies. |
+| `stratum-node-config` | Built, 108 tests. `stratum.toml` schema, validation, comment-preserving change preview, public-config hash. |
+| `stratum-store` | Built, 61 tests. SQLite state: config revisions, single-use bootstrap claim, request replay table, hash-chained audit log, snapshot. |
+| `stratum-signer` | Built, 43 tests. Node key custody, purpose-bound signing, backup of the key to post-quantum `age` recipients. |
+| Review | One independent [code review](docs/reviews/step-1-code-review-core-config.md) of the first two crates: no way round signature checking, eleven lesser defects, all fixed with regression tests. The fixes, the store and the signer have not yet had an independent review. |
+| Not written | The controller (`stratumd`), the `stratum` command-line tool, deployment files, and every later component in the table below. |
+| Published / deployed | Nothing. |
 
 ## What Stratum is
 
@@ -164,13 +166,13 @@ Each step ends with an acceptance run on the target host. Nothing is ticked beca
 
 ## Crates
 
-Three crates are intended for [crates.io](https://crates.io/). None is published, and the names will change before first publication.
+Three crates are intended for [crates.io](https://crates.io/). None is published.
 
 | Crate | Purpose | State |
 |---|---|---|
-| `stratum-pod-core` | `did:nostr` types, typed identifiers, signed-request verification, bootstrap claim types | In the repository, unpublished |
-| `stratum-pod-config` | Versioned `stratum.toml` schema, validation and change preview | In the repository, unpublished |
-| `stratum-pod-cli` | The `stratum` command-line tool | Not written |
+| `stratum-node-core` | `did:nostr` types, typed identifiers, signed-request verification, bootstrap claim types | In the repository, unpublished |
+| `stratum-node-config` | Versioned `stratum.toml` schema, validation and change preview | In the repository, unpublished |
+| `stratum-node-cli` | The `stratum` command-line tool | Not written |
 
 The remaining crates in the component table above are internal to the node.
 

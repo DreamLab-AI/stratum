@@ -15,8 +15,8 @@ authors = ["DreamLab AI"]
 # Sibling crates are pinned exactly because pre-release versions are not
 # semver-compatible with one another.
 [workspace.dependencies]
-stratum-pod-core = { version = "=0.1.0-alpha.1", path = "crates/stratum-pod-core" }
-stratum-pod-config = { version = "=0.1.0-alpha.1", path = "crates/stratum-pod-config" }
+stratum-node-core = { version = "=0.1.0-alpha.1", path = "crates/stratum-node-core" }
+stratum-node-config = { version = "=0.1.0-alpha.1", path = "crates/stratum-node-config" }
 
 # `age` 0.13 is the first release with post-quantum hybrid recipients
 # (`age::pq`); the X25519 and SSH APIs sit behind `legacy` and are left off.

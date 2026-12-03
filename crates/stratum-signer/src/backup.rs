@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::str::FromStr;
 
-use stratum_pod_core::DidNostr;
+use stratum_node_core::DidNostr;
 
 use crate::keystore::{self, Created, KeyMaterial, KeystoreError, KeystoreFormatError};
 use crate::signer::NodeSigner;

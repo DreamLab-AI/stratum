@@ -1,3 +1,5 @@
+> Record kept as written. The crates it calls `stratum-pod-core` and `stratum-pod-config` are now `stratum-node-core` and `stratum-node-config`; fixes are recorded in [`docs/evidence/step-1/`](../evidence/step-1/).
+
 # Cross-vendor review: stratum-pod-core and stratum-pod-config (commit 0ce3f42)
 
 **Reviewer:** OpenAI Codex via `mcp__consultant-codex__consult`, model `gpt-6-astra` (non-Anthropic; the tool recorded `verifier_family: openai`, `anti_fox_ok: true`). Health check was ok. DeepSeek was not needed.
