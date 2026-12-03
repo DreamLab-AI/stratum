@@ -1,0 +1,16 @@
+# Features surfaced by the Agentbox diagram pack
+
+Reviewed the topic and diagram inventories in all 47 Agentbox topic files at VisionFlow revision 2946911cfdc50f4d7020eef689ca0f5b9a148df6, with targeted inspection of current source for instructions, memory, pod provenance and governance. Numbering skips AB-18 and AB-19. The pack spans several Agentbox revisions and includes superseded and proposed mechanisms. A diagram identifies a design consideration; the HP acceptance cases establish Stratum behaviour. [Agentbox pack](../VisionFlow/docs/diagrams/agentbox)
+
+| Topics | Feature worth carrying or consciously deferring |
+|---|---|
+| AB-01–07, 28, 30, 45, 47, 49 | Keep readiness evidence for promised capabilities, including projected policy, reachable tools and signer availability. Report disabled, degraded and failed separately. Reuse the idea of one introspectable capability catalogue. Estate build layers, broad CLI parity and scheduled maintenance packages can remain independent. |
+| AB-08–09, 22, 46, 48 | Include scoped hook registration, just-in-time skill discovery and reconciliation of MCP tools after restart. A transcript hook is a private data writer with an explicit owner and retention policy. |
+| AB-10–13, 36–37, 40, 42 | Retain caller-bound signing, fail-closed verification and explicit key-loss semantics. Distinguish relay admission, recipient authorisation and durable commit. A restored data store preserves public bindings; signing requires the original key. |
+| AB-14–17, 25, 41 | Bring over the governance distinction between intent, decision, execution and receipt. Bind approved changes to exact content. Record authenticated actor and owner DID. Cancel workers using the current lease and process identity. |
+| AB-20–21, 24, 26, 29, 38 | Bring scoped search, memory health, embedding identity, model routing and spending limits. Evaluate recall on tenant-scoped fixtures before a retrieval backend change. Treat compression, automatic trajectory capture, consultant routing and media-specific evaluation as optional packages. |
+| AB-23, 43–44 | Carry durable pending outcomes, replay and honest delivery status into the forum pipeline. Nightly dream, triage and review automation can be installed separately. |
+| AB-27, 31–35 | Keep device leases, custody and receipts as extension points. GPU authoring stacks, settlement and consensus are separate product choices. Pod Git history and Blocktrails verification can ship independently of a node-operated monetary system. |
+| AB-39 | Session resumption must bind DID, workspace, role and lease generation. A controller restart must recover the intended session or refuse delivery. An idle terminal or matching session name is insufficient. |
+
+The most important additions beyond this pack come from neighbouring pod and estate diagrams: whole-repository export authority, full-chain verification, distinction between asserted and inferred knowledge, exact forum decision binding, and recovery of an approved but unapplied proposal. [Pod export](../VisionFlow/docs/diagrams/solid-pod-rs/14-git-export-boundaries.md) · [Provenance](../VisionFlow/docs/diagrams/solid-pod-rs/07-provenance-and-payments.md) · [Governance delivery](../VisionFlow/docs/diagrams/estate/13-governance-delivery-and-expiry.md)

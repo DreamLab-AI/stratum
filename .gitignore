@@ -1,0 +1,4 @@
+.claude-flow/
+*.swp
+.DS_Store
+target/
