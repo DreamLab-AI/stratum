@@ -226,7 +226,7 @@ pub struct Custody {
     dir: KeysDir,
     node: KeyMaterial,
     apps: RwLock<BTreeMap<DidNostr, Arc<Mutex<AppKey>>>>,
-    damaged: Vec<String>,
+    damaged: Mutex<Vec<String>>,
     /// Serialises creation, so the installation check and the count bound
     /// hold.
     create: Mutex<()>,
@@ -293,7 +293,7 @@ impl Custody {
             dir,
             node: loaded.node,
             apps: RwLock::new(apps),
-            damaged: loaded.damaged,
+            damaged: Mutex::new(loaded.damaged),
             create: Mutex::new(()),
             boot: BootId::from_bytes(boot),
             clock,
@@ -427,8 +427,11 @@ impl Custody {
     /// written and synced before this returns. The same change repeated at
     /// the key's current revision answers the current state (idempotent);
     /// any other change at or below it is `stale_revision`. Disable and
-    /// destroy close every window of the key. A destroy of a key the signer
-    /// does not hold answers `destroyed` (its record is gone either way).
+    /// destroy close every window of the key and stop it signing before the
+    /// write, and stay in effect if the write fails (the answer is then 500
+    /// and the revision unchanged, so a retry applies). A destroy of a key
+    /// the signer does not hold unlinks any record under its name (one
+    /// listed as damaged) and answers `destroyed`.
     ///
     /// # Errors
     ///
@@ -452,12 +455,24 @@ impl Custody {
         }
         let Some(entry) = self.app(pk) else {
             return match change {
-                KeyChange::Destroy => Ok(KeyStateResponse {
-                    pk: *pk,
-                    state: KeyState::Destroyed,
-                    rev,
-                    boot: self.boot,
-                }),
+                KeyChange::Destroy => {
+                    // A record under this name may still be on disk, listed
+                    // as damaged; destroy unlinks it all the same.
+                    self.dir
+                        .remove(&pk.to_hex())
+                        .map_err(|_| Refusal::internal())?;
+                    let name = pk.to_hex();
+                    self.damaged
+                        .lock()
+                        .expect("damaged list lock poisoned")
+                        .retain(|entry| *entry != name);
+                    Ok(KeyStateResponse {
+                        pk: *pk,
+                        state: KeyState::Destroyed,
+                        rev,
+                        boot: self.boot,
+                    })
+                }
                 _ => Err(Refusal::unknown_key()),
             };
         };
@@ -488,17 +503,24 @@ impl Custody {
             }
             return Err(Refusal::stale(current));
         }
+        // Disable and destroy take effect in memory before the write and
+        // stay in effect if it fails: the key stops signing at once, and the
+        // revision stays where it was, so the controller's retry applies.
+        if change != KeyChange::Enable {
+            key.record.state = KeyState::Disabled;
+            key.windows.clear();
+        }
         match change {
             KeyChange::Enable | KeyChange::Disable => {
                 let previous = (key.record.rev, key.record.state);
                 key.record.rev = rev;
                 key.record.state = change.target();
                 if self.dir.replace_record(&key.record).is_err() {
-                    (key.record.rev, key.record.state) = previous;
+                    key.record.rev = previous.0;
+                    if change == KeyChange::Enable {
+                        key.record.state = previous.1;
+                    }
                     return Err(Refusal::internal());
-                }
-                if change == KeyChange::Disable {
-                    key.windows.clear();
                 }
             }
             KeyChange::Destroy => {
@@ -506,7 +528,6 @@ impl Custody {
                     return Err(Refusal::internal());
                 }
                 key.destroyed = true;
-                key.windows.clear();
                 key.record.rev = rev;
                 drop(key);
                 self.apps
@@ -652,7 +673,11 @@ impl Custody {
             boot: self.boot,
             node: self.node.did(),
             keys,
-            damaged: self.damaged.clone(),
+            damaged: self
+                .damaged
+                .lock()
+                .expect("damaged list lock poisoned")
+                .clone(),
         }
     }
 

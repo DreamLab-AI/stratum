@@ -283,3 +283,93 @@ fn files_without_a_marker_are_refused_unless_they_are_one_node_key() {
     );
     assert!(keys.join("keystore").exists(), "marker written");
 }
+
+fn sign(custody: &Custody, pk: &stratum_node_core::DidNostr) -> Result<String, &'static str> {
+    custody
+        .sign_nip98(&stratum_signer::wire::Nip98Request {
+            pk: *pk,
+            lease: common::lease(1),
+            method: "GET".to_owned(),
+            url: common::pod_url(&owner(1), "reports/"),
+            payload_sha256: None,
+        })
+        .map_err(|refusal| refusal.code)
+}
+
+#[test]
+fn e3b_2_a_disable_whose_write_fails_still_stops_signing_and_its_retry_applies() {
+    if rustix::process::geteuid().is_root() {
+        // Root ignores the directory mode this test relies on.
+        return;
+    }
+    let (_dir, keys) = fresh();
+    let custody = Custody::open(&keys).expect("open");
+    let pk = create(&custody, "inst-a");
+    custody
+        .change_key(&pk, KeyChange::Enable, 2)
+        .expect("enable");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs();
+    custody
+        .open_window(&pk, common::lease(1), now + 300)
+        .expect("window");
+    assert!(sign(&custody, &pk).is_ok(), "signs before");
+
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o500)).expect("read-only dir");
+    let failed = custody.change_key(&pk, KeyChange::Disable, 3);
+    assert_eq!(
+        failed.err().map(|refusal| refusal.status),
+        Some(500),
+        "the write fails"
+    );
+    assert_eq!(
+        sign(&custody, &pk),
+        Err("key_disabled"),
+        "but the key stops signing at once"
+    );
+    let failed = custody.change_key(&pk, KeyChange::Destroy, 4);
+    assert_eq!(
+        failed.err().map(|refusal| refusal.status),
+        Some(500),
+        "an unlink that fails"
+    );
+    assert_eq!(sign(&custody, &pk), Err("key_disabled"), "still refused");
+
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).expect("writable again");
+    let retried = custody
+        .change_key(&pk, KeyChange::Disable, 3)
+        .expect("the retry applies");
+    assert_eq!(
+        (retried.state, retried.rev),
+        (KeyState::Disabled, 3),
+        "disabled at 3"
+    );
+    drop(custody);
+    let custody = Custody::open(&keys).expect("restart");
+    assert_eq!(
+        state_of(&custody, &pk),
+        Some((KeyState::Disabled, 3)),
+        "on disk after restart"
+    );
+    custody
+        .change_key(&pk, KeyChange::Destroy, 4)
+        .expect("destroy retried");
+    assert!(!keys.join(pk.to_hex()).exists(), "unlinked");
+}
+
+#[test]
+fn destroy_unlinks_a_damaged_record_under_its_name() {
+    let (_dir, keys) = fresh();
+    let (pk, old, _new) = enabled_key(&keys);
+    write_private(&keys.join(pk.to_hex()), &old.as_bytes()[..old.len() - 9]);
+    let custody = Custody::open(&keys).expect("reopen");
+    assert_eq!(custody.list_keys().damaged, vec![pk.to_hex()], "damaged");
+    let answer = custody
+        .change_key(&pk, KeyChange::Destroy, 9)
+        .expect("destroy");
+    assert_eq!(answer.state, KeyState::Destroyed, "answered destroyed");
+    assert!(!keys.join(pk.to_hex()).exists(), "the damaged file is gone");
+    assert!(custody.list_keys().damaged.is_empty(), "no longer listed");
+}

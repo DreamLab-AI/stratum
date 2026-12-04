@@ -1136,6 +1136,14 @@ fn e3b_2a_administration_answers_within_1s_while_signing_is_saturated() {
             .open_window(&busy_key, lease(2), T0 + 600)
             .expect("reopen");
     }
+    // The flooded key itself: its disable waits only for the signature in
+    // progress under its lock.
+    let at = Instant::now();
+    harness
+        .admin
+        .disable(&busy_key, 3)
+        .expect("disable the flooded key under load");
+    timings.push(("disable of the flooded key", at.elapsed()));
     stop.store(true, Ordering::Relaxed);
     for worker in workers {
         worker.join().expect("worker");
