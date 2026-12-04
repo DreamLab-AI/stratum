@@ -28,7 +28,6 @@ use std::time::Duration;
 use axum::extract::connect_info::Connected;
 use axum::serve::{IncomingStream, Listener};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, Sleep};
 
@@ -88,23 +87,32 @@ impl HeadGate {
 #[derive(Debug, Clone)]
 pub(crate) struct Connection(pub(crate) Arc<HeadGate>);
 
-impl Connected<IncomingStream<'_, Limited>> for Connection {
-    fn connect_info(stream: IncomingStream<'_, Limited>) -> Self {
+impl<L> Connected<IncomingStream<'_, Limited<L>>> for Connection
+where
+    L: Listener,
+    L::Io: Unpin,
+{
+    fn connect_info(stream: IncomingStream<'_, Limited<L>>) -> Self {
         Self(Arc::clone(&stream.io().gate))
     }
 }
 
-/// A TCP listener that accepts at most [`MAX_CONNECTIONS`] connections at
-/// once and wraps each in a [`GuardedStream`].
+/// A listener (TCP for the loopback API, Unix for the controller sockets)
+/// that accepts at most a fixed number of connections at once and wraps each
+/// in a [`GuardedStream`].
+///
+/// Accepting is delegated to axum's own [`Listener`] implementation for the
+/// inner listener, which skips per-connection errors and pauses after any
+/// other accept failure, such as running out of file descriptors.
 #[derive(Debug)]
-pub(crate) struct Limited {
-    inner: TcpListener,
+pub(crate) struct Limited<L> {
+    inner: L,
     permits: Arc<Semaphore>,
     head_timeout: Duration,
 }
 
-impl Limited {
-    pub(crate) fn new(inner: TcpListener, max_connections: usize, head_timeout: Duration) -> Self {
+impl<L> Limited<L> {
+    pub(crate) fn new(inner: L, max_connections: usize, head_timeout: Duration) -> Self {
         Self {
             inner,
             permits: Arc::new(Semaphore::new(max_connections)),
@@ -113,9 +121,13 @@ impl Limited {
     }
 }
 
-impl Listener for Limited {
-    type Io = GuardedStream;
-    type Addr = std::net::SocketAddr;
+impl<L> Listener for Limited<L>
+where
+    L: Listener,
+    L::Io: Unpin,
+{
+    type Io = GuardedStream<L::Io>;
+    type Addr = L::Addr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         // The semaphore is never closed, so acquiring cannot fail; should it
@@ -126,24 +138,18 @@ impl Listener for Limited {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        loop {
-            match self.inner.accept().await {
-                Ok((stream, addr)) => {
-                    let gate = Arc::new(HeadGate::new(self.head_timeout));
-                    let sleep = Box::pin(tokio::time::sleep(self.head_timeout));
-                    return (
-                        GuardedStream {
-                            inner: stream,
-                            gate,
-                            sleep,
-                            _permit: permit,
-                        },
-                        addr,
-                    );
-                }
-                Err(err) => accept_error(&err).await,
-            }
-        }
+        let (stream, addr) = self.inner.accept().await;
+        let gate = Arc::new(HeadGate::new(self.head_timeout));
+        let sleep = Box::pin(tokio::time::sleep(self.head_timeout));
+        (
+            GuardedStream {
+                inner: stream,
+                gate,
+                sleep,
+                _permit: permit,
+            },
+            addr,
+        )
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
@@ -151,26 +157,10 @@ impl Listener for Limited {
     }
 }
 
-/// What axum's own listener does: a per-connection error is skipped, and
-/// anything else (such as running out of file descriptors) is logged and
-/// retried after a pause.
-async fn accept_error(err: &io::Error) {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-    ) {
-        return;
-    }
-    tracing::error!(error = %err, "accept failed");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-}
-
 /// An accepted connection holding its permit and its head deadline.
 #[derive(Debug)]
-pub(crate) struct GuardedStream {
-    inner: TcpStream,
+pub(crate) struct GuardedStream<S> {
+    inner: S,
     gate: Arc<HeadGate>,
     sleep: Pin<Box<Sleep>>,
     _permit: OwnedSemaphorePermit,
@@ -180,7 +170,7 @@ fn head_timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "request head not received in time")
 }
 
-impl AsyncRead for GuardedStream {
+impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -209,7 +199,7 @@ impl AsyncRead for GuardedStream {
     }
 }
 
-impl AsyncWrite for GuardedStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

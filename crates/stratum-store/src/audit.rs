@@ -44,9 +44,26 @@ pub mod action {
     pub const CONFIG_ACTIVATED: &str = "config.activated";
     /// Every outstanding challenge was expired (after a restore).
     pub const CHALLENGES_EXPIRED: &str = "bootstrap.challenges_expired";
+    /// A version 1 database was migrated to the current schema.
+    pub const STORE_MIGRATED: &str = "store.migrated";
+    /// The administrator issued an invitation.
+    pub const INVITATION_ISSUED: &str = "invitation.issued";
+    /// The administrator revoked an issued invitation.
+    pub const INVITATION_REVOKED: &str = "invitation.revoked";
+    /// An invitation was redeemed: consumed, with a slot reserved and the
+    /// membership created as `reserved`.
+    pub const MEMBER_RESERVED: &str = "member.reserved";
+    /// The pod server created a member's pod; the member is `provisioned`.
+    pub const MEMBER_PROVISIONED: &str = "member.provisioned";
+    /// The owner confirmed a working pod; the member is `active`.
+    pub const MEMBER_ACTIVATED: &str = "member.activated";
+    /// The administrator cancelled a `reserved` member.
+    pub const MEMBER_CANCELLED: &str = "member.cancelled";
+    /// The administrator ran provisioning again for a member.
+    pub const MEMBER_REPAIRED: &str = "member.repaired";
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 7] = [
+    pub(crate) const RESERVED: [&str; 15] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -54,6 +71,14 @@ pub mod action {
         CONFIG_APPLIED,
         CONFIG_ACTIVATED,
         CHALLENGES_EXPIRED,
+        STORE_MIGRATED,
+        INVITATION_ISSUED,
+        INVITATION_REVOKED,
+        MEMBER_RESERVED,
+        MEMBER_PROVISIONED,
+        MEMBER_ACTIVATED,
+        MEMBER_CANCELLED,
+        MEMBER_REPAIRED,
     ];
 }
 
@@ -449,6 +474,20 @@ pub(crate) fn tail(conn: &Connection) -> Result<Option<Checkpoint>, DatabaseErro
             from_sql_int(seq, "audit sequence")?,
             Sha256Digest::from_bytes(db::bytes32_from_sql(&hash, "audit hash")?),
         ))
+    })
+    .transpose()
+}
+
+/// Returns the time of the last record, or `None` for an empty log.
+pub(crate) fn latest_time(conn: &Connection) -> Result<Option<UnixTime>, DatabaseError> {
+    let row: Option<(i64, Vec<u8>)> = conn
+        .prepare_cached("SELECT seq, record FROM audit ORDER BY seq DESC LIMIT 1")?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    row.map(|(seq, bytes)| {
+        decode_record(&bytes, from_sql_int(seq, "audit sequence")?)
+            .map(|record| record.time)
+            .ok_or_else(|| DatabaseError::corrupt("audit record"))
     })
     .transpose()
 }

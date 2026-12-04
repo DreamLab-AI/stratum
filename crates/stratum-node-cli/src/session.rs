@@ -798,7 +798,7 @@ pub(crate) fn to_body<T: Serialize>(request: &T) -> Result<Vec<u8>, CliError> {
 }
 
 /// Parses a given operation ID or generates a random one.
-fn operation_id(given: Option<&str>) -> Result<OperationId, CliError> {
+pub(crate) fn operation_id(given: Option<&str>) -> Result<OperationId, CliError> {
     if let Some(text) = given {
         return text
             .parse()

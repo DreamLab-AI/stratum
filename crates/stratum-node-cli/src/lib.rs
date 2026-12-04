@@ -1,4 +1,6 @@
-//! The library behind `stratum`, the operator's client for a Stratum node.
+//! The library behind `stratum`, the client for a Stratum node: the
+//! administrator's commands on the loopback API, and a tenant's commands
+//! through the gate.
 //!
 //! **Pre-release:** this is `0.1.0-alpha`. The commands, output and API may
 //! change before 0.1.0, and nothing built on it has been deployed yet.
@@ -7,6 +9,8 @@
 //! talks to that API over plain HTTP and holds the operator's own Nostr key;
 //! it never sees the node key or the node's state volume, except that
 //! `stratum setup` reads the bootstrap token file the operator points it at.
+//! A tenant uses the same binary with their own key to join a node and to
+//! read, write and export their pod through the node's gate.
 //!
 //! - **URLs.** [`LoopbackUrl`] accepts `http://` URLs whose host is an
 //!   IPv4 address in `127.0.0.0/8`, `[::1]` or `localhost`, and nothing
@@ -20,10 +24,17 @@
 //!   by the schema in `stratum-node-config`.
 //! - **Commands.** [`Session`] runs each command against one node: `status`,
 //!   `config` (`schema`, `show`, `preview`, `apply`), `setup`,
-//!   `sign-challenge`, `audit checkpoint` and `backup`. Every authenticated
-//!   request is signed with
+//!   `sign-challenge`, `audit checkpoint`, `backup`, `invite`
+//!   (`create`, `list`, `revoke`) and `member` (`list`, `repair`, `cancel`).
+//!   Every authenticated request is signed with
 //!   [`NostrSecretKey::sign_request`](stratum_node_core::NostrSecretKey::sign_request)
 //!   over the exact URL, method and body bytes sent.
+//! - **Tenant commands.** `join`, `pod` (`ls`, `get`, `put`, `rm`, `acl get`,
+//!   `acl put`) and `export` take a [`GateTarget`]: the node's
+//!   [`CanonicalOrigin`], which every request is signed for and named in
+//!   `Host`, and a loopback [`ConnectAddress`] the request is sent to over
+//!   plain HTTP. Every pod path is checked as a
+//!   [`PodPath`](stratum_node_core::PodPath) before anything is sent.
 //! - **Exit codes.** Failures are [`CliError`]s, each mapped to a stable
 //!   code in [`exit`].
 //!
@@ -48,12 +59,19 @@
 #[cfg(not(unix))]
 compile_error!("stratum-node-cli supports Unix only: key files rely on Unix permission bits");
 
+mod admin;
 mod changes;
 mod client;
 mod error;
 pub mod exit;
+mod export;
+mod gate;
+mod join;
 mod key;
+mod listing;
+mod origin;
 mod output;
+mod pod;
 mod private_file;
 mod redact;
 mod resume;
@@ -63,10 +81,20 @@ mod token;
 mod url;
 mod wire;
 
+pub use admin::{parse_duration, InviteOptions, MAX_INVITATION_LIFETIME};
 pub use changes::{parse_changes, ParseChangeError};
 pub use error::CliError;
+pub use export::{
+    ExportOptions, MANIFEST_FORMAT, MANIFEST_FORMAT_VERSION, MANIFEST_SUFFIX, MAX_EXPORT_BYTES,
+    MAX_EXPORT_ENTRIES,
+};
+pub use join::{JoinOptions, DEFAULT_WAIT};
 pub use key::{generate_key_file, load_key_file, KeyFileError};
+pub use origin::{
+    CanonicalOrigin, ConnectAddress, GateTarget, ParseConnectError, ParseOriginError, Scheme,
+};
 pub use output::{Output, OutputFormat};
+pub use pod::{PutOptions, WriteCondition};
 pub use private_file::PrivateFileError;
 pub use session::{ApplyOptions, Confirmation, Session, SetupOptions};
 pub use token::{BootstrapToken, TokenFileError};

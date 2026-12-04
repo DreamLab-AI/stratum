@@ -455,3 +455,43 @@ fn archive_at_the_recipient_limit_fits_and_imports() {
     let staged = import_encrypted(&full, last).expect("the last recipient decrypts");
     assert_eq!(staged.node_did(), signer.node_did(), "same key");
 }
+
+/// Step 2: the streaming archive round-trips large data to every recipient,
+/// refuses a stranger, and detects a flipped ciphertext byte.
+#[test]
+fn archive_streams_round_trip_and_detect_damage() {
+    use std::io::{Read as _, Write as _};
+    use stratum_signer::{ArchiveReader, ArchiveWriter, ImportError};
+
+    let (first, second) = (fresh_identity(), fresh_identity());
+    let recipients = [first.recipient(), second.recipient()];
+    let plaintext: Vec<u8> = (0..300_000u32).flat_map(u32::to_le_bytes).collect();
+    let mut writer = ArchiveWriter::new(Vec::new(), &recipients).expect("writer");
+    writer.write_all(&plaintext).expect("write");
+    let ciphertext = writer.finish().expect("finish");
+    for identity in [&first, &second] {
+        let mut out = Vec::new();
+        ArchiveReader::new(ciphertext.as_slice(), identity)
+            .expect("reader")
+            .read_to_end(&mut out)
+            .expect("read");
+        assert_eq!(out, plaintext, "round trip");
+    }
+    assert_eq!(
+        ArchiveReader::new(ciphertext.as_slice(), &fresh_identity()).map(|_| ()),
+        Err(ImportError::WrongIdentity),
+        "a stranger cannot decrypt"
+    );
+    let mut damaged = ciphertext;
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    let mut out = Vec::new();
+    let result = ArchiveReader::new(damaged.as_slice(), &first)
+        .expect("header intact")
+        .read_to_end(&mut out);
+    assert!(result.is_err(), "damage is detected");
+    assert!(
+        ArchiveWriter::new(Vec::new(), &[]).is_err(),
+        "no recipient, no archive"
+    );
+}

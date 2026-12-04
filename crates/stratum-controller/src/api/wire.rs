@@ -121,6 +121,27 @@ pub(crate) struct ReadyResponse<'a> {
     pub(crate) node_did: DidNostr,
     pub(crate) api_version: u32,
     pub(crate) restored: bool,
+    /// `null` when the node runs without pods (E2.19).
+    pub(crate) pod: Option<PodStatus>,
+    pub(crate) build: BuildInfo,
+}
+
+/// The pod server as `/readyz` reports it (E2.19).
+#[derive(Debug, Serialize)]
+pub(crate) struct PodStatus {
+    pub(crate) reachable: bool,
+    pub(crate) version: Option<String>,
+    pub(crate) open_registrations: Option<bool>,
+    pub(crate) free_bytes: Option<u64>,
+}
+
+/// What the binary was built from (E2.19).
+#[derive(Debug, Serialize)]
+pub(crate) struct BuildInfo {
+    pub(crate) version: &'static str,
+    /// SHA-256 of the lock file, from `STRATUM_BUILD_LOCK_SHA256` at build
+    /// time; `null` when the build did not supply it.
+    pub(crate) lock_sha256: Option<&'static str>,
 }
 
 /// One entry of the `errors` array of a 422 built from a [`PreviewError`],

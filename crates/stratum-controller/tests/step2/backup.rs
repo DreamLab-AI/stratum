@@ -1,0 +1,343 @@
+//! Backups of a node with pods, quiesced through a stand-in gate (E2.22,
+//! E2.23), and the admin key's absence from them (E2.18).
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use stratum_controller::{Manifest, BACKUP_FORMAT_VERSION_PODS, BACKUP_POD_ARCHIVE};
+use stratum_node_core::SignedEvent;
+use stratum_signer::{ArchiveReader, PqIdentity};
+
+use crate::common::{
+    active, admin, bind, invitation, listing, op, poll, pq_identity, provisioned, redeem_req,
+    stranger, tenant_a, tenant_b, wait_for_state, GateMode, GateSim, Node, PodStandIn, Poll, Start,
+    Volume,
+};
+use crate::readiness::contains;
+
+/// A bound node with pods, a backup recipient, and the drain timeout set
+/// to `drain`.
+pub(crate) fn node_with_recipient(drain: Duration) -> (Volume, PodStandIn, Node, String) {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod)
+        .tune(move |options| options.with_drain_timeout(drain))
+        .run();
+    let (identity, recipient) = pq_identity();
+    bind(
+        &node,
+        &volume,
+        &[json!({"path": "backup.age_recipients", "value": [recipient]})],
+    );
+    (volume, pod, node, identity)
+}
+
+pub(crate) fn backup_body(node: &Node) -> Vec<u8> {
+    json!({"node": node.did.to_string(), "operation_id": op("backup")})
+        .to_string()
+        .into_bytes()
+}
+
+pub(crate) fn run_backup(node: &Node) -> crate::common::Resp {
+    node.admin_post(&admin(), "/api/v1/backup", &backup_body(node))
+}
+
+fn backup_dirs(volume: &Volume) -> Vec<String> {
+    listing(&volume.backups)
+}
+
+fn pod_writes(node: &Node) -> String {
+    poll(
+        &node.gate,
+        &Poll {
+            gate: &crate::common::gate_id(0xa1),
+            applied: None,
+            drained: false,
+            tainted: false,
+            wait: 0,
+        },
+    )
+    .json()["pod_writes"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The manifest content of a backup directory.
+pub(crate) fn manifest(dir: &Path) -> Manifest {
+    let event =
+        SignedEvent::from_json(&std::fs::read(dir.join("manifest.json")).expect("manifest"))
+            .expect("event");
+    serde_json::from_str(event.content()).expect("manifest content")
+}
+
+/// Decrypts and decompresses a pod archive; returns its entry names and the
+/// concatenated file bytes.
+pub(crate) fn archive_contents(path: &Path, identity: &str) -> (Vec<String>, Vec<u8>) {
+    let identity: PqIdentity = identity.parse().expect("identity");
+    let file = std::fs::File::open(path).expect("archive");
+    let reader = ArchiveReader::new(std::io::BufReader::new(file), &identity).expect("decrypt");
+    let decoder = zstd::Decoder::new(reader).expect("zstd");
+    let mut archive = tar::Archive::new(decoder);
+    let mut names = Vec::new();
+    let mut bytes = Vec::new();
+    for entry in archive.entries().expect("entries") {
+        let mut entry = entry.expect("entry");
+        names.push(entry.path().expect("path").to_string_lossy().into_owned());
+        entry.read_to_end(&mut bytes).expect("read");
+    }
+    (names, bytes)
+}
+
+fn only_backup(volume: &Volume) -> PathBuf {
+    let dirs = backup_dirs(volume);
+    assert_eq!(dirs.len(), 1, "one backup directory: {dirs:?}");
+    volume.backups.join(&dirs[0])
+}
+
+/// E2.22: with a write held open across the pause and a redemption arriving
+/// during it, the backup waits for the gate to drain, archives the whole pod
+/// data directory encrypted to the recipients under a signed manifest, and
+/// resumes writes. The admin key is in none of it (E2.18).
+#[test]
+fn e2_22_backup_with_pods() {
+    let (volume, pod, node, identity) = node_with_recipient(Duration::from_secs(30));
+    active(&node, &tenant_a());
+    std::fs::write(
+        volume
+            .pods
+            .join("pods")
+            .join(tenant_a().public().to_hex())
+            .join("note.txt"),
+        b"tenant a's bytes",
+    )
+    .expect("pod data");
+    let invited_b = invitation(&node, &tenant_b().public());
+    let hold = Duration::from_millis(1500);
+    let gate = GateSim::start(node.gate.clone(), GateMode::Drains { hold });
+    gate.wait_connected();
+
+    let sock = node.tenant.clone();
+    let redeem = redeem_req(&node, &tenant_b(), invited_b);
+    let calls_before = pod.provision_calls().len();
+    let redemption = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        crate::common::send_unix(&sock, &redeem)
+    });
+    let started = Instant::now();
+    let created = run_backup(&node);
+    let took = started.elapsed();
+    assert_eq!(created.status, 200, "backup: {}", created.text());
+    assert!(took >= hold, "waited for the held write: {took:?}");
+    let redeemed = redemption.join().expect("redemption");
+    assert_eq!(
+        redeemed.status,
+        200,
+        "a redemption during the pause succeeds: {}",
+        redeemed.text()
+    );
+    assert!(
+        gate.seen.lock().expect("log").iter().any(|w| w == "paused"),
+        "the gate saw the pause"
+    );
+    assert_eq!(pod_writes(&node), "open", "writes resumed");
+    wait_for_state(&node, &tenant_b().public(), "provisioned");
+    assert!(
+        pod.provision_calls().len() > calls_before,
+        "provisioned after the backup"
+    );
+
+    let dir = only_backup(&volume);
+    let mut names = listing(&dir);
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "manifest.json",
+            "node-key.age",
+            BACKUP_POD_ARCHIVE,
+            "stratum.db",
+            "stratum.toml"
+        ],
+        "files"
+    );
+    let manifest = manifest(&dir);
+    assert_eq!(
+        manifest.format_version, BACKUP_FORMAT_VERSION_PODS,
+        "format 2"
+    );
+    let entry = manifest
+        .files
+        .iter()
+        .find(|f| f.name == BACKUP_POD_ARCHIVE)
+        .expect("the signed manifest covers the pod archive");
+    let archive = std::fs::read(dir.join(BACKUP_POD_ARCHIVE)).expect("archive");
+    assert_eq!(
+        entry.size,
+        u64::try_from(archive.len()).expect("fits"),
+        "size"
+    );
+    assert_eq!(
+        entry.sha256,
+        stratum_node_core::Sha256Digest::of(&archive),
+        "sha256"
+    );
+    let (entries, plaintext) = archive_contents(&dir.join(BACKUP_POD_ARCHIVE), &identity);
+    let a = tenant_a().public().to_hex();
+    for wanted in [
+        format!("pods/{a}"),
+        format!("pods/{a}.acl"),
+        format!("pods/{a}/note.txt"),
+    ] {
+        assert!(
+            entries.iter().any(|e| e.trim_end_matches('/') == wanted),
+            "archive holds {wanted}: {entries:?}"
+        );
+    }
+    let facts = manifest.pod_archive.expect("facts");
+    assert_eq!(
+        facts.entries,
+        u64::try_from(entries.len()).expect("fits"),
+        "entry count"
+    );
+    assert!(
+        contains(&plaintext, b"tenant a's bytes"),
+        "pod bytes archived"
+    );
+    assert!(
+        !contains(&archive, b"tenant a's bytes"),
+        "encrypted at rest"
+    );
+
+    let key = std::fs::read_to_string(volume.control.join("admin-key")).expect("admin key");
+    for name in &names {
+        let bytes = std::fs::read(dir.join(name)).expect("file");
+        assert!(
+            !contains(&bytes, key.as_bytes()),
+            "admin key absent from {name}"
+        );
+    }
+    assert!(
+        !contains(&plaintext, key.as_bytes()),
+        "admin key absent from the pod archive"
+    );
+}
+
+/// E2.22: a provisioning call in flight finishes before the backup
+/// snapshots: the backup's store says `provisioned` and its archive holds
+/// the pod.
+#[test]
+fn e2_22_provisioning_in_flight_finishes_first() {
+    let (volume, pod, node, identity) = node_with_recipient(Duration::from_secs(30));
+    let gate = GateSim::start(
+        node.gate.clone(),
+        GateMode::Drains {
+            hold: Duration::ZERO,
+        },
+    );
+    gate.wait_connected();
+    pod.set(|b| b.delay = Duration::from_millis(1500));
+    let invited = invitation(&node, &tenant_a().public());
+    assert_eq!(
+        node.tenant(&redeem_req(&node, &tenant_a(), invited)).status,
+        200,
+        "redeem"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pod.provision_calls().is_empty() {
+        assert!(Instant::now() < deadline, "provisioning started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let created = run_backup(&node);
+    assert_eq!(created.status, 200, "backup: {}", created.text());
+    let dir = only_backup(&volume);
+    let snapshot = stratum_store::Store::open_read_only(dir.join("stratum.db")).expect("snapshot");
+    let member = snapshot
+        .member(tenant_a().public())
+        .expect("read")
+        .expect("member");
+    assert_eq!(
+        member.state().to_string(),
+        "provisioned",
+        "the call finished first"
+    );
+    let (entries, _) = archive_contents(&dir.join(BACKUP_POD_ARCHIVE), &identity);
+    let acl = format!("pods/{}.acl", tenant_a().public().to_hex());
+    assert!(
+        entries.contains(&acl),
+        "the archive holds the pod: {entries:?}"
+    );
+}
+
+/// E2.23: each failed condition is 503 `gate_unavailable`, writes nothing
+/// and resumes writes.
+#[test]
+fn e2_23_backup_fails_unless_the_same_gate_drains_cleanly() {
+    let (volume, _pod, node, _identity) = node_with_recipient(Duration::from_millis(1200));
+    provisioned(&node, &tenant_a());
+    let cases = [
+        ("never drained", Some(GateMode::NeverDrains)),
+        ("boot identifier changed", Some(GateMode::Restarts)),
+        ("tainted", Some(GateMode::Tainted)),
+        ("no gate at all", None),
+    ];
+    for (name, mode) in cases {
+        let gate = mode.map(|mode| {
+            let gate = GateSim::start(node.gate.clone(), mode);
+            gate.wait_connected();
+            gate
+        });
+        let audit = node.audit_len();
+        let refused = run_backup(&node);
+        assert_eq!(refused.status, 503, "{name}: {}", refused.text());
+        assert_eq!(refused.code(), "gate_unavailable", "{name}");
+        assert!(backup_dirs(&volume).is_empty(), "{name}: nothing written");
+        assert_eq!(node.audit_len(), audit, "{name}: nothing recorded");
+        assert_eq!(pod_writes(&node), "open", "{name}: writes resumed");
+        drop(gate);
+    }
+}
+
+/// E2.22: one backup at a time; a second while the first waits is 409.
+#[test]
+fn e2_22_one_backup_at_a_time() {
+    let (_volume, _pod, node, _identity) = node_with_recipient(Duration::from_secs(3));
+    let gate = GateSim::start(
+        node.gate.clone(),
+        GateMode::Drains {
+            hold: Duration::from_secs(2),
+        },
+    );
+    gate.wait_connected();
+    let first_body = backup_body(&node);
+    let first_req = node.admin_post_req(&admin(), "/api/v1/backup", &first_body);
+    let addr = node.addr;
+    let first = std::thread::spawn(move || {
+        crate::common::send_tcp(addr, &first_req.host(&addr.to_string()))
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let second = run_backup(&node);
+    assert_eq!(second.status, 409, "second refused: {}", second.text());
+    assert_eq!(first.join().expect("first").status, 200, "first completes");
+}
+
+/// The backup refusal without a recipient is unchanged on a node with pods,
+/// and stranger keys cannot back up.
+#[test]
+fn backup_refusals_are_unchanged_with_pods() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(&node, &volume, &[]);
+    let refused = run_backup(&node);
+    assert_eq!(
+        (refused.status, refused.code()),
+        (409, "backup_refused".to_owned()),
+        "no recipient"
+    );
+    let stranger_backup = node.admin_post(&stranger(), "/api/v1/backup", &backup_body(&node));
+    assert_eq!(stranger_backup.status, 403, "not the administrator");
+    let _: Value = refused.json();
+}

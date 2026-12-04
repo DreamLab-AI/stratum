@@ -28,11 +28,14 @@ stratum-node-config.workspace = true
 stratum-node-core.workspace = true
 stratum-signer.workspace = true
 stratum-store.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+ureq.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 hex.workspace = true

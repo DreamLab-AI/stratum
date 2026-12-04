@@ -1,4 +1,5 @@
-//! Request and response bodies of the node's `/api/v1` loopback API.
+//! Request and response bodies of the node's `/api/v1` loopback API and
+//! of the tenant admission routes behind the gate.
 //!
 //! Request structs serialise their fields in a fixed order, and every
 //! request body is serialised once and signed and sent as those bytes.
@@ -7,7 +8,9 @@
 
 use serde::{Deserialize, Serialize};
 use stratum_node_config::Change;
-use stratum_node_core::{ChallengeId, DidNostr, OperationId, Sha256Digest, UnixTime};
+use stratum_node_core::{
+    ChallengeId, DidNostr, InvitationId, MemberState, OperationId, Sha256Digest, UnixTime,
+};
 
 /// `POST /api/v1/config/preview`.
 #[derive(Debug, Serialize)]
@@ -193,4 +196,117 @@ pub(crate) struct ErrorDetail {
     pub(crate) message: String,
     #[serde(default)]
     pub(crate) errors: Vec<ValidationEntry>,
+}
+
+/// `POST /api/v1/invitations`.
+#[derive(Debug, Serialize)]
+pub(crate) struct InviteRequest<'a> {
+    pub(crate) node: DidNostr,
+    pub(crate) operation_id: &'a OperationId,
+    pub(crate) subject: DidNostr,
+    pub(crate) expires_in: u64,
+}
+
+/// `POST /api/v1/invitations` response.
+#[derive(Debug, Deserialize)]
+pub(crate) struct InviteResponse {
+    pub(crate) invitation: InvitationId,
+    pub(crate) subject: DidNostr,
+    pub(crate) expires_at: UnixTime,
+    pub(crate) origin: String,
+    pub(crate) node: DidNostr,
+}
+
+/// `GET /api/v1/invitations` response.
+#[derive(Debug, Deserialize)]
+pub(crate) struct InvitationList {
+    pub(crate) invitations: Vec<InvitationEntry>,
+}
+
+/// One invitation in [`InvitationList`].
+#[derive(Debug, Deserialize)]
+pub(crate) struct InvitationEntry {
+    pub(crate) invitation: InvitationId,
+    pub(crate) subject: DidNostr,
+    pub(crate) state: String,
+    pub(crate) issued_at: UnixTime,
+    pub(crate) expires_at: UnixTime,
+}
+
+/// The body of every administrator action that names only the node and an
+/// operation: revoke, repair and cancel.
+#[derive(Debug, Serialize)]
+pub(crate) struct OperationRequest<'a> {
+    pub(crate) node: DidNostr,
+    pub(crate) operation_id: &'a OperationId,
+}
+
+/// `POST /api/v1/invitations/{invitation}/revoke` response.
+#[derive(Debug, Deserialize)]
+pub(crate) struct RevokeResponse {
+    pub(crate) invitation: InvitationId,
+    pub(crate) state: String,
+}
+
+/// `GET /api/v1/members` response.
+#[derive(Debug, Deserialize)]
+pub(crate) struct MemberList {
+    pub(crate) capacity: u64,
+    pub(crate) used: u64,
+    pub(crate) members: Vec<MemberEntry>,
+}
+
+/// One member in [`MemberList`].
+#[derive(Debug, Deserialize)]
+pub(crate) struct MemberEntry {
+    pub(crate) did: DidNostr,
+    pub(crate) state: MemberState,
+    pub(crate) pod_url: String,
+    pub(crate) operation_id: String,
+    pub(crate) reserved_at: UnixTime,
+    pub(crate) activated_at: Option<UnixTime>,
+    pub(crate) last_error: Option<String>,
+}
+
+/// `POST /api/v1/members/{pk}/repair` and `…/cancel` response.
+#[derive(Debug, Deserialize)]
+pub(crate) struct MemberActionResponse {
+    pub(crate) did: DidNostr,
+    pub(crate) state: MemberState,
+}
+
+/// `GET /api/v1/admission/notice` response.
+#[derive(Debug, Deserialize)]
+pub(crate) struct NoticeResponse {
+    pub(crate) node: DidNostr,
+    pub(crate) origin: String,
+    pub(crate) notice: String,
+    pub(crate) notice_sha256: Sha256Digest,
+}
+
+/// `POST /api/v1/admission/redeem` and `GET /api/v1/admission/operation`
+/// responses. The redeem response carries no `last_error`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct OperationResponse {
+    pub(crate) operation_id: OperationId,
+    pub(crate) did: DidNostr,
+    pub(crate) state: MemberState,
+    pub(crate) pod_url: String,
+    #[serde(default)]
+    pub(crate) last_error: Option<String>,
+}
+
+/// `POST /api/v1/admission/confirm`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfirmRequest<'a> {
+    pub(crate) node: DidNostr,
+    pub(crate) operation_id: &'a OperationId,
+}
+
+/// `POST /api/v1/admission/confirm` response.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ConfirmResponse {
+    pub(crate) did: DidNostr,
+    pub(crate) state: MemberState,
+    pub(crate) pod_url: String,
 }

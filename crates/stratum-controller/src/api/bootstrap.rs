@@ -193,6 +193,11 @@ pub(super) fn claim(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
 
 /// Writes the projection after a commit; a failure degrades readiness and a
 /// later success clears it.
+///
+/// On a node with pods it also writes `canonical-origin` in the control
+/// directory when the committed text sets a non-empty origin (a failure
+/// degrades readiness as `control`), and announces the change to the gate:
+/// the directory's limits may have changed.
 pub(super) fn project(app: &App, runtime: &mut crate::boot::Runtime, text: &str) {
     match projection::write(&app.state_dir, text) {
         Ok(()) => {
@@ -202,5 +207,21 @@ pub(super) fn project(app: &App, runtime: &mut crate::boot::Runtime, text: &str)
             tracing::error!(error = %err, "stratum.toml projection failed after commit");
             runtime.degraded.insert("projection");
         }
+    }
+    if let Some(pods) = &app.pods {
+        let origin = crate::configs::parse_stored(text)
+            .and_then(|doc| doc.config().canonical_origin().map(str::to_owned));
+        if let Some(origin) = origin {
+            match crate::control::write_canonical_origin(&pods.control_dir, &origin) {
+                Ok(()) => {
+                    runtime.degraded.remove("control");
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "canonical-origin could not be written");
+                    runtime.degraded.insert("control");
+                }
+            }
+        }
+        pods.directory.bump();
     }
 }

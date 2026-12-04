@@ -1,0 +1,806 @@
+//! E2.9 and E2.11 through a real gate and the real pod server.
+//!
+//! The pod server binary is named by `STRATUM_TEST_POD_SERVER`; this target
+//! fails, and does not skip, when it is unset. The server is started on a
+//! loopback port with an emptied environment holding exactly `JSS_HOST`,
+//! `JSS_PORT`, `JSS_ROOT`, `JSS_BASE_URL`, `JSS_PUBLIC_BASE_URL`,
+//! `SOLID_ADMIN_KEY`, `SOLID_ALLOWED_ORIGINS` and `RUST_LOG`. Pods are
+//! provisioned directly on the server through its admin route; every tenant
+//! request goes through the gate, signed over the canonical URL with the
+//! system clock (the pod server checks freshness against wall time).
+
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::State;
+use axum::http::Uri;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
+use stratum_gate::{GateHandle, GateOptions};
+use stratum_node_core::{ExpectedRequest, NostrSecretKey, PodPath, UnixTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UnixListener};
+
+const ORIGIN: &str = "https://stratum.test";
+const HOST: &str = "stratum.test";
+const ADMIN_KEY: &str = "5f0b4a1ee1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6";
+
+fn key(n: u8) -> NostrSecretKey {
+    NostrSecretKey::from_hex(&format!("{n:02x}").repeat(32)).expect("test key")
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+}
+
+/// A random-enough aux value per signature, so two requests signed in the
+/// same second differ.
+fn aux() -> [u8; 32] {
+    let mut aux = [0u8; 32];
+    getrandom::fill(&mut aux).expect("random");
+    aux
+}
+
+/// Signs with the system clock. An event's ID covers its author, time,
+/// URL, method and body digest but not its signature, so the same request
+/// signed twice in one second is the same event, and the gate (like the pod
+/// server) refuses the second as a replay. A repeat therefore waits for the
+/// next second, as a client must.
+fn sign(key: &NostrSecretKey, method: &str, target: &str, body: Option<&[u8]>) -> String {
+    static USED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    let url = format!("{ORIGIN}{target}");
+    let identity = format!(
+        "{}|{method}|{url}|{:?}",
+        key.public().to_hex(),
+        body.map(stratum_node_core::Sha256Digest::of)
+    );
+    let at = loop {
+        let at = now();
+        let mut used = USED.lock().expect("lock");
+        if !used.iter().any(|(id, t)| *id == identity && *t == at) {
+            used.push((identity, at));
+            break at;
+        }
+        drop(used);
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    key.sign_request(
+        &ExpectedRequest::new(method, &url, body),
+        UnixTime::from_secs(at),
+        &aux(),
+    )
+    .expect("sign")
+}
+
+// --------------------------------------------------------------- pod server
+
+struct PodServer {
+    child: Child,
+    port: u16,
+    root: tempfile::TempDir,
+}
+
+impl Drop for PodServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    l.local_addr().expect("addr").port()
+}
+
+async fn start_pod_server() -> PodServer {
+    let binary = std::env::var_os("STRATUM_TEST_POD_SERVER").expect(
+        "STRATUM_TEST_POD_SERVER must name the solid-pod-rs-server binary; the real_pod target \
+         fails rather than skips without it",
+    );
+    let root = tempfile::tempdir().expect("pod root");
+    let port = free_port();
+    let child = Command::new(PathBuf::from(binary))
+        .env_clear()
+        .env("JSS_HOST", "127.0.0.1")
+        .env("JSS_PORT", port.to_string())
+        .env("JSS_ROOT", root.path())
+        .env("JSS_BASE_URL", ORIGIN)
+        .env("JSS_PUBLIC_BASE_URL", ORIGIN)
+        .env("SOLID_ADMIN_KEY", ADMIN_KEY)
+        .env("SOLID_ALLOWED_ORIGINS", ORIGIN)
+        .env("RUST_LOG", "warn")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("starting the pod server");
+    let server = PodServer { child, port, root };
+    // The server moves to a neighbouring port when its own is busy (review
+    // C30); only the exact port counts as started.
+    for _ in 0..300 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return server;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the pod server did not listen on its exact port {port} within 30 s");
+}
+
+// ------------------------------------------------------------------ client
+
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn parse_reply(raw: &[u8]) -> Reply {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("no response head in {:?}", String::from_utf8_lossy(raw)));
+    let head = std::str::from_utf8(&raw[..end]).expect("ascii head");
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|l| l.split(' ').nth(1))
+        .and_then(|s| s.parse().ok())
+        .expect("status");
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.to_owned(), v.trim().to_owned()))
+        .collect();
+    let rest = &raw[end + 4..];
+    let chunked = headers.iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked")
+    });
+    let body = if chunked {
+        let mut out = Vec::new();
+        let mut r = rest;
+        loop {
+            let pos = r.windows(2).position(|w| w == b"\r\n").expect("chunk line");
+            let size = usize::from_str_radix(std::str::from_utf8(&r[..pos]).expect("hex"), 16)
+                .expect("chunk size");
+            r = &r[pos + 2..];
+            if size == 0 {
+                break;
+            }
+            out.extend_from_slice(&r[..size]);
+            r = &r[size + 2..];
+        }
+        out
+    } else {
+        rest.to_vec()
+    };
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+async fn send(addr: SocketAddr, raw: &[u8]) -> Reply {
+    let mut s = TcpStream::connect(addr).await.expect("connect");
+    s.write_all(raw).await.expect("write");
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut out))
+        .await
+        .expect("answered in time")
+        .expect("read");
+    parse_reply(&out)
+}
+
+/// Builds a request; `key` signs it when given. `extra` is added verbatim.
+fn request(
+    method: &str,
+    target: &str,
+    key: Option<&NostrSecretKey>,
+    body: Option<&[u8]>,
+    extra: &str,
+) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut r =
+        format!("{method} {target} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n{extra}");
+    if let Some(key) = key {
+        let _ = write!(r, "Authorization: {}\r\n", sign(key, method, target, body));
+    }
+    if let Some(body) = body {
+        let _ = write!(r, "Content-Length: {}\r\n", body.len());
+    }
+    r.push_str("\r\n");
+    let mut bytes = r.into_bytes();
+    if let Some(body) = body {
+        bytes.extend_from_slice(body);
+    }
+    bytes
+}
+
+// -------------------------------------------------------------- controller
+
+#[derive(Clone)]
+struct Members(Arc<Vec<String>>);
+
+async fn directory(State(members): State<Members>, uri: Uri) -> impl IntoResponse {
+    let query = uri.query().unwrap_or_default();
+    let applied = query.contains("epoch=");
+    if applied {
+        // Nothing changes in this test: park as the controller would.
+        tokio::time::sleep(Duration::from_secs(25)).await;
+    }
+    let list: Vec<String> = members
+        .0
+        .iter()
+        .map(|pk| format!(r#"{{"pk":"{pk}","state":"active"}}"#))
+        .collect();
+    (
+        [("content-type", "application/json")],
+        format!(
+            r#"{{"epoch":"0a0b","rev":1,"lease_secs":300,"canonical_origin":"{ORIGIN}","pod_writes":"open","members":[{}],"limits":{{"max_pod_body_bytes":1048576,"admission_requests_per_minute":30}}}}"#,
+            list.join(",")
+        ),
+    )
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Fixture {
+    pod: PodServer,
+    gate: GateHandle,
+    log: LogCapture,
+    _run: tempfile::TempDir,
+    a: NostrSecretKey,
+    b: NostrSecretKey,
+    c: NostrSecretKey,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let pod = start_pod_server().await;
+        let (a, b, c) = (key(0x11), key(0x22), key(0x33));
+        for k in [&a, &b] {
+            let pk = k.public().to_hex();
+            let raw = format!(
+                "POST /_admin/provision/{pk} HTTP/1.1\r\nHost: 127.0.0.1\r\nx-pod-admin-key: {ADMIN_KEY}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let r = send(SocketAddr::from(([127, 0, 0, 1], pod.port)), raw.as_bytes()).await;
+            assert_eq!(
+                r.status,
+                200,
+                "provisioned {pk}: {}",
+                String::from_utf8_lossy(&r.body)
+            );
+        }
+        let run = tempfile::tempdir().expect("run dir");
+        let members = Members(Arc::new(vec![a.public().to_hex(), b.public().to_hex()]));
+        let app = Router::new()
+            .route("/internal/v1/directory", get(directory))
+            .with_state(members);
+        let listener = UnixListener::bind(run.path().join("gate.sock")).expect("bind gate.sock");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let log = LogCapture::default();
+        let gate = stratum_gate::start(
+            GateOptions::new(format!("127.0.0.1:{}", pod.port), run.path())
+                .with_listen("127.0.0.1:0".parse().expect("addr"))
+                .with_log_writer(log.clone()),
+        )
+        .await
+        .expect("gate starts");
+        let f = Self {
+            pod,
+            gate,
+            log,
+            _run: run,
+            a,
+            b,
+            c,
+        };
+        let probe = format!("/pods/{}/", f.pk_a());
+        for _ in 0..250 {
+            if send(f.addr(), &request("GET", &probe, None, None, ""))
+                .await
+                .status
+                != 503
+            {
+                return f;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the gate never received a directory");
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.gate.local_addr()
+    }
+
+    fn pk_a(&self) -> String {
+        self.a.public().to_hex()
+    }
+
+    fn pk_b(&self) -> String {
+        self.b.public().to_hex()
+    }
+
+    fn root(&self) -> &Path {
+        self.pod.root.path()
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        target: &str,
+        key: Option<&NostrSecretKey>,
+        body: Option<&[u8]>,
+        extra: &str,
+    ) -> Reply {
+        send(self.addr(), &request(method, target, key, body, extra)).await
+    }
+}
+
+fn is_success(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+/// Every file under `root` whose bytes contain `marker`.
+fn files_containing(root: &Path, marker: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_owned()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if std::fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(marker.len()).any(|w| w == marker))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Asserts that every `@id` in a JSON-LD listing, outside its `@context`,
+/// is root-relative or on the canonical origin and lies under
+/// `/pods/<owner>/`.
+fn assert_listing_inside(listing: &str, owner: &str) {
+    let parsed: serde_json::Value = serde_json::from_str(listing).expect("JSON-LD listing");
+    let mut ids = Vec::new();
+    collect_ids(&parsed, &mut ids);
+    assert!(!ids.is_empty(), "listing has ids: {listing}");
+    for id in ids {
+        let path = id.strip_prefix(ORIGIN).unwrap_or(id);
+        assert!(
+            path.starts_with(&format!("/pods/{owner}/")),
+            "listing id {id} is a root-relative or canonical-origin address inside the owner's pod"
+        );
+    }
+}
+
+/// Every `@id` value in a JSON-LD document outside its `@context`.
+fn collect_ids<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, inner) in map {
+                if key == "@context" {
+                    continue;
+                }
+                if key == "@id" {
+                    if let Some(id) = inner.as_str() {
+                        out.push(id);
+                    }
+                } else {
+                    collect_ids(inner, out);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_ids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The ACL that grants `grantee` Read on `owner`'s pod, appended to `base`.
+fn with_read_grant(base: &str, owner: &str, grantee: &str) -> String {
+    format!(
+        "{base}\n<#stratum-test-grant> a <http://www.w3.org/ns/auth/acl#Authorization> ;\n    \
+         <http://www.w3.org/ns/auth/acl#agent> <did:nostr:{grantee}> ;\n    \
+         <http://www.w3.org/ns/auth/acl#accessTo> </pods/{owner}/> ;\n    \
+         <http://www.w3.org/ns/auth/acl#default> </pods/{owner}/> ;\n    \
+         <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> .\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one matrix, run in the order the contract states it"
+)]
+async fn e2_9_isolation_matrix_through_the_gate() {
+    let fx = Fixture::start().await;
+    let (pa, pb) = (fx.pk_a(), fx.pk_b());
+    let log_start = fx.log.0.lock().expect("lock").len();
+    let mut requests = 0usize;
+
+    // A and B write and read back their own bytes.
+    for (k, p, bytes) in [
+        (&fx.a, &pa, &b"bytes of A"[..]),
+        (&fx.b, &pb, &b"bytes of B"[..]),
+    ] {
+        let target = format!("/pods/{p}/private/x.txt");
+        let r = fx
+            .call(
+                "PUT",
+                &target,
+                Some(k),
+                Some(bytes),
+                "Content-Type: text/plain\r\n",
+            )
+            .await;
+        assert!(
+            is_success(r.status),
+            "own write {}: {}",
+            r.status,
+            String::from_utf8_lossy(&r.body)
+        );
+        let r = fx.call("GET", &target, Some(k), None, "").await;
+        assert_eq!(r.status, 200, "own read");
+        assert_eq!(r.body, bytes, "own bytes");
+        requests += 2;
+    }
+
+    // With no grant, each is refused on the other's pod.
+    for (k, other) in [(&fx.a, &pb), (&fx.b, &pa)] {
+        let x = format!("/pods/{other}/private/x.txt");
+        let cases: Vec<(&str, String, Option<&[u8]>)> = vec![
+            ("GET", x.clone(), None),
+            ("HEAD", x.clone(), None),
+            ("PUT", x.clone(), Some(b"intruder")),
+            ("DELETE", x.clone(), None),
+            ("GET", format!("/pods/{other}/"), None),
+            ("GET", format!("/pods/{other}/private/"), None),
+            ("GET", format!("/pods/{other}.acl"), None),
+        ];
+        for (method, target, body) in cases {
+            let r = fx
+                .call(
+                    method,
+                    &target,
+                    Some(k),
+                    body,
+                    "Content-Type: text/plain\r\n",
+                )
+                .await;
+            assert_eq!(r.status, 403, "{method} {target} refused");
+            requests += 1;
+        }
+    }
+    // The other's bytes are untouched.
+    let r = fx
+        .call(
+            "GET",
+            &format!("/pods/{pa}/private/x.txt"),
+            Some(&fx.a),
+            None,
+            "",
+        )
+        .await;
+    assert_eq!(r.body, b"bytes of A", "A's bytes intact");
+    requests += 1;
+
+    // A grants B read on A's pod (the effective root ACL is /pods/<A>.acl).
+    let acl = format!("/pods/{pa}.acl");
+    let r = fx
+        .call("GET", &acl, Some(&fx.a), None, "Accept: text/turtle\r\n")
+        .await;
+    assert_eq!(r.status, 200, "owner reads root acl");
+    let original = String::from_utf8(r.body).expect("turtle");
+    assert!(
+        original.contains(&format!("did:nostr:{pa}")),
+        "owner acl names A: {original}"
+    );
+    let granted = with_read_grant(&original, &pa, &pb);
+    let r = fx
+        .call(
+            "PUT",
+            &acl,
+            Some(&fx.a),
+            Some(granted.as_bytes()),
+            "Content-Type: text/turtle\r\n",
+        )
+        .await;
+    assert!(
+        is_success(r.status),
+        "grant written: {} {}",
+        r.status,
+        String::from_utf8_lossy(&r.body)
+    );
+    requests += 2;
+    let x = format!("/pods/{pa}/private/x.txt");
+    let r = fx.call("GET", &x, Some(&fx.b), None, "").await;
+    assert_eq!(r.status, 200, "B reads with the grant");
+    assert_eq!(r.body, b"bytes of A", "A's bytes");
+    let r = fx
+        .call(
+            "PUT",
+            &x,
+            Some(&fx.b),
+            Some(b"B writes"),
+            "Content-Type: text/plain\r\n",
+        )
+        .await;
+    assert_eq!(r.status, 403, "B still cannot write");
+    requests += 2;
+    // A withdraws it.
+    let r = fx
+        .call(
+            "PUT",
+            &acl,
+            Some(&fx.a),
+            Some(original.as_bytes()),
+            "Content-Type: text/turtle\r\n",
+        )
+        .await;
+    assert!(is_success(r.status), "grant withdrawn: {}", r.status);
+    let r = fx.call("GET", &x, Some(&fx.b), None, "").await;
+    assert_eq!(r.status, 403, "B refused again");
+    requests += 2;
+
+    // C, not a member, is refused on every pod with 403, its own included.
+    let pc = fx.c.public().to_hex();
+    for target in [
+        format!("/pods/{pa}/private/x.txt"),
+        format!("/pods/{pb}/private/x.txt"),
+        format!("/pods/{pc}/x"),
+        format!("/pods/{pa}/"),
+        format!("/pods/{pa}.acl"),
+    ] {
+        for (method, body) in [("GET", None), ("PUT", Some(&b"c"[..]))] {
+            let r = fx
+                .call(
+                    method,
+                    &target,
+                    Some(&fx.c),
+                    body,
+                    "Content-Type: text/plain\r\n",
+                )
+                .await;
+            assert_eq!(r.status, 403, "C {method} {target}");
+            requests += 1;
+        }
+    }
+
+    // Unsigned: 401 with WWW-Authenticate: Nostr.
+    let r = fx.call("GET", &x, None, None, "").await;
+    assert_eq!(r.status, 401, "unsigned");
+    assert_eq!(r.header("www-authenticate"), Some("Nostr"), "challenge");
+    requests += 1;
+
+    // E2.12 on the real server: a signed request carrying the correct admin
+    // key header provisions nothing.
+    let d = key(0x44).public().to_hex();
+    let admin = format!("/_admin/provision/{d}");
+    let r = fx
+        .call(
+            "POST",
+            &admin,
+            Some(&fx.a),
+            Some(b""),
+            &format!("x-pod-admin-key: {ADMIN_KEY}\r\n"),
+        )
+        .await;
+    assert_eq!(r.status, 404, "admin route outside the allow-list");
+    let r = fx
+        .call(
+            "PUT",
+            &format!("/pods/{pa}/admin-try.txt"),
+            Some(&fx.a),
+            Some(b"x"),
+            &format!("x-pod-admin-key: {ADMIN_KEY}\r\nContent-Type: text/plain\r\n"),
+        )
+        .await;
+    assert!(
+        is_success(r.status),
+        "a normal write with the header: {}",
+        r.status
+    );
+    requests += 2;
+    assert!(
+        !fx.root().join("pods").join(&d).exists(),
+        "no pod created for D"
+    );
+
+    // E2.16 across these cases: one line per request, nothing secret.
+    let log =
+        String::from_utf8(fx.log.0.lock().expect("lock")[log_start..].to_vec()).expect("utf-8");
+    assert_eq!(log.lines().count(), requests, "one line per request");
+    for line in log.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).expect("json line");
+        assert!(v["status"].is_u64(), "status in {line}");
+        assert!(!line.contains("Nostr"), "no authorization in {line}");
+        assert!(!line.contains("bytes of"), "no body in {line}");
+        assert!(
+            !line.contains("private"),
+            "no path beyond the owner in {line}"
+        );
+    }
+}
+
+/// E2.11 for the root ACL and a nested ACL: each lands where the gate's
+/// path says, the root ACL beside the pod directory and the nested one
+/// inside it.
+async fn check_acl_paths(fx: &Fixture, pod_dir: &Path) {
+    let pa = fx.pk_a();
+    let root_acl_file = fx.root().join("pods").join(format!("{pa}.acl"));
+    // The root ACL: the gate's `/pods/<pk>.acl` is the server's
+    // `pods/<pk>.acl`, beside the pod directory.
+    let acl = format!("/pods/{pa}.acl");
+    let r = fx
+        .call("GET", &acl, Some(&fx.a), None, "Accept: text/turtle\r\n")
+        .await;
+    assert_eq!(r.status, 200, "root acl read");
+    let original = String::from_utf8(r.body).expect("turtle");
+    let marked = format!("{original}\n# marker-root-acl-5\n");
+    let r = fx
+        .call(
+            "PUT",
+            &acl,
+            Some(&fx.a),
+            Some(marked.as_bytes()),
+            "Content-Type: text/turtle\r\n",
+        )
+        .await;
+    assert!(is_success(r.status), "root acl write {}", r.status);
+    let found = files_containing(fx.root(), b"marker-root-acl-5");
+    assert_eq!(
+        found,
+        vec![root_acl_file],
+        "root acl is pods/<A>.acl and nothing else"
+    );
+
+    // A nested ACL, at the path `PodPath::acl_path` gives for the container.
+    let container = PodPath::parse(&format!("/pods/{pa}/dir/")).expect("pod path");
+    let nested = container.acl_path().expect("a container has an acl");
+    let nested_acl = format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n# marker-nested-acl-6\n\
+         <#owner> a acl:Authorization ; acl:agent <did:nostr:{pa}> ;\n    \
+         acl:accessTo </pods/{pa}/dir/> ; acl:default </pods/{pa}/dir/> ;\n    \
+         acl:mode acl:Read, acl:Write, acl:Control .\n"
+    );
+    let r = fx
+        .call(
+            "PUT",
+            nested.as_str(),
+            Some(&fx.a),
+            Some(nested_acl.as_bytes()),
+            "Content-Type: text/turtle\r\n",
+        )
+        .await;
+    assert!(
+        is_success(r.status),
+        "nested acl write {} {}",
+        r.status,
+        String::from_utf8_lossy(&r.body)
+    );
+    let found = files_containing(fx.root(), b"marker-nested-acl-6");
+    assert!(!found.is_empty(), "nested acl written");
+    for path in &found {
+        assert!(
+            path.starts_with(pod_dir),
+            "nested acl {} inside A's pod",
+            path.display()
+        );
+    }
+    let r = fx.call("GET", nested.as_str(), Some(&fx.a), None, "").await;
+    assert_eq!(r.status, 200, "nested acl read back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2_11_forwarded_paths_mean_the_same_to_the_pod_server() {
+    let fx = Fixture::start().await;
+    let pa = fx.pk_a();
+    let pod_dir = fx.root().join("pods").join(&pa);
+
+    // Plain resource, a name ending in a dot and a name containing `~`.
+    for (name, marker) in [
+        ("plain.txt", "marker-plain-1"),
+        ("ends-in-dot.", "marker-dot-2"),
+        ("tilde~name", "marker-tilde-3"),
+        ("dir/child.txt", "marker-child-4"),
+    ] {
+        let target = format!("/pods/{pa}/{name}");
+        let r = fx
+            .call(
+                "PUT",
+                &target,
+                Some(&fx.a),
+                Some(marker.as_bytes()),
+                "Content-Type: text/plain\r\n",
+            )
+            .await;
+        assert!(is_success(r.status), "{name}: write {}", r.status);
+        let found = files_containing(fx.root(), marker.as_bytes());
+        assert!(!found.is_empty(), "{name}: written somewhere");
+        for path in &found {
+            assert!(
+                path.starts_with(&pod_dir),
+                "{name}: {} is inside A's pod",
+                path.display()
+            );
+        }
+        let r = fx.call("GET", &target, Some(&fx.a), None, "").await;
+        assert_eq!(
+            r.body,
+            marker.as_bytes(),
+            "{name}: read back the same resource"
+        );
+    }
+
+    // A container: its listing names only A's resources.
+    let r = fx
+        .call("GET", &format!("/pods/{pa}/dir/"), Some(&fx.a), None, "")
+        .await;
+    assert_eq!(r.status, 200, "container listing");
+    let listing = String::from_utf8(r.body).expect("listing");
+    assert!(
+        listing.contains(&format!("/pods/{pa}/dir/child.txt")),
+        "child listed: {listing}"
+    );
+    assert_listing_inside(&listing, &pa);
+
+    check_acl_paths(&fx, &pod_dir).await;
+
+    // A delete acts on the same resource.
+    let r = fx
+        .call(
+            "DELETE",
+            &format!("/pods/{pa}/tilde~name"),
+            Some(&fx.a),
+            None,
+            "",
+        )
+        .await;
+    assert!(is_success(r.status), "delete {}", r.status);
+    assert!(
+        files_containing(fx.root(), b"marker-tilde-3").is_empty(),
+        "the tilde resource is gone"
+    );
+    assert_eq!(
+        files_containing(fx.root(), b"marker-plain-1").len(),
+        1,
+        "others untouched"
+    );
+}

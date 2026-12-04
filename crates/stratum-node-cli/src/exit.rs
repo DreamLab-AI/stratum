@@ -9,7 +9,9 @@
 //! | 4 | `status`: the node is `degraded` |
 //! | 5 | The node sent a response that does not follow the API contract |
 //! | 6 | Changes were previewed but not applied: no confirmation |
-//! | 7 | A local check refused the node's answer (claim body, manifest signature) |
+//! | 7 | A local check refused the node's answer (claim body, manifest signature, admission notice, probe) |
+//! | 8 | `join`: the pod was not provisioned within `--wait-secs` |
+//! | 9 | `export`: the archive was written, but an entry changed, vanished or was skipped during the walk |
 //! | 10 | Server error `bad_request` |
 //! | 11 | Server error `unauthorized` |
 //! | 12 | Server error `forbidden` |
@@ -23,6 +25,17 @@
 //! | 20 | Server error `internal` |
 //! | 21 | A server error code this client does not know |
 //! | 22 | Server error `request_timeout` |
+//! | 23 | Server error `capacity_exhausted` |
+//! | 24 | Server error `invitation_refused` |
+//! | 25 | Server error `invitations_disabled` |
+//! | 26 | Server error `gate_unavailable` |
+//! | 27 | Server error `too_many_requests` |
+//! | 28 | Server error `misdirected_request` |
+//! | 29 | Server error `method_not_allowed` |
+//! | 30 | Server error `insufficient_storage` |
+//! | 31 | `precondition_failed`: a conditional pod write found another version |
+//! | 32 | Server error `bad_gateway` (the gate got no valid answer upstream) |
+//! | 33 | Server error `gateway_timeout` (the gate's upstream did not answer in time) |
 //! | 64 | Invalid command line |
 
 /// Success. For `status`, the node is `ready`.
@@ -41,6 +54,13 @@ pub const PROTOCOL: u8 = 5;
 pub const NOT_CONFIRMED: u8 = 6;
 /// A local check refused the node's answer.
 pub const REFUSED: u8 = 7;
+/// `join`: the pod was not provisioned within the wait; rerun `join` to
+/// continue.
+pub const TIMED_OUT: u8 = 8;
+/// `export`: the archive and manifest were written, but at least one entry
+/// changed, vanished or was skipped during the walk; the manifest lists
+/// them.
+pub const EXPORT_INCOMPLETE: u8 = 9;
 /// Server error `bad_request` (HTTP 400).
 pub const BAD_REQUEST: u8 = 10;
 /// Server error `unauthorized` (HTTP 401).
@@ -69,6 +89,40 @@ pub const UNKNOWN_SERVER_ERROR: u8 = 21;
 /// Server error `request_timeout` (HTTP 408): the node gave up waiting for
 /// the request to arrive.
 pub const REQUEST_TIMEOUT: u8 = 22;
+/// Server error `capacity_exhausted` (HTTP 409): every tenant slot is
+/// taken; the invitation is still `issued`.
+pub const CAPACITY_EXHAUSTED: u8 = 23;
+/// Server error `invitation_refused` (HTTP 403): the invitation is unknown,
+/// expired, revoked, used or for another identity.
+pub const INVITATION_REFUSED: u8 = 24;
+/// Server error `invitations_disabled` (HTTP 403):
+/// `membership.invitations_enabled` is off.
+pub const INVITATIONS_DISABLED: u8 = 25;
+/// Server error `gate_unavailable` (HTTP 503): the gate could not be paused
+/// and drained for a backup.
+pub const GATE_UNAVAILABLE: u8 = 26;
+/// Server error `too_many_requests` (HTTP 429): over the admission rate
+/// limit.
+pub const TOO_MANY_REQUESTS: u8 = 27;
+/// Server error `misdirected_request` (HTTP 421): `Host` is not the node's
+/// canonical authority, so `--origin` is wrong.
+pub const MISDIRECTED_REQUEST: u8 = 28;
+/// Server error `method_not_allowed` (HTTP 405), including a `DELETE` of
+/// the root ACL.
+pub const METHOD_NOT_ALLOWED: u8 = 29;
+/// Server error `insufficient_storage` (HTTP 507): the pod volume is low
+/// and writes are stopped.
+pub const INSUFFICIENT_STORAGE: u8 = 30;
+/// `precondition_failed` (HTTP 412): `--if-match` named another version,
+/// or `--create-only` found the resource already there.
+pub const PRECONDITION_FAILED: u8 = 31;
+/// Server error `bad_gateway` (HTTP 502): the gate got no valid answer
+/// from the pod server or the controller.
+pub const BAD_GATEWAY: u8 = 32;
+/// Server error `gateway_timeout` (HTTP 504): the pod server or the
+/// controller did not answer the gate in time. A write may or may not have
+/// happened; read before writing again.
+pub const GATEWAY_TIMEOUT: u8 = 33;
 /// The command line could not be parsed.
 pub const USAGE: u8 = 64;
 
@@ -81,6 +135,7 @@ pub const USAGE: u8 = 64;
 ///
 /// assert_eq!(exit::for_server_code("conflict"), exit::CONFLICT);
 /// assert_eq!(exit::for_server_code("request_timeout"), exit::REQUEST_TIMEOUT);
+/// assert_eq!(exit::for_server_code("capacity_exhausted"), exit::CAPACITY_EXHAUSTED);
 /// assert_eq!(exit::for_server_code("something_new"), exit::UNKNOWN_SERVER_ERROR);
 /// ```
 pub fn for_server_code(code: &str) -> u8 {
@@ -97,6 +152,17 @@ pub fn for_server_code(code: &str) -> u8 {
         "backup_refused" => BACKUP_REFUSED,
         "internal" => INTERNAL,
         "request_timeout" => REQUEST_TIMEOUT,
+        "capacity_exhausted" => CAPACITY_EXHAUSTED,
+        "invitation_refused" => INVITATION_REFUSED,
+        "invitations_disabled" => INVITATIONS_DISABLED,
+        "gate_unavailable" => GATE_UNAVAILABLE,
+        "too_many_requests" => TOO_MANY_REQUESTS,
+        "misdirected_request" => MISDIRECTED_REQUEST,
+        "method_not_allowed" => METHOD_NOT_ALLOWED,
+        "insufficient_storage" => INSUFFICIENT_STORAGE,
+        "precondition_failed" => PRECONDITION_FAILED,
+        "bad_gateway" => BAD_GATEWAY,
+        "gateway_timeout" => GATEWAY_TIMEOUT,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

@@ -100,6 +100,14 @@
 //! post-quantum form, and [`KEY_SUITE`] is recorded in the file so a later
 //! suite can sit beside it.
 //!
+//! # Large backup parts
+//!
+//! [`ArchiveWriter`] and [`ArchiveReader`] stream other backup parts, such
+//! as the pod data archive, through `age` to and from the same
+//! [`PqRecipient`] list, without holding them in memory. The reader counts
+//! header stanzas before `age` parses them, under the same
+//! [`MAX_BACKUP_RECIPIENTS`] bound as [`import_encrypted`].
+//!
 //! # Secret hygiene
 //!
 //! [`NodeSigner`], [`StagedKey`] and [`PqIdentity`] implement neither `Clone`
@@ -127,10 +135,12 @@
 //! # }
 //! ```
 
+mod archive;
 mod backup;
 mod keystore;
 mod signer;
 
+pub use archive::{ArchiveReader, ArchiveWriter};
 pub use backup::{
     import_encrypted, ExportError, ImportError, ParseIdentityError, ParseRecipientError,
     PqIdentity, PqRecipient, StagedKey, MAX_BACKUP_CIPHERTEXT_LEN, MAX_BACKUP_RECIPIENTS,

@@ -16,11 +16,29 @@ use crate::error::OpenError;
 
 /// The database schema version this crate reads and writes.
 ///
-/// It is stored in the `meta` table. Opening a database with any other
-/// version fails with [`OpenError::UnsupportedSchema`] and changes nothing;
-/// so does one whose `audit_encoding_version` is not
-/// [`AUDIT_ENCODING_VERSION`] ([`OpenError::UnsupportedAuditEncoding`]).
-pub const DB_SCHEMA_VERSION: u32 = 1;
+/// It is stored in the `meta` table. Version 1 is the Step 1 schema;
+/// version 2 adds the `invitation` and `member` tables.
+///
+/// [`Store::open`](crate::Store::open) migrates a version 1 file to this
+/// version in one immediate transaction, which also appends a
+/// `store.migrated` audit record; a failure anywhere in it leaves the file
+/// at version 1. [`Store::open_read_only`](crate::Store::open_read_only)
+/// reads a version 1 file as it is, without migrating it. Opening a
+/// database with any other version fails with
+/// [`OpenError::UnsupportedSchema`] and changes nothing; so does one whose
+/// `audit_encoding_version` is not [`AUDIT_ENCODING_VERSION`]
+/// ([`OpenError::UnsupportedAuditEncoding`]).
+pub const DB_SCHEMA_VERSION: u32 = 2;
+
+/// The schema version a new file is created at before the migrations run,
+/// and the one its genesis record names.
+///
+/// A fresh file gets the version 1 schema and genesis record, then every
+/// migration up to [`DB_SCHEMA_VERSION`], in the one transaction that
+/// creates it, so a new file and a migrated Step 1 file hold the same
+/// schema. A fresh file gets no `store.migrated` record: nothing existed to
+/// migrate.
+pub(crate) const BASE_SCHEMA_VERSION: u32 = 1;
 
 /// The SQLite `application_id` header value stamped on every Stratum store:
 /// the ASCII bytes `STRT`.
@@ -37,6 +55,7 @@ pub(crate) const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// reporting the database as busy.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The version 1 (Step 1) schema.
 const SCHEMA: &str = "
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
@@ -104,16 +123,65 @@ CREATE TABLE audit (
 ) STRICT;
 ";
 
+/// The migration from version 1 to version 2: invitations and members.
+///
+/// An invitation's stored state is `issued`, `redeemed` or `revoked`;
+/// `expired` is derived from `expires_at` when it is read. A member row is
+/// keyed by the member's DID, so an identity holds at most one membership,
+/// and its `operation_id` is the provisioning operation the redemption
+/// recorded.
+const MIGRATION_V2: &str = "
+CREATE TABLE invitation (
+    id          BLOB PRIMARY KEY CHECK (length(id) = 16),
+    subject     TEXT NOT NULL,
+    issuer      TEXT NOT NULL,
+    state       TEXT NOT NULL CHECK (state IN ('issued', 'redeemed', 'revoked')),
+    issued_at   INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    closed_at   INTEGER
+) STRICT;
+
+CREATE TABLE member (
+    did            TEXT PRIMARY KEY,
+    state          TEXT NOT NULL
+                   CHECK (state IN ('reserved', 'provisioned', 'active', 'cancelled')),
+    invitation     BLOB NOT NULL UNIQUE REFERENCES invitation (id),
+    operation_id   TEXT NOT NULL UNIQUE,
+    pod_url        TEXT NOT NULL,
+    reserved_at    INTEGER NOT NULL,
+    provisioned_at INTEGER,
+    activated_at   INTEGER,
+    cancelled_at   INTEGER,
+    last_error     TEXT
+) STRICT;
+";
+
 /// What an existing file holds.
-enum Probe {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Probe {
     /// No schema objects, application ID or user version: a new or empty
     /// file.
     Fresh,
+    /// A Stratum store at version 1, which [`initialise`] migrates and a
+    /// read-only handle reads as it is.
+    Step1,
     /// A Stratum store at the supported version.
     Current,
 }
 
-/// Opens or creates a store for reading and writing.
+impl Probe {
+    /// The schema version of a store file; `None` for a fresh one.
+    pub(crate) fn version(self) -> Option<u32> {
+        match self {
+            Self::Fresh => None,
+            Self::Step1 => Some(1),
+            Self::Current => Some(DB_SCHEMA_VERSION),
+        }
+    }
+}
+
+/// Opens or creates a store for reading and writing, migrating a version 1
+/// file.
 pub(crate) fn open_read_write(path: &Path) -> Result<Connection, OpenError> {
     let path = prepare_file(path, IfMissing::Create)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -133,8 +201,9 @@ pub(crate) fn open_read_write(path: &Path) -> Result<Connection, OpenError> {
     initialise(conn)
 }
 
-/// Opens an existing store read-only, for example a snapshot.
-pub(crate) fn open_read_only(path: &Path) -> Result<Connection, OpenError> {
+/// Opens an existing store read-only, for example a snapshot, and returns
+/// its schema version. A version 1 file is read as it is.
+pub(crate) fn open_read_only(path: &Path) -> Result<(Connection, u32), OpenError> {
     let path = prepare_file(path, IfMissing::LeaveToSqlite)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -144,9 +213,9 @@ pub(crate) fn open_read_only(path: &Path) -> Result<Connection, OpenError> {
         .map_err(DatabaseError::from)?;
     conn.pragma_update(None, "query_only", true)
         .map_err(DatabaseError::from)?;
-    match probe_consistently(&conn)? {
-        Probe::Current => Ok(conn),
-        Probe::Fresh => Err(OpenError::NotStratumDatabase),
+    match probe_consistently(&conn)?.version() {
+        Some(version) => Ok((conn, version)),
+        None => Err(OpenError::NotStratumDatabase),
     }
 }
 
@@ -277,37 +346,82 @@ fn probe_consistently(conn: &Connection) -> Result<Probe, OpenError> {
     Ok(probe)
 }
 
-/// Creates the schema and genesis record if the file is fresh. Runs in an
-/// immediate transaction and probes again inside it, so two processes
-/// opening one fresh file create the schema exactly once.
+/// Creates the schema and genesis record if the file is fresh, and
+/// migrates a version 1 file. Runs in an immediate transaction and probes
+/// again inside it, so two processes opening one file create or migrate the
+/// schema exactly once; a failure at any step rolls all of it back.
 fn initialise(mut conn: Connection) -> Result<Connection, OpenError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(DatabaseError::from)?;
-    if let Probe::Fresh = probe(&tx)? {
-        tx.execute_batch(SCHEMA).map_err(DatabaseError::from)?;
-        tx.pragma_update(None, "application_id", APPLICATION_ID)
+    match probe(&tx)? {
+        Probe::Fresh => {
+            tx.execute_batch(SCHEMA).map_err(DatabaseError::from)?;
+            tx.pragma_update(None, "application_id", APPLICATION_ID)
+                .map_err(DatabaseError::from)?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1), ('audit_encoding_version', ?2)",
+                params![BASE_SCHEMA_VERSION, AUDIT_ENCODING_VERSION],
+            )
             .map_err(DatabaseError::from)?;
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1), ('audit_encoding_version', ?2)",
-            params![DB_SCHEMA_VERSION, AUDIT_ENCODING_VERSION],
-        )
-        .map_err(DatabaseError::from)?;
-        tx.execute(
-            "INSERT INTO config_state (id, active_revision) VALUES (1, NULL)",
-            [],
-        )
-        .map_err(DatabaseError::from)?;
-        audit::append(
-            &tx,
-            UnixTime::from_secs(0),
-            Actor::System,
-            action::GENESIS,
-            &AuditDetail::from([("schema_version".to_owned(), DB_SCHEMA_VERSION.to_string())]),
-        )?;
+            tx.execute(
+                "INSERT INTO config_state (id, active_revision) VALUES (1, NULL)",
+                [],
+            )
+            .map_err(DatabaseError::from)?;
+            audit::append(
+                &tx,
+                UnixTime::from_secs(0),
+                Actor::System,
+                action::GENESIS,
+                &AuditDetail::from([(
+                    "schema_version".to_owned(),
+                    BASE_SCHEMA_VERSION.to_string(),
+                )]),
+            )?;
+            migrate_v1_to_v2(&tx)?;
+        }
+        Probe::Step1 => {
+            migrate_v1_to_v2(&tx)?;
+            audit::append(
+                &tx,
+                migration_time(&tx)?,
+                Actor::System,
+                action::STORE_MIGRATED,
+                &AuditDetail::from([
+                    ("from".to_owned(), BASE_SCHEMA_VERSION.to_string()),
+                    ("to".to_owned(), DB_SCHEMA_VERSION.to_string()),
+                ]),
+            )?;
+        }
+        Probe::Current => {}
     }
     tx.commit().map_err(DatabaseError::from)?;
     Ok(conn)
+}
+
+/// Runs the version 2 migration inside the caller's transaction.
+fn migrate_v1_to_v2(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(MIGRATION_V2)
+        .map_err(DatabaseError::from)?;
+    let changed = conn
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'schema_version' AND value = 1",
+            params![DB_SCHEMA_VERSION],
+        )
+        .map_err(DatabaseError::from)?;
+    if changed != 1 {
+        return Err(DatabaseError::corrupt("schema version").into());
+    }
+    Ok(())
+}
+
+/// The time stamped on the migration record: the store has no clock, so it
+/// is the latest time already in the audit chain, which keeps the chain's
+/// times non-decreasing.
+fn migration_time(conn: &Connection) -> Result<UnixTime, OpenError> {
+    let latest = audit::latest_time(conn)?;
+    Ok(latest.unwrap_or(UnixTime::from_secs(0)))
 }
 
 /// Classifies the file without writing to it.
@@ -315,7 +429,7 @@ fn initialise(mut conn: Connection) -> Result<Connection, OpenError> {
 /// A file is fresh only when it is truly empty: no schema object of any
 /// kind, and a zero `application_id` and `user_version`. Anything else
 /// without the `meta` table belongs to someone else. A file with `meta` must
-/// carry [`APPLICATION_ID`], [`DB_SCHEMA_VERSION`] and
+/// carry [`APPLICATION_ID`], [`DB_SCHEMA_VERSION`] or version 1, and
 /// [`AUDIT_ENCODING_VERSION`].
 fn probe(conn: &Connection) -> Result<Probe, OpenError> {
     let application_id: i32 = conn
@@ -347,12 +461,16 @@ fn probe(conn: &Connection) -> Result<Probe, OpenError> {
     let Some(version) = meta_value(conn, "schema_version")? else {
         return Err(OpenError::NotStratumDatabase);
     };
-    if version != i64::from(DB_SCHEMA_VERSION) {
+    let probe = if version == i64::from(DB_SCHEMA_VERSION) {
+        Probe::Current
+    } else if version == i64::from(BASE_SCHEMA_VERSION) {
+        Probe::Step1
+    } else {
         return Err(OpenError::UnsupportedSchema {
             found: version,
             supported: DB_SCHEMA_VERSION,
         });
-    }
+    };
     let encoding = meta_value(conn, "audit_encoding_version")?;
     if encoding != Some(i64::from(AUDIT_ENCODING_VERSION)) {
         return Err(OpenError::UnsupportedAuditEncoding {
@@ -360,7 +478,7 @@ fn probe(conn: &Connection) -> Result<Probe, OpenError> {
             supported: AUDIT_ENCODING_VERSION,
         });
     }
-    Ok(Probe::Current)
+    Ok(probe)
 }
 
 fn meta_value(conn: &Connection, key: &str) -> Result<Option<i64>, OpenError> {

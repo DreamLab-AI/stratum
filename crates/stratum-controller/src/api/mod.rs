@@ -15,10 +15,19 @@ mod admin;
 mod bootstrap;
 mod context;
 mod error;
+mod gate;
+mod members;
 mod policy;
 mod public;
 mod setup;
+mod tenant;
 mod wire;
+
+pub use members::{
+    INVITATION_REFUSED_ACTION, INVITATION_REVOKE_REFUSED_ACTION, MAX_INVITATION_TTL_SECS,
+    MIN_INVITATION_TTL_SECS,
+};
+pub use tenant::{ADMISSION_OPERATION_PREFIX, TENANT_MAX_BODY};
 
 pub use policy::{BOOTSTRAP_TOKEN_HEADER, CONTENT_SECURITY_POLICY};
 
@@ -77,6 +86,22 @@ handler!(config, admin::config);
 handler!(apply, admin::apply);
 handler!(checkpoint, admin::checkpoint);
 handler!(backup, admin::backup);
+handler!(issue_invitation, members::issue);
+handler!(list_invitations, members::list_invitations);
+handler!(revoke_invitation, members::revoke);
+handler!(list_members, members::list_members);
+handler!(repair_member, members::repair);
+handler!(cancel_member, members::cancel);
+
+/// The tenant socket's router (`tenant.sock`).
+pub(crate) fn tenant_router(app: App) -> Router {
+    tenant::router(app)
+}
+
+/// The gate socket's router (`gate.sock`).
+pub(crate) fn gate_router(app: App) -> Router {
+    gate::router(app)
+}
 
 /// Builds the router with the request policy as the outermost layer, so
 /// every response, refusals and unknown routes included, carries the
@@ -96,6 +121,17 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/v1/config/apply", post(apply))
         .route("/api/v1/audit/checkpoint", get(checkpoint))
         .route("/api/v1/backup", post(backup))
+        .route(
+            "/api/v1/invitations",
+            post(issue_invitation).get(list_invitations),
+        )
+        .route(
+            "/api/v1/invitations/{invitation}/revoke",
+            post(revoke_invitation),
+        )
+        .route("/api/v1/members", get(list_members))
+        .route("/api/v1/members/{pk}/repair", post(repair_member))
+        .route("/api/v1/members/{pk}/cancel", post(cancel_member))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(

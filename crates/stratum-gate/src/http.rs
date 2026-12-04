@@ -1,0 +1,874 @@
+//! A strict HTTP/1.1 reader and writer, used on the listener (where every
+//! byte is hostile) and towards the pod server and the controller sockets.
+//!
+//! The request side implements the contract's "Gate request grammar": one
+//! request line in origin form ending `HTTP/1.1`, CRLF line endings only, no
+//! folded or malformed fields, single `Host`, `Authorization`,
+//! `Content-Length`, `Content-Type` and `Origin`, no `Transfer-Encoding`,
+//! `Upgrade` or `Expect`, a `Connection` field naming only `keep-alive` or
+//! `close`, and a head of at most [`MAX_HEAD_BYTES`]. Anything else is a
+//! [`GrammarError`], which the gate answers with 400 before any other
+//! decision.
+//!
+//! No general HTTP library is used here on purpose: a library normalises
+//! exactly the things the grammar must refuse (duplicate fields, folded
+//! lines, alternative framings), and the gate never relays the bytes it
+//! read, so it needs a parser whose result is the whole of what it acts on.
+
+use std::io;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
+
+/// Largest request head the gate reads, request line included: 16 KiB.
+pub const MAX_HEAD_BYTES: usize = 16 * 1024;
+
+/// Largest response head accepted from the pod server or the controller.
+pub(crate) const MAX_UPSTREAM_HEAD_BYTES: usize = 64 * 1024;
+
+/// Longest chunk-size or trailer line accepted from upstream.
+const MAX_CHUNK_LINE: usize = 1024;
+
+/// Most bytes read and discarded while closing a connection.
+const MAX_LINGER_BYTES: usize = 1024 * 1024;
+
+/// Size of one read from a socket.
+const READ_CHUNK: usize = 16 * 1024;
+
+/// Why a request head broke the grammar. The text is fixed, never taken from
+/// the request, so it is safe to return and to log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum GrammarError {
+    #[error("request head is larger than 16 KiB")]
+    HeadTooLarge,
+    #[error("line endings must be CRLF")]
+    BareLineFeed,
+    #[error("malformed request line")]
+    RequestLine,
+    #[error("only HTTP/1.1 is served")]
+    Version,
+    #[error("request target must be in origin form")]
+    TargetForm,
+    #[error("malformed header field")]
+    HeaderField,
+    #[error("folded header lines are not accepted")]
+    Folded,
+    #[error("duplicate header field")]
+    Duplicate,
+    #[error("transfer-encoding is not accepted")]
+    TransferEncoding,
+    #[error("connection may name only keep-alive or close")]
+    Connection,
+    #[error("upgrade and expect are not accepted")]
+    UpgradeOrExpect,
+    #[error("host is required")]
+    MissingHost,
+    #[error("malformed content-length")]
+    ContentLength,
+    #[error("put requires content-length")]
+    PutWithoutLength,
+    #[error("this method takes no body")]
+    UnexpectedBody,
+    #[error("query string holds a character that is not accepted")]
+    Query,
+}
+
+/// A parsed request head. Field names are kept lowercased; values are
+/// trimmed of surrounding whitespace and hold only visible ASCII, space and
+/// tab.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestHead {
+    pub(crate) method: String,
+    /// The request target exactly as received, path and query.
+    pub(crate) target: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) content_length: Option<u64>,
+    /// The caller asked for the connection to close after this response.
+    pub(crate) close: bool,
+}
+
+impl RequestHead {
+    /// The first value of field `name` (lowercase).
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Every value of field `name` (lowercase), in the order received.
+    pub(crate) fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers
+            .iter()
+            .filter(move |(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The path part of the target.
+    pub(crate) fn path(&self) -> &str {
+        self.target
+            .split_once('?')
+            .map_or(self.target.as_str(), |(p, _)| p)
+    }
+
+    /// The query part of the target, without its `?`, if a `?` is present.
+    pub(crate) fn query(&self) -> Option<&str> {
+        self.target.split_once('?').map(|(_, q)| q)
+    }
+}
+
+/// `tchar` from RFC 9110: the characters of a method or field name.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn is_token(s: &[u8]) -> bool {
+    !s.is_empty() && s.iter().copied().all(is_tchar)
+}
+
+/// Field names that must appear at most once.
+const SINGLE_FIELDS: [&str; 5] = [
+    "host",
+    "authorization",
+    "content-length",
+    "content-type",
+    "origin",
+];
+
+/// Parses a `Content-Length` value: decimal digits only, at most 19.
+pub(crate) fn parse_content_length(value: &str) -> Option<u64> {
+    if value.is_empty() || value.len() > 19 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// Splits one `name: value` field line. Returns the name as written and the
+/// value trimmed of optional whitespace.
+fn split_field(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let colon = line.iter().position(|&b| b == b':')?;
+    let (name, rest) = line.split_at(colon);
+    if !is_token(name) {
+        return None;
+    }
+    let value = &rest[1..];
+    let start = value
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(value.len());
+    let end = value
+        .iter()
+        .rposition(|&b| b != b' ' && b != b'\t')
+        .map_or(start, |i| i + 1);
+    Some((name, &value[start..end]))
+}
+
+/// Parses a request head (the bytes before the blank line that ends it,
+/// without that blank line) under the gate grammar.
+pub(crate) fn parse_request_head(head: &[u8]) -> Result<RequestHead, GrammarError> {
+    if head.len() > MAX_HEAD_BYTES {
+        return Err(GrammarError::HeadTooLarge);
+    }
+    let lines = split_crlf(head).ok_or(GrammarError::BareLineFeed)?;
+    let (request_line, fields) = lines.split_first().ok_or(GrammarError::RequestLine)?;
+    let (method, target) = parse_request_line(request_line)?;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for &line in fields {
+        if line.first().is_some_and(|&b| b == b' ' || b == b'\t') {
+            return Err(GrammarError::Folded);
+        }
+        let (name, value) = split_field(line).ok_or(GrammarError::HeaderField)?;
+        if !value
+            .iter()
+            .all(|&b| b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b))
+        {
+            return Err(GrammarError::HeaderField);
+        }
+        // Both are ASCII by the checks above.
+        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+        let value = String::from_utf8_lossy(value).into_owned();
+        headers.push((name, value));
+    }
+    let head = RequestHead {
+        method,
+        target,
+        headers,
+        content_length: None,
+        close: false,
+    };
+    check_fields(head)
+}
+
+/// Splits a head (without its final blank line) into lines at each CRLF.
+/// `None` when a CR or LF appears anywhere but in a CRLF pair.
+fn split_crlf(head: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut lines = Vec::new();
+    let mut rest = head;
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        lines.push(&rest[..pos]);
+        rest = &rest[pos + 2..];
+    }
+    lines.push(rest);
+    lines
+        .iter()
+        .all(|line| !line.contains(&b'\r') && !line.contains(&b'\n'))
+        .then_some(lines)
+}
+
+fn parse_request_line(line: &[u8]) -> Result<(String, String), GrammarError> {
+    let mut parts = line.split(|&b| b == b' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(GrammarError::RequestLine);
+    };
+    if !is_token(method) || method.len() > 16 {
+        return Err(GrammarError::RequestLine);
+    }
+    if version != b"HTTP/1.1" {
+        return Err(GrammarError::Version);
+    }
+    if target.is_empty() || !target.iter().all(|b| (0x21..=0x7e).contains(b)) {
+        return Err(GrammarError::RequestLine);
+    }
+    // Origin form only: absolute form, authority form and `*` are refused.
+    if target[0] != b'/' {
+        return Err(GrammarError::TargetForm);
+    }
+    Ok((
+        String::from_utf8_lossy(method).into_owned(),
+        String::from_utf8_lossy(target).into_owned(),
+    ))
+}
+
+/// The field rules of the grammar, applied once every field is read.
+fn check_fields(mut head: RequestHead) -> Result<RequestHead, GrammarError> {
+    for single in SINGLE_FIELDS {
+        if head.all(single).count() > 1 {
+            return Err(GrammarError::Duplicate);
+        }
+    }
+    if head.get("transfer-encoding").is_some() {
+        return Err(GrammarError::TransferEncoding);
+    }
+    if head.get("upgrade").is_some() || head.get("expect").is_some() {
+        return Err(GrammarError::UpgradeOrExpect);
+    }
+    let mut close = false;
+    for value in head.all("connection") {
+        for token in value.split(',') {
+            let token = token.trim_matches([' ', '\t']);
+            if token.eq_ignore_ascii_case("close") {
+                close = true;
+            } else if !token.eq_ignore_ascii_case("keep-alive") {
+                return Err(GrammarError::Connection);
+            }
+        }
+    }
+    if head.get("host").is_none() {
+        return Err(GrammarError::MissingHost);
+    }
+    let content_length = match head.get("content-length") {
+        Some(value) => Some(parse_content_length(value).ok_or(GrammarError::ContentLength)?),
+        None => None,
+    };
+    match head.method.as_str() {
+        "PUT" if content_length.is_none() => return Err(GrammarError::PutWithoutLength),
+        "GET" | "HEAD" | "DELETE" if content_length.is_some_and(|n| n > 0) => {
+            return Err(GrammarError::UnexpectedBody)
+        }
+        _ => {}
+    }
+    if head
+        .query()
+        .is_some_and(|q| !stratum_node_core::is_valid_pod_query(q))
+    {
+        return Err(GrammarError::Query);
+    }
+    head.content_length = content_length;
+    head.close = close;
+    Ok(head)
+}
+
+/// Why reading a head failed.
+#[derive(Debug)]
+pub(crate) enum HeadError {
+    /// The peer closed before sending anything.
+    Closed,
+    /// The head broke the grammar (too large or a bare line feed seen while
+    /// reading).
+    Grammar(GrammarError),
+    /// The deadline passed.
+    TimedOut,
+    /// The peer closed mid-head, or the socket failed.
+    Io,
+}
+
+/// A connection with its read buffer: bytes read past the end of one message
+/// stay here for the next read.
+#[derive(Debug)]
+pub(crate) struct Conn<S> {
+    pub(crate) stream: S,
+    buf: Vec<u8>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
+    pub(crate) fn new(stream: S) -> Self {
+        Self {
+            stream,
+            buf: Vec::new(),
+        }
+    }
+
+    async fn fill(&mut self) -> io::Result<usize> {
+        let mut chunk = vec![0u8; READ_CHUNK];
+        let n = self.stream.read(&mut chunk).await?;
+        self.buf.extend_from_slice(&chunk[..n]);
+        Ok(n)
+    }
+
+    async fn fill_by(&mut self, deadline: Instant) -> Result<usize, HeadError> {
+        match tokio::time::timeout_at(deadline, self.fill()).await {
+            Ok(Ok(n)) => Ok(n),
+            Ok(Err(_)) => Err(HeadError::Io),
+            Err(_) => Err(HeadError::TimedOut),
+        }
+    }
+
+    async fn fill_within(&mut self, stall: Duration) -> io::Result<usize> {
+        match tokio::time::timeout(stall, self.fill()).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "read stalled")),
+        }
+    }
+
+    /// Reads one head, up to and excluding its terminating blank line, which
+    /// is consumed. `strict` refuses a bare line feed as soon as it is seen
+    /// (the listener); upstream heads are read with the same framing rule.
+    pub(crate) async fn read_head(
+        &mut self,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, HeadError> {
+        let mut scanned = 0usize;
+        loop {
+            if let Some(end) = find_head_end(&self.buf, &mut scanned)? {
+                let head = self.buf[..end].to_vec();
+                self.buf.drain(..end + 4);
+                return Ok(head);
+            }
+            if self.buf.len() > limit + 4 {
+                return Err(HeadError::Grammar(GrammarError::HeadTooLarge));
+            }
+            let was_empty = self.buf.is_empty();
+            if self.fill_by(deadline).await? == 0 {
+                return Err(if was_empty {
+                    HeadError::Closed
+                } else {
+                    HeadError::Io
+                });
+            }
+        }
+    }
+
+    /// Reads exactly `n` body bytes; each read must make progress within
+    /// `stall`.
+    pub(crate) async fn read_body(&mut self, n: usize, stall: Duration) -> io::Result<Vec<u8>> {
+        while self.buf.len() < n {
+            if self.fill_within(stall).await? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "body cut short",
+                ));
+            }
+        }
+        let rest = self.buf.split_off(n);
+        Ok(std::mem::replace(&mut self.buf, rest))
+    }
+
+    /// Returns up to `max` buffered or newly read bytes; an empty vector at
+    /// end of stream.
+    pub(crate) async fn read_some(&mut self, max: usize, stall: Duration) -> io::Result<Vec<u8>> {
+        if self.buf.is_empty() && self.fill_within(stall).await? == 0 {
+            return Ok(Vec::new());
+        }
+        let take = self.buf.len().min(max);
+        let rest = self.buf.split_off(take);
+        Ok(std::mem::replace(&mut self.buf, rest))
+    }
+
+    /// Reads one CRLF-terminated line (chunked framing), without the CRLF.
+    async fn read_line(&mut self, stall: Duration) -> io::Result<Vec<u8>> {
+        loop {
+            if let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") {
+                let line = self.buf[..pos].to_vec();
+                self.buf.drain(..pos + 2);
+                return Ok(line);
+            }
+            if self.buf.len() > MAX_CHUNK_LINE {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+            }
+            if self.fill_within(stall).await? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "line cut short",
+                ));
+            }
+        }
+    }
+
+    /// Reads the next chunk of a chunked body: `Some(data)` or `None` after
+    /// the last chunk and its trailers.
+    pub(crate) async fn read_chunk(&mut self, stall: Duration) -> io::Result<Option<Vec<u8>>> {
+        let line = self.read_line(stall).await?;
+        let size_text = line.split(|&b| b == b';').next().unwrap_or_default();
+        let size_text = std::str::from_utf8(size_text)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size"))?
+            .trim_matches([' ', '\t']);
+        if size_text.is_empty() || size_text.len() > 15 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk size"));
+        }
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size"))?;
+        if size == 0 {
+            // Trailers are read and dropped.
+            while !self.read_line(stall).await?.is_empty() {}
+            return Ok(None);
+        }
+        let data = self.read_body(size, stall).await?;
+        if !self.read_line(stall).await?.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk end"));
+        }
+        Ok(Some(data))
+    }
+
+    /// Writes every byte of `data`.
+    pub(crate) async fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.stream.write_all(data).await
+    }
+
+    /// Flushes and shuts down the write side, then reads and discards what
+    /// the peer still sends, for at most `linger` and [`MAX_LINGER_BYTES`].
+    /// Closing a socket with unread input makes the kernel send a reset,
+    /// which can destroy a response the peer has not read yet (for example
+    /// a 413 or 400 sent before the body it refers to was read).
+    pub(crate) async fn shutdown(&mut self, linger: Duration) {
+        let _ = self.stream.flush().await;
+        let _ = self.stream.shutdown().await;
+        let drain = async {
+            let mut chunk = vec![0u8; READ_CHUNK];
+            let mut total = 0usize;
+            while total < MAX_LINGER_BYTES {
+                match self.stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => total += n,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(linger, drain).await;
+    }
+}
+
+/// Finds the end of a head (the index of `\r\n\r\n`), refusing a line feed
+/// not preceded by a carriage return, or a carriage return not followed by a
+/// line feed, as soon as it is seen. `scanned` carries progress between
+/// calls.
+fn find_head_end(buf: &[u8], scanned: &mut usize) -> Result<Option<usize>, HeadError> {
+    let mut i = *scanned;
+    while i < buf.len() {
+        match buf[i] {
+            b'\n' if i == 0 || buf[i - 1] != b'\r' => {
+                return Err(HeadError::Grammar(GrammarError::BareLineFeed));
+            }
+            b'\r' if i + 1 < buf.len() && buf[i + 1] != b'\n' => {
+                return Err(HeadError::Grammar(GrammarError::BareLineFeed));
+            }
+            b'\r' if i + 1 == buf.len() => break,
+            _ => {}
+        }
+        if i >= 3 && &buf[i - 3..=i] == b"\r\n\r\n" {
+            *scanned = i + 1;
+            return Ok(Some(i - 3));
+        }
+        i += 1;
+    }
+    *scanned = i;
+    Ok(None)
+}
+
+/// A response head received from the pod server or the controller.
+#[derive(Debug, Clone)]
+pub(crate) struct ResponseHead {
+    pub(crate) status: u16,
+    /// Field names as written by the sender, with their values.
+    pub(crate) headers: Vec<(String, Vec<u8>)>,
+}
+
+impl ResponseHead {
+    fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
+        self.headers
+            .iter()
+            .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_slice())
+    }
+}
+
+/// Whether a connection stays open after the current response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionEnd {
+    KeepAlive,
+    Close,
+}
+
+/// How an upstream response body is delimited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Framing {
+    /// No body (`HEAD`, 1xx, 204, 304).
+    Empty,
+    /// Exactly this many bytes.
+    Length(u64),
+    /// Chunked transfer coding.
+    Chunked,
+    /// Until the sender closes the connection.
+    Close,
+}
+
+/// Parses a response head from upstream. Upstream is more trusted than a
+/// caller, but its head is still parsed strictly enough that its framing
+/// cannot be read two ways.
+pub(crate) fn parse_response_head(head: &[u8]) -> Option<ResponseHead> {
+    let lines = split_crlf(head)?;
+    let (status_line, fields) = lines.split_first()?;
+    let rest = status_line
+        .strip_prefix(b"HTTP/1.1 ")
+        .or_else(|| status_line.strip_prefix(b"HTTP/1.0 "))?;
+    let code = rest.get(..3)?;
+    if !code.iter().all(u8::is_ascii_digit) || rest.get(3).is_some_and(|&b| b != b' ') {
+        return None;
+    }
+    let status: u16 = std::str::from_utf8(code).ok()?.parse().ok()?;
+    if !(100..=599).contains(&status) {
+        return None;
+    }
+    let mut headers = Vec::new();
+    for &line in fields {
+        if line.first().is_some_and(|&b| b == b' ' || b == b'\t') {
+            return None;
+        }
+        let (name, value) = split_field(line)?;
+        if value.iter().any(|&b| b < 0x20 && b != b'\t' || b == 0x7f) {
+            return None;
+        }
+        headers.push((String::from_utf8_lossy(name).into_owned(), value.to_vec()));
+    }
+    Some(ResponseHead { status, headers })
+}
+
+/// Decides how the body of `head` is framed, for a request with method
+/// `method`. `None` when the framing is ambiguous or unsupported.
+pub(crate) fn response_framing(head: &ResponseHead, method: &str) -> Option<Framing> {
+    let lengths: Vec<&[u8]> = head.values("content-length").collect();
+    let codings: Vec<&[u8]> = head.values("transfer-encoding").collect();
+    if !codings.is_empty() && !lengths.is_empty() {
+        return None;
+    }
+    if lengths.len() > 1 {
+        return None;
+    }
+    let length = match lengths.first() {
+        Some(value) => Some(parse_content_length(std::str::from_utf8(value).ok()?)?),
+        None => None,
+    };
+    if method == "HEAD" || head.status < 200 || head.status == 204 || head.status == 304 {
+        return Some(Framing::Empty);
+    }
+    if !codings.is_empty() {
+        let [only] = codings.as_slice() else {
+            return None;
+        };
+        return only
+            .eq_ignore_ascii_case(b"chunked")
+            .then_some(Framing::Chunked);
+    }
+    Some(length.map_or(Framing::Close, Framing::Length))
+}
+
+/// Header fields never passed from an upstream response to the caller: the
+/// hop-by-hop and framing fields (the gate sets its own framing), cookies,
+/// and every CORS field.
+pub(crate) fn is_dropped_response_field(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "connection"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "set-cookie"
+            | "set-cookie2"
+    ) || lower.starts_with("proxy-")
+        || lower.starts_with("access-control-")
+}
+
+/// The reason phrase written for a status the gate sends.
+pub(crate) fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Content",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        507 => "Insufficient Storage",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<RequestHead, GrammarError> {
+        let head = text.strip_suffix("\r\n\r\n").expect("test heads end blank");
+        parse_request_head(head.as_bytes())
+    }
+
+    #[test]
+    fn accepts_a_plain_request() {
+        let head = parse("GET /pods/x/?a=1 HTTP/1.1\r\nHost: h\r\nAccept: */*\r\n\r\n")
+            .expect("valid head");
+        assert_eq!(head.method, "GET", "method");
+        assert_eq!(head.path(), "/pods/x/", "path");
+        assert_eq!(head.query(), Some("a=1"), "query");
+        assert_eq!(head.get("accept"), Some("*/*"), "accept");
+        assert!(!head.close, "keep-alive by default");
+    }
+
+    #[test]
+    fn grammar_refusals() {
+        let cases = [
+            (
+                "GET http://h/pods/ HTTP/1.1\r\nHost: h\r\n\r\n",
+                GrammarError::TargetForm,
+            ),
+            (
+                "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n",
+                GrammarError::TargetForm,
+            ),
+            (
+                "CONNECT h:443 HTTP/1.1\r\nHost: h\r\n\r\n",
+                GrammarError::TargetForm,
+            ),
+            ("GET / HTTP/1.0\r\nHost: h\r\n\r\n", GrammarError::Version),
+            (
+                "GET  / HTTP/1.1\r\nHost: h\r\n\r\n",
+                GrammarError::RequestLine,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: h\r\nHost: h\r\n\r\n",
+                GrammarError::Duplicate,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: h\r\nAuthorization: a\r\nauthorization: b\r\n\r\n",
+                GrammarError::Duplicate,
+            ),
+            (
+                "PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+                GrammarError::Duplicate,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: h\r\nContent-Type: a\r\nContent-Type: a\r\n\r\n",
+                GrammarError::Duplicate,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: h\r\nOrigin: a\r\nOrigin: a\r\n\r\n",
+                GrammarError::Duplicate,
+            ),
+            (
+                "PUT / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n",
+                GrammarError::TransferEncoding,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: h\r\nConnection: Authorization\r\n\r\n",
+                GrammarError::Connection,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n\r\n",
+                GrammarError::UpgradeOrExpect,
+            ),
+            (
+                "PUT / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
+                GrammarError::UpgradeOrExpect,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: h\r\n X: folded\r\n\r\n",
+                GrammarError::Folded,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost : h\r\n\r\n",
+                GrammarError::HeaderField,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: h\r\nX: a\x01b\r\n\r\n",
+                GrammarError::HeaderField,
+            ),
+            ("GET / HTTP/1.1\r\n\r\n", GrammarError::MissingHost),
+            (
+                "PUT / HTTP/1.1\r\nHost: h\r\n\r\n",
+                GrammarError::PutWithoutLength,
+            ),
+            (
+                "PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: +1\r\n\r\n",
+                GrammarError::ContentLength,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\n",
+                GrammarError::UnexpectedBody,
+            ),
+            (
+                "GET /?a=<b> HTTP/1.1\r\nHost: h\r\n\r\n",
+                GrammarError::Query,
+            ),
+            (
+                "GET / HTTP/1.1\nHost: h\r\n\r\n",
+                GrammarError::BareLineFeed,
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(parse(text).map(|_| ()), Err(expected), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn connection_close_and_keep_alive() {
+        let head = parse("GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Close\r\n\r\n")
+            .expect("valid");
+        assert!(head.close, "close token seen");
+    }
+
+    #[test]
+    fn head_end_refuses_bare_line_feeds_early() {
+        let mut scanned = 0;
+        assert!(
+            matches!(
+                find_head_end(b"GET / HTTP/1.1\nHo", &mut scanned),
+                Err(HeadError::Grammar(GrammarError::BareLineFeed))
+            ),
+            "bare LF"
+        );
+        let mut scanned = 0;
+        assert!(
+            matches!(
+                find_head_end(b"GET / HTTP/1.1\rX", &mut scanned),
+                Err(HeadError::Grammar(GrammarError::BareLineFeed))
+            ),
+            "bare CR"
+        );
+        let mut scanned = 0;
+        let buf = b"GET / HTTP/1.1\r\nHost: h\r\n\r\nrest";
+        assert_eq!(
+            find_head_end(buf, &mut scanned).ok().flatten(),
+            Some(23),
+            "end found at the blank line"
+        );
+    }
+
+    #[test]
+    fn response_framing_rules() {
+        let head = |text: &str| parse_response_head(text.as_bytes()).expect("valid response");
+        assert_eq!(
+            response_framing(&head("HTTP/1.1 200 OK\r\nContent-Length: 5"), "GET"),
+            Some(Framing::Length(5)),
+            "length"
+        );
+        assert_eq!(
+            response_framing(
+                &head("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked"),
+                "GET"
+            ),
+            Some(Framing::Chunked),
+            "chunked"
+        );
+        assert_eq!(
+            response_framing(
+                &head("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5"),
+                "GET"
+            ),
+            None,
+            "both is ambiguous"
+        );
+        assert_eq!(
+            response_framing(&head("HTTP/1.1 200 OK\r\nContent-Length: 5"), "HEAD"),
+            Some(Framing::Empty),
+            "head has no body"
+        );
+        assert_eq!(
+            response_framing(&head("HTTP/1.1 204 No Content"), "DELETE"),
+            Some(Framing::Empty),
+            "204"
+        );
+        assert_eq!(
+            response_framing(&head("HTTP/1.1 200 OK"), "GET"),
+            Some(Framing::Close),
+            "close-delimited"
+        );
+        assert!(parse_response_head(b"HTTP/2 200 OK").is_none(), "version");
+    }
+
+    #[test]
+    fn dropped_response_fields() {
+        for name in [
+            "Set-Cookie",
+            "access-control-allow-origin",
+            "Access-Control-Expose-Headers",
+            "Connection",
+            "Transfer-Encoding",
+            "Proxy-Authenticate",
+            "Keep-Alive",
+        ] {
+            assert!(is_dropped_response_field(name), "{name} dropped");
+        }
+        for name in [
+            "Content-Type",
+            "ETag",
+            "WWW-Authenticate",
+            "Link",
+            "Location",
+        ] {
+            assert!(!is_dropped_response_field(name), "{name} kept");
+        }
+    }
+}

@@ -58,6 +58,13 @@ const AGE_IDENTITY_PREFIX: &str = "AGE-SECRET-KEY-";
 #[derive(Clone, PartialEq, Eq)]
 pub struct PqRecipient(age::pq::Recipient);
 
+impl PqRecipient {
+    /// The `age` recipient, for encryption inside this crate.
+    pub(crate) fn inner(&self) -> &age::pq::Recipient {
+        &self.0
+    }
+}
+
 impl FromStr for PqRecipient {
     type Err = ParseRecipientError;
 
@@ -104,6 +111,11 @@ impl fmt::Debug for PqRecipient {
 pub struct PqIdentity(age::pq::Identity);
 
 impl PqIdentity {
+    /// The `age` identity, for decryption inside this crate.
+    pub(crate) fn inner(&self) -> &age::pq::Identity {
+        &self.0
+    }
+
     /// Returns the recipient that encrypts to this identity.
     pub fn recipient(&self) -> PqRecipient {
         PqRecipient(self.0.to_public())

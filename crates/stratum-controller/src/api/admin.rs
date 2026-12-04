@@ -1,6 +1,7 @@
 //! Administrator routes: config read and apply, audit checkpoint, backup.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -155,7 +156,7 @@ pub(super) fn checkpoint(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<R
     ))
 }
 
-/// `POST /api/v1/backup` (E1.15).
+/// `POST /api/v1/backup` (E1.15, E2.22, E2.23).
 ///
 /// Order: signature, administrator, stored response by event ID, `node`,
 /// then the recipient check. With no recipient the refusal is recorded as
@@ -173,6 +174,15 @@ pub(super) fn checkpoint(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<R
 /// unrecorded backup directory, and a retry builds another. This is the
 /// store's A6 integration limit (external effects are not atomic with the
 /// replay record) as seen from this handler.
+///
+/// On a node with pods the build is quiesced first (E2.22): one backup at a
+/// time (a second gets 409), the writer lock is taken (a provisioning call
+/// in flight finishes first; the reconciler, repair and cancel wait), pod
+/// writes are paused in the directory, and the backup waits for the gate
+/// that was paused to report itself drained and untainted. Any failure
+/// there is 503 `gate_unavailable` and writes nothing. Writes are resumed on
+/// every path, by a guard. The core lock is held only for the snapshot and
+/// the record, so the directory keeps answering the gate meanwhile.
 pub(super) fn backup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let mut core = app.core();
     let Core { store, runtime } = &mut *core;
@@ -204,26 +214,73 @@ pub(super) fn backup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ApiError::internal(&e))?;
     let backup_dir = config.backup_dir().to_path_buf();
-    let created = backup::create(
-        store,
-        &app.signer,
-        &backup_dir,
-        &recipients,
-        now,
-        app.backup_fault,
-    )
-    .map_err(|e| ApiError::internal(&e))?;
+    let Some(pods) = app.pods.as_ref() else {
+        let snapshot = |dest: &Path| store.snapshot_into(dest);
+        let sources = backup::Sources {
+            snapshot: &snapshot,
+            signer: &app.signer,
+            pod_data_dir: None,
+        };
+        let created = backup::create(&sources, &backup_dir, &recipients, now, app.backup_fault)
+            .map_err(|e| ApiError::internal(&e))?;
+        return record_backup(store, &mutation, &created);
+    };
+    drop(core);
+
+    let _running = BackupRunning::claim(&pods.backup_running)
+        .ok_or_else(|| ApiError::conflict("a backup is already running"))?;
+    let _writer = pods.writer.blocking_lock();
+    let before = pods.directory.last_report();
+    let paused_rev = pods.directory.pause();
+    let _resume = ResumeWrites(&pods.directory);
+    tracing::info!(
+        rev = paused_rev,
+        "backup: pod writes paused; waiting for the gate"
+    );
+    let drained = tokio::runtime::Handle::current().block_on(pods.directory.wait_drained(
+        paused_rev,
+        before,
+        pods.drain_timeout,
+        app.shutdown.subscribe(),
+    ));
+    if let Err(err) = drained {
+        tracing::warn!(error = %err, "backup refused: the gate did not quiesce");
+        return Err(ApiError::gate_unavailable(err.to_string()));
+    }
+    let snapshot = |dest: &Path| app.core().store.snapshot_into(dest);
+    let sources = backup::Sources {
+        snapshot: &snapshot,
+        signer: &app.signer,
+        pod_data_dir: Some(&pods.pod_data_dir),
+    };
+    let created = backup::create(&sources, &backup_dir, &recipients, now, app.backup_fault)
+        .map_err(|e| ApiError::internal(&e))?;
+    let mut core = app.core();
+    record_backup(&mut core.store, &mutation, &created)
+}
+
+/// Records a finished backup, or discards it if the store answers with a
+/// stored response or a refusal.
+fn record_backup(
+    store: &mut stratum_store::Store,
+    mutation: &Mutation,
+    created: &backup::CreatedBackup,
+) -> Result<Response, ApiError> {
     let directory = created.path.display().to_string();
     let mut detail = AuditDetail::new();
     detail.insert("directory".to_owned(), dir_name(&created.path));
     detail.insert("manifest_event".to_owned(), created.manifest.id().to_hex());
     detail.insert("checkpoint".to_owned(), created.checkpoint.to_string());
+    if let Some(facts) = created.pod_archive {
+        detail.insert("pod_entries".to_owned(), facts.entries.to_string());
+        detail.insert("pod_bytes".to_owned(), facts.bytes.to_string());
+    }
     let body = BackupResponse {
         directory,
         manifest: &created.manifest,
         checkpoint: created.checkpoint.to_string(),
     };
-    let recorded = store.record_operation(&mutation, BACKUP_CREATED_ACTION, &detail, |_| {
+    let recorded = store.record_operation(mutation, BACKUP_CREATED_ACTION, &detail, |_| {
         stored_json(StatusCode::OK, &body)
     });
     match recorded {
@@ -239,6 +296,33 @@ pub(super) fn backup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
             discard(&created.path);
             Err(operation_error(err))
         }
+    }
+}
+
+/// Marks a backup as running for its lifetime; a second claim fails.
+struct BackupRunning<'a>(&'a AtomicBool);
+
+impl<'a> BackupRunning<'a> {
+    fn claim(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for BackupRunning<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Resumes pod writes when dropped, on every path out of a backup.
+struct ResumeWrites<'a>(&'a crate::directory::Directory);
+
+impl Drop for ResumeWrites<'_> {
+    fn drop(&mut self) {
+        let rev = self.0.resume();
+        tracing::info!(rev, "backup: pod writes resumed");
     }
 }
 

@@ -65,9 +65,13 @@ enum Access {
 /// # }
 /// ```
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
     path: PathBuf,
     access: Access,
+    /// The schema version of the file: [`DB_SCHEMA_VERSION`](crate::DB_SCHEMA_VERSION)
+    /// for a read-write handle, which migrates on open, and possibly 1 for
+    /// a read-only handle on a Step 1 file.
+    pub(crate) schema: u32,
 }
 
 impl fmt::Debug for Store {
@@ -75,6 +79,7 @@ impl fmt::Debug for Store {
         f.debug_struct("Store")
             .field("path", &self.path)
             .field("access", &self.access)
+            .field("schema", &self.schema)
             .finish_non_exhaustive()
     }
 }
@@ -267,6 +272,7 @@ impl Store {
             conn: schema::open_read_write(path)?,
             path: path.to_path_buf(),
             access: Access::ReadWrite,
+            schema: crate::DB_SCHEMA_VERSION,
         })
     }
 
@@ -274,6 +280,12 @@ impl Store {
     /// [`snapshot_into`](Self::snapshot_into). Every read method works;
     /// every write method fails with a [`DatabaseError`] for which
     /// [`is_read_only`](DatabaseError::is_read_only) is true.
+    ///
+    /// A version 1 (Step 1) file is read as it is, not migrated:
+    /// [`schema_version`](Self::schema_version) reports 1, and the
+    /// membership reads ([`members`](Self::members),
+    /// [`invitations`](Self::invitations)) return nothing, because a Step 1
+    /// node has no members.
     ///
     /// The file checks of [`open`](Self::open) apply. A read-only handle
     /// cannot take a snapshot: [`snapshot_into`](Self::snapshot_into) fails
@@ -285,10 +297,12 @@ impl Store {
     /// rather than being created.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, OpenError> {
         let path = path.as_ref();
+        let (conn, schema) = schema::open_read_only(path)?;
         Ok(Self {
-            conn: schema::open_read_only(path)?,
+            conn,
             path: path.to_path_buf(),
             access: Access::ReadOnly,
+            schema,
         })
     }
 
@@ -297,7 +311,14 @@ impl Store {
         &self.path
     }
 
-    fn write(&mut self) -> Result<Transaction<'_>, DatabaseError> {
+    /// Returns the schema version of the open file:
+    /// [`DB_SCHEMA_VERSION`](crate::DB_SCHEMA_VERSION), or 1 for a Step 1
+    /// file opened with [`open_read_only`](Self::open_read_only).
+    pub fn schema_version(&self) -> u32 {
+        self.schema
+    }
+
+    pub(crate) fn write(&mut self) -> Result<Transaction<'_>, DatabaseError> {
         Ok(self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
@@ -1081,7 +1102,7 @@ impl Store {
 
 // ----- shared queries (connection or transaction) ------------------------
 
-fn administrator(conn: &Connection) -> Result<Option<Administrator>, DatabaseError> {
+pub(crate) fn administrator(conn: &Connection) -> Result<Option<Administrator>, DatabaseError> {
     let row: Option<(String, i64)> = conn
         .prepare_cached("SELECT did, bound_at FROM administrator WHERE id = 1")?
         .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -1172,7 +1193,7 @@ fn insert_revision(
 }
 
 /// The detail keys every request-driven record carries.
-fn mutation_detail(mutation: &Mutation) -> AuditDetail {
+pub(crate) fn mutation_detail(mutation: &Mutation) -> AuditDetail {
     let mut detail = AuditDetail::from([("event_id".to_owned(), mutation.event_id().to_string())]);
     if let Some(operation_id) = mutation.operation_id() {
         detail.insert("operation_id".to_owned(), operation_id.to_string());

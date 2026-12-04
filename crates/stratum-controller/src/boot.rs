@@ -81,6 +81,16 @@ pub enum BootError {
     /// The listener could not be bound.
     #[error("listener could not be bound")]
     Bind(#[source] io::Error),
+    /// The pod admin key could not be created or loaded (E2.18).
+    #[error("control directory could not be prepared")]
+    Control(#[source] crate::control::ControlError),
+    /// A controller socket could not be bound in the run directory.
+    #[error("controller socket could not be bound")]
+    Socket(#[source] io::Error),
+    /// The control directory lies inside the pod data directory or the
+    /// backup directory, so the pod admin key would be archived (E2.18).
+    #[error("control directory lies inside the pod data or backup directory")]
+    ControlDirExposed,
 }
 
 /// The runtime state the server keeps beside the store.

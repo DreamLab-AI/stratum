@@ -114,6 +114,44 @@ impl ApiError {
         )
     }
 
+    /// 403 `forbidden`-family refusals of an invitation (E2.3). Everyone but
+    /// the invited identity receives [`ApiError::invitation_refused_uniform`].
+    pub(crate) fn invitation_refused(message: &'static str) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "invitation_refused", message)
+    }
+
+    /// The one invitation refusal anyone but the invited identity sees.
+    pub(crate) fn invitation_refused_uniform() -> Self {
+        Self::invitation_refused("invitation cannot be redeemed")
+    }
+
+    pub(crate) fn invitations_disabled() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "invitations_disabled",
+            "invitations are disabled on this node",
+        )
+    }
+
+    pub(crate) fn capacity_exhausted() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "capacity_exhausted",
+            "no tenant slot is free",
+        )
+    }
+
+    /// 503 `gate_unavailable`: a backup could not quiesce the gate (E2.23).
+    pub(crate) fn gate_unavailable(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "gate_unavailable", message)
+    }
+
+    /// 503 `pod_unavailable`: the node has no pods, no canonical origin yet,
+    /// or the pod server refused or failed a provisioning call.
+    pub(crate) fn pod_unavailable(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "pod_unavailable", message)
+    }
+
     /// An internal failure. The cause is logged, not returned.
     pub(crate) fn internal(cause: &dyn std::fmt::Display) -> Self {
         tracing::error!(error = %cause, "internal error");

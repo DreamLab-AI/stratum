@@ -134,6 +134,7 @@ async fn admit(app: &App, request: Request) -> Result<Request, ApiError> {
     };
 
     let ctx = RequestCtx {
+        origin: format!("http://{host}"),
         host,
         method: parts.method.clone(),
         path: parts.uri.path().to_owned(),

@@ -13,10 +13,14 @@ use zeroize::Zeroizing;
 
 use super::error::ApiError;
 
-/// A request that passed the loopback policy.
+/// A request that passed the loopback policy or the tenant socket's policy.
 pub(crate) struct RequestCtx {
-    /// The `Host` header, validated as a loopback authority.
+    /// The `Host` header: validated as a loopback authority on the loopback
+    /// API; as received (possibly empty) on the tenant socket.
     pub(crate) host: String,
+    /// The origin a signed URL must name: `http://<Host>` on the loopback
+    /// API, `node.canonical_origin` on the tenant socket.
+    pub(crate) origin: String,
     pub(crate) method: Method,
     pub(crate) path: String,
     /// The body for methods that carry one, `None` for `GET` and `HEAD`.
@@ -29,6 +33,7 @@ impl fmt::Debug for RequestCtx {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RequestCtx")
             .field("host", &self.host)
+            .field("origin", &self.origin)
             .field("method", &self.method)
             .field("path", &self.path)
             .field("body_len", &self.body.as_ref().map(Bytes::len))
@@ -45,9 +50,9 @@ impl fmt::Debug for RequestCtx {
 }
 
 impl RequestCtx {
-    /// The URL a signature must cover: `http://<Host><path>`.
+    /// The URL a signature must cover: the origin followed by the path.
     pub(crate) fn trusted_url(&self) -> String {
-        format!("http://{}{}", self.host, self.path)
+        format!("{}{}", self.origin, self.path)
     }
 
     /// Runs the signed-request verifier against this request at `now`.
@@ -182,6 +187,7 @@ mod tests {
         let authorization = "Nostr eyJzZWNyZXQtYXV0aG9yaXphdGlvbiI6dHJ1ZX0=".to_owned();
         let ctx = RequestCtx {
             host: "127.0.0.1:7460".to_owned(),
+            origin: "http://127.0.0.1:7460".to_owned(),
             method: Method::POST,
             path: "/api/v1/bootstrap/claim".to_owned(),
             body: Some(Bytes::from_static(b"{}")),

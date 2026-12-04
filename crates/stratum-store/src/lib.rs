@@ -20,6 +20,18 @@
 //! | `config_state` | One row: the active-revision marker, set separately from the head. |
 //! | `request` | The replay table: each committed request's event ID and optional operation ID, mapped to the stored response status and body. Never pruned, including on restore. |
 //! | `audit` | The hash-chained audit log, one row per record. |
+//! | `invitation` | Since schema 2. Invitations: identifier, the one subject DID that may redeem it, issuer, stored state (`issued`, `redeemed`, `revoked`; `expired` is derived), issue and expiry times. |
+//! | `member` | Since schema 2. One row per member DID: state (`reserved`, `provisioned`, `active`, `cancelled`), the invitation consumed, the provisioning operation ID, the promised pod URL, the transition times and the last provisioning failure. |
+//!
+//! # Schema versions
+//!
+//! Version 1 is the Step 1 schema; version 2 ([`DB_SCHEMA_VERSION`]) adds
+//! invitations and members. [`Store::open`] migrates a version 1 file in one
+//! immediate transaction that also appends a `store.migrated` audit record;
+//! a newer file is refused unchanged. [`Store::open_read_only`] reads a
+//! version 1 file without migrating it. Membership transitions are listed
+//! on [`Store::redeem`] and its neighbours: `reserved` → `provisioned` →
+//! `active`, and `reserved` → `cancelled`, and no others.
 //!
 //! # Transactions
 //!
@@ -28,8 +40,8 @@
 //! last committed state; the second of two racing claims finds an
 //! administrator bound, and the second of two racing applies on one base
 //! finds its base stale. Each request-driven mutation ([`Store::claim`],
-//! [`Store::apply_config`], [`Store::record_operation`]) runs, inside its
-//! one transaction:
+//! [`Store::apply_config`], [`Store::record_operation`], and the
+//! administrator's membership operations) runs, inside its one transaction:
 //!
 //! 1. the replay check: a seen event ID returns [`Outcome::Replayed`] with
 //!    the stored response and executes nothing; a seen operation ID does the
@@ -147,6 +159,7 @@
 mod audit;
 mod db;
 mod error;
+mod membership;
 mod mutation;
 mod schema;
 mod snapshot;
@@ -159,8 +172,12 @@ pub use audit::{
 };
 pub use db::DatabaseError;
 pub use error::{
-    ActivateError, ApplyError, ChallengeError, ClaimError, OpenError, OperationError,
-    SnapshotError, TokenError,
+    ActivateError, ApplyError, ChallengeError, ClaimError, InvitationError, MemberError, OpenError,
+    OperationError, RedeemError, SnapshotError, TokenError,
+};
+pub use membership::{
+    Admission, Confirmation, Intake, Invitation, InvitationState, Member, NewInvitation,
+    Provisioning, Redemption, MAX_LAST_ERROR_LEN,
 };
 pub use mutation::{Mutation, OperationConflictError, Outcome, StoredResponse};
 pub use schema::{APPLICATION_ID, BUSY_TIMEOUT, DB_SCHEMA_VERSION};

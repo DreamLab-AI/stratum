@@ -155,6 +155,9 @@ pub enum Reflect {
     InSuccess,
     /// As a mistyped member, so the client's decoding error quotes it.
     InMistypedField,
+    /// Every signed request is refused with an error that echoes its
+    /// `Authorization` value.
+    Authorization,
 }
 
 /// How the fake node signs the backup manifest.
@@ -193,6 +196,12 @@ pub struct NodeState {
     pub overrides: HashMap<String, (u16, String)>,
     pub token_valid: bool,
     pub reflect: Reflect,
+    /// Invitations, as the list route returns them.
+    pub invitations: Vec<Json>,
+    /// Members, as the list route returns them.
+    pub members: Vec<Json>,
+    /// The origin invitations name.
+    pub origin: String,
 }
 
 /// A fake node on an ephemeral loopback port.
@@ -228,6 +237,9 @@ impl FakeNode {
             overrides: HashMap::new(),
             token_valid: true,
             reflect: Reflect::None,
+            invitations: Vec::new(),
+            members: Vec::new(),
+            origin: "https://stratum.test".to_owned(),
         }));
         let (reqs, st) = (Arc::clone(&requests), Arc::clone(&state));
         thread::spawn(move || {
@@ -395,6 +407,98 @@ struct BackupBody {
     operation_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteBody {
+    node: DidNostr,
+    operation_id: String,
+    subject: DidNostr,
+    expires_in: u64,
+}
+
+/// The membership routes of Step 2.
+fn membership(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
+    if st.admin.is_none() || req.signer != st.admin {
+        return error(401, "unauthorized", "administrator signature required");
+    }
+    let node = st.node_key.public();
+    let path = req.path.as_str();
+    match req.method.as_str() {
+        "GET" if path == "/api/v1/invitations" => {
+            Some((200, json!({"invitations": st.invitations}).to_string()))
+        }
+        "GET" if path == "/api/v1/members" => Some((
+            200,
+            json!({"capacity": 8, "used": st.members.len(), "members": st.members}).to_string(),
+        )),
+        "POST" if path == "/api/v1/invitations" => {
+            let Ok(body) = serde_json::from_slice::<InviteBody>(&req.body) else {
+                return error(400, "bad_request", "malformed invitation body");
+            };
+            if body.node != node || body.operation_id.is_empty() {
+                return error(403, "forbidden", "wrong node");
+            }
+            let invitation = format!("{:032x}", st.invitations.len() + 1);
+            let expires_at = now().as_secs() + body.expires_in;
+            st.invitations.push(json!({
+                "invitation": invitation,
+                "subject": body.subject,
+                "state": "issued",
+                "issued_at": now(),
+                "expires_at": expires_at,
+            }));
+            Some((
+                200,
+                json!({
+                    "invitation": invitation,
+                    "subject": body.subject,
+                    "expires_at": expires_at,
+                    "origin": st.origin,
+                    "node": node,
+                })
+                .to_string(),
+            ))
+        }
+        "POST" => {
+            let Ok(body) = serde_json::from_slice::<BackupBody>(&req.body) else {
+                return error(400, "bad_request", "malformed body");
+            };
+            if body.node != node || body.operation_id.is_empty() {
+                return error(403, "forbidden", "wrong node");
+            }
+            let parts: Vec<&str> = path.trim_start_matches("/api/v1/").split('/').collect();
+            match parts.as_slice() {
+                ["invitations", id, "revoke"] => {
+                    let Some(entry) = st.invitations.iter_mut().find(|i| i["invitation"] == *id)
+                    else {
+                        return error(404, "not_found", "no such invitation");
+                    };
+                    entry["state"] = json!("revoked");
+                    Some((
+                        200,
+                        json!({"invitation": id, "state": "revoked"}).to_string(),
+                    ))
+                }
+                ["members", pk, action @ ("repair" | "cancel")] => {
+                    let did = format!("did:nostr:{pk}");
+                    let Some(entry) = st.members.iter_mut().find(|m| m["did"] == did) else {
+                        return error(404, "not_found", "no such member");
+                    };
+                    if *action == "cancel" {
+                        entry["state"] = json!("cancelled");
+                    }
+                    Some((
+                        200,
+                        json!({"did": did, "state": entry["state"]}).to_string(),
+                    ))
+                }
+                _ => error(404, "not_found", "no such route"),
+            }
+        }
+        _ => error(404, "not_found", "no such route"),
+    }
+}
+
 /// Returns the response for a request, or `None` to close silently.
 #[expect(
     clippy::too_many_lines,
@@ -406,6 +510,17 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
     }
     if req.auth_error.is_some() {
         return error(401, "unauthorized", "bad signature");
+    }
+    if st.reflect == Reflect::Authorization {
+        if let Some(auth) = req.header("authorization") {
+            let token = auth.strip_prefix("Nostr ").unwrap_or("");
+            return Some((
+                403,
+                json!({"error": {"code": "forbidden", "message": format!("refused {auth} / {token}"),
+                    "errors": [{"path": token, "message": auth}]}})
+                .to_string(),
+            ));
+        }
     }
     let admin_ok = st.admin.is_some() && req.signer == st.admin;
     let needs_admin = |st: &NodeState| st.admin.is_some() && !admin_ok;
@@ -571,7 +686,7 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
             match st.reflect {
                 Reflect::InSuccess => answer["echo"] = json!(received),
                 Reflect::InMistypedField => answer["revision"] = json!(received),
-                Reflect::None | Reflect::InError => {}
+                Reflect::None | Reflect::InError | Reflect::Authorization => {}
             }
             let response = (200, answer.to_string());
             st.stored.insert(event, response.clone());
@@ -691,6 +806,9 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
                 })
                 .to_string(),
             ))
+        }
+        (_, p) if p.starts_with("/api/v1/invitations") || p.starts_with("/api/v1/members") => {
+            membership(req, st)
         }
         _ => error(404, "not_found", "no such route"),
     }

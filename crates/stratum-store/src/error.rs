@@ -1,10 +1,11 @@
 //! One error type per operation family. Each wraps [`DatabaseError`] for
 //! storage failures and adds the domain refusals the caller can act on.
 
-use stratum_node_core::Revision;
+use stratum_node_core::{MemberState, Revision};
 
 use crate::audit::InvalidActionError;
 use crate::db::DatabaseError;
+use crate::membership::InvitationState;
 use crate::mutation::{OperationConflictError, ReplayCheckError};
 
 /// Implements `From<rusqlite::Error>` through [`DatabaseError`], so no
@@ -327,7 +328,112 @@ pub enum SnapshotError {
     Database(#[from] DatabaseError),
 }
 
+/// The reasons
+/// [`Store::issue_invitation`](crate::Store::issue_invitation) and
+/// [`Store::revoke_invitation`](crate::Store::revoke_invitation) can
+/// refuse. Every refusal leaves the store unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InvitationError {
+    /// No administrator is bound yet.
+    #[error("no administrator is bound")]
+    NotBound,
+    /// The request signer is not the bound administrator.
+    #[error("request signer is not the administrator")]
+    NotAdministrator,
+    /// The requested expiry is not after the request time.
+    #[error("invitation expiry is not in the future")]
+    AlreadyExpired,
+    /// An invitation with this identifier already exists.
+    #[error("invitation id already exists")]
+    DuplicateInvitation,
+    /// No invitation with this identifier exists.
+    #[error("invitation is unknown")]
+    UnknownInvitation,
+    /// The invitation is not in the `issued` state.
+    #[error("invitation is {state}, not issued")]
+    NotIssued {
+        /// The state it is in.
+        state: InvitationState,
+    },
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+/// The reasons [`Store::redeem`](crate::Store::redeem) can refuse a
+/// redemption. Every refusal rolls back: the invitation, the members and the
+/// replay table are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RedeemError {
+    /// `membership.invitations_enabled` is false.
+    #[error("invitations are disabled")]
+    InvitationsDisabled,
+    /// No invitation with this identifier exists.
+    #[error("invitation is unknown")]
+    UnknownInvitation,
+    /// The invitation is bound to another identity.
+    #[error("invitation is not for this identity")]
+    NotInvited,
+    /// The invitation's expiry has passed.
+    #[error("invitation has expired")]
+    Expired,
+    /// The administrator revoked the invitation.
+    #[error("invitation was revoked")]
+    Revoked,
+    /// The invitation was already redeemed.
+    #[error("invitation was already used")]
+    AlreadyRedeemed,
+    /// Every slot is held.
+    #[error("no tenant slot is free (maximum {max})")]
+    CapacityExhausted {
+        /// `membership.max_tenants` as given.
+        max: u32,
+    },
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+/// The reasons a member transition can be refused. Every refusal leaves the
+/// store unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MemberError {
+    /// No administrator is bound yet.
+    #[error("no administrator is bound")]
+    NotBound,
+    /// The request signer is not the bound administrator.
+    #[error("request signer is not the administrator")]
+    NotAdministrator,
+    /// No membership exists for this identity.
+    #[error("member is unknown")]
+    UnknownMember,
+    /// The operation ID is not the membership's provisioning operation.
+    #[error("operation id is not this membership's provisioning operation")]
+    WrongOperation,
+    /// The contract allows no such transition from the member's state.
+    #[error("member is {from}; the transition is not allowed")]
+    InvalidTransition {
+        /// The state the member is in.
+        from: MemberState,
+    },
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
 database_from!(
+    InvitationError,
+    RedeemError,
+    MemberError,
     TokenError,
     ChallengeError,
     ClaimError,
@@ -337,4 +443,10 @@ database_from!(
     SnapshotError,
 );
 
-replay_from!(ClaimError, ApplyError, OperationError);
+replay_from!(
+    ClaimError,
+    ApplyError,
+    OperationError,
+    InvitationError,
+    MemberError
+);

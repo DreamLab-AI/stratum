@@ -1,6 +1,6 @@
 [package]
 name = "stratum-node-cli"
-description = "The `stratum` operator client for Stratum pod nodes: operator key files, bootstrap claim, signed config apply, audit checkpoint and backup over the loopback API"
+description = "The `stratum` client for Stratum pod nodes: operator key files, bootstrap, config, backup, invitations and members over the loopback API; join, pod access and export for tenants through the gate"
 keywords = ["nostr", "nip-98", "cli", "stratum", "solid"]
 categories = ["command-line-utilities", "authentication"]
 readme = "README.md"
@@ -35,9 +35,12 @@ hex.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

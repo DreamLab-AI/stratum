@@ -16,10 +16,12 @@ use zeroize::Zeroizing;
 
 use crate::backup::{
     Manifest, BACKUP_CONFIG, BACKUP_DATABASE, BACKUP_FILES, BACKUP_FORMAT_NAME,
-    BACKUP_FORMAT_VERSION, BACKUP_KEY, BACKUP_MANIFEST,
+    BACKUP_FORMAT_VERSION, BACKUP_FORMAT_VERSION_PODS, BACKUP_KEY, BACKUP_MANIFEST,
+    BACKUP_POD_ARCHIVE,
 };
 use crate::boot::DATABASE_FILE_NAME;
 use crate::fsutil::{self, DirGuard, ReadFileError, ReadRules};
+use crate::podarchive::{self, PodArchiveError};
 use crate::projection;
 
 /// Audit action appended to a store by `stratumd restore`.
@@ -33,6 +35,9 @@ const MAX_KEY_BYTES: u64 = 1024 * 1024;
 const MAX_DATABASE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Largest identity file accepted.
 const MAX_IDENTITY_BYTES: u64 = 16 * 1024;
+/// Largest encrypted pod archive accepted: 4 TiB. The manifest states the
+/// exact size, which is checked after the copy.
+const MAX_POD_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024 * 1024;
 /// Length of the random restore-proof challenge.
 const PROOF_CHALLENGE_BYTES: usize = 32;
 
@@ -164,6 +169,20 @@ pub enum RestoreError {
     /// The staged store could not be prepared.
     #[error("staged store could not be prepared: {0}")]
     StagedStore(String),
+    /// The pod data destination is not an existing empty directory.
+    #[error("pod data destination is not an empty directory")]
+    PodDestinationNotEmpty,
+    /// The backup holds a pod archive but no pod data destination was
+    /// given; restoring the store alone would leave members without pods.
+    #[error("backup holds pod data; give a pod data destination")]
+    PodDestinationMissing,
+    /// The backup holds no pod archive but its store has members, so it
+    /// would restore memberships without their pods (E2.24).
+    #[error("backup holds members but no pod archive")]
+    PodArchiveMissing,
+    /// The pod archive failed validation in staging.
+    #[error("pod archive refused")]
+    PodArchive(#[source] PodArchiveError),
     /// A filesystem step failed. The destination is untouched.
     #[error("restore {step} failed")]
     Io {
@@ -254,7 +273,10 @@ fn check_destination(state_dir: &Path) -> Result<PathBuf, RestoreError> {
 
 /// Lists the backup directory and checks it holds exactly the fixed regular
 /// files.
-fn check_backup_listing(from: &Path) -> Result<(), RestoreError> {
+/// Lists the backup directory and checks it holds exactly the fixed regular
+/// files, and optionally the pod archive. Returns whether the pod archive is
+/// present.
+fn check_backup_listing(from: &Path) -> Result<bool, RestoreError> {
     let meta = fs::symlink_metadata(from).map_err(|_| RestoreError::BackupNotDirectory)?;
     if !meta.file_type().is_dir() {
         return Err(RestoreError::BackupNotDirectory);
@@ -263,7 +285,7 @@ fn check_backup_listing(from: &Path) -> Result<(), RestoreError> {
     for entry in fs::read_dir(from).map_err(io_step("backup listing"))? {
         let entry = entry.map_err(io_step("backup listing"))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !BACKUP_FILES.contains(&name.as_str()) {
+        if !BACKUP_FILES.contains(&name.as_str()) && name != BACKUP_POD_ARCHIVE {
             return Err(RestoreError::UnknownFile { name });
         }
         let file_type = entry.file_type().map_err(io_step("backup listing"))?;
@@ -282,7 +304,7 @@ fn check_backup_listing(from: &Path) -> Result<(), RestoreError> {
             });
         }
     }
-    Ok(())
+    Ok(seen.iter().any(|s| s == BACKUP_POD_ARCHIVE))
 }
 
 fn max_len_for(name: &str) -> u64 {
@@ -290,6 +312,7 @@ fn max_len_for(name: &str) -> u64 {
         BACKUP_MANIFEST => MAX_MANIFEST_BYTES,
         BACKUP_KEY => MAX_KEY_BYTES,
         BACKUP_CONFIG => u64::try_from(stratum_node_config::MAX_DOCUMENT_BYTES).unwrap_or(u64::MAX),
+        BACKUP_POD_ARCHIVE => MAX_POD_ARCHIVE_BYTES,
         _ => MAX_DATABASE_BYTES,
     }
 }
@@ -309,7 +332,12 @@ fn parse_manifest(
     })?;
     let manifest: Manifest =
         serde_json::from_str(content).map_err(|_| RestoreError::ManifestFormat)?;
-    if manifest.format != BACKUP_FORMAT_NAME || manifest.format_version != BACKUP_FORMAT_VERSION {
+    let consistent = match manifest.format_version {
+        BACKUP_FORMAT_VERSION => manifest.pod_archive.is_none(),
+        BACKUP_FORMAT_VERSION_PODS => manifest.pod_archive.is_some(),
+        _ => false,
+    };
+    if manifest.format != BACKUP_FORMAT_NAME || !consistent {
         return Err(RestoreError::ManifestFormat);
     }
     if manifest.node_did != *expected {
@@ -325,22 +353,13 @@ fn manifest_checkpoint(manifest: &Manifest) -> Result<Checkpoint, RestoreError> 
         .map_err(|_| RestoreError::ManifestFormat)
 }
 
-/// Restores a backup into an absent or empty state directory.
-///
-/// See the crate documentation for the procedure. `now` stamps the restore
-/// audit record.
-///
-/// The rename of the staged state directory onto the destination is the
-/// commit point. Before it, the staged directory and the parent directory
-/// are synced, so a failure there leaves the destination untouched; after
-/// it, the parent is synced once more to make the rename durable.
+/// Restores a backup into an absent or empty state directory, for a node
+/// without pods. Equivalent to [`restore_with_pods`] with no pod data
+/// destination.
 ///
 /// # Errors
 ///
-/// One [`RestoreError`] variant per refusal; the destination is untouched
-/// and the staging directory removed in every case but one:
-/// [`RestoreError::InstalledUnconfirmed`] means the restored state **was
-/// installed** and only the final directory sync failed.
+/// As for [`restore_with_pods`].
 pub fn restore(
     from: &Path,
     state_dir: &Path,
@@ -348,9 +367,50 @@ pub fn restore(
     expected: &DidNostr,
     now: UnixTime,
 ) -> Result<RestoreReport, RestoreError> {
+    restore_with_pods(from, state_dir, None, identity_file, expected, now)
+}
+
+/// Restores a backup into an absent or empty state directory and, for a
+/// backup with pods, its pod archive into the empty `pod_data_dir`
+/// (E1.16, E2.24). Run it with the node, the gate and the pod server
+/// stopped.
+///
+/// See the crate documentation for the procedure. `now` stamps the restore
+/// audit record. Every part (store, keystore, pod archive) is validated in
+/// staging before any is installed. The pod archive is unpacked into a
+/// staging directory inside `pod_data_dir`, so installing it is a rename on
+/// one filesystem even when `pod_data_dir` is a volume's mount point.
+///
+/// The commit is two steps: the staged pod entries are renamed into
+/// `pod_data_dir`, then the staged state directory onto `state_dir`. If the
+/// second fails the installed pod entries are removed again (the pod data
+/// destination was empty), so both destinations are untouched. Before the
+/// commit the staged directories and their parents are synced; after it the
+/// parent of `state_dir` is synced once more.
+///
+/// # Errors
+///
+/// One [`RestoreError`] variant per refusal; both destinations are
+/// untouched and every staging directory removed in every case but one:
+/// [`RestoreError::InstalledUnconfirmed`] means the restored state **was
+/// installed** and only the final directory sync failed.
+pub fn restore_with_pods(
+    from: &Path,
+    state_dir: &Path,
+    pod_data_dir: Option<&Path>,
+    identity_file: &Path,
+    expected: &DidNostr,
+    now: UnixTime,
+) -> Result<RestoreReport, RestoreError> {
     let parent = check_destination(state_dir)?;
+    if let Some(pods) = pod_data_dir {
+        check_pod_destination(pods)?;
+    }
     let identity = read_identity(identity_file)?;
-    check_backup_listing(from)?;
+    let has_pod_archive = check_backup_listing(from)?;
+    if has_pod_archive && pod_data_dir.is_none() {
+        return Err(RestoreError::PodDestinationMissing);
+    }
 
     let staging = parent.join(format!(
         ".stratum-restore-{}",
@@ -361,8 +421,96 @@ pub fn restore(
     let incoming = staging.join("incoming");
     fsutil::create_dir(&incoming).map_err(io_step("staging"))?;
 
+    let mut names: Vec<&str> = BACKUP_FILES.to_vec();
+    if has_pod_archive {
+        names.push(BACKUP_POD_ARCHIVE);
+    }
+    let (manifest, event, backup_checkpoint) = stage_backup(from, &incoming, &names, expected)?;
+
+    let ciphertext = fs::read(incoming.join(BACKUP_KEY)).map_err(io_step("key read"))?;
+    let staged = import_encrypted(&ciphertext, &identity).map_err(RestoreError::KeyDecrypt)?;
+    if staged.node_did() != *expected {
+        return Err(RestoreError::KeyMismatch {
+            expected: *expected,
+            found: staged.node_did(),
+        });
+    }
+
+    let (config_text, members) = check_snapshot(&incoming, &manifest, backup_checkpoint, expected)?;
+    if manifest.pod_archive.is_none() && members > 0 {
+        return Err(RestoreError::PodArchiveMissing);
+    }
+
+    let pod_staging = match (manifest.pod_archive, pod_data_dir) {
+        (Some(facts), Some(pods)) => {
+            let dir = pods.join(format!(
+                "{POD_STAGING_PREFIX}{}",
+                fsutil::random_hex(8).map_err(io_step("naming"))?
+            ));
+            fsutil::create_dir(&dir).map_err(io_step("pod staging"))?;
+            let guard = DirGuard::new(dir.clone());
+            let archive =
+                fs::File::open(incoming.join(BACKUP_POD_ARCHIVE)).map_err(io_step("pod read"))?;
+            podarchive::extract(archive, &identity, &dir, facts)
+                .map_err(RestoreError::PodArchive)?;
+            fs::remove_file(incoming.join(BACKUP_POD_ARCHIVE)).map_err(io_step("pod staging"))?;
+            fsutil::sync_dir(&dir).map_err(io_step("pod staging sync"))?;
+            Some((pods, dir, guard))
+        }
+        _ => None,
+    };
+    drop(identity);
+
+    let state = staging.join("state");
+    fsutil::create_dir(&state).map_err(io_step("staging"))?;
+    fs::rename(
+        incoming.join(BACKUP_DATABASE),
+        state.join(DATABASE_FILE_NAME),
+    )
+    .map_err(io_step("database install"))?;
+    staged.install_into(&state).map_err(RestoreError::Install)?;
+    let checkpoint = finish_staged_store(&state, &event, backup_checkpoint, now)?;
+    projection::write(&state, &config_text).map_err(io_step("configuration projection"))?;
+    fsutil::sync_dir(&state).map_err(io_step("staging sync"))?;
+    fsutil::sync_dir(&staging).map_err(io_step("staging sync"))?;
+    fsutil::sync_dir(&parent).map_err(io_step("parent sync"))?;
+
+    let report = RestoreReport {
+        node_did: *expected,
+        backup_checkpoint,
+        checkpoint,
+    };
+    let staged_pods = pod_staging
+        .as_ref()
+        .map(|(pods, dir, _)| (dir.as_path(), *pods));
+    match commit(
+        staged_pods,
+        &state,
+        state_dir,
+        &parent,
+        rename,
+        fsutil::sync_dir,
+    )? {
+        Installed::Durable => Ok(report),
+        Installed::Unconfirmed(source) => Err(RestoreError::InstalledUnconfirmed {
+            report: Box::new(report),
+            source,
+        }),
+    }
+}
+
+/// Copies the listed files of the backup into `incoming` with race-checked
+/// opens, checks the manifest signature, the file list, sizes and hashes,
+/// and returns the manifest, its event and its checkpoint.
+fn stage_backup(
+    from: &Path,
+    incoming: &Path,
+    names: &[&str],
+    expected: &DidNostr,
+) -> Result<(Manifest, SignedEvent, Checkpoint), RestoreError> {
+    let has_pod_archive = names.contains(&BACKUP_POD_ARCHIVE);
     let mut copied = BTreeMap::new();
-    for name in BACKUP_FILES {
+    for &name in names {
         let rules = ReadRules {
             owner_only: false,
             max_len: max_len_for(name),
@@ -387,11 +535,15 @@ pub fn restore(
     let manifest_bytes =
         fs::read(incoming.join(BACKUP_MANIFEST)).map_err(io_step("manifest read"))?;
     let (manifest, event) = parse_manifest(&manifest_bytes, expected)?;
-    let data_files = [BACKUP_DATABASE, BACKUP_CONFIG, BACKUP_KEY];
+    let mut data_files = vec![BACKUP_DATABASE, BACKUP_CONFIG, BACKUP_KEY];
+    if manifest.pod_archive.is_some() {
+        data_files.push(BACKUP_POD_ARCHIVE);
+    }
     if manifest.files.len() != data_files.len()
         || data_files
             .iter()
             .any(|name| manifest.files.iter().filter(|f| f.name == *name).count() != 1)
+        || has_pod_archive != manifest.pod_archive.is_some()
     {
         return Err(RestoreError::ManifestFiles);
     }
@@ -411,45 +563,122 @@ pub fn restore(
         }
     }
     let backup_checkpoint = manifest_checkpoint(&manifest)?;
+    Ok((manifest, event, backup_checkpoint))
+}
 
-    let ciphertext = fs::read(incoming.join(BACKUP_KEY)).map_err(io_step("key read"))?;
-    let staged = import_encrypted(&ciphertext, &identity).map_err(RestoreError::KeyDecrypt)?;
-    drop(identity);
-    if staged.node_did() != *expected {
-        return Err(RestoreError::KeyMismatch {
-            expected: *expected,
-            found: staged.node_did(),
-        });
-    }
+/// Prefix of the staging directory a restore unpacks the pod archive into,
+/// inside the pod data destination; 16 lowercase hex characters follow.
+const POD_STAGING_PREFIX: &str = ".stratum-restore-";
 
-    let config_text = check_snapshot(&incoming, &manifest, backup_checkpoint, expected)?;
+/// Whether `name` is exactly a pod staging directory name.
+fn is_pod_staging_name(name: &str) -> bool {
+    name.strip_prefix(POD_STAGING_PREFIX).is_some_and(|rest| {
+        rest.len() == 16
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
 
-    let state = staging.join("state");
-    fsutil::create_dir(&state).map_err(io_step("staging"))?;
-    fs::rename(
-        incoming.join(BACKUP_DATABASE),
-        state.join(DATABASE_FILE_NAME),
-    )
-    .map_err(io_step("database install"))?;
-    staged.install_into(&state).map_err(RestoreError::Install)?;
-    let checkpoint = finish_staged_store(&state, &event, backup_checkpoint, now)?;
-    projection::write(&state, &config_text).map_err(io_step("configuration projection"))?;
-    fsutil::sync_dir(&state).map_err(io_step("staging sync"))?;
-    fsutil::sync_dir(&staging).map_err(io_step("staging sync"))?;
-    fsutil::sync_dir(&parent).map_err(io_step("parent sync"))?;
+/// Removes pod staging directories an interrupted restore left in the pod
+/// data destination: only entries named exactly like one, that are
+/// directories (not symbolic links) owned by the running user.
+fn remove_stale_pod_staging(pods: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
 
-    let report = RestoreReport {
-        node_did: *expected,
-        backup_checkpoint,
-        checkpoint,
+    let euid = rustix::process::geteuid().as_raw();
+    let Ok(entries) = fs::read_dir(pods) else {
+        return;
     };
-    match install(&state, state_dir, &parent, fsutil::sync_dir)? {
-        Installed::Durable => Ok(report),
-        Installed::Unconfirmed(source) => Err(RestoreError::InstalledUnconfirmed {
-            report: Box::new(report),
-            source,
-        }),
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_pod_staging_name) {
+            continue;
+        }
+        let path = entry.path();
+        let ours = fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.file_type().is_dir() && meta.uid() == euid);
+        if ours && fs::remove_dir_all(&path).is_ok() {
+            tracing::warn!(dir = %name.to_string_lossy(), "removed the staging directory of an interrupted restore");
+        }
     }
+}
+
+/// Checks the pod data destination is an existing, empty directory, after
+/// removing what an interrupted restore left there.
+fn check_pod_destination(pods: &Path) -> Result<(), RestoreError> {
+    remove_stale_pod_staging(pods);
+    match fs::symlink_metadata(pods) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            let mut entries = fs::read_dir(pods).map_err(io_step("pod destination listing"))?;
+            if entries.next().is_some() {
+                return Err(RestoreError::PodDestinationNotEmpty);
+            }
+            Ok(())
+        }
+        _ => Err(RestoreError::PodDestinationNotEmpty),
+    }
+}
+
+/// Renames every top-level entry of `staged` into `pods`, then removes the
+/// empty staging directory and syncs `pods`. Returns the installed paths.
+/// If a rename fails, the entries already moved are moved back.
+fn install_pods(staged: &Path, pods: &Path) -> Result<Vec<PathBuf>, RestoreError> {
+    let mut names: Vec<_> = fs::read_dir(staged)
+        .map_err(io_step("pod install"))?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<Result<_, _>>()
+        .map_err(io_step("pod install"))?;
+    names.sort();
+    let mut moved = Vec::new();
+    for name in names {
+        let target = pods.join(&name);
+        if let Err(err) = fs::rename(staged.join(&name), &target) {
+            for done in &moved {
+                let back: &PathBuf = done;
+                if let Some(file) = back.file_name() {
+                    let _ = fs::rename(back, staged.join(file));
+                }
+            }
+            return Err(io_step("pod install")(err));
+        }
+        moved.push(target);
+    }
+    fs::remove_dir(staged).map_err(io_step("pod install"))?;
+    fsutil::sync_dir(pods).map_err(io_step("pod install sync"))?;
+    Ok(moved)
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// The commit: installs the staged pod entries (if any) into the pod data
+/// destination, then the staged state directory onto `dest`. If the state
+/// install fails, the pod entries just installed are removed again, so
+/// both destinations are as they were (the pod destination was empty).
+fn commit(
+    pods: Option<(&Path, &Path)>,
+    state: &Path,
+    dest: &Path,
+    parent: &Path,
+    rename: fn(&Path, &Path) -> io::Result<()>,
+    sync_parent: fn(&Path) -> io::Result<()>,
+) -> Result<Installed, RestoreError> {
+    let installed_pods = match pods {
+        Some((staged, destination)) => install_pods(staged, destination)?,
+        None => Vec::new(),
+    };
+    let installed = install(state, dest, parent, rename, sync_parent);
+    if installed.is_err() {
+        for path in &installed_pods {
+            let _ = fs::remove_dir_all(path).or_else(|_| fs::remove_file(path));
+        }
+        if let Some((_, destination)) = pods {
+            let _ = fsutil::sync_dir(destination);
+        }
+    }
+    installed
 }
 
 /// How [`install`] ended once the rename had succeeded.
@@ -470,9 +699,10 @@ fn install(
     state: &Path,
     dest: &Path,
     parent: &Path,
+    rename: fn(&Path, &Path) -> io::Result<()>,
     sync_parent: fn(&Path) -> io::Result<()>,
 ) -> Result<Installed, RestoreError> {
-    fs::rename(state, dest).map_err(io_step("install"))?;
+    rename(state, dest).map_err(io_step("install"))?;
     Ok(match sync_parent(parent) {
         Ok(()) => Installed::Durable,
         Err(err) => Installed::Unconfirmed(err),
@@ -480,13 +710,14 @@ fn install(
 }
 
 /// Opens the staged snapshot read-only and checks node, audit chain and
-/// configuration against the manifest. Returns the head configuration text.
+/// configuration against the manifest. Returns the head configuration text
+/// and how many members the snapshot holds (none for a Step 1 snapshot).
 fn check_snapshot(
     incoming: &Path,
     manifest: &Manifest,
     checkpoint: Checkpoint,
     expected: &DidNostr,
-) -> Result<String, RestoreError> {
+) -> Result<(String, usize), RestoreError> {
     let snap = Store::open_read_only(incoming.join(BACKUP_DATABASE))
         .map_err(|err| RestoreError::Snapshot(err.to_string()))?;
     let node = snap
@@ -515,7 +746,11 @@ fn check_snapshot(
     if exported != text.as_bytes() {
         return Err(RestoreError::ConfigMismatch);
     }
-    Ok(text)
+    let members = snap
+        .members()
+        .map_err(|err| RestoreError::Snapshot(err.to_string()))?
+        .len();
+    Ok((text, members))
 }
 
 /// Expires every challenge and appends the restore record in the staged
@@ -570,6 +805,13 @@ pub enum VerifyRestoreError {
     /// The audit chain fails or does not extend the manifest checkpoint.
     #[error("audit chain does not extend the manifest checkpoint")]
     AuditChain(#[source] AuditError),
+    /// A `provisioned` or `active` member has no pod directory or no root
+    /// ACL in the pod data directory (E2.24).
+    #[error("member {did} has no pod directory or root acl")]
+    PodMissing {
+        /// The member.
+        did: DidNostr,
+    },
 }
 
 /// The result of a successful `verify-restore`.
@@ -595,7 +837,8 @@ fn open_for_reading(path: &Path) -> Result<Store, String> {
 }
 
 /// Proves the restored key signs for `expected` and that the restored audit
-/// chain extends the backup's manifest checkpoint.
+/// chain extends the backup's manifest checkpoint, for a node without pods.
+/// Equivalent to [`verify_restore_with_pods`] with no pod data directory.
 ///
 /// # Errors
 ///
@@ -604,6 +847,23 @@ pub fn verify_restore(
     state_dir: &Path,
     expected: &DidNostr,
     backup: &Path,
+    now: UnixTime,
+) -> Result<VerifyRestoreReport, VerifyRestoreError> {
+    verify_restore_with_pods(state_dir, expected, backup, None, now)
+}
+
+/// As [`verify_restore`], and, given the pod data directory, checks that
+/// every `provisioned` or `active` member has its pod directory
+/// `pods/<pk>/` and its root ACL `pods/<pk>.acl` (E2.24).
+///
+/// # Errors
+///
+/// One [`VerifyRestoreError`] variant per failed check.
+pub fn verify_restore_with_pods(
+    state_dir: &Path,
+    expected: &DidNostr,
+    backup: &Path,
+    pod_data_dir: Option<&Path>,
     now: UnixTime,
 ) -> Result<VerifyRestoreReport, VerifyRestoreError> {
     let signer =
@@ -641,6 +901,28 @@ pub fn verify_restore(
     let checkpoint = store
         .verify_audit_against(backup_checkpoint)
         .map_err(VerifyRestoreError::AuditChain)?;
+    if let Some(pods) = pod_data_dir {
+        let members = store
+            .members()
+            .map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
+        for member in members {
+            if !matches!(
+                member.state(),
+                stratum_node_core::MemberState::Provisioned
+                    | stratum_node_core::MemberState::Active
+            ) {
+                continue;
+            }
+            let pk = member.did().to_hex();
+            let dir_ok = fs::symlink_metadata(pods.join("pods").join(&pk))
+                .is_ok_and(|meta| meta.file_type().is_dir());
+            let acl_ok = fs::symlink_metadata(pods.join("pods").join(format!("{pk}.acl")))
+                .is_ok_and(|meta| meta.file_type().is_file());
+            if !(dir_ok && acl_ok) {
+                return Err(VerifyRestoreError::PodMissing { did: member.did() });
+            }
+        }
+    }
     Ok(VerifyRestoreReport {
         node_did: *expected,
         backup_checkpoint,
@@ -685,10 +967,74 @@ mod tests {
     use std::io;
     use std::path::Path;
 
-    use super::{install, Installed, RestoreError};
+    use super::{commit, install, rename, Installed, RestoreError};
 
     fn failing_sync(_: &Path) -> io::Result<()> {
         Err(io::Error::other("injected sync failure"))
+    }
+
+    fn failing_rename(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::other("injected rename failure"))
+    }
+
+    /// E2.24: a failure after staging, at the state install, removes the
+    /// pod entries already installed, so both destinations are as they
+    /// were.
+    #[test]
+    fn failed_state_install_rolls_back_the_pods() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let pods = dir.path().join("pods");
+        let staged_pods = pods.join(".stratum-restore-test");
+        std::fs::create_dir_all(staged_pods.join("pods").join("a")).expect("staged pods");
+        std::fs::write(staged_pods.join("pods").join("a.acl"), b"acl").expect("staged acl");
+        std::fs::create_dir(staged_pods.join(".server")).expect("staged server dir");
+        let staged_state = dir.path().join("staging").join("state");
+        std::fs::create_dir_all(&staged_state).expect("staged state");
+        let dest = dir.path().join("state");
+
+        let outcome = commit(
+            Some((&staged_pods, &pods)),
+            &staged_state,
+            &dest,
+            dir.path(),
+            failing_rename,
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(
+                outcome,
+                Err(RestoreError::Io {
+                    step: "install",
+                    ..
+                })
+            ),
+            "refused: {outcome:?}"
+        );
+        assert!(
+            std::fs::read_dir(&pods).expect("list").next().is_none(),
+            "pod destination empty again"
+        );
+        assert!(!dest.exists(), "state destination untouched");
+
+        // The same commit with a working rename installs both.
+        std::fs::create_dir_all(staged_pods.join("pods")).expect("staged pods");
+        let outcome = commit(
+            Some((&staged_pods, &pods)),
+            &staged_state,
+            &dest,
+            dir.path(),
+            rename,
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(outcome, Ok(Installed::Durable)),
+            "installed: {outcome:?}"
+        );
+        assert!(
+            pods.join("pods").is_dir() && dest.is_dir(),
+            "both installed"
+        );
+        assert!(!staged_pods.exists(), "pod staging removed");
     }
 
     /// A21: a sync failure after the install rename is reported as
@@ -706,7 +1052,7 @@ mod tests {
         let dest = dir.path().join("state");
         std::fs::create_dir(&dest).expect("empty destination");
 
-        let outcome = install(&staged, &dest, dir.path(), failing_sync).expect("renamed");
+        let outcome = install(&staged, &dest, dir.path(), rename, failing_sync).expect("renamed");
         assert!(
             matches!(outcome, Installed::Unconfirmed(_)),
             "reported as installed without confirmed durability: {outcome:?}"
@@ -727,7 +1073,7 @@ mod tests {
         let dest = dir.path().join("state");
         std::fs::create_dir(&dest).expect("destination");
         std::fs::write(dest.join("keep"), b"keep").expect("existing file");
-        let outcome = install(&staged, &dest, dir.path(), failing_sync);
+        let outcome = install(&staged, &dest, dir.path(), rename, failing_sync);
         assert!(
             matches!(
                 outcome,

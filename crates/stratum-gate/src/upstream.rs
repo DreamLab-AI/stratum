@@ -1,0 +1,301 @@
+//! Requests the gate builds and sends: to the pod server over TCP and to the
+//! controller's tenant socket over a Unix socket. One attempt each, never
+//! retried, one connection per request.
+
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, UnixStream};
+use tokio::time::Instant;
+
+use crate::http::{
+    is_dropped_response_field, parse_response_head, reason, response_framing, Conn, ConnectionEnd,
+    Framing, HeadError, ResponseHead, MAX_UPSTREAM_HEAD_BYTES,
+};
+use crate::len_u64;
+
+/// A byte stream to upstream.
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+/// Where a request goes.
+#[derive(Debug, Clone)]
+pub(crate) enum Target {
+    /// `host:port` over plain TCP.
+    Tcp(String),
+    /// A Unix socket path.
+    Unix(PathBuf),
+}
+
+/// Why an exchange failed. Nothing is retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpstreamError {
+    /// The connection could not be made.
+    Connect,
+    /// No complete response head arrived in time.
+    Timeout,
+    /// The response head was malformed or its framing ambiguous.
+    Protocol,
+    /// The connection failed while sending or receiving.
+    Io,
+}
+
+/// A request built from parsed parts.
+#[derive(Debug)]
+pub(crate) struct Outgoing {
+    pub(crate) method: String,
+    /// Path and optional `?query`.
+    pub(crate) target: String,
+    /// Header fields, already filtered to the forwarded set. `Host` and
+    /// `Connection` are added by [`Outgoing::encode`].
+    pub(crate) headers: Vec<(&'static str, String)>,
+    pub(crate) host: String,
+    pub(crate) body: Vec<u8>,
+}
+
+impl Outgoing {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256 + self.body.len());
+        out.extend_from_slice(self.method.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(self.target.as_bytes());
+        out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        out.extend_from_slice(self.host.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        for (name, value) in &self.headers {
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+/// A response head received, with the connection to read its body from.
+pub(crate) struct Answer {
+    pub(crate) head: ResponseHead,
+    pub(crate) framing: Framing,
+    conn: Conn<Box<dyn Io>>,
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answer")
+            .field("head", &self.head)
+            .field("framing", &self.framing)
+            .finish_non_exhaustive()
+    }
+}
+
+async fn connect(target: &Target) -> io::Result<Box<dyn Io>> {
+    Ok(match target {
+        Target::Tcp(addr) => {
+            let stream = TcpStream::connect(addr.as_str()).await?;
+            let _ = stream.set_nodelay(true);
+            Box::new(stream)
+        }
+        Target::Unix(path) => Box::new(UnixStream::connect(path).await?),
+    })
+}
+
+/// Sends `request` once and reads the response head, all within `timeout`.
+/// Informational (1xx) heads other than 101 are skipped.
+pub(crate) async fn exchange(
+    target: &Target,
+    request: &Outgoing,
+    timeout: Duration,
+) -> Result<Answer, UpstreamError> {
+    let deadline = Instant::now() + timeout;
+    let stream = match tokio::time::timeout_at(deadline, connect(target)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => return Err(UpstreamError::Connect),
+        Err(_) => return Err(UpstreamError::Timeout),
+    };
+    let mut conn = Conn::new(stream);
+    match tokio::time::timeout_at(deadline, conn.write_all(&request.encode())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(UpstreamError::Io),
+        Err(_) => return Err(UpstreamError::Timeout),
+    }
+    loop {
+        let raw = match conn.read_head(MAX_UPSTREAM_HEAD_BYTES, deadline).await {
+            Ok(raw) => raw,
+            Err(HeadError::TimedOut) => return Err(UpstreamError::Timeout),
+            Err(HeadError::Grammar(_)) => return Err(UpstreamError::Protocol),
+            Err(HeadError::Closed | HeadError::Io) => return Err(UpstreamError::Io),
+        };
+        let head = parse_response_head(&raw).ok_or(UpstreamError::Protocol)?;
+        if head.status == 101 {
+            return Err(UpstreamError::Protocol);
+        }
+        if head.status < 200 {
+            continue;
+        }
+        let framing = response_framing(&head, &request.method).ok_or(UpstreamError::Protocol)?;
+        return Ok(Answer {
+            head,
+            framing,
+            conn,
+        });
+    }
+}
+
+/// Why relaying a response body stopped early. Either way the caller's
+/// connection is closed, since its framing is broken.
+#[derive(Debug)]
+pub(crate) enum RelayError {
+    Upstream,
+    Caller,
+}
+
+/// The caller-side head for `answer`: status, the end-to-end fields that
+/// are not dropped, then the gate's own framing.
+fn caller_head(answer: &Answer, end: ConnectionEnd) -> Vec<u8> {
+    let status = answer.head.status;
+    let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status)).into_bytes();
+    let mut original_length = None;
+    for (name, value) in &answer.head.headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            original_length = Some(value.as_slice());
+        }
+        if is_dropped_response_field(name) {
+            continue;
+        }
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value);
+        head.extend_from_slice(b"\r\n");
+    }
+    match answer.framing {
+        Framing::Length(n) => head.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes()),
+        Framing::Chunked | Framing::Close => {
+            head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+        Framing::Empty => {
+            // A HEAD answer (or a 304) may state the length a GET would have.
+            if let Some(value) = original_length.filter(|_| status != 204) {
+                head.extend_from_slice(b"Content-Length: ");
+                head.extend_from_slice(value);
+                head.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    if end == ConnectionEnd::Close {
+        head.extend_from_slice(b"Connection: close\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    head
+}
+
+/// Reads the next piece of a chunked or close-delimited body; `None` at its
+/// end.
+async fn next_piece(answer: &mut Answer, stall: Duration) -> io::Result<Option<Vec<u8>>> {
+    if answer.framing == Framing::Chunked {
+        answer.conn.read_chunk(stall).await
+    } else {
+        let data = answer.conn.read_some(64 * 1024, stall).await?;
+        Ok((!data.is_empty()).then_some(data))
+    }
+}
+
+/// Writes `answer` to the caller: the head from [`caller_head`], then the
+/// body, re-framed. Returns the bytes written, also on failure.
+pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
+    mut answer: Answer,
+    caller: &mut Conn<S>,
+    end: ConnectionEnd,
+    stall: Duration,
+) -> Result<u64, (RelayError, u64)> {
+    let head = caller_head(&answer, end);
+    let mut written: u64 = 0;
+    caller
+        .write_all(&head)
+        .await
+        .map_err(|_| (RelayError::Caller, written))?;
+    written += len_u64(head.len());
+    match answer.framing {
+        Framing::Empty => {}
+        Framing::Length(total) => {
+            let mut left = total;
+            while left > 0 {
+                let max = usize::try_from(left.min(64 * 1024)).unwrap_or(64 * 1024);
+                let data = answer
+                    .conn
+                    .read_some(max, stall)
+                    .await
+                    .map_err(|_| (RelayError::Upstream, written))?;
+                if data.is_empty() {
+                    return Err((RelayError::Upstream, written));
+                }
+                caller
+                    .write_all(&data)
+                    .await
+                    .map_err(|_| (RelayError::Caller, written))?;
+                left -= len_u64(data.len());
+                written += len_u64(data.len());
+            }
+        }
+        Framing::Chunked | Framing::Close => {
+            while let Some(data) = next_piece(&mut answer, stall)
+                .await
+                .map_err(|_| (RelayError::Upstream, written))?
+            {
+                let mut framed = format!("{:x}\r\n", data.len()).into_bytes();
+                framed.extend_from_slice(&data);
+                framed.extend_from_slice(b"\r\n");
+                caller
+                    .write_all(&framed)
+                    .await
+                    .map_err(|_| (RelayError::Caller, written))?;
+                written += len_u64(framed.len());
+            }
+            caller
+                .write_all(b"0\r\n\r\n")
+                .await
+                .map_err(|_| (RelayError::Caller, written))?;
+            written += 5;
+        }
+    }
+    Ok(written)
+}
+
+/// Reads a whole response body into memory, up to `limit` bytes; used for
+/// the directory answer.
+pub(crate) async fn read_whole(
+    mut answer: Answer,
+    limit: usize,
+    stall: Duration,
+) -> Result<(u16, Vec<u8>), UpstreamError> {
+    let mut body = Vec::new();
+    match answer.framing {
+        Framing::Empty => {}
+        Framing::Length(n) => {
+            let n = usize::try_from(n).map_err(|_| UpstreamError::Protocol)?;
+            if n > limit {
+                return Err(UpstreamError::Protocol);
+            }
+            body = answer
+                .conn
+                .read_body(n, stall)
+                .await
+                .map_err(|_| UpstreamError::Io)?;
+        }
+        Framing::Chunked | Framing::Close => {
+            while let Some(data) = next_piece(&mut answer, stall)
+                .await
+                .map_err(|_| UpstreamError::Io)?
+            {
+                body.extend_from_slice(&data);
+                if body.len() > limit {
+                    return Err(UpstreamError::Protocol);
+                }
+            }
+        }
+    }
+    Ok((answer.head.status, body))
+}

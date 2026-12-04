@@ -1,0 +1,307 @@
+//! Gate decisions 5 to 9 against the stand-ins: signatures, membership of
+//! both ends, and the replay cache (E2.13).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use stratum_node_core::NostrSecretKey;
+
+use crate::common::{
+    get_req, key, options, pk, send, sign, Controller, Dir, Harness, LogCapture, Upstream, T0,
+};
+
+#[tokio::test]
+async fn unsigned_is_401_with_challenge() {
+    let h = Harness::start().await;
+    let r = send(h.addr, &get_req(&format!("/pods/{}/x", pk(&h.a)), None)).await;
+    assert_eq!(r.status, 401, "unsigned");
+    assert_eq!(r.header("www-authenticate"), Some("Nostr"), "challenge");
+    let r = send(
+        h.addr,
+        &get_req(&format!("/pods/{}/x", pk(&h.a)), Some("Nostr !!!")),
+    )
+    .await;
+    assert_eq!(r.status, 401, "not base64");
+    assert_eq!(r.header("www-authenticate"), Some("Nostr"), "challenge");
+    let r = send(
+        h.addr,
+        &get_req(&format!("/pods/{}/x", pk(&h.a)), Some("Basic YTpi")),
+    )
+    .await;
+    assert_eq!(r.status, 401, "other scheme");
+    assert_eq!(h.upstream.count(), 0, "nothing forwarded");
+}
+
+#[tokio::test]
+async fn member_reaches_own_and_other_active_pods() {
+    let h = Harness::start().await;
+    let own = format!("/pods/{}/private/x.txt", pk(&h.a));
+    let r = send(h.addr, &h.signed_put(&h.a, &own, b"hello")).await;
+    assert_eq!(r.status, 201, "own write forwarded");
+    let other = format!("/pods/{}/private/x.txt", pk(&h.b));
+    let r = send(h.addr, &h.signed_get(&h.a, &other)).await;
+    assert_eq!(
+        r.status, 201,
+        "cross-pod read is left to the pod server's ACL"
+    );
+    assert_eq!(h.upstream.count(), 2, "both forwarded");
+}
+
+#[tokio::test]
+async fn non_member_is_403_before_any_signature_check() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/x", pk(&h.a));
+    let r = send(h.addr, &h.signed_get(&h.c, &target)).await;
+    assert_eq!(r.status, 403, "non-member");
+    assert_eq!(r.error_code(), "forbidden", "code");
+    // A header naming C but signed by A (a broken signature) is still 403:
+    // no signature is verified for a key outside the directory.
+    let forged = forge_author(&sign(&h.a, "GET", &target, None, h.now()), &h.c);
+    let r = send(h.addr, &get_req(&target, Some(&forged))).await;
+    assert_eq!(r.status, 403, "unverified non-member");
+    // The same forgery naming B, a member, fails verification: 401.
+    let forged = forge_author(&sign(&h.a, "GET", &target, None, h.now()), &h.b);
+    let r = send(h.addr, &get_req(&target, Some(&forged))).await;
+    assert_eq!(r.status, 401, "member with a bad signature");
+    assert_eq!(h.upstream.count(), 0, "nothing forwarded");
+}
+
+/// Rewrites the `pubkey` of a signed header, breaking its signature.
+fn forge_author(header: &str, to: &NostrSecretKey) -> String {
+    use base64::Engine as _;
+    let token = header.strip_prefix("Nostr ").expect("scheme");
+    let json = base64::engine::general_purpose::STANDARD
+        .decode(token)
+        .expect("base64");
+    let mut event: serde_json::Value = serde_json::from_slice(&json).expect("json");
+    event["pubkey"] = serde_json::Value::String(pk(to));
+    format!(
+        "Nostr {}",
+        base64::engine::general_purpose::STANDARD.encode(event.to_string())
+    )
+}
+
+#[tokio::test]
+async fn signature_checks_are_401() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/x", pk(&h.a));
+    let now = h.now();
+    let cases = [
+        (
+            "other path",
+            sign(&h.a, "GET", &format!("/pods/{}/y", pk(&h.a)), None, now),
+        ),
+        ("other method", sign(&h.a, "HEAD", &target, None, now)),
+        ("too old", sign(&h.a, "GET", &target, None, now - 61)),
+        ("too new", sign(&h.a, "GET", &target, None, now + 61)),
+        (
+            "query added",
+            sign(&h.a, "GET", &format!("{target}?a=1"), None, now),
+        ),
+    ];
+    for (name, auth) in cases {
+        let r = send(h.addr, &get_req(&target, Some(&auth))).await;
+        assert_eq!(r.status, 401, "{name}");
+        assert_eq!(r.error_code(), "unauthorized", "{name}: code");
+    }
+    // Another origin.
+    let url = format!("https://other.test{target}");
+    let auth =
+        h.a.sign_request(
+            &stratum_node_core::ExpectedRequest::new("GET", &url, None),
+            stratum_node_core::UnixTime::from_secs(now),
+            &[9; 32],
+        )
+        .expect("sign");
+    let r = send(h.addr, &get_req(&target, Some(&auth))).await;
+    assert_eq!(r.status, 401, "other origin");
+    assert_eq!(h.upstream.count(), 0, "nothing forwarded");
+}
+
+#[tokio::test]
+async fn the_url_includes_the_query_exactly_as_received() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/x?b=2&a=%41+c", pk(&h.a));
+    let r = send(h.addr, &h.signed_get(&h.a, &target)).await;
+    assert_eq!(r.status, 201, "forwarded");
+    assert!(
+        h.upstream
+            .last()
+            .head
+            .starts_with(&format!("GET {target} HTTP/1.1\r\n")),
+        "query forwarded as received"
+    );
+    let empty = format!("/pods/{}/x?", pk(&h.a));
+    let r = send(h.addr, &h.signed_get(&h.a, &empty)).await;
+    assert_eq!(r.status, 201, "empty query forwarded");
+    assert!(
+        h.upstream
+            .last()
+            .head
+            .starts_with(&format!("GET {empty} HTTP/1.1\r\n")),
+        "the bare ? is kept"
+    );
+}
+
+#[tokio::test]
+async fn owner_must_be_active() {
+    let d = key(4);
+    let p = key(5);
+    let (dk, pkey) = (pk(&d), pk(&p));
+    let h = Harness::start_with(
+        |o| o,
+        |dir| {
+            dir.members.push((pkey.clone(), "provisioned"));
+        },
+    )
+    .await;
+    // D is no member: 404 on its pod.
+    let r = send(h.addr, &h.signed_get(&h.a, &format!("/pods/{dk}/x"))).await;
+    assert_eq!(r.status, 404, "owner not a member");
+    // P is provisioned: others get 404, P reaches its own pod only.
+    let r = send(h.addr, &h.signed_get(&h.a, &format!("/pods/{pkey}/x"))).await;
+    assert_eq!(r.status, 404, "provisioned owner, other requester");
+    let r = send(h.addr, &h.signed_get(&p, &format!("/pods/{pkey}/x"))).await;
+    assert_eq!(r.status, 201, "provisioned owner reaches own pod");
+    let r = send(h.addr, &h.signed_get(&p, &format!("/pods/{}/x", pk(&h.a)))).await;
+    assert_eq!(
+        r.status, 403,
+        "provisioned member is not a requester elsewhere"
+    );
+    assert_eq!(h.upstream.count(), 1, "one forwarded");
+}
+
+#[tokio::test]
+async fn replayed_event_is_401() {
+    let h = Harness::start().await;
+    let raw = h.signed_get(&h.a, &format!("/pods/{}/x", pk(&h.a)));
+    assert_eq!(send(h.addr, &raw).await.status, 201, "first");
+    let r = send(h.addr, &raw).await;
+    assert_eq!(r.status, 401, "replay");
+    assert_eq!(h.upstream.count(), 1, "forwarded once");
+    // Kept until created_at + 60, then purged; by then it is stale anyway.
+    h.clock.advance(60);
+    assert_eq!(send(h.addr, &raw).await.status, 401, "still kept at +60");
+    h.clock.advance(1);
+    assert_eq!(send(h.addr, &raw).await.status, 401, "stale at +61");
+    assert_eq!(h.upstream.count(), 1, "never forwarded again");
+}
+
+#[tokio::test]
+async fn concurrent_duplicates_forward_exactly_once() {
+    let h = Harness::start().await;
+    let raw = Arc::new(h.signed_get(&h.a, &format!("/pods/{}/x", pk(&h.a))));
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let raw = Arc::clone(&raw);
+        let addr = h.addr;
+        tasks.push(tokio::spawn(async move { send(addr, &raw).await.status }));
+    }
+    let mut statuses = Vec::new();
+    for t in tasks {
+        statuses.push(t.await.expect("task"));
+    }
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 201).count(),
+        1,
+        "one forwarded: {statuses:?}"
+    );
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 401).count(),
+        15,
+        "the rest refused: {statuses:?}"
+    );
+    assert_eq!(h.upstream.count(), 1, "upstream saw one");
+}
+
+#[tokio::test]
+async fn full_cache_refuses_and_keeps_live_entries() {
+    let h = Harness::start_with(|o| o.with_replay_capacity(2), |_| {}).await;
+    let target = |n: u8| format!("/pods/{}/f{n}", pk(&h.a));
+    let first = h.signed_get(&h.a, &target(1));
+    assert_eq!(send(h.addr, &first).await.status, 201, "one");
+    assert_eq!(
+        send(h.addr, &h.signed_get(&h.a, &target(2))).await.status,
+        201,
+        "two"
+    );
+    let r = send(h.addr, &h.signed_get(&h.a, &target(3))).await;
+    assert_eq!(r.status, 503, "full");
+    assert_eq!(r.error_code(), "gate_unavailable", "code");
+    assert_eq!(
+        send(h.addr, &first).await.status,
+        401,
+        "live entry not evicted"
+    );
+    assert_eq!(h.upstream.count(), 2, "two forwarded");
+    // Once the first two expire there is room again.
+    h.clock.advance(61);
+    assert_eq!(
+        send(h.addr, &h.signed_get(&h.a, &target(4))).await.status,
+        201,
+        "room"
+    );
+}
+
+#[tokio::test]
+async fn refused_requests_are_not_recorded() {
+    // C's request is refused at the membership check; once C is admitted the
+    // same signed request is forwarded, so the refusal recorded nothing.
+    let h = Harness::start().await;
+    let raw = h.signed_get(&h.c, &format!("/pods/{}/x", pk(&h.a)));
+    assert_eq!(send(h.addr, &raw).await.status, 403, "not yet a member");
+    let c = pk(&h.c);
+    h.controller.update(|d| {
+        d.rev += 1;
+        d.members.push((c, "active"));
+    });
+    let mut status = 0;
+    for _ in 0..100 {
+        status = send(h.addr, &raw).await.status;
+        if status != 403 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status, 201, "forwarded after admission");
+    assert_eq!(h.upstream.count(), 1, "once");
+}
+
+#[tokio::test]
+async fn events_from_before_start_are_refused_for_sixty_seconds() {
+    // A simulated restart: a new gate starts at T0 + 100 while events signed
+    // at T0 + 95 (perhaps already spent at the previous gate) are fresh.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let upstream = Upstream::start().await;
+    let a = key(1);
+    let _controller = Controller::start(tmp.path(), Dir::new(vec![(pk(&a), "active")]));
+    let clock = stratum_gate::ManualClock::new(T0 + 100);
+    let log = LogCapture::default();
+    let gate = stratum_gate::start(options(&upstream, tmp.path(), &clock, &log))
+        .await
+        .expect("start");
+    let addr = gate.local_addr();
+    let target = format!("/pods/{}/x", pk(&a));
+    for _ in 0..250 {
+        if send(addr, &get_req(&target, None)).await.status != 503 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let old = get_req(&target, Some(&sign(&a, "GET", &target, None, T0 + 95)));
+    let r = send(addr, &old).await;
+    assert_eq!(r.status, 401, "dated before the gate's start");
+    let fresh = get_req(&target, Some(&sign(&a, "GET", &target, None, T0 + 100)));
+    assert_eq!(send(addr, &fresh).await.status, 201, "dated at start");
+    // At the last second of the first 60, an event from before start that
+    // is still inside the signing window is refused.
+    clock.set(T0 + 159);
+    let late = get_req(&target, Some(&sign(&a, "GET", &target, None, T0 + 99)));
+    assert_eq!(
+        send(addr, &late).await.status,
+        401,
+        "still inside the first 60 s"
+    );
+    assert_eq!(upstream.count(), 1, "one forwarded");
+    gate.shutdown().await;
+}

@@ -1,0 +1,845 @@
+//! A stand-in gate for the tenant commands: plain HTTP on loopback, the
+//! Step 2 request grammar, `Host` and signed-URL checks against a canonical
+//! origin, the admission routes, and an in-memory pod store that serves
+//! listings in the JSON-LD shape the pod server was observed to write. It
+//! can misbehave on request.
+
+#![allow(
+    dead_code,
+    unreachable_pub,
+    clippy::allow_attributes,
+    reason = "shared by several test crates, each using a different subset"
+)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use base64::Engine as _;
+use serde_json::{json, Value as Json};
+use stratum_node_core::{
+    admission_notice_v1_sha256, verify_request, AdmissionClaim, DidNostr, ExpectedRequest,
+    InvitationId, MemberState, NostrSecretKey, RequestPolicy, Sha256Digest, UnixTime,
+    ADMISSION_NOTICE_V1,
+};
+
+/// The canonical origin the stand-in gate serves.
+pub const ORIGIN: &str = "https://stratum.test";
+/// Its authority, the only `Host` accepted.
+pub const AUTHORITY: &str = "stratum.test";
+
+/// One request as the stand-in received it.
+#[derive(Debug, Clone)]
+pub struct GateRequest {
+    pub method: String,
+    /// The request target as received (path and query).
+    pub target: String,
+    /// Header names lowercased, duplicates kept, in arrival order.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// The verified signer, when an `Authorization` header verified.
+    pub signer: Option<DidNostr>,
+    /// The event ID in the `Authorization` header, if any.
+    pub event_id: Option<String>,
+    /// The raw `Authorization` value.
+    pub authorization: Option<String>,
+}
+
+impl GateRequest {
+    /// Returns the first value of a header.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let name = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Returns the path part of the target.
+    pub fn path(&self) -> &str {
+        self.target.split('?').next().unwrap_or("")
+    }
+}
+
+/// A member of the stand-in node.
+#[derive(Debug, Clone)]
+pub struct Member {
+    pub state: MemberState,
+    pub operation_id: String,
+    /// How many more operation polls answer `reserved` before the member is
+    /// provisioned.
+    pub polls_left: u32,
+    pub last_error: Option<String>,
+}
+
+/// A stored pod resource.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// A forced response.
+#[derive(Debug, Clone)]
+pub struct Forced {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// The mutable state of the stand-in.
+pub struct GateState {
+    pub node: DidNostr,
+    pub members: HashMap<DidNostr, Member>,
+    /// Invitation (hex) → (subject, used).
+    pub invitations: HashMap<String, (DidNostr, bool)>,
+    /// Pod path → resource. Containers are keys ending in `/` with empty
+    /// bytes.
+    pub pods: BTreeMap<String, Stored>,
+    /// Event ID → stored redeem response.
+    pub stored: HashMap<String, (u16, String)>,
+    /// Every event ID presented so far: a second presentation is refused
+    /// with 401, as the gate's replay cache and the pod server do.
+    pub seen_events: BTreeSet<String>,
+    pub requests: Vec<GateRequest>,
+    /// Everything that broke the grammar or the signing rules.
+    pub violations: Vec<String>,
+    pub polls_to_provision: u32,
+    pub notice_node: Option<DidNostr>,
+    pub notice_origin: Option<String>,
+    pub notice_text: Option<String>,
+    pub notice_hash: Option<String>,
+    /// Commit the next redemption but close without answering.
+    pub drop_next_redeem: bool,
+    /// (method, path) → forced response.
+    pub forced: HashMap<(String, String), Forced>,
+    /// Container → extra `ldp:contains` entries.
+    pub extra_children: HashMap<String, Vec<Json>>,
+    /// Paths answered with a redirect.
+    pub redirects: BTreeSet<String>,
+    /// Paths deleted just before their first `GET` is answered.
+    pub vanish_on_get: BTreeSet<String>,
+    /// Paths whose bytes change right after their first `GET`.
+    pub change_after_get: BTreeSet<String>,
+    /// Error bodies echo the `Authorization` value they received.
+    pub echo_authorization: bool,
+    /// The probe reads back other bytes.
+    pub corrupt_probe: bool,
+    /// Refuse this many more signed pod requests with 503 `gate_unavailable`
+    /// and `Retry-After: 0`, as a paused gate does.
+    pub busy_next: u32,
+}
+
+/// A stand-in gate on an ephemeral loopback port.
+pub struct StandInGate {
+    pub port: u16,
+    pub state: Arc<Mutex<GateState>>,
+}
+
+impl StandInGate {
+    /// Starts a gate for the node `node`.
+    pub fn start(node: DidNostr) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind stand-in gate");
+        let port = listener.local_addr().expect("addr").port();
+        let state = Arc::new(Mutex::new(GateState {
+            node,
+            members: HashMap::new(),
+            invitations: HashMap::new(),
+            pods: BTreeMap::new(),
+            stored: HashMap::new(),
+            seen_events: BTreeSet::new(),
+            requests: Vec::new(),
+            violations: Vec::new(),
+            polls_to_provision: 1,
+            notice_node: None,
+            notice_origin: None,
+            notice_text: None,
+            notice_hash: None,
+            drop_next_redeem: false,
+            forced: HashMap::new(),
+            extra_children: HashMap::new(),
+            redirects: BTreeSet::new(),
+            vanish_on_get: BTreeSet::new(),
+            change_after_get: BTreeSet::new(),
+            echo_authorization: false,
+            corrupt_probe: false,
+            busy_next: 0,
+        }));
+        let st = Arc::clone(&state);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let st = Arc::clone(&st);
+                thread::spawn(move || handle(stream, &st));
+            }
+        });
+        Self { port, state }
+    }
+
+    /// Returns `127.0.0.1:<port>`, for `--connect`.
+    pub fn connect(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    /// Returns the environment that points tenant commands at this gate.
+    pub fn env(&self) -> Vec<(String, String)> {
+        vec![
+            ("STRATUM_ORIGIN".to_owned(), ORIGIN.to_owned()),
+            ("STRATUM_CONNECT".to_owned(), self.connect()),
+        ]
+    }
+
+    /// Changes the state.
+    pub fn with<R>(&self, f: impl FnOnce(&mut GateState) -> R) -> R {
+        f(&mut self.state.lock().expect("lock"))
+    }
+
+    /// Returns and clears the recorded requests.
+    pub fn take(&self) -> Vec<GateRequest> {
+        std::mem::take(&mut self.state.lock().expect("lock").requests)
+    }
+
+    /// Returns the violations recorded so far.
+    pub fn violations(&self) -> Vec<String> {
+        self.state.lock().expect("lock").violations.clone()
+    }
+
+    /// Issues an invitation for `subject` and returns its identifier.
+    pub fn invite(&self, subject: DidNostr) -> InvitationId {
+        let id = InvitationId::from_bytes([0x5a; 16]);
+        self.with(|st| st.invitations.insert(id.to_hex(), (subject, false)));
+        id
+    }
+
+    /// Makes `owner` a member in `state` with a provisioned pod.
+    pub fn add_member(&self, owner: DidNostr, state: MemberState) {
+        self.with(|st| {
+            st.members.insert(
+                owner,
+                Member {
+                    state,
+                    operation_id: format!("op-{}", &owner.to_hex()[..16]),
+                    polls_left: 0,
+                    last_error: None,
+                },
+            );
+            provision(st, owner);
+        });
+    }
+
+    /// Writes a resource directly into the store.
+    pub fn put(&self, path: &str, content_type: &str, bytes: &[u8]) {
+        self.with(|st| {
+            st.pods.insert(
+                path.to_owned(),
+                Stored {
+                    content_type: content_type.to_owned(),
+                    bytes: bytes.to_vec(),
+                },
+            );
+        });
+    }
+
+    /// Forces a response for a method and path.
+    pub fn force(&self, method: &str, path: &str, status: u16, body: &str) {
+        self.with(|st| {
+            st.forced.insert(
+                (method.to_owned(), path.to_owned()),
+                Forced {
+                    status,
+                    headers: Vec::new(),
+                    body: body.to_owned(),
+                },
+            );
+        });
+    }
+}
+
+/// Creates the pod root and root ACL of `owner`.
+fn provision(st: &mut GateState, owner: DidNostr) {
+    let pk = owner.to_hex();
+    st.pods
+        .entry(format!("/pods/{pk}/"))
+        .or_insert_with(|| Stored {
+            content_type: String::new(),
+            bytes: Vec::new(),
+        });
+    st.pods
+        .entry(format!("/pods/{pk}.acl"))
+        .or_insert_with(|| Stored {
+            content_type: "text/turtle".to_owned(),
+            bytes: format!(
+                "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n<#owner> a acl:Authorization; \
+                 acl:agent <did:nostr:{pk}>; acl:accessTo </pods/{pk}/>; acl:default </pods/{pk}/>; \
+                 acl:mode acl:Read, acl:Write, acl:Control.\n"
+            )
+            .into_bytes(),
+        });
+}
+
+/// The entity tag of `bytes`: their quoted SHA-256.
+pub fn etag(bytes: &[u8]) -> String {
+    format!("\"{}\"", Sha256Digest::of(bytes))
+}
+
+/// Reads one request, answers it and closes the connection.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the whole request grammar check in one place, in the order the gate applies it"
+)]
+fn handle(stream: TcpStream, state: &Mutex<GateState>) {
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let request_line = line.trim_end().to_owned();
+    let mut headers = Vec::new();
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).unwrap_or(0) == 0 {
+            return;
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        let (name, value) = header.split_once(':').expect("header line");
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+    }
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or("").to_owned();
+    let target = parts.next().unwrap_or("").to_owned();
+    let version = parts.next().unwrap_or("").to_owned();
+    let count = |name: &str| headers.iter().filter(|(n, _)| n == name).count();
+    let mut violations = Vec::new();
+    if version != "HTTP/1.1" {
+        violations.push(format!("{request_line}: not HTTP/1.1"));
+    }
+    if !target.starts_with('/') {
+        violations.push(format!("{request_line}: target not in origin form"));
+    }
+    // The first five are the grammar's; `accept` and `user-agent` would only
+    // repeat if the client library added its own beside the client's.
+    for name in [
+        "host",
+        "authorization",
+        "content-length",
+        "content-type",
+        "origin",
+        "accept",
+        "user-agent",
+    ] {
+        if count(name) > 1 {
+            violations.push(format!("{request_line}: more than one {name}"));
+        }
+    }
+    for name in ["transfer-encoding", "upgrade", "expect"] {
+        if count(name) > 0 {
+            violations.push(format!("{request_line}: carries {name}"));
+        }
+    }
+    for (name, value) in &headers {
+        if name == "connection"
+            && !matches!(value.to_ascii_lowercase().as_str(), "keep-alive" | "close")
+        {
+            violations.push(format!("{request_line}: connection {value}"));
+        }
+    }
+    if method == "PUT" && count("content-length") == 0 {
+        violations.push(format!("{request_line}: PUT without content-length"));
+    }
+    let length: usize = headers
+        .iter()
+        .find(|(n, _)| n == "content-length")
+        .map_or(0, |(_, v)| v.parse().expect("content-length"));
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).expect("read body");
+
+    let host = headers
+        .iter()
+        .find(|(n, _)| n == "host")
+        .map(|(_, v)| v.clone());
+    if host.as_deref() != Some(AUTHORITY) {
+        violations.push(format!("{request_line}: host {host:?}"));
+    }
+    let authorization = headers
+        .iter()
+        .find(|(n, _)| n == "authorization")
+        .map(|(_, v)| v.clone());
+    let mut signer = None;
+    let mut event_id = None;
+    if let Some(auth) = &authorization {
+        event_id = Some(event_id_of(auth));
+        let url = format!("{ORIGIN}{target}");
+        let signed_body = matches!(method.as_str(), "PUT" | "POST").then_some(body.as_slice());
+        match verify_request(
+            auth,
+            &ExpectedRequest::new(&method, &url, signed_body),
+            now(),
+            &RequestPolicy::new(),
+        ) {
+            Ok(verified) => signer = Some(verified.signer()),
+            Err(err) => violations.push(format!("{request_line}: signature {err}")),
+        }
+    }
+    let request = GateRequest {
+        method,
+        target,
+        headers,
+        body,
+        signer,
+        event_id,
+        authorization,
+    };
+    let reply = {
+        let mut st = state.lock().expect("lock");
+        st.requests.push(request.clone());
+        let bad = !violations.is_empty();
+        st.violations.extend(violations);
+        if bad {
+            Some(envelope(
+                400,
+                "bad_request",
+                "the stand-in gate refused the request",
+            ))
+        } else {
+            respond(&request, &mut st)
+        }
+    };
+    let mut stream = stream;
+    if let Some(reply) = reply {
+        let mut head = format!("HTTP/1.1 {} X\r\n", reply.status);
+        for (name, value) in &reply.headers {
+            let _ = write!(head, "{name}: {value}\r\n");
+        }
+        let _ = write!(
+            head,
+            "Content-Length: {}
+Connection: close
+
+",
+            reply.body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        if request.method != "HEAD" {
+            let _ = stream.write_all(&reply.body);
+        }
+        let _ = stream.flush();
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// A response the stand-in sends.
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// An error in the envelope.
+fn envelope(status: u16, code: &str, message: &str) -> Reply {
+    Reply {
+        status,
+        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+        body: json!({"error": {"code": code, "message": message}})
+            .to_string()
+            .into_bytes(),
+    }
+}
+
+/// A pod server error: plain text, not the envelope.
+fn plain(status: u16, text: &str) -> Reply {
+    Reply {
+        status,
+        headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+        body: text.as_bytes().to_vec(),
+    }
+}
+
+/// A JSON success.
+fn ok_json(value: &Json) -> Reply {
+    Reply {
+        status: 200,
+        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+        body: value.to_string().into_bytes(),
+    }
+}
+
+/// Routes one request.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per stand-in route reads better whole"
+)]
+fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
+    let path = req.path().to_owned();
+    // A redemption looks up its stored response first (E2.5), so it checks
+    // replays itself.
+    if path != "/api/v1/admission/redeem" {
+        if let Some(event) = &req.event_id {
+            if !st.seen_events.insert(event.clone()) {
+                st.violations.push(format!(
+                    "{} {}: event presented twice",
+                    req.method, req.target
+                ));
+                return Some(envelope(401, "unauthorized", "event already used"));
+            }
+        }
+    }
+    if st.busy_next > 0 && path.starts_with("/pods/") && req.authorization.is_some() {
+        st.busy_next -= 1;
+        let mut reply = envelope(503, "gate_unavailable", "writes are paused");
+        reply
+            .headers
+            .push(("Retry-After".to_owned(), "0".to_owned()));
+        return Some(reply);
+    }
+    if let Some(forced) = st.forced.get(&(req.method.clone(), path.clone())) {
+        let mut body = forced.body.clone();
+        if st.echo_authorization {
+            body = body.replace("{auth}", req.authorization.as_deref().unwrap_or(""));
+        }
+        return Some(Reply {
+            status: forced.status,
+            headers: forced.headers.clone(),
+            body: body.into_bytes(),
+        });
+    }
+    if st.echo_authorization && req.authorization.is_some() {
+        let auth = req.authorization.clone().unwrap_or_default();
+        let token = auth.strip_prefix("Nostr ").unwrap_or("").to_owned();
+        return Some(Reply {
+            status: 403,
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: json!({"error": {"code": "forbidden",
+                "message": format!("refused {auth} and {token}"),
+                "errors": [{"path": token, "message": auth}]}})
+            .to_string()
+            .into_bytes(),
+        });
+    }
+    match (req.method.as_str(), path.as_str()) {
+        ("GET", "/api/v1/admission/notice") => {
+            let text = st
+                .notice_text
+                .clone()
+                .unwrap_or_else(|| ADMISSION_NOTICE_V1.to_owned());
+            let hash = st
+                .notice_hash
+                .clone()
+                .unwrap_or_else(|| Sha256Digest::of(text.as_bytes()).to_hex());
+            Some(ok_json(&json!({
+                "node": st.notice_node.unwrap_or(st.node),
+                "origin": st.notice_origin.clone().unwrap_or_else(|| ORIGIN.to_owned()),
+                "notice": text,
+                "notice_sha256": hash,
+            })))
+        }
+        ("POST", "/api/v1/admission/redeem") => redeem(req, st),
+        ("GET", "/api/v1/admission/operation") => {
+            let Some(signer) = req.signer else {
+                return Some(envelope(401, "unauthorized", "signature required"));
+            };
+            let Some(member) = st.members.get_mut(&signer) else {
+                return Some(envelope(404, "not_found", "no membership"));
+            };
+            if member.state == MemberState::Reserved {
+                if member.polls_left == 0 {
+                    member.state = MemberState::Provisioned;
+                } else {
+                    member.polls_left -= 1;
+                }
+            }
+            let member = member.clone();
+            if member.state == MemberState::Provisioned {
+                provision(st, signer);
+            }
+            Some(ok_json(&operation_json(&signer, &member)))
+        }
+        ("POST", "/api/v1/admission/confirm") => {
+            let Some(signer) = req.signer else {
+                return Some(envelope(401, "unauthorized", "signature required"));
+            };
+            let body: Json = serde_json::from_slice(&req.body).unwrap_or(Json::Null);
+            let node = st.node;
+            let Some(member) = st.members.get_mut(&signer) else {
+                return Some(envelope(403, "forbidden", "not a member"));
+            };
+            if body["node"] != json!(node) || body["operation_id"] != json!(member.operation_id) {
+                return Some(envelope(400, "bad_request", "wrong confirmation body"));
+            }
+            if !matches!(member.state, MemberState::Provisioned | MemberState::Active) {
+                return Some(envelope(409, "conflict", "not provisioned"));
+            }
+            member.state = MemberState::Active;
+            Some(ok_json(&json!({
+                "did": signer,
+                "state": "active",
+                "pod_url": format!("{ORIGIN}/pods/{}/", signer.to_hex()),
+            })))
+        }
+        _ if path.starts_with("/pods/") => Some(pod(req, st, &path)),
+        _ => Some(envelope(404, "not_found", "no such route")),
+    }
+}
+
+/// The operation response for a member.
+fn operation_json(did: &DidNostr, member: &Member) -> Json {
+    json!({
+        "operation_id": member.operation_id,
+        "did": did,
+        "state": member.state,
+        "pod_url": format!("{ORIGIN}/pods/{}/", did.to_hex()),
+        "last_error": member.last_error,
+    })
+}
+
+/// `POST /api/v1/admission/redeem`.
+fn redeem(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
+    let Some(signer) = req.signer else {
+        return Some(envelope(401, "unauthorized", "signature required"));
+    };
+    let event = req.event_id.clone().unwrap_or_default();
+    if let Some((status, body)) = st.stored.get(&event) {
+        return Some(Reply {
+            status: *status,
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: body.clone().into_bytes(),
+        });
+    }
+    if !st.seen_events.insert(event.clone()) {
+        st.violations.push(format!(
+            "{} {}: event presented twice",
+            req.method, req.target
+        ));
+        return Some(envelope(401, "unauthorized", "event already used"));
+    }
+    let Ok(claim) = AdmissionClaim::parse(&req.body) else {
+        return Some(envelope(400, "bad_request", "not an admission claim"));
+    };
+    if claim
+        .check(&st.node, &signer, &admission_notice_v1_sha256())
+        .is_err()
+    {
+        return Some(envelope(403, "invitation_refused", "claim refused"));
+    }
+    if let Some(member) = st.members.get(&signer) {
+        return Some(ok_json(&operation_json(&signer, member)));
+    }
+    let key = claim.invitation().to_hex();
+    match st.invitations.get_mut(&key) {
+        Some((subject, used)) if *subject == signer && !*used => *used = true,
+        _ => return Some(envelope(403, "invitation_refused", "invitation refused")),
+    }
+    let member = Member {
+        state: MemberState::Reserved,
+        operation_id: format!("op-{}", &signer.to_hex()[..16]),
+        polls_left: st.polls_to_provision,
+        last_error: None,
+    };
+    let body = json!({
+        "operation_id": member.operation_id,
+        "did": signer,
+        "state": "reserved",
+        "pod_url": format!("{ORIGIN}/pods/{}/", signer.to_hex()),
+    })
+    .to_string();
+    st.members.insert(signer, member);
+    st.stored.insert(event, (200, body.clone()));
+    if st.drop_next_redeem {
+        st.drop_next_redeem = false;
+        return None;
+    }
+    Some(Reply {
+        status: 200,
+        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+        body: body.into_bytes(),
+    })
+}
+
+/// The owner key in a pod path.
+fn owner_of(path: &str) -> Option<DidNostr> {
+    let rest = path.strip_prefix("/pods/")?;
+    DidNostr::from_hex(rest.get(..64)?).ok()
+}
+
+/// The pod routes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the stand-in pod server's whole routing table in one match"
+)]
+fn pod(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
+    let Some(signer) = req.signer else {
+        return Reply {
+            status: 401,
+            headers: vec![("WWW-Authenticate".to_owned(), "Nostr".to_owned())],
+            body: Vec::new(),
+        };
+    };
+    let Some(owner) = owner_of(path) else {
+        return envelope(404, "not_found", "not a pod path");
+    };
+    let member_ok = st
+        .members
+        .get(&signer)
+        .is_some_and(|m| matches!(m.state, MemberState::Provisioned | MemberState::Active));
+    if !member_ok || owner != signer {
+        return plain(403, "forbidden");
+    }
+    if st.redirects.contains(path) {
+        return Reply {
+            status: 302,
+            headers: vec![(
+                "Location".to_owned(),
+                "https://elsewhere.example/stolen".to_owned(),
+            )],
+            body: Vec::new(),
+        };
+    }
+    match req.method.as_str() {
+        "GET" | "HEAD" => {
+            if req.method == "GET" && st.vanish_on_get.remove(path) {
+                st.pods.remove(path);
+            }
+            if path.ends_with('/') {
+                if !st.pods.contains_key(path) && !st.pods.keys().any(|k| k.starts_with(path)) {
+                    return plain(404, "not found");
+                }
+                let body = listing(st, path);
+                return Reply {
+                    status: 200,
+                    headers: vec![("Content-Type".to_owned(), "application/ld+json".to_owned())],
+                    body: body.to_string().into_bytes(),
+                };
+            }
+            let Some(stored) = st.pods.get(path).cloned() else {
+                return plain(404, "not found");
+            };
+            let mut bytes = stored.bytes.clone();
+            if st.corrupt_probe && path.contains("stratum-join-probe-") {
+                bytes.push(b'!');
+            }
+            if req.method == "GET" && st.change_after_get.remove(path) {
+                let mut changed = stored.bytes.clone();
+                changed.extend_from_slice(b" changed");
+                st.pods.insert(
+                    path.to_owned(),
+                    Stored {
+                        content_type: stored.content_type.clone(),
+                        bytes: changed,
+                    },
+                );
+            }
+            Reply {
+                status: 200,
+                headers: vec![
+                    ("Content-Type".to_owned(), stored.content_type.clone()),
+                    ("ETag".to_owned(), etag(&stored.bytes)),
+                ],
+                body: bytes,
+            }
+        }
+        "PUT" => {
+            let existing = st.pods.get(path).cloned();
+            if let Some(expected) = req.header("if-match") {
+                if existing.as_ref().map(|s| etag(&s.bytes)).as_deref() != Some(expected) {
+                    return plain(412, "precondition failed");
+                }
+            }
+            if req.header("if-none-match") == Some("*") && existing.is_some() {
+                return plain(412, "precondition failed");
+            }
+            let content_type = req.header("content-type").unwrap_or("").to_owned();
+            st.pods.insert(
+                path.to_owned(),
+                Stored {
+                    content_type,
+                    bytes: req.body.clone(),
+                },
+            );
+            Reply {
+                status: if existing.is_some() { 204 } else { 201 },
+                headers: vec![("ETag".to_owned(), etag(&req.body))],
+                body: Vec::new(),
+            }
+        }
+        "DELETE" => {
+            if st.pods.remove(path).is_some() {
+                Reply {
+                    status: 204,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }
+            } else {
+                plain(404, "not found")
+            }
+        }
+        _ => envelope(405, "method_not_allowed", "method not allowed"),
+    }
+}
+
+/// The JSON-LD listing of a container: its direct children, plus any extra
+/// entries the test asked for.
+fn listing(st: &GateState, container: &str) -> Json {
+    let mut children = BTreeSet::new();
+    for key in st.pods.keys() {
+        let Some(rest) = key.strip_prefix(container) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        match rest.find('/') {
+            Some(index) => children.insert(format!("{container}{}", &rest[..=index])),
+            None => children.insert(key.clone()),
+        };
+    }
+    let mut contains: Vec<Json> = children
+        .into_iter()
+        .map(|child| {
+            let kind = if child.ends_with('/') {
+                json!(["ldp:Container", "ldp:BasicContainer", "ldp:Resource"])
+            } else {
+                json!(["ldp:Resource"])
+            };
+            json!({"@id": child, "@type": kind})
+        })
+        .collect();
+    if let Some(extra) = st.extra_children.get(container) {
+        contains.extend(extra.iter().cloned());
+    }
+    json!({
+        "@context": {"ldp": "http://www.w3.org/ns/ldp#"},
+        "@id": container,
+        "@type": ["ldp:Container", "ldp:BasicContainer", "ldp:Resource"],
+        "ldp:contains": contains,
+    })
+}
+
+/// Returns the event ID inside an `Authorization` value.
+fn event_id_of(auth: &str) -> String {
+    let token = auth.strip_prefix("Nostr ").unwrap_or("");
+    let json = base64::engine::general_purpose::STANDARD
+        .decode(token)
+        .unwrap_or_default();
+    let value: Json = serde_json::from_slice(&json).unwrap_or(Json::Null);
+    value["id"].as_str().unwrap_or("").to_owned()
+}
+
+/// The current Unix time.
+fn now() -> UnixTime {
+    UnixTime::from_secs(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after 1970")
+            .as_secs(),
+    )
+}
+
+/// Returns the key for a hex secret.
+pub fn key(hex: &str) -> NostrSecretKey {
+    NostrSecretKey::from_hex(hex).expect("valid test key")
+}

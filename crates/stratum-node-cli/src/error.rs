@@ -90,7 +90,8 @@ pub enum CliError {
     },
     /// A local check refused what the node sent: a claim body naming
     /// another claimant or node, an expired claim, a manifest with a bad
-    /// signature or another author.
+    /// signature or another author, an admission notice for another node or
+    /// with another hash, or a probe that did not read back.
     #[error("refused: {0}")]
     Refused(String),
     /// A preview reported validation errors, so nothing was sent to apply.
@@ -99,9 +100,19 @@ pub enum CliError {
         /// The validation errors, as `path: message`.
         details: Vec<String>,
     },
-    /// Changes were previewed but not confirmed, so nothing was applied.
+    /// Changes were previewed but not confirmed, so nothing was applied. Also
+    /// returned by every other command that asks first (`join`, `pod rm`,
+    /// `member repair`, `member cancel`): nothing was sent.
     #[error("not applied: confirm interactively or pass --yes")]
     NotConfirmed,
+    /// `join` waited for the node to provision the pod and it did not
+    /// finish in time; rerunning `join` continues from where it stopped.
+    #[error("{0}")]
+    TimedOut(String),
+    /// `export` wrote its archive and manifest, but entries changed,
+    /// vanished or were skipped during the walk; the manifest lists them.
+    #[error("{0}")]
+    ExportIncomplete(String),
     /// Writing output, reading the clock or the random source, or signing
     /// failed.
     #[error("{0}")]
@@ -139,12 +150,15 @@ impl CliError {
             Self::Refused(_) => exit::REFUSED,
             Self::InvalidPreview { .. } => exit::INVALID,
             Self::NotConfirmed => exit::NOT_CONFIRMED,
+            Self::TimedOut(_) => exit::TIMED_OUT,
+            Self::ExportIncomplete(_) => exit::EXPORT_INCOMPLETE,
         }
     }
 
     /// Returns a short machine-readable code: the server's `error.code`, or
     /// one of `usage`, `local`, `unreachable`, `protocol`, `refused`,
-    /// `invalid` and `not_confirmed` for failures found by the client.
+    /// `invalid`, `not_confirmed`, `timed_out` and `export_incomplete` for
+    /// failures found by the client.
     pub fn code(&self) -> &str {
         match self {
             Self::Usage(_) | Self::Url(_) | Self::MissingKeyFile => "usage",
@@ -159,6 +173,8 @@ impl CliError {
             Self::Refused(_) => "refused",
             Self::InvalidPreview { .. } => "invalid",
             Self::NotConfirmed => "not_confirmed",
+            Self::TimedOut(_) => "timed_out",
+            Self::ExportIncomplete(_) => "export_incomplete",
         }
     }
 

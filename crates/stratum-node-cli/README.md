@@ -3,13 +3,17 @@
 > [!WARNING]
 > **Pre-release (`0.1.0-alpha`).** Commands, output, exit codes and the
 > library API may change before 0.1.0. Nothing built on it has been deployed
-> yet. Step 1 of Stratum has no TLS, so the client talks to loopback only.
+> yet. The client has no TLS: it talks to loopback addresses only, and
+> reaches a node's public origin through a local address (`--connect`) until
+> the remote transport arrives with the public origin.
 
-`stratum` is the operator's client for a [Stratum](https://github.com/DreamLab-AI/stratum)
-node. It talks to the node's loopback administrative API over plain HTTP and
-holds the operator's own Nostr key. It never sees the node key or the node's
-state volume; `stratum setup` reads the bootstrap token file only because
-the operator points it there.
+`stratum` is the client for a [Stratum](https://github.com/DreamLab-AI/stratum)
+node. The administrator uses it on the node's loopback administrative API,
+over plain HTTP, with the operator's own Nostr key: setup, configuration,
+backups, invitations and members. A tenant uses it with their own key to join
+a node and to read, write and export their pod through the node's gate. It
+never sees the node key or the node's state volume; `stratum setup` reads the
+bootstrap token file only because the operator points it there.
 
 It depends only on the published `stratum-node-core` and
 `stratum-node-config` crates, so it installs on any Unix machine.
@@ -27,8 +31,15 @@ This installs the `stratum` binary. Minimum supported Rust version: 1.89.
 | Option | Environment | Default | Meaning |
 |---|---|---|---|
 | `--url <URL>` | `STRATUM_URL` | `http://127.0.0.1:7460` | The node API. The host must be an IPv4 address in `127.0.0.0/8` in canonical dotted-decimal form (`127.0.0.1`, `127.0.0.2`, …; not `127.1` or zero-padded forms), `[::1]` or `localhost`; anything else, `https://`, user information, queries and fragments are refused. |
-| `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The operator key: one `nsec1…` line in a regular file with no access for group or others (`0600`). Symbolic links are refused. |
+| `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The signing key: one `nsec1…` line in a regular file with no access for group or others (`0600`). Symbolic links are refused. The operator's key for administrator commands; the tenant's own key for `join`, `pod` and `export`. |
 | `--json` | | off | Machine-readable output: one JSON value on standard output; run-time errors as one JSON object on standard error. Command-line usage errors are plain text with exit status 64. |
+
+Tenant commands (`join`, `pod …`, `export`) take two more options:
+
+| Option | Environment | Meaning |
+|---|---|---|
+| `--origin <ORIGIN>` | `STRATUM_ORIGIN` | The node's canonical origin, such as `https://stratum.visionclaw.pro`: `https://` or `http://`, a lowercase host, no default port, no path. Every request names its authority in `Host` and is signed over `<origin><path>`. |
+| `--connect <HOST:PORT>` | `STRATUM_CONNECT` | The gate's loopback address, such as `127.0.0.1:7461`: an address in `127.0.0.0/8`, `[::1]` or `localhost`, with a port. Requests go there over plain HTTP. Required for an `https://` origin, which is otherwise refused with a message that the remote transport arrives with the public origin. An `http://` origin without it is reached at its own host and port, which must then be a loopback address. |
 
 Proxy environment variables are ignored and redirects are never followed:
 a signed request goes only to the URL it was signed for. `localhost` is
@@ -52,6 +63,41 @@ listens only on IPv6 must be addressed as `[::1]`.
 | `stratum sign-challenge --claim-body-file <file> --expect-node <did> [--url <claim url>]` | Offline signing: prints the `Authorization` header value for the claim body and URL. Refuses a body for another claimant or another node than `--expect-node`, or an expired one. No network. |
 | `stratum audit checkpoint` | Prints the audit checkpoint `<seq>:<hex>` and the node DID (signed). |
 | `stratum backup [--operation-id id] [--expect-node <did>]` | Asks the node for a backup and prints the directory, checkpoint and configuration revision (signed). Before printing, the returned manifest event must be validly signed, of NIP-78 kind 30078 and authored by the node DID from `/readyz` (and that DID must be `--expect-node` when given); its content must be a `stratum-backup` version 1 manifest naming that node and listing `stratum.db`, `stratum.toml` and `node-key.age`; and its signed `audit_checkpoint` must equal the printed checkpoint. |
+| `stratum invite create <did> [--expires-in <duration>] [--connect <host:port>] [--operation-id id] [--expect-node <did>]` | Issues an invitation for one `did:nostr` (signed). The lifetime is seconds or a number with `s`, `m`, `h` or `d`, at most `30d`; without it, the node's `membership.invitation_ttl_secs`, read from its effective configuration. Prints the invitation identifier, subject, expiry, canonical origin and node DID, and the exact `stratum join …` line the invitee runs; `--connect` sets the gate address in that line (default `127.0.0.1:7461`). |
+| `stratum invite list` | Lists invitations with their state: `issued`, `redeemed`, `expired` or `revoked` (signed). |
+| `stratum invite revoke <invitation> [--operation-id id]` | Revokes an invitation that is still `issued` (signed). |
+| `stratum member list` | Lists members with their state, pod URL, operation and last provisioning error, and the capacity in use (signed). |
+| `stratum member repair <did> [--operation-id id] [--yes]` | Runs provisioning again for a member: restores a missing root ACL and leaves an existing one alone (signed). Asks first. |
+| `stratum member cancel <did> [--operation-id id] [--yes]` | Cancels a `reserved` member, releasing its slot; the invitation stays used (signed). Asks first. |
+
+### Tenant commands
+
+Each is signed with the tenant's key over the canonical URL, with a fresh
+event every time (the one exception is the single `join` resend below). An
+event is identified by its content to the second, so before its first
+signature every command waits for the clock to start a new second, and it
+never signs the same request twice in one second: a command run straight
+after another never repeats its event, which the node would refuse as a
+replay. A signing command therefore takes up to a second longer.
+
+| Command | What it does |
+|---|---|
+| `stratum join --invitation <id> --node <did> --origin … [--connect …] [--wait-secs n] [--yes]` | Redeems an invitation and activates the pod; see the walk-through. |
+| `stratum pod ls [<path>]` | Lists a container (the pod root by default). Each child the listing names is resolved against the listing's address and shown only if it lies under the container; anything else is reported as refused. |
+| `stratum pod get <path> [-o <file>]` | Reads a resource. With `-o`, writes the bytes to a new file (mode `0600`; an existing file is never overwritten); otherwise to standard output, unchanged into a pipe and with control characters escaped on a terminal. `--json` needs `-o`. |
+| `stratum pod put <path> <file> [--content-type …] [--if-match <etag> \| --create-only]` | Writes a file (at most 1 GiB) to a resource. The content type is guessed from the file name unless given. `--if-match` writes only over that entity tag; `--create-only` only where nothing is (`If-None-Match: *`). |
+| `stratum pod rm <path> [--yes]` | Deletes a resource or an empty container. Asks first. The root ACL is never deleted: that would lock everyone out, the owner included. |
+| `stratum pod acl get [<path>] [-o <file>]` | Reads the ACL beside a resource or container: `x.txt.acl` for `x.txt`, `docs.acl` for `docs/`, and the root ACL `/pods/<pk>.acl` for the pod root. |
+| `stratum pod acl put <path> <file> [--content-type …] [--if-match … \| --create-only]` | Writes the ACL beside a resource or container (`text/turtle` unless given; `""` is the pod root). |
+| `stratum export -o <archive.tar.zst> [--force]` | Exports your own pod; see below. |
+
+A `<path>` is relative to your own pod root (`private/x.txt`), or absolute
+(`/pods/<64 lowercase hex>/…` or `/pods/<64 lowercase hex>.acl`) to address
+another member's pod, which works only where they have granted you access.
+Every path is checked before anything is sent. Step 2 allows only the
+unreserved characters `A–Z a–z 0–9 - . _ ~` in names, with `/` between
+segments: no spaces, no percent-encoding, no `.` or `..` segment and no empty
+segment. A refused path says which rule refused it and exits 64.
 
 ### Values for `--set`
 
@@ -166,6 +212,75 @@ Then send `claim.json` verbatim to the claim URL with the printed
 creation time. The claim body must not gain a trailing newline (`jq -j`
 writes none); `sign-challenge` warns if the file ends in whitespace.
 
+## Tenant walk-through
+
+The administrator issues the invitation and passes on the printed line:
+
+```sh
+stratum invite create did:nostr:<tenant hex> --expires-in 7d
+```
+
+The tenant creates a key once, then joins with the identifier, node DID and
+origin from that line:
+
+```sh
+stratum key generate --out ~/.config/stratum/me.nsec
+export STRATUM_KEY_FILE=~/.config/stratum/me.nsec
+export STRATUM_ORIGIN=https://stratum.visionclaw.pro STRATUM_CONNECT=127.0.0.1:7461
+stratum join --invitation <id> --node did:nostr:<node hex>
+```
+
+`join` fetches the node's admission notice and stops, signing nothing,
+unless the node it reached reports the DID the invitation names, the origin
+given, and a notice whose SHA-256 (computed over the text received) equals
+both the hash the node reports and the hash of the notice this client was
+built with. It shows the notice and asks for confirmation (a terminal is
+required unless `--yes`), redeems the invitation with an admission claim
+signed by the tenant's key, waits up to `--wait-secs` (default 120) for the
+pod to be provisioned, showing the node's last error if it reports one, then
+writes a probe resource in the pod, reads it back, deletes it, and confirms.
+It prints the pod URL, `<origin>/pods/<tenant hex>/`.
+
+If the connection fails after the redemption was sent, `join` resends the
+identical signed request once, and the node returns the response it stored.
+Rerunning `join` after any partial run is safe: it asks the node for the
+tenant's operation first, and a tenant who is already a member continues
+from where the last run stopped without redeeming again. Exit 8 means the pod
+was not provisioned in time; rerun the same command.
+
+Then write, read and export:
+
+```sh
+printf 'hello\n' > note.txt
+stratum pod put private/note.txt note.txt
+stratum pod get private/note.txt -o copy.txt
+stratum pod acl get                # the root ACL
+stratum export -o pod.tar.zst
+```
+
+### Export
+
+`stratum export` walks your own pod from `/pods/<pk>/` and fetches the root
+ACL `/pods/<pk>.acl`. Each child a listing names is resolved against the
+listing's own address and followed only if it is on the canonical origin,
+passes the path rules above, is in your own pod and lies under the container
+listed; anything else (another pod, another origin, a `.` or `..` segment)
+is skipped and reported. Redirects are never followed. For every container
+and resource it asks for the ACL beside it (a 404 means there is none) and
+records which exist. Nothing is fetched twice.
+
+It writes a tar archive compressed with zstd that unpacks to
+`pods/<pk>/…` (containers as directories) and `pods/<pk>.acl`, byte for byte
+as stored, and beside it `<archive>.manifest.json`: every entry's path,
+kind, size, SHA-256 and content type, the ACLs that exist, the archive's own
+size and SHA-256, and what changed, vanished or was skipped. The export is not
+a snapshot: after the walk it asks again for each resource's entity tag and
+each container's listing and reports what changed or vanished meanwhile
+(exit 9; both files are still written). The walk stops with an error at
+100,000 entries or 64 GiB. Both files are written under temporary names
+beside the target (mode `0600`) and renamed into place when complete; an
+existing archive or manifest is replaced only with `--force`.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -177,7 +292,9 @@ writes none); `sign-challenge` warns if the file ends in whitespace.
 | 4 | `status`: the node is `degraded` |
 | 5 | The node's response does not follow the API contract (including an oversized body) |
 | 6 | Previewed but not applied: no confirmation |
-| 7 | A local check refused the node's answer (claim body, backup manifest) |
+| 7 | A local check refused the node's answer (claim body, backup manifest, admission notice, join probe) |
+| 8 | `join`: the pod was not provisioned within `--wait-secs`; rerun to continue |
+| 9 | `export`: the archive was written, but entries changed, vanished or were skipped |
 | 10 | `bad_request` |
 | 11 | `unauthorized` |
 | 12 | `forbidden` |
@@ -191,10 +308,23 @@ writes none); `sign-challenge` warns if the file ends in whitespace.
 | 20 | `internal` |
 | 21 | A server error code this client does not know |
 | 22 | `request_timeout` |
+| 23 | `capacity_exhausted` |
+| 24 | `invitation_refused` |
+| 25 | `invitations_disabled` |
+| 26 | `gate_unavailable` |
+| 27 | `too_many_requests` |
+| 28 | `misdirected_request` (the `--origin` is not the node's) |
+| 29 | `method_not_allowed` |
+| 30 | `insufficient_storage` |
+| 31 | `precondition_failed` (`--if-match` or `--create-only` did not hold) |
 | 64 | Invalid command line |
 
-Server errors are printed as `code: message`, with any validation errors
-listed below. Text from the node has control characters escaped.
+Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 31 were added
+in Step 2. Server errors are printed as `code: message`, with any validation
+errors listed below. Text from the node has control characters escaped. On a
+pod route the pod server's own error bodies are not in the error envelope;
+they are named after their HTTP status (`not_found: HTTP 404 from the pod
+server`) and never echoed.
 
 ## Secrets
 
@@ -204,7 +334,9 @@ to the node either. The bootstrap token is never printed: once read, every
 line `stratum` writes, including error text and JSON that came from the
 node, has the token (in either letter case, and its base64 forms) replaced
 by `<redacted>`, so a node that echoes it back cannot make the CLI show it.
-The claim result is printed from its checked fields only. Both are checked
+The claim result is printed from its checked fields only. Every
+`Authorization` value sent through the gate is redacted in the same way, so
+a server that echoes one back cannot make the CLI print it. Both are checked
 by the test suite, which runs every command, including failures and nodes
 that reflect the token, and searches the captured output for the secret in
 hex, `nsec`, bech32 payload and base64 forms, and for the token.

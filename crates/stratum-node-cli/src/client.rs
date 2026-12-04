@@ -1,12 +1,16 @@
 //! A small blocking HTTP client for the node's loopback API.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
-use stratum_node_core::{ExpectedRequest, NostrSecretKey, UnixTime};
+use stratum_node_core::{ExpectedRequest, NostrSecretKey, Sha256Digest, UnixTime};
 
 use crate::error::CliError;
 use crate::output::sanitize;
+use crate::redact;
 use crate::url::LoopbackUrl;
 use crate::wire::ErrorEnvelope;
 
@@ -162,6 +166,7 @@ impl Client {
             .header("Host", self.origin.authority());
         if let Some(key) = key {
             let authorization = sign(key, "GET", &url, None)?;
+            redact::register_text_secret(&authorization);
             request = request.header("Authorization", authorization);
         }
         Self::finish(&url, request.call())
@@ -179,6 +184,9 @@ impl Client {
             Some(key) => Some(sign(key, "POST", &url, Some(body))?),
             None => None,
         };
+        if let Some(value) = &authorization {
+            redact::register_text_secret(value);
+        }
         self.post_raw(&url, body, authorization.as_deref(), None)
     }
 
@@ -247,6 +255,22 @@ fn transport_error(url: &str, err: &ureq::Error) -> CliError {
     }
 }
 
+/// On the first call in this process, waits until the clock enters a
+/// second that began after the process started signing. Later calls return
+/// at once.
+fn wait_for_fresh_second() -> Result<(), CliError> {
+    let mut signed = SIGNED.lock().unwrap_or_else(PoisonError::into_inner);
+    if signed.started {
+        return Ok(());
+    }
+    let start = now()?;
+    while now()? == start {
+        thread::sleep(SAME_SECOND_PAUSE);
+    }
+    signed.started = true;
+    Ok(())
+}
+
 /// Returns the current time as Unix seconds.
 pub(crate) fn now() -> Result<UnixTime, CliError> {
     SystemTime::now()
@@ -263,16 +287,74 @@ pub(crate) fn random_32() -> Result<[u8; 32], CliError> {
     Ok(bytes)
 }
 
+/// The pause before looking at the clock again when a request was already
+/// signed in the current second.
+const SAME_SECOND_PAUSE: Duration = Duration::from_millis(50);
+
+/// A request as far as its event goes: method, URL and body digest.
+type SignedRequest = (String, String, Option<Sha256Digest>);
+
+/// The requests signed in one second, and whether this process has waited
+/// for its first fresh second.
+#[derive(Debug)]
+struct SignedInSecond {
+    started: bool,
+    second: u64,
+    requests: BTreeSet<SignedRequest>,
+}
+
+/// The requests signed in the current second. Only a request signed in the
+/// same second can repeat an event, so the set is emptied when the second
+/// changes. See [`sign`].
+static SIGNED: Mutex<SignedInSecond> = Mutex::new(SignedInSecond {
+    started: false,
+    second: 0,
+    requests: BTreeSet::new(),
+});
+
 /// Signs a request with fresh auxiliary randomness and the current time and
 /// returns the `Authorization` header value.
+///
+/// A signed request's event ID covers the key, the time in whole seconds,
+/// the method, the URL and the body digest, but not the signature's
+/// randomness. Two identical requests signed in the same second would
+/// therefore be the same event, and a server that keeps event IDs for
+/// replay protection refuses the second. Two rules prevent that:
+///
+/// - Within this process, the same request is never signed twice in one
+///   second: the second signing waits for the clock to move on.
+/// - Before its first signature, the process waits for the clock to enter a
+///   new second. A command run straight after another (the same `pod get`
+///   twice, or a rerun `join`) therefore signs in a later second than
+///   anything the earlier process signed, since that process ended before
+///   this one began. This costs up to one second per command.
 pub(crate) fn sign(
     key: &NostrSecretKey,
     method: &str,
     url: &str,
     body: Option<&[u8]>,
 ) -> Result<String, CliError> {
+    let digest = body.map(Sha256Digest::of);
+    wait_for_fresh_second()?;
+    let created_at = loop {
+        let now = now()?;
+        let fresh = {
+            let mut signed = SIGNED.lock().unwrap_or_else(PoisonError::into_inner);
+            if signed.second != now.as_secs() {
+                signed.second = now.as_secs();
+                signed.requests.clear();
+            }
+            signed
+                .requests
+                .insert((method.to_owned(), url.to_owned(), digest))
+        };
+        if fresh {
+            break now;
+        }
+        thread::sleep(SAME_SECOND_PAUSE);
+    };
     let aux = random_32()?;
-    key.sign_request(&ExpectedRequest::new(method, url, body), now()?, &aux)
+    key.sign_request(&ExpectedRequest::new(method, url, body), created_at, &aux)
         .map_err(|err| CliError::Local(format!("signing the request failed: {err}")))
 }
 
@@ -305,6 +387,41 @@ mod tests {
             let client = client(origin);
             assert_eq!(client.connect_url(url).expect("same origin"), url);
         }
+    }
+
+    /// Returns the `id` and `created_at` of the event inside an
+    /// `Authorization` value.
+    fn event_of(authorization: &str) -> (String, u64) {
+        use base64::Engine as _;
+        let token = authorization.strip_prefix("Nostr ").expect("scheme");
+        let json = base64::engine::general_purpose::STANDARD
+            .decode(token)
+            .expect("base64");
+        let value: serde_json::Value = serde_json::from_slice(&json).expect("event json");
+        (
+            value["id"].as_str().expect("id").to_owned(),
+            value["created_at"].as_u64().expect("created_at"),
+        )
+    }
+
+    #[test]
+    fn the_same_request_is_never_one_event_twice() {
+        let key = NostrSecretKey::from_hex(&"07".repeat(32)).expect("key");
+        let url = "https://stratum.test/api/v1/admission/operation";
+        let events: Vec<(String, u64)> = (0..3)
+            .map(|_| event_of(&sign(&key, "GET", url, None).expect("signed")))
+            .collect();
+        for pair in events.windows(2) {
+            assert_ne!(pair[0].0, pair[1].0, "a repeated request is a new event");
+            assert!(
+                pair[1].1 > pair[0].1,
+                "signed in a later second: {events:?}"
+            );
+        }
+        // A different request in the same second is not delayed into a new
+        // event of the first; it is simply another event.
+        let (put, _) = event_of(&sign(&key, "PUT", url, Some(b"x")).expect("signed"));
+        assert!(events.iter().all(|(id, _)| *id != put));
     }
 
     #[test]

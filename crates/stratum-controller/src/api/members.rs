@@ -1,0 +1,452 @@
+//! Administrator routes for invitations and members (E2.1, E2.6, E2.25),
+//! on the loopback API. Every mutation follows the Step 1 order:
+//! signature, administrator, stored response by event ID, `node`, then the
+//! store decides operation-ID retries and conflicts. Each committed
+//! mutation is audited with actor, target, operation ID and outcome.
+//!
+//! Repair and cancel take the writer lock (E2.22) after authenticating, so
+//! they wait for a provisioning call in flight and for a backup, and never
+//! run while one holds it.
+
+use axum::http::StatusCode;
+use axum::response::Response;
+use serde::{Deserialize, Serialize};
+use stratum_node_core::{DidNostr, InvitationId, MemberState, OperationId, UnixTime};
+use stratum_store::{
+    AuditDetail, InvitationError, InvitationState, Member, MemberError, Mutation, NewInvitation,
+    Outcome,
+};
+
+use super::context::{require_admin, Mutating, RequestCtx};
+use super::error::{from_stored, json, stored_json, ApiError};
+use super::parse_body;
+use crate::pod::pod_url;
+use crate::server::App;
+
+/// Audit action recorded, once per operation, when the administrator's
+/// invitation is refused because invitations are disabled (E2.1).
+pub const INVITATION_REFUSED_ACTION: &str = "invitation.refused";
+
+/// Audit action recorded, once per operation, when the administrator's
+/// revocation is refused because the invitation is no longer issued (E2.1).
+pub const INVITATION_REVOKE_REFUSED_ACTION: &str = "invitation.revoke_refused";
+
+/// The longest invitation lifetime the administrator may ask for: 30 days.
+pub const MAX_INVITATION_TTL_SECS: u64 = 2_592_000;
+
+/// The shortest invitation lifetime: one minute.
+pub const MIN_INVITATION_TTL_SECS: u64 = 60;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueRequest {
+    node: DidNostr,
+    operation_id: OperationId,
+    subject: DidNostr,
+    expires_in: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct IssueResponse {
+    invitation: InvitationId,
+    subject: DidNostr,
+    expires_at: u64,
+    origin: String,
+    node: DidNostr,
+}
+
+#[derive(Debug, Serialize)]
+struct InvitationEntry {
+    invitation: InvitationId,
+    subject: DidNostr,
+    state: &'static str,
+    issued_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct InvitationList {
+    invitations: Vec<InvitationEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperationRequest {
+    node: DidNostr,
+    operation_id: OperationId,
+}
+
+#[derive(Debug, Serialize)]
+struct RevokeResponse {
+    invitation: InvitationId,
+    state: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct MemberEntry<'a> {
+    did: DidNostr,
+    state: MemberState,
+    pod_url: &'a str,
+    operation_id: &'a str,
+    reserved_at: u64,
+    activated_at: Option<u64>,
+    last_error: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct MemberList<'a> {
+    capacity: u32,
+    used: u64,
+    members: Vec<MemberEntry<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct StateResponse {
+    did: DidNostr,
+    state: MemberState,
+}
+
+fn invitation_error(err: InvitationError) -> ApiError {
+    match err {
+        InvitationError::NotBound => ApiError::forbidden("no administrator is bound"),
+        InvitationError::NotAdministrator => ApiError::forbidden("signer is not the administrator"),
+        InvitationError::UnknownInvitation => ApiError::not_found(),
+        InvitationError::NotIssued { state } => ApiError::conflict(match state {
+            InvitationState::Redeemed => "invitation was already redeemed",
+            InvitationState::Expired => "invitation has expired",
+            InvitationState::Revoked => "invitation was already revoked",
+            _ => "invitation is not issued",
+        }),
+        InvitationError::OperationConflict(_) => {
+            ApiError::conflict("operation id was used for a different request")
+        }
+        other => ApiError::internal(&other),
+    }
+}
+
+fn operation_refusal(err: stratum_store::OperationError) -> ApiError {
+    match err {
+        stratum_store::OperationError::NotBound => ApiError::forbidden("no administrator is bound"),
+        stratum_store::OperationError::NotAdministrator => {
+            ApiError::forbidden("signer is not the administrator")
+        }
+        stratum_store::OperationError::OperationConflict(_) => {
+            ApiError::conflict("operation id was used for a different request")
+        }
+        other => ApiError::internal(&other),
+    }
+}
+
+fn member_error(err: MemberError) -> ApiError {
+    match err {
+        MemberError::NotBound => ApiError::forbidden("no administrator is bound"),
+        MemberError::NotAdministrator => ApiError::forbidden("signer is not the administrator"),
+        MemberError::UnknownMember => ApiError::not_found(),
+        MemberError::InvalidTransition { from } => ApiError::conflict(match from {
+            MemberState::Reserved => "member is reserved",
+            MemberState::Provisioned => "member is provisioned",
+            MemberState::Active => "member is active",
+            MemberState::Cancelled => "member is cancelled",
+            _ => "member state does not allow this",
+        }),
+        MemberError::OperationConflict(_) => {
+            ApiError::conflict("operation id was used for a different request")
+        }
+        other => ApiError::internal(&other),
+    }
+}
+
+/// The path segment between `prefix` and `suffix`, if the path has exactly
+/// that shape.
+fn segment<'p>(path: &'p str, prefix: &str, suffix: &str) -> Option<&'p str> {
+    path.strip_prefix(prefix)?.strip_suffix(suffix)
+}
+
+fn invitation_in_path(ctx: &RequestCtx) -> Result<InvitationId, ApiError> {
+    segment(&ctx.path, "/api/v1/invitations/", "/revoke")
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(ApiError::not_found)
+}
+
+/// A member key in a path: exactly 64 lowercase hex characters naming a
+/// valid key.
+fn member_in_path(ctx: &RequestCtx, suffix: &str) -> Result<DidNostr, ApiError> {
+    let text = segment(&ctx.path, "/api/v1/members/", suffix).ok_or_else(ApiError::not_found)?;
+    let lowercase_hex = text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !lowercase_hex {
+        return Err(ApiError::not_found());
+    }
+    DidNostr::from_hex(text).map_err(|_| ApiError::not_found())
+}
+
+/// `POST /api/v1/invitations` (E2.1).
+pub(super) fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
+    let mut core = app.core();
+    let verified = match ctx.authenticate_mutation(&core.store, now, require_admin)? {
+        Mutating::Stored(response) => return Ok(from_stored(response)),
+        Mutating::Fresh(verified) => verified,
+    };
+    let request: IssueRequest = parse_body(ctx)?;
+    if request.node != app.node_did {
+        return Err(ApiError::forbidden("request names another node"));
+    }
+    let config = core.runtime.running.config();
+    if !config.invitations_enabled() {
+        let mutation =
+            Mutation::from_verified(&verified, now).with_operation_id(request.operation_id);
+        let mut detail = AuditDetail::new();
+        detail.insert("target".to_owned(), request.subject.to_string());
+        detail.insert("outcome".to_owned(), "refused".to_owned());
+        detail.insert("reason".to_owned(), "invitations_disabled".to_owned());
+        let outcome = core
+            .store
+            .record_operation(&mutation, INVITATION_REFUSED_ACTION, &detail, |_| {
+                ApiError::invitations_disabled().stored()
+            })
+            .map_err(operation_refusal)?;
+        return Ok(from_stored(outcome.into_response()));
+    }
+    let ttl = request
+        .expires_in
+        .unwrap_or_else(|| u64::from(config.invitation_ttl_secs()));
+    if !(MIN_INVITATION_TTL_SECS..=MAX_INVITATION_TTL_SECS).contains(&ttl) {
+        return Err(ApiError::bad_request(
+            "expires_in must be between 60 and 2592000 seconds",
+        ));
+    }
+    let origin = config.canonical_origin().unwrap_or_default().to_owned();
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|_| ApiError::internal(&"random source failed"))?;
+    let new = NewInvitation {
+        id: InvitationId::from_bytes(raw),
+        subject: request.subject,
+        expires_at: UnixTime::from_secs(now.as_secs().saturating_add(ttl)),
+    };
+    let mutation = Mutation::from_verified(&verified, now).with_operation_id(request.operation_id);
+    let node = app.node_did;
+    let outcome = core
+        .store
+        .issue_invitation(&mutation, &new, |issued| {
+            stored_json(
+                StatusCode::OK,
+                &IssueResponse {
+                    invitation: issued.id(),
+                    subject: issued.subject(),
+                    expires_at: issued.expires_at().as_secs(),
+                    origin: origin.clone(),
+                    node,
+                },
+            )
+        })
+        .map_err(invitation_error)?;
+    Ok(from_stored(outcome.into_response()))
+}
+
+/// `GET /api/v1/invitations` (E2.1).
+pub(super) fn list_invitations(
+    app: &App,
+    ctx: &RequestCtx,
+    now: UnixTime,
+) -> Result<Response, ApiError> {
+    let core = app.core();
+    ctx.authenticate_admin(&core.store, now)?;
+    let invitations = core
+        .store
+        .invitations()
+        .map_err(|e| ApiError::internal(&e))?
+        .into_iter()
+        .map(|i| InvitationEntry {
+            invitation: i.id(),
+            subject: i.subject(),
+            state: i.state(now).as_str(),
+            issued_at: i.issued_at().as_secs(),
+            expires_at: i.expires_at().as_secs(),
+        })
+        .collect();
+    Ok(json(StatusCode::OK, &InvitationList { invitations }))
+}
+
+/// `POST /api/v1/invitations/{invitation}/revoke` (E2.1).
+pub(super) fn revoke(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
+    let id = invitation_in_path(ctx)?;
+    let mut core = app.core();
+    let verified = match ctx.authenticate_mutation(&core.store, now, require_admin)? {
+        Mutating::Stored(response) => return Ok(from_stored(response)),
+        Mutating::Fresh(verified) => verified,
+    };
+    let request: OperationRequest = parse_body(ctx)?;
+    if request.node != app.node_did {
+        return Err(ApiError::forbidden("request names another node"));
+    }
+    let mutation = Mutation::from_verified(&verified, now).with_operation_id(request.operation_id);
+    let revoked = core.store.revoke_invitation(&mutation, id, |revoked| {
+        stored_json(
+            StatusCode::OK,
+            &RevokeResponse {
+                invitation: revoked.id(),
+                state: InvitationState::Revoked.as_str(),
+            },
+        )
+    });
+    match revoked {
+        Ok(outcome) => Ok(from_stored(outcome.into_response())),
+        // An invitation that is no longer issued: the refusal is recorded
+        // once for the operation, as `backup.refused` is in Step 1.
+        Err(err @ InvitationError::NotIssued { state }) => {
+            let refusal = invitation_error(err);
+            let mut detail = AuditDetail::new();
+            detail.insert("target".to_owned(), id.to_string());
+            detail.insert("outcome".to_owned(), "refused".to_owned());
+            detail.insert("reason".to_owned(), format!("invitation_{state}"));
+            let outcome = core
+                .store
+                .record_operation(&mutation, INVITATION_REVOKE_REFUSED_ACTION, &detail, |_| {
+                    refusal.stored()
+                })
+                .map_err(operation_refusal)?;
+            Ok(from_stored(outcome.into_response()))
+        }
+        Err(err) => Err(invitation_error(err)),
+    }
+}
+
+/// `GET /api/v1/members` (E2.6).
+pub(super) fn list_members(
+    app: &App,
+    ctx: &RequestCtx,
+    now: UnixTime,
+) -> Result<Response, ApiError> {
+    let core = app.core();
+    ctx.authenticate_admin(&core.store, now)?;
+    let members = core.store.members().map_err(|e| ApiError::internal(&e))?;
+    let used = core
+        .store
+        .slots_used()
+        .map_err(|e| ApiError::internal(&e))?;
+    let entries = members.iter().map(member_entry).collect();
+    Ok(json(
+        StatusCode::OK,
+        &MemberList {
+            capacity: core.runtime.running.config().max_tenants(),
+            used,
+            members: entries,
+        },
+    ))
+}
+
+fn member_entry(member: &Member) -> MemberEntry<'_> {
+    MemberEntry {
+        did: member.did(),
+        state: member.state(),
+        pod_url: member.pod_url(),
+        operation_id: member.operation_id().as_str(),
+        reserved_at: member.reserved_at().as_secs(),
+        activated_at: member.activated_at().map(UnixTime::as_secs),
+        last_error: member.last_error(),
+    }
+}
+
+/// Authenticates an administrator mutation on a member and parses its body.
+/// Returns either a stored response to send or the verified mutation.
+fn member_mutation(
+    app: &App,
+    ctx: &RequestCtx,
+    now: UnixTime,
+) -> Result<Result<Mutation, Response>, ApiError> {
+    let core = app.core();
+    let verified = match ctx.authenticate_mutation(&core.store, now, require_admin)? {
+        Mutating::Stored(response) => return Ok(Err(from_stored(response))),
+        Mutating::Fresh(verified) => verified,
+    };
+    let request: OperationRequest = parse_body(ctx)?;
+    if request.node != app.node_did {
+        return Err(ApiError::forbidden("request names another node"));
+    }
+    Ok(Ok(
+        Mutation::from_verified(&verified, now).with_operation_id(request.operation_id)
+    ))
+}
+
+fn state_response(member: &Member) -> stratum_store::StoredResponse {
+    stored_json(
+        StatusCode::OK,
+        &StateResponse {
+            did: member.did(),
+            state: member.state(),
+        },
+    )
+}
+
+/// `POST /api/v1/members/{pk}/cancel` (E2.6): `reserved` → `cancelled`.
+pub(super) fn cancel(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
+    let did = member_in_path(ctx, "/cancel")?;
+    let mutation = match member_mutation(app, ctx, now)? {
+        Ok(mutation) => mutation,
+        Err(stored) => return Ok(stored),
+    };
+    let _writer = app.pods.as_ref().map(|pods| pods.writer.blocking_lock());
+    let outcome = app
+        .core()
+        .store
+        .cancel_member(&mutation, did, state_response)
+        .map_err(member_error)?;
+    Ok(from_stored(outcome.into_response()))
+}
+
+/// `POST /api/v1/members/{pk}/repair` (E2.25): runs provisioning again.
+///
+/// The pod admin route writes a root ACL only when it is missing, so a
+/// repair restores a deleted ACL and leaves an existing one alone. A
+/// `reserved` member becomes `provisioned`. A failed pod call records the
+/// last error and answers 503 `pod_unavailable`; nothing is audited or
+/// stored, so the request can be retried.
+pub(super) fn repair(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
+    let did = member_in_path(ctx, "/repair")?;
+    let mutation = match member_mutation(app, ctx, now)? {
+        Ok(mutation) => mutation,
+        Err(stored) => return Ok(stored),
+    };
+    let Some(pods) = app.pods.as_ref() else {
+        return Err(ApiError::pod_unavailable("this node runs without pods"));
+    };
+    let origin = app
+        .canonical_origin()
+        .ok_or_else(|| ApiError::pod_unavailable("the node has no canonical origin yet"))?;
+    let current = app
+        .core()
+        .store
+        .member(did)
+        .map_err(|e| ApiError::internal(&e))?
+        .ok_or_else(ApiError::not_found)?;
+    if current.state() == MemberState::Cancelled {
+        return Err(member_error(MemberError::InvalidTransition {
+            from: MemberState::Cancelled,
+        }));
+    }
+    let _writer = pods.writer.blocking_lock();
+    if let Err(err) = pods.client.provision(&did, &pod_url(&origin, &did)) {
+        tracing::warn!(member = %did, error = %err, "repair: provisioning failed");
+        let _ = app
+            .core()
+            .store
+            .record_provision_failure(did, &err.to_string());
+        return Err(ApiError::pod_unavailable(format!(
+            "provisioning failed: {err}"
+        )));
+    }
+    let outcome = app
+        .core()
+        .store
+        .repair_member(&mutation, did, state_response)
+        .map_err(member_error)?;
+    if let Outcome::Fresh { value, .. } = &outcome {
+        tracing::info!(member = %did, state = %value.state(), "member repaired");
+        if current.state() == MemberState::Reserved {
+            app.directory_changed();
+        }
+    }
+    Ok(from_stored(outcome.into_response()))
+}

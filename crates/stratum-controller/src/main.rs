@@ -13,7 +13,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
-use stratum_controller::{Clock as _, RestoreError, RestoreReport, ServeOptions, SystemClock};
+use stratum_controller::{
+    Clock as _, PodOptions, RestoreError, RestoreReport, ServeOptions, SystemClock,
+};
 use stratum_node_core::DidNostr;
 use stratum_store::Checkpoint;
 
@@ -55,6 +57,22 @@ enum Command {
         /// Host; nothing else is relaxed. Requires --listen.
         #[arg(long, requires = "listen")]
         bind_private_network: bool,
+        /// Run directory for tenant.sock and gate.sock. Running with pods
+        /// needs all four of --run-dir, --control-dir, --pod-upstream and
+        /// --pod-data-dir; without them the node runs without pods.
+        #[arg(long, requires_all = ["control_dir", "pod_upstream", "pod_data_dir"])]
+        run_dir: Option<PathBuf>,
+        /// Control directory shared read-only with the pod container: the
+        /// pod admin key and the canonical origin.
+        #[arg(long, requires_all = ["run_dir", "pod_upstream", "pod_data_dir"])]
+        control_dir: Option<PathBuf>,
+        /// The pod server's host:port, reached over plain HTTP.
+        #[arg(long, requires_all = ["run_dir", "control_dir", "pod_data_dir"])]
+        pod_upstream: Option<String>,
+        /// The pod server's data directory, mounted read-only, for backups
+        /// and free space.
+        #[arg(long, requires_all = ["run_dir", "control_dir", "pod_upstream"])]
+        pod_data_dir: Option<PathBuf>,
     },
     /// Restore a backup into an absent or empty state directory.
     Restore {
@@ -70,6 +88,11 @@ enum Command {
         /// The node DID the backup must belong to.
         #[arg(long)]
         expect_node_did: DidNostr,
+        /// The empty pod data directory to install the backup's pod archive
+        /// into. Required for a backup with pods; run with the node, gate
+        /// and pod server stopped.
+        #[arg(long)]
+        pod_data_dir: Option<PathBuf>,
     },
     /// Prove a restored state directory holds the node key and extends the
     /// backup's audit checkpoint.
@@ -83,6 +106,10 @@ enum Command {
         /// The backup directory the state was restored from.
         #[arg(long)]
         backup: PathBuf,
+        /// The restored pod data directory: every provisioned or active
+        /// member must have its pod directory and root ACL there.
+        #[arg(long)]
+        pod_data_dir: Option<PathBuf>,
     },
     /// Audit log commands.
     Audit {
@@ -134,8 +161,16 @@ async fn shutdown_signal() -> Result<()> {
     Ok(())
 }
 
-fn serve(state_dir: PathBuf, listen: Option<SocketAddr>, scope: ListenScope) -> Result<()> {
+fn serve(
+    state_dir: PathBuf,
+    listen: Option<SocketAddr>,
+    scope: ListenScope,
+    pods: Option<PodOptions>,
+) -> Result<()> {
     let mut options = ServeOptions::new(state_dir).with_image_digests(image_digests()?);
+    if let Some(pods) = pods {
+        options = options.with_pods(pods);
+    }
     if let Some(addr) = listen {
         options = options.with_listen(addr);
     }
@@ -177,22 +212,37 @@ fn run(cli: Cli) -> Result<ExitCode> {
             state_dir,
             listen,
             bind_private_network,
+            run_dir,
+            control_dir,
+            pod_upstream,
+            pod_data_dir,
         } => {
             let scope = if bind_private_network {
                 ListenScope::PrivateNetwork
             } else {
                 ListenScope::LoopbackOnly
             };
-            serve(state_dir, listen, scope).map(|()| ExitCode::SUCCESS)
+            let pods = match (run_dir, control_dir, pod_upstream, pod_data_dir) {
+                (Some(run), Some(control), Some(upstream), Some(data)) => {
+                    Some(PodOptions::new(run, control, upstream, data))
+                }
+                (None, None, None, None) => None,
+                _ => anyhow::bail!(
+                    "--run-dir, --control-dir, --pod-upstream and --pod-data-dir go together"
+                ),
+            };
+            serve(state_dir, listen, scope, pods).map(|()| ExitCode::SUCCESS)
         }
         Command::Restore {
             from,
             state_dir,
             identity_file,
             expect_node_did,
-        } => match stratum_controller::restore(
+            pod_data_dir,
+        } => match stratum_controller::restore_with_pods(
             &from,
             &state_dir,
+            pod_data_dir.as_deref(),
             &identity_file,
             &expect_node_did,
             SystemClock.now(),
@@ -217,11 +267,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             state_dir,
             expect_node_did,
             backup,
+            pod_data_dir,
         } => {
-            let report = stratum_controller::verify_restore(
+            let report = stratum_controller::verify_restore_with_pods(
                 &state_dir,
                 &expect_node_did,
                 &backup,
+                pod_data_dir.as_deref(),
                 SystemClock.now(),
             )
             .context("verify-restore failed")?;

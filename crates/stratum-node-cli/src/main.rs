@@ -1,17 +1,20 @@
-//! `stratum`: the operator's client for a Stratum node's loopback API.
+//! `stratum`: the client for a Stratum node, for its administrator on the
+//! loopback API and for tenants through the gate.
 //!
 //! This file only parses the command line; the commands live in the
 //! `stratum_node_cli` library.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use stratum_node_cli::{
-    exit, ApplyOptions, Confirmation, LoopbackUrl, Output, OutputFormat, Session, SetupOptions,
-    DEFAULT_URL,
+    exit, parse_duration, ApplyOptions, CanonicalOrigin, CliError, Confirmation, ConnectAddress,
+    ExportOptions, GateTarget, InviteOptions, JoinOptions, LoopbackUrl, Output, OutputFormat,
+    PutOptions, Session, SetupOptions, WriteCondition, DEFAULT_URL,
 };
-use stratum_node_core::DidNostr;
+use stratum_node_core::{DidNostr, InvitationId};
 
 /// The exit-code table shown at the end of `--help`.
 const EXIT_CODES: &str = "\
@@ -23,20 +26,29 @@ Exit codes:
    4  status: the node is degraded
    5  the node's response does not follow the API contract
    6  previewed but not applied: no confirmation (pass --yes)
-   7  a local check refused the node's answer (claim body, backup manifest)
+   7  a local check refused the node's answer (claim body, backup manifest,
+      admission notice, join probe)
+   8  join: the pod was not provisioned within --wait-secs (rerun to continue)
+   9  export: written, but entries changed, vanished or were skipped
   10  bad_request            11  unauthorized          12  forbidden
   13  not_found              14  conflict              15  payload_too_large
   16  unsupported_media_type 17  invalid (also an invalid preview)
   18  too_many_challenges    19  backup_refused        20  internal
   21  unknown server error code                    22  request_timeout
+  23  capacity_exhausted     24  invitation_refused    25  invitations_disabled
+  26  gate_unavailable       27  too_many_requests     28  misdirected_request
+  29  method_not_allowed     30  insufficient_storage  31  precondition_failed
+  32  bad_gateway            33  gateway_timeout
   64  invalid command line
 
 Server errors are printed as `code: message`.";
 
-/// The operator's client for a Stratum node.
+/// The client for a Stratum node.
 ///
-/// Talks to the node's loopback API over plain HTTP and signs requests with
-/// the operator's Nostr key. PRE-RELEASE (0.1.0-alpha): commands and output
+/// Administrator commands talk to the node's loopback API (--url) over plain
+/// HTTP and sign requests with the operator's Nostr key. Tenant commands
+/// (join, pod, export) reach the node's gate (--origin, --connect) and sign
+/// with the tenant's own key. PRE-RELEASE (0.1.0-alpha): commands and output
 /// may change.
 #[derive(Debug, Parser)]
 #[command(name = "stratum", version, after_help = EXIT_CODES)]
@@ -48,7 +60,8 @@ struct Cli {
     #[arg(long, global = true, env = "STRATUM_URL", default_value = DEFAULT_URL)]
     url: LoopbackUrl,
 
-    /// Operator key file (one nsec line, mode 0600).
+    /// Key file (one nsec line, mode 0600): the operator's for administrator
+    /// commands, the tenant's own for join, pod and export.
     #[arg(long, global = true, env = "STRATUM_KEY_FILE", value_name = "FILE")]
     key_file: Option<PathBuf>,
 
@@ -111,6 +124,267 @@ enum Command {
         #[arg(long, value_name = "DID")]
         expect_node: Option<DidNostr>,
     },
+    /// Issue, list and revoke invitations (administrator).
+    Invite {
+        #[command(subcommand)]
+        command: InviteCommand,
+    },
+    /// List, repair and cancel members (administrator).
+    Member {
+        #[command(subcommand)]
+        command: MemberCommand,
+    },
+    /// Redeem an invitation with this key and activate the pod (tenant).
+    ///
+    /// Shows the node's admission notice and checks it is the one this
+    /// client knows and that the node is the one the invitation names, asks
+    /// for confirmation, redeems, waits for the pod, writes and reads a
+    /// probe, and confirms. Safe to rerun after a partial run.
+    Join(JoinArgs),
+    /// Read and write resources in a pod (tenant).
+    ///
+    /// PATH is relative to your own pod root, or absolute `/pods/<pk>/…` for
+    /// another member's pod (which needs their grant). Names may use only
+    /// A-Z a-z 0-9 - . _ ~ (no spaces, no percent-encoding).
+    Pod {
+        #[command(subcommand)]
+        command: PodCommand,
+    },
+    /// Export your own pod to a .tar.zst archive and a manifest (tenant).
+    Export(ExportArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum InviteCommand {
+    /// Issue an invitation for one identity and print the invitee's
+    /// `stratum join` command line.
+    Create {
+        /// The did:nostr of the person invited.
+        did: DidNostr,
+
+        /// Lifetime: seconds, or a number with s, m, h or d (at most 30d);
+        /// the node's `membership.invitation_ttl_secs` when omitted.
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        expires_in: Option<Duration>,
+
+        /// The gate address printed in the invitee's command line;
+        /// 127.0.0.1:7461 when omitted.
+        #[arg(long, value_name = "HOST:PORT")]
+        connect: Option<ConnectAddress>,
+
+        /// Operation ID to reuse when retrying; random when omitted.
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+
+        /// Refuse unless /readyz reports this node DID.
+        #[arg(long, value_name = "DID")]
+        expect_node: Option<DidNostr>,
+    },
+    /// List invitations and their state.
+    List,
+    /// Revoke an invitation that is still issued.
+    Revoke {
+        /// The invitation identifier (32 hex characters).
+        invitation: InvitationId,
+
+        /// Operation ID to reuse when retrying; random when omitted.
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemberCommand {
+    /// List members, their state and pod, and the capacity in use.
+    List,
+    /// Run provisioning again for a member (restores a missing root ACL).
+    Repair(MemberArgs),
+    /// Cancel a reserved member, releasing its slot.
+    Cancel(MemberArgs),
+}
+
+#[derive(Debug, Args)]
+struct MemberArgs {
+    /// The member's did:nostr.
+    did: DidNostr,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+/// Where tenant commands reach the node.
+#[derive(Debug, Args)]
+struct GateArgs {
+    /// The node's canonical origin, such as `https://stratum.visionclaw.pro`;
+    /// every request is signed for it and names it in Host.
+    #[arg(long, env = "STRATUM_ORIGIN", value_name = "ORIGIN")]
+    origin: CanonicalOrigin,
+
+    /// The loopback address of the gate, such as 127.0.0.1:7461; plain HTTP
+    /// is sent there. Required for an https:// origin.
+    #[arg(long, env = "STRATUM_CONNECT", value_name = "HOST:PORT")]
+    connect: Option<ConnectAddress>,
+}
+
+impl GateArgs {
+    fn target(self) -> Result<GateTarget, CliError> {
+        GateTarget::new(self.origin, self.connect)
+    }
+}
+
+#[derive(Debug, Args)]
+struct JoinArgs {
+    /// The invitation identifier the administrator gave you.
+    #[arg(long, value_name = "ID")]
+    invitation: InvitationId,
+
+    /// The node DID the administrator gave you; the node reached must
+    /// report it.
+    #[arg(long, value_name = "DID")]
+    node: DidNostr,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// How long to wait for the pod to be provisioned.
+    #[arg(long, value_name = "SECONDS", default_value_t = 120)]
+    wait_secs: u64,
+
+    /// Accept the notice without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum PodCommand {
+    /// List a container (your pod root when PATH is omitted).
+    Ls {
+        /// The container.
+        #[arg(default_value = "")]
+        path: String,
+
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Read a resource to standard output or a new file.
+    Get {
+        /// The resource.
+        path: String,
+
+        /// Write the bytes to this new file (mode 0600) instead.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<PathBuf>,
+
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Write a file to a resource.
+    Put(PutArgs),
+    /// Delete a resource or an empty container.
+    Rm(RmArgs),
+    /// Read or write the ACL beside a resource or container.
+    Acl {
+        #[command(subcommand)]
+        command: AclCommand,
+    },
+}
+
+#[derive(Debug, Args)]
+struct RmArgs {
+    /// The resource or container.
+    path: String,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Delete without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum AclCommand {
+    /// Read the ACL beside PATH (the root ACL `/pods/<pk>.acl` for the pod
+    /// root, an empty PATH).
+    Get {
+        /// The resource or container whose ACL is read.
+        #[arg(default_value = "")]
+        path: String,
+
+        /// Write the bytes to this new file (mode 0600) instead.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<PathBuf>,
+
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Write FILE as the ACL beside PATH (text/turtle unless
+    /// --content-type is given).
+    Put(PutArgs),
+}
+
+#[derive(Debug, Args)]
+struct PutArgs {
+    /// The resource (for `acl put`: the resource or container whose ACL is
+    /// written; "" for the pod root).
+    path: String,
+
+    /// The file whose bytes are written (at most 1 GiB).
+    file: PathBuf,
+
+    /// The content type; guessed from the file name when omitted.
+    #[arg(long, value_name = "TYPE")]
+    content_type: Option<String>,
+
+    /// Write only if the resource's entity tag is still this one.
+    #[arg(long, value_name = "ETAG", conflicts_with = "create_only")]
+    if_match: Option<String>,
+
+    /// Write only if nothing is there yet.
+    #[arg(long)]
+    create_only: bool,
+
+    #[command(flatten)]
+    gate: GateArgs,
+}
+
+impl PutArgs {
+    fn into_parts(self) -> (PutOptions, GateArgs) {
+        let condition = match (self.if_match, self.create_only) {
+            (Some(etag), _) => WriteCondition::IfMatch(etag),
+            (None, true) => WriteCondition::CreateOnly,
+            (None, false) => WriteCondition::Always,
+        };
+        (
+            PutOptions {
+                path: self.path,
+                file: self.file,
+                content_type: self.content_type,
+                condition,
+            },
+            self.gate,
+        )
+    }
+}
+
+#[derive(Debug, Args)]
+struct ExportArgs {
+    /// The archive to write, such as pod.tar.zst; the manifest goes beside
+    /// it as ARCHIVE.manifest.json.
+    #[arg(short = 'o', long = "output", value_name = "ARCHIVE")]
+    output: PathBuf,
+
+    /// Replace an existing archive and manifest.
+    #[arg(long)]
+    force: bool,
+
+    #[command(flatten)]
+    gate: GateArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -238,6 +512,24 @@ impl YesFlag for SetupArgs {
     }
 }
 
+impl YesFlag for MemberArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for JoinArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for RmArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -298,12 +590,102 @@ fn main() -> ExitCode {
             operation_id,
             expect_node,
         } => session.backup(operation_id.as_deref(), expect_node.as_ref()),
+        Command::Invite { command } => run_invite(&session, command),
+        Command::Member { command } => run_member(&session, command),
+        Command::Join(args) => {
+            let confirmation = args.confirmation();
+            args.gate.target().and_then(|target| {
+                session.join(
+                    &target,
+                    &JoinOptions {
+                        invitation: args.invitation,
+                        node: args.node,
+                        wait: Duration::from_secs(args.wait_secs),
+                        confirmation,
+                    },
+                )
+            })
+        }
+        Command::Pod { command } => run_pod(&session, command),
+        Command::Export(args) => args.gate.target().and_then(|target| {
+            session.export(
+                &target,
+                &ExportOptions {
+                    output: args.output,
+                    force: args.force,
+                },
+            )
+        }),
     };
     match result {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
             output.error(&err);
             ExitCode::from(err.exit_code())
+        }
+    }
+}
+
+/// Runs an `invite` command.
+fn run_invite(session: &Session, command: InviteCommand) -> Result<u8, CliError> {
+    match command {
+        InviteCommand::Create {
+            did,
+            expires_in,
+            connect,
+            operation_id,
+            expect_node,
+        } => session.invite_create(&InviteOptions {
+            subject: did,
+            expires_in,
+            operation_id,
+            expect_node,
+            gate: connect,
+        }),
+        InviteCommand::List => session.invite_list(),
+        InviteCommand::Revoke {
+            invitation,
+            operation_id,
+        } => session.invite_revoke(&invitation, operation_id.as_deref()),
+    }
+}
+
+/// Runs a `member` command.
+fn run_member(session: &Session, command: MemberCommand) -> Result<u8, CliError> {
+    match command {
+        MemberCommand::List => session.member_list(),
+        MemberCommand::Repair(args) => {
+            session.member_repair(&args.did, args.operation_id.as_deref(), args.confirmation())
+        }
+        MemberCommand::Cancel(args) => {
+            session.member_cancel(&args.did, args.operation_id.as_deref(), args.confirmation())
+        }
+    }
+}
+
+/// Runs a `pod` command.
+fn run_pod(session: &Session, command: PodCommand) -> Result<u8, CliError> {
+    match command {
+        PodCommand::Ls { path, gate } => session.pod_ls(&gate.target()?, &path),
+        PodCommand::Get { path, output, gate } => {
+            session.pod_get(&gate.target()?, &path, output.as_deref())
+        }
+        PodCommand::Put(args) => {
+            let (options, gate) = args.into_parts();
+            session.pod_put(&gate.target()?, &options)
+        }
+        PodCommand::Rm(args) => {
+            let confirmation = args.confirmation();
+            session.pod_rm(&args.gate.target()?, &args.path, confirmation)
+        }
+        PodCommand::Acl {
+            command: AclCommand::Get { path, output, gate },
+        } => session.pod_acl_get(&gate.target()?, &path, output.as_deref()),
+        PodCommand::Acl {
+            command: AclCommand::Put(args),
+        } => {
+            let (options, gate) = args.into_parts();
+            session.pod_acl_put(&gate.target()?, &options)
         }
     }
 }

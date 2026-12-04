@@ -1,0 +1,349 @@
+//! The directory on `gate.sock` (E2.14's controller half) and low space
+//! (E2.20).
+
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use stratum_controller::ManualFreeSpace;
+
+use crate::common::{
+    active, admin, bind, gate_id, poll, provisioned, tenant_a, tenant_b, PodStandIn, Poll, Start,
+    Volume, ORIGIN,
+};
+
+fn first(gate: &std::path::Path) -> Value {
+    let resp = poll(
+        gate,
+        &Poll {
+            gate: &gate_id(1),
+            applied: None,
+            drained: false,
+            tainted: false,
+            wait: 30,
+        },
+    );
+    assert_eq!(resp.status, 200, "directory: {}", resp.text());
+    resp.json()
+}
+
+/// E2.14: a gate with no epoch is answered at once with the whole
+/// directory; a gate that is current waits up to `wait`; a change wakes a
+/// waiting poll at once; another epoch is answered at once.
+#[test]
+fn e2_14_epoch_immediate_answer_and_long_poll() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(&node, &volume, &[]);
+    let started = Instant::now();
+    let answer = first(&node.gate);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "immediate with no epoch"
+    );
+    let epoch = answer["epoch"].as_str().expect("epoch").to_owned();
+    assert_eq!(epoch.len(), 32, "16 bytes of hex");
+    assert_eq!(answer["lease_secs"], 300, "lease");
+    assert_eq!(answer["canonical_origin"], ORIGIN, "origin");
+    assert_eq!(answer["pod_writes"], "open", "writes open");
+    assert_eq!(answer["members"], json!([]), "no members");
+    assert_eq!(
+        answer["limits"],
+        json!({"max_pod_body_bytes": 16_777_216, "admission_requests_per_minute": 30}),
+        "limits"
+    );
+    let rev = answer["rev"].as_u64().expect("rev");
+    assert!(rev >= 1, "counts from 1");
+
+    // Current: waits for the whole `wait`.
+    let started = Instant::now();
+    let idle = poll(
+        &node.gate,
+        &Poll {
+            gate: &gate_id(1),
+            applied: Some((&epoch, rev)),
+            drained: false,
+            tainted: false,
+            wait: 1,
+        },
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "waited for the long poll"
+    );
+    assert_eq!(idle.json()["rev"].as_u64(), Some(rev), "no change");
+
+    // A change wakes a waiting poll.
+    let socket = node.gate.clone();
+    let epoch_for_poll = epoch.clone();
+    let waiter = std::thread::spawn(move || {
+        let started = Instant::now();
+        let resp = poll(
+            &socket,
+            &Poll {
+                gate: &gate_id(1),
+                applied: Some((&epoch_for_poll, rev)),
+                drained: false,
+                tainted: false,
+                wait: 30,
+            },
+        );
+        (started.elapsed(), resp)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    provisioned(&node, &tenant_a());
+    let (elapsed, resp) = waiter.join().expect("waiter");
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "woken by the change, not the wait"
+    );
+    let changed = resp.json();
+    assert!(
+        changed["rev"].as_u64().expect("rev") > rev,
+        "newer revision"
+    );
+    let pk = tenant_a().public().to_hex();
+    assert_eq!(
+        changed["members"],
+        json!([{"pk": pk, "state": "provisioned"}]),
+        "provisioned member listed: {changed}"
+    );
+
+    // Another epoch: answered at once even with a high `after`.
+    let started = Instant::now();
+    let other = poll(
+        &node.gate,
+        &Poll {
+            gate: &gate_id(1),
+            applied: Some((&"ab".repeat(16), 1_000_000)),
+            drained: false,
+            tainted: false,
+            wait: 30,
+        },
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "immediate for another epoch"
+    );
+    assert_eq!(other.json()["epoch"], epoch.as_str(), "this epoch");
+}
+
+/// E2.14: a restarted controller has a new epoch and a lower revision, and
+/// a gate holding the old epoch and a high revision is answered at once.
+#[test]
+fn e2_14_restart_gives_a_new_epoch() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(&node, &volume, &[]);
+    active(&node, &tenant_a());
+    for _ in 0..5 {
+        node.admin_post(
+            &admin(),
+            "/api/v1/config/apply",
+            json!({
+                "node": node.did.to_string(),
+                "operation_id": crate::common::op("apply"),
+                "base_revision": node.store().head_revision().expect("head").get(),
+                "changes": [{"path": "node.name", "value": crate::common::op("name")}],
+            })
+            .to_string()
+            .as_bytes(),
+        );
+    }
+    let before = first(&node.gate);
+    let old_epoch = before["epoch"].as_str().expect("epoch").to_owned();
+    let old_rev = before["rev"].as_u64().expect("rev");
+    node.stop();
+    let node = Start::new(&volume, &pod).run();
+    let started = Instant::now();
+    let after = poll(
+        &node.gate,
+        &Poll {
+            gate: &gate_id(1),
+            applied: Some((&old_epoch, old_rev)),
+            drained: false,
+            tainted: false,
+            wait: 30,
+        },
+    )
+    .json();
+    assert!(started.elapsed() < Duration::from_secs(5), "immediate");
+    assert_ne!(after["epoch"], old_epoch.as_str(), "new epoch");
+    assert!(
+        after["rev"].as_u64().expect("rev") < old_rev,
+        "lower revision: {after}"
+    );
+    assert_eq!(
+        after["members"],
+        json!([{"pk": tenant_a().public().to_hex(), "state": "active"}]),
+        "membership read from the store"
+    );
+}
+
+/// The directory lists `provisioned` and `active` members only.
+#[test]
+fn directory_lists_provisioned_and_active_members_only() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(&node, &volume, &[]);
+    active(&node, &tenant_a());
+    provisioned(&node, &tenant_b());
+    pod.set(|b| b.fail_next = u32::MAX);
+    crate::common::admit(&node, &crate::common::stranger());
+    let mut members: Vec<Value> = first(&node.gate)["members"]
+        .as_array()
+        .expect("array")
+        .clone();
+    members.sort_by_key(|m| m["pk"].as_str().unwrap_or_default().to_owned());
+    let mut expected = vec![
+        json!({"pk": tenant_a().public().to_hex(), "state": "active"}),
+        json!({"pk": tenant_b().public().to_hex(), "state": "provisioned"}),
+    ];
+    expected.sort_by_key(|m| m["pk"].as_str().unwrap_or_default().to_owned());
+    assert_eq!(members, expected, "reserved members are not listed");
+}
+
+/// E2.20: free space below `limits.min_pod_free_bytes` publishes
+/// `low_space` and a new revision; space returning reopens writes.
+#[test]
+fn e2_20_low_space_is_published() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let space = ManualFreeSpace::new(10 * 1024 * 1024 * 1024);
+    let mut start = Start::new(&volume, &pod);
+    start.free_space = space.clone();
+    let node = start.run();
+    bind(
+        &node,
+        &volume,
+        &[json!({"path": "limits.min_pod_free_bytes", "value": 5_000_000_000_u64})],
+    );
+    let open = first(&node.gate);
+    assert_eq!(open["pod_writes"], "open", "open");
+    let epoch = open["epoch"].as_str().expect("epoch").to_owned();
+    let rev = open["rev"].as_u64().expect("rev");
+    let socket = node.gate.clone();
+    let waiter = std::thread::spawn(move || {
+        poll(
+            &socket,
+            &Poll {
+                gate: &gate_id(1),
+                applied: Some((&epoch, rev)),
+                drained: false,
+                tainted: false,
+                wait: 30,
+            },
+        )
+        .json()
+    });
+    space.set(4_999_999_999);
+    let low = waiter.join().expect("waiter");
+    assert_eq!(low["pod_writes"], "low_space", "low: {low}");
+    assert!(
+        low["rev"].as_u64().expect("rev") > rev,
+        "a change the gate sees"
+    );
+    let ready = node.admin(crate::common::Req::get("/readyz")).json();
+    assert_eq!(
+        ready["pod"]["free_bytes"], 4_999_999_999_u64,
+        "readyz reports free bytes"
+    );
+    space.set(6_000_000_000);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if first(&node.gate)["pod_writes"] == "open" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "writes reopen when space returns"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Reads one HTTP/1.1 response from `stream` by its `Content-Length`,
+/// leaving the connection open.
+fn read_one(stream: &mut std::os::unix::net::UnixStream) -> (u16, Value) {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).expect("response head");
+        head.push(byte[0]);
+    }
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("status");
+    let length: usize = text
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse().expect("length"))
+        })
+        .expect("content-length");
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).expect("body");
+    (status, serde_json::from_slice(&body).expect("json"))
+}
+
+/// E2.14: a long poll outlives the connection's head deadline, and a gate
+/// that keeps its connection open is answered again on it; the deadline
+/// covers only the wait for each request head.
+#[test]
+fn e2_14_long_poll_and_kept_alive_connection_outlive_the_head_deadline() {
+    use std::io::Write as _;
+
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod)
+        .tune(|options| {
+            options.with_read_timeouts(Duration::from_millis(300), Duration::from_millis(300))
+        })
+        .run();
+    bind(&node, &volume, &[]);
+    let answer = first(&node.gate);
+    let epoch = answer["epoch"].as_str().expect("epoch").to_owned();
+    let rev = answer["rev"].as_u64().expect("rev");
+
+    let mut stream = std::os::unix::net::UnixStream::connect(&node.gate).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("timeout");
+    let request = |wait: u64| {
+        format!(
+            "GET {} HTTP/1.1\r\nHost: gate\r\n\r\n",
+            Poll {
+                gate: &gate_id(7),
+                applied: Some((&epoch, rev)),
+                drained: false,
+                tainted: false,
+                wait,
+            }
+            .path()
+        )
+    };
+    let started = Instant::now();
+    stream
+        .write_all(request(2).as_bytes())
+        .expect("first request");
+    let (status, body) = read_one(&mut stream);
+    assert_eq!(status, 200, "long poll answered: {body}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1900),
+        "waited the full two seconds, past the 300 ms head deadline"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    stream
+        .write_all(request(0).as_bytes())
+        .expect("second request");
+    let (status, body) = read_one(&mut stream);
+    assert_eq!(status, 200, "kept-alive connection answered again: {body}");
+    assert_eq!(body["epoch"], epoch.as_str(), "same epoch");
+}

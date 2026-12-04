@@ -9,12 +9,49 @@ use stratum_node_core::{Revision, UnixTime};
 use super::context::RequestCtx;
 use super::error::{json, ApiError};
 use super::parse_body;
-use super::wire::{self, PreviewRequest, PreviewResponse, ReadyResponse};
+use super::wire::{self, BuildInfo, PodStatus, PreviewRequest, PreviewResponse, ReadyResponse};
 use crate::configs;
+use crate::pod::PINNED_POD_VERSION;
 use crate::server::App;
 
 /// The HTTP API version `/readyz` reports.
 const API_VERSION: u32 = 1;
+
+/// The lock-file hash supplied at build time, if any.
+const BUILD_LOCK_SHA256: Option<&str> = option_env!("STRATUM_BUILD_LOCK_SHA256");
+
+/// Reads the pod server's `NodeInfo` and the pod volume's free space, without
+/// holding the core lock.
+fn pod_status(app: &App) -> Option<PodStatus> {
+    let pods = app.pods.as_ref()?;
+    let free_bytes = pods.free_space.free_bytes(&pods.pod_data_dir).ok();
+    Some(match pods.client.nodeinfo() {
+        Ok(info) => PodStatus {
+            reachable: true,
+            version: info.version,
+            open_registrations: info.open_registrations,
+            free_bytes,
+        },
+        Err(err) => {
+            tracing::warn!(error = %err, "pod server health check failed");
+            PodStatus {
+                reachable: false,
+                version: None,
+                open_registrations: None,
+                free_bytes,
+            }
+        }
+    })
+}
+
+/// Whether what the pod server reports degrades the node: open
+/// registration, or a reachable server whose version is not the pinned one.
+fn pod_degrades(status: Option<&PodStatus>) -> bool {
+    status.is_some_and(|pod| {
+        pod.open_registrations == Some(true)
+            || (pod.reachable && pod.version.as_deref() != Some(PINNED_POD_VERSION))
+    })
+}
 
 pub(super) async fn healthz() -> Response {
     json(StatusCode::OK, &serde_json::json!({ "status": "ok" }))
@@ -25,6 +62,7 @@ pub(super) async fn schema() -> Response {
 }
 
 pub(super) fn readyz(app: &App, _ctx: &RequestCtx, _now: UnixTime) -> Result<Response, ApiError> {
+    let pod = pod_status(app);
     let core = app.core();
     let store = &core.store;
     let head = store.head_revision().map_err(|e| ApiError::internal(&e))?;
@@ -36,7 +74,7 @@ pub(super) fn readyz(app: &App, _ctx: &RequestCtx, _now: UnixTime) -> Result<Res
         .administrator()
         .map_err(|e| ApiError::internal(&e))?
         .is_some();
-    let (status, http_status) = if !core.runtime.degraded.is_empty() {
+    let (status, http_status) = if !core.runtime.degraded.is_empty() || pod_degrades(pod.as_ref()) {
         ("degraded", StatusCode::SERVICE_UNAVAILABLE)
     } else if bound {
         ("ready", StatusCode::OK)
@@ -57,6 +95,11 @@ pub(super) fn readyz(app: &App, _ctx: &RequestCtx, _now: UnixTime) -> Result<Res
             node_did: app.node_did,
             api_version: API_VERSION,
             restored: core.runtime.restored,
+            pod,
+            build: BuildInfo {
+                version: env!("CARGO_PKG_VERSION"),
+                lock_sha256: BUILD_LOCK_SHA256,
+            },
         },
     ))
 }

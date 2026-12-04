@@ -3,21 +3,100 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use stratum_node_core::DidNostr;
 use stratum_signer::NodeSigner;
 use stratum_store::Store;
-use tokio::sync::oneshot;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::backup::BackupStage;
 use crate::boot::{self, BootError, OverrideScope, Runtime};
 use crate::clock::{Clock, SystemClock};
+use crate::control;
+use crate::directory::{Directory, DRAIN_TIMEOUT};
 use crate::listener::{
     Connection, Limited, MAX_CONNECTIONS, REQUEST_BODY_TIMEOUT, REQUEST_HEAD_TIMEOUT,
 };
+use crate::pod::{FreeSpace, PodClient, StatvfsFreeSpace};
+use crate::sockets::{self, GATE_SOCKET_NAME, TENANT_SOCKET_NAME};
+
+/// Most connections served at once on each controller socket: 64.
+pub const MAX_SOCKET_CONNECTIONS: usize = 64;
+
+/// How often the free space of the pod data volume is read.
+pub const FREE_SPACE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The first provisioning retry delay; it doubles after each failure up to
+/// [`PROVISION_RETRY_CAP`].
+pub const PROVISION_RETRY_BASE: Duration = Duration::from_secs(1);
+
+/// The longest provisioning retry delay (E2.6).
+pub const PROVISION_RETRY_CAP: Duration = Duration::from_secs(60);
+
+/// A point in the reconciler at which a test can stop it, to show that a
+/// crash there is repaired at the next start (E2.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProvisionFault {
+    /// After the pod server accepted a provisioning call, before the store
+    /// records it: the reconciler stops as a crashed process would.
+    AfterPodCall,
+}
+
+/// Where a node with pods keeps its sockets, its shared control files and
+/// its view of the pod server (`stratumd serve --run-dir --control-dir
+/// --pod-upstream --pod-data-dir`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodOptions {
+    run_dir: PathBuf,
+    control_dir: PathBuf,
+    pod_upstream: String,
+    pod_data_dir: PathBuf,
+}
+
+impl PodOptions {
+    /// Groups the four settings. `pod_upstream` is `host:port`, reached
+    /// over plain HTTP; `pod_data_dir` is the pod server's data directory,
+    /// which the node only reads (for backups and free space).
+    pub fn new(
+        run_dir: impl Into<PathBuf>,
+        control_dir: impl Into<PathBuf>,
+        pod_upstream: impl Into<String>,
+        pod_data_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            run_dir: run_dir.into(),
+            control_dir: control_dir.into(),
+            pod_upstream: pod_upstream.into(),
+            pod_data_dir: pod_data_dir.into(),
+        }
+    }
+
+    /// Returns the run directory holding `tenant.sock` and `gate.sock`.
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
+    /// Returns the control directory holding `admin-key` and
+    /// `canonical-origin`.
+    pub fn control_dir(&self) -> &Path {
+        &self.control_dir
+    }
+
+    /// Returns the pod server's `host:port`.
+    pub fn pod_upstream(&self) -> &str {
+        &self.pod_upstream
+    }
+
+    /// Returns the pod data directory.
+    pub fn pod_data_dir(&self) -> &Path {
+        &self.pod_data_dir
+    }
+}
 
 /// Options for [`start`].
 #[derive(Debug, Clone)]
@@ -30,6 +109,12 @@ pub struct ServeOptions {
     backup_fault: Option<BackupStage>,
     head_timeout: Duration,
     body_timeout: Duration,
+    pods: Option<PodOptions>,
+    free_space: Arc<dyn FreeSpace>,
+    free_space_interval: Duration,
+    drain_timeout: Duration,
+    provision_retry_base: Duration,
+    provision_fault: Option<ProvisionFault>,
 }
 
 impl ServeOptions {
@@ -45,7 +130,63 @@ impl ServeOptions {
             backup_fault: None,
             head_timeout: REQUEST_HEAD_TIMEOUT,
             body_timeout: REQUEST_BODY_TIMEOUT,
+            pods: None,
+            free_space: Arc::new(StatvfsFreeSpace),
+            free_space_interval: FREE_SPACE_INTERVAL,
+            drain_timeout: DRAIN_TIMEOUT,
+            provision_retry_base: PROVISION_RETRY_BASE,
+            provision_fault: None,
         }
+    }
+
+    /// Runs the node with pods: the tenant and gate sockets, the pod admin
+    /// key, the reconciler, the directory and pod-aware backups. Without
+    /// this the node behaves as in Step 1.
+    #[must_use]
+    pub fn with_pods(mut self, pods: PodOptions) -> Self {
+        self.pods = Some(pods);
+        self
+    }
+
+    /// Replaces the free-space source (for tests of E2.20).
+    #[must_use]
+    pub fn with_free_space(mut self, source: impl FreeSpace + 'static) -> Self {
+        self.free_space = Arc::new(source);
+        self
+    }
+
+    /// Replaces how often free space is read,
+    /// [`FREE_SPACE_INTERVAL`] by default. For tests.
+    #[must_use]
+    pub fn with_free_space_interval(mut self, interval: Duration) -> Self {
+        self.free_space_interval = interval;
+        self
+    }
+
+    /// Replaces how long a backup waits for the gate to drain,
+    /// [`DRAIN_TIMEOUT`](crate::DRAIN_TIMEOUT) (90 s) by default. For tests,
+    /// which would otherwise wait 90 seconds.
+    #[must_use]
+    pub fn with_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.drain_timeout = timeout;
+        self
+    }
+
+    /// Replaces the first provisioning retry delay,
+    /// [`PROVISION_RETRY_BASE`] by default. The cap stays
+    /// [`PROVISION_RETRY_CAP`]. For tests.
+    #[must_use]
+    pub fn with_provision_retry_base(mut self, base: Duration) -> Self {
+        self.provision_retry_base = base;
+        self
+    }
+
+    /// Stops the reconciler at `fault`, as a crash would. For the kill-point
+    /// test only (E2.7).
+    #[must_use]
+    pub fn with_provision_fault(mut self, fault: ProvisionFault) -> Self {
+        self.provision_fault = Some(fault);
+        self
     }
 
     /// Overrides the listen address (for tests and port forwarding). It must
@@ -128,6 +269,28 @@ pub(crate) struct Core {
     pub(crate) runtime: Runtime,
 }
 
+/// What a node with pods holds beside the store.
+#[derive(Debug)]
+pub(crate) struct Pods {
+    pub(crate) client: PodClient,
+    pub(crate) directory: Directory,
+    /// The writer lock (E2.22): held by the reconciler for each provisioning
+    /// call, by repair and cancel, and by a backup for its whole run. It is
+    /// always taken before the core lock, never while holding it.
+    pub(crate) writer: Arc<tokio::sync::Mutex<()>>,
+    /// Set while a backup runs; a second backup is refused.
+    pub(crate) backup_running: AtomicBool,
+    /// Wakes the reconciler after a redemption or at start.
+    pub(crate) reconcile: Notify,
+    pub(crate) control_dir: PathBuf,
+    pub(crate) pod_data_dir: PathBuf,
+    pub(crate) free_space: Arc<dyn FreeSpace>,
+    pub(crate) free_space_interval: Duration,
+    pub(crate) drain_timeout: Duration,
+    pub(crate) retry_base: Duration,
+    pub(crate) fault: Option<ProvisionFault>,
+}
+
 /// State shared by every request handler.
 #[derive(Debug)]
 pub(crate) struct AppInner {
@@ -141,6 +304,11 @@ pub(crate) struct AppInner {
     pub(crate) max_body: usize,
     /// Deadline for reading a request body before authentication.
     pub(crate) body_timeout: Duration,
+    /// Present when the node runs with pods.
+    pub(crate) pods: Option<Pods>,
+    /// Becomes `true` once shutdown starts; background tasks, long polls
+    /// and drain waits watch it.
+    pub(crate) shutdown: watch::Sender<bool>,
 }
 
 /// Cheap handle on [`AppInner`].
@@ -153,6 +321,23 @@ impl App {
     /// lock is taken over.
     pub(crate) fn core(&self) -> MutexGuard<'_, Core> {
         self.0.core.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Announces a committed change the gate must see; nothing without pods.
+    pub(crate) fn directory_changed(&self) {
+        if let Some(pods) = &self.0.pods {
+            pods.directory.bump();
+        }
+    }
+
+    /// The running canonical origin, or `None` while it is not set.
+    pub(crate) fn canonical_origin(&self) -> Option<String> {
+        self.core()
+            .runtime
+            .running
+            .config()
+            .canonical_origin()
+            .map(str::to_owned)
     }
 }
 
@@ -181,8 +366,9 @@ pub enum ServeError {
 pub struct ServerHandle {
     addr: SocketAddr,
     node_did: DidNostr,
-    shutdown: Option<oneshot::Sender<()>>,
+    app: App,
     task: JoinHandle<std::io::Result<()>>,
+    background: Vec<JoinHandle<std::io::Result<()>>>,
 }
 
 impl ServerHandle {
@@ -196,31 +382,55 @@ impl ServerHandle {
         self.node_did
     }
 
-    /// Stops accepting connections, lets in-flight requests finish and waits
-    /// for the server to stop.
+    /// Stops accepting connections on every listener, stops the reconciler
+    /// and the free-space monitor, wakes every long poll and drain wait,
+    /// lets in-flight requests finish and waits for everything to stop.
     ///
     /// # Errors
     ///
     /// [`ServeError`] when the server had failed.
-    pub async fn shutdown(mut self) -> Result<(), ServeError> {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
-        }
+    pub async fn shutdown(self) -> Result<(), ServeError> {
+        begin_shutdown(&self.app);
         self.wait().await
     }
 
-    /// Waits for the server to stop on its own.
+    /// Waits for the loopback server to stop on its own, then stops the
+    /// rest.
     ///
     /// # Errors
     ///
     /// [`ServeError`] when the server failed.
     pub async fn wait(self) -> Result<(), ServeError> {
-        match self.task.await {
-            Ok(Ok(())) => Ok(()),
+        let main = self.task.await;
+        begin_shutdown(&self.app);
+        let mut failure = None;
+        for task in self.background {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => failure = failure.or(Some(ServeError::Io(err))),
+                Err(_) => failure = failure.or(Some(ServeError::Task)),
+            }
+        }
+        match main {
+            Ok(Ok(())) => failure.map_or(Ok(()), Err),
             Ok(Err(err)) => Err(ServeError::Io(err)),
             Err(_) => Err(ServeError::Task),
         }
     }
+}
+
+/// Signals shutdown to every task and wakes every waiter.
+fn begin_shutdown(app: &App) {
+    app.shutdown.send_replace(true);
+    if let Some(pods) = &app.pods {
+        pods.directory.wake_all();
+        pods.reconcile.notify_one();
+    }
+}
+
+/// Resolves once `shutdown` becomes `true`.
+pub(crate) async fn until_shutdown(mut shutdown: watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|stopping| *stopping).await;
 }
 
 /// Boots the state directory and starts serving on loopback (or, with
@@ -241,6 +451,25 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     let booted = tokio::task::spawn_blocking(move || boot::boot(&state_dir, listen, scope, now))
         .await
         .map_err(|_| BootError::Interrupted)??;
+    let pod_setup = match options.pods.clone() {
+        Some(pod_options) => {
+            let backup_dir = booted.runtime.running.config().backup_dir().to_path_buf();
+            let origin = booted
+                .runtime
+                .running
+                .config()
+                .canonical_origin()
+                .map(str::to_owned);
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    prepare_pods(&pod_options, &backup_dir, origin.as_deref())
+                })
+                .await
+                .map_err(|_| BootError::Interrupted)??,
+            )
+        }
+        None => None,
+    };
     let max_body =
         usize::try_from(booted.runtime.running.config().max_body_bytes()).unwrap_or(usize::MAX);
     let node_did = booted.signer.node_did();
@@ -254,6 +483,28 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
             "listening on a non-loopback address; the caller has asserted that the network is private and the port is published only on the host's loopback address"
         );
     }
+    let (shutdown, _) = watch::channel(false);
+    let mut sockets = None;
+    let pods = match pod_setup {
+        Some(setup) => {
+            sockets = Some((setup.tenant, setup.gate));
+            Some(Pods {
+                client: setup.client,
+                directory: Directory::new().map_err(BootError::Socket)?,
+                writer: Arc::new(tokio::sync::Mutex::new(())),
+                backup_running: AtomicBool::new(false),
+                reconcile: Notify::new(),
+                control_dir: setup.control_dir,
+                pod_data_dir: setup.pod_data_dir,
+                free_space: Arc::clone(&options.free_space),
+                free_space_interval: options.free_space_interval,
+                drain_timeout: options.drain_timeout,
+                retry_base: options.provision_retry_base,
+                fault: options.provision_fault,
+            })
+        }
+        None => None,
+    };
     let app = App(Arc::new(AppInner {
         core: Mutex::new(Core {
             store: booted.store,
@@ -267,22 +518,108 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         backup_fault: options.backup_fault,
         max_body,
         body_timeout: options.body_timeout,
+        pods,
+        shutdown,
     }));
-    let router = crate::api::router(app).into_make_service_with_connect_info::<Connection>();
+    let router =
+        crate::api::router(app.clone()).into_make_service_with_connect_info::<Connection>();
     let listener = Limited::new(listener, MAX_CONNECTIONS, options.head_timeout);
-    let (tx, rx) = oneshot::channel::<()>();
+    let stop = app.shutdown.subscribe();
     let task = tokio::spawn(async move {
         axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
-            })
+            .with_graceful_shutdown(until_shutdown(stop))
             .await
     });
+    let background = match sockets {
+        Some((tenant, gate)) => spawn_pod_tasks(&app, tenant, gate, options.head_timeout),
+        None => Vec::new(),
+    };
     tracing::info!(%addr, node = %node_did, "stratumd listening");
     Ok(ServerHandle {
         addr,
         node_did,
-        shutdown: Some(tx),
+        app,
         task,
+        background,
+    })
+}
+
+/// Serves the tenant and gate sockets and starts the reconciler and the
+/// free-space monitor; every task stops when shutdown begins.
+fn spawn_pod_tasks(
+    app: &App,
+    tenant: tokio::net::UnixListener,
+    gate: tokio::net::UnixListener,
+    head_timeout: Duration,
+) -> Vec<JoinHandle<std::io::Result<()>>> {
+    let mut background = Vec::new();
+    let tenant_router =
+        crate::api::tenant_router(app.clone()).into_make_service_with_connect_info::<Connection>();
+    let tenant = Limited::new(tenant, MAX_SOCKET_CONNECTIONS, head_timeout);
+    let stop = app.shutdown.subscribe();
+    background.push(tokio::spawn(async move {
+        axum::serve(tenant, tenant_router)
+            .with_graceful_shutdown(until_shutdown(stop))
+            .await
+    }));
+    let gate_router =
+        crate::api::gate_router(app.clone()).into_make_service_with_connect_info::<Connection>();
+    let gate = Limited::new(gate, MAX_SOCKET_CONNECTIONS, head_timeout);
+    let stop = app.shutdown.subscribe();
+    background.push(tokio::spawn(async move {
+        axum::serve(gate, gate_router)
+            .with_graceful_shutdown(until_shutdown(stop))
+            .await
+    }));
+    let reconciler = app.clone();
+    background.push(tokio::spawn(async move {
+        crate::reconcile::run(reconciler).await;
+        Ok(())
+    }));
+    let monitor = app.clone();
+    background.push(tokio::spawn(async move {
+        crate::reconcile::monitor_free_space(monitor).await;
+        Ok(())
+    }));
+    background
+}
+
+/// What [`prepare_pods`] set up before the server state exists.
+struct PodSetup {
+    client: PodClient,
+    tenant: tokio::net::UnixListener,
+    gate: tokio::net::UnixListener,
+    control_dir: PathBuf,
+    pod_data_dir: PathBuf,
+}
+
+/// Prepares a node with pods: refuses a control directory the pod archive
+/// or a backup would contain, creates or loads the pod admin key, writes
+/// the canonical origin, and binds both sockets.
+fn prepare_pods(
+    options: &PodOptions,
+    backup_dir: &Path,
+    origin: Option<&str>,
+) -> Result<PodSetup, BootError> {
+    crate::fsutil::create_dir_all(&options.control_dir).map_err(BootError::StateDir)?;
+    let control_dir = std::fs::canonicalize(&options.control_dir).map_err(BootError::StateDir)?;
+    let pod_data_dir = std::fs::canonicalize(&options.pod_data_dir).map_err(BootError::StateDir)?;
+    let inside_backups =
+        std::fs::canonicalize(backup_dir).is_ok_and(|backups| control_dir.starts_with(&backups));
+    if control_dir.starts_with(&pod_data_dir) || inside_backups {
+        return Err(BootError::ControlDirExposed);
+    }
+    let key = control::prepare_admin_key(&control_dir).map_err(BootError::Control)?;
+    if let Some(origin) = origin {
+        control::write_canonical_origin(&control_dir, origin).map_err(BootError::StateDir)?;
+    }
+    let tenant = sockets::bind(&options.run_dir, TENANT_SOCKET_NAME).map_err(BootError::Socket)?;
+    let gate = sockets::bind(&options.run_dir, GATE_SOCKET_NAME).map_err(BootError::Socket)?;
+    Ok(PodSetup {
+        client: PodClient::new(&options.pod_upstream, key),
+        tenant,
+        gate,
+        control_dir,
+        pod_data_dir,
     })
 }

@@ -5,7 +5,44 @@
 //! `stratum-store` (the authoritative SQLite state) and `stratum-signer`
 //! (node key custody) into a loopback HTTP API, a setup page and three
 //! offline commands. The `stratumd` binary is a thin `clap` front end over
-//! [`start`], [`restore`], [`verify_restore`] and [`audit_verify`].
+//! [`start`], [`restore_with_pods`], [`verify_restore_with_pods`] and
+//! [`audit_verify`].
+//!
+//! # Nodes with pods (Step 2)
+//!
+//! [`ServeOptions::with_pods`] (`stratumd serve --run-dir --control-dir
+//! --pod-upstream --pod-data-dir`, all four or none) runs the node with
+//! pods. Without it the node behaves exactly as in Step 1: no sockets, no
+//! pod calls, `/readyz` reports `"pod": null`, and backups have the Step 1
+//! format.
+//!
+//! | Place | Content |
+//! |---|---|
+//! | `<run-dir>/tenant.sock` | Mode `0600`. Serves only the four admission routes (`/api/v1/admission/notice`, `redeem`, `operation`, `confirm`), signed over `<node.canonical_origin><path>`; 503 `pod_unavailable` while no canonical origin is set. |
+//! | `<run-dir>/gate.sock` | Mode `0600`. Serves only `GET /internal/v1/directory`: a random epoch per start, an in-memory revision, an immediate answer for another epoch or a newer revision and a long poll otherwise, a 300 s lease, `pod_writes` (`open`, `paused`, `low_space`), the `provisioned` and `active` members and the limits. Every request records the gate's boot identifier, `drained` and `tainted`. |
+//! | `<control-dir>/admin-key` | The pod admin key: 32 random bytes as hex, `0600`, created only if absent, never rewritten, logged, served or backed up. A control directory inside the pod data or backup directory refuses the start. |
+//! | `<control-dir>/canonical-origin` | The canonical origin and a newline, written at start and after each committed configuration that sets one. |
+//!
+//! The controller calls exactly two pod routes over plain HTTP:
+//! `POST /_admin/provision/<lowercase pk>` with `x-pod-admin-key`, once per
+//! attempt, and `GET /.well-known/nodeinfo/2.1` for `/readyz`, which is
+//! `degraded` when the pod server reports open registration or a version
+//! other than [`PINNED_POD_VERSION`]. `/readyz` also reports `build`: this
+//! crate's version and the lock-file SHA-256 from
+//! `STRATUM_BUILD_LOCK_SHA256` at build time (`null` when absent).
+//!
+//! The reconciler provisions every `reserved` member at start and after
+//! each redemption, checks the returned pod URL is exactly
+//! `<origin>/pods/<pk>/`, records the last failure, and retries with a delay
+//! doubling from [`PROVISION_RETRY_BASE`] to [`PROVISION_RETRY_CAP`]. A
+//! crash between the pod call and the store write is repaired by calling
+//! the idempotent admin route again at the next start. A free-space monitor
+//! publishes `low_space` when the pod volume falls below
+//! `limits.min_pod_free_bytes`.
+//!
+//! The writer lock is held by each provisioning call, by member repair and
+//! cancel, and by a backup for its whole run; it is always taken before the
+//! store lock.
 //!
 //! # State directory
 //!
@@ -115,6 +152,17 @@
 //! any step removes the staging directory, and stale staging directories
 //! are removed at start.
 //!
+//! On a node with pods a backup is quiesced first: one at a time (a second
+//! is 409), under the writer lock (a provisioning call in flight finishes
+//! first), with pod writes paused in the directory until the gate that was
+//! paused reports itself drained and untainted, within [`DRAIN_TIMEOUT`].
+//! Any failure is 503 `gate_unavailable` with nothing written; writes are
+//! resumed on every path. The backup then also holds
+//! [`BACKUP_POD_ARCHIVE`]: the whole pod data directory as tar, zstd and
+//! `age` to the backup recipients. Its name, size and SHA-256 are in the
+//! signed manifest, which is format [`BACKUP_FORMAT_VERSION_PODS`] and
+//! states the archive's entry and byte counts.
+//!
 //! # Restore
 //!
 //! [`restore`] (`stratumd restore`) needs an absent or empty destination,
@@ -141,15 +189,30 @@
 //! (ADR D08); the flag is derived from the audit log, so it survives
 //! restarts.
 //!
+//! [`restore_with_pods`] also installs a backup's pod archive into an
+//! existing, empty pod data directory (`--pod-data-dir`), run with the node,
+//! gate and pod server stopped. The archive is unpacked and validated in a
+//! staging directory inside the pod data directory before anything is
+//! installed: only regular files and directories, no path that escapes, no
+//! repeated name, at most [`MAX_POD_ENTRIES`] entries and the manifest's
+//! byte count. The staged pod entries are then renamed into place, and the
+//! state directory after them; if the state install fails the pod entries
+//! are removed again. A backup with a pod archive needs a pod data
+//! directory, and a backup without one restores only if its store holds no
+//! members. A Step 1 store is migrated when the restore opens it.
+//!
 //! [`verify_restore`] loads the key with `load_expecting`, signs a fresh
 //! random restore-proof challenge and verifies it for the expected DID, and
 //! checks that the restored audit chain verifies and extends the manifest
 //! checkpoint (the restore appends records, so equality would fail).
+//! [`verify_restore_with_pods`] also checks that every `provisioned` or
+//! `active` member has `pods/<pk>/` and `pods/<pk>.acl` in the pod data
+//! directory.
 //!
 //! # Secrets
 //!
-//! The bootstrap token and key bytes never appear in responses, errors,
-//! `Debug` output or `tracing` events. The token is compared only by the
+//! The bootstrap token, key bytes and pod admin key never appear in
+//! responses, errors, `Debug` output or `tracing` events. The token is compared only by the
 //! store, in constant time over digests.
 
 mod api;
@@ -157,27 +220,47 @@ mod backup;
 mod boot;
 mod clock;
 mod configs;
+mod control;
+mod directory;
 mod fsutil;
 mod listener;
+mod pod;
+mod podarchive;
 mod projection;
+mod reconcile;
 mod restore;
 mod server;
+mod sockets;
 mod token;
 
-pub use api::{BOOTSTRAP_TOKEN_HEADER, CONTENT_SECURITY_POLICY};
+pub use api::{
+    ADMISSION_OPERATION_PREFIX, BOOTSTRAP_TOKEN_HEADER, CONTENT_SECURITY_POLICY,
+    INVITATION_REFUSED_ACTION, INVITATION_REVOKE_REFUSED_ACTION, MAX_INVITATION_TTL_SECS,
+    MIN_INVITATION_TTL_SECS, TENANT_MAX_BODY,
+};
 pub use backup::{
     BackupError, BackupStage, Manifest, ManifestFile, BACKUP_CONFIG, BACKUP_CREATED_ACTION,
-    BACKUP_DATABASE, BACKUP_FILES, BACKUP_FORMAT_NAME, BACKUP_FORMAT_VERSION, BACKUP_KEY,
-    BACKUP_MANIFEST, BACKUP_REFUSED_ACTION,
+    BACKUP_DATABASE, BACKUP_FILES, BACKUP_FORMAT_NAME, BACKUP_FORMAT_VERSION,
+    BACKUP_FORMAT_VERSION_PODS, BACKUP_KEY, BACKUP_MANIFEST, BACKUP_POD_ARCHIVE,
+    BACKUP_REFUSED_ACTION,
 };
 pub use boot::{BootError, BACKUP_STAGING_PREFIX, DATABASE_FILE_NAME, DEFAULT_LISTEN};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use control::{ControlError, ADMIN_KEY_FILE_NAME, CANONICAL_ORIGIN_FILE_NAME};
+pub use directory::{DIRECTORY_LEASE_SECS, DRAIN_TIMEOUT, MAX_DIRECTORY_WAIT_SECS};
 pub use fsutil::ReadFileError;
 pub use listener::{MAX_CONNECTIONS, REQUEST_BODY_TIMEOUT, REQUEST_HEAD_TIMEOUT};
+pub use pod::{FreeSpace, ManualFreeSpace, StatvfsFreeSpace, PINNED_POD_VERSION};
+pub use podarchive::{PodArchiveError, PodArchiveFacts, MAX_POD_ENTRIES};
 pub use projection::{ProjectionError, CONFIG_FILE_NAME, PROJECTION_REPAIRED_ACTION};
 pub use restore::{
-    audit_verify, restore, verify_restore, AuditVerifyError, FileRefusal, RestoreError,
-    RestoreReport, VerifyRestoreError, VerifyRestoreReport, RESTORED_ACTION,
+    audit_verify, restore, restore_with_pods, verify_restore, verify_restore_with_pods,
+    AuditVerifyError, FileRefusal, RestoreError, RestoreReport, VerifyRestoreError,
+    VerifyRestoreReport, RESTORED_ACTION,
 };
-pub use server::{start, ServeError, ServeOptions, ServerHandle};
+pub use server::{
+    start, PodOptions, ProvisionFault, ServeError, ServeOptions, ServerHandle, FREE_SPACE_INTERVAL,
+    MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE, PROVISION_RETRY_CAP,
+};
+pub use sockets::{GATE_SOCKET_NAME, TENANT_SOCKET_NAME};
 pub use token::{TokenFileError, BOOTSTRAP_TOKEN_FILE_NAME};
