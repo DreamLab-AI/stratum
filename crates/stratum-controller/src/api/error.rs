@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use stratum_node_core::ErrorCode;
 use stratum_store::StoredResponse;
 
 /// An error response: `{"error":{"code","message"[,"errors"]}}`.
@@ -40,6 +41,29 @@ impl ApiError {
             message: message.into(),
             errors: None,
         }
+    }
+
+    /// An error with one of the codes `stratum-node-core` defines, at the
+    /// status that code carries: `suspended` (403), `archive_required` and
+    /// `pod_data_present` (409).
+    pub(crate) fn coded(code: ErrorCode, message: impl Into<Cow<'static, str>>) -> Self {
+        let status =
+            StatusCode::from_u16(code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Self::new(status, code.as_str(), message)
+    }
+
+    /// 403 `suspended`: the key is a suspended member.
+    pub(crate) fn suspended() -> Self {
+        Self::coded(ErrorCode::SUSPENDED, "the member is suspended")
+    }
+
+    /// 409 `pod_data_present`: the key's earlier pod data has not been
+    /// purged.
+    pub(crate) fn pod_data_present() -> Self {
+        Self::coded(
+            ErrorCode::POD_DATA_PRESENT,
+            "the key's earlier pod data has not been purged",
+        )
     }
 
     pub(crate) fn bad_request(message: impl Into<Cow<'static, str>>) -> Self {

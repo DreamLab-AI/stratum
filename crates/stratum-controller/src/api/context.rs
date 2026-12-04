@@ -6,7 +6,8 @@ use std::fmt;
 use axum::body::Bytes;
 use axum::http::Method;
 use stratum_node_core::{
-    verify_request, ExpectedRequest, RequestPolicy, UnixTime, VerifiedRequest, VerifyRequestError,
+    verify_request, DidNostr, ExpectedRequest, RequestPolicy, UnixTime, VerifiedRequest,
+    VerifyRequestError,
 };
 use stratum_store::{Store, StoredResponse};
 use zeroize::Zeroizing;
@@ -128,6 +129,23 @@ impl RequestCtx {
                 Err(self.refusal(Some(err)))
             }
             Err(err) => Err(self.refusal(err)),
+        }
+    }
+
+    /// The signer of a request whose signature, URL, method and body
+    /// verify, freshness aside: verified at `now`, or, if only freshness
+    /// fails, at the event's own `created_at`. `None` when the request does
+    /// not verify. Used to refuse a suspended key on `redeem` and `confirm`
+    /// before any stored response is looked up (E3a.3, review D07), stale
+    /// resends included.
+    pub(crate) fn verified_signer(&self, now: UnixTime) -> Option<DidNostr> {
+        match self.verify(now) {
+            Ok(verified) => Some(verified.signer()),
+            Err(Some(
+                VerifyRequestError::CreatedTooLongAgo { created_at, .. }
+                | VerifyRequestError::CreatedTooFarInFuture { created_at, .. },
+            )) => self.verify(created_at).ok().map(|v| v.signer()),
+            Err(_) => None,
         }
     }
 

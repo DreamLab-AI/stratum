@@ -5,8 +5,8 @@
 //! `stratum-store` (the authoritative SQLite state) and `stratum-signer`
 //! (node key custody) into a loopback HTTP API, a setup page and three
 //! offline commands. The `stratumd` binary is a thin `clap` front end over
-//! [`start`], [`restore_with_pods`], [`verify_restore_with_pods`] and
-//! [`audit_verify`].
+//! [`start`], [`restore_with_pods`], [`verify_restore_with_pods`],
+//! [`PurgeRun`], [`verify_archive`] and [`audit_verify`].
 //!
 //! # Nodes with pods (Step 2)
 //!
@@ -19,7 +19,7 @@
 //! | Place | Content |
 //! |---|---|
 //! | `<run-dir>/tenant.sock` | Mode `0600`. Serves only the four admission routes (`/api/v1/admission/notice`, `redeem`, `operation`, `confirm`), signed over `<node.canonical_origin><path>`; 503 `pod_unavailable` while no canonical origin is set. |
-//! | `<run-dir>/gate.sock` | Mode `0600`. Serves only `GET /internal/v1/directory`: a random epoch per start, an in-memory revision, an immediate answer for another epoch or a newer revision and a long poll otherwise, a 300 s lease, `pod_writes` (`open`, `paused`, `low_space`), the `provisioned` and `active` members and the limits. Every request records the gate's boot identifier, `drained` and `tainted`. |
+//! | `<run-dir>/gate.sock` | Mode `0600`. Serves only `GET /internal/v1/directory`: a random epoch per start, an in-memory revision, an immediate answer for another epoch or a newer revision and a long poll otherwise, a 300 s lease, `pod_writes` (`open`, `paused`, `low_space`), the `provisioned`, `active` and `suspended` members each with `over_quota`, and the limits. Every request records the gate's boot identifier, `drained` and `tainted`; one gate is served at a time (see [Member lifecycle](#member-lifecycle-step-3a)). |
 //! | `<control-dir>/admin-key` | The pod admin key: 32 random bytes as hex, `0600`, created only if absent, never rewritten, logged, served or backed up. A control directory inside the pod data or backup directory refuses the start. |
 //! | `<control-dir>/canonical-origin` | The canonical origin and a newline, written at start and after each committed configuration that sets one. |
 //!
@@ -41,8 +41,79 @@
 //! `limits.min_pod_free_bytes`.
 //!
 //! The writer lock is held by each provisioning call, by member repair and
-//! cancel, and by a backup for its whole run; it is always taken before the
-//! store lock.
+//! cancel, and by a backup or archive for its whole run; it is always taken
+//! before the store lock.
+//!
+//! # Member lifecycle (Step 3a)
+//!
+//! | Route | Does |
+//! |---|---|
+//! | `POST /api/v1/members/{pk}/suspend` | `provisioned` or `active` → `suspended`; answers `{state, enforcement, directory_rev, suspension}` |
+//! | `POST /api/v1/members/{pk}/resume` | `suspended` → the state it remembered; `{state}` |
+//! | `POST /api/v1/members/{pk}/archive` | the administrator's encrypted archive of a suspended member whose suspension is `enforced`; `{directory, entries, bytes, manifest}` |
+//! | `POST /api/v1/members/{pk}/remove` | `suspended` → `removed`, with `require_archive` (default `true`); `{did, state, purge_not_before, archive, other_members_grants: "untouched"}` |
+//! | `GET /api/v1/members/{pk}` | one member as it is now, with current `enforcement`; never stored |
+//!
+//! Each `POST` is signed by the administrator and carries `node` and an
+//! `operation_id` the store binds to the action, the member, the member's
+//! generation and the body: a resend returns the stored response, any
+//! other reuse is 409. A state the transition table does not allow is 409
+//! `conflict`; the new refusals are `suspended` (403), `archive_required`
+//! (409) and `pod_data_present` (409). These routes need a node with pods.
+//!
+//! Suspend, resume, remove and a change of `over_quota` publish a directory
+//! revision in the same step as the commit: the directory lock is taken
+//! before the store transaction and the revision published after it, so
+//! no other change can publish that number first. The node serves exactly
+//! one gate, tracked by boot identifier; another is refused 409 while the
+//! tracked gate has a request in progress or was answered less than
+//! [`ENFORCEMENT_FALLBACK`] (310 s) ago. A suspension is `enforcing` until
+//! that gate polls in this epoch holding the revision that first listed it,
+//! or 310 s after the later of the start and the last answer sent; nothing
+//! about enforcement is stored, so a restart begins at `enforcing`. Times
+//! come from [`Clock::monotonic`].
+//!
+//! `redeem` and `confirm` refuse a `suspended` signer with 403 `suspended`
+//! before any stored response is looked up, stale resends included.
+//! Repair refuses `suspended` and `removed` members before any pod call.
+//! An invitation, and a redemption, for a `removed` or `cancelled` key is
+//! 409 `pod_data_present` while any of its pod data is on disk.
+//!
+//! **Pod data** is one set of names, defined once: the directory
+//! `pods/<pk>/` under the pod data root and every entry of `pods/` named
+//! `<pk>.` and a non-empty suffix. The quota measurer, the archive, purge
+//! and the `pod_data_present` test all use it; a name that merely starts
+//! with the key never matches.
+//!
+//! **Quota.** One pod at a time, on a blocking worker holding no store or
+//! directory lock, rounds [`MEASURE_INTERVAL`] apart, and each pod right
+//! after it is provisioned or repaired: `pod_bytes` sums the regular files'
+//! lengths, links not followed, hard links once. A result carries the
+//! generation; a failed walk changes nothing; a walk over
+//! [`SLOW_MEASUREMENT`] is a warning.
+//!
+//! **Archive.** After the stored-response lookup, the suspended and
+//! enforced checks and the shared backup/archive flag, the archive takes
+//! the writer lock, pauses writes, waits for the gate to report itself
+//! drained and untainted, reads only that member's pod data, and writes
+//! `<backup_dir>/archive-<time>-<hex>/` holding [`ARCHIVE_POD_FILE`] (tar,
+//! zstd and `age` to the backup recipients, as a backup's pod archive) and
+//! [`ARCHIVE_MANIFEST`], an [`ArchiveManifest`] signed by the node. The
+//! manifest's event ID is the archive's reference, recorded against the
+//! generation and suspension number. [`verify_archive`] (`stratumd
+//! verify-archive`) checks it without unpacking to disk.
+//!
+//! **Purge.** [`PurgeRun`] (`stratumd purge --member <did>`) is offline:
+//! it takes the state directory's lock, refuses unless the member is
+//! `removed` or `cancelled`, its `purge_not_before` has passed and the
+//! clock is not behind the last audit entry, prints what it rests on,
+//! appends `purge.begun`, deletes that member's pod data by descriptor
+//! relative to one opened `pods/` (no link followed, no mount crossed),
+//! syncs and appends `purge.done`. An interrupted purge resumes.
+//!
+//! **State directory lock.** `serve`, `restore` and `purge` each take an
+//! exclusive `flock` on `<parent>/.<state directory name>`
+//! [`STATE_LOCK_SUFFIX`] and refuse while another holds it.
 //!
 //! # State directory
 //!
@@ -205,9 +276,15 @@
 //! random restore-proof challenge and verifies it for the expected DID, and
 //! checks that the restored audit chain verifies and extends the manifest
 //! checkpoint (the restore appends records, so equality would fail).
-//! [`verify_restore_with_pods`] also checks that every `provisioned` or
-//! `active` member has `pods/<pk>/` and `pods/<pk>.acl` in the pod data
-//! directory.
+//! [`verify_restore_with_pods`] also checks that every `provisioned`,
+//! `active` or `suspended` member has `pods/<pk>/` and `pods/<pk>.acl` in
+//! the pod data directory.
+//!
+//! A restore takes the state directory's lock, reinstates exactly the
+//! membership the backup held, and both it and `verify-restore` report
+//! every member with state and generation ([`MemberSummary`]), so the
+//! administrator can re-apply later suspensions and removals before the
+//! gate starts.
 //!
 //! # Secrets
 //!
@@ -216,6 +293,7 @@
 //! store, in constant time over digests.
 
 mod api;
+mod archive;
 mod backup;
 mod boot;
 mod clock;
@@ -226,17 +304,25 @@ mod fsutil;
 mod listener;
 mod pod;
 mod podarchive;
+mod poddata;
 mod projection;
+mod purge;
+mod quota;
 mod reconcile;
 mod restore;
 mod server;
 mod sockets;
+mod statelock;
 mod token;
 
 pub use api::{
     ADMISSION_OPERATION_PREFIX, BOOTSTRAP_TOKEN_HEADER, CONTENT_SECURITY_POLICY,
     INVITATION_REFUSED_ACTION, INVITATION_REVOKE_REFUSED_ACTION, MAX_INVITATION_TTL_SECS,
     MIN_INVITATION_TTL_SECS, TENANT_MAX_BODY,
+};
+pub use archive::{
+    verify_archive, ArchiveManifest, VerifyArchiveError, VerifyArchiveReport, ARCHIVE_DIR_PREFIX,
+    ARCHIVE_FILES, ARCHIVE_FORMAT_NAME, ARCHIVE_FORMAT_VERSION, ARCHIVE_MANIFEST, ARCHIVE_POD_FILE,
 };
 pub use backup::{
     BackupError, BackupStage, Manifest, ManifestFile, BACKUP_CONFIG, BACKUP_CREATED_ACTION,
@@ -247,15 +333,19 @@ pub use backup::{
 pub use boot::{BootError, BACKUP_STAGING_PREFIX, DATABASE_FILE_NAME, DEFAULT_LISTEN};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use control::{ControlError, ADMIN_KEY_FILE_NAME, CANONICAL_ORIGIN_FILE_NAME};
-pub use directory::{DIRECTORY_LEASE_SECS, DRAIN_TIMEOUT, MAX_DIRECTORY_WAIT_SECS};
+pub use directory::{
+    DIRECTORY_LEASE_SECS, DRAIN_TIMEOUT, ENFORCEMENT_FALLBACK, MAX_DIRECTORY_WAIT_SECS,
+};
 pub use fsutil::ReadFileError;
 pub use listener::{MAX_CONNECTIONS, REQUEST_BODY_TIMEOUT, REQUEST_HEAD_TIMEOUT};
 pub use pod::{FreeSpace, ManualFreeSpace, StatvfsFreeSpace, PINNED_POD_VERSION};
 pub use podarchive::{PodArchiveError, PodArchiveFacts, MAX_POD_ENTRIES};
 pub use projection::{ProjectionError, CONFIG_FILE_NAME, PROJECTION_REPAIRED_ACTION};
+pub use purge::{PurgeError, PurgeReport, PurgeRestsOn, PurgeRun, PurgeStage};
+pub use quota::{MEASURE_INTERVAL, SLOW_MEASUREMENT};
 pub use restore::{
     audit_verify, restore, restore_with_pods, verify_restore, verify_restore_with_pods,
-    AuditVerifyError, FileRefusal, RestoreError, RestoreReport, VerifyRestoreError,
+    AuditVerifyError, FileRefusal, MemberSummary, RestoreError, RestoreReport, VerifyRestoreError,
     VerifyRestoreReport, RESTORED_ACTION,
 };
 pub use server::{
@@ -263,4 +353,5 @@ pub use server::{
     MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE, PROVISION_RETRY_CAP,
 };
 pub use sockets::{GATE_SOCKET_NAME, TENANT_SOCKET_NAME};
+pub use statelock::{StateLockError, STATE_LOCK_SUFFIX};
 pub use token::{TokenFileError, BOOTSTRAP_TOKEN_FILE_NAME};

@@ -1,0 +1,582 @@
+//! Step 3a: `stratumd purge` and re-admission after it (E3a.18, E3a.19,
+//! E3a.20).
+
+use std::ops::ControlFlow;
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::json;
+use stratum_controller::{BootError, ManualClock, PurgeError, PurgeRun, PurgeStage, RestoreError};
+use stratum_node_core::{DidNostr, UnixTime};
+use stratum_store::Actor;
+
+use crate::common::{
+    active, admin, bind, invitation, invite, redeem_req, stranger, tenant_a, tenant_b,
+    wait_for_state, Node, PodStandIn, Start, Volume, T0,
+};
+use crate::e3a::{act, pod_dir, remove, show, snapshot, suspend, Basis};
+
+/// When the removal in [`removed`] makes purge allowed: the 120 s floor.
+const PURGE_AT: u64 = T0 + 120;
+
+/// A node whose member A was suspended and removed without an archive,
+/// with B active; A has nested data and metadata siblings, and two
+/// entries whose names start with A's key belong to nobody. Grace is
+/// `grace_days`; the node is still running.
+fn removed(grace_days: u64) -> (Volume, PodStandIn, Node) {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(
+        &node,
+        &volume,
+        &[json!({"path": "membership.removal_grace_days", "value": grace_days})],
+    );
+    active(&node, &tenant_a());
+    active(&node, &tenant_b());
+    let a = tenant_a().public();
+    let pk = a.to_hex();
+    let pods = volume.pods.join("pods");
+    let dir = pod_dir(&volume.pods, &a);
+    std::fs::create_dir_all(dir.join("photos").join("2026")).expect("nested");
+    std::fs::write(dir.join("photos").join("2026").join("a.jpg"), b"jpeg").expect("file");
+    std::fs::write(dir.join("card"), b"card").expect("file");
+    std::fs::write(pods.join(format!("{pk}.meta.json")), b"{}").expect("meta");
+    std::fs::create_dir(pods.join(format!("{pk}x"))).expect("neighbour dir");
+    std::fs::write(pods.join(format!("{pk}x")).join("keep"), b"not a's").expect("neighbour");
+    std::fs::write(pods.join(format!("{pk}0.acl")), b"not a's either").expect("neighbour file");
+    std::fs::write(
+        pod_dir(&volume.pods, &tenant_b().public()).join("b.txt"),
+        b"b's",
+    )
+    .expect("b");
+    suspend(&node, &tenant_a());
+    let removed = remove(&node, &tenant_a(), Basis::Waive);
+    assert_eq!(removed.status, 200, "remove: {}", removed.text());
+    (volume, pod, node)
+}
+
+/// Everything under the pod data root except A's own entries.
+fn others(volume: &Volume, a: &DidNostr) -> Vec<(String, String)> {
+    let pk = a.to_hex();
+    snapshot(&volume.pods)
+        .into_iter()
+        .filter(|(path, _)| {
+            let rest = path.strip_prefix("pods/").unwrap_or(path);
+            !(rest == pk
+                || rest.starts_with(&format!("{pk}/"))
+                || rest.starts_with(&format!("{pk}.")))
+        })
+        .collect()
+}
+
+/// A's entries in `pods/`.
+fn entries_of(volume: &Volume, a: &DidNostr) -> Vec<String> {
+    let pk = a.to_hex();
+    crate::common::listing(&volume.pods.join("pods"))
+        .into_iter()
+        .filter(|name| name == &pk || name.starts_with(&format!("{pk}.")))
+        .collect()
+}
+
+/// The purge records in the audit trail: action and outcome.
+fn purge_records(state: &Path) -> Vec<(String, Actor)> {
+    let store = stratum_store::Store::open(state.join("stratum.db")).expect("store");
+    store
+        .audit_entries(0, 100_000)
+        .expect("entries")
+        .iter()
+        .map(|e| (e.record().action().to_owned(), e.record().actor()))
+        .filter(|(action, _)| action.starts_with("purge."))
+        .collect()
+}
+
+fn at(secs: u64) -> UnixTime {
+    UnixTime::from_secs(secs)
+}
+
+/// E3a.18 and E3a.19: purge deletes exactly the removed key's pod data,
+/// directory and metadata siblings, and nothing of B's or of entries whose
+/// names merely start with the key; it audits `purge.begun` and
+/// `purge.done` and says what it rests on first. Until it runs, the data
+/// is intact after the grace has passed.
+#[test]
+fn e3a_18_purge_deletes_exactly_that_key() {
+    let (volume, _pod, node) = removed(0);
+    let a = tenant_a().public();
+    let pk = a.to_hex();
+    node.clock.advance(400);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        entries_of(&volume, &a),
+        [pk.clone(), format!("{pk}.acl"), format!("{pk}.meta.json")],
+        "E3a.19: intact after the grace, no purge run"
+    );
+    node.stop();
+    let before = others(&volume, &a);
+
+    let run = PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT)).expect("begin");
+    assert!(!run.is_resumed(), "a fresh purge");
+    assert_eq!(run.generation(), 1, "generation");
+    assert_eq!(
+        run.basis().to_string(),
+        format!("archive waived by {}", admin().public()),
+        "basis"
+    );
+    let report = run.finish(at(PURGE_AT)).expect("finish");
+    assert_eq!(
+        report.deleted,
+        [pk.clone(), format!("{pk}.acl"), format!("{pk}.meta.json")],
+        "deleted"
+    );
+    assert!(entries_of(&volume, &a).is_empty(), "nothing of A's remains");
+    assert_eq!(others(&volume, &a), before, "everything else untouched");
+    assert_eq!(
+        purge_records(&volume.state),
+        [
+            ("purge.begun".to_owned(), Actor::Operator),
+            ("purge.done".to_owned(), Actor::Operator)
+        ],
+        "audited"
+    );
+}
+
+/// E3a.18: purge refuses an active member, an unknown one, one inside its
+/// grace (also when the grace was changed to 0 after the removal), a clock
+/// behind the last audit entry, and while `serve` holds the state lock;
+/// while purge holds it, `serve` and `restore` are refused.
+#[test]
+fn e3a_18_purge_refusals_and_the_shared_lock() {
+    let (volume, pod, node) = removed(30);
+    let a = tenant_a().public();
+    let locked = PurgeRun::begin(&volume.state, &volume.pods, &a, at(T0 + 31 * 86_400));
+    assert!(
+        matches!(locked, Err(PurgeError::StateLocked(_))),
+        "serve holds the lock: {locked:?}"
+    );
+    let changed = crate::e3a::act(&node, &tenant_b(), "suspend");
+    assert_eq!(changed.status, 200, "an audited act");
+    let head = node.admin_get(&admin(), "/api/v1/config").json()["head_revision"]
+        .as_u64()
+        .expect("head");
+    let body = json!({
+        "node": node.did.to_string(),
+        "operation_id": crate::common::op("apply"),
+        "base_revision": head,
+        "changes": [{"path": "membership.removal_grace_days", "value": 0}],
+    });
+    let applied = node.admin_post(
+        &admin(),
+        "/api/v1/config/apply",
+        body.to_string().as_bytes(),
+    );
+    assert_eq!(applied.status, 200, "grace set to 0: {}", applied.text());
+    node.stop();
+
+    let audit = purge_records(&volume.state).len();
+    for (who, now, what) in [
+        (tenant_b().public(), T0 + 31 * 86_400, "a suspended member"),
+        (stranger().public(), T0 + 31 * 86_400, "an unknown key"),
+        (a, PURGE_AT + 10, "inside the grace fixed at removal"),
+        (a, T0 + 30 * 86_400 - 1, "one second early"),
+    ] {
+        let refused = PurgeRun::begin(&volume.state, &volume.pods, &who, at(now));
+        assert!(
+            matches!(refused, Err(PurgeError::Refused(_))),
+            "{what}: {refused:?}"
+        );
+    }
+    assert_eq!(
+        purge_records(&volume.state).len(),
+        audit,
+        "refusals record nothing"
+    );
+    assert!(pod_dir(&volume.pods, &a).is_dir(), "nothing deleted");
+
+    let run =
+        PurgeRun::begin(&volume.state, &volume.pods, &a, at(T0 + 30 * 86_400)).expect("begin");
+    let serve = Start::new(&volume, &pod).try_run();
+    assert!(
+        matches!(serve, Err(BootError::StateLocked(_))),
+        "purge holds the lock: serve"
+    );
+    let scratch = volume.dir.path().join("identity");
+    let restore = stratum_controller::restore_with_pods(
+        &volume.backups,
+        &volume.state,
+        None,
+        &scratch,
+        &a,
+        at(T0),
+    );
+    assert!(
+        matches!(restore, Err(RestoreError::StateLocked(_))),
+        "purge holds the lock: restore {restore:?}"
+    );
+    run.finish(at(T0 + 30 * 86_400)).expect("finish");
+}
+
+/// E3a.18: the clock behind the last audit entry is refused even when the
+/// grace has passed.
+#[test]
+fn e3a_18_purge_refuses_a_clock_behind_the_audit_log() {
+    let (volume, _pod, node) = removed(0);
+    node.clock.advance(500);
+    let later = act(&node, &tenant_b(), "suspend");
+    assert_eq!(later.status, 200, "an audited act at T0 + 500");
+    node.stop();
+    let behind = PurgeRun::begin(
+        &volume.state,
+        &volume.pods,
+        &tenant_a().public(),
+        at(PURGE_AT + 100),
+    );
+    assert!(
+        matches!(
+            behind,
+            Err(PurgeError::Refused(
+                stratum_store::PurgeError::ClockBehindAudit { .. }
+            ))
+        ),
+        "after the grace but behind the audit log: {behind:?}"
+    );
+}
+
+/// E3a.18: a purge stopped between any two steps finishes when run again,
+/// with one `purge.begun` and one `purge.done`.
+#[test]
+fn e3a_18_each_kill_point_finishes_when_run_again() {
+    let pk = tenant_a().public().to_hex();
+    let stages = [
+        PurgeStage::Begun,
+        PurgeStage::Listed,
+        PurgeStage::Removed(pk),
+        PurgeStage::Emptied,
+        PurgeStage::Synced,
+    ];
+    for stage in stages {
+        let (volume, _pod, node) = removed(0);
+        let a = tenant_a().public();
+        node.stop();
+        let before = others(&volume, &a);
+        let run = PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT)).expect("begin");
+        let wanted = stage.clone();
+        let stopped = run.finish_with(at(PURGE_AT), &mut |reached| {
+            if *reached == wanted {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(
+            matches!(&stopped, Err(PurgeError::Stopped(s)) if *s == stage),
+            "{stage:?}: {stopped:?}"
+        );
+        let again = PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT + 1))
+            .expect("begin again");
+        assert!(again.is_resumed(), "{stage:?}: resumes");
+        again.finish(at(PURGE_AT + 1)).expect("finish");
+        assert!(entries_of(&volume, &a).is_empty(), "{stage:?}: all gone");
+        assert_eq!(
+            others(&volume, &a),
+            before,
+            "{stage:?}: nothing else touched"
+        );
+        let records: Vec<String> = purge_records(&volume.state)
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect();
+        assert_eq!(
+            records,
+            ["purge.begun", "purge.done"],
+            "{stage:?}: one of each"
+        );
+    }
+}
+
+/// E3a.18: a symbolic link swapped in for the pod directory between the
+/// listing and the deletion is removed, never followed; a link inside the
+/// pod is removed, not its target.
+#[test]
+fn e3a_18_a_symlink_swapped_in_is_not_followed() {
+    let (volume, _pod, node) = removed(0);
+    let a = tenant_a().public();
+    node.stop();
+    let outside = volume.dir.path().join("outside");
+    std::fs::create_dir(&outside).expect("outside");
+    std::fs::write(outside.join("precious"), b"not pod data").expect("precious");
+    std::os::unix::fs::symlink(&outside, pod_dir(&volume.pods, &a).join("escape"))
+        .expect("inner link");
+    let victim = volume.dir.path().join("victim");
+    let before = others(&volume, &a);
+    let run = PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT)).expect("begin");
+    let dir = pod_dir(&volume.pods, &a);
+    let swap_victim = victim.clone();
+    let report = run
+        .finish_with(at(PURGE_AT), &mut |stage| {
+            if *stage == PurgeStage::Listed {
+                std::fs::rename(&dir, &swap_victim).expect("move the pod away");
+                std::os::unix::fs::symlink(&swap_victim, &dir).expect("swap in a link");
+            }
+            ControlFlow::Continue(())
+        })
+        .expect("purge");
+    assert!(
+        report.deleted.contains(&a.to_hex()),
+        "the link's name was removed"
+    );
+    assert!(
+        std::fs::symlink_metadata(pod_dir(&volume.pods, &a)).is_err(),
+        "no link left"
+    );
+    assert!(
+        victim.join("card").is_file(),
+        "the link's target is untouched"
+    );
+    assert!(
+        victim.join("photos").join("2026").join("a.jpg").is_file(),
+        "untouched below too"
+    );
+    assert_eq!(
+        std::fs::read(outside.join("precious")).expect("precious"),
+        b"not pod data",
+        "untouched"
+    );
+    assert_eq!(others(&volume, &a), before, "nothing else touched");
+
+    let (volume, _pod, node) = removed(0);
+    node.stop();
+    let outside = volume.dir.path().join("outside");
+    std::fs::create_dir(&outside).expect("outside");
+    std::fs::write(outside.join("precious"), b"not pod data").expect("precious");
+    std::os::unix::fs::symlink(&outside, pod_dir(&volume.pods, &a).join("escape"))
+        .expect("inner link");
+    PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT))
+        .expect("begin")
+        .finish(at(PURGE_AT))
+        .expect("purge");
+    assert_eq!(
+        std::fs::read(outside.join("precious")).expect("precious"),
+        b"not pod data",
+        "a link inside the pod is removed, not followed"
+    );
+}
+
+/// Whether this host lets an unprivileged user create a user and mount
+/// namespace (`unshare -rm`).
+fn can_unshare() -> bool {
+    std::process::Command::new("unshare")
+        .args(["-rm", "true"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// E3a.18: purge does not cross a mount point inside the pod. Runs the
+/// `stratumd purge` binary in a private user and mount namespace with a
+/// tmpfs mounted inside A's pod. Ignored by default because many hosts and
+/// containers forbid unprivileged namespaces; run it with `--ignored` where
+/// they are allowed, and it fails rather than passing if they are not.
+/// Afterwards a purge outside the namespace (the mount gone) resumes and
+/// finishes.
+#[test]
+#[ignore = "needs `unshare -rm` (an unprivileged user and mount namespace); run on the target host with --ignored"]
+fn e3a_18_a_nested_mount_is_not_crossed() {
+    assert!(
+        can_unshare(),
+        "this host does not allow `unshare -rm`, so no mount can be made in a test"
+    );
+    let (volume, _pod, node) = removed(0);
+    let a = tenant_a().public();
+    node.stop();
+    let mount = pod_dir(&volume.pods, &a).join("photos").join("mounted");
+    std::fs::create_dir(&mount).expect("mount point");
+    let script = format!(
+        "mount -t tmpfs tmpfs '{m}' && echo kept > '{m}/keep' && '{bin}' purge --state-dir '{s}' --pod-data-dir '{p}' --member '{d}'; status=$?; test -f '{m}/keep' && echo MOUNT-UNTOUCHED; exit $status",
+        m = mount.display(),
+        bin = env!("CARGO_BIN_EXE_stratumd"),
+        s = volume.state.display(),
+        p = volume.pods.display(),
+        d = a,
+    );
+    let output = std::process::Command::new("unshare")
+        .args(["-rm", "sh", "-c", &script])
+        .output()
+        .expect("unshare");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "purge refused the mount: {stdout} {stderr}"
+    );
+    assert!(stderr.contains("mount point"), "says why: {stderr}");
+    assert!(
+        stdout.contains("MOUNT-UNTOUCHED"),
+        "the mounted file survived: {stdout}"
+    );
+    assert!(
+        stdout.contains("rests on archive waived by"),
+        "printed the basis first: {stdout}"
+    );
+
+    // The namespace's run recorded purge.begun at the real time; finish it
+    // with the system clock through the binary.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_stratumd"))
+        .args(["purge", "--state-dir"])
+        .arg(&volume.state)
+        .arg("--pod-data-dir")
+        .arg(&volume.pods)
+        .arg("--member")
+        .arg(a.to_string())
+        .output()
+        .expect("purge");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "resumed: {stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("resuming an interrupted purge"),
+        "resumes: {stdout}"
+    );
+    assert!(entries_of(&volume, &a).is_empty(), "finished");
+}
+
+/// E3a.18: `stratumd purge` prints the basis, the deleted entries and a
+/// reminder that copies remain; it exits non-zero for a member it may not
+/// purge.
+#[test]
+fn e3a_18_the_purge_command() {
+    let (volume, _pod, node) = removed(0);
+    let a = tenant_a().public();
+    node.stop();
+    let purge = |member: &DidNostr| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_stratumd"))
+            .args(["purge", "--state-dir"])
+            .arg(&volume.state)
+            .arg("--pod-data-dir")
+            .arg(&volume.pods)
+            .arg("--member")
+            .arg(member.to_string())
+            .output()
+            .expect("stratumd purge")
+    };
+    let refused = purge(&tenant_b().public());
+    assert!(!refused.status.success(), "an active member is refused");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("purge refused"),
+        "says so"
+    );
+    let done = purge(&a);
+    let stdout = String::from_utf8_lossy(&done.stdout);
+    assert!(
+        done.status.success(),
+        "purge: {stdout} {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let pk = a.to_hex();
+    for line in [
+        format!("purge {a} generation 1"),
+        format!("rests on archive waived by {}", admin().public()),
+        format!("deleted pods/{pk}"),
+        format!("deleted pods/{pk}.acl"),
+        "backups and archives still hold their copies".to_owned(),
+    ] {
+        assert!(stdout.contains(&line), "prints {line:?}: {stdout}");
+    }
+}
+
+/// E3a.20: an invitation for a removed key is 409 `pod_data_present` while
+/// its pod data exists; after purge the key is invited and admitted under
+/// generation 2 with a new, empty pod. An invitation revoked at removal
+/// stays refused, and an operation ID from generation 1 is 409 in
+/// generation 2. A cancelled key that never had pod data is admitted
+/// without a purge, but not while data appears between issue and
+/// redemption.
+#[test]
+fn e3a_20_readmission_after_purge() {
+    let (volume, pod, node) = removed(0);
+    let a = tenant_a();
+    let present = invite(&node, &a.public(), None);
+    assert_eq!(present.status, 409, "before purge: {}", present.text());
+    assert_eq!(present.code(), "pod_data_present", "code");
+    // An operation ID used in generation 1.
+    let gen1_op = crate::common::op("suspend-gen1");
+    let path = crate::e3a::member_path(&tenant_b().public(), Some("suspend"));
+    let used = node.admin_post(&admin(), &path, &crate::e3a::action_body(&node, &gen1_op));
+    assert_eq!(used.status, 200, "an operation in generation 1");
+    node.stop();
+    PurgeRun::begin(&volume.state, &volume.pods, &a.public(), at(PURGE_AT))
+        .expect("begin")
+        .finish(at(PURGE_AT))
+        .expect("purge");
+
+    let mut start = Start::new(&volume, &pod);
+    start.clock = ManualClock::new(T0 + 200);
+    let node = start.run();
+    let id = invitation(&node, &a.public());
+    let admitted = node.tenant(&redeem_req(&node, &a, id));
+    assert_eq!(admitted.status, 200, "re-admitted: {}", admitted.text());
+    wait_for_state(&node, &a.public(), "provisioned");
+    let view = show(&node, &a.public());
+    assert_eq!(
+        (view["generation"].as_u64(), view["suspension"].as_u64()),
+        (Some(2), Some(0)),
+        "generation 2: {view}"
+    );
+    let fresh_pod = snapshot(&pod_dir(&volume.pods, &a.public()));
+    assert!(fresh_pod.is_empty(), "an empty pod: {fresh_pod:?}");
+    let reused = node.admin_post(
+        &admin(),
+        &crate::e3a::member_path(&a.public(), Some("suspend")),
+        &crate::e3a::action_body(&node, &gen1_op),
+    );
+    assert_eq!(
+        reused.status,
+        409,
+        "a generation 1 operation ID in generation 2: {}",
+        reused.text()
+    );
+
+    // A cancelled key that never had pod data.
+    pod.set(|b| b.fail_next = u32::MAX);
+    let c = stranger();
+    crate::common::admit(&node, &c);
+    let cancelled = act(&node, &c, "cancel");
+    assert_eq!(cancelled.status, 200, "cancel: {}", cancelled.text());
+    assert!(
+        entries_of_did(&volume, &c.public()).is_empty(),
+        "no pod data ever"
+    );
+    let id = invitation(&node, &c.public());
+    let acl = volume
+        .pods
+        .join("pods")
+        .join(format!("{}.acl", c.public().to_hex()));
+    std::fs::write(&acl, b"appeared").expect("data appears");
+    let between = node.tenant(&redeem_req(&node, &c, id));
+    assert_eq!(
+        between.status,
+        409,
+        "data appeared after issue: {}",
+        between.text()
+    );
+    assert_eq!(between.code(), "pod_data_present", "code");
+    std::fs::remove_file(&acl).expect("gone again");
+    let readmitted = node.tenant(&redeem_req(&node, &c, id));
+    assert_eq!(
+        readmitted.status,
+        200,
+        "no purge needed: {}",
+        readmitted.text()
+    );
+    assert_eq!(show(&node, &c.public())["generation"], 2, "next generation");
+}
+
+fn entries_of_did(volume: &Volume, did: &DidNostr) -> Vec<String> {
+    let pk = did.to_hex();
+    crate::common::listing(&volume.pods.join("pods"))
+        .into_iter()
+        .filter(|name| name == &pk || name.starts_with(&format!("{pk}.")))
+        .collect()
+}

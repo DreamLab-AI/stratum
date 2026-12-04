@@ -6,7 +6,7 @@ use serde_json::json;
 use stratum_controller::ManualClock;
 use stratum_node_config::schema;
 
-use crate::common::{admin, apply, audit_len, bind, head_revision, Server, T0};
+use crate::common::{admin, apply, audit_len, bind, head_revision, listing, Server, T0};
 
 fn file_bytes(server: &Server) -> Option<Vec<u8>> {
     std::fs::read(server.state.join("stratum.toml")).ok()
@@ -263,14 +263,25 @@ fn e1_4_racing_applies_produce_one_revision() {
     }
 }
 
-/// E1.4: two controller processes on one volume racing applies on one base
-/// produce exactly one revision (the store serialises across handles).
+/// E1.4 across processes, as Step 3a changes it: a second controller can
+/// no longer run on one volume at all. `serve`, `restore` and `purge` share
+/// one exclusive lock on the state directory (E3a.18), so the second start
+/// is refused, creates nothing, and leaves the first serving. Racing
+/// applies on one server are the test above; the store's serialisation
+/// across handles is tested in `stratum-store`.
 #[test]
-fn e1_4_racing_applies_across_two_servers_produce_one_revision() {
+fn e1_4_a_second_controller_on_one_volume_is_refused() {
     let (volume, first) = Server::fresh();
     bind(&first, &volume);
-    let second = Server::start(&volume.state, &ManualClock::new(T0));
-    let ra = first.signed_post(
+    let before = listing(&volume.state);
+    let second = Server::try_start(&volume.state, &ManualClock::new(T0));
+    assert!(
+        matches!(second, Err(stratum_controller::BootError::StateLocked(_))),
+        "second controller refused: {:?}",
+        second.as_ref().err()
+    );
+    assert_eq!(listing(&volume.state), before, "nothing created");
+    let applied = first.signed_post(
         &admin(),
         "/api/v1/config/apply",
         &crate::common::apply_body(
@@ -280,31 +291,8 @@ fn e1_4_racing_applies_across_two_servers_produce_one_revision() {
             &json!([{"path": "node.name", "value": "a"}]),
         ),
     );
-    let rb = second.signed_post(
-        &admin(),
-        "/api/v1/config/apply",
-        &crate::common::apply_body(
-            &second,
-            1,
-            "x-b",
-            &json!([{"path": "node.name", "value": "b"}]),
-        ),
-    );
-    let barrier = Barrier::new(2);
-    let (sa, sb) = std::thread::scope(|scope| {
-        let ta = scope.spawn(|| {
-            barrier.wait();
-            first.send(&ra).status
-        });
-        let tb = scope.spawn(|| {
-            barrier.wait();
-            second.send(&rb).status
-        });
-        (ta.join().expect("a"), tb.join().expect("b"))
-    });
-    let mut statuses = [sa, sb];
-    statuses.sort_unstable();
-    assert_eq!(statuses, [200, 409], "one wins across processes");
+    let response = first.send(&applied);
+    assert_eq!(response.status, 200, "the first still serves");
     assert_eq!(head_revision(&volume.state), 2, "one new revision");
 }
 

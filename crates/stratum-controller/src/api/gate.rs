@@ -6,10 +6,19 @@
 //! other parameter, a repeated one or a malformed value is 400. The report
 //! is recorded before the answer is decided.
 //!
+//! The node serves one gate (E3a.2). A request from another boot
+//! identifier while the tracked gate is live is recorded as a report (so a
+//! drain in progress fails) and refused with 409 `conflict`; it renews no
+//! lease. See [`crate::directory`] for "live".
+//!
 //! The answer is immediate when `epoch` is absent or not this start's, or
 //! when the current revision is greater than `after`; otherwise it waits up
 //! to `wait` seconds for a change. The revision is read before the members,
-//! so the members are never older than the revision they are sent with.
+//! so the members are never older than the revision they are sent with. The
+//! time each answer is sent is recorded for the enforcement fallback.
+//!
+//! `members` lists every `provisioned`, `active` and `suspended` member as
+//! `{"pk", "state", "over_quota"}`, `over_quota` always present.
 
 use axum::extract::{ConnectInfo, RawQuery, Request, State};
 use axum::http::StatusCode;
@@ -114,6 +123,7 @@ fn parse_query(raw: Option<&str>) -> Result<DirectoryQuery, ApiError> {
 struct DirectoryMember {
     pk: String,
     state: MemberState,
+    over_quota: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -142,10 +152,11 @@ fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, Api
         .members()
         .map_err(|e| ApiError::internal(&e))?
         .into_iter()
-        .filter(|m| matches!(m.state(), MemberState::Provisioned | MemberState::Active))
+        .filter(|m| m.state().is_listed())
         .map(|m| DirectoryMember {
             pk: m.did().to_hex(),
             state: m.state(),
+            over_quota: m.over_quota(),
         })
         .collect();
     Ok(json(
@@ -180,12 +191,23 @@ async fn directory(State(app): State<App>, RawQuery(raw): RawQuery) -> Response 
         .as_ref()
         .filter(|(their_epoch, _)| *their_epoch == epoch)
         .map(|(_, after)| *after);
+    let visit = directory.visit(&query.gate, applied, app.clock.monotonic());
     directory.record_report(ReportedState {
         gate: query.gate.clone(),
         applied,
         drained: query.drained,
         tainted: query.tainted,
+        accepted: visit.is_ok(),
     });
+    let visit = match visit {
+        Ok(visit) => visit,
+        Err(err) => {
+            tracing::warn!(gate = %query.gate, "directory request from a second gate refused");
+            let mut response = ApiError::conflict(err.to_string()).into_response();
+            secure(&mut response);
+            return response;
+        }
+    };
     let mut changes = directory.subscribe();
     let mut state = *changes.borrow_and_update();
     if let Some(after) = applied {
@@ -209,10 +231,14 @@ async fn directory(State(app): State<App>, RawQuery(raw): RawQuery) -> Response 
     let responder = app.clone();
     let mut response =
         match tokio::task::spawn_blocking(move || answer(&responder, &epoch, state)).await {
-            Ok(Ok(response)) => response,
+            Ok(Ok(response)) => {
+                visit.answered(app.clock.monotonic());
+                response
+            }
             Ok(Err(err)) => err.into_response(),
             Err(err) => ApiError::internal(&err).into_response(),
         };
+    drop(visit);
     secure(&mut response);
     response
 }

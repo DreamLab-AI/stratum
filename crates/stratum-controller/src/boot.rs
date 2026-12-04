@@ -78,6 +78,10 @@ pub enum BootError {
     /// The boot task stopped before finishing.
     #[error("boot was interrupted")]
     Interrupted,
+    /// The state directory's lock is held by another `stratumd serve`,
+    /// `restore` or `purge`, or could not be taken (E3a.18).
+    #[error("state directory is locked")]
+    StateLocked(#[source] crate::statelock::StateLockError),
     /// The listener could not be bound.
     #[error("listener could not be bound")]
     Bind(#[source] io::Error),
@@ -251,14 +255,14 @@ fn report_key_temporaries(state_dir: &Path) {
     }
 }
 
-/// Whether `name` is exactly a staging directory name a backup creates:
-/// [`BACKUP_STAGING_PREFIX`], `backup-`, 1 to 20 decimal digits (the Unix
-/// time), `-` and 8 lowercase hex digits.
+/// Whether `name` is exactly a staging directory name a backup or an
+/// archive creates: [`BACKUP_STAGING_PREFIX`], `backup-` or `archive-`, 1 to
+/// 20 decimal digits (the Unix time), `-` and 8 lowercase hex digits.
 pub(crate) fn is_backup_staging_name(name: &str) -> bool {
-    let Some(rest) = name
-        .strip_prefix(BACKUP_STAGING_PREFIX)
-        .and_then(|rest| rest.strip_prefix(crate::backup::BACKUP_DIR_PREFIX))
-    else {
+    let Some(rest) = name.strip_prefix(BACKUP_STAGING_PREFIX).and_then(|rest| {
+        rest.strip_prefix(crate::backup::BACKUP_DIR_PREFIX)
+            .or_else(|| rest.strip_prefix(crate::archive::ARCHIVE_DIR_PREFIX))
+    }) else {
         return false;
     };
     let Some((time, suffix)) = rest.split_once('-') else {
@@ -362,6 +366,8 @@ mod tests {
             ".staging-backup-1-deadbeef",
             ".staging-backup-1764720000-0123abcd",
             ".staging-backup-0-00000000",
+            ".staging-archive-1-deadbeef",
+            ".staging-archive-1764720000-0123abcd",
         ] {
             assert!(is_backup_staging_name(good), "matches: {good}");
         }
@@ -373,6 +379,11 @@ mod tests {
             ".staging-backup--deadbeef",
             ".staging-backup-1-DEADBEEF",
             ".staging-backup-1-deadbeef0",
+            ".staging-archive-",
+            ".staging-archive-1-",
+            ".staging-archive-1-DEADBEEF",
+            ".staging-archives-1-deadbeef",
+            "archive-1-deadbeef",
             ".staging-backup-1-deadbee",
             ".staging-backup-x-deadbeef",
             ".staging-backup-1-deadbeef/",

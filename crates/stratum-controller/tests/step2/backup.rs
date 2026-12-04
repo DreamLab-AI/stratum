@@ -388,7 +388,15 @@ fn k01_gate_change_after_the_drain_fails_the_backup() {
                                 wait: 0,
                             },
                         );
-                        assert_eq!(sent.status, 200, "late report: {}", sent.text());
+                        // A report from another boot identifier is refused
+                        // while gate A is live (E3a.2), but still fails the
+                        // backup; A's own reports are answered.
+                        let expected = if report.gate == crate::common::gate_id(0xa1) {
+                            200
+                        } else {
+                            409
+                        };
+                        assert_eq!(sent.status, expected, "late report: {}", sent.text());
                     }
                 })
         })

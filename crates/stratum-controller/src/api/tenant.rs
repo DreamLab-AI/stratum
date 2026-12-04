@@ -8,9 +8,12 @@
 //! While no canonical origin is configured every route answers 503
 //! `pod_unavailable`.
 //!
-//! Redemption order (E2.5): verify the signature, return a stored response
-//! for the event ID if there is one (even outside the clock window), then
-//! the freshness, claim, invitation and capacity checks. Invitation
+//! Redemption order (E2.5, amended by E3a.3): verify the signature; refuse a
+//! signer who is a `suspended` member with 403 `suspended`; return a stored
+//! response for the event ID if there is one (even outside the clock
+//! window); then the freshness, claim, invitation, pod data and capacity
+//! checks. `confirm` refuses a suspended signer at the same point. A
+//! suspended key may still read `operation`. Invitation
 //! refusals are one status and body to anyone but the invited identity
 //! (E2.3); the invited identity is told whether the invitation expired, was
 //! revoked or was used.
@@ -135,13 +138,38 @@ fn redeem_refusal(err: RedeemError) -> ApiError {
         RedeemError::Revoked => ApiError::invitation_refused("invitation was revoked"),
         RedeemError::AlreadyRedeemed => ApiError::invitation_refused("invitation was already used"),
         RedeemError::CapacityExhausted { .. } => ApiError::capacity_exhausted(),
+        RedeemError::Suspended => ApiError::suspended(),
+        RedeemError::PodDataPresent => ApiError::pod_data_present(),
+        RedeemError::WrongGeneration { .. } => {
+            ApiError::invitation_refused("invitation was issued for an earlier membership")
+        }
         other => ApiError::internal(&other),
     }
+}
+
+/// Refuses, with 403 `suspended`, a request whose signature verifies and
+/// whose signer is a `suspended` member. Runs before the stored-response
+/// lookup on `redeem` and `confirm` (E3a.3, review D07); a request that does
+/// not verify is left to the normal authentication, which refuses it.
+fn refuse_suspended(
+    store: &stratum_store::Store,
+    ctx: &RequestCtx,
+    now: UnixTime,
+) -> Result<(), ApiError> {
+    let Some(signer) = ctx.verified_signer(now) else {
+        return Ok(());
+    };
+    let member = store.member(signer).map_err(|e| ApiError::internal(&e))?;
+    if member.is_some_and(|m| m.state() == MemberState::Suspended) {
+        return Err(ApiError::suspended());
+    }
+    Ok(())
 }
 
 /// `POST /api/v1/admission/redeem` (E2.2 to E2.5).
 fn redeem(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let mut core = app.core();
+    refuse_suspended(&core.store, ctx, now)?;
     let verified = match ctx.authenticate_mutation(&core.store, now, no_authorisation)? {
         Mutating::Stored(response) => return Ok(from_stored(response)),
         Mutating::Fresh(verified) => verified,
@@ -169,9 +197,9 @@ fn redeem(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
         } else {
             Intake::Closed
         },
-        // Wave 1 placeholder, fail closed: the pod data test is not built
-        // yet, so a removed or cancelled key is not re-admitted.
-        pod_data: PodData::Present,
+        pod_data: app.pods.as_ref().map_or(PodData::Absent, |pods| {
+            crate::poddata::presence(&pods.pod_data_dir, &verified.signer())
+        }),
     };
     let mutation = Mutation::from_verified(&verified, now);
     let outcome = core
@@ -225,6 +253,7 @@ fn confirm_refusal(err: MemberError) -> ApiError {
         MemberError::InvalidTransition { .. } => {
             ApiError::conflict("membership is not provisioned")
         }
+        MemberError::Suspended => ApiError::suspended(),
         other => ApiError::internal(&other),
     }
 }
@@ -232,6 +261,7 @@ fn confirm_refusal(err: MemberError) -> ApiError {
 /// `POST /api/v1/admission/confirm` (E2.8).
 fn confirm(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let mut core = app.core();
+    refuse_suspended(&core.store, ctx, now)?;
     let verified = match ctx.authenticate_mutation(&core.store, now, no_authorisation)? {
         Mutating::Stored(response) => return Ok(from_stored(response)),
         Mutating::Fresh(verified) => verified,

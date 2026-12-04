@@ -7,6 +7,11 @@
 //! Repair and cancel take the writer lock (E2.22) after authenticating, so
 //! they wait for a provisioning call in flight and for a backup, and never
 //! run while one holds it.
+//!
+//! An invitation for a `removed` or `cancelled` key is 409
+//! `pod_data_present` while any of the key's pod data is on disk (E3a.20);
+//! the test is [`crate::poddata::presence`], made at issue and again at
+//! redemption.
 
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -120,6 +125,7 @@ fn invitation_error(err: InvitationError) -> ApiError {
         InvitationError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")
         }
+        InvitationError::PodDataPresent => ApiError::pod_data_present(),
         other => ApiError::internal(&other),
     }
 }
@@ -137,7 +143,8 @@ fn operation_refusal(err: stratum_store::OperationError) -> ApiError {
     }
 }
 
-fn member_error(err: MemberError) -> ApiError {
+/// The wire refusal for a store error on an administrator member route.
+pub(super) fn member_error(err: MemberError) -> ApiError {
     match err {
         MemberError::NotBound => ApiError::forbidden("no administrator is bound"),
         MemberError::NotAdministrator => ApiError::forbidden("signer is not the administrator"),
@@ -147,10 +154,26 @@ fn member_error(err: MemberError) -> ApiError {
             MemberState::Provisioned => "member is provisioned",
             MemberState::Active => "member is active",
             MemberState::Cancelled => "member is cancelled",
+            MemberState::Suspended => "member is suspended",
+            MemberState::Removed => "member is removed",
             _ => "member state does not allow this",
         }),
         MemberError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")
+        }
+        MemberError::Suspended => ApiError::suspended(),
+        MemberError::ArchiveRequired => ApiError::coded(
+            stratum_node_core::ErrorCode::ARCHIVE_REQUIRED,
+            "no archive was taken in the member's current suspension",
+        ),
+        MemberError::ArchiveMismatch { .. } => {
+            ApiError::conflict("the archive was taken in another suspension")
+        }
+        MemberError::GraceOutOfRange => {
+            ApiError::conflict("membership.removal_grace_days gives a time that cannot be stored")
+        }
+        MemberError::WrongOperation => {
+            ApiError::conflict("operation id is not this membership's operation")
         }
         other => ApiError::internal(&other),
     }
@@ -169,8 +192,8 @@ fn invitation_in_path(ctx: &RequestCtx) -> Result<InvitationId, ApiError> {
 }
 
 /// A member key in a path: exactly 64 lowercase hex characters naming a
-/// valid key.
-fn member_in_path(ctx: &RequestCtx, suffix: &str) -> Result<DidNostr, ApiError> {
+/// valid key, between `/api/v1/members/` and `suffix`.
+pub(super) fn member_in_path(ctx: &RequestCtx, suffix: &str) -> Result<DidNostr, ApiError> {
     let text = segment(&ctx.path, "/api/v1/members/", suffix).ok_or_else(ApiError::not_found)?;
     let lowercase_hex = text.len() == 64
         && text
@@ -224,9 +247,9 @@ pub(super) fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
         id: InvitationId::from_bytes(raw),
         subject: request.subject,
         expires_at: UnixTime::from_secs(now.as_secs().saturating_add(ttl)),
-        // Wave 1 placeholder, fail closed: the pod data test is not built
-        // yet, so a removed or cancelled subject is refused.
-        pod_data: PodData::Present,
+        pod_data: app.pods.as_ref().map_or(PodData::Absent, |pods| {
+            crate::poddata::presence(&pods.pod_data_dir, &request.subject)
+        }),
     };
     let mutation = Mutation::from_verified(&verified, now).with_operation_id(request.operation_id);
     let node = app.node_did;
@@ -402,6 +425,10 @@ pub(super) fn cancel(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
 
 /// `POST /api/v1/members/{pk}/repair` (E2.25): runs provisioning again.
 ///
+/// Only a `reserved`, `provisioned` or `active` member is repaired; any
+/// other is 409 `conflict` with no pod call (E3a.19). A repaired member's
+/// pod is measured at once (E3a.21).
+///
 /// The pod admin route writes a root ACL only when it is missing, so a
 /// repair restores a deleted ACL and leaves an existing one alone. A
 /// `reserved` member becomes `provisioned`. A failed pod call records the
@@ -428,9 +455,12 @@ pub(super) fn repair(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
             .member(did)
             .map_err(|e| ApiError::internal(&e))?
             .ok_or_else(ApiError::not_found)?;
-        if current.state() == MemberState::Cancelled {
+        // E3a.19: repair acts only on a member it may provision; a
+        // cancelled, suspended or removed member is refused here, before
+        // any call to the pod server.
+        if !current.state().may_provision() {
             return Err(member_error(MemberError::InvalidTransition {
-                from: MemberState::Cancelled,
+                from: current.state(),
             }));
         }
         Ok(current)
@@ -461,5 +491,6 @@ pub(super) fn repair(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
             app.directory_changed();
         }
     }
+    pods.measurer.request(did);
     Ok(from_stored(outcome.into_response()))
 }

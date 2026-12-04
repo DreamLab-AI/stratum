@@ -22,7 +22,9 @@ use crate::listener::{
     Connection, Limited, MAX_CONNECTIONS, REQUEST_BODY_TIMEOUT, REQUEST_HEAD_TIMEOUT,
 };
 use crate::pod::{FreeSpace, PodClient, StatvfsFreeSpace};
+use crate::quota::{Measurer, MEASURE_INTERVAL};
 use crate::sockets::{self, GATE_SOCKET_NAME, TENANT_SOCKET_NAME};
+use crate::statelock::StateLock;
 
 /// Most connections served at once on each controller socket: 64.
 pub const MAX_SOCKET_CONNECTIONS: usize = 64;
@@ -142,6 +144,7 @@ pub struct ServeOptions {
     drain_timeout: Duration,
     provision_retry_base: Duration,
     provision_fault: Option<ProvisionFault>,
+    measure_interval: Duration,
 }
 
 impl ServeOptions {
@@ -163,7 +166,17 @@ impl ServeOptions {
             drain_timeout: DRAIN_TIMEOUT,
             provision_retry_base: PROVISION_RETRY_BASE,
             provision_fault: None,
+            measure_interval: MEASURE_INTERVAL,
         }
+    }
+
+    /// Replaces the pause between quota measuring rounds,
+    /// [`MEASURE_INTERVAL`](crate::MEASURE_INTERVAL) (60 s) by default. For
+    /// tests, which would otherwise wait a minute between rounds.
+    #[must_use]
+    pub fn with_measure_interval(mut self, interval: Duration) -> Self {
+        self.measure_interval = interval;
+        self
     }
 
     /// Runs the node with pods: the tenant and gate sockets, the pod admin
@@ -316,8 +329,13 @@ pub(crate) struct Pods {
     /// call, by repair and cancel, and by a backup for its whole run. It is
     /// always taken before the core lock, never while holding it.
     pub(crate) writer: Arc<tokio::sync::Mutex<()>>,
-    /// Set while a backup runs; a second backup is refused.
+    /// Set while a backup or an archive runs: they share the write pause,
+    /// so either refuses while the other runs (E2.22, E3a.16).
     pub(crate) backup_running: AtomicBool,
+    /// Pods waiting to be measured outside a round (E3a.21).
+    pub(crate) measurer: Measurer,
+    /// The pause between measuring rounds.
+    pub(crate) measure_interval: Duration,
     /// Wakes the reconciler after a redemption or at start.
     pub(crate) reconcile: Notify,
     pub(crate) control_dir: PathBuf,
@@ -347,6 +365,10 @@ pub(crate) struct AppInner {
     /// Becomes `true` once shutdown starts; background tasks, long polls
     /// and drain waits watch it.
     pub(crate) shutdown: watch::Sender<bool>,
+    /// The state directory's exclusive lock, held while the server runs and
+    /// released by [`ServerHandle::wait`] once every listener and
+    /// background task has stopped.
+    state_lock: Mutex<Option<StateLock>>,
 }
 
 /// Cheap handle on [`AppInner`].
@@ -433,7 +455,8 @@ impl ServerHandle {
     }
 
     /// Waits for the loopback server to stop on its own, then stops the
-    /// rest.
+    /// rest, and releases the state directory's lock once everything has
+    /// stopped, so `restore` or `purge` may run as soon as this returns.
     ///
     /// # Errors
     ///
@@ -449,6 +472,13 @@ impl ServerHandle {
                 Err(_) => failure = failure.or(Some(ServeError::Task)),
             }
         }
+        drop(
+            self.app
+                .state_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
         match main {
             Ok(Ok(())) => failure.map_or(Ok(()), Err),
             Ok(Err(err)) => Err(ServeError::Io(err)),
@@ -486,9 +516,12 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     let state_dir = options.state_dir.clone();
     let listen = options.listen;
     let scope = options.override_scope;
-    let booted = tokio::task::spawn_blocking(move || boot::boot(&state_dir, listen, scope, now))
-        .await
-        .map_err(|_| BootError::Interrupted)??;
+    let (state_lock, booted) = tokio::task::spawn_blocking(move || {
+        let lock = lock_state_dir(&state_dir, listen, scope)?;
+        boot::boot(&state_dir, listen, scope, now).map(|booted| (lock, booted))
+    })
+    .await
+    .map_err(|_| BootError::Interrupted)??;
     let pod_setup = match options.pods.clone() {
         Some(pod_options) => {
             let backup_dir = booted.runtime.running.config().backup_dir().to_path_buf();
@@ -522,26 +555,12 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         );
     }
     let (shutdown, _) = watch::channel(false);
-    let mut sockets = None;
-    let pods = match pod_setup {
+    let (pods, sockets) = match pod_setup {
         Some(setup) => {
-            sockets = Some((setup.tenant, setup.gate));
-            Some(Pods {
-                client: setup.client,
-                directory: Directory::new().map_err(BootError::Socket)?,
-                writer: Arc::new(tokio::sync::Mutex::new(())),
-                backup_running: AtomicBool::new(false),
-                reconcile: Notify::new(),
-                control_dir: setup.control_dir,
-                pod_data_dir: setup.pod_data_dir,
-                free_space: Arc::clone(&options.free_space),
-                free_space_interval: options.free_space_interval,
-                drain_timeout: options.drain_timeout,
-                retry_base: options.provision_retry_base,
-                fault: options.provision_fault,
-            })
+            let (pods, sockets) = assemble_pods(setup, &options)?;
+            (Some(pods), Some(sockets))
         }
-        None => None,
+        None => (None, None),
     };
     let app = App(Arc::new(AppInner {
         core: Mutex::new(Core {
@@ -558,6 +577,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         body_timeout: options.body_timeout,
         pods,
         shutdown,
+        state_lock: Mutex::new(Some(state_lock)),
     }));
     let router =
         crate::api::router(app.clone()).into_make_service_with_connect_info::<Connection>();
@@ -580,6 +600,23 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         task,
         background,
     })
+}
+
+/// Takes the state directory's exclusive lock (E3a.18) before boot touches
+/// anything, creating the state directory's parent if it is missing. A
+/// `--listen` override that is not loopback is refused first, as before.
+fn lock_state_dir(
+    state_dir: &Path,
+    listen: Option<SocketAddr>,
+    scope: OverrideScope,
+) -> Result<StateLock, BootError> {
+    if let (Some(addr), OverrideScope::LoopbackOnly) = (listen, scope) {
+        boot::require_loopback(addr)?;
+    }
+    if let Some(parent) = state_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::fsutil::create_dir_all(parent).map_err(BootError::StateDir)?;
+    }
+    StateLock::acquire(state_dir).map_err(BootError::StateLocked)
 }
 
 /// Serves the tenant and gate sockets and starts the reconciler and the
@@ -619,7 +656,37 @@ fn spawn_pod_tasks(
         crate::reconcile::monitor_free_space(monitor).await;
         Ok(())
     }));
+    let measurer = app.clone();
+    background.push(tokio::spawn(async move {
+        crate::quota::run(measurer).await;
+        Ok(())
+    }));
     background
+}
+
+/// Builds the state of a node with pods from what [`prepare_pods`] set up;
+/// returns it with the tenant and gate listeners.
+fn assemble_pods(
+    setup: PodSetup,
+    options: &ServeOptions,
+) -> Result<(Pods, (tokio::net::UnixListener, tokio::net::UnixListener)), BootError> {
+    let pods = Pods {
+        client: setup.client,
+        directory: Directory::new(options.clock.monotonic()).map_err(BootError::Socket)?,
+        writer: Arc::new(tokio::sync::Mutex::new(())),
+        backup_running: AtomicBool::new(false),
+        measurer: Measurer::default(),
+        measure_interval: options.measure_interval,
+        reconcile: Notify::new(),
+        control_dir: setup.control_dir,
+        pod_data_dir: setup.pod_data_dir,
+        free_space: Arc::clone(&options.free_space),
+        free_space_interval: options.free_space_interval,
+        drain_timeout: options.drain_timeout,
+        retry_base: options.provision_retry_base,
+        fault: options.provision_fault,
+    };
+    Ok((pods, (setup.tenant, setup.gate)))
 }
 
 /// What [`prepare_pods`] set up before the server state exists.

@@ -104,8 +104,11 @@ fn e1_11_swapped_key_refuses_start() {
     );
 }
 
-/// E1.11: two controllers started together on one fresh volume agree on
-/// one key, one DID and one bootstrap token.
+/// E1.11: two controllers started together on one fresh volume end with
+/// one key, one DID and one bootstrap token. Since Step 3a the state
+/// directory's lock (E3a.18) decides the race: exactly one starts, the other
+/// is refused before touching anything, and once the first stops the other
+/// starts on the same key.
 #[test]
 fn e1_11_concurrent_start_agrees_on_one_key() {
     for round in 0..5 {
@@ -120,21 +123,33 @@ fn e1_11_concurrent_start_agrees_on_one_key() {
             let tb = scope.spawn(start);
             (ta.join().expect("a"), tb.join().expect("b"))
         });
-        let a = a.unwrap_or_else(|e| panic!("round {round}: a failed: {e:?}"));
-        let b = b.unwrap_or_else(|e| panic!("round {round}: b failed: {e:?}"));
-        assert_eq!(a.node_did, b.node_did, "round {round}: one DID");
+        let (winner, loser) = match (a, b) {
+            (Ok(server), Err(err)) | (Err(err), Ok(server)) => (server, err),
+            (a, b) => panic!(
+                "round {round}: exactly one start must win: {:?} / {:?}",
+                a.err(),
+                b.err()
+            ),
+        };
+        assert!(
+            matches!(loser, BootError::StateLocked(_)),
+            "round {round}: the other is refused by the lock: {loser:?}"
+        );
         let names = without_sidecars(listing(&volume.state));
         assert_eq!(
             names,
             ["bootstrap-token", "node-key", "stratum.db"],
             "round {round}: one key, one token, no temporaries"
         );
-        // The token in the file is the one the store accepts, via either.
         assert_eq!(read_token(&volume.state).len(), 64, "round {round}: token");
-        let claimed = bind(if round % 2 == 0 { &a } else { &b }, &volume);
+        let did = winner.node_did;
+        drop(winner);
+        let second = Server::start(&volume.state, &ManualClock::new(T0));
+        assert_eq!(second.node_did, did, "round {round}: one DID");
+        let claimed = bind(&second, &volume);
         assert_eq!(
             claimed["node_did"],
-            a.node_did.to_string(),
+            did.to_string(),
             "round {round}: claim works"
         );
     }

@@ -1,20 +1,24 @@
 //! `stratumd`: the Stratum node controller binary.
 //!
 //! `serve` runs the loopback API (`--bind-private-network` lets a container
-//! bind its own interface; see `ServeOptions::with_bind_private_network`); `restore`, `verify-restore` and
-//! `audit verify` act on a state directory with no server running. See the
-//! `stratum_controller` crate documentation for each procedure.
+//! bind its own interface; see `ServeOptions::with_bind_private_network`);
+//! `restore`, `verify-restore`, `purge` and `audit verify` act on a state
+//! directory with no server running, and `verify-archive` checks an
+//! administrator's archive. `serve`, `restore` and `purge` take the state
+//! directory's exclusive lock. See the `stratum_controller` crate
+//! documentation for each procedure.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use stratum_controller::{
-    Clock as _, PodOptions, RestoreError, RestoreReport, ServeOptions, SystemClock,
+    Clock as _, MemberSummary, PodOptions, PurgeRun, RestoreError, RestoreReport, ServeOptions,
+    SystemClock,
 };
 use stratum_node_core::DidNostr;
 use stratum_store::Checkpoint;
@@ -28,6 +32,29 @@ const IMAGE_DIGESTS_ENV: &str = "STRATUM_IMAGE_DIGESTS";
 /// (`RestoreError::InstalledUnconfirmed`). Distinct from 1 (refused,
 /// destination untouched) and 2 (usage error).
 const EXIT_INSTALLED_UNCONFIRMED: u8 = 3;
+
+/// `stratumd purge --help`.
+const PURGE_ABOUT: &str = "Delete a removed or cancelled member's pod data, offline.
+
+Run it with the controller, the gate and the pod server all stopped: it \
+takes the state directory's lock, which serve and restore also take. It \
+refuses unless the member is removed or cancelled, its purge_not_before \
+has passed and the clock is not behind the last audit entry. It prints the \
+archive reference or the waiver, records purge.begun, deletes exactly that \
+key's pod data (pods/<pk>/ and pods/<pk>.<suffix>) without following links \
+or crossing mounts, syncs, and records purge.done. A run that was \
+interrupted is finished by running it again. Backups and archives keep \
+their copies.";
+
+/// `stratumd verify-archive --help`.
+const VERIFY_ARCHIVE_ABOUT: &str = "Check an administrator's archive of one member.
+
+Checks that the directory holds exactly pod.tar.zst.age and manifest.json, \
+that the manifest is signed by the expected node, that the encrypted file \
+decrypts with the identity as one complete, authenticated stream whose \
+hash and size are the manifest's, that every entry passes the restore \
+extraction limits and lies within the member's pod data, and that the \
+entry and byte counts match. Nothing is written to disk.";
 
 #[derive(Debug, Parser)]
 #[command(name = "stratumd", version, about = "Stratum node controller")]
@@ -75,6 +102,10 @@ enum Command {
         pod_data_dir: Option<PathBuf>,
     },
     /// Restore a backup into an absent or empty state directory.
+    ///
+    /// Prints every member the backup held, with state and generation: the
+    /// membership is restored exactly as it was, so re-apply any later
+    /// suspension or removal before starting the gate.
     Restore {
         /// The backup directory.
         #[arg(long)]
@@ -96,6 +127,8 @@ enum Command {
     },
     /// Prove a restored state directory holds the node key and extends the
     /// backup's audit checkpoint.
+    ///
+    /// Also prints every member with state and generation.
     VerifyRestore {
         /// The restored state directory.
         #[arg(long)]
@@ -106,12 +139,41 @@ enum Command {
         /// The backup directory the state was restored from.
         #[arg(long)]
         backup: PathBuf,
-        /// The restored pod data directory: every provisioned or active
-        /// member must have its pod directory and root ACL there. Required
-        /// when the backup has a pod archive or the restored store has
-        /// provisioned or active members.
+        /// The restored pod data directory: every provisioned, active or
+        /// suspended member must have its pod directory and root ACL there.
+        /// Required when the backup has a pod archive or the restored store
+        /// has such members.
         #[arg(long)]
         pod_data_dir: Option<PathBuf>,
+    },
+    /// Delete a removed or cancelled member's pod data, offline.
+    #[command(long_about = PURGE_ABOUT)]
+    Purge {
+        /// The state directory.
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The pod server's data directory, mounted read-write.
+        #[arg(long)]
+        pod_data_dir: PathBuf,
+        /// The member whose pod data to delete.
+        #[arg(long, help = "The member whose pod data to delete, as did:nostr:<hex>")]
+        member: DidNostr,
+    },
+    /// Check an administrator's archive of one member.
+    #[command(long_about = VERIFY_ARCHIVE_ABOUT)]
+    VerifyArchive {
+        /// The archive directory.
+        #[arg(long, help = "The archive directory (archive-<time>-<hex>)")]
+        archive: PathBuf,
+        /// A 0600 file holding the AGE-SECRET-KEY-PQ-1 identity.
+        #[arg(long)]
+        identity_file: PathBuf,
+        /// The node DID that must have signed the manifest.
+        #[arg(long)]
+        expect_node_did: DidNostr,
+        /// The member the archive must hold.
+        #[arg(long)]
+        member: Option<DidNostr>,
     },
     /// Audit log commands.
     Audit {
@@ -206,6 +268,85 @@ fn print_restore_report(report: &RestoreReport) {
     out(&format!("restored {}", report.node_did));
     out(&format!("backup checkpoint {}", report.backup_checkpoint));
     out(&format!("checkpoint {}", report.checkpoint));
+    print_members(&report.members);
+}
+
+/// One line per member, then the reminder E3a.9 asks for.
+fn print_members(members: &[MemberSummary]) {
+    out(&format!("members {}", members.len()));
+    for member in members {
+        out(&format!("member {member}"));
+    }
+    out("membership is as the backup held it: re-apply any later suspension or removal before starting the gate");
+}
+
+fn verify_restore(
+    state_dir: &Path,
+    node: &DidNostr,
+    backup: &Path,
+    pod_data_dir: Option<&Path>,
+) -> Result<ExitCode> {
+    let report = stratum_controller::verify_restore_with_pods(
+        state_dir,
+        node,
+        backup,
+        pod_data_dir,
+        SystemClock.now(),
+    )
+    .context("verify-restore failed")?;
+    out(&format!("verified {}", report.node_did));
+    out(&format!(
+        "extends backup checkpoint {}",
+        report.backup_checkpoint
+    ));
+    out(&format!("checkpoint {}", report.checkpoint));
+    print_members(&report.members);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn verify_archive(
+    archive: &Path,
+    identity_file: &Path,
+    node: &DidNostr,
+    member: Option<&DidNostr>,
+) -> Result<ExitCode> {
+    let report = stratum_controller::verify_archive(archive, identity_file, node, member)
+        .context("verify-archive failed")?;
+    let manifest = &report.manifest;
+    out(&format!("verified archive {}", report.reference));
+    out(&format!(
+        "member {} generation {} suspension {}",
+        manifest.member, manifest.generation, manifest.suspension
+    ));
+    out(&format!(
+        "entries {} bytes {} ciphertext {} bytes sha256 {}",
+        manifest.entries, manifest.bytes, manifest.archive.size, manifest.archive.sha256
+    ));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn purge(state_dir: &Path, pod_data_dir: &Path, member: &DidNostr) -> Result<ExitCode> {
+    let run = PurgeRun::begin(state_dir, pod_data_dir, member, SystemClock.now())
+        .context("purge refused")?;
+    out(&format!(
+        "purge {member} generation {}{}",
+        run.generation(),
+        if run.is_resumed() {
+            " (resuming an interrupted purge)"
+        } else {
+            ""
+        }
+    ));
+    out(&format!("rests on {}", run.basis()));
+    let report = run.finish(SystemClock.now()).context("purge failed")?;
+    for entry in &report.deleted {
+        out(&format!("deleted pods/{entry}"));
+    }
+    out(&format!(
+        "purged {} generation {}; backups and archives still hold their copies",
+        report.did, report.generation
+    ));
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
@@ -270,23 +411,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
             expect_node_did,
             backup,
             pod_data_dir,
-        } => {
-            let report = stratum_controller::verify_restore_with_pods(
-                &state_dir,
-                &expect_node_did,
-                &backup,
-                pod_data_dir.as_deref(),
-                SystemClock.now(),
-            )
-            .context("verify-restore failed")?;
-            out(&format!("verified {}", report.node_did));
-            out(&format!(
-                "extends backup checkpoint {}",
-                report.backup_checkpoint
-            ));
-            out(&format!("checkpoint {}", report.checkpoint));
-            Ok(ExitCode::SUCCESS)
-        }
+        } => verify_restore(
+            &state_dir,
+            &expect_node_did,
+            &backup,
+            pod_data_dir.as_deref(),
+        ),
+        Command::Purge {
+            state_dir,
+            pod_data_dir,
+            member,
+        } => purge(&state_dir, &pod_data_dir, &member),
+        Command::VerifyArchive {
+            archive,
+            identity_file,
+            expect_node_did,
+            member,
+        } => verify_archive(&archive, &identity_file, &expect_node_did, member.as_ref()),
         Command::Audit {
             command:
                 AuditCommand::Verify {

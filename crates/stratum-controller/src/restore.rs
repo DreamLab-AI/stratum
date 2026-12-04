@@ -62,6 +62,10 @@ pub struct FileRefusal {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RestoreError {
+    /// Another `stratumd serve`, `restore` or `purge` holds the state
+    /// directory's lock, or it could not be taken (E3a.18).
+    #[error("state directory is locked")]
+    StateLocked(#[source] crate::statelock::StateLockError),
     /// The destination exists and is not an empty directory.
     #[error("destination is not an empty directory")]
     DestinationNotEmpty,
@@ -219,6 +223,48 @@ pub struct RestoreReport {
     pub backup_checkpoint: Checkpoint,
     /// The restored store's audit tail after the restore records.
     pub checkpoint: Checkpoint,
+    /// Every member the restored store holds, in key order (E3a.9): the
+    /// membership the backup held, exactly, so the administrator can see
+    /// who must be suspended or removed again before the gate starts.
+    pub members: Vec<MemberSummary>,
+}
+
+/// One member as a restore or `verify-restore` reports it (E3a.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberSummary {
+    /// The member's key.
+    pub did: DidNostr,
+    /// Its state in the restored store.
+    pub state: stratum_node_core::MemberState,
+    /// Its generation.
+    pub generation: u64,
+}
+
+impl std::fmt::Display for MemberSummary {
+    /// `<did> <state> generation <n>`, the line `stratumd restore` and
+    /// `stratumd verify-restore` print for each member.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {} generation {}",
+            self.did, self.state, self.generation
+        )
+    }
+}
+
+/// Every member of `store`, sorted by key.
+fn member_summaries(store: &Store) -> Result<Vec<MemberSummary>, stratum_store::DatabaseError> {
+    let mut members: Vec<MemberSummary> = store
+        .members()?
+        .iter()
+        .map(|m| MemberSummary {
+            did: m.did(),
+            state: m.state(),
+            generation: m.generation(),
+        })
+        .collect();
+    members.sort_by_key(|m| m.did.to_hex());
+    Ok(members)
 }
 
 fn io_step(step: &'static str) -> impl FnOnce(io::Error) -> RestoreError {
@@ -226,7 +272,7 @@ fn io_step(step: &'static str) -> impl FnOnce(io::Error) -> RestoreError {
 }
 
 /// Reads and parses a `0600` identity file holding `AGE-SECRET-KEY-PQ-1…`.
-fn read_identity(path: &Path) -> Result<PqIdentity, RestoreError> {
+pub(crate) fn read_identity(path: &Path) -> Result<PqIdentity, RestoreError> {
     let rules = ReadRules {
         owner_only: true,
         max_len: MAX_IDENTITY_BYTES,
@@ -402,6 +448,16 @@ pub fn restore_with_pods(
     expected: &DidNostr,
     now: UnixTime,
 ) -> Result<RestoreReport, RestoreError> {
+    let has_parent = match state_dir.parent() {
+        Some(p) if p.as_os_str().is_empty() => true,
+        Some(p) => p.is_dir(),
+        None => false,
+    };
+    if !has_parent {
+        return Err(RestoreError::DestinationParentMissing);
+    }
+    let _lock =
+        crate::statelock::StateLock::acquire(state_dir).map_err(RestoreError::StateLocked)?;
     let parent = check_destination(state_dir)?;
     if let Some(pods) = pod_data_dir {
         check_pod_destination(pods)?;
@@ -469,7 +525,7 @@ pub fn restore_with_pods(
     )
     .map_err(io_step("database install"))?;
     staged.install_into(&state).map_err(RestoreError::Install)?;
-    let checkpoint = finish_staged_store(&state, &event, backup_checkpoint, now)?;
+    let (checkpoint, members) = finish_staged_store(&state, &event, backup_checkpoint, now)?;
     projection::write(&state, &config_text).map_err(io_step("configuration projection"))?;
     fsutil::sync_dir(&state).map_err(io_step("staging sync"))?;
     fsutil::sync_dir(&staging).map_err(io_step("staging sync"))?;
@@ -479,6 +535,7 @@ pub fn restore_with_pods(
         node_did: *expected,
         backup_checkpoint,
         checkpoint,
+        members,
     };
     let staged_pods = pod_staging
         .as_ref()
@@ -777,13 +834,13 @@ fn check_snapshot(
 }
 
 /// Expires every challenge and appends the restore record in the staged
-/// store; returns the new audit tail.
+/// store; returns the new audit tail and the members it holds.
 fn finish_staged_store(
     state: &Path,
     event: &SignedEvent,
     backup_checkpoint: Checkpoint,
     now: UnixTime,
-) -> Result<Checkpoint, RestoreError> {
+) -> Result<(Checkpoint, Vec<MemberSummary>), RestoreError> {
     let mut store = Store::open(state.join(DATABASE_FILE_NAME))
         .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
     store
@@ -795,9 +852,12 @@ fn finish_staged_store(
         "backup_checkpoint".to_owned(),
         backup_checkpoint.to_string(),
     );
-    store
+    let checkpoint = store
         .append_audit(now, Actor::Operator, RESTORED_ACTION, &detail)
-        .map_err(|err| RestoreError::StagedStore(err.to_string()))
+        .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
+    let members =
+        member_summaries(&store).map_err(|err| RestoreError::StagedStore(err.to_string()))?;
+    Ok((checkpoint, members))
 }
 
 /// Why `stratumd verify-restore` failed.
@@ -828,16 +888,16 @@ pub enum VerifyRestoreError {
     /// The audit chain fails or does not extend the manifest checkpoint.
     #[error("audit chain does not extend the manifest checkpoint")]
     AuditChain(#[source] AuditError),
-    /// A `provisioned` or `active` member has no pod directory or no root
-    /// ACL in the pod data directory (E2.24).
+    /// A `provisioned`, `active` or `suspended` member has no pod directory
+    /// or no root ACL in the pod data directory (E2.24, E3a.8).
     #[error("member {did} has no pod directory or root acl")]
     PodMissing {
         /// The member.
         did: DidNostr,
     },
     /// No pod data directory was given, but the backup holds a pod archive
-    /// or the restored store holds a `provisioned` or `active` member, so
-    /// the pods cannot be checked.
+    /// or the restored store holds a `provisioned`, `active` or `suspended`
+    /// member, so the pods cannot be checked.
     #[error(
         "the backup has pods: pass --pod-data-dir with the restored pod data directory to verify them"
     )]
@@ -853,6 +913,8 @@ pub struct VerifyRestoreReport {
     pub backup_checkpoint: Checkpoint,
     /// The current audit tail.
     pub checkpoint: Checkpoint,
+    /// Every member the restored store holds, in key order (E3a.9).
+    pub members: Vec<MemberSummary>,
 }
 
 /// Opens a store for reading. A read-only open is tried first; a WAL
@@ -883,12 +945,14 @@ pub fn verify_restore(
 }
 
 /// As [`verify_restore`], and, given the pod data directory, checks that
-/// every `provisioned` or `active` member has its pod directory
-/// `pods/<pk>/` and its root ACL `pods/<pk>.acl` (E2.24).
+/// every member whose pod the gate serves (`provisioned`, `active` or
+/// `suspended`) has its pod directory `pods/<pk>/` and its root ACL
+/// `pods/<pk>.acl` (E2.24, E3a.8). The report lists every member with its
+/// state and generation (E3a.9).
 ///
 /// The pod data directory may be left out only when there are no pods to
 /// check: the backup's manifest has no pod archive (format 1) and the
-/// restored store holds no `provisioned` or `active` member.
+/// restored store holds no such member.
 ///
 /// # Errors
 ///
@@ -942,40 +1006,35 @@ pub fn verify_restore_with_pods(
         .map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
     let with_pods: Vec<DidNostr> = members
         .iter()
-        .filter(|member| {
-            matches!(
-                member.state(),
-                stratum_node_core::MemberState::Provisioned
-                    | stratum_node_core::MemberState::Active
-            )
-        })
+        .filter(|member| member.state().is_listed())
         .map(stratum_store::Member::did)
         .collect();
+    let summaries =
+        member_summaries(&store).map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
+    let report = VerifyRestoreReport {
+        node_did: *expected,
+        backup_checkpoint,
+        checkpoint,
+        members: summaries,
+    };
     let Some(pods) = pod_data_dir else {
         if manifest.pod_archive.is_some() || !with_pods.is_empty() {
             return Err(VerifyRestoreError::PodDataDirRequired);
         }
-        return Ok(VerifyRestoreReport {
-            node_did: *expected,
-            backup_checkpoint,
-            checkpoint,
-        });
+        return Ok(report);
     };
+    let pods_dir = pods.join(crate::poddata::PODS_DIR);
     for did in with_pods {
         let pk = did.to_hex();
-        let dir_ok = fs::symlink_metadata(pods.join("pods").join(&pk))
-            .is_ok_and(|meta| meta.file_type().is_dir());
-        let acl_ok = fs::symlink_metadata(pods.join("pods").join(format!("{pk}.acl")))
+        let dir_ok =
+            fs::symlink_metadata(pods_dir.join(&pk)).is_ok_and(|meta| meta.file_type().is_dir());
+        let acl_ok = fs::symlink_metadata(pods_dir.join(format!("{pk}.acl")))
             .is_ok_and(|meta| meta.file_type().is_file());
         if !(dir_ok && acl_ok) {
             return Err(VerifyRestoreError::PodMissing { did });
         }
     }
-    Ok(VerifyRestoreReport {
-        node_did: *expected,
-        backup_checkpoint,
-        checkpoint,
-    })
+    Ok(report)
 }
 
 /// Why `stratumd audit verify` failed.
@@ -1016,6 +1075,41 @@ mod tests {
     use std::path::Path;
 
     use super::{check_pod_destination, commit, install, rename, Installed, RestoreError};
+
+    /// E3a.16: an administrator's archive manifest, signed by the node with
+    /// the same purpose as a backup manifest, is refused as a backup
+    /// manifest, so an archive can never be restored as a backup.
+    #[test]
+    fn an_archive_manifest_is_not_a_backup_manifest() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let signer = stratum_signer::NodeSigner::create_or_load(dir.path()).expect("signer");
+        let node = signer.node_did();
+        let manifest = crate::archive::ArchiveManifest {
+            format: crate::archive::ARCHIVE_FORMAT_NAME.to_owned(),
+            format_version: crate::archive::ARCHIVE_FORMAT_VERSION,
+            node_did: node,
+            member: node,
+            generation: 1,
+            suspension: 1,
+            created_at: stratum_node_core::UnixTime::from_secs(1_764_720_000),
+            entries: 1,
+            bytes: 0,
+            archive: crate::backup::ManifestFile {
+                name: crate::archive::ARCHIVE_POD_FILE.to_owned(),
+                sha256: stratum_node_core::Sha256Digest::from_bytes([0; 32]),
+                size: 0,
+            },
+        };
+        let json = serde_json::to_string(&manifest).expect("json");
+        let event = signer
+            .sign_backup_manifest(&json, manifest.created_at)
+            .expect("sign");
+        let refused = super::parse_manifest(event.to_json().as_bytes(), &node);
+        assert!(
+            matches!(refused, Err(RestoreError::ManifestFormat)),
+            "refused as a backup manifest: {refused:?}"
+        );
+    }
 
     fn failing_sync(_: &Path) -> io::Result<()> {
         Err(io::Error::other("injected sync failure"))

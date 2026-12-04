@@ -11,6 +11,11 @@
 //! [`PROVISION_RETRY_BASE`](crate::PROVISION_RETRY_BASE) and doubles up to
 //! [`PROVISION_RETRY_CAP`](crate::PROVISION_RETRY_CAP).
 //!
+//! Only `reserved` members are provisioned, and the store refuses to record
+//! provisioning for a `suspended` or `removed` member, so neither reaches
+//! the pod server from here (E3a.19). A newly provisioned pod is handed to
+//! the quota measurer at once (E3a.21).
+//!
 //! The pod call and the store write are two steps. A crash between them
 //! leaves a pod the store does not know about; the next start calls the
 //! admin route again, which the pod server answers with the same URL
@@ -199,8 +204,9 @@ async fn provision_one(app: &App, origin: &str, member: Pending) -> Pass {
     })
     .await;
     match outcome {
-        Ok(Ok(Some(Provisioning::Provisioned(_)))) => {
+        Ok(Ok(Some(Provisioning::Provisioned(member)))) => {
             app.directory_changed();
+            pods.measurer.request(member.did());
             Pass::Settled
         }
         // A recorded failure, or the blocking task was lost: try again later.

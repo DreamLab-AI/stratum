@@ -3,8 +3,8 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use stratum_node_core::UnixTime;
 
@@ -16,6 +16,15 @@ use stratum_node_core::UnixTime;
 pub trait Clock: Send + Sync + fmt::Debug {
     /// Returns the current time.
     fn now(&self) -> UnixTime;
+
+    /// Returns a reading of a clock that never steps backwards or forwards
+    /// with the wall clock, for measuring intervals.
+    ///
+    /// Only differences between two readings mean anything. The controller
+    /// times the gate's lease with it (the 310 second enforcement fallback
+    /// and how long a gate stays live), so that setting the wall clock
+    /// cannot make a suspension look enforced early.
+    fn monotonic(&self) -> Duration;
 }
 
 /// The operating system's wall clock.
@@ -29,9 +38,21 @@ impl Clock for SystemClock {
             .map_or(0, |elapsed| elapsed.as_secs());
         UnixTime::from_secs(secs)
     }
+
+    /// Time since the first reading in this process, from the operating
+    /// system's monotonic clock.
+    fn monotonic(&self) -> Duration {
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        ORIGIN.get_or_init(Instant::now).elapsed()
+    }
 }
 
 /// A clock that only moves when told to; clones share one value.
+///
+/// Its [`monotonic`](Clock::monotonic) reading is the same value as a
+/// duration, so a test that advances the clock also advances every interval
+/// the controller measures. Setting it backwards makes intervals read as
+/// zero, never negative.
 ///
 /// # Examples
 ///
@@ -66,5 +87,9 @@ impl ManualClock {
 impl Clock for ManualClock {
     fn now(&self) -> UnixTime {
         UnixTime::from_secs(self.0.load(Ordering::SeqCst))
+    }
+
+    fn monotonic(&self) -> Duration {
+        Duration::from_secs(self.0.load(Ordering::SeqCst))
     }
 }

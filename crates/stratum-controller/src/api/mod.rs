@@ -16,6 +16,7 @@ mod bootstrap;
 mod context;
 mod error;
 mod gate;
+mod lifecycle;
 mod members;
 mod policy;
 mod public;
@@ -92,6 +93,11 @@ handler!(revoke_invitation, members::revoke);
 handler!(list_members, members::list_members);
 handler!(repair_member, members::repair);
 handler!(cancel_member, members::cancel);
+handler!(show_member, lifecycle::show);
+handler!(suspend_member, lifecycle::suspend);
+handler!(resume_member, lifecycle::resume);
+handler!(archive_member, lifecycle::archive);
+handler!(remove_member, lifecycle::remove);
 
 /// The tenant socket's router (`tenant.sock`).
 pub(crate) fn tenant_router(app: App) -> Router {
@@ -132,6 +138,11 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/v1/members", get(list_members))
         .route("/api/v1/members/{pk}/repair", post(repair_member))
         .route("/api/v1/members/{pk}/cancel", post(cancel_member))
+        .route("/api/v1/members/{pk}", get(show_member))
+        .route("/api/v1/members/{pk}/suspend", post(suspend_member))
+        .route("/api/v1/members/{pk}/resume", post(resume_member))
+        .route("/api/v1/members/{pk}/archive", post(archive_member))
+        .route("/api/v1/members/{pk}/remove", post(remove_member))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(

@@ -17,12 +17,22 @@
 //! authenticated, refusing more than a tar record of zero padding after
 //! the tar stream. Everything is written into a staging directory the caller
 //! removes on failure.
+//!
+//! An administrator's archive of one member (E3a.16) is the same format
+//! holding only that member's pod data ([`crate::poddata`]) under
+//! `pods/`. `stratumd verify-archive` reads it through the same extraction
+//! rules into a sink that writes nothing, and also refuses any entry
+//! outside that member's pod data.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
+
+use stratum_node_core::DidNostr;
 
 use serde::{Deserialize, Serialize};
 use stratum_signer::{
@@ -98,6 +108,45 @@ pub enum PodArchiveError {
     /// The tar or zstd stream is malformed.
     #[error("archive stream is malformed")]
     Malformed,
+    /// A member's archive holds an entry outside that member's pod data.
+    #[error("archive entry is outside the member's pod data")]
+    OutsideMember,
+}
+
+/// Where extracted entries go.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Sink<'a> {
+    /// Into this empty directory, which the caller owns.
+    Dir(&'a Path),
+    /// Nowhere: every byte is read and counted, nothing is written.
+    Discard,
+}
+
+/// Which entries an archive may hold.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Scope<'a> {
+    /// Anything under the pod data root (a backup's archive).
+    Whole,
+    /// Only `pods/` and the pod data of the member with this key (an
+    /// administrator's archive).
+    Member(&'a str),
+}
+
+impl Scope<'_> {
+    fn admits(self, relative: &Path, kind: tar::EntryType) -> bool {
+        let Scope::Member(pk) = self else {
+            return true;
+        };
+        let mut parts = relative.components();
+        if parts.next() != Some(Component::Normal(OsStr::new(crate::poddata::PODS_DIR))) {
+            return false;
+        }
+        match parts.next() {
+            None => kind == tar::EntryType::Directory,
+            Some(Component::Normal(name)) => crate::poddata::is_pod_entry(name.as_bytes(), pk),
+            Some(_) => false,
+        }
+    }
 }
 
 /// Writes `pod_data_dir` as an encrypted archive to `output`.
@@ -116,6 +165,51 @@ pub(crate) fn write(
         bytes: 0,
     };
     append_dir(&mut builder, pod_data_dir, Path::new(""), &mut facts)?;
+    let compressed = builder.into_inner().map_err(PodArchiveError::Io)?;
+    let encrypted = compressed.finish().map_err(PodArchiveError::Io)?;
+    let buffered = encrypted.finish().map_err(PodArchiveError::Io)?;
+    let file = buffered
+        .into_inner()
+        .map_err(|err| PodArchiveError::Io(err.into_error()))?;
+    file.sync_all().map_err(PodArchiveError::Io)?;
+    Ok(facts)
+}
+
+/// Writes `did`'s pod data, under `pods/`, as an encrypted archive to
+/// `output`: the `pods` directory entry, then each of the member's entries
+/// in name order. A link or other special file in the pod data fails the
+/// archive, as it fails a backup.
+pub(crate) fn write_member(
+    pod_data_dir: &Path,
+    did: &DidNostr,
+    output: File,
+    recipients: &[PqRecipient],
+) -> Result<PodArchiveFacts, PodArchiveError> {
+    let names = crate::poddata::entry_names(pod_data_dir, did).map_err(PodArchiveError::Io)?;
+    let encrypted =
+        ArchiveWriter::new(BufWriter::new(output), recipients).map_err(PodArchiveError::Encrypt)?;
+    let compressed = zstd::Encoder::new(encrypted, ZSTD_LEVEL).map_err(PodArchiveError::Io)?;
+    let mut builder = tar::Builder::new(compressed);
+    builder.follow_symlinks(false);
+    let mut facts = PodArchiveFacts {
+        entries: 0,
+        bytes: 0,
+    };
+    let pods = pod_data_dir.join(crate::poddata::PODS_DIR);
+    let pods_rel = Path::new(crate::poddata::PODS_DIR);
+    let mut head = header(tar::EntryType::Directory, 0, DIR_MODE, 0);
+    builder
+        .append_data(&mut head, pods_rel, io::empty())
+        .map_err(PodArchiveError::Io)?;
+    count_entry(&mut facts)?;
+    for name in names {
+        append_entry(
+            &mut builder,
+            &pods.join(&name),
+            &pods_rel.join(&name),
+            &mut facts,
+        )?;
+    }
     let compressed = builder.into_inner().map_err(PodArchiveError::Io)?;
     let encrypted = compressed.finish().map_err(PodArchiveError::Io)?;
     let buffered = encrypted.finish().map_err(PodArchiveError::Io)?;
@@ -156,37 +250,47 @@ fn append_dir<W: Write>(
         .map_err(PodArchiveError::Io)?;
     names.sort();
     for name in names {
-        let path = dir.join(&name);
-        let rel = relative.join(&name);
-        let meta = fs::symlink_metadata(&path).map_err(PodArchiveError::Io)?;
-        let kind = meta.file_type();
-        if kind.is_dir() {
-            let mut head = header(tar::EntryType::Directory, 0, DIR_MODE, mtime(&meta));
-            builder
-                .append_data(&mut head, &rel, io::empty())
-                .map_err(PodArchiveError::Io)?;
-            count_entry(facts)?;
-            append_dir(builder, &path, &rel, facts)?;
-        } else if kind.is_file() {
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-                .open(&path)
-                .map_err(PodArchiveError::Io)?;
-            let size = file.metadata().map_err(PodArchiveError::Io)?.len();
-            let mut head = header(tar::EntryType::Regular, size, FILE_MODE, mtime(&meta));
-            builder
-                .append_data(&mut head, &rel, Exact::new(file, size))
-                .map_err(PodArchiveError::Io)?;
-            count_entry(facts)?;
-            facts.bytes += size;
-        } else {
-            return Err(PodArchiveError::UnsupportedEntry(
-                rel.to_string_lossy().into_owned(),
-            ));
-        }
+        append_entry(builder, &dir.join(&name), &relative.join(&name), facts)?;
     }
     Ok(())
+}
+
+/// Appends one entry at `path` (relative name `rel`): a directory and its
+/// children, or a regular file; anything else is refused.
+fn append_entry<W: Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    rel: &Path,
+    facts: &mut PodArchiveFacts,
+) -> Result<(), PodArchiveError> {
+    let meta = fs::symlink_metadata(path).map_err(PodArchiveError::Io)?;
+    let kind = meta.file_type();
+    if kind.is_dir() {
+        let mut head = header(tar::EntryType::Directory, 0, DIR_MODE, mtime(&meta));
+        builder
+            .append_data(&mut head, rel, io::empty())
+            .map_err(PodArchiveError::Io)?;
+        count_entry(facts)?;
+        append_dir(builder, path, rel, facts)
+    } else if kind.is_file() {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+            .open(path)
+            .map_err(PodArchiveError::Io)?;
+        let size = file.metadata().map_err(PodArchiveError::Io)?.len();
+        let mut head = header(tar::EntryType::Regular, size, FILE_MODE, mtime(&meta));
+        builder
+            .append_data(&mut head, rel, Exact::new(file, size))
+            .map_err(PodArchiveError::Io)?;
+        count_entry(facts)?;
+        facts.bytes += size;
+        Ok(())
+    } else {
+        Err(PodArchiveError::UnsupportedEntry(
+            rel.to_string_lossy().into_owned(),
+        ))
+    }
 }
 
 /// Counts one archived entry; more than [`MAX_POD_ENTRIES`] fails the
@@ -264,8 +368,27 @@ pub(crate) fn extract(
     dest: &Path,
     expected: PodArchiveFacts,
 ) -> Result<(), PodArchiveError> {
-    let decrypted =
-        ArchiveReader::new(BufReader::new(input), identity).map_err(PodArchiveError::Decrypt)?;
+    extract_into(
+        BufReader::new(input),
+        identity,
+        Sink::Dir(dest),
+        Scope::Whole,
+        expected,
+    )
+}
+
+/// Decrypts, decompresses and reads an archive from `input`, entry by
+/// entry, into `sink`, under the extraction rules in the module
+/// documentation and the entries `scope` admits, and checks it against
+/// `expected`. Reads the encrypted stream to its end.
+pub(crate) fn extract_into<R: Read>(
+    input: R,
+    identity: &PqIdentity,
+    sink: Sink<'_>,
+    scope: Scope<'_>,
+    expected: PodArchiveFacts,
+) -> Result<(), PodArchiveError> {
+    let decrypted = ArchiveReader::new(input, identity).map_err(PodArchiveError::Decrypt)?;
     let mut decoder = zstd::Decoder::new(decrypted).map_err(|_| PodArchiveError::Malformed)?;
     decoder
         .window_log_max(ZSTD_WINDOW_LOG_MAX)
@@ -285,53 +408,42 @@ pub(crate) fn extract(
         let kind = entry.header().entry_type();
         let path = entry.path().map_err(|_| PodArchiveError::EntryPath)?;
         let relative = safe_relative(&path)?;
+        if !matches!(kind, tar::EntryType::Directory | tar::EntryType::Regular) {
+            return Err(PodArchiveError::EntryType);
+        }
+        if !scope.admits(&relative, kind) {
+            return Err(PodArchiveError::OutsideMember);
+        }
         if !seen.insert(relative.clone()) {
             return Err(PodArchiveError::DuplicateEntry);
         }
-        let target = dest.join(&relative);
-        match kind {
-            tar::EntryType::Directory => {
-                create_parents(dest, &relative)?;
-                match fs::DirBuilder::new().mode(DIR_MODE).create(&target) {
-                    Ok(()) => {}
-                    // Created earlier as the parent of a file listed first.
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                        let meta = fs::symlink_metadata(&target).map_err(PodArchiveError::Io)?;
-                        if !meta.file_type().is_dir() {
-                            return Err(PodArchiveError::DuplicateEntry);
-                        }
-                    }
-                    Err(err) => return Err(PodArchiveError::Io(err)),
-                }
+        if kind == tar::EntryType::Directory {
+            if let Sink::Dir(dest) = sink {
+                make_dir(dest, &relative)?;
             }
-            tar::EntryType::Regular => {
-                let size = entry
-                    .header()
-                    .size()
-                    .map_err(|_| PodArchiveError::Malformed)?;
-                bytes = bytes.saturating_add(size);
-                if bytes > expected.bytes {
-                    return Err(PodArchiveError::TooManyBytes);
-                }
-                create_parents(dest, &relative)?;
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(FILE_MODE)
-                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-                    .open(&target)
-                    .map_err(|err| match err.kind() {
-                        io::ErrorKind::AlreadyExists => PodArchiveError::DuplicateEntry,
-                        _ => PodArchiveError::Io(err),
-                    })?;
-                let copied = io::copy(&mut (&mut entry).take(size), &mut file)
-                    .map_err(|_| PodArchiveError::Malformed)?;
-                if copied != size {
-                    return Err(PodArchiveError::Malformed);
-                }
-                file.sync_all().map_err(PodArchiveError::Io)?;
+        } else {
+            let size = entry
+                .header()
+                .size()
+                .map_err(|_| PodArchiveError::Malformed)?;
+            bytes = bytes.saturating_add(size);
+            if bytes > expected.bytes {
+                return Err(PodArchiveError::TooManyBytes);
             }
-            _ => return Err(PodArchiveError::EntryType),
+            let copied = match sink {
+                Sink::Dir(dest) => {
+                    let mut file = create_file(dest, &relative)?;
+                    let copied = io::copy(&mut (&mut entry).take(size), &mut file)
+                        .map_err(|_| PodArchiveError::Malformed)?;
+                    file.sync_all().map_err(PodArchiveError::Io)?;
+                    copied
+                }
+                Sink::Discard => io::copy(&mut (&mut entry).take(size), &mut io::sink())
+                    .map_err(|_| PodArchiveError::Malformed)?,
+            };
+            if copied != size {
+                return Err(PodArchiveError::Malformed);
+            }
         }
     }
     if entries != expected.entries || bytes != expected.bytes {
@@ -351,6 +463,41 @@ pub(crate) fn extract(
         return Err(PodArchiveError::Malformed);
     }
     Ok(())
+}
+
+/// Creates the directory `relative` under `dest`, and any missing parents.
+fn make_dir(dest: &Path, relative: &Path) -> Result<(), PodArchiveError> {
+    create_parents(dest, relative)?;
+    let target = dest.join(relative);
+    match fs::DirBuilder::new().mode(DIR_MODE).create(&target) {
+        Ok(()) => Ok(()),
+        // Created earlier as the parent of a file listed first.
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&target).map_err(PodArchiveError::Io)?;
+            if meta.file_type().is_dir() {
+                Ok(())
+            } else {
+                Err(PodArchiveError::DuplicateEntry)
+            }
+        }
+        Err(err) => Err(PodArchiveError::Io(err)),
+    }
+}
+
+/// Creates the regular file `relative` under `dest` exclusively, without
+/// following a link.
+fn create_file(dest: &Path, relative: &Path) -> Result<File, PodArchiveError> {
+    create_parents(dest, relative)?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_MODE)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(dest.join(relative))
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::AlreadyExists => PodArchiveError::DuplicateEntry,
+            _ => PodArchiveError::Io(err),
+        })
 }
 
 #[cfg(test)]
@@ -429,6 +576,41 @@ mod tests {
         assert!(
             matches!(refused, Err(PodArchiveError::Malformed)),
             "a non-zero byte after the tar is refused: {refused:?}"
+        );
+    }
+
+    /// E3a.16: a member's archive admits `pods/` and that member's pod
+    /// data only: another key, a prefix neighbour, or anything outside
+    /// `pods/` is refused, as is a file named `pods`.
+    #[test]
+    fn a_member_scope_admits_only_that_members_pod_data() {
+        use super::Scope;
+        let pk = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let scope = Scope::Member(pk);
+        let dir = tar::EntryType::Directory;
+        let file = tar::EntryType::Regular;
+        for (path, kind) in [
+            ("pods".to_owned(), dir),
+            (format!("pods/{pk}"), dir),
+            (format!("pods/{pk}/a/b.txt"), file),
+            (format!("pods/{pk}.acl"), file),
+            (format!("pods/{pk}.meta.json"), file),
+        ] {
+            assert!(scope.admits(Path::new(&path), kind), "admits {path}");
+        }
+        for (path, kind) in [
+            ("pods".to_owned(), file),
+            ("other".to_owned(), dir),
+            (format!("other/{pk}"), dir),
+            (format!("pods/{pk}x/a"), file),
+            (format!("pods/{pk}0.acl"), file),
+            (format!("pods/{}", pk.replace("79be", "79bf")), dir),
+        ] {
+            assert!(!scope.admits(Path::new(&path), kind), "refuses {path}");
+        }
+        assert!(
+            Scope::Whole.admits(Path::new("anything"), file),
+            "a backup admits anything"
         );
     }
 

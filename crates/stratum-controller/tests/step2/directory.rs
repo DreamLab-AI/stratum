@@ -105,7 +105,7 @@ fn e2_14_epoch_immediate_answer_and_long_poll() {
     let pk = tenant_a().public().to_hex();
     assert_eq!(
         changed["members"],
-        json!([{"pk": pk, "state": "provisioned"}]),
+        json!([{"pk": pk, "state": "provisioned", "over_quota": false}]),
         "provisioned member listed: {changed}"
     );
 
@@ -176,12 +176,14 @@ fn e2_14_restart_gives_a_new_epoch() {
     );
     assert_eq!(
         after["members"],
-        json!([{"pk": tenant_a().public().to_hex(), "state": "active"}]),
+        json!([{"pk": tenant_a().public().to_hex(), "state": "active", "over_quota": false}]),
         "membership read from the store"
     );
 }
 
-/// The directory lists `provisioned` and `active` members only.
+/// The directory lists `provisioned` and `active` members, each with
+/// `over_quota` (always present since Step 3a); `reserved` ones are not
+/// listed. Suspended members are covered by the Step 3a tests.
 #[test]
 fn directory_lists_provisioned_and_active_members_only() {
     let volume = Volume::new();
@@ -198,8 +200,8 @@ fn directory_lists_provisioned_and_active_members_only() {
         .clone();
     members.sort_by_key(|m| m["pk"].as_str().unwrap_or_default().to_owned());
     let mut expected = vec![
-        json!({"pk": tenant_a().public().to_hex(), "state": "active"}),
-        json!({"pk": tenant_b().public().to_hex(), "state": "provisioned"}),
+        json!({"pk": tenant_a().public().to_hex(), "state": "active", "over_quota": false}),
+        json!({"pk": tenant_b().public().to_hex(), "state": "provisioned", "over_quota": false}),
     ];
     expected.sort_by_key(|m| m["pk"].as_str().unwrap_or_default().to_owned());
     assert_eq!(members, expected, "reserved members are not listed");
@@ -320,7 +322,8 @@ fn e2_14_long_poll_and_kept_alive_connection_outlive_the_head_deadline() {
         format!(
             "GET {} HTTP/1.1\r\nHost: gate\r\n\r\n",
             Poll {
-                gate: &gate_id(7),
+                // The gate `first` used: the node serves one gate (E3a.2).
+                gate: &gate_id(1),
                 applied: Some((&epoch, rev)),
                 drained: false,
                 tainted: false,

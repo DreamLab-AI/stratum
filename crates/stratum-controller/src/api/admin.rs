@@ -251,9 +251,9 @@ fn backup_with_pods(
     now: UnixTime,
 ) -> Result<Response, ApiError> {
     let _running = BackupRunning::claim(&pods.backup_running)
-        .ok_or_else(|| ApiError::conflict("a backup is already running"))?;
+        .ok_or_else(|| ApiError::conflict("a backup or an archive is already running"))?;
     let _writer = pods.writer.blocking_lock();
-    let before = pods.directory.last_report();
+    let before = pods.directory.last_accepted_report();
     let paused_rev = pods.directory.pause();
     let _resume = ResumeWrites(&pods.directory);
     tracing::info!(
@@ -344,11 +344,12 @@ fn record_backup(
     }
 }
 
-/// Marks a backup as running for its lifetime; a second claim fails.
-struct BackupRunning<'a>(&'a AtomicBool);
+/// Marks a backup or an archive as running for its lifetime; a second
+/// claim, by either, fails.
+pub(super) struct BackupRunning<'a>(&'a AtomicBool);
 
 impl<'a> BackupRunning<'a> {
-    fn claim(flag: &'a AtomicBool) -> Option<Self> {
+    pub(super) fn claim(flag: &'a AtomicBool) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
             .map(|_| Self(flag))
@@ -361,13 +362,14 @@ impl Drop for BackupRunning<'_> {
     }
 }
 
-/// Resumes pod writes when dropped, on every path out of a backup.
-struct ResumeWrites<'a>(&'a crate::directory::Directory);
+/// Resumes pod writes when dropped, on every path out of a backup or an
+/// archive.
+pub(super) struct ResumeWrites<'a>(pub(super) &'a crate::directory::Directory);
 
 impl Drop for ResumeWrites<'_> {
     fn drop(&mut self) {
         let rev = self.0.resume();
-        tracing::info!(rev, "backup: pod writes resumed");
+        tracing::info!(rev, "pod writes resumed");
     }
 }
 
@@ -377,8 +379,9 @@ fn dir_name(path: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
-/// Removes a backup directory this request built but must not keep.
-fn discard(path: &PathBuf) {
+/// Removes a backup or archive directory this request built but must not
+/// keep.
+pub(super) fn discard(path: &PathBuf) {
     if let Err(err) = std::fs::remove_dir_all(path) {
         tracing::error!(error = %err, "unrecorded backup directory could not be removed");
     }
