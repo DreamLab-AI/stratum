@@ -86,10 +86,9 @@ echo "$NODE"
 stratum setup --token-file ~/.config/stratum/bootstrap-token --expect-node "$NODE" --set node.name=my-node
 ```
 
-`setup` shows the configuration change and the claim it is about to sign, and asks before sending. Afterwards the token is spent:
+`setup` shows the configuration change and the claim it is about to sign, and asks you to confirm before sending. (In a script, where there is no terminal to ask on, add `--yes`.) Check that it took:
 
 ```sh
-rm ~/.config/stratum/bootstrap-token
 stratum status
 ```
 
@@ -99,6 +98,8 @@ node: did:nostr:c662ba2e…
 revision: head 1, active 1
 ```
 
+Once it says `ready` the token is spent, so remove your copy: `rm ~/.config/stratum/bootstrap-token`.
+
 **5. Set up backups.** A backup encrypts the node's key to a post-quantum [`age`](https://age-encryption.org) recipient (`age` 1.3 or later), and is refused until one is configured.
 
 ```sh
@@ -107,7 +108,7 @@ stratum config apply --set "backup.age_recipients=$(age-keygen -y ~/.config/stra
 stratum backup
 ```
 
-Move `backup-identity.txt` off this machine: it is what decrypts the node key in every backup.
+`config apply` shows the change and asks before applying. Move `backup-identity.txt` off this machine: it is what decrypts the node key in every backup.
 
 **From here.** `stratum config show`, `stratum config preview --set path=value` and `stratum config apply --set path=value` change the configuration; `stratum audit checkpoint` shows the head of the audit log. [deploy/README.md](deploy/README.md) covers restore, and the client's [README](crates/stratum-node-cli/README.md) lists every command.
 
