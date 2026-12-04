@@ -6,7 +6,11 @@
 //! has applied (absent on the first), `drained`, `tainted` and `wait`. The
 //! controller answers at once when the epoch is not its own or its revision
 //! is newer, otherwise when the directory changes or the wait ends. Every
-//! answer renews the lease. When what the gate would report changes while a
+//! applied answer renews the lease, which runs from the moment the poll it
+//! answers was sent, on the monotonic clock. One deadline,
+//! [`POLL_DEADLINE`], covers the whole poll: connect, send, response head
+//! and body; a poll that misses it is abandoned and its answer, if any,
+//! never applied. When what the gate would report changes while a
 //! request is parked, that request is dropped and a new one sent at once, so
 //! a backup waiting for `drained` learns of it without waiting out the poll.
 //! When the controller is away the client reconnects with a doubling backoff.
@@ -29,6 +33,15 @@ pub const POLL_WAIT_SECS: u64 = 30;
 /// the controller as away.
 const POLL_GRACE: Duration = Duration::from_secs(15);
 
+/// The one deadline for a whole poll, head and body: `wait` plus 15 s.
+pub(crate) const POLL_DEADLINE: Duration = Duration::from_secs(POLL_WAIT_SECS + 15);
+
+// The two definitions agree.
+const _: () = assert!(
+    POLL_DEADLINE.as_secs() == POLL_WAIT_SECS + POLL_GRACE.as_secs(),
+    "the poll deadline is the wait plus the grace"
+);
+
 /// How often the client re-reads its report while a request is parked, to
 /// notice the taint window ending (a change of time, not of state).
 const REPORT_TICK: Duration = Duration::from_millis(250);
@@ -50,6 +63,8 @@ fn query(shared: &Shared, report: Report) -> String {
     q
 }
 
+/// One poll: connect, send, read the head and the whole body, all within
+/// one deadline.
 async fn poll_once(shared: &Shared, query: &str) -> Result<Vec<u8>, UpstreamError> {
     let request = Outgoing {
         method: "GET".to_owned(),
@@ -58,10 +73,15 @@ async fn poll_once(shared: &Shared, query: &str) -> Result<Vec<u8>, UpstreamErro
         host: "localhost".to_owned(),
         body: Vec::new(),
     };
-    let timeout = Duration::from_secs(POLL_WAIT_SECS) + POLL_GRACE;
+    let deadline = shared.timeouts.poll;
     let target = Target::Unix(shared.gate_sock.clone());
-    let answer = exchange(&target, &request, timeout).await?;
-    let (status, body) = read_whole(answer, MAX_ANSWER_BYTES, shared.timeouts.upstream).await?;
+    let whole = async {
+        let answer = exchange(&target, &request, deadline).await?;
+        read_whole(answer, MAX_ANSWER_BYTES, deadline).await
+    };
+    let (status, body) = tokio::time::timeout(deadline, whole)
+        .await
+        .map_err(|_| UpstreamError::Timeout)??;
     if status == 200 {
         Ok(body)
     } else {
@@ -95,6 +115,9 @@ pub(crate) async fn run(shared: Arc<Shared>) {
         let report = shared.state.report(shared.clock.now());
         let q = query(&shared, report);
         rx.mark_unchanged();
+        // Read before anything is sent, so the lease can only be shorter
+        // than 300 s after the controller's answer, never longer.
+        let sent = shared.clock.monotonic();
         let outcome = tokio::select! {
             result = poll_once(&shared, &q) => Some(result),
             () = report_changes(&shared, &mut rx, report) => None,
@@ -103,7 +126,7 @@ pub(crate) async fn run(shared: Arc<Shared>) {
             None => continue,
             Some(Ok(body)) => match Directory::parse(&body) {
                 Ok(directory) => {
-                    shared.state.apply(directory, shared.clock.now());
+                    shared.state.apply(directory, sent);
                     None
                 }
                 Err(err) => Some(err.to_string()),

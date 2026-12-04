@@ -17,23 +17,42 @@
 //! 1. grammar (400), path outside the allow-list (404), path shape (400);
 //! 2. `Host` other than the canonical authority (421), `Origin` other than
 //!    the canonical origin (403);
-//! 3. no directory, or its lease has run out (503);
+//! 3. no directory, or its lease has run out (503 `lease_expired`; this
+//!    also covers the unsigned profile read, so a gate whose lease has run
+//!    out serves nothing from a pod);
 //! 4. method other than `GET`, `HEAD`, `PUT`, `DELETE`, or `DELETE` of a
 //!    root ACL (405);
+//!
+//!    then **the unsigned profile read**: a `GET` or `HEAD` with no
+//!    `Authorization` field at all whose request target, as received, is
+//!    byte for byte `/pods/<64 lowercase hex>/profile/card`. It is
+//!    forwarded when the owner is `provisioned`, `active` or `suspended`
+//!    and fewer than [`MAX_PROFILE_READS`] are in flight (503 otherwise);
+//!    any other owner gets the same 404, field for field and byte for
+//!    byte, as a private or missing card. See "The profile read" below;
 //! 5. `Authorization` missing or not a well-formed event (401 with
-//!    `WWW-Authenticate: Nostr`);
-//! 6. the claimed author is not `active`, and not a `provisioned` owner
-//!    addressing their own pod (403), decided before any signature is
-//!    verified;
+//!    `WWW-Authenticate: Nostr`). Any `Authorization` field, even an empty
+//!    or malformed one, selects this signed processing;
+//! 6. the claimed author is `suspended` (403 `suspended`); otherwise not
+//!    `active`, and not a `provisioned` owner addressing their own pod
+//!    (403), decided before any signature is verified;
 //! 7. signature, event ID, kind, tags, URL (`<canonical origin><path>[?query]`
 //!    exactly as received), method or time (401);
-//! 8. the owner in the path is not `active` and not the requester (404);
+//! 8. the owner in the path is `suspended` (403 `suspended`, whoever signs,
+//!    the owner included); otherwise not `active` and not a `provisioned`
+//!    owner who is the requester (404);
 //! 9. a body larger than `max_pod_body_bytes`, or than the whole body
-//!    budget, by its `Content-Length` (413); the length is reserved from the
-//!    body budget (503 with `Retry-After: 1` if it does not fit now); the
-//!    whole body is read (408 if it stalls or misses the whole-body
-//!    deadline). Then, by the clock read again: the lease is tested once
-//!    more (503, as in decision 3); and for a write, under that same lock,
+//!    budget, by its `Content-Length` (413); a `PUT` to an owner the
+//!    directory marks `over_quota` (507 `insufficient_storage`, decided on
+//!    the head alone, bytes that came with it discarded); the length is
+//!    reserved from the body budget (503 with `Retry-After: 1` if it does
+//!    not fit now); the whole body is read (408 if it stalls or misses the
+//!    whole-body deadline). Then, by the clock read again and under one
+//!    lock: the lease is tested once more (503, as in decision 3); the
+//!    requester's and the owner's state are read again from the directory
+//!    held now (`suspended` or unknown at either end is 403 `suspended`,
+//!    anything decisions 6 and 8 would now refuse is refused as they
+//!    would); a `PUT` to an owner now over quota is 507; and for a write,
 //!    writes paused (503 with `Retry-After`), pod volume low (507),
 //!    otherwise a write permit is taken. A refusal here returns what was
 //!    taken before it, so a request refused with 408, 503 or 507 spends
@@ -52,6 +71,24 @@
 //! and `Range`; the gate sets `Host` itself. The response loses
 //! `Set-Cookie`, every `Access-Control-*` field and every hop-by-hop field;
 //! the gate sets its own framing.
+//!
+//! # The profile read
+//!
+//! The one request served without a signature. Upstream it carries no
+//! `Authorization`, no body and only `Host`, `Accept: text/turtle` (whatever
+//! the caller sent) and `Connection: close`: no conditional or range field.
+//! An upstream 200 whose `Content-Type` is exactly `text/turtle` and whose
+//! body is at most [`PROFILE_MAX_BYTES`](stratum_node_core::PROFILE_MAX_BYTES)
+//! is answered 200 with `Content-Type: text/turtle`, `Content-Length`,
+//! `ETag` and `Last-Modified` (each when upstream sent exactly one),
+//! `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` and
+//! `Cache-Control: no-store`, plus `Connection: close` when the connection
+//! ends; the body for `GET` only. Every other upstream answer is the gate's
+//! own 404; an upstream that cannot be reached or breaks off is 503
+//! `pod_unavailable`; an exchange not finished within [`PROFILE_DEADLINE`]
+//! has its connection closed with no answer. It takes no write permit, no
+//! body budget and no replay entry. A later request on the same connection
+//! is judged on its own.
 //!
 //! `/api/v1/admission/…` goes through the grammar, `Host` and `Origin`, the
 //! rate limit on `redeem` (429 with `Retry-After`) and a 64 KiB body limit,
@@ -163,6 +200,15 @@ pub const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest pause between attempts to reach the controller: 5 seconds.
 pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
+/// Most unsigned profile reads in flight at once: 32. A further one is
+/// refused with 503.
+pub const MAX_PROFILE_READS: usize = 32;
+
+/// Longest an unsigned profile exchange may take, from the gate's decision
+/// to forward it until its answer is written: 10 seconds. Past it the
+/// connection is closed with no answer.
+pub const PROFILE_DEADLINE: Duration = Duration::from_secs(10);
+
 /// The default listen address, `127.0.0.1:7461`.
 pub const DEFAULT_LISTEN: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 7461);
@@ -184,6 +230,10 @@ pub(crate) struct Timeouts {
     pub(crate) body: Duration,
     pub(crate) body_total: Duration,
     pub(crate) upstream: Duration,
+    /// The whole of one directory poll, head and body.
+    pub(crate) poll: Duration,
+    /// The whole of one unsigned profile exchange.
+    pub(crate) profile: Duration,
 }
 
 /// Everything a connection and the directory client share.
@@ -203,6 +253,8 @@ pub(crate) struct Shared {
     pub(crate) timeouts: Timeouts,
     pub(crate) reconnect_max: Duration,
     pub(crate) policy: RequestPolicy,
+    /// Slots for unsigned profile reads in flight.
+    pub(crate) profile_slots: Arc<Semaphore>,
 }
 
 /// Whether the listen address may be non-loopback.
@@ -260,6 +312,8 @@ impl GateOptions {
                 body: REQUEST_BODY_TIMEOUT,
                 body_total: REQUEST_BODY_DEADLINE,
                 upstream: UPSTREAM_TIMEOUT,
+                poll: poller::POLL_DEADLINE,
+                profile: PROFILE_DEADLINE,
             },
             replay_capacity: DEFAULT_REPLAY_CAPACITY,
             body_budget_bytes: DEFAULT_BODY_BUDGET_BYTES,
@@ -323,6 +377,24 @@ impl GateOptions {
     #[must_use]
     pub fn with_upstream_timeout(mut self, timeout: Duration) -> Self {
         self.timeouts.upstream = timeout;
+        self
+    }
+
+    /// Replaces the one deadline for a whole directory poll, connect, send,
+    /// head and body ([`POLL_WAIT_SECS`] plus 15 seconds by default). For
+    /// tests; the binary uses the default.
+    #[must_use]
+    pub fn with_poll_deadline(mut self, deadline: Duration) -> Self {
+        self.timeouts.poll = deadline;
+        self
+    }
+
+    /// Replaces the deadline for an unsigned profile exchange
+    /// ([`PROFILE_DEADLINE`] by default). For tests; the binary uses the
+    /// default.
+    #[must_use]
+    pub fn with_profile_deadline(mut self, deadline: Duration) -> Self {
+        self.timeouts.profile = deadline;
         self
     }
 
@@ -434,6 +506,8 @@ pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
         );
     }
     let started_at = options.clock.now();
+    // The first monotonic reading fixes the system clock's origin.
+    let _ = options.clock.monotonic();
     let boot_id = hex::encode(boot);
     let shared = Arc::new(Shared {
         clock: options.clock,
@@ -450,6 +524,7 @@ pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
         timeouts: options.timeouts,
         reconnect_max: options.reconnect_max,
         policy: RequestPolicy::new(),
+        profile_slots: Arc::new(Semaphore::new(MAX_PROFILE_READS)),
     });
     let poller = tokio::spawn(poller::run(Arc::clone(&shared)));
     let (tx, rx) = oneshot::channel();

@@ -11,8 +11,8 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio::time::Instant;
 
 use crate::http::{
-    is_dropped_response_field, parse_response_head, reason, response_framing, Conn, ConnectionEnd,
-    Framing, HeadError, ResponseHead, MAX_UPSTREAM_HEAD_BYTES,
+    is_dropped_response_field, parse_response_head, reason, response_framing, Chunk, Conn,
+    ConnectionEnd, Framing, HeadError, ResponseHead, MAX_UPSTREAM_HEAD_BYTES,
 };
 use crate::len_u64;
 
@@ -283,39 +283,69 @@ pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Reads a whole response body into memory, up to `limit` bytes; used for
-/// the directory answer.
+/// the directory answer. A longer body is [`UpstreamError::Protocol`].
 pub(crate) async fn read_whole(
-    mut answer: Answer,
+    answer: Answer,
     limit: usize,
     stall: Duration,
 ) -> Result<(u16, Vec<u8>), UpstreamError> {
+    let status = answer.head.status;
+    match read_limited(answer, limit, stall).await? {
+        Some(body) => Ok((status, body)),
+        None => Err(UpstreamError::Protocol),
+    }
+}
+
+/// Reads a whole response body into memory if it is at most `limit`
+/// bytes. `Ok(None)` when it is longer: a stated length over the limit is
+/// refused before anything is read, and a chunked or close-delimited body
+/// is read no further than one piece past it. A body cut short or stalled
+/// is [`UpstreamError::Io`].
+pub(crate) async fn read_limited(
+    mut answer: Answer,
+    limit: usize,
+    stall: Duration,
+) -> Result<Option<Vec<u8>>, UpstreamError> {
     let mut body = Vec::new();
     match answer.framing {
         Framing::Empty => {}
         Framing::Length(n) => {
-            let n = usize::try_from(n).map_err(|_| UpstreamError::Protocol)?;
-            if n > limit {
-                return Err(UpstreamError::Protocol);
-            }
+            let Some(n) = usize::try_from(n).ok().filter(|&n| n <= limit) else {
+                return Ok(None);
+            };
             body = answer
                 .conn
                 .read_body(n, stall)
                 .await
                 .map_err(|_| UpstreamError::Io)?;
         }
-        Framing::Chunked | Framing::Close => {
-            while let Some(data) = next_piece(&mut answer, stall)
-                .await
-                .map_err(|_| UpstreamError::Io)?
-            {
-                body.extend_from_slice(&data);
-                if body.len() > limit {
-                    return Err(UpstreamError::Protocol);
-                }
+        Framing::Chunked => loop {
+            // A chunk may state any size; never read one past the limit.
+            let room = limit - body.len();
+            match answer.conn.read_chunk_up_to(stall, room).await {
+                Ok(Chunk::Data(data)) => body.extend_from_slice(&data),
+                Ok(Chunk::End) => break,
+                Ok(Chunk::TooLarge) => return Ok(None),
+                Err(_) => return Err(UpstreamError::Io),
             }
-        }
+        },
+        Framing::Close => loop {
+            let room = limit - body.len();
+            let data = answer
+                .conn
+                .read_some(room.saturating_add(1).min(64 * 1024), stall)
+                .await
+                .map_err(|_| UpstreamError::Io)?;
+            if data.is_empty() {
+                break;
+            }
+            body.extend_from_slice(&data);
+            if body.len() > limit {
+                return Ok(None);
+            }
+        },
     }
-    Ok((answer.head.status, body))
+    Ok(Some(body))
 }
 
 #[cfg(test)]

@@ -291,6 +291,17 @@ fn check_fields(mut head: RequestHead) -> Result<RequestHead, GrammarError> {
     Ok(head)
 }
 
+/// One step of reading a chunked body.
+#[derive(Debug)]
+pub(crate) enum Chunk {
+    /// A chunk's data.
+    Data(Vec<u8>),
+    /// The last chunk; its trailers have been read and dropped.
+    End,
+    /// A chunk stating a size over the caller's limit; not read.
+    TooLarge,
+}
+
 /// Why reading a head failed.
 #[derive(Debug)]
 pub(crate) enum HeadError {
@@ -421,6 +432,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// Reads the next chunk of a chunked body: `Some(data)` or `None` after
     /// the last chunk and its trailers.
     pub(crate) async fn read_chunk(&mut self, stall: Duration) -> io::Result<Option<Vec<u8>>> {
+        match self.read_chunk_up_to(stall, usize::MAX).await? {
+            Chunk::Data(data) => Ok(Some(data)),
+            Chunk::End => Ok(None),
+            // Nothing is larger than `usize::MAX`.
+            Chunk::TooLarge => Err(io::Error::new(io::ErrorKind::InvalidData, "chunk size")),
+        }
+    }
+
+    /// As [`read_chunk`](Self::read_chunk), but a chunk that states a size
+    /// over `max` is not read: [`Chunk::TooLarge`], and the connection is
+    /// left unusable.
+    pub(crate) async fn read_chunk_up_to(
+        &mut self,
+        stall: Duration,
+        max: usize,
+    ) -> io::Result<Chunk> {
         let line = self.read_line(stall).await?;
         let size_text = line.split(|&b| b == b';').next().unwrap_or_default();
         let size_text = std::str::from_utf8(size_text)
@@ -434,13 +461,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         if size == 0 {
             // Trailers are read and dropped.
             while !self.read_line(stall).await?.is_empty() {}
-            return Ok(None);
+            return Ok(Chunk::End);
+        }
+        if size > max {
+            return Ok(Chunk::TooLarge);
         }
         let data = self.read_body(size, stall).await?;
         if !self.read_line(stall).await?.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk end"));
         }
-        Ok(Some(data))
+        Ok(Chunk::Data(data))
     }
 
     /// Reads exactly `n` body bytes into one allocation of `n` bytes; each
@@ -571,7 +601,8 @@ pub(crate) struct ResponseHead {
 }
 
 impl ResponseHead {
-    fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
+    /// Every value of field `name`, compared ASCII case-insensitively.
+    pub(crate) fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
         self.headers
             .iter()
             .filter(move |(n, _)| n.eq_ignore_ascii_case(name))

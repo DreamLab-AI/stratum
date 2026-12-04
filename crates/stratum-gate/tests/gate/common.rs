@@ -182,6 +182,9 @@ pub(crate) struct Dir {
     pub(crate) rev: u64,
     pub(crate) pod_writes: &'static str,
     pub(crate) members: Vec<(String, &'static str)>,
+    /// Members sent with `"over_quota":true`; every other member is sent
+    /// without the field, which means false.
+    pub(crate) over_quota: Vec<String>,
     pub(crate) max_pod_body_bytes: u64,
     pub(crate) admission_per_minute: u32,
 }
@@ -193,6 +196,7 @@ impl Dir {
             rev: 1,
             pod_writes: "open",
             members,
+            over_quota: Vec::new(),
             max_pod_body_bytes: 1024,
             admission_per_minute: 30,
         }
@@ -202,7 +206,13 @@ impl Dir {
         let members: Vec<String> = self
             .members
             .iter()
-            .map(|(pk, state)| format!(r#"{{"pk":"{pk}","state":"{state}"}}"#))
+            .map(|(pk, state)| {
+                if self.over_quota.contains(pk) {
+                    format!(r#"{{"pk":"{pk}","state":"{state}","over_quota":true}}"#)
+                } else {
+                    format!(r#"{{"pk":"{pk}","state":"{state}"}}"#)
+                }
+            })
             .collect();
         format!(
             r#"{{"epoch":"{}","rev":{},"lease_secs":300,"canonical_origin":"{ORIGIN}","pod_writes":"{}","members":[{}],"limits":{{"max_pod_body_bytes":{},"admission_requests_per_minute":{}}}}}"#,
@@ -230,6 +240,13 @@ struct CtlInner {
     dir: watch::Sender<Dir>,
     queries: Mutex<Vec<HashMap<String, String>>>,
     tenant: Mutex<Vec<TenantRequest>>,
+    /// Raised by [`Controller::stop`]. A poll parked before a stop is
+    /// answered 503, as a real controller's restart would drop it, instead
+    /// of with a directory from after the stop.
+    stops: std::sync::atomic::AtomicU64,
+    /// When set, the next directory answer waits for this notification
+    /// before it is sent (taken by that answer).
+    hold: Mutex<Option<Arc<Notify>>>,
 }
 
 /// A stand-in controller: `gate.sock` with the long-poll rules of the
@@ -253,6 +270,7 @@ fn parse_query(uri: &Uri) -> HashMap<String, String> {
 async fn directory(State(ctl): State<Arc<CtlInner>>, uri: Uri) -> Response {
     let q = parse_query(&uri);
     ctl.queries.lock().expect("lock").push(q.clone());
+    let stops = ctl.stops.load(std::sync::atomic::Ordering::SeqCst);
     let mut rx = ctl.dir.subscribe();
     let wait = q
         .get("wait")
@@ -268,7 +286,14 @@ async fn directory(State(ctl): State<Arc<CtlInner>>, uri: Uri) -> Response {
     if !stale(&rx.borrow_and_update()) {
         let _ = tokio::time::timeout(Duration::from_secs(wait), rx.changed()).await;
     }
+    if ctl.stops.load(std::sync::atomic::Ordering::SeqCst) != stops {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let body = rx.borrow().json();
+    let hold = ctl.hold.lock().expect("lock").take();
+    if let Some(hold) = hold {
+        hold.notified().await;
+    }
     ([("content-type", "application/json")], body).into_response()
 }
 
@@ -307,6 +332,8 @@ impl Controller {
                 dir: watch::Sender::new(dir),
                 queries: Mutex::default(),
                 tenant: Mutex::default(),
+                stops: std::sync::atomic::AtomicU64::new(0),
+                hold: Mutex::default(),
             }),
             run_dir: run_dir.to_owned(),
             tasks: Arc::default(),
@@ -339,6 +366,9 @@ impl Controller {
 
     /// Stops serving and removes both sockets.
     pub(crate) async fn stop(&self) {
+        self.inner
+            .stops
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         for task in self.tasks.lock().expect("lock").drain(..) {
             task.abort();
         }
@@ -351,6 +381,12 @@ impl Controller {
     /// Changes the directory; parked polls are answered at once.
     pub(crate) fn update(&self, change: impl FnOnce(&mut Dir)) {
         self.inner.dir.send_modify(change);
+    }
+
+    /// Makes the next directory answer wait, once its body is decided,
+    /// until `release` is notified.
+    pub(crate) fn hold_next_answer(&self, release: Arc<Notify>) {
+        *self.inner.hold.lock().expect("lock") = Some(release);
     }
 
     pub(crate) fn queries(&self) -> Vec<HashMap<String, String>> {

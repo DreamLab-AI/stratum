@@ -804,3 +804,240 @@ async fn e2_11_forwarded_paths_mean_the_same_to_the_pod_server() {
         "others untouched"
     );
 }
+
+/// The field names of a reply, lower-cased.
+fn field_names(r: &Reply) -> Vec<String> {
+    r.headers
+        .iter()
+        .map(|(n, _)| n.to_ascii_lowercase())
+        .collect()
+}
+
+/// E3a.12, E3a.13, E3a.14 and E3a.15 against the real pod server: the card
+/// and its ACL written as `join` writes them are read unsigned through the
+/// gate with only the permitted fields; a neighbouring private file is
+/// refused; a public `acl:default` on `profile/` does not widen what the
+/// gate forwards; an owner-only ACL, another content type and a deleted
+/// card are each 404, as is a member who never wrote a card.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one profile walked through every state the contract names"
+)]
+async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
+    let fx = Fixture::start().await;
+    let pa = fx.pk_a();
+    let owner = stratum_node_core::DidNostr::from_hex(&pa).expect("key");
+    let card = stratum_node_core::profile_card_path(&owner)
+        .as_str()
+        .to_owned();
+    let acl = format!("{card}.acl");
+    let turtle = "Content-Type: text/turtle\r\n";
+    let card_text = stratum_node_core::profile_card(&owner);
+    let acl_text = stratum_node_core::profile_acl(&owner);
+    let r = fx
+        .call(
+            "PUT",
+            &card,
+            Some(&fx.a),
+            Some(card_text.as_bytes()),
+            turtle,
+        )
+        .await;
+    assert!(is_success(r.status), "card written: {}", r.status);
+    let r = fx
+        .call("PUT", &acl, Some(&fx.a), Some(acl_text.as_bytes()), turtle)
+        .await;
+    assert!(is_success(r.status), "acl written: {}", r.status);
+
+    // Served unsigned, Turtle whatever the caller asks for.
+    let allowed = [
+        "content-type",
+        "content-length",
+        "etag",
+        "last-modified",
+        "x-content-type-options",
+        "content-security-policy",
+        "cache-control",
+        "connection",
+    ];
+    for accept in ["", "Accept: application/ld+json\r\n"] {
+        let r = fx.call("GET", &card, None, None, accept).await;
+        assert_eq!(r.status, 200, "unsigned card ({accept:?})");
+        assert_eq!(r.body, card_text.as_bytes(), "the stored bytes");
+        assert_eq!(r.header("content-type"), Some("text/turtle"), "turtle");
+        assert_eq!(r.header("cache-control"), Some("no-store"), "no-store");
+        assert_eq!(r.header("content-security-policy"), Some("sandbox"), "csp");
+        assert_eq!(
+            r.header("x-content-type-options"),
+            Some("nosniff"),
+            "nosniff"
+        );
+        assert!(r.header("etag").is_some(), "etag kept");
+        for name in field_names(&r) {
+            assert!(allowed.contains(&name.as_str()), "field {name} passed");
+        }
+    }
+    let r = fx.call("HEAD", &card, None, None, "").await;
+    assert_eq!(r.status, 200, "unsigned head");
+    assert!(r.body.is_empty(), "no body");
+    assert_eq!(
+        r.header("content-length"),
+        Some(card_text.len().to_string().as_str()),
+        "length"
+    );
+
+    // A neighbouring private file, with the pod's root ACL private.
+    let secret = format!("/pods/{pa}/profile/secret.txt");
+    let r = fx
+        .call(
+            "PUT",
+            &secret,
+            Some(&fx.a),
+            Some(b"secret"),
+            "Content-Type: text/plain\r\n",
+        )
+        .await;
+    assert!(is_success(r.status), "secret written");
+    let r = fx.call("GET", &secret, None, None, "").await;
+    assert_eq!(r.status, 401, "neighbour refused unsigned");
+
+    // A public acl:default on profile/: the pod server would now serve the
+    // listing and the neighbour unsigned; the gate still refuses both.
+    let container = format!("/pods/{pa}/profile/");
+    let container_acl = format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
+         <#owner> a acl:Authorization ; acl:agent <did:nostr:{pa}> ; acl:accessTo <{container}> ; acl:default <{container}> ; acl:mode acl:Read, acl:Write, acl:Control .\n\
+         <#public> a acl:Authorization ; acl:agentClass foaf:Agent ; acl:accessTo <{container}> ; acl:default <{container}> ; acl:mode acl:Read .\n"
+    );
+    let r = fx
+        .call(
+            "PUT",
+            &format!("/pods/{pa}/profile.acl"),
+            Some(&fx.a),
+            Some(container_acl.as_bytes()),
+            turtle,
+        )
+        .await;
+    assert!(is_success(r.status), "container acl written: {}", r.status);
+    let direct = SocketAddr::from(([127, 0, 0, 1], fx.pod.port));
+    let unsigned_direct =
+        format!("GET {secret} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
+    let r = send(direct, unsigned_direct.as_bytes()).await;
+    assert_eq!(
+        r.status, 200,
+        "the pod server itself now serves the neighbour"
+    );
+    for target in [&container, &secret, &acl, &format!("{card}?x=1")] {
+        let r = fx.call("GET", target, None, None, "").await;
+        assert_eq!(r.status, 401, "{target} refused at the gate");
+    }
+
+    // The card stored with another content type is 404; Turtle again, 200.
+    let r = fx
+        .call(
+            "PUT",
+            &card,
+            Some(&fx.a),
+            Some(card_text.as_bytes()),
+            "Content-Type: text/plain\r\n",
+        )
+        .await;
+    assert!(is_success(r.status), "rewritten as text/plain");
+    assert_eq!(
+        fx.call("GET", &card, None, None, "").await.status,
+        404,
+        "another type"
+    );
+    let r = fx
+        .call(
+            "PUT",
+            &card,
+            Some(&fx.a),
+            Some(card_text.as_bytes()),
+            turtle,
+        )
+        .await;
+    assert!(is_success(r.status), "rewritten as turtle");
+    assert_eq!(
+        fx.call("GET", &card, None, None, "").await.status,
+        200,
+        "turtle again"
+    );
+
+    // The container ACL removed, then the card's ACL made owner-only: 404.
+    let r = fx
+        .call(
+            "DELETE",
+            &format!("/pods/{pa}/profile.acl"),
+            Some(&fx.a),
+            None,
+            "",
+        )
+        .await;
+    assert!(is_success(r.status), "container acl removed: {}", r.status);
+    let owner_only = format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\
+         <#owner> a acl:Authorization ; acl:agent <did:nostr:{pa}> ; acl:accessTo <{card}> ; acl:mode acl:Read, acl:Write, acl:Control .\n"
+    );
+    let r = fx
+        .call(
+            "PUT",
+            &acl,
+            Some(&fx.a),
+            Some(owner_only.as_bytes()),
+            turtle,
+        )
+        .await;
+    assert!(is_success(r.status), "owner-only acl: {}", r.status);
+    let private = fx.call("GET", &card, None, None, "").await;
+    assert_eq!(private.status, 404, "private card");
+
+    // Deleted (with its public ACL back, so the pod server says 404 rather
+    // than 401): still the gate's same 404.
+    let r = fx
+        .call("PUT", &acl, Some(&fx.a), Some(acl_text.as_bytes()), turtle)
+        .await;
+    assert!(is_success(r.status), "public acl again");
+    let r = fx.call("DELETE", &card, Some(&fx.a), None, "").await;
+    assert!(is_success(r.status), "card deleted: {}", r.status);
+    let deleted = fx.call("GET", &card, None, None, "").await;
+    assert_eq!(deleted.status, 404, "deleted card");
+    assert_eq!(
+        (deleted.headers.clone(), deleted.body.clone()),
+        (private.headers.clone(), private.body.clone()),
+        "private and deleted are the same answer"
+    );
+
+    // A member who never wrote a card, and a key that is no member.
+    let r = fx
+        .call(
+            "GET",
+            &format!("/pods/{}/profile/card", fx.pk_b()),
+            None,
+            None,
+            "",
+        )
+        .await;
+    assert_eq!(r.status, 404, "no card");
+    assert_eq!(
+        (r.headers, r.body),
+        (private.headers.clone(), private.body.clone()),
+        "same 404"
+    );
+    let stranger = fx.c.public().to_hex();
+    let r = fx
+        .call(
+            "GET",
+            &format!("/pods/{stranger}/profile/card"),
+            None,
+            None,
+            "",
+        )
+        .await;
+    assert_eq!(
+        (r.headers, r.body),
+        (private.headers, private.body),
+        "stranger: same 404"
+    );
+}

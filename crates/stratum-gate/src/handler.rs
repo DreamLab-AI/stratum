@@ -5,17 +5,20 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use stratum_node_core::{DidNostr, MemberState, PodPath, RequestTarget, UnverifiedRequest};
+use stratum_node_core::{
+    profile_owner, DidNostr, ErrorCode, PodPath, RequestTarget, UnverifiedRequest,
+    PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
+};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use crate::directory::{Directory, WriteRefusal};
+use crate::directory::{Access, Directory, Ends, Standing, WriteRefusal};
 use crate::http::{
     parse_request_head, Conn, ConnectionEnd, HeadError, RequestHead, MAX_HEAD_BYTES,
 };
 use crate::log::{Entry, RouteClass};
 use crate::replay::{ReserveError, REPLAY_RETENTION_SECS};
-use crate::upstream::{exchange, relay, Outgoing, Target, UpstreamError};
+use crate::upstream::{exchange, read_limited, relay, Outgoing, Target, UpstreamError};
 use crate::{len_u64, Shared};
 
 /// Largest request body on an admission route: 64 KiB.
@@ -112,8 +115,52 @@ impl Refusal {
         .with_header("Allow", allow)
     }
 
+    /// 403 `suspended`: decision 6 or 8, or the re-test after the body.
+    fn suspended(message: &'static str, decision: &'static str) -> Self {
+        let code = ErrorCode::SUSPENDED;
+        Self::new(code.status(), code.as_str(), message, decision)
+    }
+
+    /// Decision 6's refusal of a requester who is not admitted.
+    fn not_member() -> Self {
+        Self::new(
+            403,
+            "forbidden",
+            "requester is not an active member",
+            "not_member",
+        )
+    }
+
+    /// A `PUT` to an owner the directory marks over quota.
+    fn over_quota() -> Self {
+        Self::new(
+            507,
+            "insufficient_storage",
+            "the pod is over its storage quota",
+            "over_quota",
+        )
+    }
+
+    /// The pod server could not be reached, or broke off, during an
+    /// unsigned profile read.
+    fn pod_unavailable() -> Self {
+        Self::new(
+            503,
+            "pod_unavailable",
+            "the pod server is unavailable",
+            "profile_upstream_failed",
+        )
+    }
+
     fn write_refusal(refusal: WriteRefusal) -> Self {
         match refusal {
+            WriteRefusal::Suspended => Self::suspended(
+                "the requester or the pod's owner is suspended",
+                "suspended_after_body",
+            ),
+            WriteRefusal::NotMember => Self::not_member(),
+            WriteRefusal::OwnerNotMember => Self::not_found("owner_not_member"),
+            WriteRefusal::OverQuota => Self::over_quota(),
             WriteRefusal::Paused => Self::unavailable("pod writes are paused", "writes_paused")
                 .with_header("Retry-After", PAUSED_RETRY_AFTER_SECS.to_string()),
             WriteRefusal::LowSpace => Self::new(
@@ -384,23 +431,34 @@ async fn pod(
     path: PodPath,
 ) -> Result<ConnectionEnd, Stop> {
     let now = shared.clock.now();
-    // 3. Lease.
-    if !shared.state.lease_current(now) {
+    // 3. Lease, on the monotonic clock. An expired lease serves nothing
+    // from a pod, the unsigned profile read included.
+    if !shared.state.lease_current(shared.clock.monotonic()) {
         return Err(Stop::Refuse(Refusal::lease_expired()));
     }
     // 4. Method.
-    let write = match head.method.as_str() {
-        "GET" | "HEAD" => false,
+    let access = match head.method.as_str() {
+        "GET" | "HEAD" => Access::Read,
         "DELETE" if path.is_root_acl() => {
             return Err(Stop::Refuse(Refusal::method_not_allowed("GET, HEAD, PUT")))
         }
-        "PUT" | "DELETE" => true,
+        "PUT" => Access::Put,
+        "DELETE" => Access::Delete,
         _ => {
             return Err(Stop::Refuse(Refusal::method_not_allowed(
                 "GET, HEAD, PUT, DELETE",
             )))
         }
     };
+    // Between 4 and 5: the unsigned profile read. No `Authorization`
+    // field at all (an empty or malformed one selects signed processing),
+    // and the request target as received, query included, byte for byte
+    // the profile path.
+    if access == Access::Read && head.get("authorization").is_none() {
+        if let Some(owner) = profile_owner(head.target.as_bytes()) {
+            return profile(shared, conn, head, entry, directory, &owner).await;
+        }
+    }
     // 5. A well-formed event.
     let authorization = head
         .get("authorization")
@@ -411,20 +469,19 @@ async fn pod(
             "malformed_event",
         )
     })?;
-    // 6. Membership of the claimed author, before any signature work.
+    // 6. Membership of the claimed author, before any signature work. A
+    // state this gate does not know is refused as in Step 2.
     let owner = path.owner();
     let author = unverified.claimed_author();
-    match directory.state(&author) {
-        Some(MemberState::Active) => {}
-        Some(MemberState::Provisioned) if author == owner => {}
-        _ => {
-            return Err(Stop::Refuse(Refusal::new(
-                403,
-                "forbidden",
-                "requester is not an active member",
-                "not_member",
+    match directory.requester(&author, &owner) {
+        Standing::Admitted => {}
+        Standing::Suspended => {
+            return Err(Stop::Refuse(Refusal::suspended(
+                "requester is suspended",
+                "suspended_requester",
             )))
         }
+        Standing::Unknown | Standing::Refused => return Err(Stop::Refuse(Refusal::not_member())),
     }
     // 7. Signature, event ID, kind, tags, URL, method and time.
     let url = format!("{}{}", directory.origin.origin, head.target);
@@ -433,9 +490,20 @@ async fn pod(
         .map_err(|_| Refusal::unauthorized("signed request is not valid", "bad_signature"))?;
     let signer: DidNostr = checked.signer();
     entry.requester = Some(signer.to_hex());
-    // 8. The owner.
-    if directory.state(&owner) != Some(MemberState::Active) && owner != signer {
-        return Err(Stop::Refuse(Refusal::not_found("owner_not_member")));
+    // 8. The owner: suspended is 403 whoever signs; otherwise active, or
+    // provisioned and the signer; any other owner (an unknown state
+    // included) is 404, as in Step 2.
+    match directory.owner(&owner, &signer) {
+        Standing::Admitted => {}
+        Standing::Suspended => {
+            return Err(Stop::Refuse(Refusal::suspended(
+                "the pod's owner is suspended",
+                "suspended_owner",
+            )))
+        }
+        Standing::Unknown | Standing::Refused => {
+            return Err(Stop::Refuse(Refusal::not_found("owner_not_member")))
+        }
     }
     // 9. The body: its size from Content-Length, before anything is read
     // (over the directory's limit, or over the whole budget so that it
@@ -450,25 +518,29 @@ async fn pod(
     if length > directory.max_pod_body_bytes || length > shared.body_budget.total() {
         return Err(Stop::Refuse(too_large()));
     }
+    // A `PUT` to an owner over quota, on the head alone: nothing is
+    // reserved and no body byte is read; what came with the head is
+    // discarded when the connection closes.
+    if access == Access::Put && directory.over_quota(&owner) {
+        return Err(Stop::Refuse(Refusal::over_quota()));
+    }
     let reservation = shared.body_budget.try_reserve(length).ok_or_else(|| {
         Refusal::unavailable("the gate is holding too many request bodies", "body_budget")
             .with_header("Retry-After", BUDGET_RETRY_AFTER_SECS.to_string())
     })?;
     let body = read_pod_body(shared, conn, length, entry).await?;
-    let now = shared.clock.now();
-    let permit = if write {
-        Some(
-            shared
-                .state
-                .take_permit(now)
-                .map_err(Refusal::write_refusal)?,
-        )
-    } else {
-        if !shared.state.lease_current(now) {
-            return Err(Stop::Refuse(Refusal::lease_expired()));
-        }
-        None
+    // Under the permit lock, against the directory held now: the lease,
+    // both ends' membership, the owner's quota for a `PUT`, and for a write
+    // the pause and free space; then the permit.
+    let ends = Ends {
+        requester: &signer,
+        owner: &owner,
+        access,
     };
+    let permit = shared
+        .state
+        .take_permit(shared.clock.monotonic(), ends)
+        .map_err(Refusal::write_refusal)?;
     // 10. The replay reservation, last, by a clock read immediately before
     // it: an event dated before this gate started, during its first
     // minute, is refused; so is one that has left the signing window while
@@ -617,6 +689,181 @@ async fn admission(
         .await
         .map_err(|err| Refusal::upstream(err, Side::Controller))?;
     Ok(respond(shared, conn, head, entry, answer).await)
+}
+
+/// The unsigned profile read, between decisions 4 and 5. The parser and
+/// decisions 1 to 4 have run; the target is byte for byte the profile path
+/// of `owner` and there is no `Authorization` field.
+async fn profile(
+    shared: &Arc<Shared>,
+    conn: &mut Conn<TcpStream>,
+    head: &RequestHead,
+    entry: &mut Entry,
+    directory: &Directory,
+    owner: &DidNostr,
+) -> Result<ConnectionEnd, Stop> {
+    // The same 404, field for field, as a private or missing card.
+    if !directory.serves_profile(owner) {
+        return Err(Stop::Refuse(Refusal::not_found("profile_owner_not_member")));
+    }
+    let Ok(_slot) = Arc::clone(&shared.profile_slots).try_acquire_owned() else {
+        return Err(Stop::Refuse(Refusal::unavailable(
+            "too many unsigned reads in flight",
+            "profile_busy",
+        )));
+    };
+    let deadline = Instant::now() + shared.timeouts.profile;
+    let fetched = tokio::time::timeout_at(deadline, fetch_profile(shared, head, directory)).await;
+    // The caller writes the one log line for every outcome returned here.
+    let Ok(fetched) = fetched else {
+        entry.decision = "profile_timeout";
+        return Ok(ConnectionEnd::Close);
+    };
+    let card = fetched?;
+    let end = if head.close {
+        ConnectionEnd::Close
+    } else {
+        ConnectionEnd::KeepAlive
+    };
+    let bytes = card.encode(end);
+    let written = tokio::time::timeout_at(
+        deadline,
+        conn.write_all_within(&bytes, shared.timeouts.body),
+    )
+    .await;
+    if matches!(written, Ok(Ok(()))) {
+        entry.decision = "profile";
+        entry.status = Some(200);
+        entry.bytes_out = len_u64(bytes.len());
+        Ok(end)
+    } else {
+        entry.decision = "profile_timeout";
+        Ok(ConnectionEnd::Close)
+    }
+}
+
+/// A profile card the pod server served, as the gate will answer it.
+#[derive(Debug)]
+struct Card {
+    /// The length a `GET` has.
+    length: u64,
+    etag: Option<Vec<u8>>,
+    last_modified: Option<Vec<u8>>,
+    /// Empty for `HEAD`.
+    body: Vec<u8>,
+}
+
+impl Card {
+    /// The whole answer: exactly the seven permitted fields (`ETag` and
+    /// `Last-Modified` when upstream sent them), `Connection: close` when
+    /// the connection ends, and the body (empty for `HEAD`).
+    fn encode(&self, end: ConnectionEnd) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {PROFILE_CONTENT_TYPE}\r\nContent-Length: {}\r\n",
+            self.length
+        )
+        .into_bytes();
+        for (name, value) in [("ETag", &self.etag), ("Last-Modified", &self.last_modified)] {
+            if let Some(value) = value {
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(b": ");
+                out.extend_from_slice(value);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        out.extend_from_slice(
+            b"X-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nCache-Control: no-store\r\n",
+        );
+        if end == ConnectionEnd::Close {
+            out.extend_from_slice(b"Connection: close\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+/// An upstream field that appears more than once where one is expected.
+#[derive(Debug, Clone, Copy)]
+struct Repeated;
+
+/// At most one value of `name` in an upstream head: `Ok(None)` when absent,
+/// [`Repeated`] when there is more than one.
+fn single<'a>(
+    head: &'a crate::http::ResponseHead,
+    name: &'static str,
+) -> Result<Option<&'a [u8]>, Repeated> {
+    let mut values = head.values(name);
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(Repeated);
+    }
+    Ok(first)
+}
+
+/// Sends the fixed profile request upstream and judges the answer: a
+/// [`Card`], the 404 for anything but a small Turtle 200, or 503
+/// `pod_unavailable` when the pod server cannot be reached or breaks off.
+async fn fetch_profile(
+    shared: &Shared,
+    head: &RequestHead,
+    directory: &Directory,
+) -> Result<Card, Stop> {
+    let not_found = || Stop::Refuse(Refusal::not_found("profile_not_served"));
+    // Only the fixed fields: `Host` and `Connection: close` are added by
+    // the request builder. No `Authorization`, no body, no conditional or
+    // range field, and Turtle whatever the caller asked for.
+    let request = Outgoing {
+        method: head.method.clone(),
+        target: head.target.clone(),
+        headers: vec![("Accept", PROFILE_CONTENT_TYPE.to_owned())],
+        host: directory.origin.authority.clone(),
+        body: Vec::new(),
+    };
+    let upstream = Target::Tcp(shared.upstream.clone());
+    let answer = exchange(&upstream, &request, shared.timeouts.upstream)
+        .await
+        .map_err(|_| Stop::Refuse(Refusal::pod_unavailable()))?;
+    if answer.head.status != 200 {
+        return Err(not_found());
+    }
+    let turtle = single(&answer.head, "content-type")
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.eq_ignore_ascii_case(PROFILE_CONTENT_TYPE.as_bytes()));
+    if !turtle {
+        return Err(not_found());
+    }
+    let etag = single(&answer.head, "etag").map_err(|Repeated| not_found())?;
+    let last_modified = single(&answer.head, "last-modified").map_err(|Repeated| not_found())?;
+    let (etag, last_modified) = (etag.map(<[u8]>::to_vec), last_modified.map(<[u8]>::to_vec));
+    let max = len_u64(PROFILE_MAX_BYTES);
+    if head.method == "HEAD" {
+        // No body: the length a GET would have must be stated, and small.
+        let length = single(&answer.head, "content-length")
+            .ok()
+            .flatten()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(crate::http::parse_content_length)
+            .filter(|&n| n <= max)
+            .ok_or_else(not_found)?;
+        return Ok(Card {
+            length,
+            etag,
+            last_modified,
+            body: Vec::new(),
+        });
+    }
+    let body = read_limited(answer, PROFILE_MAX_BYTES, shared.timeouts.upstream)
+        .await
+        .map_err(|_| Stop::Refuse(Refusal::pod_unavailable()))?
+        .ok_or_else(not_found)?;
+    Ok(Card {
+        length: len_u64(body.len()),
+        etag,
+        last_modified,
+        body,
+    })
 }
 
 /// Reads a pod request body under the stall timeout and the whole-body
