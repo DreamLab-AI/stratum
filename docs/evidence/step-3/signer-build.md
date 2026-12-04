@@ -8,7 +8,7 @@ The signer runs as its own process, `stratum-signer serve`. It opens no network 
 
 The in-process version 1 API (`NodeSigner`, `import_encrypted`, the archive streams) is unchanged, so the controller builds and passes as before until it is wired to the socket.
 
-`cargo test -p stratum-signer --no-fail-fast`: 121 tests, 0 failed (61 of them new: 21 socket, 10 keystore v2, 8 keymove, 6 binary, 13 unit and 3 doctests). Clippy, fmt and rustdoc are clean. The workspace results are under [Check outputs](#check-outputs).
+`cargo test -p stratum-signer --no-fail-fast`: 123 tests, 0 failed (63 of them new: 21 socket, 12 keystore v2, 8 keymove, 6 binary, 13 unit and 3 doctests). Clippy, fmt and rustdoc are clean. The workspace results are under [Check outputs](#check-outputs).
 
 ## What was built
 
@@ -62,6 +62,8 @@ Revision rule (the contract says both "idempotent at the same revision" and "ref
 - The same target state at exactly the key's revision answers 200 with the current state, and nothing is written.
 - Anything else at or below is 409 `stale_revision`.
 - A confirmation counts only for the revision it names (`client::confirms`).
+- Disable and destroy fail closed. The key stops signing and its windows close before the write. If the write fails, the answer is 500, the key stays refused in memory, and the revision stays where it was, so the controller's retry at the same revision applies. Only a failed enable is rolled back.
+- A destroy of a pk the signer has not loaded still unlinks any file under that name (a record listed as damaged) before it answers.
 
 ### `signer-app.sock`
 
@@ -180,17 +182,17 @@ Tests are in `crates/stratum-signer/tests/`, and each name starts with its expec
 
 | Expectation | Covered here by | Not covered here (later slice) |
 |---|---|---|
-| E3b.1 | `sockets.rs`: `e3b_1_route_inventory_each_route_is_404_on_the_other_socket`, `e3b_1_unknown_routes_are_404_on_both_sockets`, `e3b_1_refusal_table_each_refused_and_nothing_signed`, `e3b_1_event_shape_and_the_repository_verifier_accepts_it`, `e3b_1_identical_requests_in_one_second_are_distinct_events`. `binary.rs`: `e3b_1_the_signer_process_holds_only_unix_sockets` | The refusal table runs 22 rows: disabled, node and unknown key; no window; window for another lease; window ended; another owner's pod; three ACL forms; `../` twice; `%2e`; query; another origin; origin-prefix trick; another port; outside `/pods/`; fifth and lower-case method; payload on GET, HEAD, DELETE; none on PUT. It also checks three malformed hashes. The no-network test reads the live process's socket inodes against `/proc/<pid>/net/{unix,tcp,tcp6,udp,udp6,raw,raw6}`. The Compose half of E3b.33 is the deploy slice |
+| E3b.1 | `sockets.rs`: `e3b_1_route_inventory_each_route_is_404_on_the_other_socket`, `e3b_1_unknown_routes_are_404_on_both_sockets`, `e3b_1_refusal_table_each_refused_and_nothing_signed`, `e3b_1_event_shape_and_the_repository_verifier_accepts_it`, `e3b_1_identical_requests_in_one_second_are_distinct_events`. `binary.rs`: `e3b_1_the_signer_process_holds_only_unix_sockets`. The refusal table runs 22 rows: disabled, node and unknown key; no window; window for another lease; window ended; another owner's pod; three ACL forms; `../` twice; `%2e`; query; another origin; origin-prefix trick; another port; outside `/pods/`; fifth and lower-case method; payload on GET, HEAD, DELETE; none on PUT. It also checks three malformed hashes. The no-network test reads the live process's socket inodes against `/proc/<pid>/net/{unix,tcp,tcp6,udp,udp6,raw,raw6}`. | The Compose half of E3b.33 (deploy slice) |
 | E3b.1a | `e3b_1a_purpose_separation_holds_for_the_three_node_purposes`, `e3b_1a_node_sign_refuses_content_outside_the_schema` | — |
-| E3b.2 | `sockets.rs`: `e3b_2_disable_is_on_disk_when_answered_and_survives_a_restart`, `e3b_2_a_stale_enable_after_a_newer_disable_is_refused_and_changes_nothing`, `e3b_2_windows_do_not_survive_a_restart_and_reopening_restores_signing`, `e3b_2_disable_closes_every_window_and_a_disabled_key_opens_none`. `keystore_v2.rs`: one test per kill point (partial temporary, complete temporary not renamed, after rename), torn record, misnamed record, wrong mode and unknown name. `binary.rs`: `e3b_2_a_signer_killed_after_answering_a_disable_has_the_key_disabled_on_restart` (SIGKILL) | The controller reopening windows on a new boot identifier |
-| E3b.2a | `e3b_2a_administration_answers_within_1s_while_signing_is_saturated`: 64 threads signing flat out until the app socket answers 503 `busy`, then 5 rounds each of disable and window close, each under 1 s. Also `e3b_2a_each_socket_has_its_own_connection_limit` and `e3b_2a_oversize_and_slow_requests_are_refused` (one byte per 400 ms gets 408 near 5 s) | — |
+| E3b.2 | `sockets.rs`: `e3b_2_disable_is_on_disk_when_answered_and_survives_a_restart`, `e3b_2_a_stale_enable_after_a_newer_disable_is_refused_and_changes_nothing`, `e3b_2_windows_do_not_survive_a_restart_and_reopening_restores_signing`, `e3b_2_disable_closes_every_window_and_a_disabled_key_opens_none`. `keystore_v2.rs`: one test per kill point (partial temporary, complete temporary not renamed, after rename), torn record, misnamed record, wrong mode and unknown name, and `e3b_2_a_disable_whose_write_fails_still_stops_signing_and_its_retry_applies` (keys directory made read-only: the disable answers 500 yet the key stops signing at once; the retry at the same revision applies and survives a restart). `binary.rs`: `e3b_2_a_signer_killed_after_answering_a_disable_has_the_key_disabled_on_restart` (SIGKILL) | The controller reopening windows on a new boot identifier |
+| E3b.2a | `e3b_2a_administration_answers_within_1s_while_signing_is_saturated`: 64 threads signing flat out until the app socket answers 503 `busy`, then 5 rounds each of disable (another key) and window close (the flooded key), and finally a disable of the flooded key itself, each under 1 s. Also `e3b_2a_each_socket_has_its_own_connection_limit` and `e3b_2a_oversize_and_slow_requests_are_refused` (one byte per 400 ms gets 408 near 5 s) | — |
 | E3b.3 | `keymove.rs`: all 8 tests, on a fixture made by `NodeSigner` (version 1). They cover the move, a second run changing nothing, identical copies with and without the marker, different copies, a planted `.node-key.tmp-`, a torn temporary in `keys`, unknown versions in either directory, and nothing to move. `binary.rs`: the one-off run twice | The controller's start refusal (helper `legacy_key_material` provided and tested) |
 | E3b.4 | `e3b_4_export_takes_no_recipients_from_the_caller`, `e3b_4_export_goes_only_to_the_configured_recipients_read_afresh`, `e3b_4_e3b_30_no_answer_on_either_socket_holds_key_material`, `e3b_4_a_restored_keystore_has_every_application_key_disabled_at_the_next_revision`, `node_key_is_unreachable_through_application_key_routes`. `binary.rs`: the one-offs, including a refused classical recipient | Compose mounts and process identity; the backup containing the export; the reconcile before backup; `keys_inconsistent`; `verify-restore` printing; the search of the controller's memory |
 | E3b.30 (key transitions, signer part) | `e3b_4_e3b_30_no_answer_on_either_socket_holds_key_material` (every route's answer and error bodies, searched for each secret as hex, upper-case hex and base64). `binary.rs` `e3b_30_logs_and_answers_of_the_binary_hold_no_key_material` (the binary's stderr) | Audit records (store slice) |
 | E3b.33 (signer, `keymove`) | Process half: `e3b_1_the_signer_process_holds_only_unix_sockets` | The Compose-file test (deploy slice) |
 | E3b.35a (signer) | `GET /v1/keys` answers `boot` and `node`. The restart tests show `boot` changes | `/readyz` (controller slice) |
 
-Other tests: `create_is_idempotent_by_installation_and_validates_its_fields`, `destroy_unlinks_the_record_and_is_idempotent`, `sigterm_stops_the_signer_cleanly`, `help_texts_describe_every_command`, `a_first_start_makes_the_node_key_then_the_marker`, `an_unknown_keystore_version_is_refused`, `two_node_keys_or_none_are_refused`, `files_without_a_marker_are_refused_unless_they_are_one_node_key`. Unit tests cover the origin and installation grammars, the record round trip and line injection, the HTTP grammar and bounds, the export plaintext round trip and the wire shapes.
+Other tests: `create_is_idempotent_by_installation_and_validates_its_fields`, `destroy_unlinks_the_record_and_is_idempotent`, `destroy_unlinks_a_damaged_record_under_its_name`, `sigterm_stops_the_signer_cleanly`, `help_texts_describe_every_command`, `a_first_start_makes_the_node_key_then_the_marker`, `an_unknown_keystore_version_is_refused`, `two_node_keys_or_none_are_refused`, `files_without_a_marker_are_refused_unless_they_are_one_node_key`. Unit tests cover the origin and installation grammars, the record round trip and line injection, the HTTP grammar and bounds, the export plaintext round trip and the wire shapes.
 
 A crash cannot be staged from inside the writing process. So the kill-point tests build the directory exactly as a kill at each write leaves it, and the binary test kills the real process with SIGKILL. A SIGKILL leaves the page cache intact, so that test proves the write and rename happened before the answer, not that the fsyncs reached the disk. The fsync order is in `keys.rs`.
 
@@ -208,6 +210,8 @@ A crash cannot be staged from inside the writing process. So the kill-point test
 | App socket falls through to the admin router | route inventory fails |
 | Restore install keeps the exported state | restore test fails |
 | Read deadline reset per read instead of total | slow-request test fails |
+| A failed disable rolls the key back to enabled | `e3b_2_a_disable_whose_write_fails…` fails |
+| Destroy of a key not loaded skips the unlink | `destroy_unlinks_a_damaged_record_under_its_name` fails |
 | Removing the `/pods/` prefix filter in `check_url` | survives: `PodPath::parse` enforces the same prefix; kept as defence in depth |
 | keymove matching any node key in `keys` as "already" | survives: the byte comparison that follows refuses it with `Conflict`; kept for clarity |
 | Skipping the final directory sync | survives: not observable without power loss (stated above) |
@@ -218,11 +222,12 @@ All with `CARGO_TARGET_DIR` set to a scratch target directory.
 
 - `cargo fmt -p stratum-signer -- --check`: no output, exit 0.
 - `cargo clippy -p stratum-signer --all-targets --locked -- -D warnings`: no warnings, finished.
-- `cargo test -p stratum-signer --no-fail-fast`: lib unit 17, main 0, backup 16, binary 6, keymove 8, keystore 19, keystore_v2 10, secrets 4, signing 10, sockets 21, umask 1, doctests 9: **121 passed, 0 failed**.
+- `cargo test -p stratum-signer --no-fail-fast`: lib unit 17, main 0, backup 16, binary 6, keymove 8, keystore 19, keystore_v2 12, secrets 4, signing 10, sockets 21, umask 1, doctests 9: **123 passed, 0 failed** (final tree, commit after the advisor fixes).
 - `RUSTDOCFLAGS="-D warnings" cargo doc -p stratum-signer --no-deps`: finished, no warnings.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --no-fail-fast` (with `STRATUM_TEST_POD_SERVER` set): see below.
 
-WORKSPACE_RESULTS
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: `Finished`, no warnings, on the final tree.
+- `cargo test --workspace --no-fail-fast` with `STRATUM_TEST_POD_SERVER` set: 80 test binaries, **1206 passed, 0 failed, 1 ignored**. The ignored test is in the controller's acceptance binary, a crate this slice does not touch. This run was at commit `dcc754d`; the later commits change only `stratum-signer`, whose suite was rerun on the final tree above.
 
 ## Contract questions
 
