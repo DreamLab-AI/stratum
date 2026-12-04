@@ -1,0 +1,42 @@
+[package]
+name = "stratum-pod-launch"
+description = "Entrypoint of the Stratum pod container: waits for the control files, then execs the pod server under an environment built from nothing"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lib]
+name = "stratum_pod_launch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stratum-pod-launch"
+path = "src/main.rs"
+
+# Stand-in pod server for the integration tests: prints its arguments and its
+# environment. It is built with the package because Cargo only exposes
+# `CARGO_BIN_EXE_*` for binary targets; the container image copies only
+# `stratum-pod-launch`.
+[[bin]]
+name = "stratum-pod-launch-stand-in"
+path = "src/bin/stand_in.rs"
+test = false
+doc = false
+
+[dependencies]
+clap.workspace = true
+rustix.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

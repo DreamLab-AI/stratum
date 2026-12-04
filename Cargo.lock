@@ -2014,6 +2014,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-pod-launch"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "clap",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "stratum-signer"
 version = "0.1.0-alpha.1"
 dependencies = [
