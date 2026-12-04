@@ -16,6 +16,7 @@ The node has one identity, a secp256k1 key whose public half is the node's `did:
   - `node_did()`, `sign_backup_manifest(json, time)`, `sign_restore_proof(challenge, time)`, `export_encrypted(recipients)`.
 - **`import_encrypted(archive, identity)`** decrypts a backup into memory as a **`StagedKey`**; `StagedKey::node_did()` lets the caller compare it with what it expects, and `StagedKey::install_into(state_dir)` writes it as the keystore.
 - **`verify_backup_manifest(event, did)`** and **`verify_restore_proof(event, did, challenge)`**: key-free checks that an event was signed by the expected node for that purpose.
+- **`ArchiveWriter`** and **`ArchiveReader`**: stream a large backup part, such as the pod data archive, through `age` to and from the same post-quantum recipients, without holding it in memory. The reader counts header stanzas under the same 32-recipient bound before `age` parses them. The format is plain binary `age` v1.
 - **`PqRecipient`** (`age1pq1…`) and **`PqIdentity`** (`AGE-SECRET-KEY-PQ-1…`): parse post-quantum hybrid `age` keys and nothing else.
 - Errors: `KeystoreError`, `KeystoreFormatError`, `SignError`, `VerifyEventError`, `ExportError`, `ImportError`, `ParseRecipientError`, `ParseIdentityError`.
 - Constants: `KEYSTORE_FILE_NAME`, `KEYSTORE_FORMAT_VERSION`, `KEY_SUITE` (`secp256k1-bip340`), `APP_DATA_KIND` (30078), `BACKUP_MANIFEST_DOMAIN`, `RESTORE_PROOF_DOMAIN`, `MIN_CHALLENGE_LEN`, `MAX_CHALLENGE_LEN`, `MAX_BACKUP_RECIPIENTS` (32), `MAX_BACKUP_CIPHERTEXT_LEN`, `PQ_RECIPIENT_PREFIX`, `PQ_IDENTITY_PREFIX`.
@@ -37,4 +38,5 @@ The node has one identity, a secp256k1 key whose public half is the node's `did:
 - It does not decide which constructor to call. The caller chooses by what its store records.
 - It does not make the identity post-quantum. The archive is protected against a future quantum computer; the secp256k1 Schnorr key itself has no post-quantum form.
 - It does not check a restore proof's timestamp. A proof is current only because the caller issues a fresh, single-use challenge.
-- It does not hold tenant keys, application keys or any key other than the node key in Step 1.
+- It does not hold tenant keys, application keys, the pod admin key or any key other than the node key. The pod admin key lives in the controller's control directory and is never backed up.
+- It does not know what a streamed archive holds; the controller builds and checks the pod archive's contents.

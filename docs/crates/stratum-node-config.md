@@ -32,8 +32,14 @@ Diagrams and the register of known limits: [PUB-02](../diagrams/published/02-nod
 | `federation.egress_enabled` | `false` | live |
 | `limits.max_body_bytes` | 262144 | restart |
 | `limits.max_outstanding_challenges` | 16 | live |
+| `membership.max_tenants` | 8 (1 to 10,000) | live |
+| `membership.invitations_enabled` | `true` | live |
+| `membership.invitation_ttl_secs` | 604800 (60 to 2592000) | live |
+| `limits.max_pod_body_bytes` | 16777216 (up to 1 GiB) | live |
+| `limits.admission_requests_per_minute` | 30 (1 to 6000) | live |
+| `limits.min_pod_free_bytes` | 1073741824 (0 turns the check off) | live |
 
-In the first release, `storage.state_dir` has no effect: the node's `--state-dir` argument is authoritative, because the state directory has to be known before the store holding the configuration can be opened. `node.canonical_origin`, `secrets.pod_admin_key_ref` and `federation.egress_enabled` are validated but nothing in the first release acts on them.
+The six membership and pod settings were added in Step 2 without a new schema version; because the public-configuration hash covers every field with its default filled in, every node's hash changes when it is upgraded. `storage.state_dir` has no effect: the node's `--state-dir` argument is authoritative, because the state directory has to be known before the store holding the configuration can be opened. `node.canonical_origin` is what a node with pods signs tenant URLs over and hands to the gate and the pod server. `secrets.pod_admin_key_ref` is validated and not read: the node generates the pod admin key itself. `federation.egress_enabled` is validated but nothing acts on it yet.
 
 ## Invariants it holds
 

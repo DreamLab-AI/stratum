@@ -12,6 +12,9 @@
     "crates/stratum-store/src",
     "crates/stratum-signer/src",
     "crates/stratum-controller/src",
+    "crates/stratum-gate/src",
+    "crates/stratum-pod-launch/src",
+    "crates/stratum-e2e/src",
     "deploy"
   ]
 }

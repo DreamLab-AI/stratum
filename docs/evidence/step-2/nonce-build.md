@@ -113,8 +113,8 @@ backup manifests, not to HTTP requests.
 
 ## Gate results
 
-All gates ran with `CARGO_TARGET_DIR=/home/devuser/workspace/.tmp/target-e2e`
-and `STRATUM_TEST_POD_SERVER=/home/devuser/workspace/solid-pod-rs/target/debug/solid-pod-rs-server`.
+All gates ran with `CARGO_TARGET_DIR=<a target directory outside the checkout>`
+and `STRATUM_TEST_POD_SERVER=<the pod server binary>`.
 The toolchain was cargo 1.99.1.
 
 | Gate | Result |

@@ -1,10 +1,12 @@
 # stratum-node-cli
 
-Published on crates.io. Installs the `stratum` binary. Diagrams: [PUB-03 The stratum operator client](../diagrams/published/03-node-cli.md).
+Published on crates.io. Installs the `stratum` binary. Diagrams: [PUB-03 The stratum operator client](../diagrams/published/03-node-cli.md) · [Step 2 end to end](../diagrams/flows/03-step2-system.md).
 
 ## What it is for
 
 `stratum` is the operator's client for a Stratum node's administrative API. It runs on the machine the operator administers the node from, holds the operator's own Nostr key, and talks to the node over plain HTTP on the loopback interface. It never holds the node key and never reads the node's state volume, with one exception: `stratum setup` reads the bootstrap token file the operator points it at.
+
+The same binary is the tenant's client. A tenant uses it with their own key to join a node and to read, write and export their own pod through the node's gate.
 
 It depends only on the two other published crates, `stratum-node-core` (identities, signed requests, claim bodies) and `stratum-node-config` (the configuration schema and preview engine), so it installs with `cargo install stratum-node-cli` on any Unix machine. Commands that act on a node's state directory directly (`restore`, `verify-restore`, `audit verify`) belong to `stratumd`, not to this crate.
 
@@ -14,6 +16,8 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 |---|---|---|---|
 | `--url <URL>` | `STRATUM_URL` | `http://127.0.0.1:7460` | The node API. The host must be a canonical IPv4 address in `127.0.0.0/8`, `[::1]` or `localhost`. `localhost` is dialled as `127.0.0.1` with no name lookup. For `sign-challenge` it is the claim URL. |
 | `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The operator key: one `nsec1…` line in a regular file owned by the current user with no group or other access. |
+| `--origin <ORIGIN>` | `STRATUM_ORIGIN` | none | Tenant commands only. The node's canonical origin: `https://` or `http://`, a lowercase host, no default port, no path. Every request names its authority in `Host` and is signed over `<origin><path>`. |
+| `--connect <HOST:PORT>` | `STRATUM_CONNECT` | none | Tenant commands only. The gate's loopback address, a host in `127.0.0.0/8`, `[::1]` or `localhost` with a port; requests go there over plain HTTP. Required for an `https://` origin, which is otherwise refused because the remote transport arrives with the public origin. |
 | `--json` | | off | Results as one JSON value on standard output; run-time errors as one JSON object on standard error. Command-line usage errors stay plain text. |
 
 ## Commands
@@ -30,7 +34,13 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `setup --token-file FILE [--set …] [--expect-node DID] [--show-text] [--resume-file FILE] [-y]` | Claims an unconfigured node for this key and commits the initial configuration (the seed configuration when no `--set` is given). | yes | yes |
 | `sign-challenge --claim-body-file FILE --expect-node DID` | Signs a claim body offline and prints the `Authorization` header value. | yes | no |
 | `audit checkpoint` | Prints the audit checkpoint `<seq>:<hex>` and the node DID. | yes | yes |
-| `backup [--operation-id ID] [--expect-node DID]` | Asks the node for a backup and verifies the signed manifest before printing anything. | yes | yes |
+| `backup [--operation-id ID] [--expect-node DID]` | Asks the node for a backup and verifies the signed manifest before printing anything. Waits up to 15 minutes, since a node with pods may first wait for its gate to drain. | yes | yes |
+| `invite create <did> [--expires-in D] [--connect H:P] [--operation-id ID] [--expect-node DID]` | Issues an invitation for one `did:nostr` and prints the `stratum join` line the invitee runs. | yes | yes |
+| `invite list`, `invite revoke <invitation> [--operation-id ID]` | Lists invitations with their state; revokes one that is still `issued`. | yes | yes |
+| `member list`, `member repair <did>`, `member cancel <did>` | Lists members, capacity and last provisioning errors; runs provisioning again; cancels a `reserved` member. Repair and cancel ask first. | yes | yes |
+| `join --invitation ID --node DID --origin … [--connect …] [--wait-secs N] [-y]` | Tenant. Checks the admission notice, redeems the invitation, waits for the pod, writes, reads and deletes a probe, then confirms. | tenant key | gate |
+| `pod ls`, `pod get`, `pod put`, `pod rm`, `pod acl get`, `pod acl put` | Tenant. Reads and writes resources and ACLs through the gate; `rm` never deletes the root ACL. | tenant key | gate |
+| `export -o ARCHIVE [--force]` | Tenant. Walks the caller's own pod into a `.tar.zst` archive with a manifest file beside it. | tenant key | gate |
 
 `--set` values are typed by the schema: `true`/`false`, decimal integers, strings as written, and lists either comma-separated or by repeating the path (`path=` is the empty list).
 
@@ -45,17 +55,23 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 4 | `status`: degraded |
 | 5 | The node's response does not follow the API contract |
 | 6 | Previewed but not applied: no confirmation |
-| 7 | A local check refused the node's answer (claim body, backup manifest) |
+| 7 | A local check refused the node's answer (claim body, backup manifest, admission notice, probe) |
+| 8 | `join`: the pod was not provisioned within `--wait-secs` |
+| 9 | `export`: the archive was written, but an entry changed, vanished or was skipped during the walk |
 | 10–20 | One per server error code: `bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `payload_too_large`, `unsupported_media_type`, `invalid` (also an invalid preview), `too_many_challenges`, `backup_refused`, `internal` |
-| 21 | A server error code the client does not know. A request the node timed out (`request_timeout`) currently ends here. |
+| 21 | A server error code the client does not know |
+| 22–33 | `request_timeout`, `capacity_exhausted`, `invitation_refused`, `invitations_disabled`, `gate_unavailable`, `too_many_requests`, `misdirected_request`, `method_not_allowed`, `insufficient_storage`, `precondition_failed`, `bad_gateway`, `gateway_timeout` |
 | 64 | Invalid command line, or a command that needs `--key-file` without one |
 
 ## What it guarantees
 
 - **Nothing is signed before setup's checks pass.** Setup confirms the node is unconfigured at revision 0, derives the initial configuration itself from its own copy of the schema, and refuses unless the node's preview matches byte for byte. The claim body must name this key, the node reported by `/readyz`, the challenge it answered, revision 0, and the SHA-256 of exactly the text shown. The client and `stratumd` must therefore be built on the same `stratum-node-config` version.
 - **A lost claim response is recoverable.** The signed claim and the token are saved to a `0600` resume file before sending. A rerun resends the identical bytes; the file is deleted after success or any 4xx and kept after a transport failure or 5xx.
-- **Backup facts come from the signed manifest.** The manifest must be a valid NIP-78 event authored by the node, name the node, list exactly the three backup files, and carry the same audit checkpoint the response reports. Only the directory path is the node's unsigned statement.
+- **Backup facts come from the signed manifest.** The manifest must be a valid NIP-78 event authored by the node, name the node, list exactly the three backup files (four, with the pod archive last, for a format 2 backup of a node with pods), and carry the same audit checkpoint the response reports. Only the directory path is the node's unsigned statement.
 - **Requests go only where they were signed for.** No proxies, no redirects, no compression, no name lookups. Each request body is serialised once, and those bytes are signed and sent.
+- **A tenant signs nothing for a node it did not mean to join.** `join` checks that the notice names the node the invitation names and the canonical origin, and that its text is exactly the notice this client was built with, before it asks for confirmation. Every pod URL the node reports must be `<origin>/pods/<caller's key>/`.
+- **A signed tenant request does not leave the machine.** The connect address must be a loopback literal.
+- **`export` follows only what it should.** A listed child is followed only if it resolves onto the canonical origin, obeys the gate's path rules and lies under the container it was listed in; redirects are never followed; the walk stops at 100,000 entries or 64 GiB.
 - **Secrets stay off the terminal.** The operator key is never sent, printed or logged. The bootstrap token, once read, is replaced by `<redacted>` in all output in hex and base64 forms, including text a node echoes back. Text from the node has control characters escaped.
 - **Secret files are opened safely.** Key, resume, token and claim-body files are opened once without following symbolic links or blocking on a FIFO, and checked on the open descriptor. The key and resume files must belong to the current user (unless running as root) and allow no group or other access.
 
@@ -65,4 +81,5 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 - **Offline signing cannot check the configuration.** `sign-challenge` checks claimant, node and expiry, but signs the configuration hash and base revision as the file states them. Use `setup` when the node is reachable.
 - **It does not check backup files.** It verifies the manifest, not the files in the backup directory; `stratumd restore` checks those.
 - **It does not restore, verify a restore or verify the audit chain.** Those are `stratumd` commands that work on the state directory.
-- **It does not talk to anything but loopback**, and it does not run on non-Unix systems.
+- **It does not talk to anything but loopback**, and it does not run on non-Unix systems. There is no TLS transport until the public origin step.
+- **An export is not a snapshot.** Entries that change or vanish during the walk are reported, not prevented.
