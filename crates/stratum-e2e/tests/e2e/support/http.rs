@@ -2,7 +2,7 @@
 //!
 //! Requests are written byte for byte, so the gate's grammar refusals can be
 //! exercised, and signed with `stratum-node-core` so the scenarios can sign
-//! many distinct requests a second (the client waits for a fresh second).
+//! many requests at a chosen second, with or without a nonce.
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};

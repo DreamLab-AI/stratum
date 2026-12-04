@@ -74,11 +74,11 @@ listens only on IPv6 must be addressed as `[::1]`.
 
 Each is signed with the tenant's key over the canonical URL, with a fresh
 event every time (the one exception is the single `join` resend below). An
-event is identified by its content to the second, so before its first
-signature every command waits for the clock to start a new second, and it
-never signs the same request twice in one second: a command run straight
-after another never repeats its event, which the node would refuse as a
-replay. A signing command therefore takes up to a second longer.
+event is identified by its content to the second, so every signed request
+carries a `nonce` tag of 16 random bytes: two identical requests signed in
+the same second, by one command or by two run back to back, are still
+distinct events, and the node does not refuse the second as a replay.
+Nothing waits for the clock.
 
 | Command | What it does |
 |---|---|

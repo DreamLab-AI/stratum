@@ -157,6 +157,12 @@ impl NostrSecretKey {
     /// body. Content is empty. The result passes [`verify_request`] for the
     /// same request within the clock-skew window around `created_at`.
     ///
+    /// The event ID covers `created_at` in whole seconds and these tags, not
+    /// the signature, so two identical requests signed in the same second
+    /// are the same event, and a server that keeps event IDs against replay
+    /// refuses the second. A client that may repeat a request within a second
+    /// should use [`sign_request_with_nonce`](Self::sign_request_with_nonce).
+    ///
     /// [`verify_request`]: crate::verify_request
     ///
     /// # Examples
@@ -185,11 +191,81 @@ impl NostrSecretKey {
         created_at: UnixTime,
         aux_rand: &[u8; 32],
     ) -> Result<String, SignError> {
+        self.sign_request_tagged(request, created_at, None, aux_rand)
+    }
+
+    /// As [`sign_request`](Self::sign_request), with one more tag,
+    /// `["nonce", <32 lowercase hex digits of nonce>]`, after the others
+    /// (after `payload` when there is a body, otherwise after `method`).
+    ///
+    /// A request event's ID covers the whole-second `created_at`, the URL,
+    /// the method and the body digest, but not the signature. Without a
+    /// nonce, two identical requests signed in one second are one event,
+    /// and a server that keeps event IDs for replay protection refuses the
+    /// second. A distinct nonce makes each signing a distinct event, so a
+    /// client need not wait for the clock to move on.
+    ///
+    /// `nonce` should be 16 fresh bytes from the operating system's random
+    /// source for every request; this crate never reads a random source
+    /// itself, so it is a parameter. It is not secret: it travels in the
+    /// clear inside the header and only has to differ between requests.
+    /// [`verify_request`] and [`verify_request_without_body`] ignore tags
+    /// outside the profile, so they accept the result exactly as they accept
+    /// one from [`sign_request`](Self::sign_request).
+    ///
+    /// [`verify_request`]: crate::verify_request
+    /// [`verify_request_without_body`]: crate::verify_request_without_body
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::{verify_request, ExpectedRequest, NostrSecretKey, RequestPolicy, UnixTime};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let key = NostrSecretKey::from_hex(&"04".repeat(32))?;
+    /// let request = ExpectedRequest::new("GET", "http://127.0.0.1:7070/api/v1/status", None);
+    /// let now = UnixTime::from_secs(1_700_000_000);
+    /// // In real use each nonce comes from the OS random source.
+    /// let first = key.sign_request_with_nonce(&request, now, &[1; 16], &[0; 32])?;
+    /// let second = key.sign_request_with_nonce(&request, now, &[2; 16], &[0; 32])?;
+    /// let policy = RequestPolicy::new();
+    /// let first = verify_request(&first, &request, now, &policy)?;
+    /// let second = verify_request(&second, &request, now, &policy)?;
+    /// assert_ne!(first.event_id(), second.event_id(), "same second, two events");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As for [`sign_request`](Self::sign_request).
+    pub fn sign_request_with_nonce(
+        &self,
+        request: &ExpectedRequest<'_>,
+        created_at: UnixTime,
+        nonce: &[u8; 16],
+        aux_rand: &[u8; 32],
+    ) -> Result<String, SignError> {
+        self.sign_request_tagged(request, created_at, Some(nonce), aux_rand)
+    }
+
+    /// The body of [`sign_request`](Self::sign_request) and
+    /// [`sign_request_with_nonce`](Self::sign_request_with_nonce).
+    fn sign_request_tagged(
+        &self,
+        request: &ExpectedRequest<'_>,
+        created_at: UnixTime,
+        nonce: Option<&[u8; 16]>,
+        aux_rand: &[u8; 32],
+    ) -> Result<String, SignError> {
         let mut event = UnsignedEvent::new(HTTP_AUTH_KIND, created_at)
             .with_tag(["u", request.url])
             .with_tag(["method", request.method]);
         if let Some(body) = request.body {
             event = event.with_tag(["payload".to_owned(), Sha256Digest::of(body).to_hex()]);
+        }
+        if let Some(nonce) = nonce {
+            event = event.with_tag(["nonce".to_owned(), hex::encode(nonce)]);
         }
         let signed = self.sign_event(&event, aux_rand)?;
         let token = base64::engine::general_purpose::STANDARD.encode(signed.to_json());
@@ -252,4 +328,110 @@ pub enum SignError {
     /// dependency version, not at the input; retrying does not help.
     #[error("signing backend did not take the auxiliary randomness as one 32-byte draw")]
     AuxRandNotUsed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::{RequestPolicy, RequestTarget};
+    use crate::{verify_request, verify_request_without_body};
+
+    const URL: &str = "http://127.0.0.1:7070/api/v1/config/apply";
+    const AT: UnixTime = UnixTime::from_secs(1_700_000_000);
+
+    fn key() -> NostrSecretKey {
+        NostrSecretKey::from_hex(&"05".repeat(32)).expect("key")
+    }
+
+    /// The verified event inside an `Authorization` value.
+    fn event(header: &str) -> SignedEvent {
+        let token = header.strip_prefix("Nostr ").expect("scheme");
+        let json = base64::engine::general_purpose::STANDARD
+            .decode(token)
+            .expect("base64");
+        SignedEvent::from_json(&json).expect("valid event")
+    }
+
+    #[test]
+    fn different_nonces_in_one_second_are_different_events() {
+        let request = ExpectedRequest::new("POST", URL, Some(b"{}"));
+        let a = key()
+            .sign_request_with_nonce(&request, AT, &[1; 16], &[0; 32])
+            .expect("signs");
+        let b = key()
+            .sign_request_with_nonce(&request, AT, &[2; 16], &[0; 32])
+            .expect("signs");
+        assert_ne!(event(&a).id(), event(&b).id());
+    }
+
+    #[test]
+    fn the_same_nonce_is_the_same_event_whatever_the_aux_rand() {
+        let request = ExpectedRequest::new("POST", URL, Some(b"{}"));
+        let a = key()
+            .sign_request_with_nonce(&request, AT, &[7; 16], &[0; 32])
+            .expect("signs");
+        let b = key()
+            .sign_request_with_nonce(&request, AT, &[7; 16], &[9; 32])
+            .expect("signs");
+        assert_ne!(a, b, "the signatures differ");
+        assert_eq!(event(&a).id(), event(&b).id());
+    }
+
+    #[test]
+    fn a_nonce_signed_request_verifies_with_and_without_the_body() {
+        let policy = RequestPolicy::new();
+        for (method, body) in [("PUT", Some(&b"hello"[..])), ("GET", None)] {
+            let request = ExpectedRequest::new(method, URL, body);
+            let header = key()
+                .sign_request_with_nonce(&request, AT, &[3; 16], &[0; 32])
+                .expect("signs");
+            let full = verify_request(&header, &request, AT, &policy).expect("verifies");
+            assert_eq!(full.signer(), key().public());
+            let unchecked =
+                verify_request_without_body(&header, &RequestTarget::new(method, URL), AT, &policy)
+                    .expect("verifies without body");
+            assert_eq!(unchecked.event_id(), full.event_id());
+        }
+    }
+
+    #[test]
+    fn the_nonce_tag_comes_last() {
+        let nonce = [0xab; 16];
+        let post = key()
+            .sign_request_with_nonce(
+                &ExpectedRequest::new("POST", URL, Some(b"{}")),
+                AT,
+                &nonce,
+                &[0; 32],
+            )
+            .expect("signs");
+        let tags = event(&post).tags().to_vec();
+        assert_eq!(tags.len(), 4, "{tags:?}");
+        assert_eq!(tags[0], ["u", URL]);
+        assert_eq!(tags[1], ["method", "POST"]);
+        assert_eq!(tags[2][0], "payload");
+        assert_eq!(tags[3], ["nonce", "ab".repeat(16).as_str()]);
+
+        let get = key()
+            .sign_request_with_nonce(
+                &ExpectedRequest::new("GET", URL, None),
+                AT,
+                &nonce,
+                &[0; 32],
+            )
+            .expect("signs");
+        let tags = event(&get).tags().to_vec();
+        assert_eq!(tags.len(), 3, "{tags:?}");
+        assert_eq!(tags[2], ["nonce", "ab".repeat(16).as_str()]);
+    }
+
+    #[test]
+    fn sign_request_carries_no_nonce() {
+        let header = key()
+            .sign_request(&ExpectedRequest::new("GET", URL, None), AT, &[0; 32])
+            .expect("signs");
+        let tags = event(&header).tags().to_vec();
+        assert_eq!(tags.len(), 2, "{tags:?}");
+        assert!(tags.iter().all(|tag| tag[0] != "nonce"));
+    }
 }

@@ -19,7 +19,9 @@
 //! - **Signed requests.** [`verify_request`] checks an `Authorization: Nostr`
 //!   header against the request the server received, under a profile
 //!   stricter than NIP-98, and returns a [`VerifiedRequest`].
-//!   [`NostrSecretKey::sign_request`] produces such headers.
+//!   [`NostrSecretKey::sign_request`] produces such headers, and
+//!   [`NostrSecretKey::sign_request_with_nonce`] adds a random `nonce` tag
+//!   so identical requests signed in one second are distinct events.
 //!   [`verify_request_without_body`] checks everything but the body digest,
 //!   for a proxy that never sees the body, and returns a
 //!   [`BodyUncheckedRequest`]. [`UnverifiedRequest`] parses a header once so
@@ -103,7 +105,9 @@ pub use request::{
 pub use secret::{NostrSecretKey, ParseKeyError, SignError};
 
 /// The version of the signed-request profile [`verify_request`] enforces and
-/// [`NostrSecretKey::sign_request`] produces.
+/// [`NostrSecretKey::sign_request`] and
+/// [`NostrSecretKey::sign_request_with_nonce`] produce. The `nonce` tag is
+/// outside the profile, which ignores tags it does not name.
 pub const REQUEST_PROFILE_VERSION: u32 = 1;
 
 /// Compiles and runs the README example as a doctest.

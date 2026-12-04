@@ -344,8 +344,8 @@ impl GateClient {
         self.target.origin().url(path)
     }
 
-    /// Signs `request` with `key`, with fresh randomness and the current
-    /// time, and returns the `Authorization` value. The value is registered
+    /// Signs `request` with `key`, with a fresh nonce, fresh randomness and
+    /// the current time, and returns the `Authorization` value. The value is registered
     /// for redaction, so it never reaches the terminal.
     pub(crate) fn sign(
         &self,

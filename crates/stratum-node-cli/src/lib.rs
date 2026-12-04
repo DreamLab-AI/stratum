@@ -27,8 +27,9 @@
 //!   `sign-challenge`, `audit checkpoint`, `backup`, `invite`
 //!   (`create`, `list`, `revoke`) and `member` (`list`, `repair`, `cancel`).
 //!   Every authenticated request is signed with
-//!   [`NostrSecretKey::sign_request`](stratum_node_core::NostrSecretKey::sign_request)
-//!   over the exact URL, method and body bytes sent.
+//!   [`NostrSecretKey::sign_request_with_nonce`](stratum_node_core::NostrSecretKey::sign_request_with_nonce)
+//!   over the exact URL, method and body bytes sent, with a fresh random
+//!   nonce so no two signings are the same event.
 //! - **Tenant commands.** `join`, `pod` (`ls`, `get`, `put`, `rm`, `acl get`,
 //!   `acl put`) and `export` take a [`GateTarget`]: the node's
 //!   [`CanonicalOrigin`], which every request is signed for and named in

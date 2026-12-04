@@ -111,8 +111,9 @@ pub struct SetupOptions {
 /// the process exit code on success (see [`exit`](crate::exit)); failures
 /// are returned as [`CliError`], whose
 /// [`exit_code`](CliError::exit_code) gives theirs. Every authenticated
-/// request is signed with [`NostrSecretKey::sign_request`] over the exact
-/// URL, method and body bytes sent, with fresh auxiliary randomness.
+/// request is signed with [`NostrSecretKey::sign_request_with_nonce`] over
+/// the exact URL, method and body bytes sent, with a fresh random nonce and
+/// fresh auxiliary randomness.
 ///
 /// # Examples
 ///

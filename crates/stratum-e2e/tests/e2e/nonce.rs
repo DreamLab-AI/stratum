@@ -3,11 +3,12 @@
 //!
 //! Two identical requests signed in the same second are one event, because
 //! the event ID covers the whole-second time, the URL, the method and the
-//! payload, not the signature. The client therefore waits for a fresh
-//! second before it signs. A random `nonce` tag would make each event
-//! distinct. This test pins one `created_at` for every request, so "the
-//! same second" is certain, and sends each request twice: identical (the
-//! control) and differing only in the nonce.
+//! payload, not the signature. A random `nonce` tag makes each event
+//! distinct, and on the strength of this experiment the client now adds one
+//! to every signed request instead of waiting for a fresh second. This test
+//! pins one `created_at` for every request, so "the same second" is
+//! certain, and sends each request twice: identical (the control) and
+//! differing only in the nonce.
 
 use std::net::SocketAddr;
 
