@@ -23,7 +23,7 @@
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** The current release is `0.1.0-alpha.2` and runs on loopback only. It carries the first build step, accepted on its target host, and the second, members and pods, which passes its tests but has not yet had its acceptance run. Everything after that is design. Sections below that describe what Stratum *does* beyond that step describe what the design commits to building, and interfaces may change.
+> **Stratum is a pre-release.** The current release is `0.1.0-alpha.2` and runs on loopback only. It carries the first two build steps, the node and then members and pods, both run end to end on their target host. Everything after that is design. Sections below that describe what Stratum *does* beyond that step describe what the design commits to building, and interfaces may change.
 
 ## What works today
 
@@ -39,9 +39,9 @@ The first build step: a node you can start, claim, configure, back up and restor
 
 Not here yet: workers, federation, TLS or any remote access. See the [roadmap](#roadmap).
 
-### Released, awaiting its acceptance run
+### Members and pods
 
-The second build step: members and their pods. It is in the release and passes its tests, including a suite that runs the real node, gate, pod server and client together. Its acceptance run on the target host is still to come, and the quick start below covers the first step only.
+The second build step: members and their pods. It is in the release, and the quick start below ends with a tenant in their own pod.
 
 | | |
 |---|---|
@@ -61,7 +61,7 @@ What it must do is in the [Step 2 contract](docs/expectations/step-2.md), with t
 
 ## Quick start
 
-One container on one machine, driven entirely from a terminal, so it works over SSH on a headless host. You need Docker with Compose (rootless Docker under a dedicated user is a good fit) and `git`. Nothing here opens a port to the network: the node answers on the host's loopback address only.
+Three small containers on one machine (the node, the gate in front of tenants' pods, and the pod server), driven entirely from a terminal, so it works over SSH on a headless host. You need Docker with Compose (rootless Docker under a dedicated user is a good fit) and `git`. Nothing here opens a port to the network: the node and the gate answer on the host's loopback address only, and the pod server is not reachable from the host at all.
 
 **1. Start the node.** The first build takes a few minutes.
 
@@ -124,6 +124,34 @@ stratum backup
 ```
 
 `config apply` shows the change and asks before applying. Move `backup-identity.txt` off this machine: it is what decrypts the node key in every backup.
+
+**6. Name the node and admit a tenant.** Pods are addressed under one canonical name, fixed when the first member joins. Until a public origin exists (a later step) the name is only a label that clients send while connecting to loopback, so choose the name you intend to serve from. Set it, then restart the node so the pod server starts:
+
+```sh
+stratum config apply --set "node.canonical_origin=https://stratum.example"
+docker compose -f deploy/compose.yml restart node
+stratum status
+```
+
+A tenant is any Nostr key you invite. Here it is a second key on the same machine:
+
+```sh
+stratum key generate --out ~/.config/stratum/tenant.nsec
+TENANT=$(stratum --key-file ~/.config/stratum/tenant.nsec key show | grep -o 'did:nostr:[0-9a-f]\{64\}')
+stratum invite create "$TENANT"          # prints the invitation
+```
+
+The tenant joins through the gate, reads the node's admission notice, and gets a pod only they can read and write:
+
+```sh
+export STRATUM_ORIGIN=https://stratum.example STRATUM_CONNECT=127.0.0.1:7461
+stratum --key-file ~/.config/stratum/tenant.nsec join --invitation <invitation> --node "$NODE"
+stratum --key-file ~/.config/stratum/tenant.nsec pod put notes/hello.txt ./hello.txt
+stratum --key-file ~/.config/stratum/tenant.nsec pod ls
+stratum --key-file ~/.config/stratum/tenant.nsec export -o my-pod.tar
+```
+
+`stratum member list` shows who is admitted. From now on `stratum backup` also archives every pod.
 
 **From here.** `stratum config show`, `stratum config preview --set path=value` and `stratum config apply --set path=value` change the configuration; `stratum audit checkpoint` shows the head of the audit log. [deploy/README.md](deploy/README.md) covers restore, and the client's [README](crates/stratum-node-cli/README.md) lists every command.
 
@@ -266,7 +294,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 
 - [x] **Step 0 · Preflight.** Storage, ports and a rootless Docker daemon on the target host. The canonical name is chosen; serving it publicly is its own item below.
 - [x] **Step 1 · Fresh install.** Boot an unconfigured, supply-chain-pinned Compose project and configure it only through the setup interface and CLI. Minimal backup and restore.
-- [ ] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Released in `0.1.0-alpha.2`; acceptance run pending: [contract](docs/expectations/step-2.md).
+- [ ] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Released in `0.1.0-alpha.2`: [contract](docs/expectations/step-2.md).
 - [ ] **Public origin.** Serve the canonical name through a tunnel with TLS, and give the client a TLS transport. Until then everything runs on loopback.
 - [ ] **Step 3 · Isolated work and revocation.** Run the same application image for both members under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and suspension.
 - [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
@@ -306,7 +334,7 @@ These are design records, not user documentation. Guides, operator runbooks and 
 | [inventory.md](docs/design/inventory.md) | Source inventory of Agentbox components and protocol edges |
 | [diagram-review.md](docs/design/diagram-review.md) | Review notes on the design diagrams |
 | [step-1.md](docs/expectations/step-1.md) | What the first build step must do, and its HTTP interface |
-| [step-2.md](docs/expectations/step-2.md) | What the second step must do: invitations, pods behind the gate, isolation, export. Released, acceptance run pending |
+| [step-2.md](docs/expectations/step-2.md) | What the second step must do: invitations, pods behind the gate, isolation, export. Released |
 | [docs/crates/](docs/crates/) | One page per crate: what it is for, what it promises, what it leaves out |
 | [docs/diagrams/](docs/diagrams/README.md) | Diagrams of the first build step, each citing the code it was drawn from, with a register of known limits |
 

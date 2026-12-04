@@ -22,7 +22,7 @@ Every service runs as UID and GID 65532, with a read-only root filesystem, every
 | Volume | Mount point | `node` | `gate` | `pod` | `restore` |
 |---|---|---|---|---|---|
 | `state` | `/var/lib/stratum` (state directory `/var/lib/stratum/state`, backups `/var/lib/stratum/backups`) | read-write | — | — | read-write |
-| `run` | `/var/lib/stratum-run` (`tenant.sock`, `gate.sock`) | read-write | read-write | — | — |
+| `run` | `/var/lib/stratum-run` (`tenant.sock`, `gate.sock`) | read-write | read-only | — | — |
 | `control` | `/var/lib/stratum-control` (`canonical-origin`, `admin-key`) | read-write | — | read-only | — |
 | `pods` | `/var/lib/stratum-pods` (the pod server's data root) | read-only | — | read-write | read-write |
 
@@ -165,18 +165,22 @@ mkdir -m 0700 restore-input
 cp -R ./<backup directory> restore-input/backup
 install -m 0600 age-identity.txt restore-input/identity
 sudo chown -R 65532:65532 restore-input
+#    Under rootless Docker, UID 65532 in the container is not the host's
+#    65532; hand the directory over from inside a container instead:
+#      docker run --rm -v "$PWD/restore-input":/x alpine:3 chown -R 65532:65532 /x
 
 # 3. Restore, then verify.
 export STRATUM_RESTORE_INPUT="$PWD/restore-input"
 STRATUM_RESTORE_NODE_DID=did:nostr:<node> \
-  docker compose -f deploy/compose.yml --profile restore run --rm restore
-docker compose -f deploy/compose.yml --profile restore run --rm restore \
+  docker compose -f deploy/compose.yml --profile restore run --rm -T restore
+docker compose -f deploy/compose.yml --profile restore run --rm -T restore \
   verify-restore --state-dir /var/lib/stratum/state --backup /restore/backup \
   --pod-data-dir /var/lib/stratum-pods --expect-node-did did:nostr:<node>
 
 # 4. Start the restored node, and remove the input.
 docker compose -f deploy/compose.yml up -d
 sudo rm -rf restore-input
+#    (rootless: docker run --rm -v "$PWD":/w alpine:3 rm -rf /w/restore-input)
 ```
 
 `STRATUM_RESTORE_INPUT` must be an absolute path; a relative one is resolved from `deploy/`. Under rootless Docker, UID 65532 inside the containers is a subordinate UID on the host. Run the `chown` (and the final `rm`) inside Docker's user namespace instead of with `sudo`, for example `nsenter -U --preserve-credentials -t "$(cat "$XDG_RUNTIME_DIR/docker.pid")" chown -R 65532:65532 restore-input`.
