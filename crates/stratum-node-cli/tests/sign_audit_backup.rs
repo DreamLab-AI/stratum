@@ -254,6 +254,57 @@ fn backup_refuses_a_manifest_from_another_key_or_with_a_bad_signature() {
     }
 }
 
+/// A node with pods writes manifest format 2: the Step 1 files, the pod
+/// archive and its entry and byte counts. Found by the end-to-end run, where
+/// the real controller's format 2 manifest was refused after the backup had
+/// been taken.
+#[test]
+fn backup_accepts_the_format_two_manifest_of_a_node_with_pods() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    node.with(|st| st.manifest = Manifest::WithPods);
+    let run = fx.run(&node.url(), &["backup"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        run.stdout.contains("pod archive: 12 entries, 3456 bytes"),
+        "{}",
+        run.stdout
+    );
+    let run = fx.run(&node.url(), &["--json", "backup"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let report: serde_json::Value = serde_json::from_str(&run.stdout).expect("json");
+    assert_eq!(
+        report["pod_archive"],
+        serde_json::json!({"entries": 12, "bytes": 3456})
+    );
+}
+
+/// A format 2 manifest must list the pod archive and describe it, and a
+/// format 1 manifest must not describe one.
+#[test]
+fn backup_refuses_an_inconsistent_pods_manifest() {
+    for (manifest, needle) in [
+        (Manifest::PodsWithoutFacts, "not a stratum backup manifest"),
+        (Manifest::FactsInFormatOne, "not a stratum backup manifest"),
+        (
+            Manifest::PodsWithoutArchiveFile,
+            "does not list exactly stratum.db, stratum.toml, node-key.age, pods.tar.zst.age",
+        ),
+    ] {
+        let fx = Fixture::new();
+        let node = FakeNode::start_bound();
+        node.with(|st| st.manifest = manifest);
+        let run = fx.run(&node.url(), &["backup"]);
+        assert_eq!(
+            run.code,
+            i32::from(exit::REFUSED),
+            "{manifest:?}: {}",
+            run.stderr
+        );
+        assert!(run.stderr.contains(needle), "{manifest:?}: {}", run.stderr);
+    }
+}
+
 #[test]
 fn backup_refused_by_the_node_exits_19() {
     let fx = Fixture::new();

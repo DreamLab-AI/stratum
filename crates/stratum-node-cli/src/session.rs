@@ -1,6 +1,7 @@
 //! The `stratum` commands, run against one node with one operator key.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize as _, Serialize};
 use serde_json::{json, Value as Json};
@@ -18,7 +19,7 @@ use crate::url::LoopbackUrl;
 use crate::wire::{
     ApplyRequest, ApplyResponse, BackupManifest, BackupRequest, BackupResponse, CheckpointResponse,
     ConfigResponse, PreviewRequest, PreviewResponse, Readyz, BACKUP_FILES, BACKUP_FORMAT,
-    BACKUP_FORMAT_VERSION,
+    BACKUP_FORMAT_VERSION, BACKUP_FORMAT_VERSION_PODS, BACKUP_POD_ARCHIVE,
 };
 
 /// `GET` route: readiness.
@@ -35,6 +36,13 @@ const APPLY: &str = "/api/v1/config/apply";
 const CHECKPOINT: &str = "/api/v1/audit/checkpoint";
 /// `POST` route: take a backup.
 const BACKUP: &str = "/api/v1/backup";
+
+/// How long `backup` waits for the node's answer. A node with pods may wait
+/// 90 seconds for the gate to drain before it answers `gate_unavailable`
+/// (E2.23), then snapshots the store and archives every pod; the usual
+/// 30-second request timeout would report a node still working as
+/// unreachable.
+const BACKUP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// `POST` route: request a bootstrap challenge.
 pub(crate) const CHALLENGE: &str = "/api/v1/bootstrap/challenge";
 /// `POST` route: claim the node.
@@ -433,8 +441,9 @@ impl Session {
             node: ready.node_did,
             operation_id: &operation_id,
         })?;
-        let (backup, raw): (BackupResponse, Json) =
-            client.post(BACKUP, &body, Some(&key))?.into_json()?;
+        let (backup, raw): (BackupResponse, Json) = client
+            .post_with_timeout(BACKUP, &body, &key, BACKUP_TIMEOUT)?
+            .into_json()?;
         let manifest = SignedEvent::deserialize(&backup.manifest).map_err(|_| {
             CliError::Refused("the backup manifest is not a validly signed nostr event".to_owned())
         })?;
@@ -463,6 +472,7 @@ impl Session {
             "node_did": ready.node_did,
             "config_revision": content.config_revision,
             "created_at": content.created_at,
+            "pod_archive": content.pod_archive,
             "backup": raw,
         });
         self.output.json(&report)?;
@@ -472,6 +482,12 @@ impl Session {
             .line(&format!("checkpoint: {}", backup.checkpoint))?;
         self.output
             .line(&format!("config revision: {}", content.config_revision))?;
+        if let Some(pods) = content.pod_archive {
+            self.output.line(&format!(
+                "pod archive: {} entries, {} bytes",
+                pods.entries, pods.bytes
+            ))?;
+        }
         self.output.line(&format!(
             "manifest: event {} signed by the node {}",
             manifest.id(),
@@ -723,14 +739,22 @@ fn check_manifest_content(
         return Err(not_manifest());
     }
     let version = value.get("format_version").and_then(Json::as_u64);
-    if version != Some(BACKUP_FORMAT_VERSION) {
-        return Err(CliError::Refused(format!(
-            "the backup manifest has format version {}; this client reads version {BACKUP_FORMAT_VERSION}",
-            version.map_or_else(|| "none".to_owned(), |v| v.to_string())
-        )));
-    }
+    let pods = match version {
+        Some(BACKUP_FORMAT_VERSION) => false,
+        Some(BACKUP_FORMAT_VERSION_PODS) => true,
+        _ => {
+            return Err(CliError::Refused(format!(
+                "the backup manifest has format version {}; this client reads versions \
+                 {BACKUP_FORMAT_VERSION} and {BACKUP_FORMAT_VERSION_PODS}",
+                version.map_or_else(|| "none".to_owned(), |v| v.to_string())
+            )));
+        }
+    };
     let manifest = BackupManifest::deserialize(&value).map_err(|_| not_manifest())?;
-    if manifest.format != BACKUP_FORMAT || manifest.format_version != BACKUP_FORMAT_VERSION {
+    if manifest.format != BACKUP_FORMAT
+        || Some(manifest.format_version) != version
+        || manifest.pod_archive.is_some() != pods
+    {
         return Err(not_manifest());
     }
     if manifest.node_did != node {
@@ -745,15 +769,19 @@ fn check_manifest_content(
             sanitize(&manifest.audit_checkpoint)
         )));
     }
+    let mut expected = BACKUP_FILES.to_vec();
+    if pods {
+        expected.push(BACKUP_POD_ARCHIVE);
+    }
     if !manifest
         .files
         .iter()
         .map(|file| file.name.as_str())
-        .eq(BACKUP_FILES)
+        .eq(expected.iter().copied())
     {
         return Err(CliError::Refused(format!(
             "the backup manifest does not list exactly {}",
-            BACKUP_FILES.join(", ")
+            expected.join(", ")
         )));
     }
     Ok(manifest)
@@ -850,4 +878,22 @@ fn is_checkpoint(text: &str) -> bool {
             && hash.len() == 64
             && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::BACKUP_TIMEOUT;
+
+    /// The node answers a backup it cannot quiesce only after waiting 90 s
+    /// for the gate (E2.23); the client must still be listening then, or it
+    /// reports a working node as unreachable. Found by the end-to-end run.
+    #[test]
+    fn backup_outwaits_the_nodes_drain_bound() {
+        assert!(
+            BACKUP_TIMEOUT > Duration::from_secs(90 + 60),
+            "the drain bound plus time to snapshot and archive"
+        );
+    }
 }

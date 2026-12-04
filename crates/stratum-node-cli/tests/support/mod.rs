@@ -175,6 +175,14 @@ pub enum Manifest {
     /// Validly signed by the node, with an `audit_checkpoint` other than the
     /// response's `checkpoint`.
     CheckpointMismatch,
+    /// A node with pods: format 2, the pod archive listed and described.
+    WithPods,
+    /// Format 2 without its `pod_archive` member.
+    PodsWithoutFacts,
+    /// Format 2 whose files omit the pod archive.
+    PodsWithoutArchiveFile,
+    /// Format 1 carrying a `pod_archive` member.
+    FactsInFormatOne,
 }
 
 /// Mutable state of the fake node.
@@ -839,6 +847,21 @@ fn manifest_content(kind: Manifest, signer: &DidNostr, checkpoint: &str) -> Stri
         Manifest::WrongNodeInContent => content["node_did"] = json!(key(OTHER_SECRET_HEX).public()),
         Manifest::CheckpointMismatch => {
             content["audit_checkpoint"] = json!(format!("5:{}", "ab".repeat(32)));
+        }
+        Manifest::WithPods | Manifest::PodsWithoutFacts | Manifest::PodsWithoutArchiveFile => {
+            content["format_version"] = json!(2);
+            if kind != Manifest::PodsWithoutArchiveFile {
+                content["files"]
+                    .as_array_mut()
+                    .expect("files")
+                    .push(file("pods.tar.zst.age"));
+            }
+            if kind != Manifest::PodsWithoutFacts {
+                content["pod_archive"] = json!({"entries": 12, "bytes": 3456});
+            }
+        }
+        Manifest::FactsInFormatOne => {
+            content["pod_archive"] = json!({"entries": 12, "bytes": 3456});
         }
         Manifest::NodeKey | Manifest::OtherKey | Manifest::BadSignature => {}
     }

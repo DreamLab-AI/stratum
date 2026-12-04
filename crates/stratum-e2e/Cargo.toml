@@ -1,0 +1,33 @@
+[package]
+name = "stratum-e2e"
+description = "End-to-end tests for Stratum Step 2: the real stratumd, stratum-gate, stratum-pod-launch, pod server and stratum client run together"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+# The whole suite is one named target. It needs the real pod server and fails,
+# rather than skips, when STRATUM_TEST_POD_SERVER does not name it.
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
+
+[dev-dependencies]
+age.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stratum-node-core.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

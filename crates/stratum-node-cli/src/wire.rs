@@ -141,14 +141,21 @@ pub(crate) struct BackupResponse {
 /// The name in a backup manifest's `format` member.
 pub(crate) const BACKUP_FORMAT: &str = "stratum-backup";
 
-/// The only backup manifest `format_version` this client reads.
+/// The backup manifest `format_version` of a node without pods.
 pub(crate) const BACKUP_FORMAT_VERSION: u64 = 1;
+
+/// The backup manifest `format_version` of a node with pods: the Step 1
+/// files, then [`BACKUP_POD_ARCHIVE`], and the `pod_archive` member.
+pub(crate) const BACKUP_FORMAT_VERSION_PODS: u64 = 2;
 
 /// The files a backup manifest lists, in its fixed order.
 pub(crate) const BACKUP_FILES: [&str; 3] = ["stratum.db", "stratum.toml", "node-key.age"];
 
+/// The pod data archive a format 2 backup lists after [`BACKUP_FILES`].
+pub(crate) const BACKUP_POD_ARCHIVE: &str = "pods.tar.zst.age";
+
 /// The content of the signed backup manifest event: the controller's
-/// format (`stratum-backup`, version 1).
+/// format (`stratum-backup`, version 1, or version 2 with pods).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BackupManifest {
@@ -159,6 +166,19 @@ pub(crate) struct BackupManifest {
     pub(crate) config_revision: u64,
     pub(crate) audit_checkpoint: String,
     pub(crate) files: Vec<ManifestFile>,
+    /// Format 2 only: what the pod archive holds.
+    #[serde(default)]
+    pub(crate) pod_archive: Option<PodArchiveFacts>,
+}
+
+/// The `pod_archive` member of a format 2 backup manifest.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PodArchiveFacts {
+    /// Directories and regular files in the archive.
+    pub(crate) entries: u64,
+    /// Total bytes of the regular files.
+    pub(crate) bytes: u64,
 }
 
 /// One file listed in a [`BackupManifest`].

@@ -1,0 +1,139 @@
+//! Child processes whose output goes to files and which are killed on
+//! drop, whatever the test's outcome.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use rustix::process::{kill_process, Pid, Signal};
+
+static SPAWNED: AtomicU32 = AtomicU32::new(0);
+
+/// Which output file to read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// A running child. Standard output and error go to files, so a child
+/// that writes a lot (the gate's request log) never blocks on a full pipe.
+#[derive(Debug)]
+pub(crate) struct Proc {
+    name: String,
+    child: Option<Child>,
+    stdout: PathBuf,
+    stderr: PathBuf,
+}
+
+impl Proc {
+    /// Starts `command` with its output in `logs/<name>-<n>.{out,err}`.
+    pub(crate) fn spawn(name: &str, mut command: Command, logs: &Path) -> Self {
+        let n = SPAWNED.fetch_add(1, Ordering::Relaxed);
+        let stdout = logs.join(format!("{name}-{n}.out"));
+        let stderr = logs.join(format!("{name}-{n}.err"));
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(File::create(&stdout).expect("stdout file"))
+            .stderr(File::create(&stderr).expect("stderr file"))
+            .spawn()
+            .unwrap_or_else(|err| panic!("start {name}: {err}"));
+        Self {
+            name: name.to_owned(),
+            child: Some(child),
+            stdout,
+            stderr,
+        }
+    }
+
+    /// The child's process ID.
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.as_ref().expect("running").id()
+    }
+
+    /// The child's output so far, for failure messages.
+    pub(crate) fn logs(&self) -> String {
+        format!(
+            "--- {} stdout\n{}\n--- {} stderr\n{}",
+            self.name,
+            self.read(Stream::Stdout),
+            self.name,
+            self.read(Stream::Stderr)
+        )
+    }
+
+    /// The whole of one output file so far.
+    pub(crate) fn read(&self, stream: Stream) -> String {
+        let path = match stream {
+            Stream::Stdout => &self.stdout,
+            Stream::Stderr => &self.stderr,
+        };
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    /// The exit status, if the child has exited.
+    pub(crate) fn exited(&mut self) -> Option<ExitStatus> {
+        self.child
+            .as_mut()
+            .and_then(|child| child.try_wait().expect("try_wait"))
+    }
+
+    /// Waits for a line of `stream` that `pick` accepts. Panics with the
+    /// child's output if the child exits first or `timeout` passes.
+    pub(crate) fn wait_line<T>(
+        &mut self,
+        stream: Stream,
+        timeout: Duration,
+        pick: impl Fn(&str) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(found) = self.read(stream).lines().find_map(&pick) {
+                return found;
+            }
+            if let Some(status) = self.exited() {
+                panic!("{} exited ({status}) early:\n{}", self.name, self.logs());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} printed no expected line within {timeout:?}:\n{}",
+                self.name,
+                self.logs()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Sends SIGTERM and waits up to ten seconds for a clean exit, then
+    /// kills. Returns the exit status.
+    pub(crate) fn terminate(&mut self) -> Option<ExitStatus> {
+        let mut child = self.child.take()?;
+        if child.try_wait().expect("try_wait").is_none() {
+            let _ = kill_process(Pid::from_child(&child), Signal::TERM);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.try_wait().expect("try_wait").is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if child.try_wait().expect("try_wait").is_none() {
+            let _ = child.kill();
+        }
+        child.wait().ok()
+    }
+
+    /// Kills the child at once (SIGKILL) and reaps it.
+    pub(crate) fn kill(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}

@@ -1989,6 +1989,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-e2e"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "age",
+ "base64",
+ "getrandom 0.3.4",
+ "hex",
+ "rustix",
+ "serde_json",
+ "sha2",
+ "stratum-node-core",
+ "tar",
+ "tempfile",
+ "zstd",
+]
+
+[[package]]
 name = "stratum-gate"
 version = "0.1.0-alpha.1"
 dependencies = [

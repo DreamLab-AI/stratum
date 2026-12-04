@@ -190,6 +190,31 @@ impl Client {
         self.post_raw(&url, body, authorization.as_deref(), None)
     }
 
+    /// As [`post`](Self::post), allowing `timeout` for the whole exchange
+    /// instead of the usual 30 seconds; for a request the node may
+    /// legitimately hold for longer, such as a backup.
+    pub(crate) fn post_with_timeout(
+        &self,
+        path: &str,
+        body: &[u8],
+        key: &NostrSecretKey,
+        timeout: Duration,
+    ) -> Result<Response, CliError> {
+        let url = self.url(path);
+        let authorization = sign(key, "POST", &url, Some(body))?;
+        redact::register_text_secret(&authorization);
+        let request = self
+            .agent
+            .post(self.connect_url(&url)?)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .header("Host", self.origin.authority())
+            .header("Content-Type", JSON)
+            .header("Authorization", &authorization);
+        Self::finish(&url, request.send(body))
+    }
+
     /// Sends `POST url` with `body` and the given headers exactly; used for
     /// the claim, whose URL and headers may come from a resume file.
     pub(crate) fn post_raw(

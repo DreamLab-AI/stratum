@@ -158,7 +158,7 @@ An invitation identifier is 16 random bytes in hex.
 
 The admission claim is a JSON object with exactly these members, unknown ones rejected: `purpose` (`"stratum.admission.v1"`), `node`, `subject`, `invitation`, `notice_sha256`. `subject` must be the request's signer. `notice` is a fixed, versioned text in `stratum-node-core` stating that the node operator can read pod data at rest, that backups hold pod data encrypted to the operator's recipients, and that, once the public origin is in use, Cloudflare terminates TLS and can read pod traffic in transit. The notice route is static: it creates no state.
 
-New error codes: `capacity_exhausted` 409, `invitation_refused` 403, `invitations_disabled` 403, `gate_unavailable` 503, `too_many_requests` 429, `misdirected_request` 421, `method_not_allowed` 405, `insufficient_storage` 507, `bad_gateway` 502, `gateway_timeout` 504.
+New error codes: `capacity_exhausted` 409, `invitation_refused` 403, `invitations_disabled` 403, `gate_unavailable` 503, `too_many_requests` 429, `misdirected_request` 421, `method_not_allowed` 405, `insufficient_storage` 507, `bad_gateway` 502, `gateway_timeout` 504, `pod_unavailable` 503 (the controller cannot reach the pod server for an operation that needs it).
 
 **Controller sockets** (in the run directory, mode `0600`):
 
@@ -213,4 +213,10 @@ As Step 1. In addition: the gate has no dependency on `stratum-store` or `stratu
 | The gate checks the write pause and the body budget before it records the event; it has a gate-wide budget for buffered bodies | Found in the gate build: a write refused while paused had spent its event, so an honest resend was refused as a replay; and 256 connections could each buffer a full-size body. |
 | Two identical requests signed in the same second are one event; the client spaces them | The event ID covers the time in whole seconds and not the signature. |
 | Four narrow networks replace one shared internal network; the gate mounts the socket volume read-only | On one shared network the gate could reach the administrator API, and with a writable mount it could remove the controller's sockets. Neither path was needed. |
+| A backup of a node with pods writes manifest format 2: the Step 1 files, `pods.tar.zst.age`, and a `pod_archive` member with entry and unpacked byte counts. A second backup while one runs is 409 `conflict` | Found by the end-to-end run: the client read only format 1 and refused a good backup. The counts are of what restore will write, so they are unpacked bytes. |
+| The client's backup request allows 15 minutes | The node may wait 90 s for the gate before it answers; a 30 s limit reported a working node as unreachable. |
+| The controller answers 503 `pod_unavailable` when an operation needs the pod server and cannot reach it; `/readyz` still says `ready` and reports the pod as unreachable in `pod` | Readiness is of the node's own API; a monitor reads `pod` for the pod server. |
+| A cancelled member's key cannot be admitted again in Step 2 | One membership row per identity keeps every audit entry about a key pointing at one record. Re-admission arrives with member removal in Step 3. |
+| The state directory must not itself be a mount point | Restore installs by renaming a sibling directory into place, which cannot cross a mount. The deployment mounts the parent. |
+| Signed requests may carry a `["nonce", <32 hex>]` tag; the client will add one and stop spacing requests | Tested against every verifier, the unmodified pod server included: all accept the tag, and a nonce event is single-use exactly where any event is (`docs/evidence/step-2/e2e-build.md`). |
 | Accepted and stated, not fixed: an event captured on the wire can be spent at the gate with a different body (C06); an active member can tell who else is a member (R07); the export is not a snapshot (C10) | Each needs either TLS, which arrives with the public origin, or machinery out of proportion to a loopback deployment. |
