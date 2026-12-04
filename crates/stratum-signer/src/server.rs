@@ -65,7 +65,7 @@ impl Socket {
 ///
 /// [`io::ErrorKind::AlreadyExists`] when a non-socket holds the name, and
 /// any error from binding, setting the mode or renaming.
-pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
+pub fn bind_socket(path: &Path) -> io::Result<BoundSocket> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => {}
         Ok(_) => {
@@ -96,7 +96,26 @@ pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
         let _ = fs::remove_file(&temporary);
         return Err(err);
     }
-    Ok(listener)
+    Ok(BoundSocket {
+        path: path.to_path_buf(),
+        listener,
+    })
+}
+
+/// A listening socket and the path it is reachable at. The listener's own
+/// address is the temporary name it was bound under, so the path is kept
+/// beside it.
+#[derive(Debug)]
+pub struct BoundSocket {
+    path: PathBuf,
+    listener: UnixListener,
+}
+
+impl BoundSocket {
+    /// The path the socket is reachable at.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// The running sockets. Dropping it leaves them running; call
@@ -112,21 +131,12 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// An error when a listener's address cannot be read or a thread cannot
-    /// be spawned.
-    pub fn start(
-        custody: &Arc<Custody>,
-        admin: UnixListener,
-        app: UnixListener,
-    ) -> io::Result<Self> {
+    /// An error when a thread cannot be spawned.
+    pub fn start(custody: &Arc<Custody>, admin: BoundSocket, app: BoundSocket) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mut accepts = Vec::with_capacity(2);
-        for (socket, listener) in [(Socket::Admin, admin), (Socket::App, app)] {
-            let path = listener
-                .local_addr()?
-                .as_pathname()
-                .map(Path::to_path_buf)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unnamed socket"))?;
+        for (socket, bound) in [(Socket::Admin, admin), (Socket::App, app)] {
+            let BoundSocket { path, listener } = bound;
             let custody = Arc::clone(custody);
             let stop = Arc::clone(&stop);
             let handle = thread::Builder::new()
