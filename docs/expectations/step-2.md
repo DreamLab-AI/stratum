@@ -18,7 +18,7 @@ Left out, with where it goes:
 
 | Left out | Goes to |
 |---|---|
-| The public origin: Cloudflare Tunnel, TLS and the post-quantum handshake check | A later step, "Public origin". Step 2 runs on the host's loopback address under the fixed name `https://stratum.visionclaw.pro`. |
+| The public origin: Cloudflare Tunnel, TLS and the post-quantum handshake check | A later step, "Public origin". Step 2 runs on the host's loopback address under the fixed name `https://stratum.visionflow.info`. |
 | A TLS transport in the `stratum` client | With the public origin. |
 | Suspension, resumption, archive, grant withdrawal | Step 3 (R07). The gate already refuses anyone who is not an active member, and the directory lease below already bounds how long a removed member could keep access. |
 | Reads without a signature, including resources an owner has made public | Step 3, with the profile document. Through the gate every pod request needs a signature from a member. |
@@ -220,4 +220,5 @@ As Step 1. In addition: the gate has no dependency on `stratum-store` or `stratu
 | The state directory must not itself be a mount point | Restore installs by renaming a sibling directory into place, which cannot cross a mount. The deployment mounts the parent. |
 | Signed requests may carry a `["nonce", <32 hex>]` tag; the client will add one and stop spacing requests | Tested against every verifier, the unmodified pod server included: all accept the tag, and a nonce event is single-use exactly where any event is (`docs/evidence/step-2/e2e-build.md`). |
 | The code review's findings are fixed (`step-2-code-review.md`): the gate tests the lease and the clock again after a slow upload and bounds writes to callers; backup checks the gate again after archiving, before anything is published; a late restore failure rolls back; an operation ID reused against a different invitation or member is 409 `conflict`; the directory route answers `GET` only | Cross-vendor review of the build, 20 findings, no blockers. Each fix has a test that failed first. |
+| The canonical name is `https://stratum.visionflow.info`, not `stratum.visionclaw.pro` | The owner's choice, made before the operator's node admitted its first member. The name is configuration, not code: the tests and the earlier host trial used the old name and are unaffected. The public origin step will need DNS for the new name. |
 | Accepted and stated, not fixed: an event captured on the wire can be spent at the gate with a different body (C06); an active member can tell who else is a member (R07); the export is not a snapshot (C10); a pod server that stalls past the 10 s provisioning timeout may finish that work after the controller has released its lock (K09); a backup runs to its end if the administrator disconnects, and writes stay paused until then (K16) | Each needs either TLS, which arrives with the public origin, or machinery out of proportion to a loopback deployment. |
