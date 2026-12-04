@@ -1,5 +1,5 @@
-# Stratum, Step 3a: the node, the gate and the pod server, reachable only
-# from the host itself. See deploy/README.md.
+# Stratum, Step 3b-1: the node, the signer, the gate and the pod server,
+# reachable only from the host itself. See deploy/README.md.
 #
 #   docker compose -f deploy/compose.yml up -d --build
 #
@@ -46,6 +46,8 @@ services:
       - serve
       - --state-dir
       - /var/lib/stratum/state
+      - --signer-admin-socket
+      - /run/signer-admin/signer-admin.sock
       - --listen
       - 0.0.0.0:7460
       - --bind-private-network
@@ -67,12 +69,41 @@ services:
       - state:/var/lib/stratum
       - run:/var/lib/stratum-run
       - control:/var/lib/stratum-control
+      # Read-only: only the controller mounts signer-admin (besides the signer
+      # that creates the socket). The controller never mounts keys.
+      - signer-admin:/run/signer-admin:ro
       # Read-only: the node reads pod data to back it up and to measure
       # free space. Only the restore service writes it.
       - pods:/var/lib/stratum-pods:ro
     networks:
       - node-pod
       - node-edge
+
+  signer:
+    <<: *hardening
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: node
+    image: stratum-node:0.1.0-alpha.3
+    restart: unless-stopped
+    network_mode: none
+    entrypoint:
+      - /usr/local/bin/stratum-signer
+    command:
+      - serve
+      - --keys
+      - /keys
+      - --admin-socket
+      - /run/signer-admin/signer-admin.sock
+      - --app-socket
+      - /run/signer-app/signer-app.sock
+    volumes:
+      # Only the signer (and offline one-off keymove/signer-recipients/restore)
+      # mounts keys.
+      - keys:/keys
+      - signer-admin:/run/signer-admin
+      - signer-app:/run/signer-app
 
   gate:
     <<: *hardening
@@ -85,6 +116,8 @@ services:
     command:
       - --listen
       - 0.0.0.0:7461
+      - --proxy-listen
+      - 0.0.0.0:7462
       - --bind-private-network
       - --upstream
       - pod:3000
@@ -95,11 +128,12 @@ services:
     volumes:
       # The controller's sockets only, read-only: the gate connects to them
       # and cannot remove or replace them. No mount that holds the pod admin
-      # key, state or pod data (E2.18).
+      # key, state, keys or pod data (E2.18, E3b.33).
       - run:/var/lib/stratum-run:ro
     networks:
       - gate-pod
       - gate-edge
+      - proxy-gate
 
   pod:
     <<: *hardening
@@ -154,10 +188,13 @@ services:
       - ${STRATUM_RESTORE_NODE_DID:-}
       - --state-dir
       - /var/lib/stratum/state
+      - --keys-dir
+      - /keys
       - --pod-data-dir
       - /var/lib/stratum-pods
     volumes:
       - state:/var/lib/stratum
+      - keys:/keys
       - pods:/var/lib/stratum-pods
       - type: bind
         source: ${STRATUM_RESTORE_INPUT:-./restore-input}
@@ -165,6 +202,54 @@ services:
         read_only: true
         bind:
           create_host_path: false
+
+  # One-off offline configuration of the signer's post-quantum age export
+  # recipients (E3b.1a, E3b.33). No network.
+  signer-recipients:
+    <<: *hardening
+    profiles:
+      - signer-recipients
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: node
+    image: stratum-node:0.1.0-alpha.3
+    restart: "no"
+    network_mode: none
+    entrypoint:
+      - /usr/local/bin/stratum-signer
+    command:
+      - recipients
+      - --keys
+      - /keys
+    volumes:
+      - keys:/keys
+
+  # One-off offline migration of a Step 3a version 1 keystore from state into
+  # keys as keystore version 2 (E3b.3, E3b.33). Run with node and signer
+  # stopped; no network.
+  keymove:
+    <<: *hardening
+    profiles:
+      - keymove
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: node
+    image: stratum-node:0.1.0-alpha.3
+    restart: "no"
+    network_mode: none
+    entrypoint:
+      - /usr/local/bin/stratum-signer
+    command:
+      - keymove
+      - --state
+      - /var/lib/stratum/state
+      - --keys
+      - /keys
+    volumes:
+      - state:/var/lib/stratum
+      - keys:/keys
 
   # One-off offline purge of one removed or cancelled member's pod data,
   # never started by `up`. Run it with the other three services stopped;
@@ -204,6 +289,9 @@ volumes:
   run:
   control:
   pods:
+  keys:
+  signer-admin:
+  signer-app:
 
 # Who can reach whom over the network:
 #
@@ -211,9 +299,11 @@ volumes:
 #   host loopback -> node:7460      node-edge   (the administrator)
 #   gate          -> pod:3000       gate-pod    (tenant requests)
 #   node          -> pod:3000       node-pod    (provisioning, health)
+#   proxy (3b-2)  -> gate:7462      proxy-gate  (application requests)
 #
-# and nothing else. The gate and the node share no network: they talk only
-# over the Unix sockets in the run volume, so the gate cannot reach the
+# and nothing else. The signer, keymove, signer-recipients, restore and purge
+# have no network at all. The gate and the node share no network: they talk
+# only over the Unix sockets in the run volume, so the gate cannot reach the
 # administrator API. The pod server has no route out of the host and no
 # published port. The two edge networks exist only to carry a published
 # port; address masquerading is off on them, so the gate and the node
@@ -222,6 +312,8 @@ networks:
   gate-pod:
     internal: true
   node-pod:
+    internal: true
+  proxy-gate:
     internal: true
   gate-edge:
     driver_opts:

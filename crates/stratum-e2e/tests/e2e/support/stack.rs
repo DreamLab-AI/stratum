@@ -29,6 +29,9 @@ const SUN_PATH_MAX: usize = 107;
 #[derive(Debug)]
 pub(crate) struct Dirs {
     pub(crate) state: PathBuf,
+    pub(crate) keys: PathBuf,
+    pub(crate) signer_admin: PathBuf,
+    pub(crate) signer_app: PathBuf,
     pub(crate) run: PathBuf,
     pub(crate) control: PathBuf,
     pub(crate) pods: PathBuf,
@@ -41,8 +44,20 @@ pub(crate) struct Dirs {
 
 impl Dirs {
     /// Fresh, empty directories. The state directory is left for
-    /// `stratumd` (or `stratumd restore`) to create.
+    /// `stratumd` (or `stratumd restore`) to create. `keys` is created with
+    /// mode `0700` for `stratum-signer`.
     pub(crate) fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dirs = Self::new_for_restore();
+        std::fs::create_dir(&dirs.keys).expect("create keys dir");
+        std::fs::set_permissions(&dirs.keys, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod keys dir");
+        dirs
+    }
+
+    /// Fresh directories for `stratumd restore`, leaving both `state` and
+    /// `keys` absent for restore to create.
+    pub(crate) fn new_for_restore() -> Self {
         let root = tempfile::Builder::new()
             .prefix("e2e")
             .tempdir()
@@ -50,6 +65,9 @@ impl Dirs {
         let at = |name: &str| root.path().join(name);
         let dirs = Self {
             state: at("state"),
+            keys: at("keys"),
+            signer_admin: at("s-adm"),
+            signer_app: at("s-app"),
             run: at("run"),
             control: at("control"),
             pods: at("pods"),
@@ -59,6 +77,8 @@ impl Dirs {
             _root: root,
         };
         for dir in [
+            &dirs.signer_admin,
+            &dirs.signer_app,
             &dirs.run,
             &dirs.control,
             &dirs.pods,
@@ -68,13 +88,26 @@ impl Dirs {
         ] {
             std::fs::create_dir(dir).expect("create dir");
         }
-        let socket = dirs.run.join("tenant.sock");
-        assert!(
-            socket.as_os_str().len() <= SUN_PATH_MAX,
-            "socket path {} is longer than a Unix socket address allows; set TMPDIR to a shorter directory",
-            socket.display()
-        );
+        for socket in [
+            dirs.run.join("tenant.sock"),
+            dirs.signer_admin_sock(),
+            dirs.signer_app_sock(),
+        ] {
+            assert!(
+                socket.as_os_str().len() <= SUN_PATH_MAX,
+                "socket path {} is longer than a Unix socket address allows; set TMPDIR to a shorter directory",
+                socket.display()
+            );
+        }
         dirs
+    }
+
+    pub(crate) fn signer_admin_sock(&self) -> PathBuf {
+        self.signer_admin.join("signer-admin.sock")
+    }
+
+    pub(crate) fn signer_app_sock(&self) -> PathBuf {
+        self.signer_app.join("signer-app.sock")
     }
 }
 
@@ -260,16 +293,21 @@ pub(crate) enum Upstream {
     RecordedBoth,
 }
 
-/// A node: its directories and its three processes.
+/// A node: its directories and its four processes (`stratum-signer`,
+/// `stratumd`, the pod server through `stratum-pod-launch`, and
+/// `stratum-gate`).
 #[derive(Debug)]
 pub(crate) struct Stack {
     pub(crate) pod_port: u16,
     pub(crate) node_did: String,
     pub(crate) admin_key: PathBuf,
     pub(crate) gate_boot: String,
+    pub(crate) signer_boot: String,
     gate_started: Option<Instant>,
     api: Option<SocketAddr>,
     gate_addr: Option<SocketAddr>,
+    proxy_gate_addr: Option<SocketAddr>,
+    signer: Option<Proc>,
     controller: Option<Proc>,
     pod: Option<Proc>,
     gate: Option<Proc>,
@@ -294,13 +332,27 @@ impl Stack {
             format!("node.canonical_origin={ORIGIN}"),
             format!("storage.backup_dir={}", stack.dirs.backups.display()),
         ];
+        // Mirror any `backup.age_recipients=...` into `stratum-signer` as well
+        // so Step 2/3a backup tests configure both backup and signer recipients.
+        for set in sets {
+            if let Some(value) = set.strip_prefix("backup.age_recipients=") {
+                let recipients: Vec<&str> = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !recipients.is_empty() {
+                    stack.set_signer_recipients(&recipients);
+                }
+            }
+        }
         all.extend(sets.iter().map(|set| (*set).to_owned()));
         stack.claim(&all);
         stack.wait_ready();
         stack
     }
 
-    /// Fresh directories, the three processes started and an administrator
+    /// Fresh directories, the four processes started and an administrator
     /// key generated; the node is not claimed.
     pub(crate) fn start_unclaimed() -> Self {
         Self::start_unclaimed_with(Upstream::Direct)
@@ -318,6 +370,7 @@ impl Stack {
         if upstream == Upstream::RecordedBoth {
             stack.controller_recorder = Some(Recorder::start(stack.pod_addr()));
         }
+        stack.start_signer();
         stack.start_controller();
         stack.start_pod();
         stack.start_gate();
@@ -331,9 +384,12 @@ impl Stack {
             node_did: String::new(),
             admin_key,
             gate_boot: String::new(),
+            signer_boot: String::new(),
             gate_started: None,
             api: None,
             gate_addr: None,
+            proxy_gate_addr: None,
+            signer: None,
             controller: None,
             pod: None,
             gate: None,
@@ -341,6 +397,60 @@ impl Stack {
             controller_recorder: None,
             dirs,
         }
+    }
+
+    /// Starts `stratum-signer serve` on `dirs.keys` and waits for it to
+    /// announce both sockets ready.
+    pub(crate) fn start_signer(&mut self) {
+        assert!(self.signer.is_none(), "signer already running");
+        let mut command = Command::new(&binaries().signer);
+        command
+            .arg("serve")
+            .arg("--keys")
+            .arg(&self.dirs.keys)
+            .arg("--admin-socket")
+            .arg(self.dirs.signer_admin_sock())
+            .arg("--app-socket")
+            .arg(self.dirs.signer_app_sock());
+        let mut proc = Proc::spawn("signer", command, &self.dirs.logs);
+        let boot = proc.wait_line(Stream::Stderr, START, |line| {
+            let rest = line.split_once("signer serving")?.1;
+            let boot = rest
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("boot="))?;
+            Some(boot.to_owned())
+        });
+        self.signer_boot = boot;
+        self.signer = Some(proc);
+    }
+
+    /// Stops `stratum-signer` with SIGTERM and asserts it exited cleanly.
+    pub(crate) fn stop_signer(&mut self) {
+        let mut proc = self.signer.take().expect("signer running");
+        let status = proc.terminate().expect("signer status");
+        assert!(
+            status.success(),
+            "stratum-signer exits cleanly: {status}\n{}",
+            proc.logs()
+        );
+    }
+
+    /// Configures `stratum-signer`'s export recipients via the real
+    /// `stratum-signer recipients set` subcommand.
+    pub(crate) fn set_signer_recipients(&self, recipients: &[&str]) {
+        let mut command = Command::new(&binaries().signer);
+        command
+            .arg("recipients")
+            .arg("--keys")
+            .arg(&self.dirs.keys)
+            .arg("set")
+            .args(recipients);
+        let output = command.output().expect("run stratum-signer recipients set");
+        assert!(
+            output.status.success(),
+            "stratum-signer recipients set failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// Claims the node with the bootstrap token and the administrator key.
@@ -376,6 +486,8 @@ impl Stack {
             .arg("serve")
             .arg("--state-dir")
             .arg(&self.dirs.state)
+            .arg("--signer-admin-socket")
+            .arg(self.dirs.signer_admin_sock())
             .args(["--listen", "127.0.0.1:0"])
             .arg("--run-dir")
             .arg(&self.dirs.run)
@@ -465,31 +577,29 @@ impl Stack {
         let mut command = Command::new(&binaries().gate);
         command
             .args(["--listen", "127.0.0.1:0"])
+            .args(["--proxy-listen", "127.0.0.1:0"])
             .arg("--upstream")
             .arg(upstream.to_string())
             .arg("--run-dir")
             .arg(&self.dirs.run);
         self.gate_started = Some(Instant::now());
         let mut proc = Proc::spawn("gate", command, &self.dirs.logs);
+        let proxy_addr = proc.wait_line(Stream::Stderr, START, |line| {
+            let rest = line
+                .split_once("stratum-gate proxy listener active local=")?
+                .1;
+            let addr = rest.split_whitespace().next()?;
+            addr.parse::<SocketAddr>().ok()
+        });
         let (addr, boot) = proc.wait_line(Stream::Stderr, START, |line| {
             let rest = line.split_once("stratum-gate listening addr=")?.1;
             let (addr, boot) = rest.split_once(" boot=")?;
             Some((addr.parse::<SocketAddr>().ok()?, boot.trim().to_owned()))
         });
+        self.proxy_gate_addr = Some(proxy_addr);
         self.gate_addr = Some(addr);
         self.gate_boot = boot;
         self.gate = Some(proc);
-    }
-
-    /// Waits until the gate has run for longer than the 60 s in which it
-    /// reports itself tainted (E2.23), so a backup can drain it.
-    pub(crate) fn wait_gate_untainted(&self) {
-        let started = self.gate_started.expect("gate started");
-        eventually(
-            "the gate's first minute to pass",
-            Duration::from_secs(90),
-            || (started.elapsed() > Duration::from_secs(61)).then_some(()),
-        );
     }
 
     /// Stops the gate with SIGTERM.
@@ -497,6 +607,7 @@ impl Stack {
         let mut proc = self.gate.take().expect("gate running");
         proc.terminate();
         self.gate_addr = None;
+        self.proxy_gate_addr = None;
     }
 
     /// The recorder between the gate and the pod server.
@@ -513,9 +624,23 @@ impl Stack {
             .expect("the stack was started with Upstream::RecordedBoth")
     }
 
+    /// Waits until the gate has run for longer than the 60 s in which it
+    /// reports itself tainted (E2.23), so a backup can drain it.
+    pub(crate) fn wait_gate_untainted(&self) {
+        let started = self.gate_started.expect("gate started");
+        eventually(
+            "the gate's first minute to pass",
+            Duration::from_secs(90),
+            || (started.elapsed() > Duration::from_secs(61)).then_some(()),
+        );
+    }
+
     /// Starts every process again over the same directories (after
     /// [`Stack::stop_all`]) and waits until the gate holds a directory.
     pub(crate) fn start_all(&mut self) {
+        if self.signer.is_none() {
+            self.start_signer();
+        }
         self.start_controller();
         self.start_pod();
         self.start_gate();
@@ -532,6 +657,9 @@ impl Stack {
         }
         if self.pod.is_some() {
             self.stop_pod();
+        }
+        if self.signer.is_some() {
+            self.stop_signer();
         }
     }
 
@@ -561,7 +689,7 @@ impl Stack {
 
     /// Every process's output, for failure messages.
     pub(crate) fn logs(&self) -> String {
-        [&self.controller, &self.pod, &self.gate]
+        [&self.signer, &self.controller, &self.pod, &self.gate]
             .into_iter()
             .flatten()
             .map(Proc::logs)
@@ -607,6 +735,11 @@ impl Stack {
     /// The gate's address.
     pub(crate) fn gate(&self) -> SocketAddr {
         self.gate_addr.expect("gate running")
+    }
+
+    /// The gate's proxy-listener address (`proxy-gate`).
+    pub(crate) fn proxy_gate(&self) -> SocketAddr {
+        self.proxy_gate_addr.expect("gate proxy listener running")
     }
 
     /// The pod server's address.

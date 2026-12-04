@@ -113,10 +113,11 @@ pub(crate) struct Restored {
     pub(crate) verify: Offline,
 }
 
-/// Restores `backup` into fresh directories with `stratumd restore` and
-/// checks it with `verify-restore`; both must succeed.
+/// Restores `backup` into fresh directories with `stratumd restore`, starts
+/// a real `stratum-signer` on the restored keys directory to run
+/// `stratumd verify-restore`, and stops the signer again; both must succeed.
 pub(crate) fn restore(backup: &Path, identity: &str, node: &str) -> Restored {
-    let dirs = Dirs::new();
+    let dirs = Dirs::new_for_restore();
     let identity = identity_file(&dirs.work, identity);
     let restore = stratumd(&[
         "restore",
@@ -124,6 +125,8 @@ pub(crate) fn restore(backup: &Path, identity: &str, node: &str) -> Restored {
         super::path_str(backup),
         "--state-dir",
         super::path_str(&dirs.state),
+        "--keys-dir",
+        super::path_str(&dirs.keys),
         "--identity-file",
         super::path_str(&identity),
         "--expect-node-did",
@@ -132,10 +135,30 @@ pub(crate) fn restore(backup: &Path, identity: &str, node: &str) -> Restored {
         super::path_str(&dirs.pods),
     ])
     .ok();
+
+    let mut signer_cmd = Command::new(&binaries().signer);
+    signer_cmd
+        .arg("serve")
+        .arg("--keys")
+        .arg(&dirs.keys)
+        .arg("--admin-socket")
+        .arg(dirs.signer_admin_sock())
+        .arg("--app-socket")
+        .arg(dirs.signer_app_sock());
+    let mut signer = super::process::Proc::spawn("verify-signer", signer_cmd, &dirs.logs);
+    signer.wait_line(
+        super::process::Stream::Stderr,
+        std::time::Duration::from_secs(30),
+        |line| line.contains("signer serving").then_some(()),
+    );
+
+    let admin_sock = dirs.signer_admin_sock();
     let verify = stratumd(&[
         "verify-restore",
         "--state-dir",
         super::path_str(&dirs.state),
+        "--signer-admin-socket",
+        super::path_str(&admin_sock),
         "--expect-node-did",
         node,
         "--backup",
@@ -144,6 +167,12 @@ pub(crate) fn restore(backup: &Path, identity: &str, node: &str) -> Restored {
         super::path_str(&dirs.pods),
     ])
     .ok();
+    let status = signer.terminate().expect("verify-signer status");
+    assert!(
+        status.success(),
+        "verify-signer exited cleanly: {status}\n{}",
+        signer.logs()
+    );
     Restored {
         dirs,
         restore,

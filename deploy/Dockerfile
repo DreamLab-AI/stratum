@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 #
-# Stratum images, Step 2. Three runtime targets from one file:
+# Stratum images, Step 3b-1. Three runtime targets from one file:
 #
-#   node  stratumd and the stratum client
+#   node  stratumd, stratum-signer and the stratum client
 #   gate  stratum-gate
 #   pod   stratum-pod-launch and the unmodified solid-pod-rs-server
 #
@@ -64,7 +64,7 @@ RUN printf '%s\n' \
  && chmod 0755 /usr/local/bin/assert-auditable
 
 
-# --- The workspace binaries: stratumd, stratum-gate, stratum-pod-launch.
+# --- The workspace binaries: stratumd, stratum-signer, stratum-gate, stratum-pod-launch.
 FROM tools AS workspace
 ARG STRATUM_VERSION
 
@@ -93,10 +93,12 @@ RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
  && echo "lock file sha256 ${STRATUM_BUILD_LOCK_SHA256}" \
  && cargo auditable build --release --locked \
       -p stratum-controller --bin stratumd \
+      -p stratum-signer --bin stratum-signer \
       -p stratum-gate --bin stratum-gate \
       -p stratum-pod-launch --bin stratum-pod-launch \
  && assert-auditable \
       target/release/stratumd \
+      target/release/stratum-signer \
       target/release/stratum-gate \
       target/release/stratum-pod-launch
 
@@ -104,8 +106,10 @@ RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
 # empty. A new named volume takes its ownership and mode from the directory
 # the first container to mount it has at that path, so every image that
 # mounts a volume carries its mount point in exactly this form. Nothing may
-# be created inside them: restore needs an empty pod data directory.
-RUN install -d -o 65532 -g 65532 -m 0700 /vol/state /vol/run /vol/control /vol/pods
+# be created inside them: restore needs an empty pod data directory and an
+# empty keys directory.
+RUN install -d -o 65532 -g 65532 -m 0700 \
+      /vol/state /vol/run /vol/control /vol/pods /vol/keys /vol/signer-admin /vol/signer-app
 
 
 # --- The client, from crates.io with its own lock file. The downloaded
@@ -144,7 +148,7 @@ COPY --from=workspace /build/target/release/stratum-gate /usr/local/bin/stratum-
 COPY --from=workspace --chown=65532:65532 /vol/run /var/lib/stratum-run
 
 USER 65532:65532
-EXPOSE 7461
+EXPOSE 7461 7462
 
 # The flags (listen address, pod server, run directory) are given by
 # deploy/compose.yml, where the network names live.
@@ -166,15 +170,19 @@ ENTRYPOINT ["/usr/local/bin/stratum-pod-launch"]
 
 
 # --- Runtime: node. Last, so a build without --target gives the node image
-# as in Step 1. Also the image of the one-off restore service.
+# as in Step 1. Also the image of the signer and the offline one-off services.
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS node
 
 COPY --from=workspace /build/target/release/stratumd /usr/local/bin/stratumd
+COPY --from=workspace /build/target/release/stratum-signer /usr/local/bin/stratum-signer
 COPY --from=client /out/bin/stratum /usr/local/bin/stratum
 COPY --from=workspace --chown=65532:65532 /vol/state /var/lib/stratum
 COPY --from=workspace --chown=65532:65532 /vol/run /var/lib/stratum-run
 COPY --from=workspace --chown=65532:65532 /vol/control /var/lib/stratum-control
 COPY --from=workspace --chown=65532:65532 /vol/pods /var/lib/stratum-pods
+COPY --from=workspace --chown=65532:65532 /vol/keys /keys
+COPY --from=workspace --chown=65532:65532 /vol/signer-admin /run/signer-admin
+COPY --from=workspace --chown=65532:65532 /vol/signer-app /run/signer-app
 
 USER 65532:65532
 VOLUME ["/var/lib/stratum"]

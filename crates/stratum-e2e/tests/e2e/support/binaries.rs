@@ -12,6 +12,7 @@ pub(crate) const POD_SERVER_ENV: &str = "STRATUM_TEST_POD_SERVER";
 #[derive(Debug)]
 pub(crate) struct Binaries {
     pub(crate) stratumd: PathBuf,
+    pub(crate) signer: PathBuf,
     pub(crate) gate: PathBuf,
     pub(crate) stratum: PathBuf,
     pub(crate) launch: PathBuf,
@@ -50,6 +51,8 @@ pub(crate) fn binaries() -> &'static Binaries {
                 "-p",
                 "stratum-controller",
                 "-p",
+                "stratum-signer",
+                "-p",
                 "stratum-gate",
                 "-p",
                 "stratum-node-cli",
@@ -81,6 +84,7 @@ pub(crate) fn binaries() -> &'static Binaries {
         };
         Binaries {
             stratumd: find("stratumd"),
+            signer: find("stratum-signer"),
             gate: find("stratum-gate"),
             stratum: find("stratum"),
             launch: find("stratum-pod-launch"),

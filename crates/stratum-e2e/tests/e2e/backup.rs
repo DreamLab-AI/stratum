@@ -47,6 +47,8 @@ fn traffic(stack: &Stack, tenant: &Tenant, stop: &AtomicBool, log: &Mutex<Vec<Ou
             retry_after: response.header("retry-after").map(str::to_owned),
             at: Instant::now(),
         });
+        // Pace below the gate's 10 req/s per-principal rate limit (E3b.11a).
+        thread::sleep(Duration::from_millis(110));
     }
 }
 
@@ -160,6 +162,7 @@ fn backup_under_traffic_and_restore_with_pods() {
     let admin_key = dirs.work.join("admin.nsec");
     std::fs::copy(&stack.admin_key, &admin_key).expect("keep the operator key");
     let mut restored = Stack::on(dirs, admin_key);
+    restored.start_signer();
     restored.start_controller();
     assert_eq!(
         restored.node_did, node,

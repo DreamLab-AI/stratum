@@ -151,8 +151,9 @@ struct Seen {
     code: Option<String>,
 }
 
-/// Sends signed GETs of `target` as `tenant` (each a new event) until
-/// `stop` is set, logging each answer.
+/// Sends signed GETs of `target` as `tenant` (each a new event) within the
+/// gate's per-principal rate limit (10/s, E3b.11a) until `stop` is set,
+/// logging each answer.
 fn control_loop(stack: &Stack, tenant: &Tenant, target: &str, stop: &AtomicBool) -> Vec<Seen> {
     let mut log = Vec::new();
     while !stop.load(Ordering::Relaxed) {
@@ -162,6 +163,7 @@ fn control_loop(stack: &Stack, tenant: &Tenant, target: &str, stop: &AtomicBool)
             status: response.status,
             code: response.code(),
         });
+        std::thread::sleep(Duration::from_millis(110));
     }
     log
 }

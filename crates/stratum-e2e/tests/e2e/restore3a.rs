@@ -214,6 +214,7 @@ fn e3a_9_restore_reinstates_the_membership_the_backup_held() {
 
     // The guide's order: the node first, re-apply, and only then the gate.
     let mut node_again = restored_stack(&stack, restored.dirs);
+    node_again.start_signer();
     node_again.start_controller();
     node_again.start_pod();
     for tenant in [&x, &y, &z] {
