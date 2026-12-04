@@ -4,7 +4,7 @@
 
 <p align="center">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-e8a86b?style=for-the-badge">
-  <img alt="Stage: build step 1 of 5" src="https://img.shields.io/badge/stage-build%20step%201%20of%205-f4d9a0?style=for-the-badge">
+  <img alt="Stage: build step 2 of 5" src="https://img.shields.io/badge/stage-build%20step%202%20of%205-f4d9a0?style=for-the-badge">
   <a href="LICENSE"><img alt="Licence: AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-3fb8a5?style=for-the-badge"></a>
 </p>
 
@@ -17,13 +17,13 @@
   <img alt="TLS 1.3 with hybrid ML-KEM key exchange" src="https://img.shields.io/badge/TLS%201.3-hybrid%20ML--KEM-2e86c1?style=flat-square">
   <img alt="Workers: rootless OCI" src="https://img.shields.io/badge/workers-rootless%20OCI-2496ed?style=flat-square&logo=docker&logoColor=white">
   <img alt="Obsidian vault sync, planned" src="https://img.shields.io/badge/Obsidian-vault%20sync%20planned-7c3aed?style=flat-square&logo=obsidian&logoColor=white">
-  <img alt="crates.io: not yet published" src="https://img.shields.io/badge/crates.io-not%20yet%20published-lightgrey?style=flat-square&logo=rust">
+  <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.1" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.1-b7410e?style=flat-square&logo=rust"></a>
   <img alt="Last commit" src="https://img.shields.io/github/last-commit/DreamLab-AI/stratum?style=flat-square">
   <img alt="Open issues" src="https://img.shields.io/github/issues/DreamLab-AI/stratum?style=flat-square">
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** The first build step exists, at `0.1.0-alpha.1`, and runs on loopback only; everything after it is design. Sections below that describe what Stratum *does* beyond that step describe what the design commits to building, and interfaces may change.
+> **Stratum is a pre-release.** The first build step is released, at `0.1.0-alpha.1`, and runs on loopback only. The second step, members and pods, is in the source and under test but not yet released. Everything after that is design. Sections below that describe what Stratum *does* beyond that step describe what the design commits to building, and interfaces may change.
 
 ## What works today
 
@@ -37,7 +37,22 @@ The first build step: a node you can start, claim, configure, back up and restor
 | **Configuration** | Changes are previewed as a diff, applied as numbered revisions, and written back to a commented `stratum.toml` without losing the comments. |
 | **Backup and restore** | A backup is a signed manifest, the database, the configuration, and the node key encrypted to post-quantum `age` recipients. Restore is offline and is verified before the node is trusted again. |
 
-Not here yet: members, pods, the gate, workers, federation, TLS or any remote access. See the [roadmap](#roadmap).
+Not here yet: workers, federation, TLS or any remote access. See the [roadmap](#roadmap).
+
+### In the source, not yet released
+
+The second build step: members and their pods. It builds and passes its tests on `main`; the released crates and the quick start below are still the first step.
+
+| | |
+|---|---|
+| **Invitations** | The administrator invites one public identity. Only that key can redeem the invitation, with a signed request; there is no secret to leak. |
+| **Pods** | Each member gets a [Solid](https://solidproject.org/) pod on an unmodified upstream [`solid-pod-rs`](https://crates.io/crates/solid-pod-rs-server) server, pinned to an exact version and started so that open registration cannot be switched on. |
+| **`stratum-gate`** | The only door to the pods. It serves pod paths and admission routes and nothing else, checks membership on every request, and holds no key and no database. The pod server checks every signature and access rule again. |
+| **Isolation** | A member reads and writes their own pod with requests signed by their own key. Another member is refused unless the owner writes a grant naming them. |
+| **Export** | `stratum export` walks a member's own pod and writes an archive with a manifest of hashes. |
+| **Backups with pods** | A backup briefly pauses pod writes and takes the database and every pod together, encrypted to the backup recipients. |
+
+What it must do is in the [Step 2 contract](docs/expectations/step-2.md), with the [independent design review](docs/expectations/step-2-design-review.md) that shaped it.
 
 <p align="center">
   <img src="assets/screenshots/setup-page-fresh-node.png" alt="The setup page of a fresh, unconfigured node: its DID, status, and the first configuration fields with their descriptions and defaults." width="720">
@@ -251,7 +266,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 
 - [x] **Step 0 · Preflight.** Storage, ports and a rootless Docker daemon on the target host. The canonical name is chosen; serving it publicly is its own item below.
 - [x] **Step 1 · Fresh install.** Boot an unconfigured, supply-chain-pinned Compose project and configure it only through the setup interface and CLI. Minimal backup and restore.
-- [ ] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Designed and reviewed, not yet built: [contract](docs/expectations/step-2.md).
+- [ ] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Built and under test on `main`, not yet released: [contract](docs/expectations/step-2.md).
 - [ ] **Public origin.** Serve the canonical name through a tunnel with TLS, and give the client a TLS transport. Until then everything runs on loopback.
 - [ ] **Step 3 · Isolated work and revocation.** Run the same application image for both members under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and suspension.
 - [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
@@ -273,6 +288,8 @@ Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.1`. The othe
 | [`stratum-store`](crates/stratum-store) | SQLite state: configuration revisions, bootstrap claim, replay table, audit log, snapshots | Internal |
 | [`stratum-signer`](crates/stratum-signer) | Node key custody, purpose-bound signing, encrypted key backup | Internal |
 | [`stratum-controller`](crates/stratum-controller) | The `stratumd` daemon | Internal |
+| [`stratum-gate`](crates/stratum-gate) | The gate in front of the pods: allow-list, membership check, replay cache, write pause | Internal, not yet released |
+| [`stratum-pod-launch`](crates/stratum-pod-launch) | Starts the upstream pod server under a fixed environment | Internal, not yet released |
 
 ## Design documents
 
@@ -289,7 +306,7 @@ These are design records, not user documentation. Guides, operator runbooks and 
 | [inventory.md](docs/design/inventory.md) | Source inventory of Agentbox components and protocol edges |
 | [diagram-review.md](docs/design/diagram-review.md) | Review notes on the design diagrams |
 | [step-1.md](docs/expectations/step-1.md) | What the first build step must do, and its HTTP interface |
-| [step-2.md](docs/expectations/step-2.md) | What the second step must do: invitations, pods behind the gate, isolation, export. Not built yet |
+| [step-2.md](docs/expectations/step-2.md) | What the second step must do: invitations, pods behind the gate, isolation, export. Built, not yet released |
 | [docs/crates/](docs/crates/) | One page per crate: what it is for, what it promises, what it leaves out |
 | [docs/diagrams/](docs/diagrams/README.md) | Diagrams of the first build step, each citing the code it was drawn from, with a register of known limits |
 

@@ -444,7 +444,7 @@ impl Walk<'_> {
             )?;
             let head: &Head = &response.head;
             if head.status == 404 {
-                self.vanished.push(entry.path.clone());
+                self.vanished.push(entry.path);
             } else if head.is_success() {
                 if let Some(now) = &head.etag {
                     let before = entry.etag.as_deref().and_then(sha256_tag).or(entry.sha256);
@@ -454,13 +454,13 @@ impl Walk<'_> {
                     };
                     if differs {
                         self.changed.push((
-                            entry.path.clone(),
+                            entry.path,
                             "its entity tag changed during the export".to_owned(),
                         ));
                     }
                 }
             } else {
-                self.unverified.push((entry.path.clone(), head.status));
+                self.unverified.push((entry.path, head.status));
             }
         }
         let listings = std::mem::take(&mut self.listings);
