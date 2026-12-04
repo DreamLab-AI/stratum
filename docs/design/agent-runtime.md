@@ -59,6 +59,16 @@ Inside that boundary distinguish session scratch, agent-private memory, workspac
 
 Keep the owner-visible source text, ID, collection, provenance, timestamps, retention and embedding model revision in the tenant store. The sidecar owns the write through the MCP contract and its embedding pipeline. Export a versioned owner-readable snapshot to the pod under the memory service's per-tenant app DID and a client-signed grant; restore from a consistent snapshot and rebuild the derived index when necessary. An embedding outage leaves semantic search visibly degraded. If writes can be durably queued, return pending until indexed. Do not silently write into a different memory backend. Deletion covers source rows, vectors, caches and queued embeddings; record backup retention and reapply deletions before serving restored data. Keep operator diagnostics and shared reference ingestion on separate credentials. [Current memory implementation](../../../project/agentbox/mcp/servers/ruvector-mcp.cjs) · [Memory path diagrams](../VisionFlow/docs/diagrams/agentbox/20-ruvector-memory-path.md)
 
+### Access from a federated node
+
+The owner wants a member's memory to be reachable from a federated node. This is added to the design after the per-member sidecar (Step 4c) and the federation transport (Step 4a), on which it depends.
+
+- **It is a grant, not a network path.** The member signs a grant naming one principal on one peer node, the collections it may read, and whether it may write. Nothing on the peer connects to the database or to the sidecar's port; the sidecar stays on its internal network.
+- **Requests travel over the federation transport.** A query is a federation message from the peer node, carrying the remote principal's signed request. The receiving node checks the peer is trusted for that message kind, checks the grant, applies the collection scope before retrieval and ranking, and returns results in a reply message. The same limits and audit apply as for a local caller.
+- **It ends when the grant, the peer's trust or the member's standing ends.** Withdrawing the grant, removing the peer from the trust list, or suspending the member each stop it, with the enforcement rules those already have.
+- **It is not pooled search.** No query runs across several members' memories, and no index is shared between nodes. A peer sees only what one member granted.
+- **Latency is that of a message exchange,** not of a database connection. Interactive use across nodes waits on what the transport measures in Step 4a.
+
 ## Optional compactor sidecars
 
 Two opt-in, fail-open compaction layers fit cleanly under Stratum's sidecar module contract without adding mandatory HP overhead:
