@@ -462,8 +462,7 @@ static FIELDS: &[FieldDescriptor] = &[
             It must be an absolute, normalised POSIX path (starting with /, no trailing \
             slash, no empty, . or .. components) and must neither equal, contain nor lie \
             inside storage.backup_dir. The running state directory is given on the \
-            daemon's command line, not read from this field; if this field is set to a \
-            different directory, the node reports degraded.",
+            daemon's command line, not read from this field.",
         apply_class: ApplyClass::Restart,
         rule: Some(rules::absolute_path),
     },
