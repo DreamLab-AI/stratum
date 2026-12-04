@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::io::{Read as _, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -179,6 +180,217 @@ fn e3b_1_unknown_routes_are_404_on_both_sockets() {
     }
 }
 
+/// One row of the refusal table: what is asked and the code expected.
+struct Case {
+    name: &'static str,
+    pk: DidNostr,
+    lease: u8,
+    method: &'static str,
+    url: String,
+    payload: bool,
+    want: &'static str,
+}
+
+/// The refusal table's rows, every one of which must be refused.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a table of refusal cases, one row each"
+)]
+fn refusal_cases(
+    pk: DidNostr,
+    disabled: DidNostr,
+    node: DidNostr,
+    alice: &DidNostr,
+    bob: &DidNostr,
+) -> Vec<Case> {
+    let good = pod_url(alice, "reports/x.json");
+    let a = alice.to_hex();
+    let row = |name, pk, method, url: String, payload, want| Case {
+        name,
+        pk,
+        lease: 1,
+        method,
+        url,
+        payload,
+        want,
+    };
+    let mut cases = vec![
+        row(
+            "disabled key",
+            disabled,
+            "GET",
+            good.clone(),
+            false,
+            codes::KEY_DISABLED,
+        ),
+        row(
+            "node key",
+            node,
+            "GET",
+            good.clone(),
+            false,
+            codes::KEY_DISABLED,
+        ),
+        row(
+            "unknown key",
+            owner(7),
+            "GET",
+            good.clone(),
+            false,
+            codes::KEY_DISABLED,
+        ),
+        row(
+            "another owner's pod",
+            pk,
+            "GET",
+            pod_url(bob, "reports/x.json"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "an acl resource",
+            pk,
+            "GET",
+            pod_url(alice, "reports/x.json.acl"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "a container acl",
+            pk,
+            "GET",
+            pod_url(alice, "reports.acl"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "the root acl",
+            pk,
+            "GET",
+            format!("{ORIGIN}/pods/{a}.acl"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "dot-dot",
+            pk,
+            "GET",
+            pod_url(alice, "reports/../x"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "dot-dot into another pod",
+            pk,
+            "GET",
+            format!("{}/../{}/x", pod_url(alice, "a"), bob.to_hex()),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "percent-encoded dot",
+            pk,
+            "GET",
+            pod_url(alice, "%2e%2e/x"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "a query",
+            pk,
+            "GET",
+            format!("{good}?x=1"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "another origin",
+            pk,
+            "GET",
+            format!("https://other.example/pods/{a}/x"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "an origin with the key's origin as prefix",
+            pk,
+            "GET",
+            format!("{ORIGIN}.evil/pods/{a}/x"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "another port",
+            pk,
+            "GET",
+            format!("{ORIGIN}:8443/pods/{a}/x"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "outside /pods/",
+            pk,
+            "GET",
+            format!("{ORIGIN}/api/v1/status"),
+            false,
+            codes::OUTSIDE_POD,
+        ),
+        row(
+            "a fifth method",
+            pk,
+            "POST",
+            good.clone(),
+            true,
+            codes::BAD_METHOD,
+        ),
+        row(
+            "a lower-case method",
+            pk,
+            "get",
+            good.clone(),
+            false,
+            codes::BAD_METHOD,
+        ),
+        row(
+            "payload on GET",
+            pk,
+            "GET",
+            good.clone(),
+            true,
+            codes::PAYLOAD_RULE,
+        ),
+        row(
+            "payload on HEAD",
+            pk,
+            "HEAD",
+            good.clone(),
+            true,
+            codes::PAYLOAD_RULE,
+        ),
+        row(
+            "payload on DELETE",
+            pk,
+            "DELETE",
+            good.clone(),
+            true,
+            codes::PAYLOAD_RULE,
+        ),
+        row(
+            "no payload on PUT",
+            pk,
+            "PUT",
+            good.clone(),
+            false,
+            codes::PAYLOAD_RULE,
+        ),
+    ];
+    cases.push(Case {
+        lease: 3,
+        ..row("no window", pk, "GET", good, false, codes::NO_WINDOW)
+    });
+    cases
+}
+
 #[test]
 fn e3b_1_refusal_table_each_refused_and_nothing_signed() {
     let harness = Harness::start();
@@ -195,184 +407,30 @@ fn e3b_1_refusal_table_each_refused_and_nothing_signed() {
         })
         .expect("create")
         .pk;
-    let ok_lease = lease(1);
     harness
         .admin
-        .open_window(&pk, ok_lease, T0 + 60)
+        .open_window(&pk, lease(1), T0 + 60)
         .expect("window");
     // A window that has ended by the time of signing.
-    let ended = lease(2);
     harness
         .admin
-        .open_window(&pk, ended, T0 + 5)
+        .open_window(&pk, lease(2), T0 + 5)
         .expect("window");
-    let body_hash = Sha256Digest::of(b"x");
     let good = pod_url(&alice, "reports/x.json");
-    let app = &harness.app;
+    let body_hash = Sha256Digest::of(b"x");
     // The control: the same request with nothing wrong is signed.
     assert!(
-        app.sign(&pk, ok_lease, "GET", &good, None).is_ok(),
+        harness.app.sign(&pk, lease(1), "GET", &good, None).is_ok(),
         "control is signed"
     );
-
     let node = harness.custody.node_did();
-    let alice_hex = alice.to_hex();
-    let cases: Vec<(&str, Result<String, ClientError>, &str)> = vec![
-        (
-            "disabled key",
-            app.sign(&disabled, ok_lease, "GET", &good, None),
-            codes::KEY_DISABLED,
-        ),
-        (
-            "node key",
-            app.sign(&node, ok_lease, "GET", &good, None),
-            codes::KEY_DISABLED,
-        ),
-        (
-            "unknown key",
-            app.sign(&owner(7), ok_lease, "GET", &good, None),
-            codes::KEY_DISABLED,
-        ),
-        (
-            "no window",
-            app.sign(&pk, lease(3), "GET", &good, None),
-            codes::NO_WINDOW,
-        ),
-        (
-            "another owner's pod",
-            app.sign(&pk, ok_lease, "GET", &pod_url(&bob, "reports/x.json"), None),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "an acl resource",
-            app.sign(
-                &pk,
-                ok_lease,
-                "GET",
-                &pod_url(&alice, "reports/x.json.acl"),
-                None,
-            ),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "a container acl",
-            app.sign(&pk, ok_lease, "GET", &pod_url(&alice, "reports.acl"), None),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "the root acl",
-            app.sign(
-                &pk,
-                ok_lease,
-                "GET",
-                &format!("{ORIGIN}/pods/{alice_hex}.acl"),
-                None,
-            ),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "dot-dot",
-            app.sign(&pk, ok_lease, "GET", &pod_url(&alice, "reports/../x"), None),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "dot-dot into another pod",
-            app.sign(
-                &pk,
-                ok_lease,
-                "GET",
-                &format!("{}/../{}/x", pod_url(&alice, "a"), bob.to_hex()),
-                None,
-            ),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "percent-encoded dot",
-            app.sign(&pk, ok_lease, "GET", &pod_url(&alice, "%2e%2e/x"), None),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "a query",
-            app.sign(&pk, ok_lease, "GET", &format!("{good}?x=1"), None),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "another origin",
-            app.sign(
-                &pk,
-                ok_lease,
-                "GET",
-                &format!("https://other.example/pods/{alice_hex}/x"),
-                None,
-            ),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "an origin with the key's origin as prefix",
-            app.sign(
-                &pk,
-                ok_lease,
-                "GET",
-                &format!("{ORIGIN}.evil/pods/{alice_hex}/x"),
-                None,
-            ),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "another port",
-            app.sign(
-                &pk,
-                ok_lease,
-                "GET",
-                &format!("{ORIGIN}:8443/pods/{alice_hex}/x"),
-                None,
-            ),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "outside /pods/",
-            app.sign(
-                &pk,
-                ok_lease,
-                "GET",
-                &format!("{ORIGIN}/api/v1/status"),
-                None,
-            ),
-            codes::OUTSIDE_POD,
-        ),
-        (
-            "a fifth method",
-            app.sign(&pk, ok_lease, "POST", &good, Some(&body_hash)),
-            codes::BAD_METHOD,
-        ),
-        (
-            "a lower-case method",
-            app.sign(&pk, ok_lease, "get", &good, None),
-            codes::BAD_METHOD,
-        ),
-        (
-            "payload on GET",
-            app.sign(&pk, ok_lease, "GET", &good, Some(&body_hash)),
-            codes::PAYLOAD_RULE,
-        ),
-        (
-            "payload on HEAD",
-            app.sign(&pk, ok_lease, "HEAD", &good, Some(&body_hash)),
-            codes::PAYLOAD_RULE,
-        ),
-        (
-            "payload on DELETE",
-            app.sign(&pk, ok_lease, "DELETE", &good, Some(&body_hash)),
-            codes::PAYLOAD_RULE,
-        ),
-        (
-            "no payload on PUT",
-            app.sign(&pk, ok_lease, "PUT", &good, None),
-            codes::PAYLOAD_RULE,
-        ),
-    ];
-    for (name, result, want) in cases {
-        assert_eq!(refused_code(result), want, "{name}");
+    let cases = refusal_cases(pk, disabled, node, &alice, &bob);
+    for case in &cases {
+        let payload = case.payload.then_some(&body_hash);
+        let result = harness
+            .app
+            .sign(&case.pk, lease(case.lease), case.method, &case.url, payload);
+        assert_eq!(refused_code(result), case.want, "{}", case.name);
     }
 
     // A malformed payload hash cannot be built through the typed client.
@@ -380,7 +438,7 @@ fn e3b_1_refusal_table_each_refused_and_nothing_signed() {
         let body = format!(
             r#"{{"pk":"{}","lease":"{}","method":"PUT","url":"{good}","payload_sha256":"{bad}"}}"#,
             pk.to_hex(),
-            ok_lease.to_hex()
+            lease(1).to_hex()
         );
         let (status, answer) = send(&harness.app_path, "POST", "/v1/nip98", Some(&body));
         assert_eq!(
@@ -393,14 +451,14 @@ fn e3b_1_refusal_table_each_refused_and_nothing_signed() {
     // The window ends: refused from the second it ends.
     harness.clock.set(UnixTime::from_secs(T0 + 5));
     assert_eq!(
-        refused_code(app.sign(&pk, ended, "GET", &good, None)),
+        refused_code(harness.app.sign(&pk, lease(2), "GET", &good, None)),
         codes::NO_WINDOW,
         "window ended"
     );
     // A disabled key is refused even with a window that was open.
     harness.admin.disable(&pk, 3).expect("disable");
     assert_eq!(
-        refused_code(app.sign(&pk, ok_lease, "GET", &good, None)),
+        refused_code(harness.app.sign(&pk, lease(1), "GET", &good, None)),
         codes::KEY_DISABLED,
         "disabled after its window opened"
     );
@@ -1131,7 +1189,6 @@ fn e3b_2a_oversize_and_slow_requests_are_refused() {
     let request = b"POST /v1/nip98 HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
     let mut answer = Vec::new();
     for byte in request {
-        use std::io::Write as _;
         if stream.write_all(&[*byte]).is_err() {
             break;
         }
@@ -1140,7 +1197,6 @@ fn e3b_2a_oversize_and_slow_requests_are_refused() {
             break;
         }
     }
-    use std::io::Read as _;
     let _ = stream.read_to_end(&mut answer);
     let text = String::from_utf8_lossy(&answer);
     assert!(
