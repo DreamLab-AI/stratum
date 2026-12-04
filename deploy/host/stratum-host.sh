@@ -873,7 +873,7 @@ do_check() {
         out "INFO  item 8 application images: tenant daemon not reachable, images not listed"
     fi
 
-    if ((fails)); then out "check: $fails item(s) failed"; return 1; fi
+    if ((fails)); then out "check: $fails item(s) failed"; exit 1; fi
     out "check: all items pass"
     return 0
 }
