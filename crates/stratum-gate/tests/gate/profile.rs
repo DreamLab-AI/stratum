@@ -37,6 +37,39 @@ fn card_path(owner: &str) -> String {
     format!("/pods/{owner}/profile/card")
 }
 
+/// An unsigned request with `method` for `target`, closing the connection.
+fn req(method: &str, target: &str) -> Vec<u8> {
+    format!("{method} {target} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n").into_bytes()
+}
+
+/// The bytes of a raw answer up to and including the blank line.
+fn head_of(raw: &[u8]) -> &[u8] {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a head");
+    &raw[..end + 4]
+}
+
+/// The decision on the last log line.
+fn last_decision(h: &Harness) -> String {
+    let text = h.log.text();
+    let line = text.lines().last().expect("a log line");
+    let entry: serde_json::Value = serde_json::from_str(line).expect("json line");
+    entry["decision"].as_str().expect("decision").to_owned()
+}
+
+/// Waits until the upstream stand-in has received `n` requests.
+async fn wait_upstream(h: &Harness, n: usize) {
+    for _ in 0..500 {
+        if h.upstream.count() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.upstream.count(), n, "requests upstream");
+}
+
 /// A gate whose upstream serves a public card.
 async fn harness() -> Harness {
     let h = Harness::start().await;
@@ -49,12 +82,19 @@ fn names(r: &Reply) -> Vec<String> {
     r.headers.iter().map(|(n, _)| n.clone()).collect()
 }
 
-/// E3a.12, E3a.14: an unsigned `GET` of exactly the profile path is served
-/// for an `active`, `provisioned` or `suspended` owner, with exactly the
-/// seven permitted fields (plus `Connection: close`, the framing field the
-/// gate adds when the connection ends) and the stored bytes.
+/// E3a.12, E3a.14: an unsigned `GET` or `HEAD` of exactly the profile
+/// path is served for an `active`, `provisioned` or `suspended` owner,
+/// with exactly the seven permitted fields (plus `Connection: close`, the
+/// framing field the gate adds when the connection ends); `GET` carries the
+/// stored bytes and `HEAD` the length a `GET` has and no body.
 #[tokio::test]
 async fn e3a_12_profile_is_served_for_listed_owners_with_exactly_the_permitted_fields() {
+    for method in ["GET", "HEAD"] {
+        served_matrix(method).await;
+    }
+}
+
+async fn served_matrix(method: &str) {
     let p = key(5);
     let pp = pk(&p);
     let h = Harness::start_with(|o| o, |dir| dir.members.push((pp.clone(), "provisioned"))).await;
@@ -62,8 +102,9 @@ async fn e3a_12_profile_is_served_for_listed_owners_with_exactly_the_permitted_f
     let b = pk(&h.b);
     apply(&h, |d| set_state(d, &b, "suspended")).await;
     for owner in [pk(&h.a), pp.clone(), pk(&h.b)] {
-        let r = send(h.addr, &get_req(&card_path(&owner), None)).await;
-        assert_eq!(r.status, 200, "served for {owner}");
+        let raw = send_raw(h.addr, &req(method, &card_path(&owner))).await;
+        let r = parse_reply(&raw).expect("reply");
+        assert_eq!(r.status, 200, "{method}: served for {owner}");
         assert_eq!(
             names(&r),
             [
@@ -76,13 +117,13 @@ async fn e3a_12_profile_is_served_for_listed_owners_with_exactly_the_permitted_f
                 "Cache-Control",
                 "Connection"
             ],
-            "exactly these fields"
+            "{method}: exactly these fields"
         );
         assert_eq!(r.header("content-type"), Some("text/turtle"), "type");
         assert_eq!(
             r.header("content-length"),
             Some(CARD.len().to_string().as_str()),
-            "length"
+            "{method}: the length a GET has"
         );
         assert_eq!(r.header("etag"), Some("\"89f0\""), "etag");
         assert_eq!(
@@ -98,9 +139,20 @@ async fn e3a_12_profile_is_served_for_listed_owners_with_exactly_the_permitted_f
         assert_eq!(r.header("content-security-policy"), Some("sandbox"), "csp");
         assert_eq!(r.header("cache-control"), Some("no-store"), "no-store");
         assert_eq!(r.header("connection"), Some("close"), "framing");
-        assert_eq!(r.body, CARD, "the stored bytes");
+        if method == "GET" {
+            assert_eq!(r.body, CARD, "the stored bytes");
+        } else {
+            assert_eq!(raw.len(), head_of(&raw).len(), "HEAD: no body");
+        }
+        assert!(
+            h.upstream
+                .last()
+                .head
+                .starts_with(&format!("{method} {} HTTP/1.1\r\n", card_path(&owner))),
+            "forwarded as {method}"
+        );
     }
-    assert_eq!(h.upstream.count(), 3, "three reads forwarded");
+    assert_eq!(h.upstream.count(), 3, "{method}: three reads forwarded");
     // The log names the owner, no requester, and the decision.
     let text = h.log.text();
     let line = text.lines().last().expect("line");
@@ -113,14 +165,25 @@ async fn e3a_12_profile_is_served_for_listed_owners_with_exactly_the_permitted_f
 /// E3a.12, E3a.15: for any other owner (never a member, removed, in an
 /// unknown state) the answer is the same 404, byte for byte, as for a
 /// private or missing card, a card of another type or an oversize one.
+///
+/// Run for `GET` and for `HEAD`; each method is compared with its own
+/// reference, since a `HEAD` answer has no body.
 #[tokio::test]
 async fn e3a_12_every_refusal_is_the_same_404() {
+    for method in ["GET", "HEAD"] {
+        refusal_matrix(method).await;
+    }
+}
+
+async fn refusal_matrix(method: &str) {
     let h = harness().await;
     let (pa, pb, pc) = (pk(&h.a), pk(&h.b), pk(&h.c));
-    let reference = send_raw(h.addr, &get_req(&card_path(&pc), None)).await;
+    let reference = send_raw(h.addr, &req(method, &card_path(&pc))).await;
     let r = parse_reply(&reference).expect("reply");
-    assert_eq!(r.status, 404, "never a member");
-    assert_eq!(r.error_code(), "not_found", "code");
+    assert_eq!(r.status, 404, "{method}: never a member");
+    if method == "GET" {
+        assert_eq!(r.error_code(), "not_found", "code");
+    }
     assert_eq!(h.upstream.count(), 0, "not forwarded for a stranger");
     let big = vec![b'x'; 65_537];
     let upstream_refusals: Vec<(&str, Vec<u8>)> = vec![
@@ -177,20 +240,27 @@ async fn e3a_12_every_refusal_is_the_same_404() {
     ];
     for (what, answer) in upstream_refusals {
         h.upstream.set(Behaviour::Respond(answer));
-        let raw = send_raw(h.addr, &get_req(&card_path(&pa), None)).await;
-        assert_eq!(raw, reference, "{what}: the same 404, byte for byte");
+        let raw = send_raw(h.addr, &req(method, &card_path(&pa))).await;
+        assert_eq!(
+            raw, reference,
+            "{method} {what}: the same 404, byte for byte"
+        );
     }
     // A removed owner, and an owner in a state the gate does not know.
     h.upstream.set(Behaviour::Respond(turtle_ok(CARD)));
     let gone = pb.clone();
     apply(&h, |d| d.members.retain(|(pk, _)| *pk != gone)).await;
-    let raw = send_raw(h.addr, &get_req(&card_path(&pb), None)).await;
-    assert_eq!(raw, reference, "removed owner");
+    let raw = send_raw(h.addr, &req(method, &card_path(&pb))).await;
+    assert_eq!(raw, reference, "{method}: removed owner");
     let a = pk(&h.a);
     apply(&h, |d| set_state(d, &a, "dormant")).await;
-    let raw = send_raw(h.addr, &get_req(&card_path(&pa), None)).await;
-    assert_eq!(raw, reference, "unknown owner");
-    assert_eq!(h.upstream.count(), 8, "only the eight listed-owner reads");
+    let raw = send_raw(h.addr, &req(method, &card_path(&pa))).await;
+    assert_eq!(raw, reference, "{method}: unknown owner");
+    assert_eq!(
+        h.upstream.count(),
+        8,
+        "{method}: only the eight listed-owner reads"
+    );
 }
 
 /// E3a.14: a card of exactly 64 KiB is served, by `GET` as a stated length
@@ -532,7 +602,12 @@ async fn e3a_13_raw_byte_refusal_table() {
     for (what, raw, status, code) in &rows {
         let r = send(h.addr, raw.as_bytes()).await;
         assert_eq!(r.status, *status, "{what}: status");
-        assert_eq!(r.error_code(), *code, "{what}: code");
+        if raw.starts_with("HEAD ") {
+            // A `HEAD` refusal has no body to carry the code (review R16).
+            assert!(r.body.is_empty(), "{what}: no body");
+        } else {
+            assert_eq!(r.error_code(), *code, "{what}: code");
+        }
         if *status == 401 {
             assert_eq!(
                 r.header("www-authenticate"),
@@ -614,4 +689,165 @@ async fn e3a_14_one_log_line_per_profile_request() {
         "no status when nothing was written"
     );
     release.notify_waiters();
+}
+
+/// Sends `raw` and reads until the gate closes, for up to 15 s; returns the
+/// bytes and how long the connection lasted.
+async fn send_timed(addr: std::net::SocketAddr, raw: Vec<u8>) -> (Vec<u8>, Duration) {
+    let at = tokio::time::Instant::now();
+    let mut s = TcpStream::connect(addr).await.expect("connect");
+    s.write_all(&raw).await.expect("write");
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), s.read_to_end(&mut buf))
+        .await
+        .expect("closed within 15 s")
+        .expect("read");
+    (buf, at.elapsed())
+}
+
+/// E3a.14, review R48: with the default options, an exchange is closed
+/// with no answer 10 s after the gate took it up, not sooner; and after 32
+/// reads have all timed out, all 32 slots are back: 32 more are taken up
+/// at once and the 33rd is 503.
+#[tokio::test]
+async fn e3a_14_default_deadline_is_10_s_and_every_slot_comes_back() {
+    let h = harness().await;
+    let target = card_path(&pk(&h.a));
+    let first = Arc::new(Notify::new());
+    h.upstream
+        .set(Behaviour::Hold(Arc::clone(&first), turtle_ok(CARD)));
+    let n = stratum_gate::MAX_PROFILE_READS;
+    let timed: Vec<_> = (0..n)
+        .map(|_| tokio::spawn(send_timed(h.addr, get_req(&target, None))))
+        .collect();
+    for t in timed {
+        let (raw, lasted) = t.await.expect("task");
+        assert!(raw.is_empty(), "closed with no answer");
+        assert!(
+            lasted >= Duration::from_millis(9_900),
+            "not before the 10 s deadline: {lasted:?}"
+        );
+        assert!(
+            lasted < Duration::from_millis(11_500),
+            "at the 10 s deadline: {lasted:?}"
+        );
+    }
+    assert_eq!(h.upstream.count(), n, "each was forwarded once");
+    let second = Arc::new(Notify::new());
+    h.upstream
+        .set(Behaviour::Hold(Arc::clone(&second), turtle_ok(CARD)));
+    let held: Vec<_> = (0..n)
+        .map(|_| tokio::spawn(send_timed(h.addr, get_req(&target, None))))
+        .collect();
+    wait_upstream(&h, 2 * n).await;
+    let r = send(h.addr, &get_req(&target, None)).await;
+    assert_eq!(r.status, 503, "the 33rd, after the timeouts");
+    assert_eq!(last_decision(&h), "profile_busy", "decision");
+    second.notify_waiters();
+    for t in held {
+        let (raw, _) = t.await.expect("task");
+        assert_eq!(
+            parse_reply(&raw).expect("reply").status,
+            200,
+            "the 32 complete"
+        );
+    }
+}
+
+/// Review R12: the owner is judged against the directory held when the
+/// answer is written, not the one held when the request arrived. An owner
+/// removed while the exchange is in flight gets the same 404 as a
+/// stranger, and the card is not relayed.
+#[tokio::test]
+async fn r12_owner_removed_during_the_exchange_is_404() {
+    let h = harness().await;
+    let (pa, pc) = (pk(&h.a), pk(&h.c));
+    let reference = send_raw(h.addr, &get_req(&card_path(&pc), None)).await;
+    let release = Arc::new(Notify::new());
+    h.upstream
+        .set(Behaviour::Hold(Arc::clone(&release), turtle_ok(CARD)));
+    let addr = h.addr;
+    let raw = get_req(&card_path(&pa), None);
+    let read = tokio::spawn(async move { send_raw(addr, &raw).await });
+    wait_upstream(&h, 1).await;
+    let gone = pa.clone();
+    apply(&h, |d| d.members.retain(|(pk, _)| *pk != gone)).await;
+    release.notify_one();
+    let raw = read.await.expect("task");
+    assert_eq!(raw, reference, "the stranger's 404, byte for byte");
+    assert_eq!(last_decision(&h), "profile_owner_not_member", "decision");
+}
+
+/// Review R12, R13: an expired lease serves nothing from a pod, the
+/// profile included. A lease that runs out while the profile exchange is
+/// in flight gets 503 `lease_expired`, and the card is not relayed.
+#[tokio::test]
+async fn r12_lease_running_out_during_the_exchange_is_503() {
+    let h = harness().await;
+    h.controller.stop().await;
+    h.clock.advance(299);
+    let release = Arc::new(Notify::new());
+    h.upstream
+        .set(Behaviour::Hold(Arc::clone(&release), turtle_ok(CARD)));
+    let addr = h.addr;
+    let raw = get_req(&card_path(&pk(&h.a)), None);
+    let read = tokio::spawn(async move { send(addr, &raw).await });
+    wait_upstream(&h, 1).await;
+    h.clock.advance(1);
+    release.notify_one();
+    let r = read.await.expect("task");
+    assert_eq!(r.status, 503, "lease ran out during the exchange");
+    assert_eq!(last_decision(&h), "lease_expired", "decision");
+}
+
+/// Review R16: a refusal of a `HEAD` request carries the same status and
+/// fields as the `GET` refusal, `Content-Length` included, and no body:
+/// on the profile route (a stranger's card), for an unsigned neighbour
+/// (401), for a malformed path (400) and on a signed route (403).
+#[tokio::test]
+async fn r16_refusals_of_head_carry_no_body() {
+    let h = harness().await;
+    let (pa, pb, pc) = (pk(&h.a), pk(&h.b), pk(&h.c));
+    apply(&h, |d| set_state(d, &pb, "suspended")).await;
+    let auth = |method: &str, target: &str| sign(&h.a, method, target, None, h.now());
+    let suspended = format!("/pods/{pb}/x");
+    let cases: Vec<(&str, Vec<u8>, Vec<u8>)> = vec![
+        (
+            "a stranger's card",
+            req("GET", &card_path(&pc)),
+            req("HEAD", &card_path(&pc)),
+        ),
+        (
+            "an unsigned neighbour",
+            req("GET", &format!("/pods/{pa}/profile/other")),
+            req("HEAD", &format!("/pods/{pa}/profile/other")),
+        ),
+        (
+            "a malformed path",
+            req("GET", &format!("/pods/{pa}/profile//card")),
+            req("HEAD", &format!("/pods/{pa}/profile//card")),
+        ),
+        (
+            "a suspended owner, signed",
+            get_req(&suspended, Some(&auth("GET", &suspended))),
+            format!(
+                "HEAD {suspended} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nAuthorization: {}\r\n\r\n",
+                auth("HEAD", &suspended)
+            )
+            .into_bytes(),
+        ),
+    ];
+    for (what, get, head) in cases {
+        let got = send_raw(h.addr, &get).await;
+        let headed = send_raw(h.addr, &head).await;
+        let r = parse_reply(&got).expect("reply");
+        assert!(r.status >= 400, "{what}: a refusal");
+        assert!(!r.body.is_empty(), "{what}: GET has the JSON body");
+        assert_eq!(
+            headed,
+            head_of(&got),
+            "{what}: HEAD has the GET refusal's head and no body"
+        );
+    }
+    assert_eq!(h.upstream.count(), 0, "nothing forwarded");
 }

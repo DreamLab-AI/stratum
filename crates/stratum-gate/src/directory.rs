@@ -20,6 +20,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use stratum_node_core::{DidNostr, DirectoryMemberState, MemberState, UnixTime};
+
+use crate::clock::Clock;
 use tokio::sync::watch;
 
 /// Longest lease the gate grants a directory answer: 300 seconds. An answer
@@ -319,6 +321,18 @@ pub(crate) enum WriteRefusal {
     NoDirectory,
 }
 
+/// Why the unsigned profile read is refused by [`State::profile_check`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileRefusal {
+    /// No directory: 503, as decision 3.
+    NoDirectory,
+    /// The lease has run out: 503, as decision 3.
+    LeaseExpired,
+    /// The owner is not `provisioned`, `active` or `suspended` in the
+    /// directory held now: the same 404 as a private or missing card.
+    NotServed,
+}
+
 #[derive(Debug)]
 struct Inner {
     directory: Option<Arc<Directory>>,
@@ -373,11 +387,38 @@ impl State {
         self.lock().directory.clone()
     }
 
-    /// Whether a directory is held and its lease has not run out, by the
-    /// monotonic reading `now`.
-    pub(crate) fn lease_current(&self, now: Duration) -> bool {
+    /// Whether a directory is held and its lease has not run out, by
+    /// `clock`'s monotonic reading taken once the lock is held.
+    pub(crate) fn lease_current(&self, clock: &dyn Clock) -> bool {
         let inner = self.lock();
+        // Read after the lock is taken, so a wait for it cannot carry an
+        // old reading past the end of the lease.
+        let now = clock.monotonic();
         inner.directory.is_some() && now < inner.lease_until
+    }
+
+    /// The unsigned profile read's test, under one lock and by a clock read
+    /// once the lock is held: a directory is held, its lease is current,
+    /// and `owner` is `provisioned`, `active` or `suspended` in the
+    /// directory held now. The handler runs it before forwarding and again
+    /// once the answer is in, before writing it.
+    pub(crate) fn profile_check(
+        &self,
+        clock: &dyn Clock,
+        owner: &DidNostr,
+    ) -> Result<(), ProfileRefusal> {
+        let inner = self.lock();
+        let now = clock.monotonic();
+        let Some(directory) = inner.directory.as_ref() else {
+            return Err(ProfileRefusal::NoDirectory);
+        };
+        if now >= inner.lease_until {
+            return Err(ProfileRefusal::LeaseExpired);
+        }
+        if !directory.serves_profile(owner) {
+            return Err(ProfileRefusal::NotServed);
+        }
+        Ok(())
     }
 
     /// The epoch and revision held, for the next directory request.
@@ -426,17 +467,20 @@ impl State {
     }
 
     /// The last step of decision 9: under one lock, tests the lease
-    /// against the monotonic reading `now` (the time the body finished
-    /// arriving, which may be up to the body deadline after decision 3);
+    /// against `clock`'s monotonic reading, taken once the lock is held
+    /// (after the body has arrived, which may be up to the body deadline
+    /// after decision 3);
     /// then, against the directory held now, the membership of both ends
     /// and, for a `PUT`, the owner's quota; then, for a write, `pod_writes`;
     /// and takes a permit for a write. A read takes none and gets `None`.
     pub(crate) fn take_permit(
         self: &Arc<Self>,
-        now: Duration,
+        clock: &dyn Clock,
         ends: Ends<'_>,
     ) -> Result<Option<WritePermit>, WriteRefusal> {
         let mut inner = self.lock();
+        // Read after the lock is taken (review R13).
+        let now = clock.monotonic();
         let Some(directory) = inner.directory.as_ref() else {
             return Err(WriteRefusal::NoDirectory);
         };
@@ -491,6 +535,12 @@ impl Drop for WritePermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ManualClock;
+
+    /// A clock reading `secs` on both scales.
+    fn at(secs: u64) -> ManualClock {
+        ManualClock::new(secs)
+    }
 
     const PK_A: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
@@ -576,25 +626,21 @@ mod tests {
     #[test]
     fn lease_runs_out() {
         let state = State::new(UnixTime::from_secs(1000));
-        assert!(!state.lease_current(Duration::from_secs(1000)), "none yet");
+        assert!(!state.lease_current(&at(1000)), "none yet");
         state.apply(answer("aa", 1, "open"), Duration::from_secs(1000));
-        assert!(state.lease_current(Duration::from_secs(1299)), "inside");
-        assert!(!state.lease_current(Duration::from_secs(1300)), "expired");
+        assert!(state.lease_current(&at(1299)), "inside");
+        assert!(!state.lease_current(&at(1300)), "expired");
     }
 
     #[test]
     fn permits_drained_and_taint() {
         let state = Arc::new(State::new(UnixTime::from_secs(1000)));
         state.apply(answer("aa", 1, "open"), Duration::from_secs(1000));
-        let permit = state
-            .take_permit(Duration::from_secs(1000), put())
-            .expect("open");
+        let permit = state.take_permit(&at(1000), put()).expect("open");
         assert_eq!(state.permits(), 1, "held");
         state.apply(answer("aa", 2, "paused"), Duration::from_secs(1001));
         assert_eq!(
-            state
-                .take_permit(Duration::from_secs(1001), put())
-                .map(|_| ()),
+            state.take_permit(&at(1001), put()).map(|_| ()),
             Err(WriteRefusal::Paused),
             "paused"
         );
@@ -618,9 +664,7 @@ mod tests {
         assert!(!state.report(UnixTime::from_secs(1160)).tainted, "over");
         state.apply(answer("aa", 3, "low_space"), Duration::from_secs(1200));
         assert_eq!(
-            state
-                .take_permit(Duration::from_secs(1200), put())
-                .map(|_| ()),
+            state.take_permit(&at(1200), put()).map(|_| ()),
             Err(WriteRefusal::LowSpace),
             "low"
         );
@@ -637,29 +681,21 @@ mod tests {
     fn permit_tests_the_lease_at_the_time_it_is_taken() {
         let state = Arc::new(State::new(UnixTime::from_secs(1000)));
         assert_eq!(
-            state
-                .take_permit(Duration::from_secs(1000), put())
-                .map(|_| ()),
+            state.take_permit(&at(1000), put()).map(|_| ()),
             Err(WriteRefusal::NoDirectory),
             "no directory"
         );
         state.apply(answer("aa", 1, "open"), Duration::from_secs(1000));
-        let permit = state
-            .take_permit(Duration::from_secs(1299), put())
-            .expect("inside");
+        let permit = state.take_permit(&at(1299), put()).expect("inside");
         drop(permit);
         assert_eq!(
-            state
-                .take_permit(Duration::from_secs(1300), put())
-                .map(|_| ()),
+            state.take_permit(&at(1300), put()).map(|_| ()),
             Err(WriteRefusal::LeaseExpired),
             "lease over"
         );
         state.apply(answer("aa", 2, "paused"), Duration::from_secs(1000));
         assert_eq!(
-            state
-                .take_permit(Duration::from_secs(1300), put())
-                .map(|_| ()),
+            state.take_permit(&at(1300), put()).map(|_| ()),
             Err(WriteRefusal::LeaseExpired),
             "lease before pause"
         );
@@ -774,11 +810,8 @@ mod tests {
         let state = State::new(UnixTime::from_secs(0));
         let sent = Duration::from_secs(1000);
         assert!(state.apply(answer("aa", 1, "open"), sent), "applied late");
-        assert!(state.lease_current(Duration::from_secs(1299)), "inside");
-        assert!(
-            !state.lease_current(Duration::from_secs(1300)),
-            "300 s after sending"
-        );
+        assert!(state.lease_current(&at(1299)), "inside");
+        assert!(!state.lease_current(&at(1300)), "300 s after sending");
     }
 
     /// E3a.6 and E3a.21 at the lock: the re-test reads the directory held
@@ -807,20 +840,20 @@ mod tests {
             owner,
             access,
         };
-        let at = Duration::from_secs(1000);
+        let now = at(1000);
         apply(
             1,
             format!(r#"{{"pk":"{PK_A}","state":"active"}},{{"pk":"{PK_B}","state":"active"}}"#),
             "open",
         );
         let permit = state
-            .take_permit(at, ends(&a, &b, Access::Put))
+            .take_permit(&now, ends(&a, &b, Access::Put))
             .expect("admitted");
         assert!(permit.is_some(), "a write takes a permit");
         drop(permit);
         assert!(
             state
-                .take_permit(at, ends(&a, &b, Access::Read))
+                .take_permit(&now, ends(&a, &b, Access::Read))
                 .expect("read")
                 .is_none(),
             "a read takes none"
@@ -840,7 +873,7 @@ mod tests {
             (&a, &b, Access::Read),
         ] {
             assert_eq!(
-                state.take_permit(at, ends(r, o, access)).map(|_| ()),
+                state.take_permit(&now, ends(r, o, access)).map(|_| ()),
                 Err(WriteRefusal::Suspended),
                 "suspension before quota and pause"
             );
@@ -852,12 +885,16 @@ mod tests {
             "open",
         );
         assert_eq!(
-            state.take_permit(at, ends(&a, &b, Access::Put)).map(|_| ()),
+            state
+                .take_permit(&now, ends(&a, &b, Access::Put))
+                .map(|_| ()),
             Err(WriteRefusal::Suspended),
             "unknown owner"
         );
         assert_eq!(
-            state.take_permit(at, ends(&b, &a, Access::Put)).map(|_| ()),
+            state
+                .take_permit(&now, ends(&b, &a, Access::Put))
+                .map(|_| ()),
             Err(WriteRefusal::Suspended),
             "unknown requester"
         );
@@ -870,38 +907,94 @@ mod tests {
             "open",
         );
         assert_eq!(
-            state.take_permit(at, ends(&a, &b, Access::Put)).map(|_| ()),
+            state
+                .take_permit(&now, ends(&a, &b, Access::Put))
+                .map(|_| ()),
             Err(WriteRefusal::OverQuota),
             "put over quota"
         );
         assert!(
-            state.take_permit(at, ends(&b, &b, Access::Delete)).is_ok(),
+            state
+                .take_permit(&now, ends(&b, &b, Access::Delete))
+                .is_ok(),
             "delete over quota"
         );
         assert!(
-            state.take_permit(at, ends(&a, &a, Access::Put)).is_ok(),
+            state.take_permit(&now, ends(&a, &a, Access::Put)).is_ok(),
             "another tenant unaffected"
         );
         // B removed (no longer listed): Step 2's refusals for each role.
         apply(5, format!(r#"{{"pk":"{PK_A}","state":"active"}}"#), "open");
         assert_eq!(
-            state.take_permit(at, ends(&a, &b, Access::Put)).map(|_| ()),
+            state
+                .take_permit(&now, ends(&a, &b, Access::Put))
+                .map(|_| ()),
             Err(WriteRefusal::OwnerNotMember),
             "owner gone"
         );
         assert_eq!(
-            state.take_permit(at, ends(&b, &a, Access::Put)).map(|_| ()),
+            state
+                .take_permit(&now, ends(&b, &a, Access::Put))
+                .map(|_| ()),
             Err(WriteRefusal::NotMember),
             "requester gone"
         );
         // The lease is tested before the membership.
         assert_eq!(
             state
-                .take_permit(Duration::from_secs(1300), ends(&b, &a, Access::Put))
+                .take_permit(&at(1300), ends(&b, &a, Access::Put))
                 .map(|_| ()),
             Err(WriteRefusal::LeaseExpired),
             "lease first"
         );
         assert_eq!(state.permits(), 0, "none held");
+    }
+
+    /// A clock that records, each time it is read, whether the state's
+    /// lock was held at that moment.
+    #[derive(Debug)]
+    struct ProbeClock {
+        state: Arc<State>,
+        secs: u64,
+        under_lock: Mutex<Vec<bool>>,
+    }
+
+    impl Clock for ProbeClock {
+        fn now(&self) -> UnixTime {
+            UnixTime::from_secs(self.secs)
+        }
+
+        fn monotonic(&self) -> Duration {
+            let held = matches!(
+                self.state.inner.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            self.under_lock.lock().expect("probe lock").push(held);
+            Duration::from_secs(self.secs)
+        }
+    }
+
+    /// Review R13: the lease is tested against a clock read after the
+    /// state's lock is taken, so a wait for the lock cannot carry an old
+    /// reading past the end of the lease. Holds for the permit test after
+    /// the body and for decision 3.
+    #[test]
+    fn r13_the_lease_clock_is_read_under_the_lock() {
+        let state = Arc::new(State::new(UnixTime::from_secs(1000)));
+        state.apply(answer("aa", 1, "open"), Duration::from_secs(1000));
+        let probe = ProbeClock {
+            state: Arc::clone(&state),
+            secs: 1100,
+            under_lock: Mutex::new(Vec::new()),
+        };
+        assert!(state.lease_current(&probe), "inside the lease");
+        let permit = state.take_permit(&probe, put()).expect("inside the lease");
+        drop(permit);
+        let readings = probe.under_lock.lock().expect("probe lock").clone();
+        assert_eq!(
+            readings,
+            [true, true],
+            "each reading taken with the lock held"
+        );
     }
 }

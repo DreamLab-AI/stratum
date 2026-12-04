@@ -51,7 +51,6 @@ impl BodyBudget {
     }
 
     /// Bytes reserved now.
-    #[cfg(test)]
     pub(crate) fn used(&self) -> u64 {
         *self.lock()
     }

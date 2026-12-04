@@ -519,7 +519,7 @@ async fn lease_is_tested_again_once_the_body_is_in() {
     h.clock.advance(299);
     // Signed at T0 + 299, so still fresh at T0 + 300.
     let raw = h.signed_put(&h.a, &target, b"0123456789");
-    let r = crate::common::send_split(h.addr, &raw, 5, async { h.clock.advance(1) }).await;
+    let r = crate::common::send_split(&h, &raw, 5, async { h.clock.advance(1) }).await;
     assert_eq!(r.status, 503, "lease ran out while the body arrived");
     assert_eq!(r.error_code(), "gate_unavailable", "code");
     assert_eq!(h.upstream.count(), 0, "nothing forwarded");

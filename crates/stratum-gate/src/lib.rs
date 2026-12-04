@@ -17,7 +17,8 @@
 //! 1. grammar (400), path outside the allow-list (404), path shape (400);
 //! 2. `Host` other than the canonical authority (421), `Origin` other than
 //!    the canonical origin (403);
-//! 3. no directory, or its lease has run out (503 `lease_expired`; this
+//! 3. no directory, or its lease has run out (503 `gate_unavailable`, logged
+//!    as `lease_expired` when the lease has run out; this
 //!    also covers the unsigned profile read, so a gate whose lease has run
 //!    out serves nothing from a pod);
 //! 4. method other than `GET`, `HEAD`, `PUT`, `DELETE`, or `DELETE` of a
@@ -85,10 +86,18 @@
 //! `Cache-Control: no-store`, plus `Connection: close` when the connection
 //! ends; the body for `GET` only. Every other upstream answer is the gate's
 //! own 404; an upstream that cannot be reached or breaks off is 503
-//! `pod_unavailable`; an exchange not finished within [`PROFILE_DEADLINE`]
-//! has its connection closed with no answer. It takes no write permit, no
-//! body budget and no replay entry. A later request on the same connection
-//! is judged on its own.
+//! `pod_unavailable`; an exchange whose answer, served or refused, is not
+//! written within [`PROFILE_DEADLINE`] has its connection closed with no
+//! answer, and a slot is held until its answer is written. The owner's
+//! state and the lease are tested against the directory held at the time,
+//! under the directory's lock, before forwarding and again once the answer
+//! is in: an owner no longer listed then gets the same 404, and a lease run
+//! out by then gets 503, so the card is not relayed. It takes no write
+//! permit, no body budget and no replay entry. A later request on the same
+//! connection is judged on its own.
+//!
+//! A refusal of a `HEAD` request carries the same status and fields as the
+//! `GET` refusal, `Content-Length` included, and no body.
 //!
 //! `/api/v1/admission/…` goes through the grammar, `Host` and `Origin`, the
 //! rate limit on `redeem` (429 with `Retry-After`) and a 64 KiB body limit,
@@ -204,9 +213,9 @@ pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// refused with 503.
 pub const MAX_PROFILE_READS: usize = 32;
 
-/// Longest an unsigned profile exchange may take, from the gate's decision
-/// to forward it until its answer is written: 10 seconds. Past it the
-/// connection is closed with no answer.
+/// Longest an unsigned profile exchange may take, from the moment the gate
+/// takes it up as the profile read until its answer, served or refused, is
+/// written: 10 seconds. Past it the connection is closed with no answer.
 pub const PROFILE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The default listen address, `127.0.0.1:7461`.
@@ -456,6 +465,7 @@ pub struct GateHandle {
     shutdown: Option<oneshot::Sender<()>>,
     accept: JoinHandle<()>,
     poller: JoinHandle<()>,
+    body_budget: Arc<BodyBudget>,
 }
 
 impl GateHandle {
@@ -468,6 +478,30 @@ impl GateHandle {
     /// every start.
     pub fn boot_id(&self) -> &str {
         &self.boot_id
+    }
+
+    /// Returns how many bytes are reserved from the body budget now.
+    ///
+    /// A pod request reserves its declared `Content-Length` once its head
+    /// has passed every decision taken before the body (the quota test
+    /// included), immediately before the first body byte is read, and
+    /// returns it when the upstream exchange ends or the request is
+    /// refused. A non-zero value therefore means some request is reading
+    /// or holding a body.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use stratum_gate::GateOptions;
+    ///
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// let gate = stratum_gate::start(GateOptions::new("pod:3000", "/run/stratum")).await?;
+    /// assert_eq!(gate.body_bytes_reserved(), 0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn body_bytes_reserved(&self) -> u64 {
+        self.body_budget.used()
     }
 
     /// Stops accepting connections and stops the directory client.
@@ -526,6 +560,7 @@ pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
         policy: RequestPolicy::new(),
         profile_slots: Arc::new(Semaphore::new(MAX_PROFILE_READS)),
     });
+    let body_budget = Arc::clone(&shared.body_budget);
     let poller = tokio::spawn(poller::run(Arc::clone(&shared)));
     let (tx, rx) = oneshot::channel();
     let accept = tokio::spawn(accept_loop(listener, shared, rx));
@@ -536,6 +571,7 @@ pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
         shutdown: Some(tx),
         accept,
         poller,
+        body_budget,
     })
 }
 

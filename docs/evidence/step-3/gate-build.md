@@ -46,7 +46,7 @@ Date: 4 December 2026. Scope: `crates/stratum-gate` only. Contract: [step-3a.md]
 
 `State::take_permit(now, Ends { requester, owner, access })` now runs for reads as well as writes. Under one lock, against the directory held now, it applies these checks in order:
 
-1. The lease: 503 `lease_expired`.
+1. The lease: 503 `gate_unavailable`.
 2. `suspended` or unknown at either end: 403 `suspended`, logged with decision `suspended_after_body`.
 3. A requester decision 6 would now refuse: 403 `forbidden`. An owner decision 8 would now refuse: 404.
 4. A `PUT` to an owner now `over_quota`: 507.
@@ -116,7 +116,7 @@ The body follows for `GET` only. The framing field the gate adds is `Connection:
 
 ### 6. Expired lease
 
-Decision 3 comes before the profile branch. So a gate whose lease has run out answers 503 `lease_expired` on every pod route, the unsigned profile read included. An expired lease serves nothing from a pod. 403 `suspended` comes only from a gate that holds the revision.
+Decision 3 comes before the profile branch. So a gate whose lease has run out answers 503 `gate_unavailable` on every pod route, the unsigned profile read included. An expired lease serves nothing from a pod. 403 `suspended` comes only from a gate that holds the revision.
 
 ### 7. Step 2 kept
 
@@ -173,8 +173,8 @@ Integration tests are in `tests/gate/{suspension,profile}.rs`, unit tests in `sr
 
 | ID or finding | What is shown | Test |
 |---|---|---|
-| E3a.2 | The lease runs from the sending of the poll. A poll sent at T0+100 is answered at T0+250; at T0+399 the gate serves, at T0+400 it answers 503 `lease_expired`. Under apply-time reckoning the lease would end at T0+550. One deadline covers head and body: a controller that trickles the body one byte per 100 ms has its poll abandoned and retried, and nothing is applied. Both tests were checked by mutation: restoring apply-time leasing, or the 60 s per-read body stall, makes them fail. | `suspension::e3a_2_lease_runs_from_the_sending_of_the_poll`, `suspension::e3a_2_one_deadline_covers_the_head_and_the_body`; unit `directory::tests::e3a_2_lease_runs_from_the_sending_of_the_poll` |
-| E3a.3, D11 | For each of `GET`, `HEAD`, `PUT` and `DELETE`, five combinations are each 403 `suspended`, with zero upstream requests: B on their own pod, B on A's pod, A on B's pod, B's signed read and write of their own profile, and A on B's profile. A positive control on A's pod is forwarded. With the lease run out, signed requests and the unsigned profile read are 503 `lease_expired`. | `suspension::e3a_3_suspended_member_is_refused_in_both_directions`, `suspension::e3a_3_expired_lease_is_503_not_403` |
+| E3a.2 | The lease runs from the sending of the poll. A poll sent at T0+100 is answered at T0+250; at T0+399 the gate serves, at T0+400 it answers 503 `gate_unavailable`. Under apply-time reckoning the lease would end at T0+550. One deadline covers head and body: a controller that trickles the body one byte per 100 ms has its poll abandoned and retried, and nothing is applied. Both tests were checked by mutation: restoring apply-time leasing, or the 60 s per-read body stall, makes them fail. | `suspension::e3a_2_lease_runs_from_the_sending_of_the_poll`, `suspension::e3a_2_one_deadline_covers_the_head_and_the_body`; unit `directory::tests::e3a_2_lease_runs_from_the_sending_of_the_poll` |
+| E3a.3, D11 | For each of `GET`, `HEAD`, `PUT` and `DELETE`, five combinations are each 403 `suspended`, with zero upstream requests: B on their own pod, B on A's pod, A on B's pod, B's signed read and write of their own profile, and A on B's profile. A positive control on A's pod is forwarded. With the lease run out, signed requests and the unsigned profile read are 503 `gate_unavailable`. | `suspension::e3a_3_suspended_member_is_refused_in_both_directions`, `suspension::e3a_3_expired_lease_is_503_not_403` |
 | E3a.6, D09 | B's own upload, A's upload into B's pod, and B's upload into A's pod, each in flight when B's suspension lands, are 403 `suspended` with decision `suspended_after_body`, never forwarded. A request already holding its permit completes with 201; the next is refused. | `suspension::e3a_6_own_upload_in_flight_when_the_suspension_lands`, `suspension::e3a_6_upload_into_and_from_a_member_suspended_mid_upload`, `suspension::e3a_6_request_holding_a_permit_completes`; unit `directory::tests::e3a_6_recheck_under_the_permit_lock` |
 | E3a.12 | The unsigned `GET` is served for an `active`, a `provisioned` and a `suspended` owner, with exactly the permitted fields in order and the stored bytes. The answer is the same 404, byte for byte, for: a stranger, a removed owner, an unknown-state owner, and upstream 401, 404, 302, JSON-LD, `text/turtle; charset=…`, two content types, over 64 KiB by length, and over 64 KiB chunked. Against the real server, with the pod root private, a neighbouring private file is refused. | `profile::e3a_12_profile_is_served_for_listed_owners_with_exactly_the_permitted_fields`, `profile::e3a_12_every_refusal_is_the_same_404`, `real_pod::e3a_12_profile_read_through_the_gate_against_the_real_pod_server` |
 | E3a.13, D15, D16 | 34 raw-byte rows, each with its Step 2 status and code, and zero upstream requests across the table:<br>- **401 unsigned:** `card.acl`, `card/`, `Card`, `card.ACL`, `profile/`, `profile`, `card.meta`, `card.meta.json`, a neighbour, the pod root, the root ACL, bare `?`, a query, an empty `Authorization` (on both `GET` and `HEAD`), a malformed `Authorization`, unsigned `PUT` and `DELETE`;<br>- **400 path shape or grammar:** `profile//card`, `./`, `x/../`, `%2e`, `card%00`, `#`, a body;<br>- **404:** an upper-case key;<br>- **405:** `POST`, `PATCH`, `OPTIONS`, `PROPFIND`, `TRACE`, `CONNECT`, and lower-case `get` and `head`.<br>A control row, the exact path, is 200. Against the real server, a public `acl:default` on `profile/` makes the pod server serve a neighbour unsigned when asked directly (200). Through the gate, the listing, the neighbour, `card.acl` and `card?x=1` are each 401. | `profile::e3a_13_raw_byte_refusal_table`, `real_pod::e3a_12_…` |
@@ -268,7 +268,7 @@ Each was decided by the trust boundary and the simpler mechanism, and implemente
 
 **The profile read**
 
-6. **The unsigned profile read on an expired lease is not served** (503 `lease_expired`). Decision 3 precedes the profile branch, which fits "an expired lease serves nothing from pods".
+6. **The unsigned profile read on an expired lease is not served** (503 `gate_unavailable`). Decision 3 precedes the profile branch, which fits "an expired lease serves nothing from pods".
 7. **The 33rd unsigned read** gets 503 `gate_unavailable`, the gate's existing code for its own capacity limits; the contract names no code. Upstream failure is `pod_unavailable`, as the contract says.
 8. **`text/turtle` is matched exactly** (ASCII case-insensitive, no parameters). The pod server sends exactly that, and the answer always says exactly that.
 9. **`HEAD` with no `Content-Length`, or with repeated `ETag` or `Last-Modified`, is 404.** The length must be known to be at most 64 KiB, and a repeated field cannot be copied faithfully. When `ETag` or `Last-Modified` is absent it is omitted; the real pod server sends no `Last-Modified`.

@@ -12,7 +12,7 @@ use stratum_node_core::{
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use crate::directory::{Access, Directory, Ends, Standing, WriteRefusal};
+use crate::directory::{Access, Directory, Ends, ProfileRefusal, Standing, WriteRefusal};
 use crate::http::{
     parse_request_head, Conn, ConnectionEnd, HeadError, RequestHead, MAX_HEAD_BYTES,
 };
@@ -55,6 +55,27 @@ enum Side {
     Pod,
     /// The controller's tenant socket: a failed connection is 503.
     Controller,
+}
+
+/// Whether a refusal is written with its JSON body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// The fields and the body: every request but `HEAD`, and a request
+    /// whose head could not be parsed.
+    WithBody,
+    /// The same fields, `Content-Length` included, and no body: the answer
+    /// to `HEAD`.
+    HeadOnly,
+}
+
+impl Framing {
+    fn for_method(method: &str) -> Self {
+        if method == "HEAD" {
+            Self::HeadOnly
+        } else {
+            Self::WithBody
+        }
+    }
 }
 
 /// A response the gate produces itself, in the Step 1 error shape.
@@ -152,6 +173,15 @@ impl Refusal {
         )
     }
 
+    fn profile_refusal(refusal: ProfileRefusal) -> Self {
+        match refusal {
+            ProfileRefusal::NoDirectory => Self::unavailable("no member directory", "no_directory"),
+            ProfileRefusal::LeaseExpired => Self::lease_expired(),
+            // The same 404, field for field, as a private or missing card.
+            ProfileRefusal::NotServed => Self::not_found("profile_owner_not_member"),
+        }
+    }
+
     fn write_refusal(refusal: WriteRefusal) -> Self {
         match refusal {
             WriteRefusal::Suspended => Self::suspended(
@@ -194,7 +224,10 @@ impl Refusal {
         }
     }
 
-    fn encode(&self) -> Vec<u8> {
+    /// The whole answer. For `HEAD` the body is left out and
+    /// `Content-Length` still states its length, so the fields are those
+    /// of the `GET` answer.
+    fn encode(&self, framing: Framing) -> Vec<u8> {
         #[derive(Serialize)]
         struct Inner<'a> {
             code: &'a str,
@@ -222,7 +255,9 @@ impl Refusal {
             out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
         out.extend_from_slice(b"Connection: close\r\n\r\n");
-        out.extend_from_slice(&body);
+        if framing == Framing::WithBody {
+            out.extend_from_slice(&body);
+        }
         out
     }
 }
@@ -238,7 +273,7 @@ pub(crate) async fn serve_connection(shared: Arc<Shared>, stream: TcpStream) {
             Err(HeadError::Grammar(err)) => {
                 let mut entry = Entry::new(shared.clock.now().as_secs());
                 let refusal = Refusal::bad_request(grammar_message(err), "grammar");
-                finish(&shared, &mut conn, &mut entry, &refusal).await;
+                finish(&shared, &mut conn, &mut entry, &refusal, Framing::WithBody).await;
                 break;
             }
             Err(HeadError::Closed | HeadError::TimedOut | HeadError::Io) => break,
@@ -248,7 +283,7 @@ pub(crate) async fn serve_connection(shared: Arc<Shared>, stream: TcpStream) {
         let flow = match parse_request_head(&raw) {
             Err(err) => {
                 let refusal = Refusal::bad_request(grammar_message(err), "grammar");
-                finish(&shared, &mut conn, &mut entry, &refusal).await;
+                finish(&shared, &mut conn, &mut entry, &refusal, Framing::WithBody).await;
                 ConnectionEnd::Close
             }
             Ok(head) => {
@@ -259,7 +294,8 @@ pub(crate) async fn serve_connection(shared: Arc<Shared>, stream: TcpStream) {
                         flow
                     }
                     Err(Stop::Refuse(refusal)) => {
-                        finish(&shared, &mut conn, &mut entry, &refusal).await;
+                        let framing = Framing::for_method(&head.method);
+                        finish(&shared, &mut conn, &mut entry, &refusal, framing).await;
                         ConnectionEnd::Close
                     }
                     Err(Stop::BodyStalled) => {
@@ -301,8 +337,14 @@ fn grammar_message(err: crate::http::GrammarError) -> &'static str {
 
 /// Writes a refusal, logs it, and leaves the connection to be closed. The
 /// write has the same stall deadline as a relayed response.
-async fn finish(shared: &Shared, conn: &mut Conn<TcpStream>, entry: &mut Entry, refusal: &Refusal) {
-    let bytes = refusal.encode();
+async fn finish(
+    shared: &Shared,
+    conn: &mut Conn<TcpStream>,
+    entry: &mut Entry,
+    refusal: &Refusal,
+    framing: Framing,
+) {
+    let bytes = refusal.encode(framing);
     entry.decision = refusal.decision;
     if conn
         .write_all_within(&bytes, shared.timeouts.body)
@@ -433,7 +475,7 @@ async fn pod(
     let now = shared.clock.now();
     // 3. Lease, on the monotonic clock. An expired lease serves nothing
     // from a pod, the unsigned profile read included.
-    if !shared.state.lease_current(shared.clock.monotonic()) {
+    if !shared.state.lease_current(&*shared.clock) {
         return Err(Stop::Refuse(Refusal::lease_expired()));
     }
     // 4. Method.
@@ -456,7 +498,7 @@ async fn pod(
     // the profile path.
     if access == Access::Read && head.get("authorization").is_none() {
         if let Some(owner) = profile_owner(head.target.as_bytes()) {
-            return profile(shared, conn, head, entry, directory, &owner).await;
+            return Ok(profile(shared, conn, head, entry, directory, &owner).await);
         }
     }
     // 5. A well-formed event.
@@ -539,7 +581,7 @@ async fn pod(
     };
     let permit = shared
         .state
-        .take_permit(shared.clock.monotonic(), ends)
+        .take_permit(&*shared.clock, ends)
         .map_err(Refusal::write_refusal)?;
     // 10. The replay reservation, last, by a clock read immediately before
     // it: an event dated before this gate started, during its first
@@ -694,6 +736,15 @@ async fn admission(
 /// The unsigned profile read, between decisions 4 and 5. The parser and
 /// decisions 1 to 4 have run; the target is byte for byte the profile path
 /// of `owner` and there is no `Authorization` field.
+///
+/// Every outcome is written here, within one deadline of
+/// [`PROFILE_DEADLINE`](crate::PROFILE_DEADLINE) from this point, and while
+/// the slot is held for those that took one: past the deadline the
+/// connection is closed with no answer. The owner and the lease are judged
+/// against the directory held now, not the one read when the request
+/// arrived: before forwarding, and again once the answer is in, so a
+/// revision or the end of the lease that lands during the exchange
+/// withholds the card. The caller writes the one log line.
 async fn profile(
     shared: &Arc<Shared>,
     conn: &mut Conn<TcpStream>,
@@ -701,25 +752,73 @@ async fn profile(
     entry: &mut Entry,
     directory: &Directory,
     owner: &DidNostr,
-) -> Result<ConnectionEnd, Stop> {
-    // The same 404, field for field, as a private or missing card.
-    if !directory.serves_profile(owner) {
-        return Err(Stop::Refuse(Refusal::not_found("profile_owner_not_member")));
-    }
-    let Ok(_slot) = Arc::clone(&shared.profile_slots).try_acquire_owned() else {
-        return Err(Stop::Refuse(Refusal::unavailable(
-            "too many unsigned reads in flight",
-            "profile_busy",
-        )));
-    };
+) -> ConnectionEnd {
     let deadline = Instant::now() + shared.timeouts.profile;
-    let fetched = tokio::time::timeout_at(deadline, fetch_profile(shared, head, directory)).await;
-    // The caller writes the one log line for every outcome returned here.
-    let Ok(fetched) = fetched else {
-        entry.decision = "profile_timeout";
-        return Ok(ConnectionEnd::Close);
+    let framing = Framing::for_method(&head.method);
+    if let Err(refusal) = shared.state.profile_check(&*shared.clock, owner) {
+        let refusal = Refusal::profile_refusal(refusal);
+        return refuse_within(shared, conn, entry, &refusal, framing, deadline).await;
+    }
+    let Ok(slot) = Arc::clone(&shared.profile_slots).try_acquire_owned() else {
+        let refusal = Refusal::unavailable("too many unsigned reads in flight", "profile_busy");
+        return refuse_within(shared, conn, entry, &refusal, framing, deadline).await;
     };
-    let card = fetched?;
+    let fetched = tokio::time::timeout_at(deadline, fetch_profile(shared, head, directory)).await;
+    let end = match fetched {
+        Err(_) => {
+            entry.decision = "profile_timeout";
+            ConnectionEnd::Close
+        }
+        Ok(Err(refusal)) => refuse_within(shared, conn, entry, &refusal, framing, deadline).await,
+        Ok(Ok(card)) => match shared.state.profile_check(&*shared.clock, owner) {
+            Err(refusal) => {
+                let refusal = Refusal::profile_refusal(refusal);
+                refuse_within(shared, conn, entry, &refusal, framing, deadline).await
+            }
+            Ok(()) => write_card(shared, conn, head, entry, &card, deadline).await,
+        },
+    };
+    drop(slot);
+    end
+}
+
+/// Writes a refusal on the profile route within `deadline`, and leaves the
+/// connection to be closed. A write that misses the deadline is logged as
+/// `profile_timeout` with no status.
+async fn refuse_within(
+    shared: &Shared,
+    conn: &mut Conn<TcpStream>,
+    entry: &mut Entry,
+    refusal: &Refusal,
+    framing: Framing,
+    deadline: Instant,
+) -> ConnectionEnd {
+    let bytes = refusal.encode(framing);
+    let written = tokio::time::timeout_at(
+        deadline,
+        conn.write_all_within(&bytes, shared.timeouts.body),
+    )
+    .await;
+    if matches!(written, Ok(Ok(()))) {
+        entry.decision = refusal.decision;
+        entry.status = Some(refusal.status);
+        entry.bytes_out = len_u64(bytes.len());
+    } else {
+        entry.decision = "profile_timeout";
+    }
+    ConnectionEnd::Close
+}
+
+/// Writes a served card within `deadline`; the connection stays open
+/// unless the caller asked to close it or the write missed the deadline.
+async fn write_card(
+    shared: &Shared,
+    conn: &mut Conn<TcpStream>,
+    head: &RequestHead,
+    entry: &mut Entry,
+    card: &Card,
+    deadline: Instant,
+) -> ConnectionEnd {
     let end = if head.close {
         ConnectionEnd::Close
     } else {
@@ -735,10 +834,10 @@ async fn profile(
         entry.decision = "profile";
         entry.status = Some(200);
         entry.bytes_out = len_u64(bytes.len());
-        Ok(end)
+        end
     } else {
         entry.decision = "profile_timeout";
-        Ok(ConnectionEnd::Close)
+        ConnectionEnd::Close
     }
 }
 
@@ -808,8 +907,8 @@ async fn fetch_profile(
     shared: &Shared,
     head: &RequestHead,
     directory: &Directory,
-) -> Result<Card, Stop> {
-    let not_found = || Stop::Refuse(Refusal::not_found("profile_not_served"));
+) -> Result<Card, Refusal> {
+    let not_found = || Refusal::not_found("profile_not_served");
     // Only the fixed fields: `Host` and `Connection: close` are added by
     // the request builder. No `Authorization`, no body, no conditional or
     // range field, and Turtle whatever the caller asked for.
@@ -823,7 +922,7 @@ async fn fetch_profile(
     let upstream = Target::Tcp(shared.upstream.clone());
     let answer = exchange(&upstream, &request, shared.timeouts.upstream)
         .await
-        .map_err(|_| Stop::Refuse(Refusal::pod_unavailable()))?;
+        .map_err(|_| Refusal::pod_unavailable())?;
     if answer.head.status != 200 {
         return Err(not_found());
     }
@@ -856,7 +955,7 @@ async fn fetch_profile(
     }
     let body = read_limited(answer, PROFILE_MAX_BYTES, shared.timeouts.upstream)
         .await
-        .map_err(|_| Stop::Refuse(Refusal::pod_unavailable()))?
+        .map_err(|_| Refusal::pod_unavailable())?
         .ok_or_else(not_found)?;
     Ok(Card {
         length: len_u64(body.len()),

@@ -63,12 +63,19 @@ fn assert_suspended(r: &Reply, what: &str) {
     assert_eq!(r.error_code(), "suspended", "{what}: code");
 }
 
-/// The decision recorded on the last log line.
-fn last_decision(h: &Harness) -> String {
+/// The last log line.
+fn last_entry(h: &Harness) -> serde_json::Value {
     let text = h.log.text();
     let line = text.lines().last().expect("a log line");
-    let entry: serde_json::Value = serde_json::from_str(line).expect("json line");
-    entry["decision"].as_str().expect("decision").to_owned()
+    serde_json::from_str(line).expect("json line")
+}
+
+/// The decision recorded on the last log line.
+fn last_decision(h: &Harness) -> String {
+    last_entry(h)["decision"]
+        .as_str()
+        .expect("decision")
+        .to_owned()
 }
 
 /// E3a.3, D11: from a gate holding the revision, every signed request by
@@ -92,7 +99,18 @@ async fn e3a_3_suspended_member_is_refused_in_both_directions() {
         ];
         for (signer, target, what) in cases {
             let r = send(h.addr, &signed(&h, signer, method, &target)).await;
-            assert_suspended(&r, &format!("{method} {what}"));
+            if method == "HEAD" {
+                // A `HEAD` answer has no body to carry the code (review
+                // R16): the status, and the log's decision, say which.
+                assert_eq!(r.status, 403, "{method} {what}: status");
+                assert!(r.body.is_empty(), "{method} {what}: no body");
+                assert!(
+                    last_decision(&h).starts_with("suspended_"),
+                    "{method} {what}: decision"
+                );
+            } else {
+                assert_suspended(&r, &format!("{method} {what}"));
+            }
         }
     }
     assert_eq!(h.upstream.count(), 0, "nothing reached the pod server");
@@ -206,14 +224,9 @@ async fn e3a_24_unknown_state_is_refused_in_both_roles_and_others_are_served() {
     // A state that turns unknown while a body arrives is refused as
     // suspended.
     let raw = h.signed_put(&h.a, &format!("/pods/{pd}/up"), b"0123456789");
-    let r = send_split(
-        h.addr,
-        &raw,
-        5,
-        apply(&h, |dir| dir.members[2].1 = "archived"),
-    )
-    .await;
+    let r = send_split(&h, &raw, 5, apply(&h, |dir| dir.members[2].1 = "archived")).await;
     assert_suspended(&r, "owner became unknown mid-upload");
+    assert_eq!(last_decision(&h), "suspended_after_body", "after the body");
     assert_eq!(h.upstream.count(), 3, "not forwarded");
 }
 
@@ -263,13 +276,7 @@ async fn e3a_6_own_upload_in_flight_when_the_suspension_lands() {
     let h = Harness::start().await;
     let b = pk(&h.b);
     let raw = h.signed_put(&h.b, &format!("/pods/{}/up", pk(&h.b)), b"0123456789");
-    let r = send_split(
-        h.addr,
-        &raw,
-        5,
-        apply(&h, |d| set_state(d, &b, "suspended")),
-    )
-    .await;
+    let r = send_split(&h, &raw, 5, apply(&h, |d| set_state(d, &b, "suspended"))).await;
     assert_suspended(&r, "own upload");
     assert_eq!(last_decision(&h), "suspended_after_body", "after the body");
     assert_eq!(h.upstream.count(), 0, "never forwarded");
@@ -282,26 +289,15 @@ async fn e3a_6_upload_into_and_from_a_member_suspended_mid_upload() {
     let h = Harness::start().await;
     let b = pk(&h.b);
     let raw = h.signed_put(&h.a, &format!("/pods/{}/up", pk(&h.b)), b"0123456789");
-    let r = send_split(
-        h.addr,
-        &raw,
-        5,
-        apply(&h, |d| set_state(d, &b, "suspended")),
-    )
-    .await;
+    let r = send_split(&h, &raw, 5, apply(&h, |d| set_state(d, &b, "suspended"))).await;
     assert_suspended(&r, "A into B's pod");
     assert_eq!(last_decision(&h), "suspended_after_body", "after the body");
     apply(&h, |d| set_state(d, &b, "active")).await;
     h.clock.advance(1);
     let raw = h.signed_put(&h.b, &format!("/pods/{}/up", pk(&h.a)), b"0123456789");
-    let r = send_split(
-        h.addr,
-        &raw,
-        5,
-        apply(&h, |d| set_state(d, &b, "suspended")),
-    )
-    .await;
+    let r = send_split(&h, &raw, 5, apply(&h, |d| set_state(d, &b, "suspended"))).await;
     assert_suspended(&r, "B into A's pod");
+    assert_eq!(last_decision(&h), "suspended_after_body", "after the body");
     assert_eq!(h.upstream.count(), 0, "never forwarded");
 }
 
@@ -406,10 +402,17 @@ async fn e3a_21_quota_flag_landing_mid_upload_is_507() {
     let pa = pk(&h.a);
     let raw = h.signed_put(&h.a, &format!("/pods/{pa}/up"), b"0123456789");
     let over = pa.clone();
-    let r = send_split(h.addr, &raw, 5, apply(&h, |d| d.over_quota.push(over))).await;
+    let r = send_split(&h, &raw, 5, apply(&h, |d| d.over_quota.push(over))).await;
     assert_eq!(r.status, 507, "over quota after the body");
     assert_eq!(r.error_code(), "insufficient_storage", "code");
     assert_eq!(last_decision(&h), "over_quota", "decision");
+    // The head-time quota test logs the same decision; only the after-body
+    // test has counted the 10 body bytes.
+    assert_eq!(
+        last_entry(&h)["bytes_in"],
+        raw.len(),
+        "refused once the whole body was in"
+    );
     assert_eq!(h.upstream.count(), 0, "never forwarded");
     // Cleared at the next measurement: the same bytes go through.
     apply(&h, |d| d.over_quota.clear()).await;

@@ -537,6 +537,20 @@ impl Harness {
         panic!("gate never received a directory");
     }
 
+    /// Waits until the gate has reserved a request body from its budget,
+    /// that is until some request has passed every decision on its head and
+    /// is reading its body.
+    pub(crate) async fn wait_body_read(&self) {
+        let gate = self.gate.as_ref().expect("gate running");
+        for _ in 0..500 {
+            if gate.body_bytes_reserved() > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the gate never began reading the body");
+    }
+
     pub(crate) fn now(&self) -> u64 {
         use stratum_gate::Clock as _;
         self.clock.now().as_secs()
@@ -657,35 +671,54 @@ pub(crate) async fn send(addr: SocketAddr, bytes: &[u8]) -> Reply {
         .unwrap_or_else(|| panic!("no response to {:?}", String::from_utf8_lossy(bytes)))
 }
 
+/// Writes `bytes` on a new connection and reads until the gate closes it.
+/// Fails the test if the gate neither closes within 10 s nor ends the
+/// connection cleanly, so a test that expects "closed with no answer"
+/// cannot pass against a gate that simply never answers.
 pub(crate) async fn send_raw(addr: SocketAddr, bytes: &[u8]) -> Vec<u8> {
     let mut stream = TcpStream::connect(addr).await.expect("connect to gate");
     stream.write_all(bytes).await.expect("write");
     let mut raw = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw)).await;
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the gate did not close within 10 s; read so far: {:?}",
+                String::from_utf8_lossy(&raw)
+            )
+        })
+        .unwrap_or_else(|err| panic!("reading the gate's answer failed: {err}"));
     raw
 }
 
-/// Writes `raw` in two parts with the clock moved in between: everything but
-/// the last `tail` bytes, then a pause long enough for the gate to take its
-/// decisions on the head at the old time, then `between` (which moves the
-/// clock, and may send other requests), then the last `tail` bytes. Returns the reply once the gate closes.
+/// Writes `raw` in two parts with the directory or clock changed in
+/// between: everything but the last `tail` bytes; then a wait until the
+/// gate has reserved the body from its budget, which it does only after
+/// every decision on the head and immediately before reading the body;
+/// then `between` (which moves the clock or applies a revision, and may
+/// send other requests); then the last `tail` bytes. Returns the reply
+/// once the gate closes.
 ///
-/// The pause matters: if the clock moved before the gate read the head, the
-/// top-of-request checks would see the new time and a test could pass for
-/// the wrong reason.
+/// The wait matters: if `between` ran before the gate judged the head, the
+/// head's own checks would see the change and a test could pass for the
+/// wrong reason. Each caller also asserts something only the after-body
+/// path produces (its log decision or its `bytes_in`).
 pub(crate) async fn send_split(
-    addr: SocketAddr,
+    h: &Harness,
     raw: &[u8],
     tail: usize,
     between: impl std::future::Future<Output = ()>,
 ) -> Reply {
     let split = raw.len() - tail;
-    let mut stream = TcpStream::connect(addr).await.expect("connect to gate");
+    let mut stream = TcpStream::connect(h.addr).await.expect("connect to gate");
     stream.write_all(&raw[..split]).await.expect("write head");
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    h.wait_body_read().await;
     between.await;
     stream.write_all(&raw[split..]).await.expect("write tail");
     let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf)).await;
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .expect("the gate closes within 10 s")
+        .expect("read the reply");
     parse_reply(&buf).expect("a reply")
 }

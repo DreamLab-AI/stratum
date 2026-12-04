@@ -322,7 +322,7 @@ async fn slow_duplicate_is_refused_after_the_first_entry_was_purged() {
     // The second presentation's head is read at T0; then, at T0 + 61, an
     // unrelated request reaches the replay cache and purges the first
     // entry; then the body is finished.
-    let r = crate::common::send_split(h.addr, &raw, 5, async {
+    let r = crate::common::send_split(&h, &raw, 5, async {
         h.clock.set(T0 + 61);
         purged = send(h.addr, &purge).await.status;
     })
@@ -347,7 +347,7 @@ async fn slow_upload_still_fresh_is_forwarded() {
     let h = Harness::start().await;
     let target = format!("/pods/{}/slow", pk(&h.a));
     let raw = h.signed_put(&h.a, &target, b"0123456789");
-    let r = crate::common::send_split(h.addr, &raw, 5, async { h.clock.advance(60) }).await;
+    let r = crate::common::send_split(&h, &raw, 5, async { h.clock.advance(60) }).await;
     assert_eq!(r.status, 201, "60 s after created_at is still inside");
     assert_eq!(h.upstream.last().body, b"0123456789".to_vec(), "body");
 }
