@@ -305,3 +305,121 @@ fn cards_that_do_not_clearly_name_the_owner_are_refused() {
     }
     assert!(!card_names_owner(b"\xff\xfe<#me>", &owner), "not utf-8");
 }
+
+/// Review R37 and R38, and the further holes found while fixing them: each
+/// card below is not valid Turtle, or hides a directive from a reader that
+/// does not follow Turtle exactly, yet the earlier check said it named the
+/// owner. The check reads the whole document and must say `false`.
+#[test]
+fn cards_that_hide_a_directive_or_break_the_grammar_are_refused() {
+    let owner = key(11);
+    let did = owner.to_string();
+    let p = prefixes();
+    let naming = format!("<#me> owl:sameAs <{did}> .\n");
+    let refused = [
+        // R37: a comment ends at CR as well as LF, so the base is live.
+        format!("{p}# c\r@base <https://other.example/card> .\n{naming}"),
+        // R38: no first predicate.
+        format!("{p}<#me> ; owl:sameAs <{did}> .\n"),
+        // R38: the naming statement, or a later one, has no closing `.`.
+        format!("{p}<#me> owl:sameAs <{did}>\n"),
+        format!("{p}{naming}<#x> a foaf:Person\n"),
+        // A syntax error after the naming statement.
+        format!("{p}{naming}<#x> foaf:name .\n"),
+        format!("{p}{naming}\"x\" foaf:name \"y\" .\n"),
+        // Valid Turtle: `\#` escapes the `#` inside a prefixed name, so no
+        // comment starts there and the base is live. A reader that ends
+        // the name at `#` sees one statement `<#s> foaf:name foaf:o\
+        // foaf:o .` and misses the base.
+        format!(
+            "{p}<#s> foaf:name foaf:o\\# . @base <https://other.example/> . <#t> foaf:name\nfoaf:o .\n{naming}"
+        ),
+        // An invalid escape that would carry a short string over a line.
+        format!("{p}<#s> foaf:name \"a\\\n@base <https://other.example/> . \" .\n{naming}"),
+        // A raw CR inside a short string.
+        format!("{p}<#me> foaf:name \"a\r\" ; owl:sameAs <{did}> .\n"),
+        // A byte-order mark, a form feed, or an unknown `@` keyword.
+        format!("\u{feff}@base <https://other.example/> .\n{p}{naming}"),
+        format!("{p}<#me>\x0cowl:sameAs <{did}> .\n"),
+        format!("@BASE <https://other.example/> .\n{p}{naming}"),
+        format!("{p}@keywords a .\n{naming}"),
+        // An escaped character in an IRI hides another DID.
+        format!("{p}<#me> owl:sameAs <{did}>, <\\u0064id:web:example.org> .\n"),
+        // An undeclared prefix.
+        format!("{p}{naming}<#x> ex:p <#y> .\n"),
+        // A prefix bound to the owner's own DID builds another identifier.
+        format!("{p}@prefix d: <{did}> .\n<#me> owl:sameAs <{did}>, d:x .\n"),
+        format!("{p}PREFIX d: <{did}>\n<#me> owl:sameAs <{did}>, d:x .\n"),
+    ];
+    let wrongly_accepted: Vec<(usize, &String)> = refused
+        .iter()
+        .enumerate()
+        .filter(|(_, card)| card_names_owner(card.as_bytes(), &owner))
+        .collect();
+    assert!(
+        wrongly_accepted.is_empty(),
+        "accepted, should be refused: {wrongly_accepted:#?}"
+    );
+}
+
+/// Valid Turtle the stricter reading still accepts: CRLF line ends, a
+/// comment ended by CR, language tags and datatypes, a trailing `;`,
+/// blank nodes and collections in another statement, labels, numbers and
+/// booleans.
+#[test]
+fn valid_turtle_around_the_naming_statement_is_still_accepted() {
+    let owner = key(11);
+    let did = owner.to_string();
+    let p = prefixes();
+    let xsd = "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n";
+    let accepted = [
+        format!("{}\r\n<#me> owl:sameAs <{did}> .\r\n", p.replace('\n', "\r\n")),
+        format!("{p}# a comment\r<#me> owl:sameAs <{did}> .\n"),
+        format!("{p}{xsd}<#me> foaf:name \"Ada\"@en-GB ; foaf:age \"36\"^^xsd:int ; owl:sameAs <{did}> .\n"),
+        format!("{p}<#me> foaf:nick \"x\"^^<http://www.w3.org/2001/XMLSchema#string> ; owl:sameAs <{did}> ; .\n"),
+        format!("{p}<#me> a foaf:Person ;; owl:sameAs <{did}> .\n"),
+        format!("{p}<#me> foaf:knows [ foaf:name \"Bob\" ; foaf:knows ( <#a> _:b0 ) ] .\n<#me> owl:sameAs <{did}> .\n"),
+        format!("{p}[] foaf:name \"anon\" .\n_:b1 foaf:age 42, -1.5e3, true .\n<#me> owl:sameAs <{did}> .\n"),
+        format!("{p}[ foaf:name \"subject list\" ] .\n( 1 2 ) foaf:name \"collection\" .\n<#me> owl:sameAs <{did}> .\n"),
+        format!("{p}<#me> foaf:name 'single', \"\"\"long \"quoted\" \\u00e9 text\"\"\" ; owl:sameAs <{did}> .\n"),
+    ];
+    let wrongly_refused: Vec<(usize, &String)> = accepted
+        .iter()
+        .enumerate()
+        .filter(|(_, card)| !card_names_owner(card.as_bytes(), &owner))
+        .collect();
+    assert!(
+        wrongly_refused.is_empty(),
+        "refused, should be accepted: {wrongly_refused:#?}"
+    );
+}
+
+proptest! {
+    /// The check never panics, and never accepts a card that lacks the
+    /// owner's identifier, whatever the bytes.
+    #[test]
+    fn arbitrary_cards_never_panic(card in proptest::collection::vec(any::<u8>(), 0..512)) {
+        let owner = key(11);
+        let accepted = card_names_owner(&card, &owner);
+        let names = card
+            .windows(owner.to_string().len())
+            .any(|window| window == owner.to_string().as_bytes());
+        prop_assert!(!accepted || names);
+    }
+
+    /// Text built from Turtle's own pieces never panics either, and is
+    /// accepted only when the naming statement is present.
+    #[test]
+    fn turtle_like_cards_never_panic(parts in proptest::collection::vec(
+        prop::sample::select(vec![
+            "<#me>", "<#x>", " ", "\n", "\r", ".", ";", ",", "[", "]", "(", ")", "a", "owl:sameAs",
+            "foaf:name", "\"s\"", "'''l'''", "@en", "^^", "_:b", "1.5", "# c", "@prefix", "owl:",
+            "<http://www.w3.org/2002/07/owl#>", "PREFIX", "@base", "\\",
+        ]),
+        0..40,
+    )) {
+        let owner = key(11);
+        let card = parts.concat();
+        prop_assert!(!card_names_owner(card.as_bytes(), &owner));
+    }
+}

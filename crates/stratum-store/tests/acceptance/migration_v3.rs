@@ -111,6 +111,43 @@ fn checkpoint_wal(path: &Path) {
         .expect("checkpoint");
 }
 
+/// Review R53: every column the migration carries, not a sample.
+fn assert_columns_carried(old: &stratum_store::Member, new: &stratum_store::Member) {
+    assert_eq!(old.invitation(), new.invitation(), "invitation kept");
+    assert_eq!(old.operation_id(), new.operation_id(), "operation kept");
+    assert_eq!(old.pod_url(), new.pod_url(), "pod URL kept");
+    assert_eq!(old.reserved_at(), new.reserved_at(), "times kept");
+    assert_eq!(old.provisioned_at(), new.provisioned_at(), "times kept");
+    assert_eq!(old.activated_at(), new.activated_at(), "times kept");
+    assert_eq!(old.cancelled_at(), new.cancelled_at(), "times kept");
+    assert_eq!(old.last_error(), new.last_error(), "last error kept");
+}
+
+/// Review R09: the Step 2 membership records, the first `count` records,
+/// carry no generation, are not rewritten, and read as generation 1.
+fn assert_step2_records_read_as_generation_one(store: &Store, count: usize) {
+    let entries = store.audit_entries(0, count).expect("entries");
+    let mut membership = 0;
+    for entry in &entries {
+        let record = entry.record();
+        let name = record.action();
+        if name.starts_with("member.") || name.starts_with("invitation.") {
+            membership += 1;
+            assert!(
+                !record.detail().contains_key("generation"),
+                "{name}: stored without a generation"
+            );
+            assert_eq!(record.generation(), Some(1), "{name}: read as 1");
+        } else {
+            assert_eq!(record.generation(), None, "{name}: not membership");
+        }
+    }
+    assert!(
+        membership >= 6,
+        "the fixture's membership records were read"
+    );
+}
+
 /// E3a.23: every member keeps its state and gains generation 1; the
 /// cancelled one gets `purge_not_before` from its cancellation time plus
 /// the grace given; Step 2 audit records are kept byte for byte and one
@@ -145,12 +182,11 @@ fn e3a_23_step2_database_is_migrated() {
     ] {
         assert!(states.contains(&state), "a {state} member survives");
     }
+    assert_eq!(before_members.len(), after.len(), "same members");
     for (old, new) in before_members.iter().zip(&after) {
         assert_eq!(old.did(), new.did(), "same order");
         assert_eq!(old.state(), new.state(), "{}: state kept", new.did());
-        assert_eq!(old.operation_id(), new.operation_id(), "operation kept");
-        assert_eq!(old.reserved_at(), new.reserved_at(), "times kept");
-        assert_eq!(old.activated_at(), new.activated_at(), "times kept");
+        assert_columns_carried(old, new);
         assert_eq!(new.generation(), 1, "generation 1");
         assert_eq!(new.suspension(), 0, "never suspended");
         assert!(!new.over_quota(), "not over quota");
@@ -178,6 +214,7 @@ fn e3a_23_step2_database_is_migrated() {
         &audit_before[..],
         "Step 2 audit records unchanged byte for byte"
     );
+    assert_step2_records_read_as_generation_one(&store, audit_before.len());
     let tail = store
         .verify_audit_against(checkpoint)
         .expect("the chain extends the Step 2 checkpoint");
@@ -279,11 +316,50 @@ fn e3a_23_fresh_step1_and_step2_files_have_one_schema() {
     );
 }
 
-/// Opens a file expected to fail migration and checks it is untouched.
+/// One table's rows, each row's values in column order, sorted.
+type TableRows = (String, Vec<Vec<rusqlite::types::Value>>);
+
+/// Every row of every table, by table name: the whole content of the
+/// file, member data included.
+fn all_rows(path: &Path) -> Vec<TableRows> {
+    let conn = raw(path);
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+        .expect("prepare")
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("names");
+    names
+        .into_iter()
+        .map(|name| {
+            let mut statement = conn
+                .prepare(&format!("SELECT * FROM \"{name}\""))
+                .expect("prepare");
+            let columns = statement.column_count();
+            let mut rows: Vec<Vec<rusqlite::types::Value>> = statement
+                .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows");
+            rows.sort_by_key(|row| format!("{row:?}"));
+            (name, rows)
+        })
+        .collect()
+}
+
+/// Opens a file expected to fail migration and checks it is untouched:
+/// version, schema, and every row of every table (review R53).
 fn assert_migration_rolls_back(fx: &Fixture, what: &str) {
     checkpoint_wal(&fx.path);
     let schema = schema_text(&fx.path);
     let audit = audit_rows(&fx.path);
+    let rows = all_rows(&fx.path);
+    assert!(
+        rows.iter()
+            .any(|(name, rows)| name == "member" && rows.len() == 4),
+        "{what}: the four members are compared"
+    );
     let error = Store::open(&fx.path).expect_err(what);
     assert!(
         matches!(error, OpenError::Database(_)),
@@ -292,6 +368,7 @@ fn assert_migration_rolls_back(fx: &Fixture, what: &str) {
     assert_eq!(schema_version(&fx.path), 2, "{what}: still version 2");
     assert_eq!(schema_text(&fx.path), schema, "{what}: schema unchanged");
     assert_eq!(audit_rows(&fx.path), audit, "{what}: audit unchanged");
+    assert_eq!(all_rows(&fx.path), rows, "{what}: every table unchanged");
 }
 
 /// E3a.23: a failure during the copy rolls everything back. A Step 2 row

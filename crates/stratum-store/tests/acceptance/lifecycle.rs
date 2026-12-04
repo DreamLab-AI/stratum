@@ -1363,37 +1363,221 @@ fn every_membership_record_names_the_generation() {
     node.redeem(c, id, PodData::Absent).expect("redeem");
     node.cancel(c, "c", Duration::ZERO).expect("cancel");
     let entries = node.store.audit_entries(0, 10_000).expect("entries");
-    let mut seen = Vec::new();
+    // Review R53: every act, in order, with its actor, target, generation
+    // and operation ID, not only the presence of a `generation` key.
+    let seen = membership_acts(&entries);
+    let expected = expected_membership_acts(b, c);
+    assert_eq!(seen, expected, "every membership act and its fields");
     for entry in &entries {
         let name = entry.record().action();
         if name.starts_with("member.") || name.starts_with("invitation.") {
-            assert!(
-                entry.record().detail().contains_key("generation"),
-                "{name} names the generation"
-            );
-            seen.push(name.to_owned());
+            assert_eq!(entry.record().generation(), Some(1), "{name}: decoded");
         }
-    }
-    for expected in [
-        action::INVITATION_ISSUED,
-        action::MEMBER_RESERVED,
-        action::MEMBER_PROVISIONED,
-        action::MEMBER_ACTIVATED,
-        action::MEMBER_REPAIRED,
-        action::MEMBER_SUSPENDED,
-        action::MEMBER_ARCHIVED,
-        action::MEMBER_RESUMED,
-        action::MEMBER_REMOVED,
-        action::MEMBER_CANCELLED,
-    ] {
-        assert!(
-            seen.iter().any(|name| name == expected),
-            "{expected} was written"
-        );
     }
     assert!(
         node.audit_actions().len() > seen.len(),
         "other records exist too"
+    );
+}
+
+/// One membership act as the audit shows it: action, actor, target,
+/// generation (`"1"`, `"other"` or `"missing"`) and operation ID.
+type Act = (String, Actor, String, &'static str, String);
+
+/// The membership records in `entries`, in order, as [`Act`]s.
+fn membership_acts(entries: &[AuditEntry]) -> Vec<Act> {
+    entries
+        .iter()
+        .filter(|entry| {
+            let name = entry.record().action();
+            name.starts_with("member.") || name.starts_with("invitation.")
+        })
+        .map(|entry| {
+            let record = entry.record();
+            let field = |key: &str| record.detail().get(key).cloned().unwrap_or_default();
+            let generation = match record.detail().get("generation").map(String::as_str) {
+                Some("1") => "1",
+                Some(_) => "other",
+                None => "missing",
+            };
+            (
+                record.action().to_owned(),
+                record.actor(),
+                field("target"),
+                generation,
+                field("operation_id"),
+            )
+        })
+        .collect()
+}
+
+/// The acts `every_membership_record_names_the_generation` performs, for
+/// members `b` and `c`.
+fn expected_membership_acts(b: DidNostr, c: DidNostr) -> Vec<Act> {
+    let admission = |id: u8| format!("admission-{}", InvitationId::from_bytes([id; 16]));
+    let invitation = |id: u8| InvitationId::from_bytes([id; 16]).to_string();
+    let a = Actor::Principal(admin());
+    let by_admin = |name: &str, target: DidNostr, operation: &str| {
+        (
+            name.to_owned(),
+            a,
+            target.to_string(),
+            "1",
+            operation.to_owned(),
+        )
+    };
+    vec![
+        (
+            action::INVITATION_ISSUED.to_owned(),
+            a,
+            invitation(1),
+            "1",
+            "issue-1".to_owned(),
+        ),
+        (
+            action::MEMBER_RESERVED.to_owned(),
+            Actor::Principal(b),
+            b.to_string(),
+            "1",
+            admission(1),
+        ),
+        (
+            action::MEMBER_PROVISIONED.to_owned(),
+            Actor::System,
+            b.to_string(),
+            "1",
+            admission(1),
+        ),
+        (
+            action::MEMBER_ACTIVATED.to_owned(),
+            Actor::Principal(b),
+            b.to_string(),
+            "1",
+            admission(1),
+        ),
+        by_admin(action::MEMBER_REPAIRED, b, "repair"),
+        by_admin(action::MEMBER_SUSPENDED, b, "s"),
+        by_admin(action::MEMBER_ARCHIVED, b, "a"),
+        by_admin(action::MEMBER_RESUMED, b, "r"),
+        by_admin(action::MEMBER_SUSPENDED, b, "s2"),
+        by_admin(action::MEMBER_REMOVED, b, "rm"),
+        (
+            action::INVITATION_ISSUED.to_owned(),
+            a,
+            invitation(2),
+            "1",
+            "issue-2".to_owned(),
+        ),
+        (
+            action::MEMBER_RESERVED.to_owned(),
+            Actor::Principal(c),
+            c.to_string(),
+            "1",
+            admission(2),
+        ),
+        by_admin(action::MEMBER_CANCELLED, c, "c"),
+    ]
+}
+
+/// Review R07 (E3a.20, E3a.25): an invitation's operation ID is bound to
+/// the generation it admits. A resend within the generation is answered
+/// from the stored response; the same operation ID and body once the key
+/// has left and would be admitted under the next generation is a conflict,
+/// not the first invitation's response.
+#[test]
+fn r07_an_invitation_operation_id_is_bound_to_its_generation() {
+    let mut node = Node::new();
+    let k = tenant(30);
+    let issue = |node: &mut Node, id: u8| {
+        let mutation = node.admin_mutation("invite-k", "invite-k");
+        let new = NewInvitation {
+            id: InvitationId::from_bytes([id; 16]),
+            subject: k,
+            expires_at: at(node.clock + DAY),
+            pod_data: PodData::Absent,
+        };
+        node.store
+            .issue_invitation(&mutation, &new, |_| StoredResponse::new(200, vec![id]))
+    };
+    let first = issue(&mut node, 0x51).expect("issue");
+    assert!(!first.is_replayed(), "fresh");
+    assert_eq!(
+        issue(&mut node, 0x52)
+            .expect("resend")
+            .into_response()
+            .body(),
+        [0x51],
+        "a resend before redemption is the stored response"
+    );
+    node.redeem(k, InvitationId::from_bytes([0x51; 16]), PodData::Absent)
+        .expect("redeem");
+    assert_eq!(
+        issue(&mut node, 0x53)
+            .expect("resend")
+            .into_response()
+            .body(),
+        [0x51],
+        "a resend while generation 1 holds the key is the stored response"
+    );
+    node.cancel(k, "cancel-k", Duration::ZERO).expect("cancel");
+    let audit_before = audit_len(&node.store);
+    assert!(
+        matches!(
+            issue(&mut node, 0x54),
+            Err(InvitationError::OperationConflict(_))
+        ),
+        "the generation 1 operation ID for generation 2 is a conflict"
+    );
+    assert_eq!(audit_len(&node.store), audit_before, "nothing written");
+    assert_eq!(
+        node.store
+            .invitation(InvitationId::from_bytes([0x54; 16]))
+            .expect("read"),
+        None,
+        "no invitation issued"
+    );
+    // A new operation ID issues the generation 2 invitation.
+    let id = node.issue(k, PodData::Absent).expect("a new operation");
+    assert_eq!(
+        node.store
+            .invitation(id)
+            .expect("read")
+            .expect("issued")
+            .generation(),
+        2,
+        "admits generation 2"
+    );
+}
+
+/// Review R26 (E3a.21): a measurement of 2^63 bytes or more still lands;
+/// the stored size is clamped to the largest the column holds, the audit
+/// record keeps the measured size, and the `over_quota` flag is set.
+#[test]
+fn r26_a_measurement_beyond_the_column_still_sets_the_flag() {
+    let mut node = Node::new();
+    let b = tenant(31);
+    node.active(b);
+    let update = node
+        .store
+        .record_measurement(
+            b,
+            &Measurement::new(1, u64::MAX, node.now(), Duration::from_millis(5)),
+            QuotaState::Over,
+        )
+        .expect("recorded");
+    let QuotaUpdate::Changed(member) = update else {
+        panic!("flag changed: {update:?}");
+    };
+    assert!(member.over_quota(), "over quota");
+    assert_eq!(
+        member.measurement().map(|m| m.pod_bytes()),
+        Some(i64::MAX.unsigned_abs()),
+        "clamped in the column"
+    );
+    assert_eq!(
+        detail(&node.last_audit(), "pod_bytes").as_deref(),
+        Some(u64::MAX.to_string().as_str()),
+        "the audit record keeps the measured size"
     );
 }
 

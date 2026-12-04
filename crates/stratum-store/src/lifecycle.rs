@@ -852,7 +852,8 @@ impl Store {
     /// than the member's, or one completed earlier than the stored one, is
     /// [`QuotaUpdate::Stale`] and writes nothing. Otherwise the size, time,
     /// duration and generation are stored and `over_quota` is set from
-    /// `quota`; when the flag changes, a `member.quota_changed` audit record
+    /// `quota` (a size of 2^63 bytes or more is stored as 2^63 − 1, and the
+    /// audit record below keeps the measured size); when the flag changes, a `member.quota_changed` audit record
     /// (actor `system`, target, generation, flag, size) is appended and the
     /// result is [`QuotaUpdate::Changed`]: announce a directory revision.
     /// Not audited when the flag is unchanged, so periodic measuring does
@@ -878,13 +879,17 @@ impl Store {
         }
         let over = quota == QuotaState::Over;
         let millis = i64::try_from(measurement.duration.as_millis()).unwrap_or(i64::MAX);
+        // The column is a signed 64-bit integer; a larger size is stored
+        // as its largest value, so the flag still lands. The audit record
+        // keeps the measured size.
+        let pod_bytes = i64::try_from(measurement.pod_bytes).unwrap_or(i64::MAX);
         tx.execute(
             "UPDATE member SET over_quota = ?2, pod_bytes = ?3, measured_at = ?4, \
              measurement_ms = ?5, measured_generation = ?6 WHERE did = ?1 AND generation = ?6",
             params![
                 did.to_string(),
                 over,
-                to_sql_int(measurement.pod_bytes)?,
+                pod_bytes,
                 time_to_sql(measurement.measured_at)?,
                 millis,
                 to_sql_int(measurement.generation)?,

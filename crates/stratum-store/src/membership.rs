@@ -443,7 +443,14 @@ impl Store {
     /// In one immediate transaction: the replay check (a seen event ID, or
     /// a retried operation ID, returns the stored response), the signer must
     /// be the bound administrator, the expiry must be after
-    /// [`Mutation::now`]. The invitation records the generation it admits:
+    /// [`Mutation::now`]. The operation ID is bound to the subject and the
+    /// generation the invitation admits as well as to the request digest,
+    /// so the same operation ID and body once the key has left, when an
+    /// invitation would admit the next generation, is
+    /// [`InvitationError::OperationConflict`] (E3a.20). An operation
+    /// recorded before this binding (Step 2, or Step 3a before review R07)
+    /// is a conflict if retried, not a replay. The invitation records the
+    /// generation it admits:
     /// 1 for a key that was never a member; for a `removed` or `cancelled`
     /// key one more than its generation, and only when
     /// [`NewInvitation::pod_data`] is [`PodData::Absent`]; for a key that
@@ -472,6 +479,22 @@ impl Store {
         F: FnOnce(&Invitation) -> StoredResponse,
     {
         let tx = self.write()?;
+        // The generation this invitation would admit is read first, so the
+        // operation ID is bound to it (E3a.20): reusing it once the key
+        // has left, for the next generation, is a conflict. The refusals
+        // stay after the replay check, so a resend of a committed issue
+        // still gets its stored response.
+        let existing = member(&tx, new.subject)?;
+        let departed = existing.as_ref().is_some_and(|m| is_departed(m.state));
+        let generation = match &existing {
+            None => 1,
+            Some(existing) if departed => existing
+                .generation
+                .checked_add(1)
+                .ok_or_else(DatabaseError::out_of_range)?,
+            Some(existing) => existing.generation,
+        };
+        let mutation = &mutation.bound_to_member(new.subject, Some(generation));
         if let ReplayCheck::Replayed(stored) =
             mutation::check(&tx, mutation, action::INVITATION_ISSUED)?
         {
@@ -486,19 +509,9 @@ impl Store {
         if invitation(&tx, new.id)?.is_some() {
             return Err(InvitationError::DuplicateInvitation);
         }
-        let generation = match member(&tx, new.subject)? {
-            None => 1,
-            Some(existing) if is_departed(existing.state) => {
-                if new.pod_data != PodData::Absent {
-                    return Err(InvitationError::PodDataPresent);
-                }
-                existing
-                    .generation
-                    .checked_add(1)
-                    .ok_or_else(DatabaseError::out_of_range)?
-            }
-            Some(existing) => existing.generation,
-        };
+        if departed && new.pod_data != PodData::Absent {
+            return Err(InvitationError::PodDataPresent);
+        }
         tx.execute(
             "INSERT INTO invitation (id, subject, issuer, state, issued_at, expires_at, generation) \
              VALUES (?1, ?2, ?3, 'issued', ?4, ?5, ?6)",

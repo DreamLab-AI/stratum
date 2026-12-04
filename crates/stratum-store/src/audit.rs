@@ -76,6 +76,25 @@ pub mod action {
     /// `purge` deleted a key's pod data and synced the directory.
     pub const PURGE_DONE: &str = "purge.done";
 
+    /// The reserved names of membership records, each of which records
+    /// the generation it is about (schema 3) or is read as generation 1.
+    pub(crate) const MEMBERSHIP: [&str; 14] = [
+        INVITATION_ISSUED,
+        INVITATION_REVOKED,
+        MEMBER_RESERVED,
+        MEMBER_PROVISIONED,
+        MEMBER_ACTIVATED,
+        MEMBER_CANCELLED,
+        MEMBER_REPAIRED,
+        MEMBER_SUSPENDED,
+        MEMBER_RESUMED,
+        MEMBER_ARCHIVED,
+        MEMBER_REMOVED,
+        MEMBER_QUOTA_CHANGED,
+        PURGE_BEGUN,
+        PURGE_DONE,
+    ];
+
     /// Every reserved name above.
     pub(crate) const RESERVED: [&str; 22] = [
         GENESIS,
@@ -277,9 +296,45 @@ impl AuditRecord {
         &self.action
     }
 
-    /// Returns the detail map.
+    /// Returns the detail map, exactly as stored.
     pub fn detail(&self) -> &AuditDetail {
         &self.detail
+    }
+
+    /// Returns the membership generation the record is about, for a
+    /// membership record the store writes (an action in [`action`] that
+    /// begins `invitation.`, `member.` or `purge.`), and `None` for any
+    /// other record, a caller's own action included.
+    ///
+    /// Records written since schema 3 carry a `generation` detail and get
+    /// its value. Records written before it carry none and are read as
+    /// generation 1, as the contract requires; they are not rewritten, so
+    /// [`detail`](Self::detail) still shows them as stored. A membership
+    /// record whose `generation` detail is not a number also reads as
+    /// `None`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_store::{action, Store};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = tempfile::tempdir()?;
+    /// let store = Store::open(dir.path().join("stratum.db"))?;
+    /// let genesis = store.audit_entries(0, 1)?.remove(0);
+    /// assert_eq!(genesis.record().action(), action::GENESIS);
+    /// assert_eq!(genesis.record().generation(), None, "not a membership record");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn generation(&self) -> Option<u64> {
+        if !action::MEMBERSHIP.contains(&self.action.as_str()) {
+            return None;
+        }
+        match self.detail.get("generation") {
+            Some(text) => text.parse().ok(),
+            None => Some(1),
+        }
     }
 }
 
@@ -666,5 +721,26 @@ impl From<rusqlite::Error> for AuditError {
 impl From<rusqlite::Error> for AppendAuditError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Database(DatabaseError::from(error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::action;
+
+    /// Every reserved `invitation.`, `member.` and `purge.` name is a
+    /// membership record for [`AuditRecord::generation`](super::AuditRecord::generation),
+    /// and nothing else is, so a new membership action cannot be missed.
+    #[test]
+    fn membership_actions_are_the_reserved_membership_families() {
+        let families: Vec<&str> = action::RESERVED
+            .into_iter()
+            .filter(|name| {
+                ["invitation.", "member.", "purge."]
+                    .iter()
+                    .any(|family| name.starts_with(family))
+            })
+            .collect();
+        assert_eq!(families, action::MEMBERSHIP.to_vec());
     }
 }

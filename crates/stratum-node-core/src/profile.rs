@@ -220,25 +220,37 @@ pub fn profile_acl(owner: &DidNostr) -> String {
 /// The check is conservative: it may say `false` for a card a full Turtle
 /// parser would accept, in which case `profile init` reports a conflict and
 /// changes nothing without `--replace`. It never says `true` for a card
-/// that does not state, about `<#me>`, `owl:sameAs <did:nostr:<owner>>`.
+/// that is not Turtle, or that does not state, about `<#me>`,
+/// `owl:sameAs <did:nostr:<owner>>`.
 ///
-/// The card is read with a small tokenizer that understands Turtle's IRIs,
-/// string literals (all four quotings, with escapes), comments,
-/// punctuation and prefix directives. It returns `true` only when all of
-/// these hold:
+/// The whole card is read against a subset of the Turtle grammar, and any
+/// byte outside that subset makes the answer `false`, wherever it is. The
+/// subset covers `@prefix` and `PREFIX` directives; triples whose subject
+/// is an IRI, a prefixed name, a blank-node label, a blank-node property
+/// list or a collection; predicate lists with `;` (a `;` with nothing after
+/// it included) and object lists with `,`; and objects that are IRIs,
+/// prefixed names, labels, nested lists and collections, string literals in
+/// all four quotings with an optional language tag or datatype, numbers
+/// and booleans. It returns `true` only when all of these hold:
 ///
-/// - the bytes are UTF-8 and tokenize completely (an unterminated IRI or
-///   string is `false`);
-/// - there is no `@base` or `BASE` directive, so `<#me>` means this
-///   document;
-/// - some statement has the subject `<#me>` and, in its own predicate list,
-///   the predicate `owl:sameAs` (with `owl:` bound, at that point, to the
-///   OWL namespace) or `<http://www.w3.org/2002/07/owl#sameAs>`, with the
-///   object `<did:nostr:<owner hex>>`;
-/// - that statement contains no blank-node or collection brackets;
-/// - no IRI anywhere in the card, prefix declarations included, begins
-///   with `did:` (in any case) other than the owner's exact one, so no
-///   other identifier can be named directly or built from a prefix.
+/// - the bytes are UTF-8 and every statement is complete and ends with
+///   `.` (a `PREFIX` directive has none);
+/// - whitespace is only space, tab, CR and LF; a comment ends at CR or LF;
+///   a short string holds no raw CR or LF, and every escape in a string is
+///   one Turtle defines;
+/// - no IRI and no prefixed name contains `\`, so no escape can disguise
+///   one, and every prefixed name uses a prefix declared before it;
+/// - there is no `@base` or `BASE` directive and no other `@` keyword, so
+///   `<#me>` means this document;
+/// - some triple has the subject `<#me>` and, in its own predicate list,
+///   a predicate that is `owl:sameAs` (written as the full IRI, or as a
+///   prefixed name whose expansion, with the prefixes declared at that
+///   point, is exactly that IRI) with the object `<did:nostr:<owner hex>>`;
+/// - that triple contains no blank-node or collection brackets;
+/// - no IRI in the card begins with `did:` (in any case) other than the
+///   owner's exact one, and no prefix declaration's IRI begins with `did:`
+///   at all, the owner's included, so no other identifier can be named
+///   directly or built from a prefix.
 ///
 /// An identifier in a comment or a string literal does not count, nor does
 /// one stated about another subject.
@@ -259,6 +271,17 @@ pub fn profile_acl(owner: &DidNostr) -> String {
 ///
 /// let comment_only = format!("<#me> a <http://xmlns.com/foaf/0.1/Person> . # owl:sameAs <{owner}>\n");
 /// assert!(!card_names_owner(comment_only.as_bytes(), &owner));
+///
+/// // A comment ends at CR, so this base directive is live.
+/// let hidden_base = format!(
+///     "# note\r@base <https://elsewhere.example/> .\n\
+///      <#me> <http://www.w3.org/2002/07/owl#sameAs> <{owner}> .\n"
+/// );
+/// assert!(!card_names_owner(hidden_base.as_bytes(), &owner));
+///
+/// // A statement must be complete.
+/// let unfinished = format!("<#me> <http://www.w3.org/2002/07/owl#sameAs> <{owner}>\n");
+/// assert!(!card_names_owner(unfinished.as_bytes(), &owner));
 /// # Ok(())
 /// # }
 /// ```
@@ -270,49 +293,29 @@ pub fn card_names_owner(card: &[u8], owner: &DidNostr) -> bool {
         return false;
     };
     let owner_iri = owner.to_string();
-    let foreign_did = tokens.iter().any(|token| match token {
-        Token::Iri(iri) => {
-            iri.get(..DID_SCHEME.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(DID_SCHEME))
-                && *iri != owner_iri
-        }
-        _ => false,
-    });
+    // A prefixed name cannot build a DID either: the reader refuses any
+    // prefix whose IRI begins with `did:`, and a relative prefix IRI
+    // resolves against the card's own address, never to a `did:` IRI.
+    let foreign_did = tokens
+        .iter()
+        .any(|token| matches!(token, Token::Iri(iri) if is_did(iri) && *iri != owner_iri));
     if foreign_did {
         return false;
     }
-    let mut owl: Option<&str> = None;
-    for statement in tokens.split(|token| *token == Token::Dot) {
-        let mut statement = statement;
-        // A SPARQL-style `PREFIX` has no closing `.`, so it shares a slice
-        // with the statement after it.
-        while let [Token::Word(word), Token::Word(name), Token::Iri(iri), rest @ ..] = statement {
-            if !word.eq_ignore_ascii_case("prefix") {
-                break;
-            }
-            if *name == "owl:" {
-                owl = Some(iri);
-            }
-            statement = rest;
-        }
-        match statement.first() {
-            Some(Token::Word(word)) if is_directive(word, "base") => return false,
-            Some(Token::Word(word)) if is_directive(word, "prefix") => {
-                if let [_, Token::Word(name), Token::Iri(iri)] = statement {
-                    if *name == "owl:" {
-                        owl = Some(iri);
-                    }
-                } else {
-                    return false;
-                }
-            }
-            Some(Token::Iri("#me")) if states_same_as(&statement[1..], &owner_iri, owl) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+    let mut reader = Reader {
+        tokens: &tokens,
+        at: 0,
+        prefixes: Vec::new(),
+        owner_iri: &owner_iri,
+        depth: 0,
+    };
+    reader.document() == Some(true)
+}
+
+/// Returns `true` when `iri` begins with `did:`, in any case.
+fn is_did(iri: &str) -> bool {
+    iri.get(..DID_SCHEME.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(DID_SCHEME))
 }
 
 /// Returns `true` when `word` is the directive `name` in either Turtle
@@ -322,28 +325,328 @@ fn is_directive(word: &str, name: &str) -> bool {
     word.strip_prefix('@') == Some(name) || word.eq_ignore_ascii_case(name)
 }
 
-/// Returns `true` when a predicate-object list (the statement after its
-/// subject) has `owl:sameAs` with the owner's IRI among its objects. `owl`
-/// is the IRI the `owl:` prefix is bound to at this point, if any.
-fn states_same_as(list: &[Token<'_>], owner_iri: &str, owl: Option<&str>) -> bool {
-    if list.contains(&Token::Bracket) {
+/// The deepest nesting of blank-node lists and collections read; a deeper
+/// card is refused rather than risk the stack.
+const MAX_NESTING: usize = 32;
+
+/// A reader of the Turtle subset [`card_names_owner`] accepts. Every
+/// method returns `None` for input outside the subset, which the caller
+/// turns into `false`.
+struct Reader<'t, 'a> {
+    tokens: &'t [Token<'a>],
+    at: usize,
+    /// Prefix bindings in declaration order; the last one for a name wins.
+    prefixes: Vec<(&'a str, &'a str)>,
+    owner_iri: &'t str,
+    depth: usize,
+}
+
+/// What a term in subject or object position was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Term<'a> {
+    /// An IRI written in angle brackets, as written.
+    Iri(&'a str),
+    /// Anything else: a prefixed name, a label, a literal, a number, a
+    /// boolean, a blank-node list or a collection.
+    Other,
+}
+
+impl<'a> Reader<'_, 'a> {
+    fn peek(&self) -> Option<Token<'a>> {
+        self.tokens.get(self.at).copied()
+    }
+
+    fn next(&mut self) -> Option<Token<'a>> {
+        let token = self.peek()?;
+        self.at += 1;
+        Some(token)
+    }
+
+    fn expect(&mut self, token: Token<'_>) -> Option<()> {
+        (self.next()? == token).then_some(())
+    }
+
+    /// Reads the whole document; `Some(true)` when it is in the subset and
+    /// some triple names the owner.
+    fn document(&mut self) -> Option<bool> {
+        let mut names_owner = false;
+        while let Some(token) = self.peek() {
+            match token {
+                Token::Word(word) if is_directive(word, "prefix") => {
+                    self.at += 1;
+                    let Token::Word(name) = self.next()? else {
+                        return None;
+                    };
+                    let prefix = name.strip_suffix(':').filter(|p| is_prefix_label(p))?;
+                    let Token::Iri(iri) = self.next()? else {
+                        return None;
+                    };
+                    if word.starts_with('@') {
+                        self.expect(Token::Dot)?;
+                    }
+                    // A prefix that is a DID, the owner's included, would
+                    // build another identifier from a local name.
+                    if is_did(iri) {
+                        return None;
+                    }
+                    self.prefixes.push((prefix, iri));
+                }
+                Token::Word(word) if word.starts_with('@') || is_directive(word, "base") => {
+                    return None;
+                }
+                _ => names_owner |= self.triples()?,
+            }
+        }
+        Some(names_owner)
+    }
+
+    /// Reads one triples statement and its `.`; `Some(true)` when it names
+    /// the owner.
+    fn triples(&mut self) -> Option<bool> {
+        let start = self.at;
+        let names_owner = if self.peek()? == Token::OpenSquare {
+            self.at += 1;
+            // `[ ... ]` may stand alone; `[]` needs a predicate list.
+            let empty = self.blank_node_list()?;
+            if empty || self.peek()? != Token::Dot {
+                self.predicate_objects()?;
+            }
+            false
+        } else {
+            let subject = self.subject()?;
+            let named = self.predicate_objects()?;
+            named && subject == Term::Iri("#me")
+        };
+        self.expect(Token::Dot)?;
+        let bracketed = self.tokens[start..self.at].iter().any(|token| {
+            matches!(
+                token,
+                Token::OpenSquare | Token::CloseSquare | Token::OpenParen | Token::CloseParen
+            )
+        });
+        Some(names_owner && !bracketed)
+    }
+
+    fn subject(&mut self) -> Option<Term<'a>> {
+        match self.next()? {
+            Token::Iri(iri) => Some(Term::Iri(iri)),
+            Token::Word(word) if self.is_name(word) || is_blank_label(word) => Some(Term::Other),
+            Token::OpenParen => {
+                self.collection()?;
+                Some(Term::Other)
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads `verb objects (';' (verb objects)?)*`; `Some(true)` when one
+    /// of its own pairs is `owl:sameAs` with the owner among the objects.
+    fn predicate_objects(&mut self) -> Option<bool> {
+        let mut names_owner = self.pair()?;
+        while self.peek() == Some(Token::Semicolon) {
+            self.at += 1;
+            if matches!(self.peek(), Some(Token::Iri(_) | Token::Word(_))) {
+                names_owner |= self.pair()?;
+            }
+        }
+        Some(names_owner)
+    }
+
+    /// Reads one verb and its object list; `Some(true)` when the verb is
+    /// `owl:sameAs` and the owner's IRI is among the objects.
+    fn pair(&mut self) -> Option<bool> {
+        let same_as = match self.next()? {
+            Token::Iri(iri) => iri == OWL_SAME_AS,
+            Token::Word("a") => false,
+            Token::Word(word) => {
+                let (namespace, local) = self.expand(word)?;
+                OWL_SAME_AS.strip_prefix(namespace) == Some(local)
+            }
+            _ => return None,
+        };
+        let mut names_owner = false;
+        loop {
+            let object = self.object()?;
+            names_owner |= same_as && matches!(object, Term::Iri(iri) if iri == self.owner_iri);
+            if self.peek() != Some(Token::Comma) {
+                return Some(names_owner);
+            }
+            self.at += 1;
+        }
+    }
+
+    fn object(&mut self) -> Option<Term<'a>> {
+        match self.next()? {
+            Token::Iri(iri) => Some(Term::Iri(iri)),
+            Token::Literal => {
+                match self.peek() {
+                    Some(Token::Word(word)) if word.starts_with('@') => {
+                        is_language_tag(&word[1..]).then_some(())?;
+                        self.at += 1;
+                    }
+                    Some(Token::Word("^^")) => {
+                        self.at += 1;
+                        let Token::Iri(_) = self.next()? else {
+                            return None;
+                        };
+                    }
+                    Some(Token::Word(word)) if word.starts_with("^^") => {
+                        self.is_name(&word[2..]).then_some(())?;
+                        self.at += 1;
+                    }
+                    _ => {}
+                }
+                Some(Term::Other)
+            }
+            Token::Word(word)
+                if self.is_name(word)
+                    || is_blank_label(word)
+                    || is_number(word)
+                    || word == "true"
+                    || word == "false" =>
+            {
+                Some(Term::Other)
+            }
+            Token::OpenSquare => {
+                self.blank_node_list()?;
+                Some(Term::Other)
+            }
+            Token::OpenParen => {
+                self.collection()?;
+                Some(Term::Other)
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads the rest of `[ ]` or `[ predicate-objects ]` after its `[`;
+    /// `Some(true)` when it was empty.
+    fn blank_node_list(&mut self) -> Option<bool> {
+        self.descend()?;
+        let empty = self.peek()? == Token::CloseSquare;
+        if !empty {
+            self.predicate_objects()?;
+        }
+        self.expect(Token::CloseSquare)?;
+        self.depth -= 1;
+        Some(empty)
+    }
+
+    /// Reads the objects of a collection and its `)`, after its `(`.
+    fn collection(&mut self) -> Option<()> {
+        self.descend()?;
+        while self.peek()? != Token::CloseParen {
+            self.object()?;
+        }
+        self.at += 1;
+        self.depth -= 1;
+        Some(())
+    }
+
+    fn descend(&mut self) -> Option<()> {
+        self.depth += 1;
+        (self.depth <= MAX_NESTING).then_some(())
+    }
+
+    /// Returns `true` when `word` is a prefixed name whose prefix is
+    /// declared.
+    fn is_name(&self, word: &'a str) -> bool {
+        self.expand(word).is_some()
+    }
+
+    /// Splits a prefixed name into its prefix's IRI and its local part;
+    /// `None` when `word` is not a prefixed name in the subset or its
+    /// prefix has not been declared.
+    fn expand(&self, word: &'a str) -> Option<(&'a str, &'a str)> {
+        let (prefix, local) = word.split_once(':')?;
+        if !is_prefix_label(prefix) || !is_local_name(local) {
+            return None;
+        }
+        let namespace = self
+            .prefixes
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == prefix)
+            .map(|(_, iri)| *iri)?;
+        Some((namespace, local))
+    }
+}
+
+/// A prefix label: empty, or an ASCII letter followed by letters, digits,
+/// `_`, `-` or `.`, not ending in `.`. Narrower than Turtle's, which also
+/// allows other scripts.
+fn is_prefix_label(label: &str) -> bool {
+    let mut chars = label.chars();
+    match chars.next() {
+        None => true,
+        Some(first) => {
+            first.is_ascii_alphabetic()
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                && !label.ends_with('.')
+        }
+    }
+}
+
+/// The local part of a prefixed name: ASCII letters, digits, `_`, `-`,
+/// `.` and `:`, not starting with `-` or `.` and not ending in `.`. No
+/// escape and no `%` sequence is accepted.
+fn is_local_name(local: &str) -> bool {
+    local
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        && !local.starts_with(['-', '.'])
+        && !local.ends_with('.')
+}
+
+/// A blank-node label, `_:` then an ASCII letter, digit or `_`, then
+/// those, `-` or `.`, not ending in `.`.
+fn is_blank_label(word: &str) -> bool {
+    let Some(label) = word.strip_prefix("_:") else {
+        return false;
+    };
+    let mut chars = label.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !label.ends_with('.')
+}
+
+/// A Turtle integer, decimal or double.
+fn is_number(word: &str) -> bool {
+    let unsigned = word.strip_prefix(['+', '-']).unwrap_or(word);
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], Some(&unsigned[at + 1..])),
+        None => (unsigned, None),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (mantissa, None),
+    };
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || !fraction.is_none_or(digits) {
         return false;
     }
-    let owl_bound = owl == Some(OWL_NAMESPACE);
-    list.split(|token| *token == Token::Semicolon).any(|pair| {
-        let Some((predicate, objects)) = pair.split_first() else {
-            return false;
-        };
-        let is_same_as = match predicate {
-            Token::Iri(iri) => *iri == OWL_SAME_AS,
-            Token::Word(word) => owl_bound && *word == "owl:sameAs",
-            _ => false,
-        };
-        is_same_as
-            && objects
-                .split(|token| *token == Token::Comma)
-                .any(|object| matches!(object, [Token::Iri(iri)] if *iri == owner_iri))
-    })
+    let has_point = fraction.is_some();
+    let fraction = fraction.unwrap_or("");
+    match exponent {
+        // An integer has digits; a decimal has digits after its point.
+        None if has_point => !fraction.is_empty(),
+        None => !whole.is_empty(),
+        Some(exponent) => {
+            let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+            (!whole.is_empty() || !fraction.is_empty()) && !exponent.is_empty() && digits(exponent)
+        }
+    }
+}
+
+/// A language tag after its `@`: letters, then `-` and letters or digits.
+fn is_language_tag(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    parts
+        .next()
+        .is_some_and(|first| !first.is_empty() && first.bytes().all(|b| b.is_ascii_alphabetic()))
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// One token of the subset of Turtle [`card_names_owner`] reads.
@@ -354,7 +657,8 @@ enum Token<'a> {
     /// A string literal, whatever its content.
     Literal,
     /// Any other run of characters: a prefixed name, a keyword, a number,
-    /// `a`, a language tag or a datatype marker.
+    /// `a`, a language tag or a datatype marker. The reader decides
+    /// whether it is one it accepts.
     Word(&'a str),
     /// `.` ending a statement.
     Dot,
@@ -362,30 +666,59 @@ enum Token<'a> {
     Semicolon,
     /// `,` between objects.
     Comma,
-    /// `[`, `]`, `(` or `)`.
-    Bracket,
+    /// `[`.
+    OpenSquare,
+    /// `]`.
+    CloseSquare,
+    /// `(`.
+    OpenParen,
+    /// `)`.
+    CloseParen,
+}
+
+/// Turtle's whitespace: space, tab, CR and LF, and nothing else (not form
+/// feed, which Rust's ASCII whitespace includes).
+fn is_turtle_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
 /// Splits `text` into tokens; `None` when an IRI or string literal is not
-/// terminated, or an IRI holds a character Turtle forbids there.
+/// terminated, an IRI holds a character Turtle forbids there or a `\`, or a
+/// string holds an escape Turtle does not define.
 fn tokenize(text: &str) -> Option<Vec<Token<'_>>> {
     let mut tokens = Vec::new();
     let mut rest = text;
     loop {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        rest = rest.trim_start_matches(is_turtle_space);
         let Some(first) = rest.chars().next() else {
             return Some(tokens);
         };
+        let single = match first {
+            '.' => Some(Token::Dot),
+            ';' => Some(Token::Semicolon),
+            ',' => Some(Token::Comma),
+            '[' => Some(Token::OpenSquare),
+            ']' => Some(Token::CloseSquare),
+            '(' => Some(Token::OpenParen),
+            ')' => Some(Token::CloseParen),
+            _ => None,
+        };
+        if let Some(token) = single {
+            tokens.push(token);
+            rest = &rest[1..];
+            continue;
+        }
         match first {
+            // A comment runs to the end of the line, which CR or LF ends.
             '#' => {
-                rest = rest.find('\n').map_or("", |end| &rest[end..]);
+                rest = rest.find(['\r', '\n']).map_or("", |end| &rest[end..]);
             }
             '<' => {
                 let end = rest.find('>')?;
                 let iri = &rest[1..end];
                 if iri
                     .chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || "<\"{}|^`".contains(c))
+                    .any(|c| c.is_whitespace() || c.is_control() || "<\"{}|^`\\".contains(c))
                 {
                     return None;
                 }
@@ -396,25 +729,9 @@ fn tokenize(text: &str) -> Option<Vec<Token<'_>>> {
                 rest = skip_literal(rest, first)?;
                 tokens.push(Token::Literal);
             }
-            '.' => {
-                tokens.push(Token::Dot);
-                rest = &rest[1..];
-            }
-            ';' => {
-                tokens.push(Token::Semicolon);
-                rest = &rest[1..];
-            }
-            ',' => {
-                tokens.push(Token::Comma);
-                rest = &rest[1..];
-            }
-            '[' | ']' | '(' | ')' => {
-                tokens.push(Token::Bracket);
-                rest = &rest[1..];
-            }
             _ => {
                 let end = rest
-                    .find(|c: char| c.is_ascii_whitespace() || "<\"'#;,[]()".contains(c))
+                    .find(|c: char| is_turtle_space(c) || "<\"'#;,[]()".contains(c))
                     .unwrap_or(rest.len());
                 let word = &rest[..end];
                 // A statement's final `.` may touch the word before it.
@@ -432,7 +749,9 @@ fn tokenize(text: &str) -> Option<Vec<Token<'_>>> {
 }
 
 /// Skips the string literal at the start of `text`, which begins with
-/// `quote`, and returns what follows it; `None` when it is not terminated.
+/// `quote`, and returns what follows it; `None` when it is not terminated,
+/// a short string holds a raw CR or LF, or an escape is not one of
+/// `\t \b \n \r \f \" \' \\`, `\uXXXX` or `\UXXXXXXXX`.
 fn skip_literal(text: &str, quote: char) -> Option<&str> {
     let triple: String = std::iter::repeat_n(quote, 3).collect();
     let (body, close) = if text.starts_with(&triple) {
@@ -443,10 +762,21 @@ fn skip_literal(text: &str, quote: char) -> Option<&str> {
     let mut chars = body.char_indices();
     while let Some((at, c)) = chars.next() {
         if c == '\\' {
-            chars.next()?;
+            let (_, escape) = chars.next()?;
+            let hex_digits = match escape {
+                't' | 'b' | 'n' | 'r' | 'f' | '"' | '\'' | '\\' => 0,
+                'u' => 4,
+                'U' => 8,
+                _ => return None,
+            };
+            for _ in 0..hex_digits {
+                if !chars.next()?.1.is_ascii_hexdigit() {
+                    return None;
+                }
+            }
             continue;
         }
-        if close.len() == 1 && c == '\n' {
+        if close.len() == 1 && matches!(c, '\n' | '\r') {
             return None;
         }
         if body[at..].starts_with(close) {
@@ -458,7 +788,113 @@ fn skip_literal(text: &str, quote: char) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{tokenize, Token};
+    use super::{
+        card_names_owner, is_blank_label, is_language_tag, is_local_name, is_number,
+        is_prefix_label, tokenize, Token, MAX_NESTING,
+    };
+    use crate::NostrSecretKey;
+
+    #[test]
+    fn a_comment_ends_at_cr_or_lf() {
+        assert_eq!(
+            tokenize("# c\r<a> # d\n<b>"),
+            Some(vec![Token::Iri("a"), Token::Iri("b")]),
+            "both line ends"
+        );
+    }
+
+    #[test]
+    fn form_feed_is_not_whitespace() {
+        assert_eq!(
+            tokenize("<a>\x0c<b>"),
+            Some(vec![Token::Iri("a"), Token::Word("\x0c"), Token::Iri("b")]),
+            "kept as a word the reader refuses"
+        );
+    }
+
+    #[test]
+    fn only_defined_escapes_are_read() {
+        for good in [
+            r#""\t\b\n\r\f\"\'\\""#,
+            r#""\u00e9""#,
+            r#""\U0001F600""#,
+            "'''a\nb'''",
+        ] {
+            assert_eq!(tokenize(good), Some(vec![Token::Literal]), "{good:?}");
+        }
+        for bad in [
+            r#""\q""#,
+            r#""\u00g9""#,
+            "\"\\\n\"",
+            "\"a\rb\"",
+            "'a\rb'",
+            r"<a\u0062>",
+        ] {
+            assert_eq!(tokenize(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn word_shapes() {
+        for label in ["", "owl", "f-o.a_f9"] {
+            assert!(is_prefix_label(label), "prefix {label:?}");
+        }
+        for label in ["9a", "a.", "_a", "a:b", "\u{e9}"] {
+            assert!(!is_prefix_label(label), "prefix {label:?}");
+        }
+        for local in ["", "sameAs", "a.b", "a:b", "9", "_x"] {
+            assert!(is_local_name(local), "local {local:?}");
+        }
+        for local in ["-a", ".a", "a.", r"o\#", "%41", "a/b"] {
+            assert!(!is_local_name(local), "local {local:?}");
+        }
+        for label in ["_:b0", "_:_", "_:a.b"] {
+            assert!(is_blank_label(label), "label {label:?}");
+        }
+        for label in ["_:", "_:-a", "_:a.", "b0"] {
+            assert!(!is_blank_label(label), "label {label:?}");
+        }
+        for number in ["1", "-1", "+1.5", "1.5", "1.e5", "1e-5", "1.5E+3", ".5"] {
+            assert!(is_number(number), "number {number:?}");
+        }
+        for number in ["", "-", "1.", "1e", "e5", "1.5.5", "0x1", "1e+"] {
+            assert!(!is_number(number), "number {number:?}");
+        }
+        for tag in ["en", "en-GB", "x-a1"] {
+            assert!(is_language_tag(tag), "tag {tag:?}");
+        }
+        for tag in ["", "en-", "-en", "e1", "en_GB"] {
+            assert!(!is_language_tag(tag), "tag {tag:?}");
+        }
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let owner = NostrSecretKey::from_hex(&"0b".repeat(32))
+            .expect("fixed key")
+            .public();
+        let naming = format!("<#me> <http://www.w3.org/2002/07/owl#sameAs> <{owner}> .\n");
+        let nested = |depth: usize| {
+            format!(
+                "<#x> <http://example.org/p> {}{} .\n{naming}",
+                "( ".repeat(depth),
+                ") ".repeat(depth)
+            )
+        };
+        assert!(
+            card_names_owner(nested(MAX_NESTING).as_bytes(), &owner),
+            "at the limit"
+        );
+        assert!(
+            !card_names_owner(nested(MAX_NESTING + 1).as_bytes(), &owner),
+            "past it"
+        );
+        // Far past it: refused, not a stack overflow.
+        assert!(
+            !card_names_owner(nested(100_000).as_bytes(), &owner),
+            "deep"
+        );
+    }
 
     #[test]
     fn tokenizer_reads_the_subset() {

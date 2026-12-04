@@ -566,7 +566,9 @@ fn set_schema_version(conn: &Connection, from: u32, to: u32) -> Result<(), OpenE
 fn migrate_v1_to_v2(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(MIGRATION_V2)
         .map_err(DatabaseError::from)?;
-    set_schema_version(conn, BASE_SCHEMA_VERSION, STEP2_SCHEMA_VERSION)
+    // The literal versions of this step (contract, "Store"): it must not
+    // move when a later step changes the current version.
+    set_schema_version(conn, 1, 2)
 }
 
 /// Runs the version 3 migration inside the caller's transaction and
@@ -582,7 +584,9 @@ fn migrate_v2_to_v3(conn: &Connection, migration: Migration) -> Result<(), OpenE
     .map_err(DatabaseError::from)?;
     conn.execute_batch(MIGRATION_V3_DROP)
         .map_err(DatabaseError::from)?;
-    set_schema_version(conn, STEP2_SCHEMA_VERSION, DB_SCHEMA_VERSION)
+    // The literal versions of this step (contract, "Store"): it must not
+    // move when a later step changes `DB_SCHEMA_VERSION`.
+    set_schema_version(conn, 2, 3)
 }
 
 /// The time stamped on the migration record: the store has no clock, so it
