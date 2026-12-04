@@ -74,13 +74,21 @@ impl Fixture {
         dest
     }
 
-    fn restore(from: &Path, dest: &Path, identity: &Path, did: &str) -> (bool, String) {
+    fn restore(
+        from: &Path,
+        dest: &Path,
+        keys_dir: &Path,
+        identity: &Path,
+        did: &str,
+    ) -> (bool, String) {
         let output = stratumd([
             "restore".as_ref(),
             "--from".as_ref(),
             from.as_os_str(),
             "--state-dir".as_ref(),
             dest.as_os_str(),
+            "--keys-dir".as_ref(),
+            keys_dir.as_os_str(),
             "--identity-file".as_ref(),
             identity.as_os_str(),
             "--expect-node-did".as_ref(),
@@ -89,11 +97,13 @@ impl Fixture {
         (output.status.success(), output_text(&output))
     }
 
-    fn verify(&self, state: &Path, did: &str) -> (bool, String) {
+    fn verify(&self, state: &Path, signer_admin: &Path, did: &str) -> (bool, String) {
         let output = stratumd([
             "verify-restore".as_ref(),
             "--state-dir".as_ref(),
             state.as_os_str(),
+            "--signer-admin-socket".as_ref(),
+            signer_admin.as_os_str(),
             "--expect-node-did".as_ref(),
             std::ffi::OsStr::new(did),
             "--backup".as_ref(),
@@ -106,10 +116,12 @@ impl Fixture {
     /// with `reason`, leaving the destination absent and no staging behind.
     fn refused(&self, from: &Path, identity: &Path, did: &str, reason: &str) {
         let dest = self.work.path().join("refused-dest");
-        let (ok, text) = Self::restore(from, &dest, identity, did);
+        let keys = self.work.path().join("refused-keys");
+        let (ok, text) = Self::restore(from, &dest, &keys, identity, did);
         assert!(!ok, "{reason}: refused: {text}");
         assert!(text.contains(reason), "reason {reason:?} in: {text}");
         assert!(!dest.exists(), "{reason}: destination untouched");
+        assert!(!keys.exists(), "{reason}: keys destination untouched");
         let leftovers: Vec<String> = listing(self.work.path())
             .into_iter()
             .filter(|n| n.starts_with(".stratum-restore-"))
@@ -127,15 +139,21 @@ impl Fixture {
 fn e1_16_backup_restore_verify_end_to_end() {
     let f = fixture();
     let dest = f.work.path().join("restored");
+    let keys = f.work.path().join("restored-keys");
     let did = f.node.to_string();
-    let (ok, text) = Fixture::restore(&f.backup, &dest, &f.identity_file, &did);
+    let (ok, text) = Fixture::restore(&f.backup, &dest, &keys, &f.identity_file, &did);
     assert!(ok, "restore: {text}");
     assert_eq!(
         listing(&dest),
-        ["node-key", "stratum.db", "stratum.toml"],
-        "restored state directory"
+        ["stratum.db", "stratum.toml"],
+        "restored state directory holds no legacy node-key"
     );
-    let (ok, text) = f.verify(&dest, &did);
+    let restored_signer = crate::common::TestSigner::start(
+        keys,
+        f.work.path().join("restored-admin.sock"),
+        f.work.path().join("restored-app.sock"),
+    );
+    let (ok, text) = f.verify(&dest, &restored_signer.admin_sock, &did);
     assert!(ok, "verify-restore: {text}");
     assert!(
         text.contains("extends backup checkpoint"),
@@ -167,7 +185,7 @@ fn e1_16_backup_restore_verify_end_to_end() {
     );
     drop(store);
 
-    let server = Server::start(&dest, &ManualClock::new(T0));
+    let server = Server::start(&dest, &restored_signer.admin_sock, &ManualClock::new(T0));
     assert_eq!(server.node_did, f.node, "same node DID");
     let ready = server.get("/readyz").json();
     assert_eq!(ready["status"], "ready", "ready");
@@ -214,8 +232,15 @@ fn e1_16_backup_restore_verify_end_to_end() {
 fn e1_16_empty_destination_is_accepted() {
     let f = fixture();
     let dest = f.work.path().join("empty");
+    let keys = f.work.path().join("empty-keys");
     std::fs::create_dir(&dest).expect("empty dir");
-    let (ok, text) = Fixture::restore(&f.backup, &dest, &f.identity_file, &f.node.to_string());
+    let (ok, text) = Fixture::restore(
+        &f.backup,
+        &dest,
+        &keys,
+        &f.identity_file,
+        &f.node.to_string(),
+    );
     assert!(ok, "restore into empty dir: {text}");
 }
 
@@ -224,9 +249,16 @@ fn e1_16_empty_destination_is_accepted() {
 fn e1_16_rejects_non_empty_destination() {
     let f = fixture();
     let dest = f.work.path().join("busy");
+    let keys = f.work.path().join("busy-keys");
     std::fs::create_dir(&dest).expect("dir");
     std::fs::write(dest.join("keep.txt"), b"keep").expect("file");
-    let (ok, text) = Fixture::restore(&f.backup, &dest, &f.identity_file, &f.node.to_string());
+    let (ok, text) = Fixture::restore(
+        &f.backup,
+        &dest,
+        &keys,
+        &f.identity_file,
+        &f.node.to_string(),
+    );
     assert!(
         !ok && text.contains("not an empty directory"),
         "refused: {text}"
@@ -378,14 +410,23 @@ fn e1_16_wrong_expected_did_fails() {
     let wrong = other().public().to_string();
     f.refused(&f.backup, &f.identity_file, &wrong, "manifest is signed by");
     let dest = f.work.path().join("ok");
-    let (ok, text) = Fixture::restore(&f.backup, &dest, &f.identity_file, &f.node.to_string());
-    assert!(ok, "restore: {text}");
-    let (ok, text) = f.verify(&dest, &wrong);
-    assert!(!ok, "verify-restore with the wrong DID fails: {text}");
-    assert!(
-        text.contains("does not load for the expected node"),
-        "typed reason: {text}"
+    let keys = f.work.path().join("ok-keys");
+    let (ok, text) = Fixture::restore(
+        &f.backup,
+        &dest,
+        &keys,
+        &f.identity_file,
+        &f.node.to_string(),
     );
+    assert!(ok, "restore: {text}");
+    let restored_signer = crate::common::TestSigner::start(
+        keys,
+        f.work.path().join("ok-admin.sock"),
+        f.work.path().join("ok-app.sock"),
+    );
+    let (ok, text) = f.verify(&dest, &restored_signer.admin_sock, &wrong);
+    assert!(!ok, "verify-restore with the wrong DID fails: {text}");
+    assert!(text.contains("signer holds node"), "typed reason: {text}");
 }
 
 /// E1.16: the wrong identity cannot decrypt the key.
@@ -418,26 +459,32 @@ fn e1_16_rejects_insecure_identity_file() {
     );
 }
 
-/// E1.16: verify-restore fails when the key is gone or the chain does not
-/// extend the manifest checkpoint.
+/// E1.16: verify-restore fails when the signer is unreachable or the chain
+/// does not extend the manifest checkpoint.
 #[test]
 fn e1_16_verify_restore_failures() {
     let f = fixture();
     let did = f.node.to_string();
     let dest = f.work.path().join("v");
-    let (ok, text) = Fixture::restore(&f.backup, &dest, &f.identity_file, &did);
+    let keys = f.work.path().join("v-keys");
+    let (ok, text) = Fixture::restore(&f.backup, &dest, &keys, &f.identity_file, &did);
     assert!(ok, "restore: {text}");
+    let mut restored_signer = crate::common::TestSigner::start(
+        keys,
+        f.work.path().join("v-admin.sock"),
+        f.work.path().join("v-app.sock"),
+    );
     let conn = rusqlite::Connection::open(dest.join("stratum.db")).expect("sqlite");
     conn.execute_batch("DELETE FROM audit WHERE seq > 2")
         .expect("truncate");
     drop(conn);
-    let (ok, text) = f.verify(&dest, &did);
+    let (ok, text) = f.verify(&dest, &restored_signer.admin_sock, &did);
     assert!(!ok, "truncated chain fails: {text}");
     assert!(
         text.contains("does not extend the manifest checkpoint"),
         "typed reason: {text}"
     );
-    std::fs::remove_file(dest.join("node-key")).expect("remove key");
-    let (ok, text) = f.verify(&dest, &did);
-    assert!(!ok, "missing key fails: {text}");
+    restored_signer.stop();
+    let (ok, text) = f.verify(&dest, &restored_signer.admin_sock, &did);
+    assert!(!ok, "stopped signer fails: {text}");
 }

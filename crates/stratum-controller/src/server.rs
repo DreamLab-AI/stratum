@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use stratum_node_core::DidNostr;
-use stratum_signer::NodeSigner;
-use stratum_store::Store;
+use stratum_signer::wire::{CreateKeyRequest, LeaseId};
+use stratum_store::{Actor, ConfirmedKeyState, KeyConfirmation, NewAppKey, Store};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
@@ -23,6 +23,7 @@ use crate::listener::{
 };
 use crate::pod::{FreeSpace, PodClient, StatvfsFreeSpace};
 use crate::quota::{Measurer, MEASURE_INTERVAL};
+use crate::signer_client::{SignerBridge, SignerBridgeError};
 use crate::sockets::{self, GATE_SOCKET_NAME, TENANT_SOCKET_NAME};
 use crate::statelock::StateLock;
 
@@ -131,6 +132,7 @@ impl std::fmt::Debug for BackupHook {
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
     state_dir: PathBuf,
+    signer_admin_socket: PathBuf,
     listen: Option<SocketAddr>,
     override_scope: OverrideScope,
     clock: Arc<dyn Clock>,
@@ -148,11 +150,13 @@ pub struct ServeOptions {
 }
 
 impl ServeOptions {
-    /// Serves the state directory `state_dir` with the system clock, the
-    /// configured (or default) listen address and no image digests.
-    pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+    /// Serves the state directory `state_dir` using the signer's
+    /// administration socket `signer_admin_socket`, with the system clock,
+    /// the configured (or default) listen address and no image digests.
+    pub fn new(state_dir: impl Into<PathBuf>, signer_admin_socket: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
+            signer_admin_socket: signer_admin_socket.into(),
             listen: None,
             override_scope: OverrideScope::LoopbackOnly,
             clock: Arc::new(SystemClock),
@@ -310,6 +314,11 @@ impl ServeOptions {
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }
+
+    /// Returns the signer administration socket path.
+    pub fn signer_admin_socket(&self) -> &Path {
+        &self.signer_admin_socket
+    }
 }
 
 /// The store and runtime state, guarded together so every request sees one
@@ -351,7 +360,7 @@ pub(crate) struct Pods {
 #[derive(Debug)]
 pub(crate) struct AppInner {
     core: Mutex<Core>,
-    pub(crate) signer: NodeSigner,
+    pub(crate) signer: SignerBridge,
     pub(crate) node_did: DidNostr,
     pub(crate) state_dir: PathBuf,
     pub(crate) clock: Arc<dyn Clock>,
@@ -461,6 +470,111 @@ impl ServerHandle {
             .map_or(0, |pods| pods.directory.parked())
     }
 
+    /// Returns the signer administration socket path.
+    pub fn signer_admin_socket(&self) -> &Path {
+        self.app.signer.socket()
+    }
+
+    /// Step 3b-1 fixture helper: creates an application key through the
+    /// signer, records and enables it in the store, confirms it enabled at
+    /// the signer, and announces a directory revision so `app_keys` lists it.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerBridgeError`] when the signer or store refuses.
+    pub fn create_and_enable_app_key(
+        &self,
+        installation: impl Into<String>,
+        owner: DidNostr,
+        generation: u64,
+        origin: impl Into<String>,
+    ) -> Result<DidNostr, SignerBridgeError> {
+        let installation = installation.into();
+        let origin = origin.into();
+        let created = self.app.signer.create_key(&CreateKeyRequest {
+            installation: installation.clone(),
+            owner,
+            generation,
+            origin: origin.clone(),
+        })?;
+        let now = self.app.clock.now();
+        let mut core = self.app.core();
+        core.store.record_app_key(
+            Actor::Principal(owner),
+            &NewAppKey {
+                pk: created.pk,
+                installation_id: installation,
+                owner,
+                generation,
+                origin,
+            },
+            None,
+            now,
+        )?;
+        let enabled = core.store.enable_app_key(
+            Actor::Principal(owner),
+            created.pk,
+            generation,
+            None,
+            now,
+        )?;
+        let resp = stratum_signer::client::AdminClient::new(self.app.signer.socket())
+            .enable(&created.pk, enabled.key_rev())?;
+        core.store.record_app_key_confirmation(
+            created.pk,
+            &KeyConfirmation {
+                state: ConfirmedKeyState::Enabled,
+                rev: resp.rev,
+                boot: resp.boot.to_hex(),
+            },
+        )?;
+        drop(core);
+        self.app.directory_changed();
+        Ok(created.pk)
+    }
+
+    /// Step 3b-1 helper: opens a signing window on the signer and tracks it in
+    /// the controller so a signer restart reopens it (E3b.2).
+    ///
+    /// # Errors
+    ///
+    /// [`SignerBridgeError`] when the signer refuses.
+    pub fn open_app_window(
+        &self,
+        pk: &DidNostr,
+        lease: LeaseId,
+        until: u64,
+    ) -> Result<(), SignerBridgeError> {
+        self.app.signer.open_window(pk, lease, until)?;
+        Ok(())
+    }
+
+    /// Step 3b-1 helper: closes a signing window on the signer and stops
+    /// tracking it.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerBridgeError`] when the signer refuses.
+    pub fn close_app_window(&self, pk: &DidNostr, lease: LeaseId) -> Result<(), SignerBridgeError> {
+        self.app.signer.close_window(pk, lease)?;
+        Ok(())
+    }
+
+    /// Reconciles keys and windows with the signer immediately (used after a
+    /// signer restart in E3b.2 tests).
+    ///
+    /// # Errors
+    ///
+    /// [`SignerBridgeError`] when the signer or store fails.
+    pub fn reconcile_signer_keys(&self) -> Result<(), SignerBridgeError> {
+        let now = self.app.clock.now();
+        let mut core = self.app.core();
+        self.app.signer.reconcile_keys(&mut core.store, now)?;
+        drop(core);
+        self.app.directory_changed();
+        Ok(())
+    }
+
     /// Stops accepting connections on every listener, stops the reconciler
     /// and the free-space monitor, wakes every long poll and drain wait,
     /// lets in-flight requests finish and waits for everything to stop.
@@ -533,11 +647,13 @@ pub(crate) async fn until_shutdown(mut shutdown: watch::Receiver<bool>) {
 pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     let now = options.clock.now();
     let state_dir = options.state_dir.clone();
+    let signer_admin_socket = options.signer_admin_socket.clone();
     let listen = options.listen;
     let scope = options.override_scope;
     let (state_lock, booted) = tokio::task::spawn_blocking(move || {
         let lock = lock_state_dir(&state_dir, listen, scope)?;
-        boot::boot(&state_dir, listen, scope, now).map(|booted| (lock, booted))
+        boot::boot(&state_dir, &signer_admin_socket, listen, scope, now)
+            .map(|booted| (lock, booted))
     })
     .await
     .map_err(|_| BootError::Interrupted)??;

@@ -205,7 +205,7 @@ fn e1_4_stale_gives_409_and_invalid_gives_422() {
     let clock = server.clock.clone();
     let state_dir = server.state.clone();
     server.stop();
-    let server = Server::start(&state_dir, &clock);
+    let server = Server::start(&state_dir, volume.signer_admin(), &clock);
     let ready = server.get("/readyz").json();
     assert_eq!(ready["active_revision"], 4, "head active after restart");
 }
@@ -274,7 +274,7 @@ fn e1_4_a_second_controller_on_one_volume_is_refused() {
     let (volume, first) = Server::fresh();
     bind(&first, &volume);
     let before = listing(&volume.state);
-    let second = Server::try_start(&volume.state, &ManualClock::new(T0));
+    let second = Server::try_start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
     assert!(
         matches!(second, Err(stratum_controller::BootError::StateLocked(_))),
         "second controller refused: {:?}",

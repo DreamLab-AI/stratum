@@ -26,6 +26,7 @@ pub(crate) fn node_with_recipient(drain: Duration) -> (Volume, PodStandIn, Node,
         .tune(move |options| options.with_drain_timeout(drain))
         .run();
     let (identity, recipient) = pq_identity();
+    volume.set_signer_recipients(std::slice::from_ref(&recipient));
     bind(
         &node,
         &volume,
@@ -412,6 +413,7 @@ fn k01_gate_change_after_the_drain_fails_the_backup() {
         })
         .run();
     let (_identity, recipient) = pq_identity();
+    volume.set_signer_recipients(std::slice::from_ref(&recipient));
     bind(
         &node,
         &volume,

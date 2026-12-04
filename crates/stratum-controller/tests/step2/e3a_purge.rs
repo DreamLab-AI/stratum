@@ -218,7 +218,9 @@ fn e3a_18_purge_refusals_and_the_shared_lock() {
     let restore = stratum_controller::restore_with_pods(
         &volume.backups,
         &volume.state,
+        &volume.dir.path().join("restore-keys"),
         None,
+        &scratch,
         &scratch,
         &a,
         at(T0),

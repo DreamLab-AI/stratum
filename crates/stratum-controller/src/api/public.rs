@@ -9,7 +9,9 @@ use stratum_node_core::{Revision, UnixTime};
 use super::context::RequestCtx;
 use super::error::{json, ApiError};
 use super::parse_body;
-use super::wire::{self, BuildInfo, PodStatus, PreviewRequest, PreviewResponse, ReadyResponse};
+use super::wire::{
+    self, BuildInfo, PodStatus, PreviewRequest, PreviewResponse, ReadyResponse, SignerStatus,
+};
 use crate::configs;
 use crate::pod::PINNED_POD_VERSION;
 use crate::server::App;
@@ -61,8 +63,52 @@ pub(super) async fn schema() -> Response {
     json(StatusCode::OK, config_schema())
 }
 
-pub(super) fn readyz(app: &App, _ctx: &RequestCtx, _now: UnixTime) -> Result<Response, ApiError> {
+pub(super) fn readyz(app: &App, _ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let pod = pod_status(app);
+    // Probe the signer outside the core lock (E3b.35a). If it restarted with a
+    // new boot identifier, reconcile keys and reopen windows (E3b.2).
+    let (signer, signer_ok) = match app.signer.list_keys() {
+        Ok(list) => {
+            let boot = list.boot;
+            let needs_reconcile =
+                app.signer.last_boot() != Some(boot) || !app.signer.is_reconciled();
+            let mut clean = list.damaged.is_empty();
+            if needs_reconcile {
+                let mut core = app.core();
+                match app.signer.reconcile_keys(&mut core.store, now) {
+                    Ok(summary) => {
+                        clean = summary.is_clean();
+                        if clean {
+                            core.runtime.degraded.remove("signer");
+                        } else {
+                            core.runtime.degraded.insert("signer");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "key reconcile on signer restart failed");
+                        clean = false;
+                    }
+                }
+            }
+            (
+                SignerStatus {
+                    reachable: true,
+                    boot: Some(boot.to_hex()),
+                },
+                clean,
+            )
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "signer health check failed");
+            (
+                SignerStatus {
+                    reachable: false,
+                    boot: None,
+                },
+                false,
+            )
+        }
+    };
     let core = app.core();
     let store = &core.store;
     let head = store.head_revision().map_err(|e| ApiError::internal(&e))?;
@@ -74,13 +120,14 @@ pub(super) fn readyz(app: &App, _ctx: &RequestCtx, _now: UnixTime) -> Result<Res
         .administrator()
         .map_err(|e| ApiError::internal(&e))?
         .is_some();
-    let (status, http_status) = if !core.runtime.degraded.is_empty() || pod_degrades(pod.as_ref()) {
-        ("degraded", StatusCode::SERVICE_UNAVAILABLE)
-    } else if bound {
-        ("ready", StatusCode::OK)
-    } else {
-        ("unconfigured", StatusCode::OK)
-    };
+    let (status, http_status) =
+        if !core.runtime.degraded.is_empty() || pod_degrades(pod.as_ref()) || !signer_ok {
+            ("degraded", StatusCode::SERVICE_UNAVAILABLE)
+        } else if bound {
+            ("ready", StatusCode::OK)
+        } else {
+            ("unconfigured", StatusCode::OK)
+        };
     let public_config_hash =
         (active.get() > 0).then(|| core.runtime.running.public_hash().to_hex());
     Ok(json(
@@ -96,6 +143,7 @@ pub(super) fn readyz(app: &App, _ctx: &RequestCtx, _now: UnixTime) -> Result<Res
             api_version: API_VERSION,
             restored: core.runtime.restored,
             pod,
+            signer,
             build: BuildInfo {
                 version: env!("CARGO_PKG_VERSION"),
                 lock_sha256: BUILD_LOCK_SHA256,

@@ -130,6 +130,12 @@ struct DirectoryMember {
 }
 
 #[derive(Debug, Serialize)]
+struct DirectoryAppKey {
+    pk: String,
+    owner: String,
+}
+
+#[derive(Debug, Serialize)]
 struct Limits {
     max_pod_body_bytes: u32,
     admission_requests_per_minute: u32,
@@ -143,10 +149,12 @@ struct DirectoryResponse {
     canonical_origin: String,
     pod_writes: &'static str,
     members: Vec<DirectoryMember>,
+    app_keys: Vec<DirectoryAppKey>,
     limits: Limits,
 }
 
-/// Builds the answer for `state`, reading members and limits after it.
+/// Builds the answer for `state`, reading members, application keys and limits
+/// after it.
 fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, ApiError> {
     let core = app.core();
     let config = core.runtime.running.config();
@@ -162,6 +170,16 @@ fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, Api
             over_quota: m.over_quota(),
         })
         .collect();
+    let app_keys = core
+        .store
+        .directory_app_keys()
+        .map_err(|e| ApiError::internal(&e))?
+        .into_iter()
+        .map(|k| DirectoryAppKey {
+            pk: k.pk.to_hex(),
+            owner: k.owner.to_hex(),
+        })
+        .collect();
     Ok(json(
         StatusCode::OK,
         &DirectoryResponse {
@@ -171,6 +189,7 @@ fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, Api
             canonical_origin: config.canonical_origin().unwrap_or_default().to_owned(),
             pod_writes: state.pod_writes(),
             members,
+            app_keys,
             limits: Limits {
                 max_pod_body_bytes: config.max_pod_body_bytes(),
                 admission_requests_per_minute: config.admission_requests_per_minute(),

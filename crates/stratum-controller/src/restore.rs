@@ -7,9 +7,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use stratum_node_core::{DidNostr, SignedEvent, UnixTime};
+use stratum_signer::client::ClientError;
+use stratum_signer::wire::ChallengeKey;
 use stratum_signer::{
-    import_encrypted, verify_backup_manifest, verify_restore_proof, ImportError, KeystoreError,
-    NodeSigner, PqIdentity, VerifyEventError,
+    import_keystore, verify_backup_manifest, verify_restore_proof, ImportError, KeysError,
+    PqIdentity, VerifyEventError, MAX_EXPORT_CIPHERTEXT_LEN,
 };
 use stratum_store::{Actor, AuditDetail, AuditError, Checkpoint, Store};
 use zeroize::Zeroizing;
@@ -23,14 +25,13 @@ use crate::boot::DATABASE_FILE_NAME;
 use crate::fsutil::{self, DirGuard, ReadFileError, ReadRules};
 use crate::podarchive::{self, PodArchiveError};
 use crate::projection;
+use crate::signer_client::{reason_names, SignerBridge};
 
 /// Audit action appended to a store by `stratumd restore`.
 pub const RESTORED_ACTION: &str = "node.restored";
 
 /// Largest manifest file accepted.
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-/// Largest encrypted keystore accepted.
-const MAX_KEY_BYTES: u64 = 1024 * 1024;
 /// Largest database snapshot accepted.
 const MAX_DATABASE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Largest identity file accepted.
@@ -167,9 +168,13 @@ pub enum RestoreError {
     /// The exported configuration is not the snapshot's head revision.
     #[error("exported configuration does not match the snapshot")]
     ConfigMismatch,
-    /// The key could not be installed in staging.
-    #[error("key could not be installed")]
-    Install(#[source] KeystoreError),
+    /// The key could not be installed in the keys directory.
+    #[error("keystore could not be installed")]
+    Install(#[source] KeysError),
+    /// The backup's keystore and database snapshot disagree on application
+    /// keys.
+    #[error("backup keystore and database snapshot disagree on application keys")]
+    KeysInconsistent,
     /// The staged store could not be prepared.
     #[error("staged store could not be prepared: {0}")]
     StagedStore(String),
@@ -248,6 +253,41 @@ impl std::fmt::Display for MemberSummary {
             f,
             "{} {} generation {}",
             self.did, self.state, self.generation
+        )
+    }
+}
+
+/// One restored application key / installation, printed by `verify-restore`
+/// so the operator sees every installation, its owner, state and key reasons
+/// (E3b.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredKeySummary {
+    /// The installation identifier.
+    pub installation_id: String,
+    /// The application key's DID.
+    pub pk: DidNostr,
+    /// The owning member's DID.
+    pub owner: DidNostr,
+    /// The owner's membership generation.
+    pub generation: u64,
+    /// Whether the key is enabled (always `false` immediately after restore).
+    pub enabled: bool,
+    /// Disable reasons held on the key (includes `"restore"` after restore).
+    pub reasons: Vec<String>,
+}
+
+impl std::fmt::Display for RestoredKeySummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = if self.enabled { "enabled" } else { "disabled" };
+        let reasons = if self.reasons.is_empty() {
+            "none".to_owned()
+        } else {
+            self.reasons.join(",")
+        };
+        write!(
+            f,
+            "installation {} owner {} key {} generation {} state {} reasons {}",
+            self.installation_id, self.owner, self.pk, self.generation, state, reasons
         )
     }
 }
@@ -356,7 +396,7 @@ fn check_backup_listing(from: &Path) -> Result<bool, RestoreError> {
 fn max_len_for(name: &str) -> u64 {
     match name {
         BACKUP_MANIFEST => MAX_MANIFEST_BYTES,
-        BACKUP_KEY => MAX_KEY_BYTES,
+        BACKUP_KEY => u64::try_from(MAX_EXPORT_CIPHERTEXT_LEN).unwrap_or(u64::MAX),
         BACKUP_CONFIG => u64::try_from(stratum_node_config::MAX_DOCUMENT_BYTES).unwrap_or(u64::MAX),
         BACKUP_POD_ARCHIVE => MAX_POD_ARCHIVE_BYTES,
         _ => MAX_DATABASE_BYTES,
@@ -399,9 +439,9 @@ fn manifest_checkpoint(manifest: &Manifest) -> Result<Checkpoint, RestoreError> 
         .map_err(|_| RestoreError::ManifestFormat)
 }
 
-/// Restores a backup into an absent or empty state directory, for a node
-/// without pods. Equivalent to [`restore_with_pods`] with no pod data
-/// destination.
+/// Restores a backup into an absent or empty state directory and an empty
+/// `keys_dir`, for a node without pods. Equivalent to [`restore_with_pods`]
+/// with no pod data destination.
 ///
 /// # Errors
 ///
@@ -409,42 +449,52 @@ fn manifest_checkpoint(manifest: &Manifest) -> Result<Checkpoint, RestoreError> 
 pub fn restore(
     from: &Path,
     state_dir: &Path,
+    keys_dir: &Path,
     identity_file: &Path,
+    signer_identity_file: &Path,
     expected: &DidNostr,
     now: UnixTime,
 ) -> Result<RestoreReport, RestoreError> {
-    restore_with_pods(from, state_dir, None, identity_file, expected, now)
+    restore_with_pods(
+        from,
+        state_dir,
+        keys_dir,
+        None,
+        identity_file,
+        signer_identity_file,
+        expected,
+        now,
+    )
 }
 
-/// Restores a backup into an absent or empty state directory and, for a
-/// backup with pods, its pod archive into the empty `pod_data_dir`
-/// (E1.16, E2.24). Run it with the node, the gate and the pod server
-/// stopped.
+/// Restores a backup into an absent or empty state directory, installs the
+/// version 2 keystore into `keys_dir` (every application key disabled at its
+/// revision plus one), and, for a backup with pods, installs its pod archive
+/// into the empty `pod_data_dir` (E1.16, E2.24, E3b.4). Run it with the node,
+/// signer, gate and pod server stopped.
 ///
-/// See the crate documentation for the procedure. `now` stamps the restore
-/// audit record. Every part (store, keystore, pod archive) is validated in
-/// staging before any is installed. The pod archive is unpacked into a
-/// staging directory inside `pod_data_dir`, so installing it is a rename on
-/// one filesystem even when `pod_data_dir` is a volume's mount point.
-///
-/// The commit is two steps: the staged pod entries are renamed into
-/// `pod_data_dir`, then the staged state directory onto `state_dir`. If the
-/// second fails the installed pod entries are removed again (the pod data
-/// destination was empty), so both destinations are untouched. Before the
-/// commit the staged directories and their parents are synced; after it the
-/// parent of `state_dir` is synced once more.
+/// Both `identity_file` (backup recipients) and `signer_identity_file`
+/// (signer export recipients; may be the same file) are required and validated
+/// before anything is written.
 ///
 /// # Errors
 ///
-/// One [`RestoreError`] variant per refusal; both destinations are
-/// untouched and every staging directory removed in every case but one:
+/// One [`RestoreError`] variant per refusal; destinations are untouched and
+/// every staging directory removed in every case but one:
 /// [`RestoreError::InstalledUnconfirmed`] means the restored state **was
 /// installed** and only the final directory sync failed.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "restore takes the backup, three destinations, two identities, expected node and time, and stages and commits atomically"
+)]
 pub fn restore_with_pods(
     from: &Path,
     state_dir: &Path,
+    keys_dir: &Path,
     pod_data_dir: Option<&Path>,
     identity_file: &Path,
+    signer_identity_file: &Path,
     expected: &DidNostr,
     now: UnixTime,
 ) -> Result<RestoreReport, RestoreError> {
@@ -463,6 +513,7 @@ pub fn restore_with_pods(
         check_pod_destination(pods)?;
     }
     let identity = read_identity(identity_file)?;
+    let signer_identity = read_identity(signer_identity_file)?;
     let has_pod_archive = check_backup_listing(from)?;
     if has_pod_archive && pod_data_dir.is_none() {
         return Err(RestoreError::PodDestinationMissing);
@@ -484,7 +535,9 @@ pub fn restore_with_pods(
     let (manifest, event, backup_checkpoint) = stage_backup(from, &incoming, &names, expected)?;
 
     let ciphertext = fs::read(incoming.join(BACKUP_KEY)).map_err(io_step("key read"))?;
-    let staged = import_encrypted(&ciphertext, &identity).map_err(RestoreError::KeyDecrypt)?;
+    let staged =
+        import_keystore(&ciphertext, &signer_identity).map_err(RestoreError::KeyDecrypt)?;
+    drop(signer_identity);
     if staged.node_did() != *expected {
         return Err(RestoreError::KeyMismatch {
             expected: *expected,
@@ -492,7 +545,11 @@ pub fn restore_with_pods(
         });
     }
 
-    let (config_text, members) = check_snapshot(&incoming, &manifest, backup_checkpoint, expected)?;
+    let (config_text, members, snap_keys) =
+        check_snapshot(&incoming, &manifest, backup_checkpoint, expected)?;
+    if !SignerBridge::keys_match_store(&snap_keys, &staged.keys()) {
+        return Err(RestoreError::KeysInconsistent);
+    }
     if manifest.pod_archive.is_none() && members > 0 {
         return Err(RestoreError::PodArchiveMissing);
     }
@@ -524,12 +581,22 @@ pub fn restore_with_pods(
         state.join(DATABASE_FILE_NAME),
     )
     .map_err(io_step("database install"))?;
-    staged.install_into(&state).map_err(RestoreError::Install)?;
     let (checkpoint, members) = finish_staged_store(&state, &event, backup_checkpoint, now)?;
     projection::write(&state, &config_text).map_err(io_step("configuration projection"))?;
     fsutil::sync_dir(&state).map_err(io_step("staging sync"))?;
     fsutil::sync_dir(&staging).map_err(io_step("staging sync"))?;
     fsutil::sync_dir(&parent).map_err(io_step("parent sync"))?;
+
+    // Prepare keys_dir (owner-only 0700 if absent) and install the version 2
+    // keystore; StagedKeystore::install_into refuses any non-empty keys_dir
+    // (a recipients file alone is allowed).
+    let created_keys_dir = !keys_dir.exists();
+    if created_keys_dir {
+        fsutil::create_dir_all(keys_dir).map_err(io_step("keys directory creation"))?;
+    }
+    let installed_keys = staged
+        .install_into(keys_dir)
+        .map_err(RestoreError::Install)?;
 
     let report = RestoreReport {
         node_did: *expected,
@@ -540,7 +607,7 @@ pub fn restore_with_pods(
     let staged_pods = pod_staging
         .as_ref()
         .map(|(pods, dir, _)| (dir.as_path(), *pods));
-    match commit(
+    let commit_result = commit(
         staged_pods,
         &state,
         state_dir,
@@ -548,12 +615,25 @@ pub fn restore_with_pods(
         rename,
         fsutil::sync_dir,
         fsutil::sync_dir,
-    )? {
-        Installed::Durable => Ok(report),
-        Installed::Unconfirmed(source) => Err(RestoreError::InstalledUnconfirmed {
+    );
+    match commit_result {
+        Ok(Installed::Durable) => Ok(report),
+        Ok(Installed::Unconfirmed(source)) => Err(RestoreError::InstalledUnconfirmed {
             report: Box::new(report),
             source,
         }),
+        Err(err) => {
+            // Roll back installed keystore files (leaving `recipients` untouched).
+            let _ = fs::remove_file(keys_dir.join(stratum_signer::KEYS_MARKER_FILE));
+            let _ = fs::remove_file(keys_dir.join(expected.to_hex()));
+            for key in &installed_keys {
+                let _ = fs::remove_file(keys_dir.join(key.pk.to_hex()));
+            }
+            if created_keys_dir {
+                let _ = fs::remove_dir(keys_dir);
+            }
+            Err(err)
+        }
     }
 }
 
@@ -790,14 +870,15 @@ fn install(
 }
 
 /// Opens the staged snapshot read-only and checks node, audit chain and
-/// configuration against the manifest. Returns the head configuration text
-/// and how many members the snapshot holds (none for a Step 1 snapshot).
+/// configuration against the manifest. Returns the head configuration text,
+/// how many members the snapshot holds (none for a Step 1 snapshot), and the
+/// undestroyed application keys recorded in the snapshot.
 fn check_snapshot(
     incoming: &Path,
     manifest: &Manifest,
     checkpoint: Checkpoint,
     expected: &DidNostr,
-) -> Result<(String, usize), RestoreError> {
+) -> Result<(String, usize, Vec<stratum_store::AppKey>), RestoreError> {
     let snap = Store::open_read_only(incoming.join(BACKUP_DATABASE))
         .map_err(|err| RestoreError::Snapshot(err.to_string()))?;
     let node = snap
@@ -830,11 +911,16 @@ fn check_snapshot(
         .members()
         .map_err(|err| RestoreError::Snapshot(err.to_string()))?
         .len();
-    Ok((text, members))
+    let app_keys = snap
+        .undestroyed_app_keys()
+        .map_err(|err| RestoreError::Snapshot(err.to_string()))?;
+    Ok((text, members, app_keys))
 }
 
-/// Expires every challenge and appends the restore record in the staged
-/// store; returns the new audit tail and the members it holds.
+/// Expires every challenge, disables every undestroyed application key with
+/// reason `restore` at its revision plus one (matching
+/// `StagedKeystore::install_into`, E3b.4), and appends the restore record in
+/// the staged store; returns the new audit tail and the members it holds.
 fn finish_staged_store(
     state: &Path,
     event: &SignedEvent,
@@ -845,6 +931,9 @@ fn finish_staged_store(
         .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
     store
         .expire_all_challenges(now, Actor::Operator)
+        .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
+    let _ = store
+        .mark_all_app_keys_restored(now)
         .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
     let mut detail = AuditDetail::new();
     detail.insert("manifest_event".to_owned(), event.id().to_hex());
@@ -864,15 +953,29 @@ fn finish_staged_store(
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VerifyRestoreError {
-    /// The key could not be loaded for the expected DID.
-    #[error("node key does not load for the expected node")]
-    Keystore(#[source] KeystoreError),
-    /// The restore proof could not be made.
-    #[error("restore proof could not be signed")]
-    Sign(#[source] stratum_signer::SignError),
-    /// The restore proof did not verify for the expected DID.
-    #[error("restore proof does not verify for the expected node")]
-    Proof,
+    /// The signer could not be reached or refused a request.
+    #[error("signer verification call failed")]
+    Signer(#[source] ClientError),
+    /// The signer reports a different node DID than expected.
+    #[error("signer holds node {found}, not the expected {expected}")]
+    WrongNode {
+        /// Expected node DID.
+        expected: DidNostr,
+        /// Node DID reported by the signer.
+        found: DidNostr,
+    },
+    /// The signer reports damaged key records in the restored keystore.
+    #[error("signer reports damaged key records: {}", .0.join(", "))]
+    DamagedKeys(Vec<String>),
+    /// The signer's application keys and the restored store disagree.
+    #[error("signer and restored store disagree on application keys")]
+    KeysInconsistent,
+    /// A restore proof did not verify for the challenged key.
+    #[error("restore proof did not verify for {key}")]
+    Proof {
+        /// The node or application key whose proof failed.
+        key: DidNostr,
+    },
     /// The backup manifest could not be read.
     #[error("backup manifest could not be read")]
     ManifestFile(#[source] FileRefusal),
@@ -915,6 +1018,9 @@ pub struct VerifyRestoreReport {
     pub checkpoint: Checkpoint,
     /// Every member the restored store holds, in key order (E3a.9).
     pub members: Vec<MemberSummary>,
+    /// Every restored application key / installation, in installation order
+    /// (E3b.4).
+    pub installations: Vec<RestoredKeySummary>,
 }
 
 /// Opens a store for reading. A read-only open is tried first; a WAL
@@ -928,27 +1034,49 @@ fn open_for_reading(path: &Path) -> Result<Store, String> {
     }
 }
 
-/// Proves the restored key signs for `expected` and that the restored audit
-/// chain extends the backup's manifest checkpoint, for a node without pods.
-/// Equivalent to [`verify_restore_with_pods`] with no pod data directory.
+/// Challenges one key through `signer_admin_socket` and verifies the signed
+/// restore proof against `expected_did`.
+fn verify_key_challenge(
+    signer_admin_socket: &Path,
+    key: ChallengeKey,
+    expected_did: &DidNostr,
+) -> Result<(), VerifyRestoreError> {
+    let mut challenge = [0u8; PROOF_CHALLENGE_BYTES];
+    getrandom::fill(&mut challenge)
+        .map_err(|_| VerifyRestoreError::Proof { key: *expected_did })?;
+    let proof = SignerBridge::challenge(signer_admin_socket, key, &challenge)
+        .map_err(VerifyRestoreError::Signer)?;
+    let reparsed = SignedEvent::from_json(proof.to_json().as_bytes())
+        .map_err(|_| VerifyRestoreError::Proof { key: *expected_did })?;
+    verify_restore_proof(&reparsed, expected_did, &challenge)
+        .map_err(|_| VerifyRestoreError::Proof { key: *expected_did })?;
+    Ok(())
+}
+
+/// Proves the restored signer holds the node key and every application key
+/// recorded in the store, challenges each over `signer-admin.sock`, and
+/// verifies that the restored audit chain extends the backup's manifest
+/// checkpoint, for a node without pods. Equivalent to
+/// [`verify_restore_with_pods`] with no pod data directory.
 ///
 /// # Errors
 ///
 /// One [`VerifyRestoreError`] variant per failed check.
 pub fn verify_restore(
     state_dir: &Path,
+    signer_admin_socket: &Path,
     expected: &DidNostr,
     backup: &Path,
-    now: UnixTime,
 ) -> Result<VerifyRestoreReport, VerifyRestoreError> {
-    verify_restore_with_pods(state_dir, expected, backup, None, now)
+    verify_restore_with_pods(state_dir, signer_admin_socket, expected, backup, None)
 }
 
 /// As [`verify_restore`], and, given the pod data directory, checks that
 /// every member whose pod the gate serves (`provisioned`, `active` or
 /// `suspended`) has its pod directory `pods/<pk>/` and its root ACL
 /// `pods/<pk>.acl` (E2.24, E3a.8). The report lists every member with its
-/// state and generation (E3a.9).
+/// state and generation (E3a.9) and every restored application key with its
+/// installation, owner, state and disable reasons (E3b.4).
 ///
 /// The pod data directory may be left out only when there are no pods to
 /// check: the backup's manifest has no pod archive (format 1) and the
@@ -961,21 +1089,22 @@ pub fn verify_restore(
 /// but there are pods to check.
 pub fn verify_restore_with_pods(
     state_dir: &Path,
+    signer_admin_socket: &Path,
     expected: &DidNostr,
     backup: &Path,
     pod_data_dir: Option<&Path>,
-    now: UnixTime,
 ) -> Result<VerifyRestoreReport, VerifyRestoreError> {
-    let signer =
-        NodeSigner::load_expecting(state_dir, expected).map_err(VerifyRestoreError::Keystore)?;
-    let mut challenge = [0u8; PROOF_CHALLENGE_BYTES];
-    getrandom::fill(&mut challenge).map_err(|_| VerifyRestoreError::Proof)?;
-    let proof = signer
-        .sign_restore_proof(&challenge, now)
-        .map_err(VerifyRestoreError::Sign)?;
-    let reparsed = SignedEvent::from_json(proof.to_json().as_bytes())
-        .map_err(|_| VerifyRestoreError::Proof)?;
-    verify_restore_proof(&reparsed, expected, &challenge).map_err(|_| VerifyRestoreError::Proof)?;
+    let key_list =
+        SignerBridge::list_keys_at(signer_admin_socket).map_err(VerifyRestoreError::Signer)?;
+    if key_list.node != *expected {
+        return Err(VerifyRestoreError::WrongNode {
+            expected: *expected,
+            found: key_list.node,
+        });
+    }
+    if !key_list.damaged.is_empty() {
+        return Err(VerifyRestoreError::DamagedKeys(key_list.damaged));
+    }
 
     let rules = ReadRules {
         owner_only: false,
@@ -1001,6 +1130,19 @@ pub fn verify_restore_with_pods(
     let checkpoint = store
         .verify_audit_against(backup_checkpoint)
         .map_err(VerifyRestoreError::AuditChain)?;
+
+    let undestroyed = store
+        .undestroyed_app_keys()
+        .map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
+    if !SignerBridge::list_matches_store(&undestroyed, &key_list.keys) {
+        return Err(VerifyRestoreError::KeysInconsistent);
+    }
+
+    verify_key_challenge(signer_admin_socket, ChallengeKey::Node, expected)?;
+    for key in &undestroyed {
+        verify_key_challenge(signer_admin_socket, ChallengeKey::App(key.pk()), &key.pk())?;
+    }
+
     let members = store
         .members()
         .map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
@@ -1011,11 +1153,25 @@ pub fn verify_restore_with_pods(
         .collect();
     let summaries =
         member_summaries(&store).map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
+    let mut installations: Vec<RestoredKeySummary> = undestroyed
+        .iter()
+        .map(|k| RestoredKeySummary {
+            installation_id: k.installation_id().to_owned(),
+            pk: k.pk(),
+            owner: k.owner(),
+            generation: k.generation(),
+            enabled: k.is_enabled(),
+            reasons: reason_names(k.reasons()),
+        })
+        .collect();
+    installations.sort_by(|a, b| a.installation_id.cmp(&b.installation_id));
+
     let report = VerifyRestoreReport {
         node_did: *expected,
         backup_checkpoint,
         checkpoint,
         members: summaries,
+        installations,
     };
     let Some(pods) = pod_data_dir else {
         if manifest.pod_archive.is_some() || !with_pods.is_empty() {

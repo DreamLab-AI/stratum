@@ -41,7 +41,7 @@ fn e1_13_ready_with_digests() {
     let volume = Volume::new();
     let mut digests = BTreeMap::new();
     digests.insert("stratumd".to_owned(), format!("sha256:{}", "ab".repeat(32)));
-    let options = ServeOptions::new(&volume.state)
+    let options = ServeOptions::new(&volume.state, volume.signer_admin())
         .with_listen(loopback0())
         .with_image_digests(Some(digests.clone()));
     let server = Server::try_start_with(options, &ManualClock::new(T0)).expect("start");
@@ -70,7 +70,7 @@ fn e1_13_degraded_when_projection_fails() {
     std::fs::remove_file(&path).expect("remove");
     std::fs::create_dir(&path).expect("directory in the way");
     std::fs::write(path.join("blocker"), b"x").expect("non-empty");
-    let server = Server::start(&volume.state, &ManualClock::new(T0));
+    let server = Server::start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
     let resp = server.get("/readyz");
     assert_eq!(resp.status, 503, "degraded status code");
     assert_eq!(resp.json()["status"], "degraded", "degraded");
@@ -89,7 +89,7 @@ fn e1_13_degraded_when_audit_fails() {
     conn.execute("UPDATE audit SET record = CAST(replace(CAST(record AS TEXT), 'system', 'operator') AS BLOB) WHERE seq = 1", [])
         .expect("tamper");
     drop(conn);
-    let server = Server::start(&volume.state, &ManualClock::new(T0));
+    let server = Server::start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
     let resp = server.get("/readyz");
     assert_eq!(resp.status, 503, "degraded status code");
     assert_eq!(resp.json()["status"], "degraded", "degraded");

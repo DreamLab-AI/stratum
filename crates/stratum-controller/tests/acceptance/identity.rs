@@ -3,9 +3,8 @@
 use std::sync::Barrier;
 
 use stratum_controller::{BootError, ManualClock};
-use stratum_signer::KeystoreError;
 
-use crate::common::{bind, listing, read_token, Server, Volume, OTHER_HEX, T0};
+use crate::common::{bind, listing, read_token, Server, TestSigner, Volume, T0};
 
 fn without_sidecars(names: Vec<String>) -> Vec<String> {
     names
@@ -14,22 +13,29 @@ fn without_sidecars(names: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// E1.11: the key is 0600 and the DID survives restart.
+/// E1.11: the key is 0600 (held in the signer's v2 keystore) and the DID
+/// survives controller and signer restarts.
 #[test]
 fn e1_11_restart_keeps_the_node_did() {
     use std::os::unix::fs::PermissionsExt as _;
-    let (volume, server) = Server::fresh();
+    let (mut volume, server) = Server::fresh();
     let did = server.node_did;
-    let key_bytes = std::fs::read(volume.state.join("node-key")).expect("key");
-    let mode = std::fs::metadata(volume.state.join("node-key"))
+    let key_path = volume.signer.keys.join(did.to_hex());
+    let key_bytes = std::fs::read(&key_path).expect("key");
+    let mode = std::fs::metadata(&key_path)
         .expect("meta")
         .permissions()
         .mode()
         & 0o777;
     assert_eq!(mode, 0o600, "key mode");
+    assert!(
+        !volume.state.join("node-key").exists(),
+        "state dir holds no node-key"
+    );
     let clock = server.clock.clone();
     server.stop();
-    let server = Server::start(&volume.state, &clock);
+    volume.signer.restart();
+    let server = Server::start(&volume.state, volume.signer_admin(), &clock);
     assert_eq!(server.node_did, did, "same DID after restart");
     assert_eq!(
         server.get("/readyz").json()["node_did"],
@@ -37,27 +43,28 @@ fn e1_11_restart_keeps_the_node_did() {
         "readyz DID"
     );
     assert_eq!(
-        std::fs::read(volume.state.join("node-key")).expect("key"),
+        std::fs::read(&key_path).expect("key"),
         key_bytes,
         "key unchanged"
     );
 }
 
-/// E1.11: a removed key refuses the start and generates nothing.
+/// E1.11: when the signer is unavailable at boot, the start is refused and
+/// nothing is created in the state directory.
 #[test]
 fn e1_11_removed_key_refuses_start_and_creates_nothing() {
     for bound in [false, true] {
-        let (volume, server) = Server::fresh();
+        let (mut volume, server) = Server::fresh();
         if bound {
             bind(&server, &volume);
         }
         server.stop();
-        std::fs::remove_file(volume.state.join("node-key")).expect("remove key");
+        volume.signer.stop();
         let before = without_sidecars(listing(&volume.state));
-        let result = Server::try_start(&volume.state, &ManualClock::new(T0));
+        let result = Server::try_start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
         assert!(
-            matches!(result, Err(BootError::Keystore(KeystoreError::Missing))),
-            "bound={bound}: refused with a missing key: {:?}",
+            matches!(result, Err(BootError::Signer(_))),
+            "bound={bound}: refused with unavailable signer: {:?}",
             result.err()
         );
         assert_eq!(
@@ -67,35 +74,33 @@ fn e1_11_removed_key_refuses_start_and_creates_nothing() {
         );
         assert!(
             !volume.state.join("node-key").exists(),
-            "bound={bound}: no key generated"
+            "bound={bound}: no key generated in state"
         );
     }
 }
 
-/// E1.11: a swapped key refuses the start and is left untouched.
+/// E1.11: a signer holding a different node key refuses the start and leaves
+/// the state directory untouched.
 #[test]
 fn e1_11_swapped_key_refuses_start() {
     let (volume, server) = Server::fresh();
     bind(&server, &volume);
     server.stop();
-    let path = volume.state.join("node-key");
-    std::fs::remove_file(&path).expect("remove key");
-    let swapped = format!("stratum-keystore v1 secp256k1-bip340\n{OTHER_HEX}\n");
-    crate::common::write_0600(&path, &swapped);
+    let other_signer = TestSigner::start(
+        volume.dir.path().join("other-keys"),
+        volume.dir.path().join("other-admin.sock"),
+        volume.dir.path().join("other-app.sock"),
+    );
     let before = without_sidecars(listing(&volume.state));
-    let result = Server::try_start(&volume.state, &ManualClock::new(T0));
+    let result = Server::try_start(
+        &volume.state,
+        &other_signer.admin_sock,
+        &ManualClock::new(T0),
+    );
     assert!(
-        matches!(
-            result,
-            Err(BootError::Keystore(KeystoreError::KeyMismatch { .. }))
-        ),
+        matches!(result, Err(BootError::NodeDidConflict { .. })),
         "refused with another key: {:?}",
         result.err()
-    );
-    assert_eq!(
-        std::fs::read_to_string(&path).expect("key"),
-        swapped,
-        "swapped key untouched"
     );
     assert_eq!(
         without_sidecars(listing(&volume.state)),
@@ -117,7 +122,7 @@ fn e1_11_concurrent_start_agrees_on_one_key() {
         let (a, b) = std::thread::scope(|scope| {
             let start = || {
                 barrier.wait();
-                Server::try_start(&volume.state, &ManualClock::new(T0))
+                Server::try_start(&volume.state, volume.signer_admin(), &ManualClock::new(T0))
             };
             let ta = scope.spawn(start);
             let tb = scope.spawn(start);
@@ -138,13 +143,13 @@ fn e1_11_concurrent_start_agrees_on_one_key() {
         let names = without_sidecars(listing(&volume.state));
         assert_eq!(
             names,
-            ["bootstrap-token", "node-key", "stratum.db"],
-            "round {round}: one key, one token, no temporaries"
+            ["bootstrap-token", "stratum.db"],
+            "round {round}: one token, one db, no node-key in state"
         );
         assert_eq!(read_token(&volume.state).len(), 64, "round {round}: token");
         let did = winner.node_did;
         drop(winner);
-        let second = Server::start(&volume.state, &ManualClock::new(T0));
+        let second = Server::start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
         assert_eq!(second.node_did, did, "round {round}: one DID");
         let claimed = bind(&second, &volume);
         assert_eq!(
@@ -167,6 +172,8 @@ fn x3_serve_prints_the_node_did_at_start() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_stratumd"))
         .args(["serve", "--state-dir"])
         .arg(&volume.state)
+        .arg("--signer-admin-socket")
+        .arg(volume.signer_admin())
         .args(["--listen", "127.0.0.1:0"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

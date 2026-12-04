@@ -123,7 +123,16 @@ pub(crate) struct ReadyResponse<'a> {
     pub(crate) restored: bool,
     /// `null` when the node runs without pods (E2.19).
     pub(crate) pod: Option<PodStatus>,
+    /// The signer process as `/readyz` reports it (E3b.35a).
+    pub(crate) signer: SignerStatus,
     pub(crate) build: BuildInfo,
+}
+
+/// The signer process as `/readyz` reports it (E3b.35a).
+#[derive(Debug, Serialize)]
+pub(crate) struct SignerStatus {
+    pub(crate) reachable: bool,
+    pub(crate) boot: Option<String>,
 }
 
 /// The pod server as `/readyz` reports it (E2.19).

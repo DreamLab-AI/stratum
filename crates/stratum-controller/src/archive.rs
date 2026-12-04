@@ -30,13 +30,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stratum_node_core::{DidNostr, EventId, Sha256Digest, SignedEvent, UnixTime};
-use stratum_signer::{verify_archive_manifest, NodeSigner, PqRecipient, VerifyEventError};
+use stratum_signer::client::ClientError;
+use stratum_signer::wire;
+use stratum_signer::{verify_archive_manifest, PqRecipient, VerifyEventError};
 
 use crate::backup::ManifestFile;
 use crate::boot::BACKUP_STAGING_PREFIX;
 use crate::fsutil::{self, DirGuard, ReadFileError, ReadRules};
 use crate::podarchive::{self, PodArchiveError, PodArchiveFacts, Scope, Sink};
 use crate::restore::FileRefusal;
+use crate::signer_client::SignerBridge;
 
 /// Prefix of an archive directory's name: `archive-<unix time>-<8 hex>`.
 /// Its staging directory carries [`BACKUP_STAGING_PREFIX`] in front.
@@ -102,7 +105,7 @@ pub(crate) struct CreatedArchive {
 
 /// What one archive is taken of and with.
 pub(crate) struct ArchiveJob<'a> {
-    pub(crate) signer: &'a NodeSigner,
+    pub(crate) signer: &'a SignerBridge,
     pub(crate) pod_data_dir: &'a Path,
     pub(crate) member: DidNostr,
     pub(crate) generation: u64,
@@ -128,7 +131,7 @@ pub(crate) enum ArchiveError {
     #[error("pod data could not be archived")]
     Pod(#[source] PodArchiveError),
     #[error("archive manifest could not be signed")]
-    Sign(#[source] stratum_signer::SignError),
+    Sign(#[source] ClientError),
     /// The gate did not stay drained while the pod data was read.
     #[error("the gate did not stay quiet during the archive: {0}")]
     GateUnavailable(String),
@@ -179,7 +182,7 @@ pub(crate) fn create(
     let (sha256, size) =
         fsutil::hash_file(&staging.join(ARCHIVE_POD_FILE)).map_err(io_step("hashing"))?;
     check_size(size)?;
-    let manifest = ArchiveManifest {
+    let wire_manifest = wire::ArchiveManifest {
         format: ARCHIVE_FORMAT_NAME.to_owned(),
         format_version: ARCHIVE_FORMAT_VERSION,
         node_did: job.signer.node_did(),
@@ -189,17 +192,15 @@ pub(crate) fn create(
         created_at: now,
         entries: facts.entries,
         bytes: facts.bytes,
-        archive: ManifestFile {
+        archive: wire::ManifestFile {
             name: ARCHIVE_POD_FILE.to_owned(),
             sha256,
             size,
         },
     };
-    let json = serde_json::to_string(&manifest)
-        .map_err(|err| io_step("manifest encoding")(io::Error::other(err)))?;
     let event = job
         .signer
-        .sign_archive_manifest(&json, now)
+        .sign_archive_manifest(wire_manifest)
         .map_err(ArchiveError::Sign)?;
     fsutil::write_new(&staging.join(ARCHIVE_MANIFEST), event.to_json().as_bytes())
         .map_err(io_step("manifest write"))?;
@@ -457,22 +458,37 @@ mod tests {
     use std::cell::Cell;
 
     use stratum_node_core::{NostrSecretKey, UnixTime};
-    use stratum_signer::{NodeSigner, PqRecipient};
+    use stratum_signer::{Custody, PqRecipient};
 
     use super::{
         check_size, create, ArchiveError, ArchiveJob, ARCHIVE_MANIFEST, MAX_ARCHIVE_POD_BYTES,
     };
     use crate::boot::BACKUP_STAGING_PREFIX;
+    use crate::signer_client::SignerBridge;
 
     /// Review R30: the last gate check runs after the pod data is hashed and
     /// the manifest signed and written, immediately before the rename; a
     /// failure there publishes nothing and leaves no staging directory.
     #[test]
     fn r30_the_gate_is_checked_last_before_publishing() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("temporary directory");
-        let state = dir.path().join("state");
-        std::fs::create_dir(&state).expect("state directory");
-        let signer = NodeSigner::create_or_load(&state).expect("signer");
+        let keys = dir.path().join("keys");
+        std::fs::create_dir(&keys).expect("keys directory");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod keys directory");
+        let custody = std::sync::Arc::new(Custody::open(&keys).expect("custody"));
+        let node_did = custody.node_did();
+        let boot = custody.boot();
+        let admin_sock = dir.path().join("signer-admin.sock");
+        let app_sock = dir.path().join("signer-app.sock");
+        let server = stratum_signer::server::Server::start(
+            &custody,
+            stratum_signer::server::bind_socket(&admin_sock).expect("admin sock"),
+            stratum_signer::server::bind_socket(&app_sock).expect("app sock"),
+        )
+        .expect("signer server");
+        let signer = SignerBridge::new(admin_sock, node_did, boot);
         let identity = age::pq::Identity::generate();
         let recipient: PqRecipient = identity.to_public().to_string().parse().expect("recipient");
         let member = NostrSecretKey::from_hex(&"11".repeat(32))
@@ -518,6 +534,7 @@ mod tests {
             0,
             "nothing published, staging removed"
         );
+        server.shutdown();
     }
 
     /// Review R31: creation refuses a ciphertext larger than verification

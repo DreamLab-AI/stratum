@@ -18,6 +18,7 @@ mod e3a_lifecycle;
 mod e3a_purge;
 mod e3a_quota;
 mod e3a_restore;
+mod e3b1_signer;
 mod readiness;
 mod reconcile;
 mod restore;

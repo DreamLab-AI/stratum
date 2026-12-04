@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 
 use stratum_node_config::ConfigDocument;
 use stratum_node_core::{DidNostr, UnixTime};
-use stratum_signer::{KeystoreError, NodeSigner};
 use stratum_store::{action, Actor, AuditError, NodeDidRecord, Store};
 
 use crate::configs;
 use crate::fsutil;
 use crate::projection;
 use crate::restore::RESTORED_ACTION;
+use crate::signer_client::{SignerBridge, SignerBridgeError};
 use crate::token::{self, TokenFileError};
 
 /// File name of the store inside the state directory.
@@ -31,9 +31,6 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:7460";
 /// of an interrupted run. Anything else beginning `.staging-` is left alone.
 pub const BACKUP_STAGING_PREFIX: &str = ".staging-";
 
-/// Prefix of the keystore temporaries a crashed key creation can leave.
-const KEY_TEMP_PREFIX: &str = ".node-key.tmp-";
-
 /// Why `stratumd serve` refused to start.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -43,6 +40,14 @@ pub enum BootError {
     /// ([`ServeOptions::with_bind_private_network`](crate::ServeOptions::with_bind_private_network)).
     #[error("listen address {0} is not a loopback address")]
     NonLoopbackListen(SocketAddr),
+    /// The state directory still holds legacy version 1 keystore material
+    /// (`node-key` or `.node-key.tmp-*`). Run `stratum-signer keymove` before
+    /// starting the controller (E3b.3).
+    #[error("legacy key material still present in state directory: {}", .0.join(", "))]
+    LegacyKeyMaterial(Vec<String>),
+    /// Inspecting the state directory for legacy key material failed.
+    #[error("could not check state directory for legacy key material")]
+    LegacyKeyCheck(#[source] stratum_signer::KeystoreError),
     /// The state directory could not be created.
     #[error("state directory could not be prepared")]
     StateDir(#[source] io::Error),
@@ -52,18 +57,16 @@ pub enum BootError {
     /// The store could not be read or written.
     #[error("store operation failed")]
     Database(#[source] stratum_store::DatabaseError),
-    /// The node key could not be loaded or created (E1.11). A recorded node
-    /// DID with a missing or different key lands here, and nothing is
-    /// generated.
-    #[error("node key unavailable")]
-    Keystore(#[source] KeystoreError),
-    /// Another process recorded a different node DID than the key this
-    /// process loaded.
-    #[error("store records node {recorded} but the keystore holds {key}")]
+    /// The signer process could not be reached or refused the startup query.
+    #[error("signer unavailable at boot")]
+    Signer(#[source] SignerBridgeError),
+    /// Another process recorded a different node DID than the key the signer
+    /// holds (E1.11).
+    #[error("store records node {recorded} but the signer holds {key}")]
     NodeDidConflict {
         /// The DID the store records.
         recorded: DidNostr,
-        /// The DID of the loaded key.
+        /// The DID of the key held by the signer.
         key: DidNostr,
     },
     /// The bootstrap token could not be prepared.
@@ -114,7 +117,7 @@ pub(crate) struct Runtime {
 #[derive(Debug)]
 pub(crate) struct Booted {
     pub(crate) store: Store,
-    pub(crate) signer: NodeSigner,
+    pub(crate) signer: SignerBridge,
     pub(crate) runtime: Runtime,
     pub(crate) listen: SocketAddr,
 }
@@ -146,6 +149,7 @@ pub(crate) fn require_loopback(addr: SocketAddr) -> Result<(), BootError> {
 /// `listen.address` is always required to be loopback.
 pub(crate) fn boot(
     state_dir: &Path,
+    signer_admin_socket: &Path,
     listen: Option<SocketAddr>,
     scope: OverrideScope,
     now: UnixTime,
@@ -156,11 +160,20 @@ pub(crate) fn boot(
         }
     }
     fsutil::create_dir_all(state_dir).map_err(BootError::StateDir)?;
+    // E3b.3: refuse to start while any version 1 keystore file or temporary
+    // secret remains in the state directory.
+    let legacy =
+        stratum_signer::legacy_key_material(state_dir).map_err(BootError::LegacyKeyCheck)?;
+    if !legacy.is_empty() {
+        return Err(BootError::LegacyKeyMaterial(legacy));
+    }
     let mut store = Store::open(state_dir.join(DATABASE_FILE_NAME)).map_err(BootError::Store)?;
-    let signer = settle_key(&mut store, state_dir, now)?;
-    report_key_temporaries(state_dir);
+    let (signer, reconcile_clean) = settle_key(&mut store, signer_admin_socket, now)?;
 
     let mut degraded = BTreeSet::new();
+    if !reconcile_clean {
+        degraded.insert("signer");
+    }
     if let Err(err) = store.verify_audit() {
         tracing::error!(error = %err, "audit chain failed verification at boot");
         degraded.insert("audit");
@@ -213,46 +226,53 @@ pub(crate) fn boot(
     })
 }
 
-/// Loads the node key the store expects, or creates one on a fresh volume
-/// (E1.11).
-fn settle_key(store: &mut Store, state_dir: &Path, now: UnixTime) -> Result<NodeSigner, BootError> {
+/// Contacts the signer over `signer_admin_socket`, settles the node identity
+/// against the store (E1.11), and runs startup key reconciliation (E3b.4).
+fn settle_key(
+    store: &mut Store,
+    signer_admin_socket: &Path,
+    now: UnixTime,
+) -> Result<(SignerBridge, bool), BootError> {
+    let list = SignerBridge::list_keys_at(signer_admin_socket)
+        .map_err(|err| BootError::Signer(SignerBridgeError::Client(err)))?;
+    let key = list.node;
     if let Some(recorded) = store.node_did().map_err(BootError::Database)? {
-        return NodeSigner::load_expecting(state_dir, &recorded).map_err(BootError::Keystore);
-    }
-    let signer = NodeSigner::create_or_load(state_dir).map_err(BootError::Keystore)?;
-    let key = signer.node_did();
-    match store
-        .set_node_did_if_absent(key, now)
-        .map_err(BootError::Database)?
-    {
-        NodeDidRecord::Recorded(did) | NodeDidRecord::AlreadyRecorded(did) if did == key => {
-            Ok(signer)
+        if recorded != key {
+            return Err(BootError::NodeDidConflict { recorded, key });
         }
-        other => Err(BootError::NodeDidConflict {
-            recorded: other.did(),
-            key,
-        }),
-    }
-}
-
-/// Warns about keystore temporaries left by a crashed key creation; they are
-/// never removed automatically because a concurrent creator may own one.
-fn report_key_temporaries(state_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(state_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(KEY_TEMP_PREFIX)
+    } else {
+        match store
+            .set_node_did_if_absent(key, now)
+            .map_err(BootError::Database)?
         {
-            tracing::warn!(
-                file = %entry.file_name().to_string_lossy(),
-                "keystore temporary from an interrupted key creation found; remove it while no controller runs"
-            );
+            NodeDidRecord::Recorded(did) | NodeDidRecord::AlreadyRecorded(did) if did == key => {}
+            other => {
+                return Err(BootError::NodeDidConflict {
+                    recorded: other.did(),
+                    key,
+                })
+            }
         }
     }
+    let signer = SignerBridge::new(signer_admin_socket.to_path_buf(), key, list.boot);
+    let summary = signer
+        .reconcile_keys(store, now)
+        .map_err(BootError::Signer)?;
+    if summary.orphans_destroyed > 0 || summary.pending_destroyed > 0 {
+        tracing::info!(
+            orphans = summary.orphans_destroyed,
+            pending = summary.pending_destroyed,
+            "reconciled application keys with signer at boot"
+        );
+    }
+    if !summary.is_clean() {
+        tracing::error!(
+            missing = summary.missing_from_signer,
+            damaged = summary.damaged_files,
+            "signer keystore disagrees with store at boot"
+        );
+    }
+    Ok((signer, summary.is_clean()))
 }
 
 /// Whether `name` is exactly a staging directory name a backup or an

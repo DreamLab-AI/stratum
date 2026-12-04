@@ -215,6 +215,14 @@ pub(super) fn backup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         .map_err(|e| ApiError::internal(&e))?;
     let backup_dir = config.backup_dir().to_path_buf();
     let Some(pods) = app.pods.as_ref() else {
+        if !app.signer.is_reconciled() {
+            if let Err(err) = app.signer.reconcile_keys(store, now) {
+                tracing::warn!(error = %err, "backup refused: key reconcile did not complete");
+                return Err(ApiError::keys_inconsistent(
+                    "key reconciliation has not completed",
+                ));
+            }
+        }
         let snapshot = |dest: &Path| store.snapshot_into(dest);
         let sources = backup::Sources {
             snapshot: &snapshot,
@@ -223,14 +231,34 @@ pub(super) fn backup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
             still_quiet: None,
             hook: app.backup_testing.hook(),
         };
-        let created = backup::create(
+        let created = match backup::create(
             &sources,
             &backup_dir,
             &recipients,
             now,
             app.backup_testing.fault,
-        )
-        .map_err(|e| ApiError::internal(&e))?;
+        ) {
+            Ok(created) => created,
+            Err(backup::BackupError::NoSignerRecipients) => {
+                let mut detail = AuditDetail::new();
+                detail.insert("reason".to_owned(), "no_signer_recipients".to_owned());
+                let outcome = store
+                    .record_operation(&mutation, BACKUP_REFUSED_ACTION, &detail, |_| {
+                        ApiError::backup_refused().stored()
+                    })
+                    .map_err(operation_error)?;
+                tracing::info!("backup refused: no signer export recipient configured");
+                return Ok(from_stored(outcome.into_response()));
+            }
+            Err(
+                backup::BackupError::KeysInconsistent | backup::BackupError::KeyReconcilePending,
+            ) => {
+                return Err(ApiError::keys_inconsistent(
+                    "signer key set disagrees with store snapshot",
+                ));
+            }
+            Err(err) => return Err(ApiError::internal(&err)),
+        };
         return record_backup(store, &mutation, &created);
     };
     drop(core);
@@ -253,6 +281,15 @@ fn backup_with_pods(
     let _running = BackupRunning::claim(&pods.backup_running)
         .ok_or_else(|| ApiError::conflict("a backup or an archive is already running"))?;
     let _writer = pods.writer.blocking_lock();
+    if !app.signer.is_reconciled() {
+        let mut core = app.core();
+        if let Err(err) = app.signer.reconcile_keys(&mut core.store, now) {
+            tracing::warn!(error = %err, "backup refused: key reconcile did not complete");
+            return Err(ApiError::keys_inconsistent(
+                "key reconciliation has not completed",
+            ));
+        }
+    }
     let before = pods.directory.last_accepted_report();
     let paused_rev = pods.directory.pause();
     let _resume = ResumeWrites(&pods.directory);
@@ -294,6 +331,24 @@ fn backup_with_pods(
         app.backup_testing.fault,
     ) {
         Ok(created) => created,
+        Err(backup::BackupError::NoSignerRecipients) => {
+            let mut core = app.core();
+            let mut detail = AuditDetail::new();
+            detail.insert("reason".to_owned(), "no_signer_recipients".to_owned());
+            let outcome = core
+                .store
+                .record_operation(mutation, BACKUP_REFUSED_ACTION, &detail, |_| {
+                    ApiError::backup_refused().stored()
+                })
+                .map_err(operation_error)?;
+            tracing::info!("backup refused: no signer export recipient configured");
+            return Ok(from_stored(outcome.into_response()));
+        }
+        Err(backup::BackupError::KeysInconsistent | backup::BackupError::KeyReconcilePending) => {
+            return Err(ApiError::keys_inconsistent(
+                "signer key set disagrees with store snapshot",
+            ));
+        }
         Err(backup::BackupError::GateUnavailable(reason)) => {
             tracing::warn!(reason = %reason, "backup refused: the gate did not stay quiet");
             return Err(ApiError::gate_unavailable(reason));

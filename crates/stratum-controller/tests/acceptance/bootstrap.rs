@@ -552,6 +552,7 @@ fn a11_failed_activation_after_claim_keeps_memory_and_store_consistent() {
     )
     .expect("trigger");
     let (_identity, recipient) = pq_identity();
+    volume.set_signer_recipients(std::slice::from_ref(&recipient));
     let mut changes = initial_changes(&volume);
     changes
         .as_array_mut()
@@ -582,7 +583,7 @@ fn a11_failed_activation_after_claim_keeps_memory_and_store_consistent() {
     conn.execute_batch("DROP TRIGGER fail_activation")
         .expect("drop trigger");
     drop(conn);
-    let server = Server::start(&volume.state, &ManualClock::new(T0));
+    let server = Server::start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
     let ready = server.get("/readyz");
     assert_eq!(ready.json()["status"], "ready", "healed at restart");
     assert_eq!(ready.json()["active_revision"], 1, "head activated");

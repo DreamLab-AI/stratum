@@ -462,18 +462,72 @@ impl PodStandIn {
 
 // ---------------------------------------------------------------- node
 
+/// An in-process `stratum-signer` serving a v2 keystore on two Unix sockets.
+pub(crate) struct TestSigner {
+    pub(crate) admin_sock: PathBuf,
+    server: Option<stratum_signer::server::Server>,
+}
+
+impl TestSigner {
+    pub(crate) fn start(keys: &Path, admin_sock: PathBuf, app_sock: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !keys.exists() {
+            std::fs::create_dir_all(keys).expect("create keys dir");
+            std::fs::set_permissions(keys, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod keys dir");
+        }
+        let custody =
+            std::sync::Arc::new(stratum_signer::Custody::open(keys).expect("open signer custody"));
+        let admin = stratum_signer::server::bind_socket(&admin_sock).expect("bind admin sock");
+        let app = stratum_signer::server::bind_socket(app_sock).expect("bind app sock");
+        let server = stratum_signer::server::Server::start(&custody, admin, app)
+            .expect("start signer server");
+        Self {
+            admin_sock,
+            server: Some(server),
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown();
+        }
+    }
+}
+
+impl Drop for TestSigner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// The volumes of one node with pods.
+///
+/// `signer` is declared before `dir` so its sockets are shut down while the
+/// temporary directory still exists.
 pub(crate) struct Volume {
+    pub(crate) signer: Option<TestSigner>,
     pub(crate) dir: TempDir,
     pub(crate) state: PathBuf,
     pub(crate) backups: PathBuf,
     pub(crate) run: PathBuf,
     pub(crate) control: PathBuf,
     pub(crate) pods: PathBuf,
+    pub(crate) keys: PathBuf,
+    pub(crate) signer_admin: PathBuf,
+    pub(crate) signer_app: PathBuf,
 }
 
 impl Volume {
     pub(crate) fn new() -> Self {
+        let mut volume = Self::new_empty();
+        volume.start_signer();
+        volume
+    }
+
+    /// A fresh empty volume with no signer started and no `keys/` directory
+    /// yet (for restore targets).
+    pub(crate) fn new_empty() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let make = |name: &str| dir.path().join(name);
         let volume = Self {
@@ -482,10 +536,36 @@ impl Volume {
             run: make("run"),
             control: make("control"),
             pods: make("pod-data"),
+            keys: make("keys"),
+            signer_admin: make("signer-admin.sock"),
+            signer_app: make("signer-app.sock"),
+            signer: None,
             dir,
         };
         std::fs::create_dir(&volume.pods).expect("pod data directory");
         volume
+    }
+
+    pub(crate) fn start_signer(&mut self) {
+        self.signer = Some(TestSigner::start(
+            &self.keys,
+            self.signer_admin.clone(),
+            &self.signer_app,
+        ));
+    }
+
+    pub(crate) fn stop_signer(&mut self) {
+        if let Some(mut s) = self.signer.take() {
+            s.stop();
+        }
+    }
+
+    pub(crate) fn set_signer_recipients(&self, recipients: &[String]) {
+        let parsed: Vec<stratum_signer::PqRecipient> = recipients
+            .iter()
+            .map(|r| r.parse().expect("valid pq recipient"))
+            .collect();
+        stratum_signer::set_recipients(&self.keys, &parsed).expect("set signer recipients");
     }
 
     /// The volume whose paths are under `root`, made by another process's
@@ -499,6 +579,10 @@ impl Volume {
             run: root.join("run"),
             control: root.join("control"),
             pods: root.join("pod-data"),
+            keys: root.join("keys"),
+            signer_admin: root.join("signer-admin.sock"),
+            signer_app: root.join("signer-app.sock"),
+            signer: None,
             dir: tempfile::tempdir().expect("temp dir"),
         }
     }
@@ -563,7 +647,7 @@ impl<'v> Start<'v> {
             .build()
             .expect("runtime");
         let volume = self.volume;
-        let options = ServeOptions::new(&volume.state)
+        let options = ServeOptions::new(&volume.state, &volume.signer_admin)
             .with_listen("127.0.0.1:0".parse().expect("address"))
             .with_clock(self.clock.clone())
             .with_free_space(self.free_space)
@@ -596,6 +680,11 @@ impl<'v> Start<'v> {
 }
 
 impl Node {
+    /// Returns the underlying `ServerHandle`.
+    pub(crate) fn handle(&self) -> &ServerHandle {
+        self.handle.as_ref().expect("running node handle")
+    }
+
     /// How many directory long polls are parked in the controller now.
     pub(crate) fn parked_polls(&self) -> usize {
         self.handle

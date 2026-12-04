@@ -319,7 +319,7 @@ fn e1_10_clock_window_boundaries() {
 #[test]
 fn e1_9_unrelated_key_is_refused_after_binding() {
     let volume = Volume::new();
-    let server = Server::start(&volume.state, &ManualClock::new(T0));
+    let server = Server::start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
     bind(&server, &volume);
     let resp = server.send(&server.signed_get(&key(THIRD_HEX), "/api/v1/audit/checkpoint"));
     assert_eq!(resp.status, 403, "third key refused");

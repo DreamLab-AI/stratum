@@ -32,7 +32,7 @@ fn reboot_and_check(
 ) {
     let clock = server.clock.clone();
     server.stop();
-    let server = Server::start(&volume.state, &clock);
+    let server = Server::start(&volume.state, volume.signer_admin(), &clock);
     let on_disk = std::fs::read_to_string(volume.state.join("stratum.toml")).expect("projection");
     assert_eq!(on_disk, head, "{what}: file rewritten from the store");
     assert_eq!(

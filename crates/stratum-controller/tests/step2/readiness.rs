@@ -16,10 +16,15 @@ use crate::common::{
 fn e2_19_no_pods_reports_null() {
     crate::common::init_capture();
     let dir = tempfile::tempdir().expect("temp dir");
+    let signer = crate::common::TestSigner::start(
+        &dir.path().join("keys"),
+        dir.path().join("signer-admin.sock"),
+        &dir.path().join("signer-app.sock"),
+    );
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let handle = rt
         .block_on(stratum_controller::start(
-            ServeOptions::new(dir.path().join("state"))
+            ServeOptions::new(dir.path().join("state"), &signer.admin_sock)
                 .with_listen("127.0.0.1:0".parse().expect("address"))
                 .with_clock(ManualClock::new(T0)),
         ))

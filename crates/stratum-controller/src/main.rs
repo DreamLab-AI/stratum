@@ -17,8 +17,8 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use stratum_controller::{
-    Clock as _, MemberSummary, PodOptions, PurgeRun, RestoreError, RestoreReport, ServeOptions,
-    SystemClock,
+    Clock as _, MemberSummary, PodOptions, PurgeRun, RestoreError, RestoreReport,
+    RestoredKeySummary, ServeOptions, SystemClock, DEFAULT_SIGNER_ADMIN_SOCKET,
 };
 use stratum_node_core::DidNostr;
 use stratum_store::Checkpoint;
@@ -70,6 +70,9 @@ enum Command {
         /// The state directory.
         #[arg(long)]
         state_dir: PathBuf,
+        /// Path to `stratum-signer`'s administration socket.
+        #[arg(long, default_value = DEFAULT_SIGNER_ADMIN_SOCKET)]
+        signer_admin_socket: PathBuf,
         /// Listen address override; must be a loopback address unless
         /// --bind-private-network is given.
         #[arg(long)]
@@ -101,7 +104,8 @@ enum Command {
         #[arg(long, requires_all = ["run_dir", "control_dir", "pod_upstream"])]
         pod_data_dir: Option<PathBuf>,
     },
-    /// Restore a backup into an absent or empty state directory.
+    /// Restore a backup into an absent or empty state directory and keys
+    /// directory.
     ///
     /// Prints every member the backup held, with state and generation: the
     /// membership is restored exactly as it was, so re-apply any later
@@ -113,26 +117,39 @@ enum Command {
         /// The destination state directory.
         #[arg(long)]
         state_dir: PathBuf,
-        /// A 0600 file holding the AGE-SECRET-KEY-PQ-1 identity.
+        /// The destination signer keys directory (version 2 keystore).
+        #[arg(long)]
+        keys_dir: PathBuf,
+        /// A 0600 file holding the AGE-SECRET-KEY-PQ-1 identity for the
+        /// backup's pod archive.
         #[arg(long)]
         identity_file: PathBuf,
+        /// A 0600 file holding the AGE-SECRET-KEY-PQ-1 identity for the
+        /// signer's encrypted keystore export. Defaults to --identity-file
+        /// when omitted.
+        #[arg(long)]
+        signer_identity_file: Option<PathBuf>,
         /// The node DID the backup must belong to.
         #[arg(long)]
         expect_node_did: DidNostr,
         /// The empty pod data directory to install the backup's pod archive
-        /// into. Required for a backup with pods; run with the node, gate
-        /// and pod server stopped.
+        /// into. Required for a backup with pods; run with the node, signer,
+        /// gate and pod server stopped.
         #[arg(long)]
         pod_data_dir: Option<PathBuf>,
     },
-    /// Prove a restored state directory holds the node key and extends the
-    /// backup's audit checkpoint.
+    /// Prove a restored signer holds the node key and every application key
+    /// and that the restored store extends the backup's audit checkpoint.
     ///
-    /// Also prints every member with state and generation.
+    /// Also prints every member with state and generation, and every
+    /// restored installation / application key with its state and reasons.
     VerifyRestore {
         /// The restored state directory.
         #[arg(long)]
         state_dir: PathBuf,
+        /// Path to `stratum-signer`'s administration socket.
+        #[arg(long, default_value = DEFAULT_SIGNER_ADMIN_SOCKET)]
+        signer_admin_socket: PathBuf,
         /// The node DID expected.
         #[arg(long)]
         expect_node_did: DidNostr,
@@ -236,11 +253,13 @@ async fn shutdown_signal() -> Result<()> {
 
 fn serve(
     state_dir: PathBuf,
+    signer_admin_socket: PathBuf,
     listen: Option<SocketAddr>,
     scope: ListenScope,
     pods: Option<PodOptions>,
 ) -> Result<()> {
-    let mut options = ServeOptions::new(state_dir).with_image_digests(image_digests()?);
+    let mut options =
+        ServeOptions::new(state_dir, signer_admin_socket).with_image_digests(image_digests()?);
     if let Some(pods) = pods {
         options = options.with_pods(pods);
     }
@@ -289,18 +308,27 @@ fn print_members(members: &[MemberSummary]) {
     out("membership is as the backup held it: re-apply any later suspension or removal before starting the gate");
 }
 
+/// One line per restored application key / installation (E3b.4).
+fn print_installations(installations: &[RestoredKeySummary]) {
+    out(&format!("installations {}", installations.len()));
+    for key in installations {
+        out(&format!("{key}"));
+    }
+}
+
 fn verify_restore(
     state_dir: &Path,
+    signer_admin_socket: &Path,
     node: &DidNostr,
     backup: &Path,
     pod_data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
     let report = stratum_controller::verify_restore_with_pods(
         state_dir,
+        signer_admin_socket,
         node,
         backup,
         pod_data_dir,
-        SystemClock.now(),
     )
     .context("verify-restore failed")?;
     out(&format!("verified {}", report.node_did));
@@ -310,6 +338,7 @@ fn verify_restore(
     ));
     out(&format!("checkpoint {}", report.checkpoint));
     print_members(&report.members);
+    print_installations(&report.installations);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -362,10 +391,12 @@ fn purge(state_dir: &Path, pod_data_dir: &Path, member: &DidNostr) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
+#[expect(clippy::too_many_lines, reason = "top-level subcommand dispatch")]
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Serve {
             state_dir,
+            signer_admin_socket,
             listen,
             bind_private_network,
             run_dir,
@@ -387,45 +418,54 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "--run-dir, --control-dir, --pod-upstream and --pod-data-dir go together"
                 ),
             };
-            serve(state_dir, listen, scope, pods).map(|()| ExitCode::SUCCESS)
+            serve(state_dir, signer_admin_socket, listen, scope, pods).map(|()| ExitCode::SUCCESS)
         }
         Command::Restore {
             from,
             state_dir,
+            keys_dir,
             identity_file,
+            signer_identity_file,
             expect_node_did,
             pod_data_dir,
-        } => match stratum_controller::restore_with_pods(
-            &from,
-            &state_dir,
-            pod_data_dir.as_deref(),
-            &identity_file,
-            &expect_node_did,
-            SystemClock.now(),
-        ) {
-            Ok(report) => {
-                print_restore_report(&report);
-                Ok(ExitCode::SUCCESS)
+        } => {
+            let signer_id = signer_identity_file.as_deref().unwrap_or(&identity_file);
+            match stratum_controller::restore_with_pods(
+                &from,
+                &state_dir,
+                &keys_dir,
+                pod_data_dir.as_deref(),
+                &identity_file,
+                signer_id,
+                &expect_node_did,
+                SystemClock.now(),
+            ) {
+                Ok(report) => {
+                    print_restore_report(&report);
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(RestoreError::InstalledUnconfirmed { report, source }) => {
+                    print_restore_report(&report);
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "stratumd: warning: the restored state directory is installed, but syncing \
+                         its parent directory failed ({source}); run sync, then check it with \
+                         stratumd verify-restore"
+                    );
+                    Ok(ExitCode::from(EXIT_INSTALLED_UNCONFIRMED))
+                }
+                Err(err) => Err(anyhow::Error::new(err).context("restore refused")),
             }
-            Err(RestoreError::InstalledUnconfirmed { report, source }) => {
-                print_restore_report(&report);
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "stratumd: warning: the restored state directory is installed, but syncing \
-                     its parent directory failed ({source}); run sync, then check it with \
-                     stratumd verify-restore"
-                );
-                Ok(ExitCode::from(EXIT_INSTALLED_UNCONFIRMED))
-            }
-            Err(err) => Err(anyhow::Error::new(err).context("restore refused")),
-        },
+        }
         Command::VerifyRestore {
             state_dir,
+            signer_admin_socket,
             expect_node_did,
             backup,
             pod_data_dir,
         } => verify_restore(
             &state_dir,
+            &signer_admin_socket,
             &expect_node_did,
             &backup,
             pod_data_dir.as_deref(),

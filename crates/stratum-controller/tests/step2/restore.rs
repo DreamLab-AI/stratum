@@ -15,8 +15,8 @@ use stratum_controller::{
     restore_with_pods, verify_restore_with_pods, Manifest, ManifestFile, PodArchiveError,
     PodArchiveFacts, RestoreError, VerifyRestoreError, BACKUP_FORMAT_VERSION, BACKUP_POD_ARCHIVE,
 };
-use stratum_node_core::{DidNostr, Sha256Digest, UnixTime};
-use stratum_signer::{ArchiveWriter, NodeSigner, PqIdentity};
+use stratum_node_core::{DidNostr, NostrSecretKey, Sha256Digest, UnixTime, UnsignedEvent};
+use stratum_signer::{ArchiveWriter, PqIdentity};
 
 use crate::backup::{manifest, node_with_recipient, run_backup};
 use crate::common::{
@@ -92,16 +92,19 @@ fn restore(
     backup: &Path,
     state: &Path,
     pods: Option<&Path>,
-) -> Result<(), RestoreError> {
+) -> Result<PathBuf, RestoreError> {
+    let keys = state.parent().expect("parent").join("keys");
     restore_with_pods(
         backup,
         state,
+        &keys,
         pods,
+        &fx.identity_file,
         &fx.identity_file,
         &fx.node_did,
         UnixTime::from_secs(T0 + 100),
     )
-    .map(|_| ())
+    .map(|_| keys)
 }
 
 /// Every file under `dir`, relative, with its bytes, sorted.
@@ -153,18 +156,23 @@ fn untouched(state: &Path, pods: &Path) {
 fn e2_24_restore_with_pods_and_verify() {
     let fx = fixture();
     let (state, pods) = destinations(&fx, "ok");
-    restore(&fx, &fx.backup, &state, Some(&pods)).expect("restore");
+    let keys = restore(&fx, &fx.backup, &state, Some(&pods)).expect("restore");
     assert_eq!(
         tree(&pods),
         tree(&fx.volume.pods),
         "pod data restored exactly"
     );
+    let restored_signer = crate::common::TestSigner::start(
+        &keys,
+        state.parent().expect("parent").join("signer-admin.sock"),
+        &state.parent().expect("parent").join("signer-app.sock"),
+    );
     let report = verify_restore_with_pods(
         &state,
+        &restored_signer.admin_sock,
         &fx.node_did,
         &fx.backup,
         Some(&pods),
-        UnixTime::from_secs(T0 + 200),
     )
     .expect("verify-restore");
     assert_eq!(report.node_did, fx.node_did, "node");
@@ -174,10 +182,10 @@ fn e2_24_restore_with_pods_and_verify() {
     std::fs::remove_file(&acl).expect("remove an acl");
     let missing = verify_restore_with_pods(
         &state,
+        &restored_signer.admin_sock,
         &fx.node_did,
         &fx.backup,
         Some(&pods),
-        UnixTime::from_secs(T0 + 200),
     );
     assert!(
         matches!(missing, Err(VerifyRestoreError::PodMissing { did }) if did == tenant_b().public()),
@@ -193,14 +201,19 @@ fn e2_24_restore_with_pods_and_verify() {
 fn k04_verify_restore_without_the_pod_data_dir_is_refused() {
     let fx = fixture();
     let (state, pods) = destinations(&fx, "nopods");
-    restore(&fx, &fx.backup, &state, Some(&pods)).expect("restore");
+    let keys = restore(&fx, &fx.backup, &state, Some(&pods)).expect("restore");
+    let restored_signer = crate::common::TestSigner::start(
+        &keys,
+        state.parent().expect("parent").join("signer-admin.sock"),
+        &state.parent().expect("parent").join("signer-app.sock"),
+    );
     std::fs::remove_dir_all(pods.join("pods")).expect("delete the pods");
     let refused = verify_restore_with_pods(
         &state,
+        &restored_signer.admin_sock,
         &fx.node_did,
         &fx.backup,
         None,
-        UnixTime::from_secs(T0 + 200),
     );
     assert!(
         matches!(refused, Err(VerifyRestoreError::PodDataDirRequired)),
@@ -213,10 +226,10 @@ fn k04_verify_restore_without_the_pod_data_dir_is_refused() {
     );
     let missing = verify_restore_with_pods(
         &state,
+        &restored_signer.admin_sock,
         &fx.node_did,
         &fx.backup,
         Some(&pods),
-        UnixTime::from_secs(T0 + 200),
     );
     assert!(
         matches!(missing, Err(VerifyRestoreError::PodMissing { .. })),
@@ -292,11 +305,16 @@ fn forge(fx: &Fixture, name: &str, archive: Option<(&[u8], PodArchiveFacts)>) ->
         content.pod_archive = None;
         content.format_version = BACKUP_FORMAT_VERSION;
     }
-    let signer = NodeSigner::load_expecting(&fx.node_state, &fx.node_did).expect("node key");
-    let event = signer
-        .sign_backup_manifest(
-            &serde_json::to_string(&content).expect("encode"),
-            UnixTime::from_secs(T0 + 50),
+    let key_text =
+        std::fs::read_to_string(fx.volume.keys.join(fx.node_did.to_hex())).expect("node key file");
+    let secret = NostrSecretKey::from_hex(key_text.lines().nth(1).expect("secret hex"))
+        .expect("parse secret");
+    let event = secret
+        .sign_event(
+            &UnsignedEvent::new(30_078, UnixTime::from_secs(T0 + 50))
+                .with_tag(["d", "stratum/backup-manifest/v1"])
+                .with_content(serde_json::to_string(&content).expect("encode")),
+            &[9; 32],
         )
         .expect("sign");
     std::fs::write(copy.join("manifest.json"), event.to_json()).expect("manifest");

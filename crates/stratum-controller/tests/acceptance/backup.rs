@@ -11,9 +11,9 @@ use crate::common::{
     pq_identity, Server, Volume, T0,
 };
 
-/// The node key's 32 raw bytes, read from the keystore file.
-pub(crate) fn node_key_bytes(state: &std::path::Path) -> Vec<u8> {
-    let text = std::fs::read_to_string(state.join("node-key")).expect("keystore");
+/// The node key's 32 raw bytes, read from the signer's v2 keystore directory.
+pub(crate) fn node_key_bytes(keys_dir: &std::path::Path, node_did: &DidNostr) -> Vec<u8> {
+    let text = std::fs::read_to_string(keys_dir.join(node_did.to_hex())).expect("keystore");
     hex::decode(text.lines().nth(1).expect("key line")).expect("hex key")
 }
 
@@ -43,10 +43,12 @@ pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// A bound node whose configuration lists one fresh post-quantum recipient.
+/// A bound node whose configuration and signer both list one fresh
+/// post-quantum recipient.
 pub(crate) fn node_with_recipient() -> (Volume, Server, String) {
     let (volume, server) = Server::fresh();
     let (identity, recipient) = pq_identity();
+    volume.set_signer_recipients(std::slice::from_ref(&recipient));
     let mut changes = initial_changes(&volume);
     changes
         .as_array_mut()
@@ -185,7 +187,7 @@ fn e1_15_backup_succeeds_and_holds_no_plaintext_key() {
         "head text exported"
     );
 
-    let key = node_key_bytes(&volume.state);
+    let key = node_key_bytes(&volume.signer.keys, &server.node_did);
     for file in listing(&dir) {
         let bytes = std::fs::read(dir.join(&file)).expect("file");
         for needle in encodings(&key) {
@@ -226,7 +228,7 @@ fn e1_15_failure_during_staging_leaves_nothing() {
     ] {
         let (volume, server, _identity) = node_with_recipient();
         server.stop();
-        let options = ServeOptions::new(&volume.state)
+        let options = ServeOptions::new(&volume.state, volume.signer_admin())
             .with_listen(loopback0())
             .with_backup_fault(stage);
         let server = Server::try_start_with(options, &ManualClock::new(T0)).expect("start");
@@ -263,7 +265,7 @@ fn e1_15_stale_staging_is_removed_at_start() {
     let stale = volume.backups.join(".staging-backup-1-deadbeef");
     std::fs::create_dir(&stale).expect("stale staging");
     std::fs::write(stale.join("stratum.db"), b"partial").expect("partial file");
-    let _server = Server::start(&volume.state, &ManualClock::new(T0));
+    let _server = Server::start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
     let names = backup_dirs(&volume);
     assert_eq!(
         names.len(),
@@ -279,6 +281,7 @@ fn e1_15_recipient_applied_live() {
     let (volume, server) = Server::fresh();
     bind(&server, &volume);
     let (_identity, recipient) = pq_identity();
+    volume.set_signer_recipients(std::slice::from_ref(&recipient));
     let resp = apply(
         &server,
         &admin(),
@@ -342,7 +345,7 @@ fn a22_start_up_removes_only_exact_staging_directories() {
     .expect("symlink with a staging name");
     kept.push(".staging-backup-3-deadbeef");
 
-    let _server = Server::start(&volume.state, &ManualClock::new(T0));
+    let _server = Server::start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
     let names = backup_dirs(&volume);
     assert!(
         !names.iter().any(|n| n == ".staging-backup-1-deadbeef"),
@@ -379,7 +382,7 @@ fn a22_no_clean_up_in_a_backup_directory_others_can_write() {
     std::fs::create_dir(&exact).expect("staging-named directory");
     std::fs::set_permissions(&volume.backups, std::fs::Permissions::from_mode(0o777))
         .expect("chmod");
-    let _server = Server::start(&volume.state, &ManualClock::new(T0));
+    let _server = Server::start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
     std::fs::set_permissions(&volume.backups, std::fs::Permissions::from_mode(0o700))
         .expect("chmod back");
     assert!(exact.is_dir(), "nothing removed from a shared directory");

@@ -42,24 +42,27 @@ fn restore_into(
     identity: &str,
     node: &DidNostr,
 ) -> (Volume, Vec<MemberSummary>, Vec<MemberSummary>) {
-    let target = Volume::new();
+    let mut target = Volume::new_empty();
     let identity_file = target.dir.path().join("identity");
     write_0600(&identity_file, identity);
     let report = restore_with_pods(
         backup,
         &target.state,
+        &target.keys,
         Some(&target.pods),
+        &identity_file,
         &identity_file,
         node,
         UnixTime::from_secs(T0 + 1000),
     )
     .expect("restore");
+    target.start_signer();
     let verified = verify_restore_with_pods(
         &target.state,
+        &target.signer_admin,
         node,
         backup,
         Some(&target.pods),
-        UnixTime::from_secs(T0 + 1000),
     )
     .expect("verify-restore");
     (target, report.members, verified.members)
@@ -69,7 +72,7 @@ fn restore_into(
 /// into a fresh volume; returns what each printed (review R51: the
 /// commands' own output, not the library's returned struct).
 fn restore_by_command(backup: &Path, identity: &str, node: &DidNostr) -> (String, String) {
-    let target = Volume::new();
+    let mut target = Volume::new_empty();
     let identity_file = target.dir.path().join("identity");
     write_0600(&identity_file, identity);
     let run = |args: &[&std::ffi::OsStr]| {
@@ -91,6 +94,8 @@ fn restore_by_command(backup: &Path, identity: &str, node: &DidNostr) -> (String
         backup.as_os_str(),
         "--state-dir".as_ref(),
         target.state.as_os_str(),
+        "--keys-dir".as_ref(),
+        target.keys.as_os_str(),
         "--identity-file".as_ref(),
         identity_file.as_os_str(),
         "--expect-node-did".as_ref(),
@@ -98,10 +103,13 @@ fn restore_by_command(backup: &Path, identity: &str, node: &DidNostr) -> (String
         "--pod-data-dir".as_ref(),
         target.pods.as_os_str(),
     ]);
+    target.start_signer();
     let verified = run(&[
         "verify-restore".as_ref(),
         "--state-dir".as_ref(),
         target.state.as_os_str(),
+        "--signer-admin-socket".as_ref(),
+        target.signer_admin.as_os_str(),
         "--expect-node-did".as_ref(),
         node.as_ref(),
         "--backup".as_ref(),
@@ -250,6 +258,8 @@ fn e3a_9_restore_reinstates_the_membership_the_backup_held() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_stratumd"))
         .args(["verify-restore", "--state-dir"])
         .arg(&target.state)
+        .arg("--signer-admin-socket")
+        .arg(&target.signer_admin)
         .arg("--expect-node-did")
         .arg(node_did.to_string())
         .arg("--backup")

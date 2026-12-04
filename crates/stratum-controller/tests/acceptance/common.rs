@@ -281,8 +281,82 @@ pub(crate) fn send(addr: SocketAddr, req: &Req) -> Resp {
 
 // ---------------------------------------------------------------- server
 
-/// A temporary node volume: `state/` and `backups/` side by side.
+/// An in-process `stratum-signer` serving a v2 keystore on two Unix sockets.
+pub(crate) struct TestSigner {
+    pub(crate) keys: PathBuf,
+    pub(crate) admin_sock: PathBuf,
+    pub(crate) app_sock: PathBuf,
+    pub(crate) node_did: DidNostr,
+    server: Option<stratum_signer::server::Server>,
+}
+
+impl TestSigner {
+    pub(crate) fn start(keys: PathBuf, admin_sock: PathBuf, app_sock: PathBuf) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !keys.exists() {
+            std::fs::create_dir_all(&keys).expect("create keys dir");
+            std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod keys dir");
+        }
+        let custody =
+            std::sync::Arc::new(stratum_signer::Custody::open(&keys).expect("open signer custody"));
+        let node_did = custody.node_did();
+        let admin = stratum_signer::server::bind_socket(&admin_sock).expect("bind admin sock");
+        let app = stratum_signer::server::bind_socket(&app_sock).expect("bind app sock");
+        let server = stratum_signer::server::Server::start(&custody, admin, app)
+            .expect("start signer server");
+        Self {
+            keys,
+            admin_sock,
+            app_sock,
+            node_did,
+            server: Some(server),
+        }
+    }
+
+    pub(crate) fn set_recipients(&self, recipients: &[String]) {
+        let parsed: Vec<stratum_signer::PqRecipient> = recipients
+            .iter()
+            .map(|r| r.parse().expect("valid pq recipient"))
+            .collect();
+        stratum_signer::set_recipients(&self.keys, &parsed).expect("set signer recipients");
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown();
+        }
+    }
+
+    pub(crate) fn restart(&mut self) {
+        self.stop();
+        let custody = std::sync::Arc::new(
+            stratum_signer::Custody::open(&self.keys).expect("reopen signer custody"),
+        );
+        self.node_did = custody.node_did();
+        let admin =
+            stratum_signer::server::bind_socket(&self.admin_sock).expect("rebind admin sock");
+        let app = stratum_signer::server::bind_socket(&self.app_sock).expect("rebind app sock");
+        self.server = Some(
+            stratum_signer::server::Server::start(&custody, admin, app)
+                .expect("restart signer server"),
+        );
+    }
+}
+
+impl Drop for TestSigner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A temporary node volume: `state/`, `backups/`, `keys/` and a running
+/// `stratum-signer` side by side.
+///
+/// `signer` is declared before `dir` so its sockets are shut down while the
+/// temporary directory still exists.
 pub(crate) struct Volume {
+    pub(crate) signer: TestSigner,
     pub(crate) dir: TempDir,
     pub(crate) state: PathBuf,
     pub(crate) backups: PathBuf,
@@ -293,11 +367,24 @@ impl Volume {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = dir.path().join("state");
         let backups = dir.path().join("backups");
+        let keys = dir.path().join("keys");
+        let admin_sock = dir.path().join("signer-admin.sock");
+        let app_sock = dir.path().join("signer-app.sock");
+        let signer = TestSigner::start(keys, admin_sock, app_sock);
         Self {
+            signer,
             dir,
             state,
             backups,
         }
+    }
+
+    pub(crate) fn signer_admin(&self) -> &Path {
+        &self.signer.admin_sock
+    }
+
+    pub(crate) fn set_signer_recipients(&self, recipients: &[String]) {
+        self.signer.set_recipients(recipients);
     }
 }
 
@@ -361,18 +448,26 @@ impl Server {
         })
     }
 
-    pub(crate) fn try_start(state: &Path, clock: &ManualClock) -> Result<Self, BootError> {
-        Self::try_start_with(ServeOptions::new(state).with_listen(loopback0()), clock)
+    pub(crate) fn try_start(
+        state: &Path,
+        signer_admin: &Path,
+        clock: &ManualClock,
+    ) -> Result<Self, BootError> {
+        Self::try_start_with(
+            ServeOptions::new(state, signer_admin).with_listen(loopback0()),
+            clock,
+        )
     }
 
-    pub(crate) fn start(state: &Path, clock: &ManualClock) -> Self {
-        Self::try_start(state, clock).unwrap_or_else(|err| panic!("server start: {err:?}"))
+    pub(crate) fn start(state: &Path, signer_admin: &Path, clock: &ManualClock) -> Self {
+        Self::try_start(state, signer_admin, clock)
+            .unwrap_or_else(|err| panic!("server start: {err:?}"))
     }
 
     /// A fresh volume and server at [`T0`].
     pub(crate) fn fresh() -> (Volume, Self) {
         let volume = Volume::new();
-        let server = Self::start(&volume.state, &ManualClock::new(T0));
+        let server = Self::start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
         (volume, server)
     }
 

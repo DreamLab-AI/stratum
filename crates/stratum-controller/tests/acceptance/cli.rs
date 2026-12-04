@@ -73,7 +73,7 @@ fn stratum_client_drives_setup_apply_and_backup() {
     let binary = stratum_binary();
     let volume = crate::common::Volume::new();
     // The client signs with the wall clock, so this server uses it too.
-    let options = ServeOptions::new(&volume.state).with_listen(loopback0());
+    let options = ServeOptions::new(&volume.state, volume.signer_admin()).with_listen(loopback0());
     let server = Server::try_start_system_clock(options).expect("start");
     let work = tempfile::tempdir().expect("work dir");
     let cli = Cli {
@@ -126,6 +126,7 @@ fn stratum_client_drives_setup_apply_and_backup() {
     assert!(listing(&volume.backups).is_empty(), "nothing created");
 
     let (identity, recipient) = pq_identity();
+    volume.set_signer_recipients(std::slice::from_ref(&recipient));
     let set = format!("backup.age_recipients={recipient}");
     let (code, text) = cli.run(&["config", "apply", "--set", &set, "--yes"]);
     assert_eq!(code, 0, "recipient apply: {text}");
@@ -142,22 +143,32 @@ fn stratum_client_drives_setup_apply_and_backup() {
     let id_file = work.path().join("identity.txt");
     write_0600(&id_file, &identity);
     let restored = work.path().join("restored");
+    let restored_keys = work.path().join("restored-keys");
     let output = stratumd([
         "restore".as_ref(),
         "--from".as_ref(),
         backup.as_os_str(),
         "--state-dir".as_ref(),
         restored.as_os_str(),
+        "--keys-dir".as_ref(),
+        restored_keys.as_os_str(),
         "--identity-file".as_ref(),
         id_file.as_os_str(),
         "--expect-node-did".as_ref(),
         std::ffi::OsStr::new(&node),
     ]);
     assert!(output.status.success(), "restore: {}", output_text(&output));
+    let restored_signer = crate::common::TestSigner::start(
+        restored_keys,
+        work.path().join("restored-admin.sock"),
+        work.path().join("restored-app.sock"),
+    );
     let output = stratumd([
         "verify-restore".as_ref(),
         "--state-dir".as_ref(),
         restored.as_os_str(),
+        "--signer-admin-socket".as_ref(),
+        restored_signer.admin_sock.as_os_str(),
         "--expect-node-did".as_ref(),
         std::ffi::OsStr::new(&node),
         "--backup".as_ref(),

@@ -124,6 +124,12 @@ pub(super) fn suspend(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
             generation: value.generation(),
             suspension: value.suspension(),
         });
+        if let Err(err) = app
+            .signer
+            .sync_owner_keys(&mut core.store, did, value.generation(), now)
+        {
+            tracing::warn!(member = %did, error = %err, "signer key disable deferred after suspension");
+        }
         tracing::info!(member = %did, suspension = value.suspension(), rev = published, "member suspended");
     }
     Ok(from_stored(outcome.into_response()))
@@ -155,6 +161,14 @@ pub(super) fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         })
         .map_err(member_error)?;
     if let Outcome::Fresh { value, .. } = &outcome {
+        // Confirm re-enabled keys with the signer before publishing the
+        // directory revision so `app_keys` lists them only once confirmed.
+        if let Err(err) = app
+            .signer
+            .sync_owner_keys(&mut core.store, did, value.generation(), now)
+        {
+            tracing::warn!(member = %did, error = %err, "signer key enable deferred after resume");
+        }
         let published = reservation.publish_ended(did);
         tracing::info!(member = %did, state = %value.state(), rev = published, "member resumed");
     }
@@ -195,8 +209,14 @@ pub(super) fn remove(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
             )
         })
         .map_err(member_error)?;
-    if let Outcome::Fresh { .. } = &outcome {
+    if let Outcome::Fresh { value, .. } = &outcome {
         let published = reservation.publish_ended(did);
+        if let Err(err) = app
+            .signer
+            .sync_owner_keys(&mut core.store, did, value.generation(), now)
+        {
+            tracing::warn!(member = %did, error = %err, "signer key destroy deferred after removal");
+        }
         tracing::info!(member = %did, rev = published, "member removed");
     }
     Ok(from_stored(outcome.into_response()))

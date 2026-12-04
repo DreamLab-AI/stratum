@@ -46,7 +46,8 @@ fn e1_1_fresh_volume_boots_unconfigured_on_loopback() {
 fn e1_1_non_loopback_bind_is_refused() {
     for addr in ["0.0.0.0:0", "192.0.2.1:7460", "[::]:0"] {
         let volume = Volume::new();
-        let options = ServeOptions::new(&volume.state).with_listen(addr.parse().expect("addr"));
+        let options = ServeOptions::new(&volume.state, volume.signer_admin())
+            .with_listen(addr.parse().expect("addr"));
         let result = Server::try_start_with(options, &ManualClock::new(T0));
         assert!(
             matches!(result, Err(BootError::NonLoopbackListen(_))),
@@ -87,7 +88,7 @@ fn e1_1_binary_refuses_non_loopback_listen() {
 /// returns it with the `127.0.0.1` address of its port.
 fn private_network_server() -> (Volume, Server, SocketAddr) {
     let volume = Volume::new();
-    let options = ServeOptions::new(&volume.state)
+    let options = ServeOptions::new(&volume.state, volume.signer_admin())
         .with_listen("0.0.0.0:0".parse().expect("addr"))
         .with_bind_private_network();
     let server = Server::try_start_with(options, &ManualClock::new(T0))

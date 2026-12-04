@@ -567,7 +567,9 @@ fn e3a_16_verify_archive_refusals() {
     let restored = stratum_controller::restore_with_pods(
         &dir,
         &scratch.join("state"),
+        &scratch.join("keys"),
         None,
+        &fx.identity_file,
         &fx.identity_file,
         &node.did,
         stratum_node_core::UnixTime::from_secs(crate::common::T0),
@@ -612,7 +614,9 @@ fn e3a_16_verify_archive_refusals() {
     let restored = stratum_controller::restore_with_pods(
         &relabelled,
         &scratch.join("state-2"),
+        &scratch.join("keys-2"),
         Some(&empty_pods),
+        &fx.identity_file,
         &fx.identity_file,
         &node.did,
         stratum_node_core::UnixTime::from_secs(crate::common::T0),

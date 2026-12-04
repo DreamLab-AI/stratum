@@ -319,6 +319,7 @@ mod quota;
 mod reconcile;
 mod restore;
 mod server;
+mod signer_client;
 mod sockets;
 mod statelock;
 mod token;
@@ -354,13 +355,14 @@ pub use purge::{PurgeError, PurgeReport, PurgeRestsOn, PurgeRun, PurgeStage};
 pub use quota::{MEASURE_INTERVAL, SLOW_MEASUREMENT};
 pub use restore::{
     audit_verify, restore, restore_with_pods, verify_restore, verify_restore_with_pods,
-    AuditVerifyError, FileRefusal, MemberSummary, RestoreError, RestoreReport, VerifyRestoreError,
-    VerifyRestoreReport, RESTORED_ACTION,
+    AuditVerifyError, FileRefusal, MemberSummary, RestoreError, RestoreReport, RestoredKeySummary,
+    VerifyRestoreError, VerifyRestoreReport, RESTORED_ACTION,
 };
 pub use server::{
     start, PodOptions, ProvisionFault, ServeError, ServeOptions, ServerHandle, FREE_SPACE_INTERVAL,
     MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE, PROVISION_RETRY_CAP,
 };
+pub use signer_client::{SignerBridgeError, DEFAULT_SIGNER_ADMIN_SOCKET};
 pub use sockets::{GATE_SOCKET_NAME, TENANT_SOCKET_NAME};
 pub use statelock::{StateLockError, STATE_LOCK_SUFFIX};
 pub use token::{TokenFileError, BOOTSTRAP_TOKEN_FILE_NAME};

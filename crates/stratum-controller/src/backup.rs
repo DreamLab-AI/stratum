@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use stratum_node_core::{DidNostr, Revision, SignedEvent, UnixTime};
-use stratum_signer::{NodeSigner, PqRecipient};
-use stratum_store::{Checkpoint, Store};
+use stratum_signer::client::ClientError;
+use stratum_signer::wire;
+use stratum_signer::PqRecipient;
+use stratum_store::{AppKey, Checkpoint, Store};
 
 // The configuration crate refuses recipient lists the signer cannot encrypt
 // to. The two limits are separate constants in separate crates; this fails
@@ -20,6 +22,7 @@ const _: () = assert!(
 use crate::boot::BACKUP_STAGING_PREFIX;
 use crate::fsutil::{self, DirGuard};
 use crate::podarchive::{self, PodArchiveError, PodArchiveFacts};
+use crate::signer_client::SignerBridge;
 
 /// Prefix of a finished backup directory's name:
 /// `backup-<unix time>-<8 lowercase hex>`. Its staging directory carries
@@ -144,12 +147,21 @@ pub enum BackupError {
     /// The snapshot's audit chain does not verify.
     #[error("snapshot audit chain does not verify")]
     SnapshotAudit(#[source] stratum_store::AuditError),
-    /// The key could not be exported.
+    /// Startup key reconciliation has not completed cleanly yet (E3b.4).
+    #[error("key reconciliation has not completed")]
+    KeyReconcilePending,
+    /// The signer has no post-quantum export recipients configured (E3b.4).
+    #[error("no export recipients configured on signer")]
+    NoSignerRecipients,
+    /// The signer's exported key set disagrees with the store snapshot (E3b.4).
+    #[error("signer key set disagrees with store snapshot")]
+    KeysInconsistent,
+    /// The key could not be exported from the signer.
     #[error("key export failed")]
-    Export(#[source] stratum_signer::ExportError),
-    /// The manifest could not be signed.
+    Export(#[source] ClientError),
+    /// The manifest could not be signed by the signer.
     #[error("manifest signing failed")]
-    Sign(#[source] stratum_signer::SignError),
+    Sign(#[source] ClientError),
     /// The pod data archive could not be written.
     #[error("pod archive failed")]
     PodArchive(#[source] PodArchiveError),
@@ -183,12 +195,14 @@ fn fault(configured: Option<BackupStage>, here: BackupStage) -> Result<(), Backu
     }
 }
 
-/// What the snapshot itself says: node, head revision, head text, audit tail.
+/// What the snapshot itself says: node, head revision, head text, audit tail
+/// and undestroyed application keys.
 struct SnapshotFacts {
     node: DidNostr,
     head: Revision,
     text: String,
     checkpoint: Checkpoint,
+    undestroyed_keys: Vec<AppKey>,
 }
 
 fn read_snapshot(path: &Path) -> Result<SnapshotFacts, BackupError> {
@@ -206,11 +220,15 @@ fn read_snapshot(path: &Path) -> Result<SnapshotFacts, BackupError> {
         .map_err(|err| BackupError::SnapshotRead(err.to_string()))?
         .ok_or_else(|| BackupError::SnapshotRead("snapshot has no configuration".to_owned()))?;
     let checkpoint = snap.verify_audit().map_err(BackupError::SnapshotAudit)?;
+    let undestroyed_keys = snap
+        .undestroyed_app_keys()
+        .map_err(|err| BackupError::SnapshotRead(err.to_string()))?;
     Ok(SnapshotFacts {
         node,
         head,
         text,
         checkpoint,
+        undestroyed_keys,
     })
 }
 
@@ -218,7 +236,7 @@ fn read_snapshot(path: &Path) -> Result<SnapshotFacts, BackupError> {
 pub(crate) struct Sources<'a> {
     /// Writes the store snapshot to the given path (`VACUUM INTO`).
     pub(crate) snapshot: &'a dyn Fn(&Path) -> Result<(), stratum_store::SnapshotError>,
-    pub(crate) signer: &'a NodeSigner,
+    pub(crate) signer: &'a SignerBridge,
     /// The pod data directory, for a node with pods.
     pub(crate) pod_data_dir: Option<&'a Path>,
     /// For a node with pods: confirms, once every file is staged and
@@ -236,6 +254,10 @@ pub(crate) struct Sources<'a> {
 /// staging directory is removed, so no partial backup directory remains.
 /// With a pod data directory the backup also holds [`BACKUP_POD_ARCHIVE`]
 /// and its manifest is format [`BACKUP_FORMAT_VERSION_PODS`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential backup staging steps with rollback on failure"
+)]
 pub(crate) fn create(
     sources: &Sources<'_>,
     backup_dir: &Path,
@@ -244,6 +266,9 @@ pub(crate) fn create(
     injected: Option<BackupStage>,
 ) -> Result<CreatedBackup, BackupError> {
     let signer = sources.signer;
+    if !signer.is_reconciled() {
+        return Err(BackupError::KeyReconcilePending);
+    }
     let at = |stage: BackupStage| {
         if let Some(hook) = sources.hook {
             hook(stage);
@@ -275,9 +300,19 @@ pub(crate) fn create(
         .map_err(io_step("configuration export"))?;
 
     at(BackupStage::Key)?;
-    let ciphertext = signer
-        .export_encrypted(recipients)
-        .map_err(BackupError::Export)?;
+    let exported = signer.export().map_err(|err| match &err {
+        ClientError::Refused { code, .. } if code == wire::codes::NO_RECIPIENTS => {
+            BackupError::NoSignerRecipients
+        }
+        _ => BackupError::Export(err),
+    })?;
+    if exported.node != facts.node
+        || !SignerBridge::keys_match_store(&facts.undestroyed_keys, &exported.keys)
+    {
+        return Err(BackupError::KeysInconsistent);
+    }
+    let ciphertext =
+        stratum_signer::client::decode_ciphertext(&exported).map_err(BackupError::Export)?;
     fsutil::write_new(&staging.join(BACKUP_KEY), &ciphertext).map_err(io_step("key export"))?;
 
     let mut names = vec![BACKUP_DATABASE, BACKUP_CONFIG, BACKUP_KEY];
@@ -302,13 +337,13 @@ pub(crate) fn create(
     let mut files = Vec::with_capacity(names.len());
     for file in names {
         let (sha256, size) = fsutil::hash_file(&staging.join(file)).map_err(io_step("hashing"))?;
-        files.push(ManifestFile {
+        files.push(wire::ManifestFile {
             name: file.to_owned(),
             sha256,
             size,
         });
     }
-    let manifest = Manifest {
+    let wire_manifest = wire::BackupManifest {
         format: BACKUP_FORMAT_NAME.to_owned(),
         format_version: if pod_archive.is_some() {
             BACKUP_FORMAT_VERSION_PODS
@@ -320,12 +355,13 @@ pub(crate) fn create(
         config_revision: facts.head,
         audit_checkpoint: facts.checkpoint.to_string(),
         files,
-        pod_archive,
+        pod_archive: pod_archive.map(|p| wire::PodArchiveFacts {
+            entries: p.entries,
+            bytes: p.bytes,
+        }),
     };
-    let json = serde_json::to_string(&manifest)
-        .map_err(|err| io_step("manifest encoding")(io::Error::other(err)))?;
     let event = signer
-        .sign_backup_manifest(&json, now)
+        .sign_backup_manifest(wire_manifest)
         .map_err(BackupError::Sign)?;
     fsutil::write_new(&staging.join(BACKUP_MANIFEST), event.to_json().as_bytes())
         .map_err(io_step("manifest write"))?;

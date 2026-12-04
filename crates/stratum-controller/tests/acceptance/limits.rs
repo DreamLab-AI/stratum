@@ -20,7 +20,7 @@ const CLIENT_PATIENCE: Duration = Duration::from_secs(8);
 
 fn server_with_short_deadlines(volume: &Volume) -> Server {
     Server::try_start_with(
-        ServeOptions::new(&volume.state)
+        ServeOptions::new(&volume.state, volume.signer_admin())
             .with_listen(loopback0())
             .with_read_timeouts(HEAD, BODY),
         &ManualClock::new(T0),

@@ -39,8 +39,9 @@ fn path(p: &Path) -> &str {
 fn e1_12_secrets_never_appear_in_output() {
     let (volume, server) = Server::fresh();
     let token = read_token(&server.state);
-    let key = node_key_bytes(&server.state);
+    let key = node_key_bytes(&volume.signer.keys, &server.node_did);
     let (identity, recipient) = pq_identity();
+    volume.set_signer_recipients(std::slice::from_ref(&recipient));
     let mut seen = Vec::new();
     let send = |seen: &mut Vec<u8>, req: &Req| {
         let resp = server.send(req);
@@ -254,6 +255,7 @@ fn e1_12_secrets_never_appear_in_output() {
             &format!("999:{}", "0".repeat(64)),
         ],
     );
+    let restored_keys = work.path().join("restored-keys");
     run(
         &mut seen,
         &[
@@ -262,6 +264,8 @@ fn e1_12_secrets_never_appear_in_output() {
             path(&backup_dir),
             "--state-dir",
             path(&work.path().join("x")),
+            "--keys-dir",
+            path(&work.path().join("x-keys")),
             "--identity-file",
             path(&wrong_file),
             "--expect-node-did",
@@ -276,11 +280,18 @@ fn e1_12_secrets_never_appear_in_output() {
             path(&backup_dir),
             "--state-dir",
             path(&restored),
+            "--keys-dir",
+            path(&restored_keys),
             "--identity-file",
             path(&id_file),
             "--expect-node-did",
             &node,
         ],
+    );
+    let mut restored_signer = crate::common::TestSigner::start(
+        restored_keys,
+        work.path().join("restored-admin.sock"),
+        work.path().join("restored-app.sock"),
     );
     run(
         &mut seen,
@@ -288,6 +299,8 @@ fn e1_12_secrets_never_appear_in_output() {
             "verify-restore",
             "--state-dir",
             path(&restored),
+            "--signer-admin-socket",
+            path(&restored_signer.admin_sock),
             "--expect-node-did",
             &node,
             "--backup",
@@ -300,6 +313,8 @@ fn e1_12_secrets_never_appear_in_output() {
             "verify-restore",
             "--state-dir",
             path(&restored),
+            "--signer-admin-socket",
+            path(&restored_signer.admin_sock),
             "--expect-node-did",
             &other().public().to_string(),
             "--backup",
@@ -316,25 +331,32 @@ fn e1_12_secrets_never_appear_in_output() {
         &mut extra_tokens,
         &backup_dir,
         &restored,
+        &restored_signer.admin_sock,
         &volume.state,
         &wrong_file,
         &node,
     );
-    std::fs::remove_file(restored.join("node-key")).expect("remove key");
+    restored_signer.stop();
     run(
         &mut seen,
         &[
             "serve",
             "--state-dir",
             path(&restored),
+            "--signer-admin-socket",
+            path(&restored_signer.admin_sock),
             "--listen",
             "127.0.0.1:0",
         ],
     );
-    if let Err(err) = Server::try_start(&restored, &ManualClock::new(T0)) {
+    if let Err(err) = Server::try_start(
+        &restored,
+        &restored_signer.admin_sock,
+        &ManualClock::new(T0),
+    ) {
         seen.extend_from_slice(format!("{err:?} {err}").as_bytes());
     } else {
-        panic!("a state directory without its key must not start");
+        panic!("a state directory with a stopped signer must not start");
     }
 
     let logs = captured();
@@ -372,11 +394,16 @@ fn e1_12_secrets_never_appear_in_output() {
 /// Appends the `Debug` and `Display` text of real failure values from the
 /// library: boot refusals, restore refusals, verify-restore and audit
 /// verification failures, and the options type.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper inspects error formatting across all failure paths"
+)]
 fn debug_of_failures(
     seen: &mut Vec<u8>,
     extra_tokens: &mut Vec<String>,
     backup_dir: &Path,
     restored: &Path,
+    restored_signer_admin: &Path,
     state: &Path,
     wrong_identity: &Path,
     node: &str,
@@ -396,15 +423,20 @@ fn debug_of_failures(
         std::fs::Permissions::from_mode(0o644),
     )
     .expect("chmod");
-    match Server::try_start(&wide.state, &ManualClock::new(T0)) {
+    match Server::try_start(&wide.state, wide.signer_admin(), &ManualClock::new(T0)) {
         Err(err) => push(format!("{err:?} {err}")),
         Ok(_) => panic!("a 0644 token file must refuse the start"),
     }
-    push(format!("{:?}", ServeOptions::new(&wide.state)));
+    push(format!(
+        "{:?}",
+        ServeOptions::new(&wide.state, wide.signer_admin())
+    ));
 
     let restore_wrong = stratum_controller::restore(
         backup_dir,
         &work.path().join("a"),
+        &work.path().join("a-keys"),
+        wrong_identity,
         wrong_identity,
         &node,
         now,
@@ -425,6 +457,8 @@ fn debug_of_failures(
     let restore_tampered = stratum_controller::restore(
         &tampered,
         &work.path().join("b"),
+        &work.path().join("b-keys"),
+        wrong_identity,
         wrong_identity,
         &node,
         now,
@@ -433,7 +467,8 @@ fn debug_of_failures(
     push(format!("{restore_tampered:?}"));
 
     let wrong_did = other().public();
-    let verify_wrong = stratum_controller::verify_restore(restored, &wrong_did, backup_dir, now);
+    let verify_wrong =
+        stratum_controller::verify_restore(restored, restored_signer_admin, &wrong_did, backup_dir);
     assert!(
         verify_wrong.is_err(),
         "verify-restore with the wrong DID fails"

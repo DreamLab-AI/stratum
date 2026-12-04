@@ -147,6 +147,10 @@ impl ApiError {
         )
     }
 
+    pub(crate) fn keys_inconsistent(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::CONFLICT, "keys_inconsistent", message)
+    }
+
     /// 403 `forbidden`-family refusals of an invitation (E2.3). Everyone but
     /// the invited identity receives [`ApiError::invitation_refused_uniform`].
     pub(crate) fn invitation_refused(message: &'static str) -> Self {
