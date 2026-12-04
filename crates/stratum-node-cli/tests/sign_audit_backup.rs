@@ -305,6 +305,100 @@ fn backup_refuses_an_inconsistent_pods_manifest() {
     }
 }
 
+/// The Step 3b controller writes format 3: the store snapshot and the
+/// configuration sealed to the backup recipients, the keystore export, and
+/// the signer's export recipients. Without pods there is no pod archive.
+#[test]
+fn backup_accepts_the_format_three_manifest_without_pods() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    node.with(|st| st.manifest = Manifest::Sealed);
+    let run = fx.run(&node.url(), &["backup"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        run.stdout
+            .contains("keystore sealed to 2 signer recipient(s)"),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("pod archive"), "{}", run.stdout);
+    let run = fx.run(&node.url(), &["--json", "backup"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let report: serde_json::Value = serde_json::from_str(&run.stdout).expect("json");
+    assert_eq!(report["pod_archive"], serde_json::Value::Null);
+    assert_eq!(
+        report["keystore_recipients"],
+        serde_json::json!(["age1pq1first", "age1pq1second"])
+    );
+}
+
+/// Format 3 of a node with pods lists the pod archive after the sealed
+/// files and describes it.
+#[test]
+fn backup_accepts_the_format_three_manifest_with_pods() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    node.with(|st| st.manifest = Manifest::SealedWithPods);
+    let run = fx.run(&node.url(), &["--json", "backup"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let report: serde_json::Value = serde_json::from_str(&run.stdout).expect("json");
+    assert_eq!(
+        report["pod_archive"],
+        serde_json::json!({"entries": 12, "bytes": 3456})
+    );
+}
+
+/// A format 3 manifest must list exactly the sealed files, and the pod
+/// archive exactly when it describes one.
+#[test]
+fn backup_refuses_a_format_three_manifest_with_a_wrong_file_list() {
+    for (manifest, needle) in [
+        (
+            Manifest::SealedWithPlainFiles,
+            "does not list exactly stratum.db.age, stratum.toml.age, node-key.age",
+        ),
+        (
+            Manifest::SealedFactsWithoutArchiveFile,
+            "does not list exactly stratum.db.age, stratum.toml.age, node-key.age, \
+             pods.tar.zst.age",
+        ),
+        (
+            Manifest::SealedArchiveFileWithoutFacts,
+            "does not list exactly stratum.db.age, stratum.toml.age, node-key.age",
+        ),
+    ] {
+        let fx = Fixture::new();
+        let node = FakeNode::start_bound();
+        node.with(|st| st.manifest = manifest);
+        let run = fx.run(&node.url(), &["backup"]);
+        assert_eq!(
+            run.code,
+            i32::from(exit::REFUSED),
+            "{manifest:?}: {}",
+            run.stderr
+        );
+        assert!(run.stderr.contains(needle), "{manifest:?}: {}", run.stderr);
+        assert!(run.stdout.is_empty(), "{manifest:?}");
+    }
+}
+
+/// A format version the client does not know is refused before the rest is
+/// read.
+#[test]
+fn backup_refuses_an_unknown_format_version() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    node.with(|st| st.manifest = Manifest::FormatFour);
+    let run = fx.run(&node.url(), &["backup"]);
+    assert_eq!(run.code, i32::from(exit::REFUSED), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("format version 4; this client reads versions 1, 2 and 3"),
+        "{}",
+        run.stderr
+    );
+}
+
 #[test]
 fn backup_refused_by_the_node_exits_19() {
     let fx = Fixture::new();

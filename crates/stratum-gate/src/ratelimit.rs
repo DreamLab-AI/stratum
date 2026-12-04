@@ -385,4 +385,128 @@ mod tests {
             "peek matches"
         );
     }
+
+    /// Whole tokens left in `principal`'s bucket, the application keys'
+    /// bucket and the node's bucket (`None`: not created yet, so full).
+    fn balances(
+        limiter: &PodRateLimiter,
+        principal: &DidNostr,
+    ) -> (Option<u128>, Option<u128>, Option<u128>) {
+        let guard = limiter.buckets.lock().expect("lock");
+        (
+            guard.principals.get(principal).map(|b| b.tokens / SCALE),
+            guard.app_keys.map(|b| b.tokens / SCALE),
+            guard.node.map(|b| b.tokens / SCALE),
+        )
+    }
+
+    /// S37 / E3b.11a: a refusal by any one bucket takes nothing from any
+    /// bucket, and the balances that survive are exactly those left by the
+    /// admitted requests. One case per refusing bucket, at a fixed instant
+    /// so no refill blurs the counts.
+    #[test]
+    fn e3b_11a_a_refusal_leaves_every_balance_unchanged() {
+        let t0 = Duration::from_secs(5);
+
+        // The node bucket refuses: b's principal bucket is not charged, a's
+        // keeps what a's own requests left.
+        let limiter = PodRateLimiter::new(PodRateLimits {
+            per_principal_rate: 1,
+            per_principal_burst: 5,
+            app_keys_rate: 1,
+            app_keys_burst: 5,
+            node_rate: 1,
+            node_burst: 2,
+        });
+        let (alice, bob) = (key(41), key(42));
+        for _ in 0..2 {
+            assert_eq!(limiter.try_take(t0, &alice, ListenerKind::Member), Ok(()));
+        }
+        assert_eq!(
+            balances(&limiter, &alice),
+            (Some(3), None, Some(0)),
+            "a: 5-2, node 2-2"
+        );
+        assert!(
+            limiter.try_take(t0, &bob, ListenerKind::Member).is_err(),
+            "node empty"
+        );
+        assert!(
+            limiter.try_take(t0, &alice, ListenerKind::Member).is_err(),
+            "node empty"
+        );
+        assert_eq!(
+            balances(&limiter, &bob),
+            (None, None, Some(0)),
+            "b never charged"
+        );
+        assert_eq!(
+            balances(&limiter, &alice),
+            (Some(3), None, Some(0)),
+            "a unchanged"
+        );
+
+        // The principal bucket refuses: the node bucket is not charged.
+        let limiter = PodRateLimiter::new(PodRateLimits {
+            per_principal_rate: 1,
+            per_principal_burst: 1,
+            app_keys_rate: 1,
+            app_keys_burst: 5,
+            node_rate: 1,
+            node_burst: 10,
+        });
+        assert_eq!(limiter.try_take(t0, &alice, ListenerKind::Member), Ok(()));
+        assert!(
+            limiter.try_take(t0, &alice, ListenerKind::Member).is_err(),
+            "a empty"
+        );
+        assert_eq!(
+            balances(&limiter, &alice),
+            (Some(0), None, Some(9)),
+            "node 10-1 only"
+        );
+
+        // The application keys' bucket refuses: neither y's principal bucket
+        // nor the node's is charged, and a member, whom that bucket does not
+        // govern, is still admitted.
+        let limiter = PodRateLimiter::new(PodRateLimits {
+            per_principal_rate: 1,
+            per_principal_burst: 5,
+            app_keys_rate: 1,
+            app_keys_burst: 1,
+            node_rate: 1,
+            node_burst: 10,
+        });
+        let (app_x, app_y, member) = (key(43), key(44), key(45));
+        assert_eq!(limiter.try_take(t0, &app_x, ListenerKind::Proxy), Ok(()));
+        assert_eq!(
+            balances(&limiter, &app_x),
+            (Some(4), Some(0), Some(9)),
+            "x took one of each"
+        );
+        assert!(
+            limiter.try_take(t0, &app_y, ListenerKind::Proxy).is_err(),
+            "app keys empty"
+        );
+        assert_eq!(
+            balances(&limiter, &app_y),
+            (None, Some(0), Some(9)),
+            "y and node uncharged"
+        );
+        assert_eq!(
+            limiter.try_take(t0, &member, ListenerKind::Member),
+            Ok(()),
+            "member admitted"
+        );
+        assert_eq!(
+            balances(&limiter, &member),
+            (Some(4), Some(0), Some(8)),
+            "member charged"
+        );
+        assert_eq!(
+            balances(&limiter, &app_x),
+            (Some(4), Some(0), Some(8)),
+            "x unchanged"
+        );
+    }
 }

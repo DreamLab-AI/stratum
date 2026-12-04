@@ -37,6 +37,15 @@ pub const BACKUP_FORMAT_VERSION: u32 = 1;
 /// files plus [`BACKUP_POD_ARCHIVE`], and the manifest's `pod_archive`.
 pub const BACKUP_FORMAT_VERSION_PODS: u32 = 2;
 
+/// Version of the backup format this crate writes (Step 3b-1, review S43):
+/// the store snapshot and the configuration are `age`-encrypted to the
+/// backup recipients ([`BACKUP_DATABASE_SEALED`], [`BACKUP_CONFIG_SEALED`]),
+/// the keystore is the signer's export to its own recipients
+/// ([`BACKUP_KEY`]), and a node with pods adds [`BACKUP_POD_ARCHIVE`] and
+/// the manifest's `pod_archive`. Restore still reads formats
+/// [`BACKUP_FORMAT_VERSION`] and [`BACKUP_FORMAT_VERSION_PODS`].
+pub const BACKUP_FORMAT_VERSION_SEALED: u32 = 3;
+
 /// The `format` string every manifest carries.
 pub const BACKUP_FORMAT_NAME: &str = "stratum-backup";
 
@@ -48,9 +57,30 @@ pub const BACKUP_CONFIG: &str = "stratum.toml";
 pub const BACKUP_KEY: &str = "node-key.age";
 /// File name of the signed manifest in a backup.
 pub const BACKUP_MANIFEST: &str = "manifest.json";
+/// File name of the store snapshot in a format 3 backup, `age`-encrypted
+/// to the backup recipients.
+pub const BACKUP_DATABASE_SEALED: &str = "stratum.db.age";
+/// File name of the exported head configuration in a format 3 backup,
+/// `age`-encrypted to the backup recipients.
+pub const BACKUP_CONFIG_SEALED: &str = "stratum.toml.age";
 
-/// Every file a backup directory without pods holds, and nothing else.
+/// Every file a format 1 backup directory (no pods) holds, and nothing else.
 pub const BACKUP_FILES: [&str; 4] = [BACKUP_DATABASE, BACKUP_CONFIG, BACKUP_KEY, BACKUP_MANIFEST];
+
+/// Every file a format 3 backup directory holds besides
+/// [`BACKUP_POD_ARCHIVE`], and nothing else.
+pub const BACKUP_FILES_SEALED: [&str; 4] = [
+    BACKUP_DATABASE_SEALED,
+    BACKUP_CONFIG_SEALED,
+    BACKUP_KEY,
+    BACKUP_MANIFEST,
+];
+
+/// Prefix of the plaintext store snapshot a backup writes in the state
+/// directory, beside the live database, before encrypting it into the
+/// staging directory. It is removed on every path; a crash can leave one,
+/// which the next start removes.
+pub(crate) const SNAPSHOT_SCRATCH_PREFIX: &str = ".backup-snapshot-";
 
 /// File name of the pod data archive in a backup of a node with pods: a tar
 /// stream of the whole pod data directory, compressed with zstd and
@@ -102,7 +132,9 @@ pub struct ManifestFile {
 pub struct Manifest {
     /// Always [`BACKUP_FORMAT_NAME`].
     pub format: String,
-    /// Always [`BACKUP_FORMAT_VERSION`] for backups this crate writes.
+    /// [`BACKUP_FORMAT_VERSION_SEALED`] for backups this crate writes;
+    /// [`BACKUP_FORMAT_VERSION`] or [`BACKUP_FORMAT_VERSION_PODS`] for older
+    /// ones.
     pub format_version: u32,
     /// The node the backup belongs to.
     pub node_did: DidNostr,
@@ -113,12 +145,21 @@ pub struct Manifest {
     /// The snapshot's audit tail, as `<seq>:<hex>`, read from the snapshot.
     pub audit_checkpoint: String,
     /// The other files with their hashes and sizes, in fixed order: the
-    /// three Step 1 files, then [`BACKUP_POD_ARCHIVE`] in format 2.
+    /// store, the configuration and the keystore, then
+    /// [`BACKUP_POD_ARCHIVE`] on a node with pods. Format 3 names the store
+    /// and configuration [`BACKUP_DATABASE_SEALED`] and
+    /// [`BACKUP_CONFIG_SEALED`]; formats 1 and 2 name them
+    /// [`BACKUP_DATABASE`] and [`BACKUP_CONFIG`].
     pub files: Vec<ManifestFile>,
-    /// In format 2 only: how many entries and bytes the pod archive holds.
+    /// With a pod archive only: how many entries and bytes it holds.
     /// Restore stops at these figures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_archive: Option<PodArchiveFacts>,
+    /// The public values of the signer's export recipients the keystore
+    /// file is encrypted to, copied from the export answer (review S07).
+    /// Empty, and not serialised, in manifests written before Step 3b.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keystore_recipients: Vec<String>,
 }
 
 /// Why a backup could not be made. The staging directory is removed in
@@ -165,6 +206,10 @@ pub enum BackupError {
     /// The pod data archive could not be written.
     #[error("pod archive failed")]
     PodArchive(#[source] PodArchiveError),
+    /// The store snapshot or the configuration could not be encrypted to
+    /// the backup recipients.
+    #[error("encryption to the backup recipients failed")]
+    Seal(#[source] stratum_signer::ExportError),
     /// A failure injected by a test at the named stage.
     #[error("injected failure at {0:?}")]
     Injected(BackupStage),
@@ -232,10 +277,77 @@ fn read_snapshot(path: &Path) -> Result<SnapshotFacts, BackupError> {
     })
 }
 
+/// Removes a file when dropped, unless disarmed.
+struct FileGuard(Option<PathBuf>);
+
+impl Drop for FileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Encrypts everything `source` yields to `recipients` into the new `0600`
+/// file `dest`, with the signer crate's `age` stream writer (the pod
+/// archive's), and syncs it.
+fn seal_into(
+    mut source: impl io::Read,
+    dest: &Path,
+    recipients: &[PqRecipient],
+) -> Result<(), BackupError> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(fsutil::FILE_MODE)
+        .open(dest)
+        .map_err(io_step("encryption"))?;
+    let mut writer =
+        stratum_signer::ArchiveWriter::new(file, recipients).map_err(BackupError::Seal)?;
+    io::copy(&mut source, &mut writer).map_err(io_step("encryption"))?;
+    let file = writer.finish().map_err(io_step("encryption"))?;
+    file.sync_all().map_err(io_step("encryption"))?;
+    Ok(())
+}
+
+/// Removes plaintext snapshots an interrupted backup left in the state
+/// directory (names starting [`SNAPSHOT_SCRATCH_PREFIX`], regular files
+/// only).
+pub(crate) fn clean_snapshot_scratch(state_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        if !text.starts_with(SNAPSHOT_SCRATCH_PREFIX) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {
+                    tracing::warn!(file = %text, "removed the snapshot of an interrupted backup");
+                }
+                Err(err) => {
+                    tracing::error!(
+                        file = %text,
+                        error = %err,
+                        "could not remove the snapshot of an interrupted backup"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// What a backup is built from.
 pub(crate) struct Sources<'a> {
     /// Writes the store snapshot to the given path (`VACUUM INTO`).
     pub(crate) snapshot: &'a dyn Fn(&Path) -> Result<(), stratum_store::SnapshotError>,
+    /// Where the plaintext snapshot is written before it is encrypted: the
+    /// state directory, beside the live database, so the backup volume
+    /// never holds the store unencrypted.
+    pub(crate) scratch_dir: &'a Path,
     pub(crate) signer: &'a SignerBridge,
     /// The pod data directory, for a node with pods.
     pub(crate) pod_data_dir: Option<&'a Path>,
@@ -252,8 +364,12 @@ pub(crate) struct Sources<'a> {
 /// Everything is written in `<backup_dir>/.staging-backup-…`, synced, and
 /// renamed into place, then the backup directory is synced. On any error the
 /// staging directory is removed, so no partial backup directory remains.
-/// With a pod data directory the backup also holds [`BACKUP_POD_ARCHIVE`]
-/// and its manifest is format [`BACKUP_FORMAT_VERSION_PODS`].
+/// The store snapshot is taken into `sources.scratch_dir`, read back,
+/// encrypted to `recipients` into the staging directory and removed; the
+/// configuration is encrypted the same way (contract, Restore: "the store,
+/// configuration and pod data to the backup recipients"). With a pod data
+/// directory the backup also holds [`BACKUP_POD_ARCHIVE`]. The manifest is
+/// format [`BACKUP_FORMAT_VERSION_SEALED`].
 #[expect(
     clippy::too_many_lines,
     reason = "sequential backup staging steps with rollback on failure"
@@ -286,18 +402,33 @@ pub(crate) fn create(
     let mut guard = DirGuard::new(staging.clone());
 
     at(BackupStage::Snapshot)?;
-    let db_path = staging.join(BACKUP_DATABASE);
-    (sources.snapshot)(&db_path).map_err(BackupError::Snapshot)?;
-    let facts = read_snapshot(&db_path)?;
+    let scratch = sources.scratch_dir.join(format!(
+        "{SNAPSHOT_SCRATCH_PREFIX}{}",
+        fsutil::random_hex(8).map_err(io_step("naming"))?
+    ));
+    let mut scratch_guard = FileGuard(Some(scratch.clone()));
+    (sources.snapshot)(&scratch).map_err(BackupError::Snapshot)?;
+    let facts = read_snapshot(&scratch)?;
     if facts.node != signer.node_did() {
         return Err(BackupError::SnapshotRead(
             "snapshot names another node".to_owned(),
         ));
     }
+    let snapshot_file = std::fs::File::open(&scratch).map_err(io_step("snapshot read"))?;
+    seal_into(
+        snapshot_file,
+        &staging.join(BACKUP_DATABASE_SEALED),
+        recipients,
+    )?;
+    drop(scratch_guard.0.take());
+    std::fs::remove_file(&scratch).map_err(io_step("snapshot removal"))?;
 
     at(BackupStage::Config)?;
-    fsutil::write_new(&staging.join(BACKUP_CONFIG), facts.text.as_bytes())
-        .map_err(io_step("configuration export"))?;
+    seal_into(
+        facts.text.as_bytes(),
+        &staging.join(BACKUP_CONFIG_SEALED),
+        recipients,
+    )?;
 
     at(BackupStage::Key)?;
     let exported = signer.export().map_err(|err| match &err {
@@ -315,7 +446,7 @@ pub(crate) fn create(
         stratum_signer::client::decode_ciphertext(&exported).map_err(BackupError::Export)?;
     fsutil::write_new(&staging.join(BACKUP_KEY), &ciphertext).map_err(io_step("key export"))?;
 
-    let mut names = vec![BACKUP_DATABASE, BACKUP_CONFIG, BACKUP_KEY];
+    let mut names = vec![BACKUP_DATABASE_SEALED, BACKUP_CONFIG_SEALED, BACKUP_KEY];
     let pod_archive = match sources.pod_data_dir {
         Some(pod_data_dir) => {
             at(BackupStage::PodArchive)?;
@@ -345,11 +476,7 @@ pub(crate) fn create(
     }
     let wire_manifest = wire::BackupManifest {
         format: BACKUP_FORMAT_NAME.to_owned(),
-        format_version: if pod_archive.is_some() {
-            BACKUP_FORMAT_VERSION_PODS
-        } else {
-            BACKUP_FORMAT_VERSION
-        },
+        format_version: BACKUP_FORMAT_VERSION_SEALED,
         node_did: facts.node,
         created_at: now,
         config_revision: facts.head,
@@ -359,6 +486,7 @@ pub(crate) fn create(
             entries: p.entries,
             bytes: p.bytes,
         }),
+        keystore_recipients: exported.recipients,
     };
     let event = signer
         .sign_backup_manifest(wire_manifest)

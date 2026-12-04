@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -116,6 +117,11 @@ struct AppKey {
     /// Set once the record is unlinked; the entry may still be held by a
     /// request that looked it up before.
     destroyed: bool,
+    /// Set when a disable or destroy failed its write: the key signs
+    /// nothing and opens no window, while `record` still says what is on
+    /// disk, so answers and the list never claim a state that was not
+    /// written. Cleared by the next successful write.
+    halted: bool,
 }
 
 impl AppKey {
@@ -226,12 +232,20 @@ pub struct Custody {
     dir: KeysDir,
     node: KeyMaterial,
     apps: RwLock<BTreeMap<DidNostr, Arc<Mutex<AppKey>>>>,
+    /// The highest revision each key destroyed by this process was
+    /// destroyed at. In memory only: keystore version 2 unlinks the record
+    /// and has no place to keep it. One entry per key this process held or
+    /// damaged record it unlinked, so it is bounded by what this process
+    /// created or found at start.
+    tombstones: Mutex<BTreeMap<DidNostr, u64>>,
     damaged: Mutex<Vec<String>>,
     /// Serialises creation, so the installation check and the count bound
     /// hold.
     create: Mutex<()>,
     boot: BootId,
     clock: Clock,
+    /// How many NIP-98 signatures this process has made.
+    nip98_signed: AtomicU64,
 }
 
 impl fmt::Debug for Custody {
@@ -285,6 +299,7 @@ impl Custody {
                     record,
                     windows: BTreeMap::new(),
                     destroyed: false,
+                    halted: false,
                 };
                 (pk, Arc::new(Mutex::new(key)))
             })
@@ -293,10 +308,12 @@ impl Custody {
             dir,
             node: loaded.node,
             apps: RwLock::new(apps),
+            tombstones: Mutex::new(BTreeMap::new()),
             damaged: Mutex::new(loaded.damaged),
             create: Mutex::new(()),
             boot: BootId::from_bytes(boot),
             clock,
+            nip98_signed: AtomicU64::new(0),
         })
     }
 
@@ -308,6 +325,13 @@ impl Custody {
     /// Returns the node key's DID.
     pub fn node_did(&self) -> DidNostr {
         self.node.did()
+    }
+
+    /// Returns how many NIP-98 signatures this process has made: counted
+    /// at the signing step, so a refusal that came after a signature would
+    /// still show here.
+    pub fn nip98_signatures(&self) -> u64 {
+        self.nip98_signed.load(Ordering::Relaxed)
     }
 
     fn now(&self) -> u64 {
@@ -326,7 +350,11 @@ impl Custody {
     /// `POST /v1/keys`: makes a new application key, disabled at revision 1.
     ///
     /// Idempotent by installation: a key for the same installation with the
-    /// same owner, generation and origin is returned as it is.
+    /// same owner, generation and origin is returned as it is, after the
+    /// directory is synced. The hard link of the new record is the commit
+    /// point: if removing the temporary or syncing the directory fails after
+    /// it, the key is held and listed and the answer is 500, so a retry
+    /// returns that key (synced) rather than making a second.
     ///
     /// # Errors
     ///
@@ -367,6 +395,9 @@ impl Custody {
                 continue;
             }
             if key.record.meta == meta {
+                // The record may be the one a failed create linked; it is
+                // answered only once the directory entry is durable.
+                self.dir.sync().map_err(|_| Refusal::internal())?;
                 return Ok(CreateKeyResponse {
                     pk: key.record.material.did(),
                     rev: key.record.rev,
@@ -397,10 +428,11 @@ impl Custody {
             rev: 1,
             state: KeyState::Disabled,
         });
-        match self.dir.create_record(&record) {
-            Ok(Created::Written) => {}
+        let written = match self.dir.create_record_linked(&record) {
+            Ok(Created::Written) => true,
+            Err(failed) if failed.linked => false,
             Ok(Created::AlreadyExists) | Err(_) => return Err(Refusal::internal()),
-        }
+        };
         let Record::App(record) = record else {
             return Err(Refusal::internal());
         };
@@ -411,8 +443,13 @@ impl Custody {
                 record,
                 windows: BTreeMap::new(),
                 destroyed: false,
+                halted: false,
             })),
         );
+        if !written {
+            tracing::warn!(pk = %pk.to_hex(), "application key linked but not synced");
+            return Err(Refusal::internal());
+        }
         tracing::info!(pk = %pk.to_hex(), "application key created");
         Ok(CreateKeyResponse {
             pk,
@@ -429,16 +466,23 @@ impl Custody {
     /// any other change at or below it is `stale_revision`. Disable and
     /// destroy close every window of the key and stop it signing before the
     /// write, and stay in effect if the write fails (the answer is then 500
-    /// and the revision unchanged, so a retry applies). A destroy of a key
-    /// the signer does not hold unlinks any record under its name (one
-    /// listed as damaged) and answers `destroyed`.
+    /// and the recorded revision and state stay those on disk, so a retry
+    /// applies and nothing claims the change was made).
+    ///
+    /// A key this process destroyed keeps its destroy revision in memory: a
+    /// change at or below it is `stale_revision` with state `destroyed`, the
+    /// same destroy repeated is answered again, and a later destroy raises
+    /// it. A destroy of a key the signer does not hold and has no such
+    /// revision for (one destroyed before this process started, or a record
+    /// listed as damaged) unlinks any record under its name, syncs the
+    /// directory and answers `destroyed` at the revision asked.
     ///
     /// # Errors
     ///
     /// A [`Refusal`]: 404 `unknown_key` for an enable or disable of a key
-    /// the signer does not hold (the node key included), 409
-    /// `stale_revision` with the current revision and state, 500 `internal`
-    /// when the write fails (nothing changes in memory then).
+    /// the signer does not hold (the node key included) above any
+    /// remembered destroy revision, 409 `stale_revision` with the current
+    /// revision and state, 500 `internal` when the write fails.
     ///
     /// # Panics
     ///
@@ -454,39 +498,14 @@ impl Custody {
             return Err(Refusal::unknown_key());
         }
         let Some(entry) = self.app(pk) else {
-            return match change {
-                KeyChange::Destroy => {
-                    // A record under this name may still be on disk, listed
-                    // as damaged; destroy unlinks it all the same.
-                    self.dir
-                        .remove(&pk.to_hex())
-                        .map_err(|_| Refusal::internal())?;
-                    let name = pk.to_hex();
-                    self.damaged
-                        .lock()
-                        .expect("damaged list lock poisoned")
-                        .retain(|entry| *entry != name);
-                    Ok(KeyStateResponse {
-                        pk: *pk,
-                        state: KeyState::Destroyed,
-                        rev,
-                        boot: self.boot,
-                    })
-                }
-                _ => Err(Refusal::unknown_key()),
-            };
+            return self.change_absent_key(pk, change, rev);
         };
         let mut key = entry.lock().expect("key lock poisoned");
         if key.destroyed {
-            return match change {
-                KeyChange::Destroy => Ok(KeyStateResponse {
-                    pk: *pk,
-                    state: KeyState::Destroyed,
-                    rev: key.record.rev,
-                    boot: self.boot,
-                }),
-                _ => Err(Refusal::unknown_key()),
-            };
+            // Destroyed while this request waited for the lock; its
+            // tombstone was recorded before the entry was dropped.
+            drop(key);
+            return self.change_absent_key(pk, change, rev);
         }
         let current = StaleRevision {
             rev: key.record.rev,
@@ -507,7 +526,7 @@ impl Custody {
         // stay in effect if it fails: the key stops signing at once, and the
         // revision stays where it was, so the controller's retry applies.
         if change != KeyChange::Enable {
-            key.record.state = KeyState::Disabled;
+            key.halted = true;
             key.windows.clear();
         }
         match change {
@@ -516,12 +535,13 @@ impl Custody {
                 key.record.rev = rev;
                 key.record.state = change.target();
                 if self.dir.replace_record(&key.record).is_err() {
-                    key.record.rev = previous.0;
-                    if change == KeyChange::Enable {
-                        key.record.state = previous.1;
-                    }
+                    // The rename may or may not have happened; the next
+                    // start reads whichever record is on disk. Memory keeps
+                    // the one known to have been written.
+                    (key.record.rev, key.record.state) = previous;
                     return Err(Refusal::internal());
                 }
+                key.halted = false;
             }
             KeyChange::Destroy => {
                 if self.dir.remove(&pk.to_hex()).is_err() {
@@ -529,6 +549,7 @@ impl Custody {
                 }
                 key.destroyed = true;
                 key.record.rev = rev;
+                self.remember_destroyed(pk, rev);
                 drop(key);
                 self.apps
                     .write()
@@ -550,6 +571,63 @@ impl Custody {
             rev,
             boot: self.boot,
         })
+    }
+
+    /// Raises the remembered destroy revision of `pk` to `rev`.
+    fn remember_destroyed(&self, pk: &DidNostr, rev: u64) {
+        let mut tombstones = self.tombstones.lock().expect("tombstone lock poisoned");
+        let highest = tombstones.entry(*pk).or_insert(rev);
+        *highest = (*highest).max(rev);
+    }
+
+    /// An enable, disable or destroy of a key the signer does not hold.
+    fn change_absent_key(
+        &self,
+        pk: &DidNostr,
+        change: KeyChange,
+        rev: u64,
+    ) -> Result<KeyStateResponse, Refusal> {
+        let destroyed_at = self
+            .tombstones
+            .lock()
+            .expect("tombstone lock poisoned")
+            .get(pk)
+            .copied();
+        let destroyed = |rev| KeyStateResponse {
+            pk: *pk,
+            state: KeyState::Destroyed,
+            rev,
+            boot: self.boot,
+        };
+        match (change, destroyed_at) {
+            (KeyChange::Destroy, Some(at)) if rev == at => Ok(destroyed(rev)),
+            (_, Some(at)) if rev <= at => Err(Refusal::stale(StaleRevision {
+                rev: at,
+                state: KeyState::Destroyed,
+            })),
+            (KeyChange::Destroy, _) => {
+                // A record under this name may still be on disk, listed as
+                // damaged; destroy unlinks it all the same, and syncs the
+                // directory whether or not it was there.
+                let removed = self
+                    .dir
+                    .remove(&pk.to_hex())
+                    .map_err(|_| Refusal::internal())?;
+                let name = pk.to_hex();
+                self.damaged
+                    .lock()
+                    .expect("damaged list lock poisoned")
+                    .retain(|entry| *entry != name);
+                // Remembered only when a record was there or one is already
+                // remembered, so the set stays bounded by the keys and
+                // damaged records this process saw.
+                if removed || destroyed_at.is_some() {
+                    self.remember_destroyed(pk, rev);
+                }
+                Ok(destroyed(rev))
+            }
+            _ => Err(Refusal::unknown_key()),
+        }
     }
 
     /// `POST /v1/keys/{pk}/window`: opens (or extends) the window for one
@@ -580,7 +658,7 @@ impl Custody {
         if key.destroyed {
             return Err(Refusal::unknown_key());
         }
-        if key.record.state != KeyState::Enabled {
+        if key.record.state != KeyState::Enabled || key.halted {
             return Err(Refusal::new(
                 409,
                 codes::KEY_NOT_ENABLED,
@@ -727,7 +805,7 @@ impl Custody {
             return Err(Refusal::key_disabled());
         }
         check_url(&request.url, &key.record.meta)?;
-        if key.record.state != KeyState::Enabled {
+        if key.record.state != KeyState::Enabled || key.halted {
             return Err(Refusal::key_disabled());
         }
         let now = self.clock.now();
@@ -752,6 +830,7 @@ impl Custody {
         event = event.with_tag(["nonce".to_owned(), hex::encode(nonce)]);
         let signed = sign_with(&key.record.material, &event)?;
         drop(key);
+        self.nip98_signed.fetch_add(1, Ordering::Relaxed);
         let token = base64::engine::general_purpose::STANDARD.encode(signed.to_json());
         Ok(format!("Nostr {token}"))
     }
@@ -953,4 +1032,497 @@ fn sign_with(material: &KeyMaterial, event: &UnsignedEvent) -> Result<SignedEven
         }
     }
     Err(Refusal::internal())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::testpoint;
+
+    const T0: u64 = 1_764_720_000;
+
+    fn owner() -> DidNostr {
+        stratum_node_core::NostrSecretKey::from_hex(&"01".repeat(32))
+            .expect("valid key")
+            .public()
+    }
+
+    fn lease() -> LeaseId {
+        LeaseId::from_bytes([1; 16])
+    }
+
+    fn fresh() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let keys = dir.path().join("keys");
+        std::fs::create_dir(&keys).expect("keys dir");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        (dir, keys)
+    }
+
+    fn open(keys: &Path) -> Custody {
+        let (clock, _) = Clock::manual(UnixTime::from_secs(T0));
+        Custody::open_with_clock(keys, clock).expect("open")
+    }
+
+    fn request(installation: &str) -> CreateKeyRequest {
+        CreateKeyRequest {
+            installation: installation.to_owned(),
+            owner: owner(),
+            generation: 1,
+            origin: "https://node.example".to_owned(),
+        }
+    }
+
+    fn create(custody: &Custody, installation: &str) -> DidNostr {
+        custody
+            .create_key(&request(installation))
+            .expect("create")
+            .pk
+    }
+
+    fn sign(custody: &Custody, pk: &DidNostr) -> Result<String, &'static str> {
+        custody
+            .sign_nip98(&Nip98Request {
+                pk: *pk,
+                lease: lease(),
+                method: "GET".to_owned(),
+                url: format!("https://node.example/pods/{}/reports/", owner().to_hex()),
+                payload_sha256: None,
+            })
+            .map_err(|refusal| refusal.code)
+    }
+
+    fn state_of(custody: &Custody, pk: &DidNostr) -> Option<(KeyState, u64)> {
+        custody
+            .list_keys()
+            .keys
+            .iter()
+            .find(|entry| entry.pk == *pk)
+            .map(|entry| (entry.state, entry.rev))
+    }
+
+    fn key_files(keys: &Path) -> usize {
+        std::fs::read_dir(keys)
+            .expect("read")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .len()
+                    == 64
+            })
+            .count()
+    }
+
+    fn stale(
+        result: Result<KeyStateResponse, Refusal>,
+    ) -> Option<(u16, &'static str, StaleRevision)> {
+        result.err().map(|refusal| {
+            (
+                refusal.status,
+                refusal.code,
+                refusal.current.expect("current"),
+            )
+        })
+    }
+
+    /// S09: a destroyed key's revision is remembered, so a delayed change
+    /// at or below it is `stale_revision` with state `destroyed`.
+    #[test]
+    fn a_destroyed_keys_revision_refuses_delayed_changes() {
+        let (_dir, keys) = fresh();
+        let custody = open(&keys);
+        let pk = create(&custody, "inst-a");
+        custody
+            .change_key(&pk, KeyChange::Disable, 4)
+            .expect("disable");
+        custody
+            .change_key(&pk, KeyChange::Destroy, 5)
+            .expect("destroy");
+        let gone = StaleRevision {
+            rev: 5,
+            state: KeyState::Destroyed,
+        };
+        for (change, rev) in [
+            (KeyChange::Destroy, 3),
+            (KeyChange::Enable, 2),
+            (KeyChange::Disable, 5),
+            (KeyChange::Enable, 5),
+        ] {
+            assert_eq!(
+                stale(custody.change_key(&pk, change, rev)),
+                Some((409, codes::STALE_REVISION, gone)),
+                "{change:?} at {rev}"
+            );
+        }
+        let again = custody
+            .change_key(&pk, KeyChange::Destroy, 5)
+            .expect("the same destroy repeated");
+        assert_eq!((again.state, again.rev), (KeyState::Destroyed, 5));
+        assert_eq!(
+            custody
+                .change_key(&pk, KeyChange::Enable, 6)
+                .err()
+                .map(|refusal| refusal.code),
+            Some(codes::UNKNOWN_KEY),
+            "a change above the destroy names a key that no longer exists"
+        );
+        let later = custody
+            .change_key(&pk, KeyChange::Destroy, 7)
+            .expect("a later destroy");
+        assert_eq!((later.state, later.rev), (KeyState::Destroyed, 7));
+        assert_eq!(
+            stale(custody.change_key(&pk, KeyChange::Destroy, 6)),
+            Some((
+                409,
+                codes::STALE_REVISION,
+                StaleRevision {
+                    rev: 7,
+                    state: KeyState::Destroyed
+                }
+            )),
+            "the remembered revision rises with a later destroy"
+        );
+    }
+
+    /// S10: a destroy whose directory sync failed is not acknowledged by a
+    /// retry that finds the name already gone.
+    #[test]
+    fn a_retried_destroy_syncs_before_it_answers() {
+        let (_dir, keys) = fresh();
+        let custody = open(&keys);
+        let pk = create(&custody, "inst-a");
+        testpoint::fail("keys:sync", u32::MAX);
+        let first = custody.change_key(&pk, KeyChange::Destroy, 2);
+        assert_eq!(
+            first.err().map(|refusal| refusal.status),
+            Some(500),
+            "sync fails"
+        );
+        assert!(!keys.join(pk.to_hex()).exists(), "the unlink happened");
+        let retried = custody.change_key(&pk, KeyChange::Destroy, 2);
+        assert_eq!(
+            retried.err().map(|refusal| refusal.status),
+            Some(500),
+            "the retry meets ENOENT and must still sync"
+        );
+        testpoint::clear();
+        let done = custody
+            .change_key(&pk, KeyChange::Destroy, 2)
+            .expect("the sync works");
+        assert_eq!(done.state, KeyState::Destroyed);
+    }
+
+    /// S11: a create whose temporary unlink or directory sync fails after
+    /// the link adopts the key; the retry returns it, makes no second key,
+    /// and syncs before it answers.
+    #[test]
+    fn a_create_that_fails_after_the_link_adopts_the_key() {
+        for point in ["keys:linked", "keys:sync"] {
+            let (_dir, keys) = fresh();
+            let custody = open(&keys);
+            testpoint::fail(point, 1);
+            let failed = custody.create_key(&request("inst-a"));
+            testpoint::clear();
+            assert_eq!(
+                failed.err().map(|refusal| refusal.status),
+                Some(500),
+                "{point}: the create fails"
+            );
+            assert_eq!(
+                key_files(&keys),
+                2,
+                "{point}: node key and the linked record"
+            );
+            assert_eq!(
+                custody.list_keys().keys.len(),
+                1,
+                "{point}: the key is listed"
+            );
+            testpoint::fail("keys:sync", 1);
+            assert_eq!(
+                custody
+                    .create_key(&request("inst-a"))
+                    .err()
+                    .map(|refusal| refusal.status),
+                Some(500),
+                "{point}: the retry syncs before it answers"
+            );
+            testpoint::clear();
+            let retried = custody.create_key(&request("inst-a")).expect("retry");
+            assert_eq!(key_files(&keys), 2, "{point}: no second key");
+            assert_eq!(
+                custody
+                    .list_keys()
+                    .keys
+                    .iter()
+                    .map(|k| k.pk)
+                    .collect::<Vec<_>>(),
+                vec![retried.pk],
+                "{point}: the retry answers the adopted key"
+            );
+            drop(custody);
+            let custody = open(&keys);
+            assert_eq!(
+                state_of(&custody, &retried.pk),
+                Some((KeyState::Disabled, 1)),
+                "{point}: on disk after restart"
+            );
+        }
+    }
+
+    /// S12 and E3b.2: a disable whose write fails stops the key signing at
+    /// once, but the answers and the list keep reporting what is on disk,
+    /// so a retry at the old revision is stale, not acknowledged.
+    #[test]
+    fn a_failed_disable_fails_closed_without_claiming_the_old_revision() {
+        for point in ["keys:temp-written", "keys:renamed"] {
+            let (_dir, keys) = fresh();
+            let custody = open(&keys);
+            let pk = create(&custody, "inst-a");
+            custody
+                .change_key(&pk, KeyChange::Enable, 2)
+                .expect("enable");
+            custody.open_window(&pk, lease(), T0 + 300).expect("window");
+            assert!(sign(&custody, &pk).is_ok(), "{point}: signs before");
+
+            testpoint::fail(point, 1);
+            let failed = custody.change_key(&pk, KeyChange::Disable, 3);
+            testpoint::clear();
+            assert_eq!(
+                failed.err().map(|r| r.status),
+                Some(500),
+                "{point}: write fails"
+            );
+            assert_eq!(
+                sign(&custody, &pk),
+                Err(codes::KEY_DISABLED),
+                "{point}: stops at once"
+            );
+            assert_eq!(
+                custody
+                    .open_window(&pk, lease(), T0 + 300)
+                    .err()
+                    .map(|r| r.code),
+                Some(codes::KEY_NOT_ENABLED),
+                "{point}: no window opens on it"
+            );
+            // After a failed rename or sync the new record may or may not
+            // be durable; memory keeps the last one known to be.
+            assert_eq!(
+                state_of(&custody, &pk),
+                Some((KeyState::Enabled, 2)),
+                "{point}: listed as last known written"
+            );
+            {
+                assert_eq!(
+                    stale(custody.change_key(&pk, KeyChange::Disable, 2)),
+                    Some((
+                        409,
+                        codes::STALE_REVISION,
+                        StaleRevision {
+                            rev: 2,
+                            state: KeyState::Enabled
+                        }
+                    )),
+                    "a disable at the old revision is not acknowledged without a write"
+                );
+            }
+            let retried = custody
+                .change_key(&pk, KeyChange::Disable, 3)
+                .expect("the retry applies");
+            assert_eq!((retried.state, retried.rev), (KeyState::Disabled, 3));
+            drop(custody);
+            let custody = open(&keys);
+            assert_eq!(
+                state_of(&custody, &pk),
+                Some((KeyState::Disabled, 3)),
+                "{point}: on disk after restart"
+            );
+        }
+    }
+
+    /// The only application key of a keystore.
+    fn only_key(custody: &Custody) -> DidNostr {
+        let listed = custody.list_keys();
+        assert_eq!(listed.keys.len(), 1, "one key");
+        listed.keys[0].pk
+    }
+
+    /// After a restart: nothing damaged and no temporary left.
+    fn clean_after_restart(keys: &Path, custody: &Custody, point: &str) {
+        assert!(
+            custody.list_keys().damaged.is_empty(),
+            "{point}: nothing damaged"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(keys)
+            .expect("read")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "{point}: temporaries removed: {leftovers:?}"
+        );
+    }
+
+    const KILLED_DISABLE: &str =
+        "custody::tests::e3b_2_a_disable_killed_at_each_boundary_leaves_one_whole_record";
+
+    /// S31 and E3b.2: a signer killed at each write boundary of a disable
+    /// restarts with the old record or the new one, whole, never a mixture
+    /// or a lost key, and the controller's retry applies.
+    #[test]
+    fn e3b_2_a_disable_killed_at_each_boundary_leaves_one_whole_record() {
+        if let Some(dir) = testpoint::child_dir() {
+            let custody = open(&dir);
+            let pk = only_key(&custody);
+            let _ = custody.change_key(&pk, KeyChange::Disable, 3);
+            return;
+        }
+        for (point, after) in [
+            ("keys:temp-written", (KeyState::Enabled, 2)),
+            ("keys:renamed", (KeyState::Disabled, 3)),
+            ("keys:sync", (KeyState::Disabled, 3)),
+        ] {
+            let (_dir, keys) = fresh();
+            let pk = {
+                let custody = open(&keys);
+                let pk = create(&custody, "inst-a");
+                custody
+                    .change_key(&pk, KeyChange::Enable, 2)
+                    .expect("enable");
+                pk
+            };
+            testpoint::run_killed_at(KILLED_DISABLE, point, &keys);
+            let custody = open(&keys);
+            assert_eq!(
+                state_of(&custody, &pk),
+                Some(after),
+                "{point}: one whole record"
+            );
+            clean_after_restart(&keys, &custody, point);
+            let retried = custody
+                .change_key(&pk, KeyChange::Disable, 3)
+                .expect("the retry applies");
+            assert_eq!(
+                (retried.state, retried.rev),
+                (KeyState::Disabled, 3),
+                "{point}"
+            );
+        }
+    }
+
+    const KILLED_CREATE: &str =
+        "custody::tests::e3b_2_a_create_killed_at_each_boundary_leaves_no_key_or_one";
+
+    /// S31 and E3b.2: a create killed before the link leaves no key; one
+    /// killed after it leaves the key, disabled at revision 1, which the
+    /// retry by installation returns.
+    #[test]
+    fn e3b_2_a_create_killed_at_each_boundary_leaves_no_key_or_one() {
+        if let Some(dir) = testpoint::child_dir() {
+            let _ = open(&dir).create_key(&request("inst-a"));
+            return;
+        }
+        for (point, kept) in [("keys:temp-written", false), ("keys:linked", true)] {
+            let (_dir, keys) = fresh();
+            drop(open(&keys));
+            testpoint::run_killed_at(KILLED_CREATE, point, &keys);
+            let custody = open(&keys);
+            let listed = custody.list_keys().keys;
+            assert_eq!(
+                listed.len(),
+                usize::from(kept),
+                "{point}: keys after restart"
+            );
+            if let Some(entry) = listed.first() {
+                assert_eq!((entry.state, entry.rev), (KeyState::Disabled, 1), "{point}");
+            }
+            clean_after_restart(&keys, &custody, point);
+            let retried = custody.create_key(&request("inst-a")).expect("retry");
+            assert_eq!(
+                only_key(&custody),
+                retried.pk,
+                "{point}: one key after the retry"
+            );
+            assert_eq!(key_files(&keys), 2, "{point}: node key and one record");
+        }
+    }
+
+    const KILLED_DESTROY: &str =
+        "custody::tests::e3b_2_a_destroy_killed_after_the_unlink_stays_destroyed";
+
+    /// S31 and E3b.2: a destroy killed after the unlink and before the
+    /// directory sync restarts with the key gone; the retry is answered.
+    #[test]
+    fn e3b_2_a_destroy_killed_after_the_unlink_stays_destroyed() {
+        if let Some(dir) = testpoint::child_dir() {
+            let custody = open(&dir);
+            let pk = only_key(&custody);
+            let _ = custody.change_key(&pk, KeyChange::Destroy, 4);
+            return;
+        }
+        let (_dir, keys) = fresh();
+        let pk = {
+            let custody = open(&keys);
+            let pk = create(&custody, "inst-a");
+            custody
+                .change_key(&pk, KeyChange::Disable, 3)
+                .expect("disable");
+            pk
+        };
+        testpoint::run_killed_at(KILLED_DESTROY, "keys:unlinked", &keys);
+        let custody = open(&keys);
+        assert!(custody.list_keys().keys.is_empty(), "gone after restart");
+        clean_after_restart(&keys, &custody, "keys:unlinked");
+        let retried = custody
+            .change_key(&pk, KeyChange::Destroy, 4)
+            .expect("the retry is answered");
+        assert_eq!(retried.state, KeyState::Destroyed);
+    }
+
+    /// E3b.2 (S38: the same case as the chmod test in
+    /// `tests/keystore_v2.rs`, with an injected failure so it runs as any
+    /// user): a destroy whose unlink fails keeps the key from signing and
+    /// its retry applies.
+    #[test]
+    fn a_failed_destroy_fails_closed_and_its_retry_applies() {
+        let (_dir, keys) = fresh();
+        let custody = open(&keys);
+        let pk = create(&custody, "inst-a");
+        custody
+            .change_key(&pk, KeyChange::Enable, 2)
+            .expect("enable");
+        custody.open_window(&pk, lease(), T0 + 300).expect("window");
+        testpoint::fail("keys:unlinked", 1);
+        let failed = custody.change_key(&pk, KeyChange::Destroy, 3);
+        testpoint::clear();
+        assert_eq!(
+            failed.err().map(|r| r.status),
+            Some(500),
+            "the destroy fails"
+        );
+        assert_eq!(
+            sign(&custody, &pk),
+            Err(codes::KEY_DISABLED),
+            "but stops signing"
+        );
+        let done = custody
+            .change_key(&pk, KeyChange::Destroy, 3)
+            .expect("the retry applies");
+        assert_eq!((done.state, done.rev), (KeyState::Destroyed, 3));
+        assert!(!keys.join(pk.to_hex()).exists(), "unlinked");
+    }
 }

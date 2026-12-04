@@ -129,6 +129,11 @@ pub(crate) fn restore(backup: &Path, identity: &str, node: &str) -> Restored {
         super::path_str(&dirs.keys),
         "--identity-file",
         super::path_str(&identity),
+        // The stack's signer exports to the same post-quantum recipient as
+        // the backup, so one identity opens both; the controller requires
+        // the flag either way.
+        "--signer-identity-file",
+        super::path_str(&identity),
         "--expect-node-did",
         node,
         "--pod-data-dir",

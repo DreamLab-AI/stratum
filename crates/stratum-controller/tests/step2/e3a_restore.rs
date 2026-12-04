@@ -98,6 +98,8 @@ fn restore_by_command(backup: &Path, identity: &str, node: &DidNostr) -> (String
         target.keys.as_os_str(),
         "--identity-file".as_ref(),
         identity_file.as_os_str(),
+        "--signer-identity-file".as_ref(),
+        identity_file.as_os_str(),
         "--expect-node-did".as_ref(),
         node.as_ref(),
         "--pod-data-dir".as_ref(),

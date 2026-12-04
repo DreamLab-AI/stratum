@@ -717,7 +717,7 @@ fn the_new_error_codes_map_to_their_exit_codes_with_a_hint() {
         ("suspended", 403, exit::SUSPENDED),
         ("archive_required", 409, exit::ARCHIVE_REQUIRED),
         ("pod_data_present", 409, exit::POD_DATA_PRESENT),
-        ("lease_expired", 503, exit::LEASE_EXPIRED),
+        ("gate_unavailable", 503, exit::GATE_UNAVAILABLE),
         ("pod_unavailable", 503, exit::POD_UNAVAILABLE),
     ] {
         node.force(

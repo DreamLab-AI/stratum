@@ -162,13 +162,47 @@ pub(crate) fn boot(
     fsutil::create_dir_all(state_dir).map_err(BootError::StateDir)?;
     // E3b.3: refuse to start while any version 1 keystore file or temporary
     // secret remains in the state directory.
-    let legacy =
+    let mut legacy =
         stratum_signer::legacy_key_material(state_dir).map_err(BootError::LegacyKeyCheck)?;
+    crate::backup::clean_snapshot_scratch(state_dir);
+    // The contract refuses "any key file or temporary secret", not only the
+    // two names the signer's check knows (review S17).
+    let scan = scan_state_for_keys(state_dir).map_err(BootError::StateDir)?;
+    for name in scan.keys {
+        if !legacy.contains(&name) {
+            legacy.push(name);
+        }
+    }
     if !legacy.is_empty() {
+        legacy.sort();
         return Err(BootError::LegacyKeyMaterial(legacy));
     }
+    if !scan.unknown.is_empty() {
+        tracing::warn!(
+            names = %scan.unknown.join(", "),
+            "state directory holds entries the controller does not write"
+        );
+    }
     let mut store = Store::open(state_dir.join(DATABASE_FILE_NAME)).map_err(BootError::Store)?;
-    let (signer, reconcile_clean) = settle_key(&mut store, signer_admin_socket, now)?;
+    let recorded = store.node_did().map_err(BootError::Database)?;
+    let (signer, reconcile_clean) = match settle_key(&mut store, signer_admin_socket, now) {
+        Ok(settled) => settled,
+        // The store already names the node: start without the signer, with
+        // `signer` degraded, and let the key sync worker reconcile when it
+        // answers (E3b.35a, review S02). A first start still needs it.
+        Err(BootError::Signer(err)) if recorded.is_some() => {
+            let did = recorded.unwrap_or_else(|| unreachable!("guarded by is_some"));
+            tracing::error!(
+                error = %err,
+                "signer unreachable at start; serving degraded until it answers"
+            );
+            (
+                SignerBridge::new(signer_admin_socket.to_path_buf(), did, None),
+                false,
+            )
+        }
+        Err(err) => return Err(err),
+    };
 
     let mut degraded = BTreeSet::new();
     if !reconcile_clean {
@@ -254,7 +288,7 @@ fn settle_key(
             }
         }
     }
-    let signer = SignerBridge::new(signer_admin_socket.to_path_buf(), key, list.boot);
+    let signer = SignerBridge::new(signer_admin_socket.to_path_buf(), key, Some(list.boot));
     let summary = signer
         .reconcile_keys(store, now)
         .map_err(BootError::Signer)?;
@@ -273,6 +307,105 @@ fn settle_key(
         );
     }
     Ok((signer, summary.is_clean()))
+}
+
+/// The fixed start of every keystore file's first line, version 1 and 2
+/// alike, as `stratum-signer` defines it.
+const KEYSTORE_HEADER_PREFIX: &[u8] = stratum_signer::KEYSTORE_HEADER_PREFIX.as_bytes();
+
+/// Names in the state directory the controller itself writes, beside
+/// which nothing is expected.
+const KNOWN_STATE_NAMES: [&str; 6] = [
+    DATABASE_FILE_NAME,
+    "stratum.db-wal",
+    "stratum.db-shm",
+    "stratum.db-journal",
+    crate::token::BOOTSTRAP_TOKEN_FILE_NAME,
+    crate::projection::CONFIG_FILE_NAME,
+];
+
+/// What [`scan_state_for_keys`] found.
+#[derive(Debug, Default)]
+struct StateScan {
+    /// Entries that hold or may hold key material.
+    keys: Vec<String>,
+    /// Other entries the controller does not write; listed, not refused.
+    unknown: Vec<String>,
+}
+
+/// Whether `name` is (or starts with) 64 lower-case hex digits: a
+/// keystore version 2 file name, or a temporary beside one.
+fn named_like_public_key(name: &[u8]) -> bool {
+    name.len() >= 64
+        && name[..64]
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether the regular file `path` begins with a keystore header. Opens it
+/// as [`fsutil::open_regular`] does (no symbolic link followed, no blocking
+/// on a FIFO, checks on the open handle) and reads only the header's
+/// length; the content is never logged. Anything not a regular file is
+/// `false`.
+fn starts_with_keystore_header(path: &Path) -> io::Result<bool> {
+    use std::io::Read as _;
+
+    let rules = fsutil::ReadRules {
+        owner_only: false,
+        max_len: u64::MAX,
+    };
+    let file = match fsutil::open_regular(path, rules) {
+        Ok((file, _)) => file,
+        Err(fsutil::ReadFileError::Io(err)) => return Err(err),
+        Err(_) => return Ok(false),
+    };
+    let mut head = Vec::with_capacity(KEYSTORE_HEADER_PREFIX.len());
+    file.take(u64::try_from(KEYSTORE_HEADER_PREFIX.len()).unwrap_or(u64::MAX))
+        .read_to_end(&mut head)?;
+    Ok(head == KEYSTORE_HEADER_PREFIX)
+}
+
+/// Lists the top-level entries of `state_dir` that hold or may hold key
+/// material (review S17): any name beginning `node-key` or `.node-key`, any
+/// name beginning with 64 lower-case hex digits (a version 2 key file or
+/// its temporary), and any regular file whose content begins with a
+/// keystore header. Every other name the controller does not write is
+/// returned as unknown. Names are compared as bytes, so a name that is not
+/// UTF-8 cannot slip past the checks; it is listed lossily.
+fn scan_state_for_keys(state_dir: &Path) -> io::Result<StateScan> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut scan = StateScan::default();
+    for entry in std::fs::read_dir(state_dir)? {
+        let entry = entry?;
+        let raw = entry.file_name();
+        let bytes = raw.as_bytes();
+        let shown = raw.to_string_lossy().into_owned();
+        let by_name = bytes.starts_with(b"node-key")
+            || bytes.starts_with(b".node-key")
+            || named_like_public_key(bytes)
+            || bytes.strip_prefix(b".").is_some_and(named_like_public_key);
+        let file_type = entry.file_type()?;
+        let by_content = file_type.is_file()
+            && match starts_with_keystore_header(&entry.path()) {
+                Ok(found) => found,
+                // A file the controller cannot read in its own state
+                // directory is not one it wrote; refuse rather than guess.
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => true,
+                Err(err) => return Err(err),
+            };
+        if by_name || by_content {
+            scan.keys.push(shown);
+        } else if !KNOWN_STATE_NAMES
+            .iter()
+            .any(|known| known.as_bytes() == bytes)
+        {
+            scan.unknown.push(shown);
+        }
+    }
+    scan.keys.sort();
+    scan.unknown.sort();
+    Ok(scan)
 }
 
 /// Whether `name` is exactly a staging directory name a backup or an

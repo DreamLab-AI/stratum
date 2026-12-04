@@ -167,7 +167,7 @@ A withdrawn grant without a cleanup report is shown to the member by every `stra
 
 ### Application key
 
-Stored state per key: the public key, the installation, the owner, the generation, the origin it may sign for, a set of disable reasons drawn from `suspension`, `application`, `withdrawal`, `restore`, a **key revision** (an integer raised by one on every change the controller asks of the signer), and the signer's last confirmed state with the revision and signer boot identifier it was confirmed under. A key is **enabled** when the reason set is empty and it is not destroyed.
+Stored state per key: the public key, the installation, the owner, the generation, the origin it may sign for, a set of disable reasons drawn from `suspension`, `application`, `withdrawal`, `restore`, a **key revision** (an integer raised by one on every change the controller asks of the signer), and the signer's last confirmed state with the revision and signer boot identifier it was confirmed under. A key is **enabled** when the reason set is empty and it is not destroyed. Removing one reason while another remains changes no key state the signer sees, so it writes no key audit record of its own; the record of the act that removed it (the member's resume, the application's re-approval) covers it (code review S21).
 
 | Transition | Actor | Effect | Audit |
 |---|---|---|---|
@@ -678,6 +678,7 @@ The second Unix user and its daemon, the signer behind a socket and the SDK stay
 
 | Limit | Why it is accepted |
 |---|---|
+| A destroyed key's revision is remembered only until the signer restarts | The version 2 keystore removes a destroyed key's file and has no other durable record. Before a restart a stale request for the key is answered 409 `stale_revision` with state `destroyed`; after one the signer cannot tell "already destroyed" from "never existed", so it acknowledges a repeated destroy and refuses everything else for the key. The controller treats each of these as final for a key the store holds as destroyed, and a destroyed key can never sign again in any case. Code review S09. |
 | Stopping containers has no time bound while the runner or the tenant daemon is down | The node cannot stop what it cannot reach. Authorisation is still bounded at 310 s, and a container with no network can reach no pod |
 | A compromised proxy can sign as any key with an open window, within its grant | The proxy must ask for signatures. Windows narrow it to live leases; the gate narrows it to the owner's pod, its own listener and the application keys' rate; the pod server narrows it to the grant |
 | A compromised controller can open windows and sign through an invented lease as any application key, on its owner's pod, within the grant | It administers the keys. It cannot extract them: export goes only to the signer's own recipients |

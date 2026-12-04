@@ -641,6 +641,17 @@ impl Store {
     /// set becomes empty (and the key is not pending destruction), re-enables
     /// the key at `key_rev + 1` and appends `key.enabled`.
     ///
+    /// Only the reasons the lifecycle removes may be cleared: `suspension`
+    /// (by resume) and `restore` (by the owner's resume after a restore).
+    /// `withdrawal` ends in destruction and `application` is never lifted (a
+    /// new version is a new application), so clearing either is refused with
+    /// [`AppKeyError::InvalidTransition`], changing nothing and writing no
+    /// audit record.
+    ///
+    /// Removing a reason while another remains changes the reason set and
+    /// writes no audit record: the contract's audit for a removed reason is
+    /// `key.enabled`, written when the set becomes empty.
+    ///
     /// # Errors
     ///
     /// [`AppKeyError::UnknownKey`], [`AppKeyError::GenerationMismatch`],
@@ -659,7 +670,11 @@ impl Store {
         if current.generation != generation {
             return Err(AppKeyError::GenerationMismatch);
         }
-        if current.destroyed || !current.has_reason(reason) {
+        let removable = matches!(
+            reason,
+            KeyDisableReason::Suspension | KeyDisableReason::Restore
+        );
+        if !removable || current.destroyed || !current.has_reason(reason) {
             return Err(AppKeyError::InvalidTransition);
         }
         let becomes_enabled =
@@ -783,7 +798,10 @@ impl Store {
 
     /// Marks every undestroyed application key disabled with reason `restore`
     /// at its revision plus one, clearing cached signer confirmations, and
-    /// appends one `key.disabled` (`reason = restore`) audit record per key.
+    /// appends one `key.disabled` (`reason = restore`) audit record per key,
+    /// each naming `operation_id` (the restore's own identifier), so every
+    /// record carries actor, target, generation and operation as E3b.30
+    /// asks.
     ///
     /// Called during offline restore to match `StagedKeystore::install_into`,
     /// which writes every restored application key disabled at `rev + 1`
@@ -792,8 +810,36 @@ impl Store {
     /// # Errors
     ///
     /// [`AppKeyError::Database`].
-    pub fn mark_all_app_keys_restored(
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_store::Store;
+    /// use stratum_node_core::UnixTime;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = tempfile::tempdir()?;
+    /// let mut store = Store::open(dir.path().join("stratum.db"))?;
+    /// // A fresh store holds no application keys, so none is restored.
+    /// let restored = store.mark_all_app_keys_restored_with_operation(
+    ///     UnixTime::from_secs(1_700_000_000),
+    ///     "restore-1",
+    /// )?;
+    /// assert!(restored.is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn mark_all_app_keys_restored_with_operation(
         &mut self,
+        now: UnixTime,
+        operation_id: &str,
+    ) -> Result<Vec<AppKey>, AppKeyError> {
+        self.restore_app_keys(operation_id, now)
+    }
+
+    fn restore_app_keys(
+        &mut self,
+        operation_id: &str,
         now: UnixTime,
     ) -> Result<Vec<AppKey>, AppKeyError> {
         let tx = self.write()?;
@@ -819,7 +865,7 @@ impl Store {
                 params![key.pk.to_string(), to_sql_int(next_rev)?],
             )?;
             let updated = fetch_app_key(&tx, key.pk)?.ok_or(DatabaseError::corrupt("app_key"))?;
-            let mut detail = key_detail(&updated, None);
+            let mut detail = key_detail(&updated, Some(operation_id));
             detail.insert(
                 "reason".to_owned(),
                 KeyDisableReason::Restore.as_str().to_owned(),

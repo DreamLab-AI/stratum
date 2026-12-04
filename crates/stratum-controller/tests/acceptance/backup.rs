@@ -8,7 +8,7 @@ use stratum_store::Store;
 
 use crate::common::{
     admin, apply, audit_len, backup_body, bind, bind_with, initial_changes, listing, loopback0,
-    pq_identity, Server, Volume, T0,
+    pq_identity, unseal, unseal_into, Server, Volume, T0,
 };
 
 /// The node key's 32 raw bytes, read from the signer's v2 keystore directory.
@@ -109,10 +109,12 @@ fn e1_15_no_recipient_refuses_once() {
 
 /// E1.15: a backup holds exactly the four files, a manifest signed by the
 /// node over their hashes and the snapshot's own audit tail, and no
-/// plaintext key bytes.
+/// plaintext key bytes. Review S43: the store snapshot and the
+/// configuration are `age`-encrypted to the backup recipients (format 3);
+/// no published file carries a SQLite header or the configuration text.
 #[test]
 fn e1_15_backup_succeeds_and_holds_no_plaintext_key() {
-    let (volume, server, _identity) = node_with_recipient();
+    let (volume, server, identity) = node_with_recipient();
     let request = server.signed_post(&admin(), "/api/v1/backup", &backup_body(&server, "full"));
     let resp = server.send(&request);
     assert_eq!(resp.status, 200, "backup: {}", resp.text());
@@ -135,8 +137,8 @@ fn e1_15_backup_succeeds_and_holds_no_plaintext_key() {
         [
             "manifest.json",
             "node-key.age",
-            "stratum.db",
-            "stratum.toml"
+            "stratum.db.age",
+            "stratum.toml.age"
         ],
         "exact files"
     );
@@ -152,7 +154,7 @@ fn e1_15_backup_succeeds_and_holds_no_plaintext_key() {
     let content = stratum_signer::verify_backup_manifest(&event, &server.node_did)
         .expect("signed by the node");
     let manifest: Value = serde_json::from_str(content).expect("manifest json");
-    assert_eq!(manifest["format_version"], 1, "format version");
+    assert_eq!(manifest["format_version"], 3, "format version");
     assert_eq!(manifest["node_did"], server.node_did.to_string(), "node");
     assert_eq!(manifest["config_revision"], 1, "revision");
     assert_eq!(
@@ -174,17 +176,35 @@ fn e1_15_backup_succeeds_and_holds_no_plaintext_key() {
             file["name"]
         );
     }
-    let snapshot = Store::open_read_only(dir.join("stratum.db")).expect("snapshot");
+    let head_text = std::fs::read_to_string(volume.state.join("stratum.toml")).expect("head");
+    for file in listing(&dir) {
+        let bytes = std::fs::read(dir.join(&file)).expect("file");
+        assert!(
+            !contains(&bytes, b"SQLite format 3"),
+            "{file} holds no plaintext database"
+        );
+        assert!(
+            !contains(&bytes, head_text.as_bytes()),
+            "{file} holds no plaintext configuration"
+        );
+    }
+    let work = tempfile::tempdir().expect("work");
+    let plain_db = work.path().join("stratum.db");
+    unseal_into(&dir.join("stratum.db.age"), &identity, &plain_db);
+    let snapshot = Store::open_read_only(&plain_db).expect("snapshot");
     assert_eq!(
         snapshot.verify_audit().expect("snapshot chain").to_string(),
         manifest["audit_checkpoint"].as_str().expect("cp"),
         "checkpoint is the snapshot's own tail"
     );
-    let config = std::fs::read_to_string(dir.join("stratum.toml")).expect("config");
-    assert_eq!(
-        config,
-        std::fs::read_to_string(volume.state.join("stratum.toml")).expect("head"),
-        "head text exported"
+    let config =
+        String::from_utf8(unseal(&dir.join("stratum.toml.age"), &identity)).expect("config text");
+    assert_eq!(config, head_text, "head text exported");
+    assert!(
+        listing(&volume.state)
+            .iter()
+            .all(|name| !name.starts_with(".backup-snapshot-")),
+        "no plaintext snapshot left in the state directory"
     );
 
     let key = node_key_bytes(&volume.signer.keys, &server.node_did);

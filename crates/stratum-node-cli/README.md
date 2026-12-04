@@ -64,7 +64,7 @@ listens only on IPv6 must be addressed as `[::1]`.
 | `stratum setup --token-file <path> [--set path=value …] [--expect-node <did>] [--show-text] [--resume-file <file>] [--yes]` | The bootstrap claim; see below. Without `--set`, the node is claimed with its seed configuration unchanged. |
 | `stratum sign-challenge --claim-body-file <file> --expect-node <did> [--url <claim url>]` | Offline signing: prints the `Authorization` header value for the claim body and URL. Refuses a body for another claimant or another node than `--expect-node`, or an expired one. No network. |
 | `stratum audit checkpoint` | Prints the audit checkpoint `<seq>:<hex>` and the node DID (signed). |
-| `stratum backup [--operation-id id] [--expect-node <did>]` | Asks the node for a backup and prints the directory, checkpoint and configuration revision (signed). Before printing, the returned manifest event must be validly signed, of NIP-78 kind 30078 and authored by the node DID from `/readyz` (and that DID must be `--expect-node` when given); its content must be a `stratum-backup` version 1 manifest naming that node and listing `stratum.db`, `stratum.toml` and `node-key.age`; and its signed `audit_checkpoint` must equal the printed checkpoint. |
+| `stratum backup [--operation-id id] [--expect-node <did>]` | Asks the node for a backup and prints the directory, checkpoint and configuration revision (signed). Before printing, the returned manifest event must be validly signed, of NIP-78 kind 30078 and authored by the node DID from `/readyz` (and that DID must be `--expect-node` when given); its content must be a `stratum-backup` manifest naming that node: version 1 listing `stratum.db`, `stratum.toml` and `node-key.age`; version 2 listing those and `pods.tar.zst.age`, with the pod archive counts; or version 3 listing `stratum.db.age`, `stratum.toml.age` and `node-key.age`, then `pods.tar.zst.age` exactly when it carries the pod archive counts (a version 3 manifest also names the signer recipients the keystore is sealed to, and their number is printed); and its signed `audit_checkpoint` must equal the printed checkpoint. |
 | `stratum invite create <did> [--expires-in <duration>] [--connect <host:port>] [--operation-id id] [--expect-node <did>]` | Issues an invitation for one `did:nostr` (signed). The lifetime is seconds or a number with `s`, `m`, `h` or `d`, at most `30d`; without it, the node's `membership.invitation_ttl_secs`, read from its effective configuration. Prints the invitation identifier, subject, expiry, canonical origin and node DID, and the exact `stratum join …` line the invitee runs; `--connect` sets the gate address in that line (default `127.0.0.1:7461`). |
 | `stratum invite list` | Lists invitations with their state: `issued`, `redeemed`, `expired` or `revoked` (signed). |
 | `stratum invite revoke <invitation> [--operation-id id]` | Revokes an invitation that is still `issued` (signed). |
@@ -308,9 +308,10 @@ are refused with `suspended` (exit 34) on `pod`, `profile init` and
 stops before showing the notice and redeems nothing (exit 7, naming the
 suspension). A pod over its quota refuses
 `PUT` with `insufficient_storage` (exit 30); reading and deleting still work.
-A gate that has lost touch with the node's controller refuses pod requests
-with `lease_expired` (exit 37), and one that cannot reach the pod server
-with `pod_unavailable` (exit 38); neither forwards the request, so it can be
+A gate that has not heard from the node's controller in time refuses pod
+requests with `gate_unavailable` (exit 26, as it does while writes are paused
+for a backup), and one that cannot reach the pod server with
+`pod_unavailable` (exit 38); neither forwards the request, so it can be
 retried. Each prints a `hint:` line saying what to do.
 
 Then write, read and export:
@@ -391,7 +392,7 @@ manifest's `archive.sha256`.
 | 23 | `capacity_exhausted` |
 | 24 | `invitation_refused` |
 | 25 | `invitations_disabled` |
-| 26 | `gate_unavailable` |
+| 26 | `gate_unavailable` (writes are paused, or the gate has not heard from the node's controller in time; nothing was forwarded) |
 | 27 | `too_many_requests` |
 | 28 | `misdirected_request` (the `--origin` is not the node's) |
 | 29 | `method_not_allowed` |
@@ -402,16 +403,18 @@ manifest's `archive.sha256`.
 | 34 | `suspended` (the membership the request depends on, yours or the pod owner's, is suspended) |
 | 35 | `archive_required` (`member remove` needs an archive from the current suspension) |
 | 36 | `pod_data_present` (the key's earlier pod data has not been purged) |
-| 37 | `lease_expired` (the gate has not heard from the node's controller in time; nothing was forwarded) |
 | 38 | `pod_unavailable` (the pod server cannot be reached, or the node has no pods or no canonical origin yet) |
 | 64 | Invalid command line |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
-in Step 2, and 34 to 38 in Step 3a (`lease_expired` and `pod_unavailable` exited
-21 before 37 and 38 were given to them). Server errors are printed as
+in Step 2, and 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
+38 was given to it). Code 37 is unassigned: an earlier pre-release gave it to
+`lease_expired`, which is only the gate's log name for the decision; the gate
+sends `gate_unavailable` for an expired lease. Server errors are printed as
 `code: message`, with any validation errors listed below and, for
-`suspended`, `archive_required`, `pod_data_present`, `lease_expired`,
-`pod_unavailable` and `insufficient_storage`, a `hint:` line (the `hint`
+`suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`,
+`pod_unavailable`, `insufficient_storage`, `app_forbidden` and
+`rate_limited`, a `hint:` line (the `hint`
 member under `--json`). Text from the node has control characters escaped. On a
 pod route the pod server's own error bodies are not in the error envelope;
 they are named after their HTTP status (`not_found: HTTP 404 from the pod

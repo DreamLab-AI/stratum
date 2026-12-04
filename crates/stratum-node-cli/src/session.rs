@@ -18,8 +18,9 @@ use crate::private_file::{self, ModePolicy};
 use crate::url::LoopbackUrl;
 use crate::wire::{
     ApplyRequest, ApplyResponse, BackupManifest, BackupRequest, BackupResponse, CheckpointResponse,
-    ConfigResponse, PreviewRequest, PreviewResponse, Readyz, BACKUP_FILES, BACKUP_FORMAT,
-    BACKUP_FORMAT_VERSION, BACKUP_FORMAT_VERSION_PODS, BACKUP_POD_ARCHIVE,
+    ConfigResponse, PreviewRequest, PreviewResponse, Readyz, BACKUP_FILES, BACKUP_FILES_SEALED,
+    BACKUP_FORMAT, BACKUP_FORMAT_VERSION, BACKUP_FORMAT_VERSION_PODS, BACKUP_FORMAT_VERSION_SEALED,
+    BACKUP_POD_ARCHIVE,
 };
 
 /// `GET` route: readiness.
@@ -474,6 +475,7 @@ impl Session {
             "config_revision": content.config_revision,
             "created_at": content.created_at,
             "pod_archive": content.pod_archive,
+            "keystore_recipients": content.keystore_recipients,
             "backup": raw,
         });
         self.output.json(&report)?;
@@ -487,6 +489,12 @@ impl Session {
             self.output.line(&format!(
                 "pod archive: {} entries, {} bytes",
                 pods.entries, pods.bytes
+            ))?;
+        }
+        if !content.keystore_recipients.is_empty() {
+            self.output.line(&format!(
+                "keystore sealed to {} signer recipient(s)",
+                content.keystore_recipients.len()
             ))?;
         }
         self.output.line(&format!(
@@ -740,21 +748,27 @@ fn check_manifest_content(
         return Err(not_manifest());
     }
     let version = value.get("format_version").and_then(Json::as_u64);
-    let pods = match version {
-        Some(BACKUP_FORMAT_VERSION) => false,
-        Some(BACKUP_FORMAT_VERSION_PODS) => true,
+    // Whether the format requires the pod archive (`Some(true)`), forbids it
+    // (`Some(false)`) or leaves it to the node (`None`, format 3), and the
+    // files listed before it.
+    let (pods_rule, files) = match version {
+        Some(BACKUP_FORMAT_VERSION) => (Some(false), BACKUP_FILES),
+        Some(BACKUP_FORMAT_VERSION_PODS) => (Some(true), BACKUP_FILES),
+        Some(BACKUP_FORMAT_VERSION_SEALED) => (None, BACKUP_FILES_SEALED),
         _ => {
             return Err(CliError::Refused(format!(
                 "the backup manifest has format version {}; this client reads versions \
-                 {BACKUP_FORMAT_VERSION} and {BACKUP_FORMAT_VERSION_PODS}",
+                 {BACKUP_FORMAT_VERSION}, {BACKUP_FORMAT_VERSION_PODS} and \
+                 {BACKUP_FORMAT_VERSION_SEALED}",
                 version.map_or_else(|| "none".to_owned(), |v| v.to_string())
             )));
         }
     };
     let manifest = BackupManifest::deserialize(&value).map_err(|_| not_manifest())?;
+    let pods = manifest.pod_archive.is_some();
     if manifest.format != BACKUP_FORMAT
         || Some(manifest.format_version) != version
-        || manifest.pod_archive.is_some() != pods
+        || pods_rule.is_some_and(|required| required != pods)
     {
         return Err(not_manifest());
     }
@@ -770,7 +784,7 @@ fn check_manifest_content(
             sanitize(&manifest.audit_checkpoint)
         )));
     }
-    let mut expected = BACKUP_FILES.to_vec();
+    let mut expected = files.to_vec();
     if pods {
         expected.push(BACKUP_POD_ARCHIVE);
     }

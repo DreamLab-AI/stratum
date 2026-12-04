@@ -148,14 +148,26 @@ pub(crate) const BACKUP_FORMAT_VERSION: u64 = 1;
 /// files, then [`BACKUP_POD_ARCHIVE`], and the `pod_archive` member.
 pub(crate) const BACKUP_FORMAT_VERSION_PODS: u64 = 2;
 
-/// The files a backup manifest lists, in its fixed order.
+/// The backup manifest `format_version` the Step 3b controller writes: the
+/// store snapshot and the configuration are `age`-encrypted to the backup
+/// recipients ([`BACKUP_FILES_SEALED`]), then [`BACKUP_POD_ARCHIVE`] and the
+/// `pod_archive` member on a node with pods only.
+pub(crate) const BACKUP_FORMAT_VERSION_SEALED: u64 = 3;
+
+/// The files a format 1 or 2 backup manifest lists, in its fixed order.
 pub(crate) const BACKUP_FILES: [&str; 3] = ["stratum.db", "stratum.toml", "node-key.age"];
 
-/// The pod data archive a format 2 backup lists after [`BACKUP_FILES`].
+/// The files a format 3 backup manifest lists, in its fixed order.
+pub(crate) const BACKUP_FILES_SEALED: [&str; 3] =
+    ["stratum.db.age", "stratum.toml.age", "node-key.age"];
+
+/// The pod data archive a backup of a node with pods lists after the other
+/// files.
 pub(crate) const BACKUP_POD_ARCHIVE: &str = "pods.tar.zst.age";
 
 /// The content of the signed backup manifest event: the controller's
-/// format (`stratum-backup`, version 1, or version 2 with pods).
+/// format (`stratum-backup`, version 1, version 2 with pods, or version 3
+/// with the store and configuration sealed).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BackupManifest {
@@ -166,12 +178,16 @@ pub(crate) struct BackupManifest {
     pub(crate) config_revision: u64,
     pub(crate) audit_checkpoint: String,
     pub(crate) files: Vec<ManifestFile>,
-    /// Format 2 only: what the pod archive holds.
+    /// Format 2, and format 3 with pods: what the pod archive holds.
     #[serde(default)]
     pub(crate) pod_archive: Option<PodArchiveFacts>,
+    /// The signer's export recipients the keystore (`node-key.age`) is
+    /// sealed to, as their public values; absent from older manifests.
+    #[serde(default)]
+    pub(crate) keystore_recipients: Vec<String>,
 }
 
-/// The `pod_archive` member of a format 2 backup manifest.
+/// The `pod_archive` member of a backup manifest of a node with pods.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PodArchiveFacts {

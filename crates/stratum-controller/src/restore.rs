@@ -17,8 +17,9 @@ use stratum_store::{Actor, AuditDetail, AuditError, Checkpoint, Store};
 use zeroize::Zeroizing;
 
 use crate::backup::{
-    Manifest, BACKUP_CONFIG, BACKUP_DATABASE, BACKUP_FILES, BACKUP_FORMAT_NAME,
-    BACKUP_FORMAT_VERSION, BACKUP_FORMAT_VERSION_PODS, BACKUP_KEY, BACKUP_MANIFEST,
+    Manifest, BACKUP_CONFIG, BACKUP_CONFIG_SEALED, BACKUP_DATABASE, BACKUP_DATABASE_SEALED,
+    BACKUP_FILES, BACKUP_FILES_SEALED, BACKUP_FORMAT_NAME, BACKUP_FORMAT_VERSION,
+    BACKUP_FORMAT_VERSION_PODS, BACKUP_FORMAT_VERSION_SEALED, BACKUP_KEY, BACKUP_MANIFEST,
     BACKUP_POD_ARCHIVE,
 };
 use crate::boot::DATABASE_FILE_NAME;
@@ -147,6 +148,25 @@ pub enum RestoreError {
     /// The encrypted keystore could not be decrypted.
     #[error("keystore could not be decrypted")]
     KeyDecrypt(#[source] ImportError),
+    /// The encrypted store snapshot or configuration of a format 3 backup
+    /// could not be decrypted with the backup identity.
+    #[error("{name} could not be decrypted")]
+    SealedDecrypt {
+        /// The file in the backup.
+        name: String,
+        /// Why.
+        #[source]
+        source: ImportError,
+    },
+    /// The encrypted store snapshot or configuration of a format 3 backup
+    /// decrypts to more than restore accepts.
+    #[error("{name} decrypts to more than {max} bytes")]
+    SealedTooLarge {
+        /// The file in the backup.
+        name: String,
+        /// The largest plaintext accepted.
+        max: u64,
+    },
     /// The decrypted key belongs to another node.
     #[error("decrypted key is {found}, not the expected {expected}")]
     KeyMismatch {
@@ -259,7 +279,9 @@ impl std::fmt::Display for MemberSummary {
 
 /// One restored application key / installation, printed by `verify-restore`
 /// so the operator sees every installation, its owner, state and key reasons
-/// (E3b.4).
+/// (E3b.4). Destroyed keys are listed too, with state `destroyed` (review
+/// S08), so an installation whose key was destroyed does not vanish from
+/// the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredKeySummary {
     /// The installation identifier.
@@ -272,13 +294,21 @@ pub struct RestoredKeySummary {
     pub generation: u64,
     /// Whether the key is enabled (always `false` immediately after restore).
     pub enabled: bool,
+    /// Whether the key is destroyed; its installation is still listed.
+    pub destroyed: bool,
     /// Disable reasons held on the key (includes `"restore"` after restore).
     pub reasons: Vec<String>,
 }
 
 impl std::fmt::Display for RestoredKeySummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = if self.enabled { "enabled" } else { "disabled" };
+        let state = if self.destroyed {
+            "destroyed"
+        } else if self.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
         let reasons = if self.reasons.is_empty() {
             "none".to_owned()
         } else {
@@ -357,12 +387,34 @@ fn check_destination(state_dir: &Path) -> Result<PathBuf, RestoreError> {
     Ok(parent)
 }
 
+/// What [`check_backup_listing`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Listing {
+    /// The pod archive is present.
+    pod_archive: bool,
+    /// The store and configuration are the encrypted format 3 files.
+    sealed: bool,
+}
+
+impl Listing {
+    /// Every file the listing holds.
+    fn names(self) -> Vec<&'static str> {
+        let mut names: Vec<&str> = if self.sealed {
+            BACKUP_FILES_SEALED.to_vec()
+        } else {
+            BACKUP_FILES.to_vec()
+        };
+        if self.pod_archive {
+            names.push(BACKUP_POD_ARCHIVE);
+        }
+        names
+    }
+}
+
 /// Lists the backup directory and checks it holds exactly the fixed regular
-/// files.
-/// Lists the backup directory and checks it holds exactly the fixed regular
-/// files, and optionally the pod archive. Returns whether the pod archive is
-/// present.
-fn check_backup_listing(from: &Path) -> Result<bool, RestoreError> {
+/// files of one format: [`BACKUP_FILES_SEALED`] (format 3) or
+/// [`BACKUP_FILES`] (formats 1 and 2), and optionally the pod archive.
+fn check_backup_listing(from: &Path) -> Result<Listing, RestoreError> {
     let meta = fs::symlink_metadata(from).map_err(|_| RestoreError::BackupNotDirectory)?;
     if !meta.file_type().is_dir() {
         return Err(RestoreError::BackupNotDirectory);
@@ -371,7 +423,10 @@ fn check_backup_listing(from: &Path) -> Result<bool, RestoreError> {
     for entry in fs::read_dir(from).map_err(io_step("backup listing"))? {
         let entry = entry.map_err(io_step("backup listing"))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !BACKUP_FILES.contains(&name.as_str()) && name != BACKUP_POD_ARCHIVE {
+        if !BACKUP_FILES.contains(&name.as_str())
+            && !BACKUP_FILES_SEALED.contains(&name.as_str())
+            && name != BACKUP_POD_ARCHIVE
+        {
             return Err(RestoreError::UnknownFile { name });
         }
         let file_type = entry.file_type().map_err(io_step("backup listing"))?;
@@ -383,21 +438,104 @@ fn check_backup_listing(from: &Path) -> Result<bool, RestoreError> {
         }
         seen.push(name);
     }
-    for name in BACKUP_FILES {
+    let sealed = seen
+        .iter()
+        .any(|s| s == BACKUP_DATABASE_SEALED || s == BACKUP_CONFIG_SEALED);
+    let (expected, other) = if sealed {
+        (BACKUP_FILES_SEALED, [BACKUP_DATABASE, BACKUP_CONFIG])
+    } else {
+        (BACKUP_FILES, [BACKUP_DATABASE_SEALED, BACKUP_CONFIG_SEALED])
+    };
+    if let Some(name) = seen.iter().find(|s| other.contains(&s.as_str())) {
+        return Err(RestoreError::UnknownFile { name: name.clone() });
+    }
+    for name in expected {
         if !seen.iter().any(|s| s == name) {
             return Err(RestoreError::MissingFile {
                 name: name.to_owned(),
             });
         }
     }
-    Ok(seen.iter().any(|s| s == BACKUP_POD_ARCHIVE))
+    Ok(Listing {
+        pod_archive: seen.iter().any(|s| s == BACKUP_POD_ARCHIVE),
+        sealed,
+    })
+}
+
+/// Room for the `age` header (up to 32 post-quantum recipient stanzas)
+/// beside an encrypted file's payload.
+const SEALED_HEADER_ROOM: u64 = 1024 * 1024;
+
+/// The largest encrypted size accepted for a format 3 file whose plaintext
+/// may be `plain` bytes: the payload, 16 bytes of tag per 64 KiB chunk, and
+/// the header.
+const fn sealed_max(plain: u64) -> u64 {
+    plain
+        .saturating_add(plain / 4096 + 16)
+        .saturating_add(SEALED_HEADER_ROOM)
+}
+
+/// Largest exported configuration accepted.
+fn max_config_bytes() -> u64 {
+    u64::try_from(stratum_node_config::MAX_DOCUMENT_BYTES).unwrap_or(u64::MAX)
+}
+
+/// Decrypts the staged format 3 file `incoming/<sealed>` with the backup
+/// identity into the new `0600` file `incoming/<plain>`, at most `max`
+/// bytes, then removes the encrypted copy.
+fn unseal(
+    incoming: &Path,
+    sealed: &str,
+    plain: &str,
+    identity: &PqIdentity,
+    max: u64,
+) -> Result<(), RestoreError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = fs::File::open(incoming.join(sealed)).map_err(io_step("decryption"))?;
+    let reader = stratum_signer::ArchiveReader::new(file, identity).map_err(|source| {
+        RestoreError::SealedDecrypt {
+            name: sealed.to_owned(),
+            source,
+        }
+    })?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(fsutil::FILE_MODE)
+        .open(incoming.join(plain))
+        .map_err(io_step("decryption"))?;
+    let copied = io::copy(&mut reader.take(max.saturating_add(1)), &mut out).map_err(|err| {
+        // A failed authentication tag surfaces as an I/O error from the
+        // stream reader.
+        if err.kind() == io::ErrorKind::InvalidData {
+            RestoreError::SealedDecrypt {
+                name: sealed.to_owned(),
+                source: ImportError::Corrupt,
+            }
+        } else {
+            io_step("decryption")(err)
+        }
+    })?;
+    if copied > max {
+        return Err(RestoreError::SealedTooLarge {
+            name: sealed.to_owned(),
+            max,
+        });
+    }
+    out.sync_all().map_err(io_step("decryption"))?;
+    fs::remove_file(incoming.join(sealed)).map_err(io_step("decryption"))?;
+    Ok(())
 }
 
 fn max_len_for(name: &str) -> u64 {
     match name {
         BACKUP_MANIFEST => MAX_MANIFEST_BYTES,
         BACKUP_KEY => u64::try_from(MAX_EXPORT_CIPHERTEXT_LEN).unwrap_or(u64::MAX),
-        BACKUP_CONFIG => u64::try_from(stratum_node_config::MAX_DOCUMENT_BYTES).unwrap_or(u64::MAX),
+        BACKUP_CONFIG => max_config_bytes(),
+        BACKUP_CONFIG_SEALED => sealed_max(max_config_bytes()),
+        BACKUP_DATABASE_SEALED => sealed_max(MAX_DATABASE_BYTES),
         BACKUP_POD_ARCHIVE => MAX_POD_ARCHIVE_BYTES,
         _ => MAX_DATABASE_BYTES,
     }
@@ -421,6 +559,7 @@ fn parse_manifest(
     let consistent = match manifest.format_version {
         BACKUP_FORMAT_VERSION => manifest.pod_archive.is_none(),
         BACKUP_FORMAT_VERSION_PODS => manifest.pod_archive.is_some(),
+        BACKUP_FORMAT_VERSION_SEALED => true,
         _ => false,
     };
     if manifest.format != BACKUP_FORMAT_NAME || !consistent {
@@ -514,7 +653,8 @@ pub fn restore_with_pods(
     }
     let identity = read_identity(identity_file)?;
     let signer_identity = read_identity(signer_identity_file)?;
-    let has_pod_archive = check_backup_listing(from)?;
+    let listing = check_backup_listing(from)?;
+    let has_pod_archive = listing.pod_archive;
     if has_pod_archive && pod_data_dir.is_none() {
         return Err(RestoreError::PodDestinationMissing);
     }
@@ -528,10 +668,7 @@ pub fn restore_with_pods(
     let incoming = staging.join("incoming");
     fsutil::create_dir(&incoming).map_err(io_step("staging"))?;
 
-    let mut names: Vec<&str> = BACKUP_FILES.to_vec();
-    if has_pod_archive {
-        names.push(BACKUP_POD_ARCHIVE);
-    }
+    let names = listing.names();
     let (manifest, event, backup_checkpoint) = stage_backup(from, &incoming, &names, expected)?;
 
     let ciphertext = fs::read(incoming.join(BACKUP_KEY)).map_err(io_step("key read"))?;
@@ -543,6 +680,22 @@ pub fn restore_with_pods(
             expected: *expected,
             found: staged.node_did(),
         });
+    }
+    if listing.sealed {
+        unseal(
+            &incoming,
+            BACKUP_DATABASE_SEALED,
+            BACKUP_DATABASE,
+            &identity,
+            MAX_DATABASE_BYTES,
+        )?;
+        unseal(
+            &incoming,
+            BACKUP_CONFIG_SEALED,
+            BACKUP_CONFIG,
+            &identity,
+            max_config_bytes(),
+        )?;
     }
 
     let (config_text, members, snap_keys) =
@@ -647,6 +800,7 @@ fn stage_backup(
     expected: &DidNostr,
 ) -> Result<(Manifest, SignedEvent, Checkpoint), RestoreError> {
     let has_pod_archive = names.contains(&BACKUP_POD_ARCHIVE);
+    let sealed = names.contains(&BACKUP_DATABASE_SEALED);
     let mut copied = BTreeMap::new();
     for &name in names {
         let rules = ReadRules {
@@ -673,7 +827,16 @@ fn stage_backup(
     let manifest_bytes =
         fs::read(incoming.join(BACKUP_MANIFEST)).map_err(io_step("manifest read"))?;
     let (manifest, event) = parse_manifest(&manifest_bytes, expected)?;
-    let mut data_files = vec![BACKUP_DATABASE, BACKUP_CONFIG, BACKUP_KEY];
+    // A format 3 manifest lists the encrypted store and configuration; an
+    // older one the plaintext files. The listing must be the manifest's.
+    if sealed != (manifest.format_version == BACKUP_FORMAT_VERSION_SEALED) {
+        return Err(RestoreError::ManifestFiles);
+    }
+    let mut data_files = if sealed {
+        vec![BACKUP_DATABASE_SEALED, BACKUP_CONFIG_SEALED, BACKUP_KEY]
+    } else {
+        vec![BACKUP_DATABASE, BACKUP_CONFIG, BACKUP_KEY]
+    };
     if manifest.pod_archive.is_some() {
         data_files.push(BACKUP_POD_ARCHIVE);
     }
@@ -932,11 +1095,14 @@ fn finish_staged_store(
     store
         .expire_all_challenges(now, Actor::Operator)
         .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
+    // The restore's own identifier is the manifest event its record names
+    // (review S22): every `key.disabled` record it writes carries it.
+    let restore_id = event.id().to_hex();
     let _ = store
-        .mark_all_app_keys_restored(now)
+        .mark_all_app_keys_restored_with_operation(now, &restore_id)
         .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
     let mut detail = AuditDetail::new();
-    detail.insert("manifest_event".to_owned(), event.id().to_hex());
+    detail.insert("manifest_event".to_owned(), restore_id);
     detail.insert(
         "backup_checkpoint".to_owned(),
         backup_checkpoint.to_string(),
@@ -1153,14 +1319,18 @@ pub fn verify_restore_with_pods(
         .collect();
     let summaries =
         member_summaries(&store).map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
-    let mut installations: Vec<RestoredKeySummary> = undestroyed
+    let every_key = store
+        .app_keys()
+        .map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
+    let mut installations: Vec<RestoredKeySummary> = every_key
         .iter()
         .map(|k| RestoredKeySummary {
             installation_id: k.installation_id().to_owned(),
             pk: k.pk(),
             owner: k.owner(),
             generation: k.generation(),
-            enabled: k.is_enabled(),
+            enabled: k.is_enabled() && !k.is_destroyed(),
+            destroyed: k.is_destroyed(),
             reasons: reason_names(k.reasons()),
         })
         .collect();

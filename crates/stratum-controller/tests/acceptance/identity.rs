@@ -49,33 +49,79 @@ fn e1_11_restart_keeps_the_node_did() {
     );
 }
 
-/// E1.11: when the signer is unavailable at boot, the start is refused and
-/// nothing is created in the state directory.
+/// E1.11 with review S02: on a first start (the store names no node yet)
+/// an unavailable signer refuses the start and nothing is created in the
+/// state directory. Once the store names the node, the controller starts
+/// without the signer and `/readyz` answers 503 `degraded` with
+/// `signer.reachable = false` (E3b.35a); it recovers when the signer
+/// answers again.
 #[test]
 fn e1_11_removed_key_refuses_start_and_creates_nothing() {
+    // First start: no store, signer down.
+    let mut volume = Volume::new();
+    volume.signer.stop();
+    let result = Server::try_start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
+    assert!(
+        matches!(result, Err(BootError::Signer(_))),
+        "first start refused with unavailable signer: {:?}",
+        result.err()
+    );
+    let created = if volume.state.exists() {
+        without_sidecars(listing(&volume.state))
+            .into_iter()
+            .filter(|n| n != "stratum.db")
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        created.is_empty(),
+        "first start: nothing but the empty store created: {created:?}"
+    );
+    assert!(
+        !volume.state.join("node-key").exists(),
+        "no key generated in state"
+    );
+
+    // The store names the node: start degraded, recover later.
     for bound in [false, true] {
         let (mut volume, server) = Server::fresh();
         if bound {
             bind(&server, &volume);
         }
+        let did = server.node_did;
         server.stop();
         volume.signer.stop();
-        let before = without_sidecars(listing(&volume.state));
-        let result = Server::try_start(&volume.state, volume.signer_admin(), &ManualClock::new(T0));
-        assert!(
-            matches!(result, Err(BootError::Signer(_))),
-            "bound={bound}: refused with unavailable signer: {:?}",
-            result.err()
-        );
-        assert_eq!(
-            without_sidecars(listing(&volume.state)),
-            before,
-            "bound={bound}: nothing created"
-        );
+        let server = Server::try_start(&volume.state, volume.signer_admin(), &ManualClock::new(T0))
+            .unwrap_or_else(|err| panic!("bound={bound}: starts degraded: {err:?}"));
+        assert_eq!(server.node_did, did, "bound={bound}: the stored node");
+        let ready = server.get("/readyz");
+        assert_eq!(ready.status, 503, "bound={bound}: {}", ready.text());
+        let body = ready.json();
+        assert_eq!(body["status"], "degraded", "bound={bound}");
+        assert_eq!(body["signer"]["reachable"], false, "bound={bound}");
+        assert_eq!(body["node_did"], did.to_string(), "bound={bound}");
         assert!(
             !volume.state.join("node-key").exists(),
             "bound={bound}: no key generated in state"
         );
+        volume.signer.restart();
+        let ready = server.get("/readyz");
+        assert_eq!(
+            ready.json()["signer"]["reachable"],
+            true,
+            "bound={bound}: {}",
+            ready.text()
+        );
+        if bound {
+            assert_eq!(
+                ready.status,
+                200,
+                "bound={bound}: recovered: {}",
+                ready.text()
+            );
+        }
+        server.stop();
     }
 }
 

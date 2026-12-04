@@ -19,7 +19,22 @@
 # There is no depends_on: each process waits for what it needs (the gate
 # retries the controller's socket, the launcher waits for the control files,
 # the controller retries the pod server), and stopping the node alone must
-# leave the gate and the pod server running.
+# leave the gate and the pod server running. On its first start the
+# controller refuses to start until signer-admin.sock answers, and
+# restart: unless-stopped starts it again until it does. A depends_on from
+# node to signer is left out because Compose may stop or restart a
+# dependent together with the service it depends on, and the node must stay
+# up, degraded, while the signer is down (E3b.35a); the host trial checks
+# how `docker compose stop signer` treats a dependent.
+# (A node whose store already names its node DID starts degraded without
+# the signer; only a first start needs it.)
+# The controller also refuses to start while a version 1 node-key is in the
+# state volume; keymove, which moves it, stays behind its profile and is
+# run by hand (deploy/README.md, "Upgrading").
+#
+# Images: node (stratumd, stratum-signer for keymove, stratum) for node,
+# restore, purge and keymove; signer (stratum-signer alone, no VOLUME) for
+# signer and signer-recipients; gate; pod.
 
 name: stratum
 
@@ -79,13 +94,16 @@ services:
       - node-pod
       - node-edge
 
+  # Built from its own image target, which declares no VOLUME: on the node
+  # image Docker would add an anonymous writable volume at /var/lib/stratum,
+  # beyond the signer's three mounts.
   signer:
     <<: *hardening
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-      target: node
-    image: stratum-node:0.1.0-alpha.3
+      target: signer
+    image: stratum-signer:0.1.0-alpha.3
     restart: unless-stopped
     network_mode: none
     entrypoint:
@@ -116,8 +134,12 @@ services:
     command:
       - --listen
       - 0.0.0.0:7461
+      # The proxy listener binds only the gate's address on proxy-gate: the
+      # alias below exists on that network alone, and the gate resolves it
+      # once at start and binds what it names (0.0.0.0 would also bind the
+      # listener on gate-pod and gate-edge).
       - --proxy-listen
-      - 0.0.0.0:7462
+      - gate-proxy-listener:7462
       - --bind-private-network
       - --upstream
       - pod:3000
@@ -131,9 +153,11 @@ services:
       # key, state, keys or pod data (E2.18, E3b.33).
       - run:/var/lib/stratum-run:ro
     networks:
-      - gate-pod
-      - gate-edge
-      - proxy-gate
+      gate-pod: {}
+      gate-edge: {}
+      proxy-gate:
+        aliases:
+          - gate-proxy-listener
 
   pod:
     <<: *hardening
@@ -163,10 +187,14 @@ services:
 
   # One-off offline restore, never started by `up`. Run it with the other
   # three services stopped; deploy/README.md has the commands. It reads the
-  # backup and the age identity from a host directory laid out as
-  #   <dir>/backup/    one backup directory, as written by `stratum backup`
-  #   <dir>/identity   the AGE-SECRET-KEY-PQ-1 identity, mode 0600
-  # both owned by UID 65532.
+  # backup and two age identities from a host directory laid out as
+  #   <dir>/backup/            one backup directory, as written by `stratum backup`
+  #   <dir>/identity           the AGE-SECRET-KEY-PQ-1 identity of the backup
+  #                            recipients (store, configuration, pod archive)
+  #   <dir>/signer-identity    the AGE-SECRET-KEY-PQ-1 identity of the signer's
+  #                            export recipients (the keystore); a copy of
+  #                            identity when one key serves both
+  # each owned by UID 65532, the identities mode 0600.
   restore:
     <<: *hardening
     profiles:
@@ -184,6 +212,8 @@ services:
       - /restore/backup
       - --identity-file
       - /restore/identity
+      - --signer-identity-file
+      - /restore/signer-identity
       - --expect-node-did
       - ${STRATUM_RESTORE_NODE_DID:-}
       - --state-dir
@@ -212,8 +242,8 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-      target: node
-    image: stratum-node:0.1.0-alpha.3
+      target: signer
+    image: stratum-signer:0.1.0-alpha.3
     restart: "no"
     network_mode: none
     entrypoint:
@@ -299,7 +329,9 @@ volumes:
 #   host loopback -> node:7460      node-edge   (the administrator)
 #   gate          -> pod:3000       gate-pod    (tenant requests)
 #   node          -> pod:3000       node-pod    (provisioning, health)
-#   proxy (3b-2)  -> gate:7462      proxy-gate  (application requests)
+#   proxy (3b-2)  -> gate-proxy-listener:7462
+#                                   proxy-gate  (application requests; the
+#                                   listener is bound on this network only)
 #
 # and nothing else. The signer, keymove, signer-recipients, restore and purge
 # have no network at all. The gate and the node share no network: they talk

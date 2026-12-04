@@ -220,10 +220,11 @@ impl CliError {
                  must run `stratumd purge --member <did>` once its grace period has passed, and \
                  then issue a new invitation"
             }
-            "lease_expired" => {
-                "the gate has not heard from the node's controller in time, so it refuses pod \
-                 requests; nothing was forwarded. Retry shortly; if it persists, the operator \
-                 should check that stratumd is running"
+            "gate_unavailable" => {
+                "the gate cannot serve this request now: pod writes are paused for a backup or \
+                 archive, or the gate has not heard from the node's controller in time; nothing \
+                 was forwarded. Retry shortly; if it persists, the operator should check that \
+                 stratumd is running"
             }
             "pod_unavailable" => {
                 "the node's pod server could not be reached, or the node has no pods or no \

@@ -615,6 +615,9 @@ pub(crate) struct Start<'v> {
     pub(crate) clock: ManualClock,
     pub(crate) free_space: ManualFreeSpace,
     pub(crate) tune: Box<dyn FnOnce(ServeOptions) -> ServeOptions + 'v>,
+    /// The signer administration socket the node uses, when not the
+    /// volume's own (a relay in front of it).
+    pub(crate) signer_socket: Option<PathBuf>,
 }
 
 impl<'v> Start<'v> {
@@ -630,7 +633,16 @@ impl<'v> Start<'v> {
             clock: ManualClock::new(T0),
             free_space: ManualFreeSpace::new(u64::MAX / 2),
             tune: Box::new(|options| options),
+            signer_socket: None,
         }
+    }
+
+    /// Talks to the signer through `socket` instead of the volume's own
+    /// administration socket.
+    #[must_use]
+    pub(crate) fn via(mut self, socket: &Path) -> Self {
+        self.signer_socket = Some(socket.to_path_buf());
+        self
     }
 
     #[must_use]
@@ -647,7 +659,11 @@ impl<'v> Start<'v> {
             .build()
             .expect("runtime");
         let volume = self.volume;
-        let options = ServeOptions::new(&volume.state, &volume.signer_admin)
+        let socket = self
+            .signer_socket
+            .clone()
+            .unwrap_or_else(|| volume.signer_admin.clone());
+        let options = ServeOptions::new(&volume.state, &socket)
             .with_listen("127.0.0.1:0".parse().expect("address"))
             .with_clock(self.clock.clone())
             .with_free_space(self.free_space)
@@ -1116,6 +1132,33 @@ pub(crate) fn pq_identity() -> (String, String) {
     let secret = identity.to_string().expose_secret().to_owned();
     let recipient = identity.to_public().to_string();
     (secret, recipient)
+}
+
+/// Decrypts a format 3 backup file (`stratum.db.age`, `stratum.toml.age`)
+/// with the backup identity `secret`.
+pub(crate) fn unseal(path: &Path, secret: &str) -> Vec<u8> {
+    use std::io::Read as _;
+    let identity: stratum_signer::PqIdentity = secret.parse().expect("pq identity");
+    let file = std::fs::File::open(path).expect("open sealed file");
+    let mut reader = stratum_signer::ArchiveReader::new(file, &identity).expect("decrypt");
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out).expect("read plaintext");
+    out
+}
+
+/// Decrypts a format 3 backup file into the new `0600` file `dest` (the
+/// store refuses a database readable by others).
+pub(crate) fn unseal_into(path: &Path, secret: &str, dest: &Path) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)
+        .expect("create plaintext copy");
+    file.write_all(&unseal(path, secret))
+        .expect("write plaintext copy");
 }
 
 /// Writes `content` to a new `0600` file.

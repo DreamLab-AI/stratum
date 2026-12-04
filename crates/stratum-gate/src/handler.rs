@@ -39,6 +39,36 @@ const CLOSE_LINGER: std::time::Duration = std::time::Duration::from_millis(500);
 
 const ADMISSION_PREFIX: &str = "/api/v1/admission/";
 
+/// The prefix of the installation tenant routes.
+const INSTALLATIONS_PREFIX: &str = "/api/v1/installations/";
+
+/// Whether `target`, as received, is exactly a tenant route path of the
+/// Step 3b contract: `/api/v1/catalogue`, `/api/v1/installations`,
+/// `/api/v1/installations/<id>` or `/api/v1/installations/<id>/<action>`,
+/// where each of `<id>` and `<action>` is one non-empty segment of
+/// lower-case letters, digits and `-`. Never a lexical prefix, never a
+/// query: `/api/v1/installationsX`, a trailing `/`, an extra segment or a
+/// `?` is not a tenant route.
+fn is_tenant_route(target: &str) -> bool {
+    if target == "/api/v1/catalogue" || target == "/api/v1/installations" {
+        return true;
+    }
+    let Some(rest) = target.strip_prefix(INSTALLATIONS_PREFIX) else {
+        return false;
+    };
+    let segment = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let mut parts = rest.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(id), None, None) => segment(id),
+        (Some(id), Some(action), None) => segment(id) && segment(action),
+        _ => false,
+    }
+}
+
 /// Header fields forwarded to the pod server besides `Authorization`, with
 /// the spelling the gate writes them in.
 const POD_FORWARDED: [(&str, &str); 6] = [
@@ -407,9 +437,17 @@ impl From<Refusal> for Stop {
 enum Route {
     Pod(PodPath),
     Admission(String),
+    /// A tenant route path. Step 3b-1 forwards none; it is recognised so an
+    /// application key is refused 403 `app_forbidden` there, as the contract
+    /// says, rather than 404.
+    Tenant,
 }
 
-fn classify(path: &str, entry: &mut Entry) -> Result<Route, Refusal> {
+fn classify(path: &str, target: &str, entry: &mut Entry) -> Result<Route, Refusal> {
+    if is_tenant_route(target) {
+        entry.route = RouteClass::Tenant;
+        return Ok(Route::Tenant);
+    }
     if let Some(name) = path.strip_prefix(ADMISSION_PREFIX) {
         entry.route = RouteClass::Admission;
         let valid = !name.is_empty()
@@ -477,7 +515,7 @@ async fn handle(
     entry: &mut Entry,
     listener: ListenerKind,
 ) -> Result<ConnectionEnd, Stop> {
-    let route = classify(head.path(), entry)?;
+    let route = classify(head.path(), &head.target, entry)?;
     // Without a directory the canonical origin is unknown, so decision 2
     // cannot be taken and the request is refused as decision 3 would.
     let directory = shared
@@ -496,7 +534,39 @@ async fn handle(
             }
             admission(shared, conn, head, entry, &directory, &name).await
         }
+        Route::Tenant => Err(Stop::Refuse(tenant(shared, head, &directory, listener))),
     }
+}
+
+/// A tenant route in Step 3b-1: never forwarded. On the proxy listener, or
+/// from a claimed author that is a listed application key (or a key listed
+/// in both roles), it is 403 `app_forbidden`, as decision 6 and the tenant
+/// route rule say; anyone else gets the 404 every unlisted path gets, until
+/// Step 3b-2 forwards these routes to `tenant.sock`.
+fn tenant(
+    shared: &Shared,
+    head: &RequestHead,
+    directory: &Directory,
+    listener: ListenerKind,
+) -> Refusal {
+    if listener == ListenerKind::Proxy {
+        return Refusal::app_forbidden(
+            "tenant routes are not served on the proxy listener",
+            "proxy_tenant_forbidden",
+        );
+    }
+    if let Some(auth) = head.get("authorization") {
+        if let Ok(unverified) = UnverifiedRequest::parse(auth, &shared.policy) {
+            let author = unverified.claimed_author();
+            if directory.is_app_key(&author) || directory.is_conflicted(&author) {
+                return Refusal::app_forbidden(
+                    "application keys are not admitted on tenant routes",
+                    "app_on_tenant",
+                );
+            }
+        }
+    }
+    Refusal::not_found("tenant_route_not_served")
 }
 
 #[expect(

@@ -31,6 +31,10 @@ stratum-store.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+# E3b.33 parses deploy/compose.yml as YAML (anchors, merge keys, long-form
+# mounts). Only this unpublished test crate uses it, so it is declared here
+# rather than in the workspace table; `encoding` (encoding_rs) is not needed.
+yaml-rust2 = { version = "=0.13.2", default-features = false }
 zstd.workspace = true
 
 [lints]

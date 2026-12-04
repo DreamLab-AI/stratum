@@ -268,6 +268,8 @@ fn e1_12_secrets_never_appear_in_output() {
             path(&work.path().join("x-keys")),
             "--identity-file",
             path(&wrong_file),
+            "--signer-identity-file",
+            path(&wrong_file),
             "--expect-node-did",
             &node,
         ],
@@ -283,6 +285,8 @@ fn e1_12_secrets_never_appear_in_output() {
             "--keys-dir",
             path(&restored_keys),
             "--identity-file",
+            path(&id_file),
+            "--signer-identity-file",
             path(&id_file),
             "--expect-node-did",
             &node,
@@ -337,26 +341,34 @@ fn e1_12_secrets_never_appear_in_output() {
         &node,
     );
     restored_signer.stop();
+    // A first start with the signer down is refused (the store names no
+    // node yet); the restored store names the node, so it starts degraded
+    // (review S02) and its readiness answer is searched too.
+    let never_started = work.path().join("never-started");
     run(
         &mut seen,
         &[
             "serve",
             "--state-dir",
-            path(&restored),
+            path(&never_started),
             "--signer-admin-socket",
             path(&restored_signer.admin_sock),
             "--listen",
             "127.0.0.1:0",
         ],
     );
-    if let Err(err) = Server::try_start(
+    match Server::try_start(
         &restored,
         &restored_signer.admin_sock,
         &ManualClock::new(T0),
     ) {
-        seen.extend_from_slice(format!("{err:?} {err}").as_bytes());
-    } else {
-        panic!("a state directory with a stopped signer must not start");
+        Ok(degraded) => {
+            let ready = degraded.get("/readyz");
+            assert_eq!(ready.status, 503, "degraded without the signer");
+            record(&mut seen, &ready);
+            degraded.stop();
+        }
+        Err(err) => panic!("a restored store starts degraded without the signer: {err:?}"),
     }
 
     let logs = captured();

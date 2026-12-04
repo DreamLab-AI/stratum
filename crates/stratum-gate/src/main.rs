@@ -10,7 +10,8 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use stratum_gate::{
-    GateOptions, DEFAULT_BODY_BUDGET_BYTES, DEFAULT_LISTEN, DEFAULT_PROXY_BODY_BUDGET_BYTES,
+    GateOptions, ProxyListen, DEFAULT_BODY_BUDGET_BYTES, DEFAULT_LISTEN,
+    DEFAULT_PROXY_BODY_BUDGET_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -20,10 +21,15 @@ struct Cli {
     /// --bind-private-network is given.
     #[arg(long, default_value_t = DEFAULT_LISTEN)]
     listen: SocketAddr,
-    /// Optional second listen address on `proxy-gate` for application keys
-    /// only (must be loopback unless --bind-private-network is given).
-    #[arg(long)]
-    proxy_listen: Option<SocketAddr>,
+    /// Optional second listener on `proxy-gate`, for application keys only:
+    /// IP:PORT, [IPv6]:PORT, or HOST:PORT with a host name resolved once at
+    /// start. A host name binds every address it resolves to (all sharing
+    /// the listener's 16 connections and body budget) and is refused if it
+    /// resolves to none; in Compose, give the gate a network alias on
+    /// `proxy-gate` alone and pass that alias. Every address must be
+    /// loopback unless --bind-private-network is given.
+    #[arg(long, value_name = "ADDR_OR_HOST:PORT")]
+    proxy_listen: Option<ProxyListen>,
     /// Allow --listen (and --proxy-listen) to be a non-loopback address such
     /// as 0.0.0.0:7461.
     ///
@@ -45,7 +51,9 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_BODY_BUDGET_BYTES)]
     body_budget_bytes: u64,
     /// The most bytes of pod request bodies held in memory at once on the
-    /// proxy listener (counted toward --body-budget-bytes).
+    /// proxy listener (counted toward --body-budget-bytes). May only lower
+    /// the default, which is the ceiling: a higher figure is refused at
+    /// start.
     #[arg(long, default_value_t = DEFAULT_PROXY_BODY_BUDGET_BYTES)]
     proxy_body_budget_bytes: u64,
 }
@@ -66,7 +74,7 @@ fn run(cli: Cli) -> Result<()> {
         .with_body_budget_bytes(cli.body_budget_bytes)
         .with_proxy_body_budget_bytes(cli.proxy_body_budget_bytes);
     if let Some(proxy_listen) = cli.proxy_listen {
-        options = options.with_proxy_listen(proxy_listen);
+        options = options.with_proxy_listen_at(proxy_listen);
     }
     if cli.bind_private_network {
         options = options.with_bind_private_network();

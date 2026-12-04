@@ -235,3 +235,141 @@ fn e3b_3_nothing_to_move_anywhere_is_an_error() {
         "no keystore"
     );
 }
+
+/// S17: key material copied under another name is listed (the controller
+/// refuses to start on it) and refuses `keymove`, which changes nothing;
+/// the controller's own files, a symlink and a directory are not listed.
+#[test]
+fn e3b_3_key_material_under_other_names_is_listed_and_refuses_keymove() {
+    let (f, node, bytes) = fixture();
+    plant(&f.state.join("node-key.old"), &bytes);
+    let record_name = "ab".repeat(32);
+    plant(
+        &f.state.join(&record_name),
+        b"stratum-keystore v1 secp256k1-bip340\n00\n",
+    );
+    plant(&f.state.join("stratum.db"), b"SQLite format 3\0");
+    plant(&f.state.join("config.toml"), b"stratum-keystore = 1\n");
+    plant(&f.state.join("empty"), b"");
+    fs::create_dir(f.state.join("sub")).expect("subdirectory");
+    plant(&f.state.join("sub").join("node-key"), &bytes);
+    let outside = f.state.parent().expect("parent").join("outside");
+    plant(&outside, &bytes);
+    std::os::unix::fs::symlink(&outside, f.state.join("link")).expect("symlink");
+
+    let mut want = vec![
+        KEYSTORE_FILE_NAME.to_owned(),
+        "node-key.old".to_owned(),
+        record_name.clone(),
+    ];
+    want.sort();
+    assert_eq!(legacy_key_material(&f.state).expect("list"), want, "listed");
+
+    let state_before = snapshot_files(&f.state);
+    match keymove(&f.state, &f.keys) {
+        Err(KeymoveError::OtherKeyMaterial { names }) => {
+            let mut expected = vec!["node-key.old".to_owned(), record_name.clone()];
+            expected.sort();
+            assert_eq!(names, expected, "the copies are named");
+        }
+        other => panic!("refused: {other:?}"),
+    }
+    assert_eq!(snapshot_files(&f.state), state_before, "state unchanged");
+    assert!(snapshot(&f.keys).is_empty(), "keys untouched");
+
+    fs::remove_file(f.state.join("node-key.old")).expect("remove copy");
+    fs::remove_file(f.state.join(&record_name)).expect("remove copy");
+    let report = keymove(&f.state, &f.keys).expect("keymove");
+    assert_eq!(report.outcome, KeymoveOutcome::Moved { node }, "moved");
+    assert!(
+        legacy_key_material(&f.state).expect("list").is_empty(),
+        "nothing left"
+    );
+}
+
+/// The regular files at the top of a directory, by name.
+fn snapshot_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fs::read_dir(dir)
+        .expect("read")
+        .filter_map(|entry| {
+            let entry = entry.expect("entry");
+            let meta = fs::symlink_metadata(entry.path()).expect("meta");
+            meta.is_file().then(|| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).expect("read file"),
+                )
+            })
+        })
+        .collect()
+}
+
+/// S18: the bytes compared are the source file's, not a re-encoding of the
+/// key: a source written `v01` and a canonical copy are different files.
+#[test]
+fn e3b_3_the_source_files_own_bytes_are_compared() {
+    let (f, node, bytes) = fixture();
+    let canonical = String::from_utf8(bytes.clone()).expect("text");
+    let leading_zero = canonical.replacen(" v1 ", " v01 ", 1);
+    assert_ne!(leading_zero, canonical, "the fixture is the v1 header");
+    plant(&f.state.join(KEYSTORE_FILE_NAME), leading_zero.as_bytes());
+    plant(&f.keys.join(node.to_hex()), &bytes);
+    assert!(
+        matches!(keymove(&f.state, &f.keys), Err(KeymoveError::Conflict)),
+        "different bytes are a conflict"
+    );
+    assert_eq!(
+        fs::read(f.state.join(KEYSTORE_FILE_NAME)).expect("source kept"),
+        leading_zero.as_bytes(),
+        "source kept"
+    );
+    assert_eq!(
+        fs::read(f.keys.join(node.to_hex())).expect("copy kept"),
+        bytes,
+        "copy kept"
+    );
+
+    // Alone, the same source is moved as it is, byte for byte.
+    fs::remove_file(f.keys.join(node.to_hex())).expect("remove copy");
+    let report = keymove(&f.state, &f.keys).expect("keymove");
+    assert_eq!(report.outcome, KeymoveOutcome::Moved { node }, "moved");
+    assert_eq!(
+        fs::read(f.keys.join(node.to_hex())).expect("moved"),
+        leading_zero.as_bytes(),
+        "the source's own bytes"
+    );
+    assert_eq!(
+        Custody::open(&f.keys)
+            .expect("the signer opens it")
+            .node_did(),
+        node,
+        "the same node key"
+    );
+}
+
+/// S19: a temporary secret whose name is not UTF-8 is removed by its raw
+/// name, not looked up under a lossy one.
+#[test]
+fn e3b_3_a_temporary_with_a_non_utf8_name_is_removed() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let (f, _node, _) = fixture();
+    let name = OsStr::from_bytes(b".node-key.tmp-\xff\xfe");
+    plant(
+        &f.state.join(name),
+        b"stratum-keystore v1 secp256k1-bip340\n",
+    );
+    assert_eq!(
+        legacy_key_material(&f.state).expect("list").len(),
+        2,
+        "listed"
+    );
+    let report = keymove(&f.state, &f.keys).expect("keymove");
+    assert_eq!(report.temporaries_removed, 1, "counted once, as removed");
+    assert!(!f.state.join(name).exists(), "the raw name is gone");
+    assert!(
+        legacy_key_material(&f.state).expect("list").is_empty(),
+        "state clean"
+    );
+}

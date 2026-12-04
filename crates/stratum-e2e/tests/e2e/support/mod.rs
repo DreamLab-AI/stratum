@@ -9,6 +9,7 @@ pub(crate) mod offline;
 pub(crate) mod process;
 pub(crate) mod proxy;
 pub(crate) mod stack;
+pub(crate) mod step3a_gate;
 pub(crate) mod upload;
 
 use std::collections::BTreeMap;

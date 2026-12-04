@@ -371,9 +371,19 @@ pub struct BackupManifest {
     pub audit_checkpoint: String,
     /// The other files with their hashes and sizes.
     pub files: Vec<ManifestFile>,
-    /// In format 2 only: the pod archive's counts.
+    /// With a pod archive only (format 2, and format 3 on a node with
+    /// pods): the pod archive's counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_archive: Option<PodArchiveFacts>,
+    /// The public values of the recipients the keystore export in the
+    /// backup is encrypted to, as [`ExportResponse::recipients`] names them
+    /// (contract: "the answer names the recipients' public values so the
+    /// backup manifest records them"). Empty, and then not serialised, in
+    /// manifests written before Step 3b, so their signed content is
+    /// unchanged. Covered by the manifest's signature like every other
+    /// field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keystore_recipients: Vec<String>,
 }
 
 /// The content schema of purpose `archive_manifest`: the member archive
@@ -513,8 +523,11 @@ pub struct ExportResponse {
 }
 
 /// `POST /v1/nip98` on the application socket.
+///
+/// `payload_sha256` is absent or a string: an explicit `null` is refused
+/// when the body is read, never taken as absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, try_from = "Nip98Wire")]
 pub struct Nip98Request {
     /// The application key to sign as.
     #[serde(with = "hex_pk")]
@@ -529,6 +542,65 @@ pub struct Nip98Request {
     /// has a body (always for `PUT`, never otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_sha256: Option<String>,
+}
+
+/// `POST /v1/nip98` as read, keeping an explicit `null` apart from an
+/// absent member.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Nip98Wire {
+    #[serde(with = "hex_pk")]
+    pk: DidNostr,
+    lease: LeaseId,
+    method: String,
+    url: String,
+    #[serde(default, deserialize_with = "present")]
+    payload_sha256: PayloadMember,
+}
+
+/// The `payload_sha256` member as read.
+#[derive(Default)]
+enum PayloadMember {
+    /// The member is not there.
+    #[default]
+    Absent,
+    /// The member is `null`.
+    Null,
+    /// The member is a string.
+    Hash(String),
+}
+
+/// Reads a member that is present: `null` or a string.
+fn present<'de, D>(deserializer: D) -> Result<PayloadMember, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?
+        .map_or(PayloadMember::Null, PayloadMember::Hash))
+}
+
+/// `payload_sha256` was `null`: it must be absent or a hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("payload_sha256 is null; it must be absent or a hash")]
+pub(crate) struct NullPayload;
+
+impl TryFrom<Nip98Wire> for Nip98Request {
+    type Error = NullPayload;
+
+    fn try_from(wire: Nip98Wire) -> Result<Self, NullPayload> {
+        let payload_sha256 = match wire.payload_sha256 {
+            PayloadMember::Absent => None,
+            PayloadMember::Null => return Err(NullPayload),
+            PayloadMember::Hash(hash) => Some(hash),
+        };
+        Ok(Self {
+            pk: wire.pk,
+            lease: wire.lease,
+            method: wire.method,
+            url: wire.url,
+            payload_sha256,
+        })
+    }
 }
 
 /// The answer to `POST /v1/nip98`.
@@ -592,6 +664,28 @@ mod tests {
         assert!(
             serde_json::from_str::<ExportRequest>(r#"{"recipients":["age1pq1x"]}"#).is_err(),
             "a caller-chosen recipient is refused"
+        );
+    }
+
+    /// S16: `"payload_sha256": null` is not read as absent.
+    #[test]
+    fn nip98_payload_null_is_not_absent() {
+        let pk = "ab".repeat(32);
+        let lease = "01".repeat(16);
+        let base = format!(r#""pk":"{pk}","lease":"{lease}","method":"GET","url":"u""#);
+        let absent: Nip98Request =
+            serde_json::from_str(&format!("{{{base}}}")).expect("absent is valid");
+        assert_eq!(absent.payload_sha256, None, "absent");
+        let null = format!(r#"{{{base},"payload_sha256":null}}"#);
+        assert!(
+            serde_json::from_str::<Nip98Request>(&null).is_err(),
+            "null is refused"
+        );
+        let wire: Nip98Wire = serde_json::from_str(&null).expect("the wire shape reads null");
+        assert_eq!(Nip98Request::try_from(wire), Err(NullPayload), "kept apart");
+        assert!(
+            serde_json::from_str::<Nip98Request>(&format!(r#"{{{base},"x":1}}"#)).is_err(),
+            "unknown members are still refused"
         );
     }
 

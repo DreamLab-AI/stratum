@@ -24,7 +24,8 @@ use crate::custody::{Custody, KeyChange, Refusal};
 use crate::http::{self, ReadError, Request, READ_DEADLINE, WRITE_DEADLINE};
 use crate::wire::{
     codes, BootResponse, ChallengeRequest, CreateKeyRequest, ErrorBody, ErrorDetail, ExportRequest,
-    LeaseId, Nip98Request, Nip98Response, NodeSignRequest, OpenWindowRequest, RevisionRequest,
+    LeaseId, Nip98Request, Nip98Response, Nip98Wire, NodeSignRequest, OpenWindowRequest,
+    RevisionRequest,
 };
 
 /// The most connections each socket serves at once.
@@ -297,6 +298,20 @@ fn json<T: DeserializeOwned>(request: &Request) -> Result<T, Refusal> {
     serde_json::from_slice(&request.body).map_err(|_| bad_request())
 }
 
+/// Parses the body of `POST /v1/nip98`. An explicit `"payload_sha256":
+/// null` breaks the body rule (the member must be absent without a body),
+/// so it is 400 `payload_rule`; any other shape error is 400 `bad_request`.
+fn nip98_body(request: &Request) -> Result<Nip98Request, Refusal> {
+    let wire = json::<Nip98Wire>(request)?;
+    Nip98Request::try_from(wire).map_err(|_| {
+        Refusal::new(
+            400,
+            codes::PAYLOAD_RULE,
+            "payload_sha256 must be absent, not null, when there is no body",
+        )
+    })
+}
+
 /// Parses a public-key path segment.
 fn pk_segment(segment: &str) -> Option<DidNostr> {
     (segment.len() == 64)
@@ -319,7 +334,8 @@ fn answer<T: Serialize>(result: Result<T, Refusal>) -> (u16, Vec<u8>) {
 }
 
 /// Routes one request. A method and path not listed for this socket is
-/// 404; a body on `GET` or `DELETE` is 400.
+/// 404, whatever the request carries; a body on one of this socket's `GET`
+/// or `DELETE` routes is 400.
 fn route(socket: Socket, request: &Request, custody: &Custody) -> (u16, Vec<u8>) {
     let method = request.method.as_str();
     let segments: Vec<&str> = request
@@ -328,13 +344,12 @@ fn route(socket: Socket, request: &Request, custody: &Custody) -> (u16, Vec<u8>)
         .unwrap_or_default()
         .split('/')
         .collect();
-    let bodyless = matches!(method, "GET" | "DELETE");
-    if bodyless && !request.body.is_empty() {
-        return refusal(&bad_request());
-    }
+    // Checked only once a bodyless route of this socket has matched, so an
+    // unknown or other-socket route is 404 with or without a body.
+    let has_body = !request.body.is_empty();
     match socket {
         Socket::App => match (method, segments.as_slice()) {
-            ("POST", ["v1", "nip98"]) => answer(json::<Nip98Request>(request).and_then(|body| {
+            ("POST", ["v1", "nip98"]) => answer(nip98_body(request).and_then(|body| {
                 custody
                     .sign_nip98(&body)
                     .map(|authorization| Nip98Response { authorization })
@@ -345,6 +360,7 @@ fn route(socket: Socket, request: &Request, custody: &Custody) -> (u16, Vec<u8>)
             ("POST", ["v1", "keys"]) => {
                 answer(json::<CreateKeyRequest>(request).and_then(|body| custody.create_key(&body)))
             }
+            ("GET", ["v1", "keys"]) if has_body => refusal(&bad_request()),
             ("GET", ["v1", "keys"]) => ok(&custody.list_keys()),
             ("POST", ["v1", "keys", pk, action]) => {
                 let change = match *action {
@@ -375,6 +391,9 @@ fn route(socket: Socket, request: &Request, custody: &Custody) -> (u16, Vec<u8>)
                 let (Some(pk), Ok(lease)) = (pk_segment(pk), lease.parse::<LeaseId>()) else {
                     return not_found();
                 };
+                if has_body {
+                    return refusal(&bad_request());
+                }
                 answer(
                     custody
                         .close_window(&pk, lease)

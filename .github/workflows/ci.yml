@@ -12,7 +12,11 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
+      # Full history: one end-to-end test builds the Step 3a gate from its
+      # pinned commit to prove the upgrade order.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy

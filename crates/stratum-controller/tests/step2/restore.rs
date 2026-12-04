@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use stratum_controller::{
     restore_with_pods, verify_restore_with_pods, Manifest, ManifestFile, PodArchiveError,
-    PodArchiveFacts, RestoreError, VerifyRestoreError, BACKUP_FORMAT_VERSION, BACKUP_POD_ARCHIVE,
+    PodArchiveFacts, RestoreError, VerifyRestoreError, BACKUP_POD_ARCHIVE,
 };
 use stratum_node_core::{DidNostr, NostrSecretKey, Sha256Digest, UnixTime, UnsignedEvent};
 use stratum_signer::{ArchiveWriter, PqIdentity};
@@ -302,8 +302,8 @@ fn forge(fx: &Fixture, name: &str, archive: Option<(&[u8], PodArchiveFacts)>) ->
         content.pod_archive = Some(facts);
     } else {
         std::fs::remove_file(copy.join(BACKUP_POD_ARCHIVE)).expect("remove archive");
+        // Format 3 covers a backup with or without a pod archive.
         content.pod_archive = None;
-        content.format_version = BACKUP_FORMAT_VERSION;
     }
     let key_text =
         std::fs::read_to_string(fx.volume.keys.join(fx.node_did.to_hex())).expect("node key file");

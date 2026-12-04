@@ -65,10 +65,12 @@ where
 {
     let mut buf: Vec<u8> = Vec::with_capacity(MAX_REQUEST_BYTES + 1);
     let mut chunk = [0u8; 4096];
+    // The head's length, the request, and the whole request's length
+    // (head and body, checked not to overflow and to fit the bound).
     let mut parsed: Option<(usize, Request, usize)> = None;
     loop {
-        if let Some((head_len, _, body_len)) = &parsed {
-            if buf.len() >= head_len + body_len {
+        if let Some((_, _, total)) = &parsed {
+            if buf.len() >= *total {
                 break;
             }
         }
@@ -97,17 +99,18 @@ where
         if parsed.is_none() {
             if let Some(end) = head_end(&buf) {
                 let (request, body_len) = parse_head(&buf[..end])?;
-                if end + body_len > MAX_REQUEST_BYTES {
-                    return Err(ReadError::TooLarge);
-                }
-                parsed = Some((end, request, body_len));
+                let total = end
+                    .checked_add(body_len)
+                    .filter(|total| *total <= MAX_REQUEST_BYTES)
+                    .ok_or(ReadError::TooLarge)?;
+                parsed = Some((end, request, total));
             } else if buf.contains(&b'\n') && bare_line_feed(&buf) {
                 return Err(ReadError::Grammar);
             }
         }
     }
-    let (head_len, mut request, body_len) = parsed.ok_or(ReadError::Grammar)?;
-    if buf.len() != head_len + body_len {
+    let (head_len, mut request, total) = parsed.ok_or(ReadError::Grammar)?;
+    if buf.len() != total {
         return Err(ReadError::Grammar);
     }
     request.body = buf[head_len..].to_vec();
@@ -294,7 +297,10 @@ where
                     }
                 }
                 let length = length.ok_or_else(|| protocol("answer has no content length"))?;
-                if end + length > MAX_RESPONSE_BYTES {
+                if end
+                    .checked_add(length)
+                    .is_none_or(|total| total > MAX_RESPONSE_BYTES)
+                {
                     return Err(protocol("signer answer too large"));
                 }
                 framing = Some((end, status, length));
@@ -353,6 +359,42 @@ mod tests {
             step: 7,
         };
         read_request(&mut script, Instant::now() + Duration::from_secs(5))
+    }
+
+    /// S15: a `Content-Length` near `usize::MAX` is the oversize refusal,
+    /// never an overflow.
+    #[test]
+    fn a_huge_content_length_is_too_large_not_an_overflow() {
+        for length in [
+            u64::MAX,
+            u64::MAX - 10,
+            u64::try_from(MAX_REQUEST_BYTES).expect("fits") + 1,
+        ] {
+            let head = format!("POST /v1/keys HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{{}}");
+            assert_eq!(
+                read(head.as_bytes()).err(),
+                Some(ReadError::TooLarge),
+                "Content-Length {length}"
+            );
+        }
+    }
+
+    /// S15, the client side: a signer answering a `Content-Length` near
+    /// `usize::MAX` is refused as too large.
+    #[test]
+    fn a_huge_answer_length_is_refused_not_an_overflow() {
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{{}}",
+            u64::MAX
+        );
+        let mut script = Script {
+            data: answer.into_bytes(),
+            at: 0,
+            step: 7,
+        };
+        let refused = read_response(&mut script, Instant::now() + Duration::from_secs(5))
+            .expect_err("refused");
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData, "{refused}");
     }
 
     #[test]

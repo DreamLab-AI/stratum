@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use stratum_controller::{Manifest, BACKUP_FORMAT_VERSION_PODS, BACKUP_POD_ARCHIVE};
+use stratum_controller::{Manifest, BACKUP_FORMAT_VERSION_SEALED, BACKUP_POD_ARCHIVE};
 use stratum_node_core::SignedEvent;
 use stratum_signer::{ArchiveReader, PqIdentity};
 
 use crate::common::{
     active, admin, bind, invitation, listing, op, poll, pq_identity, provisioned, redeem_req,
-    stranger, tenant_a, tenant_b, wait_for_state, GateMode, GateSim, Node, PodStandIn, Poll, Start,
-    Volume,
+    stranger, tenant_a, tenant_b, unseal_into, wait_for_state, GateMode, GateSim, Node, PodStandIn,
+    Poll, Start, Volume,
 };
 use crate::readiness::contains;
 
@@ -163,15 +163,28 @@ fn e2_22_backup_with_pods() {
             "manifest.json",
             "node-key.age",
             BACKUP_POD_ARCHIVE,
-            "stratum.db",
-            "stratum.toml"
+            "stratum.db.age",
+            "stratum.toml.age"
         ],
         "files"
     );
     let manifest = manifest(&dir);
     assert_eq!(
-        manifest.format_version, BACKUP_FORMAT_VERSION_PODS,
-        "format 2"
+        manifest.format_version, BACKUP_FORMAT_VERSION_SEALED,
+        "format 3"
+    );
+    assert!(manifest.pod_archive.is_some(), "format 3 with pods");
+    // Review S07: the signed manifest records the signer's export
+    // recipients, as the export answer named them.
+    let signer_recipients: Vec<String> = stratum_signer::recipients(&volume.keys)
+        .expect("signer recipients")
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(!signer_recipients.is_empty(), "the signer has recipients");
+    assert_eq!(
+        manifest.keystore_recipients, signer_recipients,
+        "the manifest names the keystore's recipients"
     );
     let entry = manifest
         .files
@@ -258,7 +271,10 @@ fn e2_22_provisioning_in_flight_finishes_first() {
     let created = run_backup(&node);
     assert_eq!(created.status, 200, "backup: {}", created.text());
     let dir = only_backup(&volume);
-    let snapshot = stratum_store::Store::open_read_only(dir.join("stratum.db")).expect("snapshot");
+    let work = tempfile::tempdir().expect("work");
+    let plain = work.path().join("stratum.db");
+    unseal_into(&dir.join("stratum.db.age"), &identity, &plain);
+    let snapshot = stratum_store::Store::open_read_only(&plain).expect("snapshot");
     let member = snapshot
         .member(tenant_a().public())
         .expect("read")

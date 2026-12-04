@@ -91,6 +91,8 @@ impl Fixture {
             keys_dir.as_os_str(),
             "--identity-file".as_ref(),
             identity.as_os_str(),
+            "--signer-identity-file".as_ref(),
+            identity.as_os_str(),
             "--expect-node-did".as_ref(),
             std::ffi::OsStr::new(did),
         ]);
@@ -286,8 +288,8 @@ fn e1_16_rejects_symlink() {
     let f = fixture();
     let from = f.copy("symlink");
     let target = f.work.path().join("real-config.toml");
-    std::fs::rename(from.join("stratum.toml"), &target).expect("move");
-    std::os::unix::fs::symlink(&target, from.join("stratum.toml")).expect("symlink");
+    std::fs::rename(from.join("stratum.toml.age"), &target).expect("move");
+    std::os::unix::fs::symlink(&target, from.join("stratum.toml.age")).expect("symlink");
     f.refused(
         &from,
         &f.identity_file,
@@ -301,8 +303,8 @@ fn e1_16_rejects_symlink() {
 fn e1_16_rejects_non_regular_file() {
     let f = fixture();
     let from = f.copy("dir-entry");
-    std::fs::remove_file(from.join("stratum.toml")).expect("remove");
-    std::fs::create_dir(from.join("stratum.toml")).expect("dir");
+    std::fs::remove_file(from.join("stratum.toml.age")).expect("remove");
+    std::fs::create_dir(from.join("stratum.toml.age")).expect("dir");
     f.refused(
         &from,
         &f.identity_file,
@@ -330,7 +332,7 @@ fn e1_16_rejects_missing_file() {
 fn e1_16_rejects_hash_mismatch() {
     let f = fixture();
     let from = f.copy("hash");
-    let path = from.join("stratum.toml");
+    let path = from.join("stratum.toml.age");
     let mut bytes = std::fs::read(&path).expect("read");
     let last = bytes.len() - 2;
     bytes[last] ^= 0x01;
@@ -339,7 +341,7 @@ fn e1_16_rejects_hash_mismatch() {
         &from,
         &f.identity_file,
         &f.node.to_string(),
-        "hash of stratum.toml",
+        "hash of stratum.toml.age",
     );
 }
 
@@ -442,6 +444,72 @@ fn e1_16_rejects_wrong_identity() {
         &f.node.to_string(),
         "keystore could not be decrypted",
     );
+}
+
+/// Review S43 and D1: the store snapshot and configuration of a format 3
+/// backup decrypt only with the backup identity; the right signer identity
+/// with a wrong backup identity is refused, and the destination untouched.
+#[test]
+fn s43_wrong_backup_identity_is_refused() {
+    let f = fixture();
+    let (identity, _) = pq_identity();
+    let wrong = f.work.path().join("wrong-backup-identity.txt");
+    write_0600(&wrong, &identity);
+    let dest = f.work.path().join("s43-dest");
+    let keys = f.work.path().join("s43-keys");
+    let output = stratumd([
+        "restore".as_ref(),
+        "--from".as_ref(),
+        f.backup.as_os_str(),
+        "--state-dir".as_ref(),
+        dest.as_os_str(),
+        "--keys-dir".as_ref(),
+        keys.as_os_str(),
+        "--identity-file".as_ref(),
+        wrong.as_os_str(),
+        "--signer-identity-file".as_ref(),
+        f.identity_file.as_os_str(),
+        "--expect-node-did".as_ref(),
+        std::ffi::OsStr::new(&f.node.to_string()),
+    ]);
+    let text = output_text(&output);
+    assert!(!output.status.success(), "refused: {text}");
+    assert!(
+        text.contains("stratum.db.age could not be decrypted"),
+        "reason in: {text}"
+    );
+    assert!(!dest.exists(), "destination untouched");
+    assert!(!keys.exists(), "keys destination untouched");
+}
+
+/// Review D1: `stratumd restore` refuses to start without the signer's
+/// identity file; nothing is written.
+#[test]
+fn d1_restore_requires_both_identities() {
+    let f = fixture();
+    let dest = f.work.path().join("d1-dest");
+    let keys = f.work.path().join("d1-keys");
+    let output = stratumd([
+        "restore".as_ref(),
+        "--from".as_ref(),
+        f.backup.as_os_str(),
+        "--state-dir".as_ref(),
+        dest.as_os_str(),
+        "--keys-dir".as_ref(),
+        keys.as_os_str(),
+        "--identity-file".as_ref(),
+        f.identity_file.as_os_str(),
+        "--expect-node-did".as_ref(),
+        std::ffi::OsStr::new(&f.node.to_string()),
+    ]);
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(2), "usage error: {text}");
+    assert!(
+        text.contains("--signer-identity-file"),
+        "names the flag: {text}"
+    );
+    assert!(!dest.exists(), "destination untouched");
+    assert!(!keys.exists(), "keys destination untouched");
 }
 
 /// E1.16: an identity file readable by others is refused.

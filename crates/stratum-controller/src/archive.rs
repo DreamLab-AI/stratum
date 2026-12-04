@@ -488,7 +488,7 @@ mod tests {
             stratum_signer::server::bind_socket(&app_sock).expect("app sock"),
         )
         .expect("signer server");
-        let signer = SignerBridge::new(admin_sock, node_did, boot);
+        let signer = SignerBridge::new(admin_sock, node_did, Some(boot));
         let identity = age::pq::Identity::generate();
         let recipient: PqRecipient = identity.to_public().to_string().parse().expect("recipient");
         let member = NostrSecretKey::from_hex(&"11".repeat(32))

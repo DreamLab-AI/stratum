@@ -5,14 +5,15 @@
 mod common;
 
 use std::io::{Read as _, Write as _};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{code_of, event_of, lease, owner, pod_url, send, Harness, ORIGIN, T0};
+use common::{code_of, event_of, lease, owner, pod_url, raw, send, Harness, ORIGIN, T0};
 use stratum_node_core::{
-    verify_request, DidNostr, ExpectedRequest, RequestPolicy, Revision, Sha256Digest, UnixTime,
-    HTTP_AUTH_KIND,
+    verify_request, DidNostr, ExpectedRequest, RequestPolicy, Revision, Sha256Digest, SignedEvent,
+    UnixTime, HTTP_AUTH_KIND,
 };
 use stratum_signer::client::{decode_ciphertext, ClientError};
 use stratum_signer::wire::{
@@ -100,12 +101,52 @@ fn app_route(pk: &DidNostr, owner: &DidNostr) -> (&'static str, String, Option<S
     )
 }
 
+/// What a route answers on its own socket in the inventory's sequence: a
+/// status and, for a refusal, its code; for a success, a member the
+/// answer must carry.
+fn own_socket_answers() -> [(u16, &'static str); 10] {
+    [
+        (200, "pk"),                   // POST /v1/keys: a new key
+        (200, "keys"),                 // GET /v1/keys
+        (200, "state"),                // enable at 50
+        (200, "state"),                // disable at 51
+        (409, codes::STALE_REVISION),  // destroy at 1, below 51
+        (409, codes::KEY_NOT_ENABLED), // window on the disabled key
+        (200, "boot"),                 // close a window
+        (200, "sig"),                  // node signature
+        (200, "sig"),                  // challenge
+        (409, codes::NO_RECIPIENTS),   // export with none configured
+    ]
+}
+
+/// Asserts an answer is exactly `want`: the status, and the error code of a
+/// refusal or a member of a success.
+fn assert_answer(status: u16, answer: &str, want: (u16, &str), what: &str) {
+    let body: serde_json::Value = serde_json::from_str(answer).expect("json answer");
+    if want.0 == 200 {
+        assert!(
+            status == 200 && body.get("error").is_none() && body.get(want.1).is_some(),
+            "{what}: a success carrying {:?}: {status} {answer}",
+            want.1
+        );
+    } else {
+        assert_eq!(
+            (status, body["error"]["code"].as_str().unwrap_or_default()),
+            want,
+            "{what}: {answer}"
+        );
+    }
+}
+
 #[test]
 fn e3b_1_route_inventory_each_route_is_404_on_the_other_socket() {
     let harness = Harness::start();
     let alice = owner(1);
     let pk = harness.enabled_key("inst-a", &alice);
-    for (method, target, body) in admin_routes(&pk) {
+    let routes = admin_routes(&pk);
+    let wants = own_socket_answers();
+    assert_eq!(routes.len(), wants.len(), "one expected answer per route");
+    for ((method, target, body), want) in routes.into_iter().zip(wants) {
         let (status, answer) = send(&harness.app_path, method, &target, body.as_deref());
         assert_eq!(
             (status, code_of(&answer)),
@@ -113,9 +154,11 @@ fn e3b_1_route_inventory_each_route_is_404_on_the_other_socket() {
             "admin route {method} {target} on the app socket"
         );
         let (status, answer) = send(&harness.admin_path, method, &target, body.as_deref());
-        assert!(
-            status != 404 || code_of(&answer) != codes::NOT_FOUND,
-            "admin route {method} {target} is served on the admin socket: {status} {answer}"
+        assert_answer(
+            status,
+            &answer,
+            want,
+            &format!("{method} {target} on the admin socket"),
         );
     }
     let (method, target, body) = app_route(&pk, &alice);
@@ -125,12 +168,25 @@ fn e3b_1_route_inventory_each_route_is_404_on_the_other_socket() {
         (404, codes::NOT_FOUND.to_owned()),
         "app route on the admin socket"
     );
+    // The key was disabled at 51 above, so its own socket refuses it for
+    // that reason, and signs nothing.
     let (status, answer) = send(&harness.app_path, method, &target, body.as_deref());
-    assert_ne!(
-        code_of(&answer),
-        codes::NOT_FOUND,
-        "app route is served on the app socket: {status} {answer}"
+    assert_answer(
+        status,
+        &answer,
+        (403, codes::KEY_DISABLED),
+        "app route on the app socket",
     );
+    assert_eq!(harness.custody.nip98_signatures(), 0, "nothing signed");
+    // Enabled again with a window, the same route signs.
+    harness.admin.enable(&pk, 52).expect("enable");
+    harness
+        .admin
+        .open_window(&pk, lease(1), T0 + 60)
+        .expect("window");
+    let (status, answer) = send(&harness.app_path, method, &target, body.as_deref());
+    assert_answer(status, &answer, (200, "authorization"), "app route signs");
+    assert_eq!(harness.custody.nip98_signatures(), 1, "one signature");
 }
 
 #[test]
@@ -175,6 +231,40 @@ fn e3b_1_unknown_routes_are_404_on_both_sockets() {
                 (404, codes::NOT_FOUND.to_owned()),
                 "{method} {target} on {}",
                 socket.display()
+            );
+        }
+    }
+}
+
+/// S14: a body on a `GET` or `DELETE` is judged only on a route of the
+/// socket it arrived on; on the other socket, or on no route, it is 404.
+#[test]
+fn e3b_1_a_body_on_a_route_of_the_other_socket_is_404_not_400() {
+    let harness = Harness::start();
+    let pk = harness.enabled_key("inst-a", &owner(1)).to_hex();
+    let lease = lease(9).to_hex();
+    let window = format!("/v1/keys/{pk}/window/{lease}");
+    for (method, target) in [("GET", "/v1/keys"), ("DELETE", window.as_str())] {
+        let (status, answer) = send(&harness.app_path, method, target, Some("x"));
+        assert_eq!(
+            (status, code_of(&answer)),
+            (404, codes::NOT_FOUND.to_owned()),
+            "{method} {target} with a body on the app socket"
+        );
+        let (status, answer) = send(&harness.admin_path, method, target, Some("x"));
+        assert_eq!(
+            (status, code_of(&answer)),
+            (400, codes::BAD_REQUEST.to_owned()),
+            "{method} {target} with a body on its own socket"
+        );
+    }
+    for (method, target) in [("GET", "/v1/health"), ("DELETE", "/v1/keys")] {
+        for socket in [&harness.admin_path, &harness.app_path] {
+            let (status, answer) = send(socket, method, target, Some("x"));
+            assert_eq!(
+                (status, code_of(&answer)),
+                (404, codes::NOT_FOUND.to_owned()),
+                "{method} {target} with a body, no such route"
             );
         }
     }
@@ -423,6 +513,17 @@ fn e3b_1_refusal_table_each_refused_and_nothing_signed() {
         harness.app.sign(&pk, lease(1), "GET", &good, None).is_ok(),
         "control is signed"
     );
+    // Counted at the signing step: every refusal below must leave it here,
+    // so a signer that signed and then refused would be caught.
+    let signed = harness.custody.nip98_signatures();
+    assert_eq!(signed, 1, "the control is the one signature");
+    let nothing_signed = |what: &str| {
+        assert_eq!(
+            harness.custody.nip98_signatures(),
+            signed,
+            "{what}: nothing was signed"
+        );
+    };
     let node = harness.custody.node_did();
     let cases = refusal_cases(pk, disabled, node, &alice, &bob);
     for case in &cases {
@@ -431,6 +532,7 @@ fn e3b_1_refusal_table_each_refused_and_nothing_signed() {
             .app
             .sign(&case.pk, lease(case.lease), case.method, &case.url, payload);
         assert_eq!(refused_code(result), case.want, "{}", case.name);
+        nothing_signed(case.name);
     }
 
     // A malformed payload hash cannot be built through the typed client.
@@ -446,6 +548,23 @@ fn e3b_1_refusal_table_each_refused_and_nothing_signed() {
             (400, codes::PAYLOAD_RULE.to_owned()),
             "malformed payload hash {bad}"
         );
+        nothing_signed("malformed payload hash");
+    }
+
+    // S16: an explicit null is not an absent member, on any method.
+    for method in ["GET", "HEAD", "DELETE", "PUT"] {
+        let body = format!(
+            r#"{{"pk":"{}","lease":"{}","method":"{method}","url":"{good}","payload_sha256":null}}"#,
+            pk.to_hex(),
+            lease(1).to_hex()
+        );
+        let (status, answer) = send(&harness.app_path, "POST", "/v1/nip98", Some(&body));
+        assert_eq!(
+            (status, code_of(&answer)),
+            (400, codes::PAYLOAD_RULE.to_owned()),
+            "payload_sha256 null on {method}"
+        );
+        nothing_signed("payload_sha256 null");
     }
 
     // The window ends: refused from the second it ends.
@@ -455,6 +574,7 @@ fn e3b_1_refusal_table_each_refused_and_nothing_signed() {
         codes::NO_WINDOW,
         "window ended"
     );
+    nothing_signed("window ended");
     // A disabled key is refused even with a window that was open.
     harness.admin.disable(&pk, 3).expect("disable");
     assert_eq!(
@@ -462,6 +582,7 @@ fn e3b_1_refusal_table_each_refused_and_nothing_signed() {
         codes::KEY_DISABLED,
         "disabled after its window opened"
     );
+    nothing_signed("disabled after its window opened");
 }
 
 #[test]
@@ -717,6 +838,7 @@ fn backup_manifest(node: DidNostr) -> BackupManifest {
             size: 5,
         }],
         pod_archive: None,
+        keystore_recipients: Vec::new(),
     }
 }
 
@@ -815,6 +937,57 @@ fn e3b_1a_purpose_separation_holds_for_the_three_node_purposes() {
     assert!(
         verify_restore_proof(&proof2, &node, &challenge).is_ok(),
         "challenge proof verifies"
+    );
+}
+
+/// Review S07: the backup manifest records the export recipients' public
+/// values, under the manifest's signature; a manifest without them signs
+/// the same content as before the field existed.
+#[test]
+fn s07_the_backup_manifest_signs_the_export_recipients() {
+    let harness = Harness::start();
+    let node = harness.custody.node_did();
+
+    let plain = harness
+        .admin
+        .sign_node(&NodeSignRequest::BackupManifest(backup_manifest(node)))
+        .expect("signed without recipients");
+    assert!(
+        !plain.content().contains("keystore_recipients"),
+        "an empty list is not serialised: {}",
+        plain.content()
+    );
+    assert!(
+        plain.content().ends_with(r#""size":5}]}"#),
+        "the content still ends with the file list: {}",
+        plain.content()
+    );
+
+    let mut manifest = backup_manifest(node);
+    manifest.format_version = 3;
+    manifest.keystore_recipients = vec!["age1pq1first".to_owned(), "age1pq1second".to_owned()];
+    let signed = harness
+        .admin
+        .sign_node(&NodeSignRequest::BackupManifest(manifest.clone()))
+        .expect("signed with recipients");
+    let content = verify_backup_manifest(&signed, &node).expect("verifies");
+    let read: BackupManifest = serde_json::from_str(content).expect("parses");
+    assert_eq!(read, manifest, "the recipients are in the signed content");
+    assert!(
+        content.ends_with(r#""keystore_recipients":["age1pq1first","age1pq1second"]}"#),
+        "the field follows the file list: {content}"
+    );
+
+    let wire = signed.to_json();
+    assert!(
+        SignedEvent::from_json(wire.as_bytes()).is_ok(),
+        "the untouched event parses"
+    );
+    let tampered = wire.replacen("age1pq1second", "age1pq1swapped", 1);
+    assert_ne!(tampered, wire, "the recipient was in the event");
+    assert!(
+        SignedEvent::from_json(tampered.as_bytes()).is_err(),
+        "a changed recipient breaks the signature"
     );
 }
 
@@ -1070,6 +1243,10 @@ fn e3b_2_disable_closes_every_window_and_a_disabled_key_opens_none() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one load scenario: the flood, its accounting and the timed administration"
+)]
 fn e3b_2a_administration_answers_within_1s_while_signing_is_saturated() {
     let harness = Harness::start();
     let alice = owner(1);
@@ -1086,25 +1263,39 @@ fn e3b_2a_administration_answers_within_1s_while_signing_is_saturated() {
     let stop = Arc::new(AtomicBool::new(false));
     let signed = Arc::new(AtomicUsize::new(0));
     let busy = Arc::new(AtomicUsize::new(0));
+    let unexpected = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    // Set before the flooded key's own disable: from then on `key_disabled`
+    // is the right answer.
+    let flooded_disabled = Arc::new(AtomicBool::new(false));
     let url = pod_url(&alice, "reports/x.json");
     let mut workers = Vec::new();
     for _ in 0..64 {
         let app = harness.app.clone();
-        let (stop, signed, busy, url) = (
+        let (stop, signed, busy, unexpected, flooded_disabled, url) = (
             Arc::clone(&stop),
             Arc::clone(&signed),
             Arc::clone(&busy),
+            Arc::clone(&unexpected),
+            Arc::clone(&flooded_disabled),
             url.clone(),
         );
         workers.push(std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match app.sign(&busy_key, lease(1), "GET", &url, None) {
-                    Ok(_) => signed.fetch_add(1, Ordering::Relaxed),
-                    Err(err) if err.code() == Some(codes::BUSY) => {
-                        busy.fetch_add(1, Ordering::Relaxed)
+                    Ok(_) => {
+                        signed.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(_) => 0,
-                };
+                    Err(err) if err.code() == Some(codes::BUSY) => {
+                        busy.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err)
+                        if err.code() == Some(codes::KEY_DISABLED)
+                            && flooded_disabled.load(Ordering::SeqCst) => {}
+                    Err(err) => unexpected
+                        .lock()
+                        .expect("unexpected list")
+                        .push(err.to_string()),
+                }
             }
         }));
     }
@@ -1138,6 +1329,7 @@ fn e3b_2a_administration_answers_within_1s_while_signing_is_saturated() {
     }
     // The flooded key itself: its disable waits only for the signature in
     // progress under its lock.
+    flooded_disabled.store(true, Ordering::SeqCst);
     let at = Instant::now();
     harness
         .admin
@@ -1149,6 +1341,12 @@ fn e3b_2a_administration_answers_within_1s_while_signing_is_saturated() {
         worker.join().expect("worker");
     }
     let (signed, busy) = (signed.load(Ordering::Relaxed), busy.load(Ordering::Relaxed));
+    let unexpected = unexpected.lock().expect("unexpected list");
+    assert!(
+        unexpected.is_empty(),
+        "every signing request was signed, refused busy, or refused key_disabled after its disable: {:?}",
+        &unexpected[..unexpected.len().min(5)]
+    );
     assert!(
         busy > 0,
         "the application socket was saturated (busy answers: {busy})"
@@ -1162,40 +1360,94 @@ fn e3b_2a_administration_answers_within_1s_while_signing_is_saturated() {
     }
 }
 
-#[test]
-fn e3b_2a_each_socket_has_its_own_connection_limit() {
-    let harness = Harness::start();
-    let held: Vec<_> = (0..stratum_signer::server::MAX_CONNECTIONS)
-        .map(|_| std::os::unix::net::UnixStream::connect(&harness.app_path).expect("connect"))
+/// Holds `MAX_CONNECTIONS` connections on `socket` and checks the limit:
+/// every held connection was accepted, one more is 503 `busy`, the other
+/// socket still answers at once, and releasing one frees its slot.
+///
+/// No sleep: a socket accepts in arrival order and refuses an excess
+/// connection in its accept thread, so once the probe (sent after every
+/// held connection) is answered, each held connection has been accepted or
+/// refused, and a refused one already has its 503 waiting.
+fn check_connection_limit(socket: &Path, other: &Path) {
+    use std::os::unix::net::UnixStream;
+    let probe = |path: &Path| send(path, "POST", "/v1/nip98", Some("{}"));
+    let held: Vec<UnixStream> = (0..stratum_signer::server::MAX_CONNECTIONS)
+        .map(|_| UnixStream::connect(socket).expect("connect"))
         .collect();
-    std::thread::sleep(Duration::from_millis(200));
-    let (status, answer) = send(&harness.app_path, "POST", "/v1/nip98", Some("{}"));
+    let (status, answer) = probe(socket);
     assert_eq!(
         (status, code_of(&answer)),
         (503, codes::BUSY.to_owned()),
-        "one beyond the limit"
+        "{}: one beyond the limit",
+        socket.display()
     );
+    for (at, stream) in held.iter().enumerate() {
+        stream.set_nonblocking(true).expect("nonblocking");
+        let mut byte = [0u8; 1];
+        let read = (&*stream).read(&mut byte);
+        assert!(
+            matches!(&read, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "{}: held connection {at} was accepted and is waiting, not refused: {read:?}",
+            socket.display()
+        );
+    }
     let at = Instant::now();
-    harness.admin.list_keys().expect("admin still answers");
-    assert!(at.elapsed() < Duration::from_secs(1), "admin unaffected");
-    drop(held);
+    let (status, _) = probe(other);
+    assert_ne!(
+        status,
+        503,
+        "{}: the other socket is not busy",
+        other.display()
+    );
+    assert!(
+        at.elapsed() < Duration::from_secs(1),
+        "the other socket answers at once"
+    );
+    let mut held = held;
+    drop(held.pop());
+    let at = Instant::now();
+    loop {
+        let (status, _) = probe(socket);
+        if status != 503 {
+            break;
+        }
+        assert!(
+            at.elapsed() < Duration::from_secs(2),
+            "{}: a released slot is reused",
+            socket.display()
+        );
+    }
 }
 
 #[test]
-fn e3b_2a_oversize_and_slow_requests_are_refused() {
+fn e3b_2a_each_socket_has_its_own_connection_limit() {
     let harness = Harness::start();
-    let big = "a".repeat(stratum_signer::MAX_REQUEST_BYTES);
-    let (status, answer) = send(&harness.admin_path, "POST", "/v1/keys", Some(&big));
-    assert_eq!(
-        (status, code_of(&answer)),
-        (413, codes::PAYLOAD_TOO_LARGE.to_owned()),
-        "16 KiB bound"
-    );
-    // A request trickled one byte a second never completes within 5 s.
-    let mut stream = std::os::unix::net::UnixStream::connect(&harness.app_path).expect("connect");
+    check_connection_limit(&harness.app_path, &harness.admin_path);
+    let harness = Harness::start();
+    check_connection_limit(&harness.admin_path, &harness.app_path);
+}
+
+/// Sends a request whose head and body together are exactly `total` bytes.
+fn sized(socket: &Path, total: usize) -> (u16, String) {
+    let head = |length: usize| {
+        format!("POST /v1/nip98 HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n")
+    };
+    // The head's length depends on the digits of the body's length.
+    let mut body_len = total - head(0).len();
+    while head(body_len).len() + body_len != total {
+        body_len -= 1;
+    }
+    let mut request = head(body_len).into_bytes();
+    request.resize(total, b'a');
+    raw(socket, &request)
+}
+
+/// A request trickled one byte every 400 ms: refused 408 near the 5 s
+/// deadline.
+fn trickle(socket: &Path) -> (String, Duration) {
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect");
     let at = Instant::now();
     let request = b"POST /v1/nip98 HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
-    let mut answer = Vec::new();
     for byte in request {
         if stream.write_all(&[*byte]).is_err() {
             break;
@@ -1205,17 +1457,50 @@ fn e3b_2a_oversize_and_slow_requests_are_refused() {
             break;
         }
     }
+    let mut answer = Vec::new();
     let _ = stream.read_to_end(&mut answer);
-    let text = String::from_utf8_lossy(&answer);
-    assert!(
-        text.starts_with("HTTP/1.1 408"),
-        "total read deadline: {text}"
-    );
-    assert!(
-        at.elapsed() < Duration::from_secs(8),
-        "refused near 5 s, took {:?}",
-        at.elapsed()
-    );
+    (String::from_utf8_lossy(&answer).into_owned(), at.elapsed())
+}
+
+#[test]
+fn e3b_2a_oversize_and_slow_requests_are_refused_on_each_socket() {
+    let harness = Harness::start();
+    let limit = stratum_signer::MAX_REQUEST_BYTES;
+    for socket in [&harness.admin_path, &harness.app_path] {
+        let (status, answer) = sized(socket, limit + 1);
+        assert_eq!(
+            (status, code_of(&answer)),
+            (413, codes::PAYLOAD_TOO_LARGE.to_owned()),
+            "{}: one byte over 16 KiB",
+            socket.display()
+        );
+        let (status, answer) = sized(socket, limit);
+        assert_ne!(
+            status,
+            413,
+            "{}: exactly 16 KiB is read: {answer}",
+            socket.display()
+        );
+    }
+    std::thread::scope(|scope| {
+        let slow: Vec<_> = [&harness.admin_path, &harness.app_path]
+            .into_iter()
+            .map(|socket| scope.spawn(move || (trickle(socket), socket)))
+            .collect();
+        for worker in slow {
+            let ((text, took), socket) = worker.join().expect("trickle");
+            assert!(
+                text.starts_with("HTTP/1.1 408"),
+                "{}: total read deadline: {text}",
+                socket.display()
+            );
+            assert!(
+                took >= Duration::from_millis(4500) && took < Duration::from_secs(8),
+                "{}: refused near 5 s, took {took:?}",
+                socket.display()
+            );
+        }
+    });
 }
 
 #[test]

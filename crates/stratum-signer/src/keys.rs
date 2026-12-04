@@ -28,6 +28,7 @@
 //! leaves the old record or the new one, never a mixture, plus at most a
 //! temporary file that the next start removes.
 
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -40,6 +41,7 @@ use zeroize::Zeroizing;
 
 use crate::backup::{PqRecipient, MAX_BACKUP_RECIPIENTS};
 use crate::keystore::{self, Created, KeyMaterial, KeystoreError, KeystoreFormatError, StateDir};
+use crate::testpoint;
 use crate::wire::KeyState;
 
 /// The name of the version marker inside the `keys` directory.
@@ -55,6 +57,12 @@ pub const RECIPIENTS_FILE: &str = "recipients";
 /// refused, and the export import bound is derived from it, so every export
 /// the signer makes can be imported again.
 pub const MAX_APP_KEYS: usize = 4096;
+
+/// The most directory entries a scan reads: every application key, the node
+/// key, the marker and the recipients file, and room for leftover
+/// temporaries and damaged entries. A directory holding more is refused
+/// before any record is read.
+pub(crate) const MAX_DIR_ENTRIES: usize = MAX_APP_KEYS + 64;
 
 /// The fixed start of the marker, before the version number.
 const MARKER_PREFIX: &str = "stratum-keystore-dir v";
@@ -325,11 +333,16 @@ impl KeysDir {
 
     /// Syncs the directory's entries.
     pub(crate) fn sync(&self) -> Result<(), KeysError> {
+        testpoint::point("keys:sync")
+            .map_err(|err| self.io("syncing the keys directory", "", err))?;
         self.dir.sync().map_err(KeysError::Directory)
     }
 
-    /// Lists the entry names, `.` and `..` excluded, sorted.
-    pub(crate) fn names(&self) -> Result<Vec<String>, KeysError> {
+    /// Lists the entries, `.` and `..` excluded, sorted by name, each with
+    /// its raw name (for operations) and a lossy UTF-8 form (for matching
+    /// and display). At most [`MAX_DIR_ENTRIES`]: a directory holding more
+    /// is refused as soon as the bound is passed.
+    pub(crate) fn names(&self) -> Result<Vec<Entry>, KeysError> {
         let fd = rfs::openat(
             self.dir.handle(),
             ".",
@@ -342,12 +355,18 @@ impl KeysDir {
         let mut names = Vec::new();
         while let Some(entry) = dir.read() {
             let entry = entry.map_err(|err| self.io("listing the keys directory", "", err))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name != "." && name != ".." {
-                names.push(name);
+            let raw = entry.file_name();
+            if raw == c"." || raw == c".." {
+                continue;
             }
+            if names.len() == MAX_DIR_ENTRIES {
+                return Err(KeysError::TooManyEntries {
+                    max: MAX_DIR_ENTRIES,
+                });
+            }
+            names.push(Entry::new(raw));
         }
-        names.sort();
+        names.sort_by(|a, b| a.raw.cmp(&b.raw));
         Ok(names)
     }
 
@@ -413,6 +432,7 @@ impl KeysDir {
         }
         file.write_all(content)
             .and_then(|()| file.sync_all())
+            .and_then(|()| testpoint::point("keys:temp-written"))
             .map_err(|err| self.io("writing a temporary keystore file", &temp.name, err))?;
         Ok(temp)
     }
@@ -429,6 +449,8 @@ impl KeysDir {
         )
         .map_err(|err| self.io("renaming a keystore file into place", name, err))?;
         temp.armed = false;
+        testpoint::point("keys:renamed")
+            .map_err(|err| self.io("renaming a keystore file into place", name, err))?;
         self.sync()
     }
 
@@ -436,7 +458,20 @@ impl KeysDir {
     /// hard link (which fails if the name exists), unlink of the temporary,
     /// directory sync. Returns only after the directory sync.
     pub(crate) fn create_new(&self, name: &str, content: &[u8]) -> Result<Created, KeysError> {
-        let temp = self.write_temp(content)?;
+        self.create_linked(name, content)
+            .map_err(|failed| failed.error)
+    }
+
+    /// As [`create_new`](Self::create_new), saying on failure whether the
+    /// file was already linked under `name`. The link is the commit point:
+    /// after it the file exists under its name even if removing the
+    /// temporary or syncing the directory then fails.
+    fn create_linked(&self, name: &str, content: &[u8]) -> Result<Created, CreateFailed> {
+        let unlinked = |error| CreateFailed {
+            linked: false,
+            error,
+        };
+        let temp = self.write_temp(content).map_err(unlinked)?;
         let outcome = match rfs::linkat(
             self.dir.handle(),
             temp.name.as_str(),
@@ -446,23 +481,34 @@ impl KeysDir {
         ) {
             Ok(()) => Created::Written,
             Err(Errno::EXIST) => Created::AlreadyExists,
-            Err(err) => return Err(self.io("linking a keystore file", name, err)),
+            Err(err) => return Err(unlinked(self.io("linking a keystore file", name, err))),
         };
-        temp.remove()?;
-        self.sync()?;
+        let linked = |error| CreateFailed {
+            linked: matches!(outcome, Created::Written),
+            error,
+        };
+        testpoint::point("keys:linked")
+            .map_err(|err| linked(self.io("removing a temporary file", &temp.name, err)))?;
+        temp.remove().map_err(linked)?;
+        self.sync().map_err(linked)?;
         Ok(outcome)
     }
 
     /// Unlinks `name` and syncs the directory. `false` when it was absent.
+    ///
+    /// The directory is synced in both cases: an earlier call may have
+    /// unlinked the name and then failed its sync, and a retry must not
+    /// answer before the unlink is durable.
     pub(crate) fn remove(&self, name: &str) -> Result<bool, KeysError> {
-        match rfs::unlinkat(self.dir.handle(), name, AtFlags::empty()) {
-            Ok(()) => {
-                self.sync()?;
-                Ok(true)
-            }
-            Err(Errno::NOENT) => Ok(false),
-            Err(err) => Err(self.io("removing a keystore file", name, err)),
-        }
+        let removed = match rfs::unlinkat(self.dir.handle(), name, AtFlags::empty()) {
+            Ok(()) => true,
+            Err(Errno::NOENT) => false,
+            Err(err) => return Err(self.io("removing a keystore file", name, err)),
+        };
+        testpoint::point("keys:unlinked")
+            .map_err(|err| self.io("removing a keystore file", name, err))?;
+        self.sync()?;
+        Ok(removed)
     }
 
     /// Scans the directory: removes leftover temporary files (and syncs),
@@ -480,10 +526,17 @@ impl KeysDir {
             recipients: false,
         };
         let mut removed = false;
-        for name in self.names()? {
-            if name.starts_with(TEMP_PREFIX) || name.starts_with(keystore::TEMP_PREFIX) {
-                match rfs::unlinkat(self.dir.handle(), name.as_str(), AtFlags::empty()) {
-                    Ok(()) | Err(Errno::NOENT) => removed = true,
+        for entry in self.names()? {
+            let Entry { raw, name } = entry;
+            let bytes = raw.as_bytes();
+            if bytes.starts_with(TEMP_PREFIX.as_bytes())
+                || bytes.starts_with(keystore::TEMP_PREFIX.as_bytes())
+            {
+                // The raw name, never the lossy one: a name that is not
+                // UTF-8 must still be the one unlinked.
+                match rfs::unlinkat(self.dir.handle(), raw.as_c_str(), AtFlags::empty()) {
+                    Ok(()) => removed = true,
+                    Err(Errno::NOENT) => {}
                     Err(err) => return Err(self.io("removing a temporary file", &name, err)),
                 }
             } else if name == KEYS_MARKER_FILE {
@@ -494,7 +547,14 @@ impl KeysDir {
             } else if is_key_file_name(&name) {
                 match self.read_record(&name) {
                     Some(Record::Node(material)) => scan.nodes.push(material),
-                    Some(Record::App(record)) => scan.apps.push(record),
+                    Some(Record::App(record)) => {
+                        if scan.apps.len() == MAX_APP_KEYS {
+                            return Err(KeysError::TooManyKeys {
+                                count: MAX_APP_KEYS + 1,
+                            });
+                        }
+                        scan.apps.push(record);
+                    }
                     None => scan.damaged.push(name),
                 }
             } else {
@@ -542,6 +602,12 @@ impl KeysDir {
     /// Writes a new key record under its public key's name.
     pub(crate) fn create_record(&self, record: &Record) -> Result<Created, KeysError> {
         self.create_new(&record.pk().to_hex(), &record.encode())
+    }
+
+    /// As [`create_record`](Self::create_record), saying on failure whether
+    /// the record was already linked under its name.
+    pub(crate) fn create_record_linked(&self, record: &Record) -> Result<Created, CreateFailed> {
+        self.create_linked(&record.pk().to_hex(), &record.encode())
     }
 
     /// Replaces an application key's record whole.
@@ -654,6 +720,32 @@ pub(crate) struct Loaded {
 }
 
 /// A temporary file name, removed when dropped while armed.
+/// One entry of the `keys` directory.
+pub(crate) struct Entry {
+    /// The name as the directory holds it.
+    pub(crate) raw: CString,
+    /// The name as UTF-8, with any invalid byte replaced.
+    pub(crate) name: String,
+}
+
+impl Entry {
+    fn new(raw: &CStr) -> Self {
+        Self {
+            raw: raw.to_owned(),
+            name: raw.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+/// A failed create: the error, and whether the file was linked under its
+/// name before it.
+pub(crate) struct CreateFailed {
+    /// Whether the new file exists under its final name.
+    pub(crate) linked: bool,
+    /// What failed.
+    pub(crate) error: KeysError,
+}
+
 struct TempName<'dir> {
     dir: &'dir KeysDir,
     name: String,
@@ -742,10 +834,18 @@ pub enum KeysError {
         /// How many node-key records were found.
         count: usize,
     },
+    /// The directory holds more entries than a keystore can: more than
+    /// [`MAX_APP_KEYS`] and the few other files it may hold. Nothing was
+    /// read.
+    #[error("keystore directory holds more than {max} entries")]
+    TooManyEntries {
+        /// The most entries a scan reads.
+        max: usize,
+    },
     /// The directory holds more application keys than [`MAX_APP_KEYS`].
     #[error("keystore directory holds {count} application keys; at most {MAX_APP_KEYS} allowed")]
     TooManyKeys {
-        /// How many were found.
+        /// How many were found; a scan stops at the first beyond the bound.
         count: usize,
     },
     /// A restore was asked to install into a `keys` directory that already
@@ -774,7 +874,36 @@ pub enum KeysError {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
+
+    /// S13: a directory with more entries than a keystore can hold is
+    /// refused before any record is read, not scanned whole into the
+    /// damaged list.
+    #[test]
+    fn a_scan_is_bounded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let keys = dir.path().join("keys");
+        std::fs::create_dir(&keys).expect("keys dir");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let opened = KeysDir::open(&keys).expect("open");
+        opened.load_for_serving().expect("first start");
+        // The node key and the marker are two entries already.
+        for at in 0..MAX_DIR_ENTRIES - 2 {
+            std::fs::write(keys.join(format!("junk-{at:05}")), b"").expect("plant");
+        }
+        let at_bound = opened.scan().expect("at the bound");
+        assert_eq!(at_bound.damaged.len(), MAX_DIR_ENTRIES - 2, "all listed");
+        std::fs::write(keys.join("junk-over"), b"").expect("plant");
+        assert!(
+            matches!(
+                opened.load_for_serving(),
+                Err(KeysError::TooManyEntries { max }) if max == MAX_DIR_ENTRIES
+            ),
+            "refused one past the bound"
+        );
+    }
 
     #[test]
     fn origins() {

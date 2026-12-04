@@ -25,8 +25,23 @@ pub const KEYSTORE_FORMAT_VERSION: u32 = 1;
 /// BIP-340 Schnorr signatures, as `did:nostr` requires.
 pub const KEY_SUITE: &str = "secp256k1-bip340";
 
-/// The fixed start of the header line, before the version number.
-const HEADER_PREFIX: &str = "stratum-keystore v";
+/// The fixed start of every key file's first line, before the version
+/// number: a version 1 keystore and every keystore version 2 key record
+/// begin with these bytes, so a file that does is treated as key material
+/// wherever it lies (the start checks of `keymove` and the controller). It
+/// is the header only, never part of a secret.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_signer::{KEYSTORE_FORMAT_VERSION, KEYSTORE_HEADER_PREFIX, KEY_SUITE};
+///
+/// let first_line = format!("{KEYSTORE_HEADER_PREFIX}{KEYSTORE_FORMAT_VERSION} {KEY_SUITE}");
+/// assert!(first_line.starts_with(KEYSTORE_HEADER_PREFIX));
+/// // The keys directory's marker is not a key file.
+/// assert!(!"stratum-keystore-dir v2".starts_with(KEYSTORE_HEADER_PREFIX));
+/// ```
+pub const KEYSTORE_HEADER_PREFIX: &str = "stratum-keystore v";
 
 /// The longest keystore file accepted. A version 1 file is 102 bytes; the
 /// slack allows a longer suite name in the header of a future version to be
@@ -83,7 +98,10 @@ impl KeyMaterial {
     pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
         let mut text = Zeroizing::new(String::with_capacity(128));
         // Writing to a `String` cannot fail.
-        let _ = writeln!(text, "{HEADER_PREFIX}{KEYSTORE_FORMAT_VERSION} {KEY_SUITE}");
+        let _ = writeln!(
+            text,
+            "{KEYSTORE_HEADER_PREFIX}{KEYSTORE_FORMAT_VERSION} {KEY_SUITE}"
+        );
         let mut hex_digits = Zeroizing::new([0u8; 64]);
         hex::encode_to_slice(self.bytes.as_slice(), hex_digits.as_mut_slice())
             .expect("64 bytes hold the hex of 32");
@@ -101,7 +119,7 @@ impl KeyMaterial {
             .split_once('\n')
             .ok_or(KeystoreFormatError::Malformed)?;
         let (version, suite) = header
-            .strip_prefix(HEADER_PREFIX)
+            .strip_prefix(KEYSTORE_HEADER_PREFIX)
             .and_then(|tail| tail.split_once(' '))
             .ok_or(KeystoreFormatError::Malformed)?;
         if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
@@ -284,6 +302,15 @@ pub(crate) fn check_key_metadata(meta: &fs::Metadata, euid: u32) -> Result<(), K
 /// means a key this function returns is durable, and the caller may record
 /// or advertise its DID.
 pub(crate) fn read(state: &StateDir) -> Result<Option<KeyMaterial>, KeystoreError> {
+    Ok(read_with_bytes(state)?.map(|(material, _)| material))
+}
+
+/// A key and the bytes of the file it was read from.
+pub(crate) type KeyAndBytes = (KeyMaterial, Zeroizing<Vec<u8>>);
+
+/// As [`read`], also returning the file's bytes exactly as read, for a
+/// caller that must compare them with a copy.
+pub(crate) fn read_with_bytes(state: &StateDir) -> Result<Option<KeyAndBytes>, KeystoreError> {
     let flags =
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let fd = match rfs::openat(&state.dir, KEYSTORE_FILE_NAME, flags, Mode::empty()) {
@@ -315,7 +342,7 @@ pub(crate) fn read(state: &StateDir) -> Result<Option<KeyMaterial>, KeystoreErro
     file.sync_all()
         .map_err(|err| io_err("syncing the keystore", err))?;
     state.sync()?;
-    Ok(Some(material))
+    Ok(Some((material, content)))
 }
 
 /// Reads at most a keystore's worth of bytes into a zeroising buffer that
@@ -572,7 +599,7 @@ pub enum KeystoreError {
 }
 
 impl KeystoreError {
-    fn io(operation: &'static str, path: &Path, source: io::Error) -> Self {
+    pub(crate) fn io(operation: &'static str, path: &Path, source: io::Error) -> Self {
         Self::Io {
             operation,
             path: path.to_path_buf(),

@@ -41,8 +41,7 @@ Exit codes:
   26  gate_unavailable       27  too_many_requests     28  misdirected_request
   29  method_not_allowed     30  insufficient_storage  31  precondition_failed
   32  bad_gateway            33  gateway_timeout       34  suspended
-  35  archive_required       36  pod_data_present      37  lease_expired
-  38  pod_unavailable
+  35  archive_required       36  pod_data_present      38  pod_unavailable
   64  invalid command line
 
 Server errors are printed as `code: message`.";

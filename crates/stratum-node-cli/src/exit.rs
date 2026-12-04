@@ -39,9 +39,12 @@
 //! | 34 | Server error `suspended` (the administrator suspended the membership the request depends on) |
 //! | 35 | Server error `archive_required` (`member remove` needs an archive from the current suspension) |
 //! | 36 | Server error `pod_data_present` (the key's earlier pod data has not been purged) |
-//! | 37 | Server error `lease_expired` (the gate has not heard from the node's controller in time) |
 //! | 38 | Server error `pod_unavailable` (the pod server cannot be reached, or the node has no pods) |
 //! | 64 | Invalid command line |
+//!
+//! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
+//! which is only the gate's log name for the decision; the gate answers an
+//! expired lease with `gate_unavailable` (26).
 
 /// Success. For `status`, the node is `ready`.
 pub const OK: u8 = 0;
@@ -105,8 +108,11 @@ pub const INVITATION_REFUSED: u8 = 24;
 /// Server error `invitations_disabled` (HTTP 403):
 /// `membership.invitations_enabled` is off.
 pub const INVITATIONS_DISABLED: u8 = 25;
-/// Server error `gate_unavailable` (HTTP 503): the gate could not be paused
-/// and drained for a backup.
+/// Server error `gate_unavailable` (HTTP 503). From the node's API: the gate
+/// could not be paused and drained for a backup. From the gate: pod writes
+/// are paused for a backup or archive, or the gate has not heard from the
+/// node's controller in time (its directory lease ran out). The gate
+/// forwarded nothing, so the request can be retried shortly.
 pub const GATE_UNAVAILABLE: u8 = 26;
 /// Server error `too_many_requests` (HTTP 429): over the admission rate
 /// limit.
@@ -143,11 +149,6 @@ pub const ARCHIVE_REQUIRED: u8 = 35;
 /// for a removed or cancelled key whose earlier pod data has not been
 /// purged yet.
 pub const POD_DATA_PRESENT: u8 = 36;
-/// Server error `lease_expired` (HTTP 503): the gate's copy of the member
-/// directory has run out because the controller has not renewed it, so
-/// the gate refuses every pod request until it hears from the controller
-/// again. Nothing was forwarded; the request can be retried.
-pub const LEASE_EXPIRED: u8 = 37;
 /// Server error `pod_unavailable` (HTTP 503): the pod server could not be
 /// reached or broke off (from the gate), or the node runs without pods or
 /// has no canonical origin yet (from the controller).
@@ -166,9 +167,10 @@ pub const USAGE: u8 = 64;
 /// assert_eq!(exit::for_server_code("request_timeout"), exit::REQUEST_TIMEOUT);
 /// assert_eq!(exit::for_server_code("capacity_exhausted"), exit::CAPACITY_EXHAUSTED);
 /// assert_eq!(exit::for_server_code("suspended"), exit::SUSPENDED);
-/// assert_eq!(exit::for_server_code("lease_expired"), exit::LEASE_EXPIRED);
 /// assert_eq!(exit::for_server_code("pod_unavailable"), exit::POD_UNAVAILABLE);
 /// assert_eq!(exit::for_server_code("something_new"), exit::UNKNOWN_SERVER_ERROR);
+/// // `lease_expired` is the gate's log name for a decision, not a wire code.
+/// assert_eq!(exit::for_server_code("lease_expired"), exit::UNKNOWN_SERVER_ERROR);
 /// ```
 pub fn for_server_code(code: &str) -> u8 {
     match code {
@@ -198,7 +200,6 @@ pub fn for_server_code(code: &str) -> u8 {
         "suspended" => SUSPENDED,
         "archive_required" => ARCHIVE_REQUIRED,
         "pod_data_present" => POD_DATA_PRESENT,
-        "lease_expired" => LEASE_EXPIRED,
         "pod_unavailable" => POD_UNAVAILABLE,
         _ => UNKNOWN_SERVER_ERROR,
     }

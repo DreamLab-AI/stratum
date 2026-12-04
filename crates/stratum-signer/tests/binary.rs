@@ -183,6 +183,10 @@ fn e3b_30_logs_and_answers_of_the_binary_hold_no_key_material() {
         .expect("create")
         .pk;
     signer.admin.enable(&pk, 2).expect("enable");
+    // The needles are taken while every key exists: the node key and the
+    // application key, whose record the destroy below removes.
+    let secrets = common::secrets_in(&dirs.keys);
+    assert_eq!(secrets.len(), 2, "the node key and the application key");
     signer
         .admin
         .open_window(&pk, lease(1), now() + 300)
@@ -205,13 +209,11 @@ fn e3b_30_logs_and_answers_of_the_binary_hold_no_key_material() {
     answers.push(format!("{:?}", signer.admin.list_keys()));
     signer.admin.disable(&pk, 3).expect("disable");
     signer.admin.destroy(&pk, 4).expect("destroy");
-    let secrets = common::secrets_in(&dirs.keys);
     let log = kill(signer);
     assert!(
         log.contains("signer serving"),
         "the log was captured: {log}"
     );
-    assert!(!secrets.is_empty(), "the node key is on disk");
     for secret in &secrets {
         assert!(!log.contains(secret.as_str()), "the log holds key material");
         assert!(

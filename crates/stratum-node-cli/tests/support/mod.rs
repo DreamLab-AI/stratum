@@ -183,6 +183,20 @@ pub enum Manifest {
     PodsWithoutArchiveFile,
     /// Format 1 carrying a `pod_archive` member.
     FactsInFormatOne,
+    /// Format 3 of a node without pods: the sealed store and configuration,
+    /// the keystore, and the signer's export recipients.
+    Sealed,
+    /// Format 3 of a node with pods: the sealed files, the pod archive and
+    /// its counts.
+    SealedWithPods,
+    /// Format 3 listing the plaintext file names of formats 1 and 2.
+    SealedWithPlainFiles,
+    /// Format 3 describing a pod archive it does not list.
+    SealedFactsWithoutArchiveFile,
+    /// Format 3 listing a pod archive it does not describe.
+    SealedArchiveFileWithoutFacts,
+    /// A format version no client reads yet: 4, with the format 3 files.
+    FormatFour,
 }
 
 /// A stored Step 3a member operation: (action, member key hex, body bytes,
@@ -1071,6 +1085,48 @@ fn manifest_content(kind: Manifest, signer: &DidNostr, checkpoint: &str) -> Stri
         }
         Manifest::FactsInFormatOne => {
             content["pod_archive"] = json!({"entries": 12, "bytes": 3456});
+        }
+        Manifest::Sealed
+        | Manifest::SealedWithPods
+        | Manifest::SealedWithPlainFiles
+        | Manifest::SealedFactsWithoutArchiveFile
+        | Manifest::SealedArchiveFileWithoutFacts => {
+            content["format_version"] = json!(3);
+            let mut files = if kind == Manifest::SealedWithPlainFiles {
+                vec![
+                    file("stratum.db"),
+                    file("stratum.toml"),
+                    file("node-key.age"),
+                ]
+            } else {
+                vec![
+                    file("stratum.db.age"),
+                    file("stratum.toml.age"),
+                    file("node-key.age"),
+                ]
+            };
+            if matches!(
+                kind,
+                Manifest::SealedWithPods | Manifest::SealedArchiveFileWithoutFacts
+            ) {
+                files.push(file("pods.tar.zst.age"));
+            }
+            content["files"] = json!(files);
+            if matches!(
+                kind,
+                Manifest::SealedWithPods | Manifest::SealedFactsWithoutArchiveFile
+            ) {
+                content["pod_archive"] = json!({"entries": 12, "bytes": 3456});
+            }
+            content["keystore_recipients"] = json!(["age1pq1first", "age1pq1second"]);
+        }
+        Manifest::FormatFour => {
+            content["format_version"] = json!(4);
+            content["files"] = json!([
+                file("stratum.db.age"),
+                file("stratum.toml.age"),
+                file("node-key.age")
+            ]);
         }
         Manifest::NodeKey | Manifest::OtherKey | Manifest::BadSignature => {}
     }

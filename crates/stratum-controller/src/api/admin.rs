@@ -216,16 +216,25 @@ pub(super) fn backup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
     let backup_dir = config.backup_dir().to_path_buf();
     let Some(pods) = app.pods.as_ref() else {
         if !app.signer.is_reconciled() {
-            if let Err(err) = app.signer.reconcile_keys(store, now) {
-                tracing::warn!(error = %err, "backup refused: key reconcile did not complete");
-                return Err(ApiError::keys_inconsistent(
-                    "key reconciliation has not completed",
-                ));
+            match crate::keysync::reconcile_held(app, &mut core, now) {
+                Ok((_, changed)) => {
+                    if changed {
+                        app.directory_changed();
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "backup refused: key reconcile did not complete");
+                    return Err(ApiError::keys_inconsistent(
+                        "key reconciliation has not completed",
+                    ));
+                }
             }
         }
+        let Core { store, .. } = &mut *core;
         let snapshot = |dest: &Path| store.snapshot_into(dest);
         let sources = backup::Sources {
             snapshot: &snapshot,
+            scratch_dir: &app.state_dir,
             signer: &app.signer,
             pod_data_dir: None,
             still_quiet: None,
@@ -283,11 +292,20 @@ fn backup_with_pods(
     let _writer = pods.writer.blocking_lock();
     if !app.signer.is_reconciled() {
         let mut core = app.core();
-        if let Err(err) = app.signer.reconcile_keys(&mut core.store, now) {
-            tracing::warn!(error = %err, "backup refused: key reconcile did not complete");
-            return Err(ApiError::keys_inconsistent(
-                "key reconciliation has not completed",
-            ));
+        let outcome = crate::keysync::reconcile_held(app, &mut core, now);
+        drop(core);
+        match outcome {
+            Ok((_, changed)) => {
+                if changed {
+                    app.directory_changed();
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "backup refused: key reconcile did not complete");
+                return Err(ApiError::keys_inconsistent(
+                    "key reconciliation has not completed",
+                ));
+            }
         }
     }
     let before = pods.directory.last_accepted_report();
@@ -318,6 +336,7 @@ fn backup_with_pods(
     };
     let sources = backup::Sources {
         snapshot: &snapshot,
+        scratch_dir: &app.state_dir,
         signer: &app.signer,
         pod_data_dir: Some(&pods.pod_data_dir),
         still_quiet: Some(&still_quiet),

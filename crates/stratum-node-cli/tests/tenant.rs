@@ -522,13 +522,15 @@ fn a_membership_cancelled_during_the_wait_stops_join() {
     assert_eq!(posts, ["/api/v1/admission/redeem"], "{posts:?}");
 }
 
-/// The gate's `lease_expired` and `pod_unavailable` refusals exit 37 and
-/// 38, each with its hint.
+/// The gate's `gate_unavailable` and `pod_unavailable` refusals exit 26 and
+/// 38, each with its hint; `gate_unavailable`'s hint names the case of a
+/// gate whose lease from the controller ran out (step-3a.md revision 5: an
+/// expired lease is 503 `gate_unavailable` on the wire).
 #[test]
-fn gate_lease_expired_and_pod_unavailable_have_their_own_exit_codes() {
+fn gate_unavailable_and_pod_unavailable_have_their_own_exit_codes() {
     let fx = Fixture::new();
     for (code, expected) in [
-        ("lease_expired", exit::LEASE_EXPIRED),
+        ("gate_unavailable", exit::GATE_UNAVAILABLE),
         ("pod_unavailable", exit::POD_UNAVAILABLE),
     ] {
         let gate = StandInGate::start(node());
@@ -547,7 +549,46 @@ fn gate_lease_expired_and_pod_unavailable_have_their_own_exit_codes() {
             "{code}: {}",
             run.stderr
         );
+        if code == "gate_unavailable" {
+            assert!(
+                run.stderr
+                    .contains("has not heard from the node's controller in time")
+                    && run.stderr.contains("nothing was forwarded")
+                    && run.stderr.contains("Retry shortly"),
+                "the hint covers an expired lease: {}",
+                run.stderr
+            );
+        }
     }
+}
+
+/// `lease_expired` is the gate's log name for the decision, never a wire
+/// code to the member's client: a server that sent it would be sending a
+/// code this client does not know (exit 21, no hint). Exit 37 is
+/// unassigned.
+#[test]
+fn lease_expired_is_not_a_client_code() {
+    let fx = Fixture::new();
+    let gate = StandInGate::start(node());
+    gate.add_member(tenant(), MemberState::Active);
+    gate.force(
+        "GET",
+        &format!("/pods/{}/", tenant().to_hex()),
+        503,
+        &json!({"error": {"code": "lease_expired", "message": "m"}}).to_string(),
+    );
+    let run = run(&fx, &gate, &["pod", "ls"]);
+    assert_eq!(
+        run.code,
+        i32::from(exit::UNKNOWN_SERVER_ERROR),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("hint: "), "no hint: {}", run.stderr);
+    assert_eq!(
+        exit::for_server_code("lease_expired"),
+        exit::UNKNOWN_SERVER_ERROR
+    );
 }
 
 #[test]
@@ -1275,15 +1316,12 @@ fn e3b_11a_pod_429_retries_with_fresh_nonce_up_to_five_times() {
     );
     let recorded = gate.take();
     assert_eq!(recorded.len(), 3, "1 initial + 2 retries");
-    let auths: std::collections::HashSet<_> = recorded
-        .iter()
-        .map(|r| r.authorization.as_deref().expect("signed"))
-        .collect();
-    assert_eq!(
-        auths.len(),
-        3,
-        "every retry carries a fresh signature/nonce"
+    let nonces = nonce_tags(
+        recorded
+            .iter()
+            .map(|r| r.authorization.as_deref().expect("signed")),
     );
+    assert_eq!(nonces.len(), 3, "every retry carries a fresh nonce tag");
 
     // 6 refusals -> 1 initial + 5 retries = 6 attempts total, then reports 429.
     gate.with(|st| {
@@ -1299,9 +1337,47 @@ fn e3b_11a_pod_429_retries_with_fresh_nonce_up_to_five_times() {
     );
     let recorded = gate.take();
     assert_eq!(recorded.len(), 6, "at most 5 retries (6 attempts total)");
-    let auths: std::collections::HashSet<_> = recorded
-        .iter()
-        .map(|r| r.authorization.as_deref().expect("signed"))
-        .collect();
-    assert_eq!(auths.len(), 6, "all 6 attempts carry distinct signatures");
+    let nonces = nonce_tags(
+        recorded
+            .iter()
+            .map(|r| r.authorization.as_deref().expect("signed")),
+    );
+    assert_eq!(nonces.len(), 6, "all 6 attempts carry distinct nonce tags");
+}
+
+/// Decodes each `Authorization: Nostr <base64 event>` value and returns the
+/// set of its `nonce` tag values, asserting that every event carries exactly
+/// one `["nonce", <32 lower-case hex>]`. Comparing whole header strings
+/// would pass on a fixed nonce, since `created_at` alone differs between
+/// signings a second apart.
+fn nonce_tags<'a>(auths: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    use base64::Engine as _;
+    auths
+        .map(|auth| {
+            let token = auth.strip_prefix("Nostr ").expect("Nostr scheme");
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(token)
+                .expect("base64 event");
+            let event: serde_json::Value = serde_json::from_slice(&raw).expect("event json");
+            let nonces: Vec<&str> = event["tags"]
+                .as_array()
+                .expect("tags")
+                .iter()
+                .filter_map(|tag| {
+                    let tag = tag.as_array()?;
+                    (tag.first()?.as_str()? == "nonce").then(|| tag.get(1)?.as_str())?
+                })
+                .collect();
+            assert_eq!(nonces.len(), 1, "exactly one nonce tag: {event}");
+            let nonce = nonces[0];
+            assert!(
+                nonce.len() == 32
+                    && nonce
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "nonce is 32 lower-case hex: {nonce:?}"
+            );
+            nonce.to_owned()
+        })
+        .collect()
 }

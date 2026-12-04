@@ -14,7 +14,7 @@ use stratum_store::{
 
 use crate::common::{admin, at, bound, did, fixture, op};
 
-fn admit_active_member(
+pub(crate) fn admit_active_member(
     store: &mut Store,
     member_did: stratum_node_core::DidNostr,
     tag: u8,
@@ -366,7 +366,9 @@ fn suspend_resume_remove_and_restore_update_app_keys() {
     );
 
     // Mark restored -> disabled at rev 5 with reason `restore`, confirmation cleared.
-    let restored = store.mark_all_app_keys_restored(at(70)).expect("restore");
+    let restored = store
+        .mark_all_app_keys_restored_with_operation(at(70), "restore-op")
+        .expect("restore");
     assert_eq!(restored.len(), 1, "one key");
     assert_eq!(restored[0].key_rev(), 5, "rev + 1");
     assert!(!restored[0].is_enabled(), "disabled");

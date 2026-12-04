@@ -1,12 +1,13 @@
 # syntax=docker/dockerfile:1
 #
-# Stratum images, Step 3b-1. Three runtime targets from one file:
+# Stratum images, Step 3b-1. Four runtime targets from one file:
 #
-#   node  stratumd, stratum-signer and the stratum client
-#   gate  stratum-gate
-#   pod   stratum-pod-launch and the unmodified solid-pod-rs-server
+#   node    stratumd, stratum-signer (for keymove) and the stratum client
+#   signer  stratum-signer alone
+#   gate    stratum-gate
+#   pod     stratum-pod-launch and the unmodified solid-pod-rs-server
 #
-# Build context is the repository root. deploy/compose.yml builds all three;
+# Build context is the repository root. deploy/compose.yml builds all four;
 # by hand:
 #   docker build -f deploy/Dockerfile --target node -t stratum-node:0.1.0-alpha.3 .
 #
@@ -169,8 +170,27 @@ USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/stratum-pod-launch"]
 
 
+# --- Runtime: signer. The long-running signer and the signer-recipients
+# one-off. It carries stratum-signer and the mount points of its three
+# volumes, and declares no VOLUME: the node image's VOLUME at
+# /var/lib/stratum would give the signer an anonymous writable volume beyond
+# keys, signer-admin and signer-app (review S26), and Compose cannot remove
+# a VOLUME an image declares.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS signer
+
+COPY --from=workspace /build/target/release/stratum-signer /usr/local/bin/stratum-signer
+COPY --from=workspace --chown=65532:65532 /vol/keys /keys
+COPY --from=workspace --chown=65532:65532 /vol/signer-admin /run/signer-admin
+COPY --from=workspace --chown=65532:65532 /vol/signer-app /run/signer-app
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/stratum-signer"]
+
+
 # --- Runtime: node. Last, so a build without --target gives the node image
-# as in Step 1. Also the image of the signer and the offline one-off services.
+# as in Step 1. Also the image of the restore, purge and keymove one-offs,
+# each of which mounts the state volume over the VOLUME declared here.
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS node
 
 COPY --from=workspace /build/target/release/stratumd /usr/local/bin/stratumd

@@ -296,10 +296,21 @@ fn sign(custody: &Custody, pk: &stratum_node_core::DidNostr) -> Result<String, &
         .map_err(|refusal| refusal.code)
 }
 
+/// A real filesystem refusal (a read-only directory). Root ignores the
+/// directory mode, so as root this test cannot make the write fail; it
+/// says so on stderr rather than passing silently. The same cases run as
+/// any user, with the failure injected at the same write boundaries, in
+/// the crate's unit tests `custody::tests::a_failed_disable_fails_closed_*`
+/// and `custody::tests::a_failed_destroy_fails_closed_*` (S38).
 #[test]
 fn e3b_2_a_disable_whose_write_fails_still_stops_signing_and_its_retry_applies() {
     if rustix::process::geteuid().is_root() {
-        // Root ignores the directory mode this test relies on.
+        eprintln!(
+            "SKIPPED e3b_2_a_disable_whose_write_fails_still_stops_signing_and_its_retry_applies: \
+             running as root, a read-only directory does not stop root's write; the injected-failure \
+             unit tests custody::tests::a_failed_disable_fails_closed_without_claiming_the_old_revision \
+             and custody::tests::a_failed_destroy_fails_closed_and_its_retry_applies cover this case"
+        );
         return;
     }
     let (_dir, keys) = fresh();

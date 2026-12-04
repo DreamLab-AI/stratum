@@ -40,6 +40,24 @@ pub const PROVISION_RETRY_BASE: Duration = Duration::from_secs(1);
 /// The longest provisioning retry delay (E2.6).
 pub const PROVISION_RETRY_CAP: Duration = Duration::from_secs(60);
 
+/// The first delay before the key sync worker retries a failed reconcile
+/// with the signer; it doubles after each failure up to 30 seconds
+/// (review S01).
+pub const SIGNER_RETRY_BASE: Duration = Duration::from_secs(1);
+
+/// A point in the application key fixture at which a test can stop it, to
+/// show that a crash there is repaired at the next start (E3b.4, review
+/// S32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AppKeyFault {
+    /// After the signer created the key, before the store records it:
+    /// [`ServerHandle::create_and_enable_app_key`] returns
+    /// [`SignerBridgeError::InjectedFault`] as a crashed process would
+    /// leave things.
+    AfterSignerCreate,
+}
+
 /// A point in the reconciler at which a test can stop it, to show that a
 /// crash there is repaired at the next start (E2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -147,6 +165,8 @@ pub struct ServeOptions {
     provision_retry_base: Duration,
     provision_fault: Option<ProvisionFault>,
     measure_interval: Duration,
+    signer_retry_base: Duration,
+    app_key_fault: Option<AppKeyFault>,
 }
 
 impl ServeOptions {
@@ -171,7 +191,26 @@ impl ServeOptions {
             provision_retry_base: PROVISION_RETRY_BASE,
             provision_fault: None,
             measure_interval: MEASURE_INTERVAL,
+            signer_retry_base: SIGNER_RETRY_BASE,
+            app_key_fault: None,
         }
+    }
+
+    /// Replaces the first delay of the key sync worker's retries,
+    /// [`SIGNER_RETRY_BASE`] by default. The cap stays 30 seconds. For
+    /// tests.
+    #[must_use]
+    pub fn with_signer_retry_base(mut self, base: Duration) -> Self {
+        self.signer_retry_base = base;
+        self
+    }
+
+    /// Stops the application key fixture at `fault`, as a crash would. For
+    /// the crash test of E3b.4 only.
+    #[must_use]
+    pub fn with_app_key_fault(mut self, fault: AppKeyFault) -> Self {
+        self.app_key_fault = Some(fault);
+        self
     }
 
     /// Replaces the pause between quota measuring rounds,
@@ -371,6 +410,10 @@ pub(crate) struct AppInner {
     pub(crate) body_timeout: Duration,
     /// Present when the node runs with pods.
     pub(crate) pods: Option<Pods>,
+    /// The key sync worker's first retry delay.
+    pub(crate) signer_retry_base: Duration,
+    /// A test's injected stop in the application key fixture.
+    pub(crate) app_key_fault: Option<AppKeyFault>,
     /// Becomes `true` once shutdown starts; background tasks, long polls
     /// and drain waits watch it.
     pub(crate) shutdown: watch::Sender<bool>,
@@ -497,6 +540,9 @@ impl ServerHandle {
             generation,
             origin: origin.clone(),
         })?;
+        if self.app.app_key_fault == Some(AppKeyFault::AfterSignerCreate) {
+            return Err(SignerBridgeError::InjectedFault);
+        }
         let now = self.app.clock.now();
         let mut core = self.app.core();
         core.store.record_app_key(
@@ -546,6 +592,19 @@ impl ServerHandle {
         until: u64,
     ) -> Result<(), SignerBridgeError> {
         self.app.signer.open_window(pk, lease, until)?;
+        self.reconcile_if_new_boot()
+    }
+
+    /// After a window call: if its answer carried a new signer boot
+    /// identifier, reconciles now, so the other remembered windows are
+    /// reopened and keys listed again before this returns (review S04, D2).
+    /// The key sync worker was woken as well and does it if this cannot.
+    fn reconcile_if_new_boot(&self) -> Result<(), SignerBridgeError> {
+        if self.app.signer.is_reconciled() {
+            return Ok(());
+        }
+        let now = self.app.clock.now();
+        crate::keysync::reconcile_now(&self.app, now, crate::keysync::WriterLock::Wait)?;
         Ok(())
     }
 
@@ -557,7 +616,7 @@ impl ServerHandle {
     /// [`SignerBridgeError`] when the signer refuses.
     pub fn close_app_window(&self, pk: &DidNostr, lease: LeaseId) -> Result<(), SignerBridgeError> {
         self.app.signer.close_window(pk, lease)?;
-        Ok(())
+        self.reconcile_if_new_boot()
     }
 
     /// Reconciles keys and windows with the signer immediately (used after a
@@ -568,11 +627,26 @@ impl ServerHandle {
     /// [`SignerBridgeError`] when the signer or store fails.
     pub fn reconcile_signer_keys(&self) -> Result<(), SignerBridgeError> {
         let now = self.app.clock.now();
-        let mut core = self.app.core();
-        self.app.signer.reconcile_keys(&mut core.store, now)?;
-        drop(core);
+        crate::keysync::reconcile_now(&self.app, now, crate::keysync::WriterLock::Wait)?;
         self.app.directory_changed();
         Ok(())
+    }
+
+    /// Whether the controller's bridge counts as reconciled with the signer
+    /// for the signer's current boot identifier (review D2). For tests and
+    /// diagnostics.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn example(handle: &stratum_controller::ServerHandle) {
+    /// if !handle.signer_reconciled() {
+    ///     println!("a key reconcile with the signer is pending");
+    /// }
+    /// # }
+    /// ```
+    pub fn signer_reconciled(&self) -> bool {
+        self.app.signer.is_reconciled()
     }
 
     /// Stops accepting connections on every listener, stops the reconciler
@@ -711,6 +785,8 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         max_body,
         body_timeout: options.body_timeout,
         pods,
+        signer_retry_base: options.signer_retry_base,
+        app_key_fault: options.app_key_fault,
         shutdown,
         state_lock: Mutex::new(Some(state_lock)),
     }));
@@ -723,10 +799,15 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
             .with_graceful_shutdown(until_shutdown(stop))
             .await
     });
-    let background = match sockets {
+    let mut background = match sockets {
         Some((tenant, gate)) => spawn_pod_tasks(&app, tenant, gate, options.head_timeout),
         None => Vec::new(),
     };
+    let key_sync = app.clone();
+    background.push(tokio::spawn(async move {
+        crate::keysync::run(key_sync).await;
+        Ok(())
+    }));
     tracing::info!(%addr, node = %node_did, "stratumd listening");
     Ok(ServerHandle {
         addr,

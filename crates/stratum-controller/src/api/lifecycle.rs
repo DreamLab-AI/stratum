@@ -26,8 +26,8 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Serialize;
 use stratum_node_core::{
-    ArchiveResponse, Enforcement, MemberActionRequest, MemberState, MemberView, RemoveRequest,
-    RemoveResponse, ResumeResponse, SuspendResponse, UnixTime,
+    ArchiveResponse, Enforcement, MemberActionRequest, MemberState, MemberView, OperationId,
+    RemoveRequest, RemoveResponse, ResumeResponse, SuspendResponse, UnixTime,
 };
 use stratum_store::{action, ArchivePolicy, Member, Mutation, NewArchive, Outcome, Removal};
 
@@ -124,11 +124,15 @@ pub(super) fn suspend(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
             generation: value.generation(),
             suspension: value.suspension(),
         });
-        if let Err(err) = app
-            .signer
-            .sync_owner_keys(&mut core.store, did, value.generation(), now)
-        {
-            tracing::warn!(member = %did, error = %err, "signer key disable deferred after suspension");
+        if let Err(err) = app.signer.sync_owner_keys(
+            &mut core.store,
+            did,
+            value.generation(),
+            mutation.operation_id().map(OperationId::as_str),
+            now,
+        ) {
+            tracing::warn!(member = %did, error = %err, "signer key disable deferred after suspension; the key sync worker retries");
+            app.signer.request_sync();
         }
         tracing::info!(member = %did, suspension = value.suspension(), rev = published, "member suspended");
     }
@@ -163,11 +167,15 @@ pub(super) fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
     if let Outcome::Fresh { value, .. } = &outcome {
         // Confirm re-enabled keys with the signer before publishing the
         // directory revision so `app_keys` lists them only once confirmed.
-        if let Err(err) = app
-            .signer
-            .sync_owner_keys(&mut core.store, did, value.generation(), now)
-        {
-            tracing::warn!(member = %did, error = %err, "signer key enable deferred after resume");
+        if let Err(err) = app.signer.sync_owner_keys(
+            &mut core.store,
+            did,
+            value.generation(),
+            mutation.operation_id().map(OperationId::as_str),
+            now,
+        ) {
+            tracing::warn!(member = %did, error = %err, "signer key enable deferred after resume; the key sync worker retries");
+            app.signer.request_sync();
         }
         let published = reservation.publish_ended(did);
         tracing::info!(member = %did, state = %value.state(), rev = published, "member resumed");
@@ -211,11 +219,15 @@ pub(super) fn remove(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         .map_err(member_error)?;
     if let Outcome::Fresh { value, .. } = &outcome {
         let published = reservation.publish_ended(did);
-        if let Err(err) = app
-            .signer
-            .sync_owner_keys(&mut core.store, did, value.generation(), now)
-        {
-            tracing::warn!(member = %did, error = %err, "signer key destroy deferred after removal");
+        if let Err(err) = app.signer.sync_owner_keys(
+            &mut core.store,
+            did,
+            value.generation(),
+            mutation.operation_id().map(OperationId::as_str),
+            now,
+        ) {
+            tracing::warn!(member = %did, error = %err, "signer key destroy deferred after removal; the key sync worker retries");
+            app.signer.request_sync();
         }
         tracing::info!(member = %did, rev = published, "member removed");
     }

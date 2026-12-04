@@ -188,6 +188,7 @@ mod keys;
 mod keystore;
 pub mod server;
 mod signer;
+mod testpoint;
 pub mod wire;
 
 pub use archive::{ArchiveReader, ArchiveWriter};
@@ -209,7 +210,8 @@ pub use keys::{
     RECIPIENTS_FILE,
 };
 pub use keystore::{
-    KeystoreError, KeystoreFormatError, KEYSTORE_FILE_NAME, KEYSTORE_FORMAT_VERSION, KEY_SUITE,
+    KeystoreError, KeystoreFormatError, KEYSTORE_FILE_NAME, KEYSTORE_FORMAT_VERSION,
+    KEYSTORE_HEADER_PREFIX, KEY_SUITE,
 };
 pub use signer::{
     verify_archive_manifest, verify_backup_manifest, verify_restore_proof, NodeSigner, SignError,

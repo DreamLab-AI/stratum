@@ -128,7 +128,6 @@
 //! | File | Content |
 //! |---|---|
 //! | `stratum.db` | The store: configuration revisions, administrator binding, challenges, replay table, audit chain. |
-//! | `node-key` | The node keystore, mode `0600`, created exclusively by the signer. |
 //! | `bootstrap-token` | While unbound only: 64 lowercase hex characters and a newline, mode `0600`. Never served over HTTP. |
 //! | `stratum.toml` | A projection of the head revision's exact text. Never read back as state. |
 //!
@@ -140,12 +139,17 @@
 //!    ([`ServeOptions::with_bind_private_network`]); such a bind is logged at
 //!    `warn` level.
 //! 2. The state directory is created (`0700`) and the store opened.
-//! 3. The node key: if the store records a node DID, the key is loaded with
-//!    `load_expecting`, and a missing or different key refuses the start
-//!    without generating anything (E1.11). Otherwise `create_or_load` runs
-//!    and its DID is recorded with `set_node_did_if_absent`; if another
-//!    process recorded a different DID the start fails closed. Keystore
-//!    temporaries left by a crashed creation are reported, not removed.
+//! 3. The node key is the signer's (Step 3b-1). The start is refused while
+//!    the state directory holds any key file or temporary secret: a name
+//!    beginning `node-key` or `.node-key`, a name beginning with 64 lower-case
+//!    hex digits, or a regular file whose content begins with a keystore
+//!    header (E3b.3, review S17); other unknown names are logged. The
+//!    signer's node key must be the DID the store records, or the start
+//!    fails closed (E1.11); on a first start its DID is recorded. When the
+//!    store already records the node and the signer cannot be reached, the
+//!    controller starts with `signer` degraded (E3b.35a, review S02); the
+//!    key sync worker reconciles once the signer answers. A first start
+//!    still needs the signer.
 //! 4. The audit chain is verified; a failure makes `/readyz` report
 //!    `degraded`.
 //! 5. Bootstrap: while no administrator is bound, a well-formed token file
@@ -217,10 +221,13 @@
 //! records a `backup.refused` operation through the store, whose stored
 //! 409 `backup_refused` response a retry receives again without growing the
 //! audit log, and creates nothing. Otherwise, in
-//! `<backup_dir>/.staging-backup-<time>-<hex>/`: a `VACUUM INTO` snapshot
-//! (`stratum.db`); the head text read from the snapshot (`stratum.toml`);
-//! the keystore encrypted by the signer to the post-quantum recipients
-//! (`node-key.age`); and `manifest.json`, a NIP-78 event signed with
+//! `<backup_dir>/.staging-backup-<time>-<hex>/`: a `VACUUM INTO` snapshot,
+//! taken beside the live database and encrypted with `age` to the backup
+//! recipients ([`BACKUP_DATABASE_SEALED`]; the plaintext is removed); the
+//! head text read from the snapshot, encrypted the same way
+//! ([`BACKUP_CONFIG_SEALED`]); the keystore encrypted by the signer to its
+//! own post-quantum recipients (`node-key.age`); and `manifest.json`, a
+//! NIP-78 event, format [`BACKUP_FORMAT_VERSION_SEALED`], signed with
 //! `sign_backup_manifest` whose content is a [`Manifest`]: format version,
 //! node DID, creation time, the snapshot's head revision, the audit
 //! checkpoint read and verified from the snapshot itself, and each file's
@@ -239,18 +246,23 @@
 //! resumed on every path. The backup then also holds
 //! [`BACKUP_POD_ARCHIVE`]: the whole pod data directory as tar, zstd and
 //! `age` to the backup recipients. Its name, size and SHA-256 are in the
-//! signed manifest, which is format [`BACKUP_FORMAT_VERSION_PODS`] and
-//! states the archive's entry and byte counts.
+//! signed manifest, which states the archive's entry and byte counts.
 //!
 //! # Restore
 //!
 //! [`restore`] (`stratumd restore`) needs an absent or empty destination,
-//! the backup directory, a `0600` file holding the `AGE-SECRET-KEY-PQ-1…`
-//! identity, and the node DID the operator expects. It lists the backup
-//! (exactly the four names, regular files, no symlinks), copies each file
+//! the backup directory, two `0600` files holding `AGE-SECRET-KEY-PQ-1…`
+//! identities (the backup recipients' for the store, configuration and pod
+//! archive; the signer's for the keystore export; both required, review
+//! D1), and the node DID the operator expects. It lists the backup (exactly
+//! the four names of one format, regular files, no symlinks; formats 1 and
+//! 2 with a plaintext store and configuration are still read), copies each
+//! file
 //! into a staging directory beside the destination with race-checked opens,
 //! verifies the manifest signature for the expected DID, the file list,
-//! sizes and hashes, decrypts the key in memory and checks its DID, and
+//! sizes and hashes, decrypts the keystore in memory with the signer's
+//! identity and checks its DID, decrypts a format 3 backup's store and
+//! configuration with the backup identity into staging (bounded), and
 //! checks that the snapshot records that node, that its audit chain
 //! verifies and ends exactly at the manifest checkpoint, and that the
 //! exported text is its head revision. It then installs the database and
@@ -309,6 +321,7 @@ mod configs;
 mod control;
 mod directory;
 mod fsutil;
+mod keysync;
 mod listener;
 mod pod;
 mod podarchive;
@@ -334,9 +347,10 @@ pub use archive::{
     ARCHIVE_FILES, ARCHIVE_FORMAT_NAME, ARCHIVE_FORMAT_VERSION, ARCHIVE_MANIFEST, ARCHIVE_POD_FILE,
 };
 pub use backup::{
-    BackupError, BackupStage, Manifest, ManifestFile, BACKUP_CONFIG, BACKUP_CREATED_ACTION,
-    BACKUP_DATABASE, BACKUP_FILES, BACKUP_FORMAT_NAME, BACKUP_FORMAT_VERSION,
-    BACKUP_FORMAT_VERSION_PODS, BACKUP_KEY, BACKUP_MANIFEST, BACKUP_POD_ARCHIVE,
+    BackupError, BackupStage, Manifest, ManifestFile, BACKUP_CONFIG, BACKUP_CONFIG_SEALED,
+    BACKUP_CREATED_ACTION, BACKUP_DATABASE, BACKUP_DATABASE_SEALED, BACKUP_FILES,
+    BACKUP_FILES_SEALED, BACKUP_FORMAT_NAME, BACKUP_FORMAT_VERSION, BACKUP_FORMAT_VERSION_PODS,
+    BACKUP_FORMAT_VERSION_SEALED, BACKUP_KEY, BACKUP_MANIFEST, BACKUP_POD_ARCHIVE,
     BACKUP_REFUSED_ACTION,
 };
 pub use boot::{BootError, BACKUP_STAGING_PREFIX, DATABASE_FILE_NAME, DEFAULT_LISTEN};
@@ -359,8 +373,9 @@ pub use restore::{
     VerifyRestoreError, VerifyRestoreReport, RESTORED_ACTION,
 };
 pub use server::{
-    start, PodOptions, ProvisionFault, ServeError, ServeOptions, ServerHandle, FREE_SPACE_INTERVAL,
-    MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE, PROVISION_RETRY_CAP,
+    start, AppKeyFault, PodOptions, ProvisionFault, ServeError, ServeOptions, ServerHandle,
+    FREE_SPACE_INTERVAL, MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE, PROVISION_RETRY_CAP,
+    SIGNER_RETRY_BASE,
 };
 pub use signer_client::{SignerBridgeError, DEFAULT_SIGNER_ADMIN_SOCKET};
 pub use sockets::{GATE_SOCKET_NAME, TENANT_SOCKET_NAME};

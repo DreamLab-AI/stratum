@@ -630,6 +630,33 @@ pub(crate) fn pq_identity() -> (String, String) {
     (secret, recipient)
 }
 
+/// Decrypts a format 3 backup file (`stratum.db.age`, `stratum.toml.age`)
+/// with the backup identity `secret`.
+pub(crate) fn unseal(path: &Path, secret: &str) -> Vec<u8> {
+    use std::io::Read as _;
+    let identity: stratum_signer::PqIdentity = secret.parse().expect("pq identity");
+    let file = std::fs::File::open(path).expect("open sealed file");
+    let mut reader = stratum_signer::ArchiveReader::new(file, &identity).expect("decrypt");
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out).expect("read plaintext");
+    out
+}
+
+/// Decrypts a format 3 backup file into the new `0600` file `dest` (the
+/// store refuses a database readable by others).
+pub(crate) fn unseal_into(path: &Path, secret: &str, dest: &Path) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)
+        .expect("create plaintext copy");
+    file.write_all(&unseal(path, secret))
+        .expect("write plaintext copy");
+}
+
 /// Writes `content` to a new `0600` file.
 pub(crate) fn write_0600(path: &Path, content: &str) {
     use std::os::unix::fs::OpenOptionsExt as _;

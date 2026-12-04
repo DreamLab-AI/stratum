@@ -65,27 +65,22 @@ pub(super) async fn schema() -> Response {
 
 pub(super) fn readyz(app: &App, _ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let pod = pod_status(app);
-    // Probe the signer outside the core lock (E3b.35a). If it restarted with a
-    // new boot identifier, reconcile keys and reopen windows (E3b.2).
+    // Probe the signer outside the core lock (E3b.35a). Reconcile when the
+    // bridge is not reconciled for the signer's current boot (a restart,
+    // E3b.2; a start with the signer down, review S02) or a key is not yet
+    // confirmed at its revision (review S01). Readiness only tries the
+    // writer lock; when it is held the key sync worker does the work.
     let (signer, signer_ok) = match app.signer.list_keys() {
         Ok(list) => {
             let boot = list.boot;
-            let needs_reconcile =
-                app.signer.last_boot() != Some(boot) || !app.signer.is_reconciled();
             let mut clean = list.damaged.is_empty();
-            if needs_reconcile {
-                let mut core = app.core();
-                match app.signer.reconcile_keys(&mut core.store, now) {
-                    Ok(summary) => {
-                        clean = summary.is_clean();
-                        if clean {
-                            core.runtime.degraded.remove("signer");
-                        } else {
-                            core.runtime.degraded.insert("signer");
-                        }
-                    }
+            if crate::keysync::needs_reconcile(app) {
+                match crate::keysync::reconcile_now(app, now, crate::keysync::WriterLock::TryOnly) {
+                    Ok(Some(summary)) => clean = summary.is_clean(),
+                    Ok(None) => clean = false,
                     Err(err) => {
-                        tracing::warn!(error = %err, "key reconcile on signer restart failed");
+                        tracing::warn!(error = %err, "key reconcile with the signer failed");
+                        app.signer.request_sync();
                         clean = false;
                     }
                 }
@@ -95,7 +90,7 @@ pub(super) fn readyz(app: &App, _ctx: &RequestCtx, now: UnixTime) -> Result<Resp
                     reachable: true,
                     boot: Some(boot.to_hex()),
                 },
-                clean,
+                clean && app.signer.is_reconciled(),
             )
         }
         Err(err) => {

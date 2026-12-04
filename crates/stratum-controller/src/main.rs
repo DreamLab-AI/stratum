@@ -120,15 +120,16 @@ enum Command {
         /// The destination signer keys directory (version 2 keystore).
         #[arg(long)]
         keys_dir: PathBuf,
-        /// A 0600 file holding the AGE-SECRET-KEY-PQ-1 identity for the
-        /// backup's pod archive.
+        /// A 0600 file holding the AGE-SECRET-KEY-PQ-1 identity of the
+        /// backup recipients: it decrypts the store snapshot, the
+        /// configuration and the pod archive. Required.
         #[arg(long)]
         identity_file: PathBuf,
-        /// A 0600 file holding the AGE-SECRET-KEY-PQ-1 identity for the
-        /// signer's encrypted keystore export. Defaults to --identity-file
-        /// when omitted.
+        /// A 0600 file holding the AGE-SECRET-KEY-PQ-1 identity of the
+        /// signer's export recipients: it decrypts the keystore export.
+        /// Required, even when it is the same file as --identity-file.
         #[arg(long)]
-        signer_identity_file: Option<PathBuf>,
+        signer_identity_file: PathBuf,
         /// The node DID the backup must belong to.
         #[arg(long)]
         expect_node_did: DidNostr,
@@ -391,7 +392,6 @@ fn purge(state_dir: &Path, pod_data_dir: &Path, member: &DidNostr) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
-#[expect(clippy::too_many_lines, reason = "top-level subcommand dispatch")]
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Serve {
@@ -429,14 +429,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             expect_node_did,
             pod_data_dir,
         } => {
-            let signer_id = signer_identity_file.as_deref().unwrap_or(&identity_file);
             match stratum_controller::restore_with_pods(
                 &from,
                 &state_dir,
                 &keys_dir,
                 pod_data_dir.as_deref(),
                 &identity_file,
-                signer_id,
+                &signer_identity_file,
                 &expect_node_did,
                 SystemClock.now(),
             ) {

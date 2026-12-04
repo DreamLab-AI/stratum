@@ -154,6 +154,8 @@ fn stratum_client_drives_setup_apply_and_backup() {
         restored_keys.as_os_str(),
         "--identity-file".as_ref(),
         id_file.as_os_str(),
+        "--signer-identity-file".as_ref(),
+        id_file.as_os_str(),
         "--expect-node-did".as_ref(),
         std::ffi::OsStr::new(&node),
     ]);

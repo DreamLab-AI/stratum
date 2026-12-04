@@ -11,21 +11,23 @@
 //!   read-only refusal, outside-grant refusal, ACL refusal, cross-pod refusal
 //!   even when the other member's ACL names the app key, and listener/role
 //!   confinement.
+//! - E3b.9: the Step 3a gate as built, compiled from this repository's
+//!   history, refuses an application key listed in `app_keys` 403
+//!   `not_member` and keeps serving members.
 //! - E3b.11a: scaled gate rate limits against real `solid-pod-rs-server` with
-//!   `SOLID_POD_NIP98_REPLAY_MAX_SIZE=1000` (with negative control proving
-//!   401 replay-cache exhaustion without limits, and zero 401s + 429s with
-//!   scaled limits).
-//! - E3b.33: `deploy/compose.yml` networks, mounts, ports and profiles check.
+//!   `SOLID_POD_NIP98_REPLAY_MAX_SIZE=1000`, counted per principal, failing
+//!   on any unexpected outcome: 15 s in the default suite, the specified
+//!   200 s as an ignored test.
 //! - E3b.35a: stopping real `stratum-signer` degrades `/readyz` while
 //!   `stratum-gate` keeps serving member pod traffic unaffected.
 
 #![expect(clippy::too_many_lines, reason = "multi-step end-to-end scenarios")]
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,8 +41,12 @@ use stratum_store::{Actor, ConfirmedKeyState, KeyConfirmation, NewAppKey, Store}
 use crate::support::binaries::binaries;
 use crate::support::http;
 use crate::support::offline::{only_backup, pq_identity, restore, stratumd};
+use crate::support::process::Proc;
 use crate::support::stack::{Dirs, Stack, Tenant};
-use crate::support::{eventually, now_secs, path_str, random_hex16, AUTHORITY, ORIGIN};
+use crate::support::step3a_gate::step3a_gate;
+use crate::support::{
+    eventually, now_secs, path_str, random_bytes, random_hex16, AUTHORITY, ORIGIN,
+};
 
 /// Test-only Step 3b-1 fixture helper: creates an application key via
 /// `signer-admin.sock`, records and enables it in `stratum.db`, enables and
@@ -150,6 +156,22 @@ fn secret_encodings(raw: &[u8]) -> Vec<Vec<u8>> {
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The children a JSON-LD container listing names with `ldp:contains`,
+/// relative to `container` (the container's path, ending in `/`). The pod
+/// server answers a container read in JSON-LD whatever `Accept` asks for.
+fn contained(listing: &[u8], container: &str) -> BTreeSet<String> {
+    let doc: serde_json::Value = serde_json::from_slice(listing).expect("JSON-LD listing");
+    doc["ldp:contains"]
+        .as_array()
+        .expect("ldp:contains array")
+        .iter()
+        .map(|child| {
+            let id = child["@id"].as_str().expect("child @id");
+            id.strip_prefix(container).unwrap_or(id).to_owned()
+        })
+        .collect()
 }
 
 /// E3b.8a & E3b.9: direct-signing harness (`AppClient` -> `stratum-gate`
@@ -297,6 +319,70 @@ fn e3b_8a_direct_signing_app_key_grants_and_gate_confinement() {
     assert_eq!(read_report.status, 200, "read back written report");
     assert_eq!(read_report.body, b"report-body");
 
+    // E3b.8a (review S37): the listing of a granted container names its
+    // children and nothing else.
+    let listing = {
+        let target = a.pod("reports/");
+        let auth = app_client
+            .sign(&app_pk, lease, "GET", &format!("{ORIGIN}{target}"), None)
+            .expect("signer signs the listing read");
+        let raw = http::request(
+            "GET",
+            &target,
+            AUTHORITY,
+            &[
+                ("Authorization", auth.as_str()),
+                ("Accept", "application/ld+json"),
+            ],
+            None,
+        );
+        http::exchange(stack.proxy_gate(), &raw)
+    };
+    assert_eq!(listing.status, 200, "list reports/: {}", listing.text());
+    let children = contained(&listing.body, &a.pod("reports/"));
+    assert_eq!(
+        children,
+        BTreeSet::from(["out.txt".to_owned(), "seed.txt".to_owned()]),
+        "the listing of reports/ names exactly its two children:\n{}",
+        listing.text()
+    );
+
+    // E3b.8a (review S37): no grant to profile/ is offered. Every ACL that
+    // could govern profile/ (the pod root's, the container's, the card's),
+    // read by the owner, either does not exist or does not name the key;
+    // and the key cannot write the card. The card is not asserted
+    // unreadable: it is public.
+    for acl in [
+        a.root_acl(),
+        a.pod("profile.acl"),
+        a.pod("profile/card.acl"),
+    ] {
+        let resp = stack.signed_as(&a, "GET", &acl, None);
+        match resp.status {
+            404 => {}
+            200 => {
+                let text = resp.text();
+                assert!(
+                    !text.contains(&app_pk.to_string()) && !text.contains(&app_pk.to_hex()),
+                    "{acl} names the application key:\n{text}"
+                );
+            }
+            other => panic!("owner reads {acl}: {other} {}", resp.text()),
+        }
+    }
+    let write_card = send_app(
+        stack.proxy_gate(),
+        "PUT",
+        &a.pod("profile/card"),
+        Some((b"<#me> <#p> <#o> .", "text/turtle")),
+    );
+    assert_eq!(
+        write_card.status,
+        403,
+        "the key cannot write profile/card: {}",
+        write_card.text()
+    );
+
     // 3. Outside grant (private/) and pod root refused 403 by pod server.
     let outside = send_app(
         stack.proxy_gate(),
@@ -390,54 +476,6 @@ fn e3b_8a_direct_signing_app_key_grants_and_gate_confinement() {
         "member key refused on proxy listener: {}",
         member_on_proxy.text()
     );
-
-    // 7. E3b.9 compatibility: a Step 3a gate (whose directory parser ignores
-    //    `app_keys` and holds only `members`) continues serving members while
-    //    refusing the application key with 403 `not_member`.
-    let compat_run = tempfile::tempdir().expect("compat run dir");
-    let (stop_sock, sock_thread) =
-        start_static_gate_sock(compat_run.path(), std::slice::from_ref(&a.pk));
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("rt");
-    let compat_gate = rt
-        .block_on(stratum_gate::start(
-            GateOptions::new(stack.pod_addr().to_string(), compat_run.path())
-                .with_listen("127.0.0.1:0".parse().expect("addr")),
-        ))
-        .expect("start step3a-compat gate");
-    let compat_addr = compat_gate.local_addr();
-    // Wait for compat gate to load the member directory; member A succeeds.
-    eventually(
-        "compat gate serves member A",
-        Duration::from_secs(10),
-        || {
-            let resp = http::exchange(
-                compat_addr,
-                &a.signed_request("GET", &a.pod("notes/item.txt"), None),
-            );
-            (resp.status == 200).then_some(())
-        },
-    );
-    // Application key is refused 403 `forbidden` ("not an active member" /
-    // decision `not_member`) on the Step 3a-style gate.
-    let app_on_old_gate = send_app(compat_addr, "GET", &a.pod("notes/item.txt"), None);
-    assert_eq!(
-        (app_on_old_gate.status, app_on_old_gate.code().as_deref()),
-        (403, Some("forbidden")),
-        "Step 3a gate refuses app key as forbidden/not_member: {}",
-        app_on_old_gate.text()
-    );
-    assert!(
-        app_on_old_gate.text().contains("not an active member"),
-        "Step 3a gate refusal message names non-member: {}",
-        app_on_old_gate.text()
-    );
-    rt.block_on(compat_gate.shutdown());
-    stop_sock.store(true, Ordering::Relaxed);
-    let _ = sock_thread.join();
 }
 
 /// E3b.3: real `stratum-signer keymove` migrates v1 keystore to v2, is
@@ -669,11 +707,14 @@ impl Drop for ScaledPod {
     }
 }
 
-/// Minimal `gate.sock` stand-in serving a static active-member directory for
-/// E3b.11a's scaled rate-limit & negative-control runs.
+/// Minimal `gate.sock` stand-in serving a static directory: `members` as
+/// active members and `app_keys` as (key, owner) pairs, in the shape the
+/// controller sends (both lower-case hex). It records nothing, so several
+/// gates may poll it in turn.
 fn start_static_gate_sock(
     run_dir: &Path,
     members: &[String],
+    app_keys: &[(String, String)],
 ) -> (
     Arc<std::sync::atomic::AtomicBool>,
     std::thread::JoinHandle<()>,
@@ -698,6 +739,10 @@ fn start_static_gate_sock(
             })
         })
         .collect();
+    let app_key_entries: Vec<serde_json::Value> = app_keys
+        .iter()
+        .map(|(pk, owner)| serde_json::json!({ "pk": pk, "owner": owner }))
+        .collect();
     let payload = serde_json::json!({
         "epoch": "0123456789abcdef0123456789abcdef",
         "rev": 1,
@@ -705,7 +750,7 @@ fn start_static_gate_sock(
         "canonical_origin": ORIGIN,
         "pod_writes": "open",
         "members": member_entries,
-        "app_keys": [],
+        "app_keys": app_key_entries,
         "limits": {
             "max_pod_body_bytes": 1_048_576,
             "admission_requests_per_minute": 60
@@ -737,138 +782,451 @@ fn start_static_gate_sock(
     (stop, handle)
 }
 
-/// E3b.11a: scaled gate rate limits (1/10th) against real `solid-pod-rs-server`
-/// with `SOLID_POD_NIP98_REPLAY_MAX_SIZE=1000`, plus a negative control with
-/// rate limits disabled proving the pod server returns 401 once the 1,000-entry
-/// replay cache fills.
-#[test]
-fn e3b_11a_rate_limits_prevent_replay_cache_exhaustion_against_real_pod_server() {
-    let keys: Vec<NostrSecretKey> = (1u8..=6)
-        .map(|b| NostrSecretKey::from_hex(&format!("{b:02x}").repeat(32)).expect("key"))
-        .collect();
-    let pks: Vec<String> = keys.iter().map(|k| k.public().to_hex()).collect();
+/// A request signed by `secret` now, with a fresh nonce.
+fn signed_by(
+    secret: &NostrSecretKey,
+    method: &str,
+    target: &str,
+    body: Option<(&[u8], &str)>,
+) -> Vec<u8> {
+    let nonce = random_hex16();
+    let auth = http::sign_with_tags(
+        secret,
+        method,
+        &format!("{ORIGIN}{target}"),
+        body.map(|(bytes, _)| bytes),
+        now_secs(),
+        &[["nonce", &nonce]],
+    );
+    let mut headers = vec![("Authorization", auth.as_str())];
+    if let Some((_, content_type)) = body {
+        headers.push(("Content-Type", content_type));
+    }
+    http::request(method, target, AUTHORITY, &headers, body.map(|(b, _)| b))
+}
 
-    let run_burst = |limits: Option<PodRateLimits>,
-                     max_requests_per_thread: usize,
-                     max_duration: Duration|
-     -> (usize, usize, usize) {
-        let pod = ScaledPod::start(1000);
-        for pk in &pks {
-            pod.provision(pk);
-        }
-        let run_dir = tempfile::tempdir().expect("run dir");
-        let (stop_sock, sock_thread) = start_static_gate_sock(run_dir.path(), &pks);
+/// A loopback port free a moment ago.
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port()
+}
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .expect("rt");
-        let options = GateOptions::new(pod.addr.to_string(), run_dir.path())
-            .with_listen("127.0.0.1:0".parse().expect("addr"))
-            .with_pod_rate_limits(limits);
-        let gate = rt
-            .block_on(stratum_gate::start(options))
-            .expect("start gate");
-        let gate_addr = gate.local_addr();
+/// A fresh random secret key.
+fn random_key() -> NostrSecretKey {
+    NostrSecretKey::from_hex(&hex::encode(random_bytes(32))).expect("random key")
+}
 
-        // Wait until gate loads the directory (first signed request succeeds).
-        eventually(
-            "gate loads static directory",
-            Duration::from_secs(10),
-            || {
-                let target = format!("/pods/{}/", pks[0]);
-                let nonce = random_hex16();
-                let auth = http::sign_with_tags(
-                    &keys[0],
-                    "GET",
-                    &format!("{ORIGIN}{target}"),
-                    None,
-                    now_secs(),
-                    &[["nonce", &nonce]],
-                );
-                let req =
-                    http::request("GET", &target, AUTHORITY, &[("Authorization", &auth)], None);
-                let resp = http::exchange(gate_addr, &req);
-                (resp.status == 200).then_some(())
-            },
+/// Starts a gate binary on the run directory and pod server given, with
+/// `extra` flags, and waits until it accepts connections on `listen`.
+fn spawn_gate(
+    binary: &Path,
+    listen: SocketAddr,
+    extra: &[String],
+    pod: SocketAddr,
+    run_dir: &Path,
+    logs: &Path,
+) -> Proc {
+    let mut command = Command::new(binary);
+    command
+        .arg("--listen")
+        .arg(listen.to_string())
+        .args(extra)
+        .arg("--upstream")
+        .arg(pod.to_string())
+        .arg("--run-dir")
+        .arg(run_dir)
+        .env("RUST_LOG", "info");
+    let mut gate = Proc::spawn("gate", command, logs);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while TcpStream::connect(listen).is_err() {
+        assert!(
+            gate.exited().is_none(),
+            "gate exited at start:\n{}",
+            gate.logs()
         );
+        assert!(
+            Instant::now() < deadline,
+            "gate did not listen:\n{}",
+            gate.logs()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    gate
+}
 
-        let ok_count = Arc::new(AtomicUsize::new(0));
-        let rate_limited_count = Arc::new(AtomicUsize::new(0));
-        let pod_401_count = Arc::new(AtomicUsize::new(0));
-        let deadline = Instant::now() + max_duration;
+/// E3b.9: the Step 3a gate as built (compiled from this repository's
+/// history, see `support::step3a_gate`), given a directory that lists an
+/// application key in `app_keys`, refuses that key's otherwise valid signed
+/// pod request 403 `not_member`, exactly as it refuses a key listed nowhere,
+/// and keeps serving the member before and after.
+///
+/// The same directory and the same request are first given to the current
+/// gate, which forwards the request on its proxy listener: so the request
+/// is valid, the directory's `app_keys` entry is well formed, and the Step
+/// 3a gate's refusal comes from its parser ignoring the field.
+#[test]
+fn e3b_9_step3a_gate_as_built_refuses_app_key_not_member_and_keeps_serving_members() {
+    let step3a = step3a_gate();
+    let logs = tempfile::tempdir().expect("logs");
 
-        std::thread::scope(|s| {
-            for (idx, secret) in keys.iter().enumerate() {
-                let pk = pks[idx].clone();
-                let ok = Arc::clone(&ok_count);
-                let rl = Arc::clone(&rate_limited_count);
-                let u401 = Arc::clone(&pod_401_count);
-                s.spawn(move || {
-                    let target = format!("/pods/{pk}/");
-                    let url = format!("{ORIGIN}{target}");
-                    for _ in 0..max_requests_per_thread {
-                        if Instant::now() >= deadline {
-                            break;
-                        }
-                        let nonce = random_hex16();
-                        let auth = http::sign_with_tags(
-                            secret,
-                            "GET",
-                            &url,
-                            None,
-                            now_secs(),
-                            &[["nonce", &nonce]],
-                        );
-                        let req = http::request(
-                            "GET",
-                            &target,
-                            AUTHORITY,
-                            &[("Authorization", &auth)],
-                            None,
-                        );
-                        if let Some(resp) = http::try_exchange(gate_addr, &req) {
-                            match resp.status {
-                                200 => {
-                                    ok.fetch_add(1, Ordering::Relaxed);
-                                }
-                                429 => {
-                                    rl.fetch_add(1, Ordering::Relaxed);
-                                }
-                                401 => {
-                                    u401.fetch_add(1, Ordering::Relaxed);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
-        rt.block_on(gate.shutdown());
-        stop_sock.store(true, Ordering::Relaxed);
-        let _ = sock_thread.join();
-        (
-            ok_count.load(Ordering::Relaxed),
-            rate_limited_count.load(Ordering::Relaxed),
-            pod_401_count.load(Ordering::Relaxed),
-        )
+    // The Step 3a binary predates the proxy listener: it refuses the flag
+    // and exits at once. A gate that knows the flag starts and keeps
+    // running, so it is given ten seconds and then killed.
+    let mut pinned = Proc::spawn(
+        "step3a-pin",
+        {
+            let mut command = Command::new(step3a);
+            command
+                .args(["--proxy-listen", "127.0.0.1:0", "--upstream", "127.0.0.1:1"])
+                .arg("--run-dir")
+                .arg(logs.path());
+            command
+        },
+        logs.path(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = pinned.exited() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
     };
-
-    // 1. Negative control: limits disabled -> 6 threads easily exceed 1,000
-    //    requests and the real pod server returns 401 when its replay cache fills!
-    let (neg_ok, neg_429, neg_401) = run_burst(None, 220, Duration::from_secs(20));
-    assert_eq!(neg_429, 0, "no 429s when limits disabled");
     assert!(
-        neg_ok >= 990 && neg_401 > 0,
-        "negative control must hit pod replay-cache 401: ok={neg_ok} 401={neg_401}"
+        status.is_some_and(|s| !s.success())
+            && pinned
+                .logs()
+                .contains("unexpected argument '--proxy-listen'"),
+        "the Step 3a gate must refuse --proxy-listen; it {}:\n{}",
+        if status.is_none() {
+            "kept running"
+        } else {
+            "exited"
+        },
+        pinned.logs()
+    );
+    drop(pinned);
+
+    let owner = random_key();
+    let app = random_key();
+    let stranger = random_key();
+    let owner_pk = owner.public().to_hex();
+    let app_pk = app.public().to_hex();
+    let owner_did = format!("did:nostr:{owner_pk}");
+    let app_did = format!("did:nostr:{app_pk}");
+
+    let pod = ScaledPod::start(10_000);
+    pod.provision(&owner_pk);
+    let run_dir = tempfile::tempdir().expect("run dir");
+    let (stop_sock, sock_thread) = start_static_gate_sock(
+        run_dir.path(),
+        std::slice::from_ref(&owner_pk),
+        &[(app_pk, owner_pk.clone())],
+    );
+    let item = format!("/pods/{owner_pk}/notes/item.txt");
+    let notes = format!("/pods/{owner_pk}/notes/");
+    let notes_acl = format!("/pods/{owner_pk}/notes.acl");
+
+    // The current gate: the owner writes a resource and grants the
+    // application key Read on its container; the key reads it through the
+    // proxy listener.
+    let member = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let proxy = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let mut current = spawn_gate(
+        &binaries().gate,
+        member,
+        &["--proxy-listen".to_owned(), proxy.to_string()],
+        pod.addr,
+        run_dir.path(),
+        logs.path(),
+    );
+    eventually(
+        "current gate admits the owner",
+        Duration::from_secs(15),
+        || {
+            let resp = http::exchange(
+                member,
+                &signed_by(&owner, "PUT", &item, Some((b"hello notes", "text/plain"))),
+            );
+            (200..300).contains(&resp.status).then_some(())
+        },
+    );
+    let acl = container_acl(
+        &owner_did,
+        &format!("{ORIGIN}{notes}"),
+        &app_did,
+        "acl:Read",
+    );
+    let put_acl = http::exchange(
+        member,
+        &signed_by(
+            &owner,
+            "PUT",
+            &notes_acl,
+            Some((acl.as_bytes(), "text/turtle")),
+        ),
+    );
+    assert!(
+        (200..300).contains(&put_acl.status),
+        "owner grants the key: {} {}",
+        put_acl.status,
+        put_acl.text()
+    );
+    let control = http::exchange(proxy, &signed_by(&app, "GET", &item, None));
+    assert_eq!(
+        (control.status, control.body.as_slice()),
+        (200, b"hello notes".as_slice()),
+        "the current gate forwards the key's request on its proxy listener: {}\n{}",
+        control.text(),
+        current.logs()
+    );
+    current.terminate();
+
+    // The Step 3a gate on the same directory and pod server.
+    let old_listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let old = spawn_gate(
+        step3a,
+        old_listen,
+        &[],
+        pod.addr,
+        run_dir.path(),
+        logs.path(),
+    );
+    eventually(
+        "Step 3a gate serves the owner",
+        Duration::from_secs(15),
+        || {
+            let resp = http::exchange(old_listen, &signed_by(&owner, "GET", &item, None));
+            (resp.status == 200).then_some(())
+        },
+    );
+    let refused = http::exchange(old_listen, &signed_by(&app, "GET", &item, None));
+    assert_eq!(
+        (refused.status, refused.code().as_deref()),
+        (403, Some("forbidden")),
+        "the Step 3a gate refuses the application key: {}\n{}",
+        refused.text(),
+        old.logs()
+    );
+    assert!(
+        refused.text().contains("requester is not an active member"),
+        "decision not_member: {}",
+        refused.text()
+    );
+    // Earlier refusals are unchanged: a key listed nowhere gets the same.
+    let unlisted = http::exchange(old_listen, &signed_by(&stranger, "GET", &item, None));
+    assert_eq!(
+        (unlisted.status, unlisted.body.as_slice()),
+        (refused.status, refused.body.as_slice()),
+        "the application key is refused exactly as an unlisted key"
+    );
+    // And the member is still served, read and write.
+    let read = http::exchange(old_listen, &signed_by(&owner, "GET", &item, None));
+    assert_eq!(
+        (read.status, read.body.as_slice()),
+        (200, b"hello notes".as_slice())
+    );
+    let write = http::exchange(
+        old_listen,
+        &signed_by(&owner, "PUT", &item, Some((b"still served", "text/plain"))),
+    );
+    assert!(
+        (200..300).contains(&write.status),
+        "the Step 3a gate keeps serving member writes: {}",
+        write.text()
+    );
+    let listing = http::exchange(old_listen, &signed_by(&owner, "GET", &notes, None));
+    assert_eq!(listing.status, 200, "member lists the container");
+
+    drop(old);
+    stop_sock.store(true, Ordering::Relaxed);
+    let _ = sock_thread.join();
+}
+
+/// What one principal saw in one E3b.11a load phase.
+#[derive(Debug, Default)]
+struct PrincipalOutcome {
+    /// 200: forwarded and answered by the pod server.
+    ok: usize,
+    /// 429 from the gate with a valid `Retry-After`.
+    limited: usize,
+    /// The pod server's own 401 (empty body, `WWW-Authenticate: Nostr`).
+    pod_401: usize,
+    /// Anything else, described; the first few are kept, all are counted.
+    unexpected: usize,
+    examples: Vec<String>,
+}
+
+impl PrincipalOutcome {
+    fn note_unexpected(&mut self, what: String) {
+        self.unexpected += 1;
+        if self.examples.len() < 5 {
+            self.examples.push(what);
+        }
+    }
+}
+
+/// Classifies one response of the load; `None` is a request that got no
+/// response at all, which is itself unexpected.
+fn classify(outcome: &mut PrincipalOutcome, resp: Option<http::Response>) {
+    let Some(resp) = resp else {
+        outcome.note_unexpected("no response".to_owned());
+        return;
+    };
+    match resp.status {
+        200 => outcome.ok += 1,
+        429 => match resp.header("Retry-After").map(str::parse::<u64>) {
+            Some(Ok(secs)) if secs >= 1 => outcome.limited += 1,
+            other => outcome.note_unexpected(format!("429 with Retry-After {other:?}")),
+        },
+        401 if resp.body.is_empty()
+            && resp
+                .header("WWW-Authenticate")
+                .is_some_and(|value| value.starts_with("Nostr")) =>
+        {
+            outcome.pod_401 += 1;
+        }
+        status => outcome.note_unexpected(format!("{status} {}", resp.text())),
+    }
+}
+
+/// The shortest gap between two requests of one principal. Far above every
+/// scaled limit (100 a second against 1), it bounds the sockets a 200 s run
+/// opens; without it a phase could exhaust the loopback port range and
+/// fail on that instead.
+const LOAD_GAP: Duration = Duration::from_millis(10);
+
+/// One E3b.11a load phase: a fresh pod server whose replay cache holds
+/// 1,000 entries, a gate with `limits` (none: the limits removed), and the
+/// six principals sending for `duration`. Returns each principal's outcome
+/// and the measured length of the phase.
+fn load_phase(
+    keys: &[NostrSecretKey],
+    limits: Option<PodRateLimits>,
+    duration: Duration,
+) -> (Vec<PrincipalOutcome>, Duration) {
+    let pks: Vec<String> = keys.iter().map(|k| k.public().to_hex()).collect();
+    let pod = ScaledPod::start(1000);
+    for pk in &pks {
+        pod.provision(pk);
+    }
+    let run_dir = tempfile::tempdir().expect("run dir");
+    let (stop_sock, sock_thread) = start_static_gate_sock(run_dir.path(), &pks, &[]);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let options = GateOptions::new(pod.addr.to_string(), run_dir.path())
+        .with_listen("127.0.0.1:0".parse().expect("addr"))
+        .with_pod_rate_limits(limits);
+    let gate = rt
+        .block_on(stratum_gate::start(options))
+        .expect("start gate");
+    let gate_addr = gate.local_addr();
+
+    // The gate has loaded the directory once a principal is served. This
+    // takes a token from that principal's bucket and the node's, and spends
+    // one replay entry; the bounds below allow for it.
+    eventually(
+        "gate loads static directory",
+        Duration::from_secs(10),
+        || {
+            let target = format!("/pods/{}/", pks[0]);
+            let resp = http::exchange(gate_addr, &signed_by(&keys[0], "GET", &target, None));
+            (resp.status == 200).then_some(())
+        },
     );
 
-    // 2. Positive test: 1/10th scaled limits (1/s burst 2 per principal,
-    //    2/s burst 2 app keys, 4/s burst 4 node) -> zero 401s, many 429s,
-    //    and accepted requests strictly bounded well below 1,000.
+    let started = Instant::now();
+    let deadline = started + duration;
+    let outcomes = std::thread::scope(|s| {
+        let handles: Vec<_> = keys
+            .iter()
+            .zip(&pks)
+            .map(|(secret, pk)| {
+                s.spawn(move || {
+                    let target = format!("/pods/{pk}/");
+                    let mut outcome = PrincipalOutcome::default();
+                    while Instant::now() < deadline {
+                        let sent = Instant::now();
+                        let resp =
+                            http::try_exchange(gate_addr, &signed_by(secret, "GET", &target, None));
+                        classify(&mut outcome, resp);
+                        if let Some(rest) = LOAD_GAP.checked_sub(sent.elapsed()) {
+                            std::thread::sleep(rest);
+                        }
+                    }
+                    outcome
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("load thread"))
+            .collect::<Vec<_>>()
+    });
+    let elapsed = started.elapsed();
+
+    rt.block_on(gate.shutdown());
+    stop_sock.store(true, Ordering::Relaxed);
+    let _ = sock_thread.join();
+    (outcomes, elapsed)
+}
+
+/// One line per phase for the test output: (forwarded, 429, pod 401,
+/// other) for each principal.
+fn summary(outcomes: &[PrincipalOutcome]) -> String {
+    outcomes
+        .iter()
+        .map(|o| format!("({} {} {} {})", o.ok, o.limited, o.pod_401, o.unexpected))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// E3b.11a's end-to-end load, both phases in one run, each `duration` long.
+///
+/// Negative control: the limits removed, and the pod server's 401 appears
+/// for every principal, with no 429 and nothing else. With the scaled
+/// limits (per principal 1 a second, burst 2; application keys 2, burst 2;
+/// the node 4, burst 4): no 401, every principal refused 429, no other
+/// outcome, and what was forwarded within each bucket's bound for the
+/// measured time (one more token for the bucket's refill falling inside the
+/// last second).
+#[expect(
+    clippy::print_stderr,
+    reason = "one line of counts per phase, the evidence a long run leaves"
+)]
+fn e3b_11a_load(duration: Duration) {
+    let keys: Vec<NostrSecretKey> = (0..6).map(|_| random_key()).collect();
+
+    let (negative, neg_elapsed) = load_phase(&keys, None, duration);
+    let neg_ok: usize = negative.iter().map(|o| o.ok).sum();
+    eprintln!(
+        "E3b.11a negative control, {neg_elapsed:?}: {}",
+        summary(&negative)
+    );
+    for (i, outcome) in negative.iter().enumerate() {
+        assert_eq!(
+            (outcome.limited, outcome.unexpected),
+            (0, 0),
+            "negative control, principal {i}: no 429 and no other outcome: {outcome:?}"
+        );
+        assert!(
+            outcome.pod_401 > 0,
+            "negative control, principal {i}: the pod server's 401 appears: {outcome:?}"
+        );
+    }
+    assert!(
+        neg_ok >= 990,
+        "negative control: about 1,000 requests forwarded before the cache filled, {neg_ok} in {neg_elapsed:?}"
+    );
+
     let scaled = PodRateLimits {
         per_principal_rate: 1,
         per_principal_burst: 2,
@@ -877,236 +1235,53 @@ fn e3b_11a_rate_limits_prevent_replay_cache_exhaustion_against_real_pod_server()
         node_rate: 4,
         node_burst: 4,
     };
-    let (pos_ok, pos_429, pos_401) = run_burst(Some(scaled), 120, Duration::from_secs(4));
-    assert_eq!(
-        pos_401, 0,
-        "scaled rate limits must produce zero 401s from pod server: ok={pos_ok} 429={pos_429} 401={pos_401}"
-    );
-    assert!(
-        pos_429 > 50,
-        "excess load must receive 429 from gate: ok={pos_ok} 429={pos_429}"
-    );
-    assert!(
-        pos_ok <= 30,
-        "4 req/s + burst 4 over 4s stays strictly bounded: ok={pos_ok}"
-    );
-}
-
-/// Minimal structured view of one service block in `deploy/compose.yml`.
-#[derive(Debug, Default)]
-struct ComposeService {
-    network_mode: Option<String>,
-    networks: Vec<String>,
-    volumes: Vec<String>,
-    ports: Vec<String>,
-    profiles: Vec<String>,
-    command: Vec<String>,
-}
-
-/// Parses the `services:` and `networks:` sections of `deploy/compose.yml`
-/// (a fixed, clean YAML layout maintained in this repo).
-fn parse_compose(text: &str) -> (BTreeMap<String, ComposeService>, BTreeMap<String, bool>) {
-    let mut services: BTreeMap<String, ComposeService> = BTreeMap::new();
-    let mut networks_internal: BTreeMap<String, bool> = BTreeMap::new();
-    let mut section = "";
-    let mut current_service: Option<String> = None;
-    let mut current_field = "";
-    let mut current_network: Option<String> = None;
-
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = raw_line.len() - raw_line.trim_start().len();
-        if indent == 0 {
-            current_service = None;
-            current_network = None;
-            current_field = "";
-            if let Some(key) = trimmed.strip_suffix(':') {
-                section = key;
-            }
-            continue;
-        }
-        if section == "services" {
-            if indent == 2 {
-                if let Some(name) = trimmed.strip_suffix(':') {
-                    current_service = Some(name.to_owned());
-                    services.entry(name.to_owned()).or_default();
-                    current_field = "";
-                }
-            } else if indent == 4 {
-                if let Some(ref svc_name) = current_service {
-                    let svc = services.get_mut(svc_name).expect("svc");
-                    if let Some((k, v)) = trimmed.split_once(':') {
-                        let k = k.trim();
-                        let v = v.trim();
-                        if k == "network_mode" {
-                            svc.network_mode = Some(v.to_owned());
-                            current_field = "";
-                        } else if v.is_empty() {
-                            current_field = k;
-                        } else {
-                            current_field = "";
-                        }
-                    }
-                }
-            } else if indent >= 6 {
-                if let Some(ref svc_name) = current_service {
-                    let svc = services.get_mut(svc_name).expect("svc");
-                    if let Some(item) = trimmed.strip_prefix("- ") {
-                        let val = item.trim().trim_matches('"').to_owned();
-                        match current_field {
-                            "networks" => svc.networks.push(val),
-                            "volumes" => svc.volumes.push(val),
-                            "ports" => svc.ports.push(val),
-                            "profiles" => svc.profiles.push(val),
-                            "command" => svc.command.push(val),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        } else if section == "networks" {
-            if indent == 2 {
-                if let Some(name) = trimmed.strip_suffix(':') {
-                    current_network = Some(name.to_owned());
-                    networks_internal.entry(name.to_owned()).or_insert(false);
-                }
-            } else if indent == 4 && trimmed == "internal: true" {
-                if let Some(ref net) = current_network {
-                    networks_internal.insert(net.clone(), true);
-                }
-            }
-        }
-    }
-    (services, networks_internal)
-}
-
-/// E3b.33: reads `deploy/compose.yml` and asserts the Step 3b-1 networks,
-/// mounts, ports and profile-gating table.
-#[test]
-fn e3b_33_compose_networks_and_mounts_match_contract() {
-    let compose_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/compose.yml");
-    let text = std::fs::read_to_string(&compose_path).expect("read deploy/compose.yml");
-    let (services, networks) = parse_compose(&text);
-
-    // proxy-gate is internal.
-    assert_eq!(
-        networks.get("proxy-gate"),
-        Some(&true),
-        "proxy-gate must be an internal network"
-    );
-
-    // Signer and offline one-offs have network_mode: none and no networks/ports.
-    for name in ["signer", "signer-recipients", "keymove", "restore", "purge"] {
-        let svc = services
-            .get(name)
-            .unwrap_or_else(|| panic!("service {name} missing from compose.yml"));
+    let (positive, elapsed) = load_phase(&keys, Some(scaled), duration);
+    let secs = usize::try_from(elapsed.as_secs()).expect("secs") + 1;
+    let total_ok: usize = positive.iter().map(|o| o.ok).sum();
+    eprintln!("E3b.11a scaled limits, {elapsed:?}: {}", summary(&positive));
+    for (i, outcome) in positive.iter().enumerate() {
         assert_eq!(
-            svc.network_mode.as_deref(),
-            Some("none"),
-            "{name} must have network_mode: none"
+            (outcome.pod_401, outcome.unexpected),
+            (0, 0),
+            "scaled limits, principal {i}: no 401 from the pod server and no other outcome: {outcome:?}"
         );
-        assert!(svc.networks.is_empty(), "{name} must join no networks");
-        assert!(svc.ports.is_empty(), "{name} must publish no ports");
+        assert!(
+            outcome.limited > 0,
+            "scaled limits, principal {i}: refused 429: {outcome:?}"
+        );
+        assert!(
+            outcome.ok <= 2 + secs,
+            "scaled limits, principal {i}: at most 2 + 1·T forwarded in {elapsed:?}: {outcome:?}"
+        );
     }
-
-    // Profile-gated one-offs stay out of `docker compose up`.
-    for name in ["signer-recipients", "keymove", "restore", "purge"] {
-        let svc = &services[name];
-        assert!(!svc.profiles.is_empty(), "{name} must be profile-gated");
-    }
-
-    // Running (non-profile) services mount rules:
-    let running: Vec<(&String, &ComposeService)> = services
-        .iter()
-        .filter(|(_, svc)| svc.profiles.is_empty())
-        .collect();
-    let mounts_volume = |svc: &ComposeService, vol: &str| -> bool {
-        svc.volumes
-            .iter()
-            .any(|v| v.starts_with(&format!("{vol}:")))
-    };
-
-    // Only signer (among always-on services) mounts `keys`.
-    let keys_mounters: Vec<&str> = running
-        .iter()
-        .filter(|(_, svc)| mounts_volume(svc, "keys"))
-        .map(|(name, _)| name.as_str())
-        .collect();
-    assert_eq!(
-        keys_mounters,
-        ["signer"],
-        "only signer mounts keys among always-on services"
-    );
-
-    // Only signer (rw) and node (ro) mount `signer-admin`.
-    let admin_mounters: Vec<&str> = running
-        .iter()
-        .filter(|(_, svc)| mounts_volume(svc, "signer-admin"))
-        .map(|(name, _)| name.as_str())
-        .collect();
-    assert_eq!(
-        admin_mounters,
-        ["node", "signer"],
-        "only node and signer mount signer-admin"
+    assert!(
+        total_ok <= 4 + 4 * secs,
+        "scaled limits: the node forwards at most 4 + 4·T in {elapsed:?}: {total_ok}"
     );
     assert!(
-        services["node"]
-            .volumes
-            .iter()
-            .any(|v| v == "signer-admin:/run/signer-admin:ro"),
-        "node mounts signer-admin read-only"
+        total_ok + 4 >= 4 * (secs - 1),
+        "scaled limits: the node's allowance is used, so the load is above it: {total_ok} in {elapsed:?}"
     );
+}
 
-    // Only signer mounts `signer-app` in 3b-1 (proxy joins in 3b-2).
-    let app_mounters: Vec<&str> = running
-        .iter()
-        .filter(|(_, svc)| mounts_volume(svc, "signer-app"))
-        .map(|(name, _)| name.as_str())
-        .collect();
-    assert_eq!(
-        app_mounters,
-        ["signer"],
-        "only signer mounts signer-app in 3b-1"
-    );
+/// E3b.11a, short: both phases of [`e3b_11a_load`] for 15 s each.
+///
+/// This shows the limits hold and refuse, and that removing them fills the
+/// cache, but not that the cache never fills with them in place: a replay
+/// entry lives 122 s, so the cache reaches its steady state only after
+/// that. The specified 200 s run is
+/// [`e3b_11a_rate_limits_hold_for_the_specified_200_s`].
+#[test]
+fn e3b_11a_rate_limits_hold_under_short_scaled_load() {
+    e3b_11a_load(Duration::from_secs(15));
+}
 
-    // Gate joins gate-pod, gate-edge, proxy-gate, passes --proxy-listen,
-    // mounts only run:ro, and publishes only 7461 on 127.0.0.1.
-    let gate = &services["gate"];
-    assert_eq!(
-        gate.networks,
-        ["gate-pod", "gate-edge", "proxy-gate"],
-        "gate networks"
-    );
-    assert_eq!(
-        gate.volumes,
-        ["run:/var/lib/stratum-run:ro"],
-        "gate mounts only run:ro"
-    );
-    assert_eq!(
-        gate.ports.len(),
-        1,
-        "gate adds no new published port: {:?}",
-        gate.ports
-    );
-    assert!(
-        gate.ports[0].starts_with("127.0.0.1:") && gate.ports[0].ends_with(":7461"),
-        "gate publishes only 7461 on loopback: {:?}",
-        gate.ports
-    );
-    assert!(
-        gate.command.iter().any(|c| c == "--proxy-listen"),
-        "gate runs with --proxy-listen"
-    );
-
-    // Offline one-off mounts:
-    assert!(mounts_volume(&services["keymove"], "state"));
-    assert!(mounts_volume(&services["keymove"], "keys"));
-    assert!(mounts_volume(&services["signer-recipients"], "keys"));
-    assert!(!mounts_volume(&services["signer-recipients"], "state"));
-    assert!(mounts_volume(&services["restore"], "keys"));
+/// E3b.11a as specified: six principals for 200 s, with the negative
+/// control in the same run.
+#[test]
+#[ignore = "E3b.11a at the contract's length: two 200 s load phases, about seven minutes; run with --ignored"]
+fn e3b_11a_rate_limits_hold_for_the_specified_200_s() {
+    e3b_11a_load(Duration::from_secs(200));
 }
 
 /// E3b.4 & E3b.30: backup, restore and verify-restore with two application

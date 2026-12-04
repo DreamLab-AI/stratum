@@ -241,7 +241,7 @@ pub fn import_keystore(
 
 /// Parses an export plaintext of either version.
 pub(crate) fn parse_plaintext(plaintext: &[u8]) -> Result<StagedKeystore, KeystoreFormatError> {
-    if plaintext.starts_with(b"stratum-keystore v") {
+    if plaintext.starts_with(crate::KEYSTORE_HEADER_PREFIX.as_bytes()) {
         let node = KeyMaterial::decode(plaintext)?;
         return Ok(StagedKeystore {
             node,
