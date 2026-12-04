@@ -61,7 +61,9 @@ pub const ARCHIVE_FORMAT_VERSION: u32 = 1;
 const MAX_ARCHIVE_MANIFEST_BYTES: u64 = 64 * 1024;
 
 /// Largest encrypted pod file accepted: 4 TiB, as for a backup's pod
-/// archive. The manifest states the exact size.
+/// archive. The manifest states the exact size. Creation refuses a larger
+/// file too, so no archive is recorded that `verify-archive` would refuse
+/// (review R31).
 const MAX_ARCHIVE_POD_BYTES: u64 = 4 << 40;
 
 /// The content of an archive's signed manifest.
@@ -105,9 +107,10 @@ pub(crate) struct ArchiveJob<'a> {
     pub(crate) member: DidNostr,
     pub(crate) generation: u64,
     pub(crate) suspension: u64,
-    /// Confirms, once the pod data has been read and before anything is
-    /// published, that the gate which drained is still drained and
-    /// untainted; the error is the reason it is not.
+    /// Confirms, once the pod data has been read, hashed and signed and
+    /// immediately before the archive is renamed into place, that the gate
+    /// which drained is still drained and untainted; the error is the
+    /// reason it is not.
     pub(crate) still_quiet: &'a dyn Fn() -> Result<(), String>,
 }
 
@@ -129,6 +132,18 @@ pub(crate) enum ArchiveError {
     /// The gate did not stay drained while the pod data was read.
     #[error("the gate did not stay quiet during the archive: {0}")]
     GateUnavailable(String),
+    /// The encrypted file is larger than `verify-archive` accepts.
+    #[error("the encrypted archive is {0} bytes, more than the 4 TiB verify-archive accepts")]
+    TooLarge(u64),
+}
+
+/// Refuses an encrypted file `verify-archive` would refuse for its size.
+fn check_size(size: u64) -> Result<(), ArchiveError> {
+    if size > MAX_ARCHIVE_POD_BYTES {
+        Err(ArchiveError::TooLarge(size))
+    } else {
+        Ok(())
+    }
 }
 
 fn io_step(step: &'static str) -> impl FnOnce(io::Error) -> ArchiveError {
@@ -160,10 +175,10 @@ pub(crate) fn create(
         .map_err(io_step("pod archive"))?;
     let facts = podarchive::write_member(job.pod_data_dir, &job.member, file, recipients)
         .map_err(ArchiveError::Pod)?;
-    (job.still_quiet)().map_err(ArchiveError::GateUnavailable)?;
 
     let (sha256, size) =
         fsutil::hash_file(&staging.join(ARCHIVE_POD_FILE)).map_err(io_step("hashing"))?;
+    check_size(size)?;
     let manifest = ArchiveManifest {
         format: ARCHIVE_FORMAT_NAME.to_owned(),
         format_version: ARCHIVE_FORMAT_VERSION,
@@ -190,6 +205,8 @@ pub(crate) fn create(
         .map_err(io_step("manifest write"))?;
     fsutil::sync_dir(&staging).map_err(io_step("staging sync"))?;
     let path = backup_dir.join(&name);
+    // The last check before publishing, as a backup does (review R30).
+    (job.still_quiet)().map_err(ArchiveError::GateUnavailable)?;
     fs::rename(&staging, &path).map_err(io_step("rename"))?;
     guard.disarm();
     if let Err(err) = fsutil::sync_dir(backup_dir) {
@@ -433,4 +450,90 @@ fn parse_manifest(
         return Err(VerifyArchiveError::ManifestFormat);
     }
     Ok((manifest, event))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use stratum_node_core::{NostrSecretKey, UnixTime};
+    use stratum_signer::{NodeSigner, PqRecipient};
+
+    use super::{
+        check_size, create, ArchiveError, ArchiveJob, ARCHIVE_MANIFEST, MAX_ARCHIVE_POD_BYTES,
+    };
+    use crate::boot::BACKUP_STAGING_PREFIX;
+
+    /// Review R30: the last gate check runs after the pod data is hashed and
+    /// the manifest signed and written, immediately before the rename; a
+    /// failure there publishes nothing and leaves no staging directory.
+    #[test]
+    fn r30_the_gate_is_checked_last_before_publishing() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).expect("state directory");
+        let signer = NodeSigner::create_or_load(&state).expect("signer");
+        let identity = age::pq::Identity::generate();
+        let recipient: PqRecipient = identity.to_public().to_string().parse().expect("recipient");
+        let member = NostrSecretKey::from_hex(&"11".repeat(32))
+            .expect("fixed key")
+            .public();
+        let pods = dir.path().join("data").join("pods");
+        std::fs::create_dir_all(pods.join(member.to_hex())).expect("pod");
+        std::fs::write(pods.join(member.to_hex()).join("x"), b"x").expect("file");
+        let backups = dir.path().join("backups");
+        let manifest_written = Cell::new(None);
+        let still_quiet = || {
+            let staged = std::fs::read_dir(&backups)
+                .expect("backup directory")
+                .map(|entry| entry.expect("entry").path())
+                .find(|path| {
+                    path.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(BACKUP_STAGING_PREFIX))
+                })
+                .expect("a staging directory");
+            manifest_written.set(Some(staged.join(ARCHIVE_MANIFEST).is_file()));
+            Err("the gate changed".to_owned())
+        };
+        let job = ArchiveJob {
+            signer: &signer,
+            pod_data_dir: &dir.path().join("data"),
+            member,
+            generation: 1,
+            suspension: 1,
+            still_quiet: &still_quiet,
+        };
+        let result = create(&job, &backups, &[recipient], UnixTime::from_secs(1_000));
+        assert!(
+            matches!(&result, Err(ArchiveError::GateUnavailable(reason)) if reason == "the gate changed"),
+            "refused: {result:?}"
+        );
+        assert_eq!(
+            manifest_written.get(),
+            Some(true),
+            "checked after the manifest was signed and written"
+        );
+        assert_eq!(
+            std::fs::read_dir(&backups).expect("listing").count(),
+            0,
+            "nothing published, staging removed"
+        );
+    }
+
+    /// Review R31: creation refuses a ciphertext larger than verification
+    /// accepts, and accepts exactly the limit.
+    #[test]
+    fn r31_creation_shares_the_verification_size_limit() {
+        assert!(
+            check_size(MAX_ARCHIVE_POD_BYTES).is_ok(),
+            "4 TiB is accepted"
+        );
+        assert!(
+            matches!(
+                check_size(MAX_ARCHIVE_POD_BYTES + 1),
+                Err(ArchiveError::TooLarge(size)) if size == MAX_ARCHIVE_POD_BYTES + 1
+            ),
+            "one byte more is refused"
+        );
+    }
 }

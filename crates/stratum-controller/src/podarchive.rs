@@ -111,6 +111,15 @@ pub enum PodArchiveError {
     /// A member's archive holds an entry outside that member's pod data.
     #[error("archive entry is outside the member's pod data")]
     OutsideMember,
+    /// An archive directory entry carries a payload; directories carry
+    /// none.
+    #[error("archive directory entry carries a payload")]
+    DirectoryPayload,
+    /// The pod data holds an entry with a pod data name but another type
+    /// (a `<pk>` that is not a directory, a `<pk>.<suffix>` that is not a
+    /// regular file); the message names it. Nothing is archived.
+    #[error("{0}")]
+    NotPodData(String),
 }
 
 /// Where extracted entries go.
@@ -133,6 +142,11 @@ pub(crate) enum Scope<'a> {
 }
 
 impl Scope<'_> {
+    /// Whether an entry at `relative` of type `kind` may be in an archive
+    /// of this scope. A member's archive holds `pods/` and the member's pod
+    /// data as [`crate::poddata`] defines it: the directory `pods/<pk>` and
+    /// anything below it, and the regular files `pods/<pk>.<suffix>`, with
+    /// nothing below them (review R21).
     fn admits(self, relative: &Path, kind: tar::EntryType) -> bool {
         let Scope::Member(pk) = self else {
             return true;
@@ -141,10 +155,19 @@ impl Scope<'_> {
         if parts.next() != Some(Component::Normal(OsStr::new(crate::poddata::PODS_DIR))) {
             return false;
         }
-        match parts.next() {
-            None => kind == tar::EntryType::Directory,
-            Some(Component::Normal(name)) => crate::poddata::is_pod_entry(name.as_bytes(), pk),
-            Some(_) => false,
+        let name = match parts.next() {
+            None => return kind == tar::EntryType::Directory,
+            Some(Component::Normal(name)) => name.as_bytes(),
+            Some(_) => return false,
+        };
+        if !crate::poddata::is_pod_entry(name, pk) {
+            return false;
+        }
+        let deeper = parts.next().is_some();
+        if name == pk.as_bytes() {
+            deeper || kind == tar::EntryType::Directory
+        } else {
+            !deeper && kind == tar::EntryType::Regular
         }
     }
 }
@@ -185,7 +208,12 @@ pub(crate) fn write_member(
     output: File,
     recipients: &[PqRecipient],
 ) -> Result<PodArchiveFacts, PodArchiveError> {
-    let names = crate::poddata::entry_names(pod_data_dir, did).map_err(PodArchiveError::Io)?;
+    let names = crate::poddata::entry_names(pod_data_dir, did).map_err(|err| match err {
+        crate::poddata::SelectError::Io(err) => PodArchiveError::Io(err),
+        wrong @ crate::poddata::SelectError::WrongType { .. } => {
+            PodArchiveError::NotPodData(wrong.to_string())
+        }
+    })?;
     let encrypted =
         ArchiveWriter::new(BufWriter::new(output), recipients).map_err(PodArchiveError::Encrypt)?;
     let compressed = zstd::Encoder::new(encrypted, ZSTD_LEVEL).map_err(PodArchiveError::Io)?;
@@ -418,6 +446,16 @@ pub(crate) fn extract_into<R: Read>(
             return Err(PodArchiveError::DuplicateEntry);
         }
         if kind == tar::EntryType::Directory {
+            // A directory carries no payload; one that did would be skipped
+            // by the reader without counting towards the byte limit
+            // (review R29).
+            let size = entry
+                .header()
+                .size()
+                .map_err(|_| PodArchiveError::Malformed)?;
+            if size != 0 {
+                return Err(PodArchiveError::DirectoryPayload);
+            }
             if let Sink::Dir(dest) = sink {
                 make_dir(dest, &relative)?;
             }
@@ -605,6 +643,12 @@ mod tests {
             (format!("pods/{pk}x/a"), file),
             (format!("pods/{pk}0.acl"), file),
             (format!("pods/{}", pk.replace("79be", "79bf")), dir),
+            // Review R21: the types the definition names, and nothing below
+            // a metadata file.
+            (format!("pods/{pk}"), file),
+            (format!("pods/{pk}.acl"), dir),
+            (format!("pods/{pk}.acl/inside"), file),
+            (format!("pods/{pk}.x/y"), dir),
         ] {
             assert!(!scope.admits(Path::new(&path), kind), "refuses {path}");
         }
@@ -626,5 +670,34 @@ mod tests {
                 "refused: {bad:?}"
             );
         }
+    }
+
+    /// Review R29: a directory entry with a payload is refused; the payload
+    /// would otherwise be skipped without counting towards the byte limit.
+    #[test]
+    fn r29_a_directory_entry_with_a_payload_is_refused() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut head = super::header(tar::EntryType::Directory, 100, 0o700, 0);
+        builder
+            .append_data(&mut head, "d", &[7_u8; 100][..])
+            .expect("entry");
+        let tar = builder.into_inner().expect("tar");
+        let (file, identity) = archive_of(dir.path(), &tar);
+        let dest = dir.path().join("out");
+        std::fs::create_dir(&dest).expect("dest");
+        let refused = extract(
+            file,
+            &identity,
+            &dest,
+            PodArchiveFacts {
+                entries: 1,
+                bytes: 0,
+            },
+        );
+        assert!(
+            matches!(refused, Err(PodArchiveError::DirectoryPayload)),
+            "refused: {refused:?}"
+        );
     }
 }

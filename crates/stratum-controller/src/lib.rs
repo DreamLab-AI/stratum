@@ -50,7 +50,7 @@
 //! |---|---|
 //! | `POST /api/v1/members/{pk}/suspend` | `provisioned` or `active` → `suspended`; answers `{state, enforcement, directory_rev, suspension}` |
 //! | `POST /api/v1/members/{pk}/resume` | `suspended` → the state it remembered; `{state}` |
-//! | `POST /api/v1/members/{pk}/archive` | the administrator's encrypted archive of a suspended member whose suspension is `enforced`; `{directory, entries, bytes, manifest}` |
+//! | `POST /api/v1/members/{pk}/archive` | the administrator's encrypted archive of a suspended member whose suspension is `enforced`, refused for 310 s after the start and after the last answer to a replaced gate; `{directory, entries, bytes, manifest}` |
 //! | `POST /api/v1/members/{pk}/remove` | `suspended` → `removed`, with `require_archive` (default `true`); `{did, state, purge_not_before, archive, other_members_grants: "untouched"}` |
 //! | `GET /api/v1/members/{pk}` | one member as it is now, with current `enforcement`; never stored |
 //!
@@ -82,10 +82,13 @@
 //! 409 `pod_data_present` while any of its pod data is on disk.
 //!
 //! **Pod data** is one set of names, defined once: the directory
-//! `pods/<pk>/` under the pod data root and every entry of `pods/` named
-//! `<pk>.` and a non-empty suffix. The quota measurer, the archive, purge
-//! and the `pod_data_present` test all use it; a name that merely starts
-//! with the key never matches.
+//! `pods/<pk>/` under the pod data root and every regular file of `pods/`
+//! named `<pk>.` and a non-empty suffix. The quota measurer, the archive,
+//! purge and the `pod_data_present` test all use it; a name that merely
+//! starts with the key never matches. The `pod_data_present` test counts a
+//! matching name of any type; the other three refuse one of the wrong type.
+//! Purge and the measurement never cross a mount point, and purge refuses
+//! where the kernel reports no mount IDs.
 //!
 //! **Quota.** One pod at a time, on a blocking worker holding no store or
 //! directory lock, rounds [`MEASURE_INTERVAL`] apart, and each pod right
@@ -95,7 +98,10 @@
 //! [`SLOW_MEASUREMENT`] is a warning.
 //!
 //! **Archive.** After the stored-response lookup, the suspended and
-//! enforced checks and the shared backup/archive flag, the archive takes
+//! enforced checks, the replaced-gate hold (refused for
+//! [`ENFORCEMENT_FALLBACK`] after the later of the start and the last
+//! answer sent to a replaced gate, whose lease may still run) and the
+//! shared backup/archive flag, the archive takes
 //! the writer lock, pauses writes, waits for the gate to report itself
 //! drained and untainted, reads only that member's pod data, and writes
 //! `<backup_dir>/archive-<time>-<hex>/` holding [`ARCHIVE_POD_FILE`] (tar,

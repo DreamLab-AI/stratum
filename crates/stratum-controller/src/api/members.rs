@@ -435,7 +435,11 @@ pub(super) fn cancel(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
 /// last error and answers 503 `pod_unavailable`; nothing is audited or
 /// stored, so the request can be retried. The member is read again once
 /// the writer lock is held, so a cancel that committed while this repair
-/// waited is refused with no pod call.
+/// waited is refused with no pod call. Under the same lock, and before the
+/// pod call, the store's read-only lookup of the operation ID answers a
+/// resend with its stored response and refuses a reuse bound to another
+/// member, action, generation or body with 409, so neither reaches the
+/// pod server (review R05).
 pub(super) fn repair(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let did = member_in_path(ctx, "/repair")?;
     let mutation = match member_mutation(app, ctx, now)? {
@@ -469,6 +473,14 @@ pub(super) fn repair(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
     // a cancel queued ahead of this repair may have committed meanwhile.
     read_member()?;
     let _writer = pods.writer.blocking_lock();
+    if let Some(stored) = app
+        .core()
+        .store
+        .member_operation_response(&mutation, did, stratum_store::action::MEMBER_REPAIRED)
+        .map_err(member_error)?
+    {
+        return Ok(from_stored(stored));
+    }
     let current = read_member()?;
     if let Err(err) = pods.client.provision(&did, &pod_url(&origin, &did)) {
         tracing::warn!(member = %did, error = %err, "repair: provisioning failed");

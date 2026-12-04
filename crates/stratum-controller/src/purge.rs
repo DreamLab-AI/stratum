@@ -17,7 +17,9 @@
 //! 3. [`PurgeRun::finish`] deletes the key's pod data
 //!    ([`crate::poddata`]) relative to one opened `pods/` descriptor, never
 //!    following a symbolic link and never crossing a mount point, syncs
-//!    `pods/`, and appends `purge.done`.
+//!    `pods/`, and appends `purge.done`. Where the kernel reports no mount
+//!    IDs, or an entry with a pod data name has another type, it refuses
+//!    with nothing deleted.
 //!
 //! A run killed between any two steps leaves `purge.begun` without
 //! `purge.done`; the next run resumes and finishes. Purge deletes the live
@@ -73,6 +75,21 @@ pub enum PurgeError {
     /// An entry is a mount point; nothing below it was touched.
     #[error("{0} is a mount point; purge does not cross mounts")]
     MountPoint(String),
+    /// The kernel gives no mount ID for this entry (`.` for `pods/`
+    /// itself), so a mount point there cannot be ruled out; purge refuses
+    /// and nothing below it was touched. Purge needs `statx` with
+    /// `STATX_MNT_ID`: Linux 5.8 or later, not refused by a seccomp
+    /// profile.
+    #[error(
+        "the kernel gives no mount ID for {0}, so purge cannot rule out a mount point there and refuses; \
+         purge needs statx with STATX_MNT_ID (Linux 5.8 or later, not refused by a seccomp profile)"
+    )]
+    MountUnknown(String),
+    /// An entry has a pod data name but another type (a `<pk>` that is not
+    /// a directory, a `<pk>.<suffix>` that is not a regular file); nothing
+    /// was deleted. The message names it.
+    #[error("{0}")]
+    NotPodData(String),
     /// An entry changed while it was being deleted.
     #[error("{0} changed while it was being deleted; run purge again")]
     Changed(String),
@@ -187,7 +204,8 @@ impl PurgeRun {
     ///
     /// # Errors
     ///
-    /// [`PurgeError::MountPoint`], [`PurgeError::Changed`] and
+    /// [`PurgeError::MountPoint`], [`PurgeError::MountUnknown`],
+    /// [`PurgeError::NotPodData`], [`PurgeError::Changed`] and
     /// [`PurgeError::Io`] from the deletion, and [`PurgeError::Refused`] if
     /// the store will not record `purge.done`. `purge.begun` stays without
     /// `purge.done`; run purge again.
@@ -218,6 +236,8 @@ impl PurgeRun {
         let deleted =
             poddata::delete(&self.pod_data_dir, &did, &mut on_delete).map_err(|err| match err {
                 DeleteError::MountPoint(name) => PurgeError::MountPoint(name),
+                DeleteError::MountUnknown(name) => PurgeError::MountUnknown(name),
+                DeleteError::NotPodData(reason) => PurgeError::NotPodData(reason),
                 DeleteError::Changed(name) => PurgeError::Changed(name),
                 DeleteError::Stopped(stage) => PurgeError::Stopped(PurgeStage::from(&stage)),
                 DeleteError::Io(err) => PurgeError::Io(err),

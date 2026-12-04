@@ -206,6 +206,15 @@ fn out(line: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{line}");
 }
 
+/// Prints `line` and flushes it, failing if it could not be written: for
+/// a line that must be on the console before an irreversible step.
+fn say(line: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .context("standard output could not be written")
+}
+
 fn image_digests() -> Result<Option<BTreeMap<String, String>>> {
     match std::env::var(IMAGE_DIGESTS_ENV) {
         Ok(text) => Ok(Some(serde_json::from_str(&text).with_context(|| {
@@ -328,7 +337,10 @@ fn verify_archive(
 fn purge(state_dir: &Path, pod_data_dir: &Path, member: &DidNostr) -> Result<ExitCode> {
     let run = PurgeRun::begin(state_dir, pod_data_dir, member, SystemClock.now())
         .context("purge refused")?;
-    out(&format!(
+    // What the purge rests on must be on the console before anything is
+    // deleted; if it cannot be written, stop here (review R24). The purge
+    // stays begun and a later run resumes it.
+    say(&format!(
         "purge {member} generation {}{}",
         run.generation(),
         if run.is_resumed() {
@@ -336,8 +348,9 @@ fn purge(state_dir: &Path, pod_data_dir: &Path, member: &DidNostr) -> Result<Exi
         } else {
             ""
         }
-    ));
-    out(&format!("rests on {}", run.basis()));
+    ))
+    .context("purge stopped before deleting anything")?;
+    say(&format!("rests on {}", run.basis())).context("purge stopped before deleting anything")?;
     let report = run.finish(SystemClock.now()).context("purge failed")?;
     for entry in &report.deleted {
         out(&format!("deleted pods/{entry}"));

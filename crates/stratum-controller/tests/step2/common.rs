@@ -488,6 +488,21 @@ impl Volume {
         volume
     }
 
+    /// The volume whose paths are under `root`, made by another process's
+    /// [`Volume::new`]; for a child process of a test. Its own temporary
+    /// directory is a fresh empty one, and nothing under `root` is removed
+    /// when it is dropped.
+    pub(crate) fn reopen(root: &Path) -> Self {
+        Self {
+            state: root.join("state"),
+            backups: root.join("backups"),
+            run: root.join("run"),
+            control: root.join("control"),
+            pods: root.join("pod-data"),
+            dir: tempfile::tempdir().expect("temp dir"),
+        }
+    }
+
     pub(crate) fn tenant_sock(&self) -> PathBuf {
         self.run.join(TENANT_SOCKET_NAME)
     }
@@ -581,6 +596,13 @@ impl<'v> Start<'v> {
 }
 
 impl Node {
+    /// How many directory long polls are parked in the controller now.
+    pub(crate) fn parked_polls(&self) -> usize {
+        self.handle
+            .as_ref()
+            .map_or(0, stratum_controller::ServerHandle::parked_gate_polls)
+    }
+
     pub(crate) fn now(&self) -> u64 {
         stratum_controller::Clock::now(&self.clock).as_secs()
     }
@@ -875,11 +897,16 @@ pub(crate) fn gate_id(byte: u8) -> String {
 }
 
 /// How a stand-in gate answers a pause.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum GateMode {
-    /// Reports drained once it has applied the pause, after `hold` (a
-    /// write held open across the pause).
+    /// Reports drained once it has applied the pause, after `hold`.
     Drains { hold: Duration },
+    /// Holds a write permit across the pause: reports itself not drained
+    /// until the test sets `released`, as the real gate does while a
+    /// write it admitted before the pause is still in progress.
+    HeldWrite {
+        released: Arc<std::sync::atomic::AtomicBool>,
+    },
     /// Applies the pause but never reports drained.
     NeverDrains,
     /// Restarts (new boot identifier, no epoch) when it sees the pause.
@@ -898,13 +925,19 @@ pub(crate) struct GateSim {
 }
 
 impl GateSim {
+    /// A stand-in gate with boot identifier `a1…a1` (gate A).
     pub(crate) fn start(socket: PathBuf, mode: GateMode) -> Self {
+        Self::start_as(socket, mode, gate_id(0xa1))
+    }
+
+    /// A stand-in gate with boot identifier `boot`.
+    pub(crate) fn start_as(socket: PathBuf, mode: GateMode, boot: String) -> Self {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let flag = Arc::clone(&stop);
         let log = Arc::clone(&seen);
         let thread = std::thread::spawn(move || {
-            let mut boot = gate_id(0xa1);
+            let mut boot = boot;
             let mut applied: Option<(String, u64)> = None;
             let mut drained = false;
             let mut tainted = false;
@@ -934,8 +967,11 @@ impl GateSim {
                 ));
                 if writes == "paused" {
                     let since = *paused_since.get_or_insert_with(Instant::now);
-                    match mode {
-                        GateMode::Drains { hold } => drained = since.elapsed() >= hold,
+                    match &mode {
+                        GateMode::Drains { hold } => drained = since.elapsed() >= *hold,
+                        GateMode::HeldWrite { released } => {
+                            drained = released.load(Ordering::SeqCst);
+                        }
                         GateMode::NeverDrains => drained = false,
                         GateMode::Tainted => {
                             drained = true;

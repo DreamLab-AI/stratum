@@ -148,15 +148,35 @@ fn e3a_21_measurement_and_the_over_quota_flag() {
     if running_as_root() {
         eprintln!("skipping the failed-walk check: permissions do not bind root");
     } else {
+        let over = show(&node, &a);
         std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o000))
             .expect("chmod");
         std::fs::remove_file(dir.join("more")).expect("delete below the limit");
-        std::thread::sleep(Duration::from_millis(500));
+        // Review R52: show that A's walk ran, and failed. A round measures
+        // every pod in one order; once B's pod has been measured twice
+        // with two changes made one after the other, a whole round began
+        // after the chmod, so A's pod was walked in it.
+        let b_dir = pod_dir(&volume.pods, &b);
+        let b_base = show(&node, &b)["pod_bytes"].as_u64().expect("B measured");
+        write(&b_dir.join("first"), 7);
+        wait_member(&node, &b, "B's first change", |v| {
+            v["pod_bytes"].as_u64() == Some(b_base + 7)
+        });
+        write(&b_dir.join("second"), 11);
+        wait_member(&node, &b, "B's second change", |v| {
+            v["pod_bytes"].as_u64() == Some(b_base + 18)
+        });
         let view = show(&node, &a);
         assert_eq!(
             view["over_quota"], true,
             "a failed walk does not clear the flag"
         );
+        assert_eq!(
+            view["pod_bytes"], over["pod_bytes"],
+            "a failed walk records nothing, though A's pod is now under the limit"
+        );
+        std::fs::remove_file(b_dir.join("first")).expect("tidy");
+        std::fs::remove_file(b_dir.join("second")).expect("tidy");
         std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o700))
             .expect("chmod");
     }

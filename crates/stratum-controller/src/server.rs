@@ -442,6 +442,25 @@ impl ServerHandle {
         self.node_did
     }
 
+    /// How many directory long polls on `gate.sock` are parked now,
+    /// waiting for a change: zero for a node without pods. For tests and
+    /// diagnostics, so a test can wait until a poll has really parked
+    /// rather than sleeping and hoping it has.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example(handle: stratum_controller::ServerHandle) {
+    /// assert_eq!(handle.parked_gate_polls(), 0);
+    /// # }
+    /// ```
+    pub fn parked_gate_polls(&self) -> usize {
+        self.app
+            .pods
+            .as_ref()
+            .map_or(0, |pods| pods.directory.parked())
+    }
+
     /// Stops accepting connections on every listener, stops the reconciler
     /// and the free-space monitor, wakes every long poll and drain wait,
     /// lets in-flight requests finish and waits for everything to stop.

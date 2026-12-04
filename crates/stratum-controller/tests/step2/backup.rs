@@ -291,7 +291,7 @@ fn e2_23_backup_fails_unless_the_same_gate_drains_cleanly() {
     ];
     let mut current = crate::common::gate_id(0xa1);
     for (name, mode) in cases {
-        let gate = mode.map(|mode| {
+        let gate = mode.clone().map(|mode| {
             let gate = GateSim::start(node.gate.clone(), mode);
             gate.wait_connected();
             gate

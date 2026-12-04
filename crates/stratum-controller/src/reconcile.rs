@@ -3,8 +3,11 @@
 //!
 //! The reconciler runs at start and whenever a redemption wakes it. For
 //! every `reserved` member it takes the writer lock, reads the member again
-//! and skips it if it is no longer `reserved` (a cancel may have held the
-//! lock meanwhile), calls the pod admin route once, checks the returned pod URL, and records the result: success
+//! and skips it unless it is still `reserved` in the same generation under
+//! the same provisioning operation (a cancel, or a cancel, a new
+//! invitation and a new redemption, may have held the lock meanwhile;
+//! review R06), calls the pod admin route once, checks the returned pod
+//! URL, and records the result: success
 //! moves the member to `provisioned` (one audit record, however often the
 //! call is repeated), failure records the last error. While any member is
 //! left `reserved` it tries again after a delay that starts at
@@ -30,10 +33,27 @@ use crate::directory::Space;
 use crate::pod::{pod_url, PodError};
 use crate::server::{App, ProvisionFault, PROVISION_RETRY_CAP};
 
-/// One reserved member to provision.
+/// One reserved member to provision, as the list read before the lock
+/// showed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Pending {
     did: DidNostr,
+    generation: u64,
     operation_id: OperationId,
+}
+
+impl Pending {
+    /// Whether a member read under the writer lock, as its state,
+    /// generation and provisioning operation (`None` when gone), is still
+    /// this work: `reserved`, in the same generation, under the same
+    /// operation.
+    fn still_matches(&self, current: Option<(MemberState, u64, &OperationId)>) -> bool {
+        current.is_some_and(|(state, generation, operation)| {
+            state == MemberState::Reserved
+                && generation == self.generation
+                && *operation == self.operation_id
+        })
+    }
 }
 
 /// How one pass over the reserved members ended.
@@ -104,6 +124,7 @@ async fn pass(app: &App) -> Pass {
                 .filter(|m| m.state() == MemberState::Reserved)
                 .map(|m| Pending {
                     did: m.did(),
+                    generation: m.generation(),
                     operation_id: m.operation_id().clone(),
                 })
                 .collect::<Vec<_>>(),
@@ -129,9 +150,10 @@ async fn pass(app: &App) -> Pass {
             return Pass::Stop;
         }
         let _writer = pods.writer.lock().await;
-        // The list was read before the lock: a cancel (or a repair) that
-        // held the lock meanwhile may have moved the member on.
-        match still_reserved(app, member.did).await {
+        // The list was read before the lock: a cancel (or a repair, or a
+        // cancel and a new redemption) that held the lock meanwhile may
+        // have moved the member on.
+        match still_reserved(app, &member).await {
             Some(true) => {}
             Some(false) => continue,
             None => {
@@ -148,13 +170,21 @@ async fn pass(app: &App) -> Pass {
     outcome
 }
 
-/// Whether `did` is still `reserved`, read under the writer lock the caller
-/// holds; `None` when it could not be read, so the pass is retried.
-async fn still_reserved(app: &App, did: DidNostr) -> Option<bool> {
+/// Whether `pending` is still the member's work, read under the writer
+/// lock the caller holds; `None` when it could not be read, so the pass is
+/// retried.
+async fn still_reserved(app: &App, pending: &Pending) -> Option<bool> {
     let reader = app.clone();
+    let did = pending.did;
     let state = tokio::task::spawn_blocking(move || reader.core().store.member(did)).await;
     match state {
-        Ok(Ok(member)) => Some(member.is_some_and(|m| m.state() == MemberState::Reserved)),
+        Ok(Ok(member)) => Some(
+            pending.still_matches(
+                member
+                    .as_ref()
+                    .map(|m| (m.state(), m.generation(), m.operation_id())),
+            ),
+        ),
         Ok(Err(err)) => {
             tracing::error!(error = %err, "reconciler could not re-read a member");
             None
@@ -277,8 +307,50 @@ fn next_delay(delay: Duration) -> Duration {
 mod tests {
     use std::time::Duration;
 
-    use super::next_delay;
+    use stratum_node_core::{MemberState, NostrSecretKey, OperationId};
+
+    use super::{next_delay, Pending};
     use crate::server::{PROVISION_RETRY_BASE, PROVISION_RETRY_CAP};
+
+    /// Review R06: queued work provisions only the member it was read for:
+    /// still `reserved`, same generation, same provisioning operation. A
+    /// cancel, new invitation and new redemption while the pass was queued
+    /// leaves the key `reserved` in the next generation under another
+    /// operation; the old work is skipped.
+    #[test]
+    fn r06_queued_work_is_checked_against_generation_and_operation() {
+        let operation: OperationId = "provision-one".parse().expect("operation");
+        let other: OperationId = "provision-two".parse().expect("operation");
+        let pending = Pending {
+            did: NostrSecretKey::from_hex(&"33".repeat(32))
+                .expect("fixed key")
+                .public(),
+            generation: 1,
+            operation_id: operation.clone(),
+        };
+        assert!(
+            pending.still_matches(Some((MemberState::Reserved, 1, &operation))),
+            "unchanged"
+        );
+        for (current, why) in [
+            (
+                Some((MemberState::Reserved, 2, &other)),
+                "re-admitted in generation 2",
+            ),
+            (
+                Some((MemberState::Reserved, 2, &operation)),
+                "another generation",
+            ),
+            (
+                Some((MemberState::Reserved, 1, &other)),
+                "another operation",
+            ),
+            (Some((MemberState::Cancelled, 1, &operation)), "cancelled"),
+            (None, "gone"),
+        ] {
+            assert!(!pending.still_matches(current), "skipped: {why}");
+        }
+    }
 
     /// E2.6: the backoff doubles from one second and never exceeds 60 s.
     #[test]

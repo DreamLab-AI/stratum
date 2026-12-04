@@ -6,7 +6,11 @@
 //! serves (`provisioned`, `active`, `suspended`); the next round starts
 //! [`MEASURE_INTERVAL`] after the previous one ended. A pod is also
 //! measured as soon as it is provisioned or repaired, through
-//! [`Measurer::request`]. A walk that takes longer than
+//! [`Measurer::request`]. At most [`REQUESTED_PER_TURN`] requested pods
+//! are measured between two pods of a round, and between rounds requests
+//! are served only until the next round is due, so a stream of requests
+//! cannot keep the other pods from being measured (review R27). A walk
+//! that takes longer than
 //! [`SLOW_MEASUREMENT`] is logged as a warning; a walk under way when
 //! shutdown begins stops and records nothing.
 //!
@@ -35,6 +39,10 @@ pub const MEASURE_INTERVAL: Duration = Duration::from_secs(60);
 /// A walk longer than this, 90 seconds, is logged as a warning.
 pub const SLOW_MEASUREMENT: Duration = Duration::from_secs(90);
 
+/// The most requested pods measured in one turn: between two pods of a
+/// round, or in one pass while waiting for the next round.
+const REQUESTED_PER_TURN: usize = 8;
+
 /// Pods waiting to be measured outside a round.
 #[derive(Debug, Default)]
 pub(crate) struct Measurer {
@@ -54,11 +62,20 @@ impl Measurer {
         self.wake.notify_one();
     }
 
-    fn take(&self) -> Option<DidNostr> {
-        self.queue
+    /// Takes at most `limit` requested pods, oldest first.
+    fn take_up_to(&self, limit: usize) -> Vec<DidNostr> {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = limit.min(queue.len());
+        queue.drain(..count).collect()
+    }
+
+    /// Whether any request is waiting.
+    fn has_pending(&self) -> bool {
+        !self
+            .queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .pop_front()
+            .is_empty()
     }
 }
 
@@ -77,17 +94,26 @@ pub(crate) async fn run(app: App) {
                 return;
             }
             measure_one(&app, did).await;
-            while let Some(did) = pods.measurer.take() {
+            for did in pods.measurer.take_up_to(REQUESTED_PER_TURN) {
+                if *shutdown.borrow() {
+                    return;
+                }
                 measure_one(&app, did).await;
             }
         }
         let next_round = tokio::time::Instant::now() + pods.measure_interval;
         loop {
-            while let Some(did) = pods.measurer.take() {
+            for did in pods.measurer.take_up_to(REQUESTED_PER_TURN) {
                 if *shutdown.borrow() {
                     return;
                 }
                 measure_one(&app, did).await;
+            }
+            if tokio::time::Instant::now() >= next_round {
+                break;
+            }
+            if pods.measurer.has_pending() {
+                continue;
             }
             tokio::select! {
                 () = tokio::time::sleep_until(next_round) => break,
@@ -181,5 +207,42 @@ fn record(app: &App, did: DidNostr, generation: u64, bytes: u64, elapsed: Durati
         Err(err) => {
             tracing::error!(member = %did, error = %err, "measurement could not be recorded");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stratum_node_core::NostrSecretKey;
+
+    use super::{Measurer, REQUESTED_PER_TURN};
+
+    /// Review R27: requests are taken a bounded batch at a time, oldest
+    /// first, a repeated request once; the rest wait for the next turn.
+    #[test]
+    fn r27_requests_are_taken_a_bounded_batch_at_a_time() {
+        let measurer = Measurer::default();
+        let dids: Vec<_> = (1..=20_u8)
+            .map(|byte| {
+                NostrSecretKey::from_hex(&format!("{byte:02x}").repeat(32))
+                    .expect("fixed key")
+                    .public()
+            })
+            .collect();
+        for did in &dids {
+            measurer.request(*did);
+            measurer.request(*did);
+        }
+        let first = measurer.take_up_to(REQUESTED_PER_TURN);
+        assert_eq!(first, dids[..REQUESTED_PER_TURN], "oldest first, bounded");
+        assert!(measurer.has_pending(), "the rest wait");
+        let second = measurer.take_up_to(REQUESTED_PER_TURN);
+        assert_eq!(
+            second,
+            dids[REQUESTED_PER_TURN..2 * REQUESTED_PER_TURN],
+            "next batch"
+        );
+        let third = measurer.take_up_to(REQUESTED_PER_TURN);
+        assert_eq!(third, dids[2 * REQUESTED_PER_TURN..], "the remainder");
+        assert!(!measurer.has_pending(), "empty");
     }
 }

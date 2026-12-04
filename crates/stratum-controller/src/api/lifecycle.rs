@@ -217,6 +217,11 @@ fn remove_answer(member: &Member) -> Option<RemoveAnswer> {
 /// `GET /api/v1/members/{pk}` (E3a.25): one member as it is now. It takes
 /// no operation ID, is never stored, and reports the current enforcement
 /// of a `suspended` member's current suspension.
+///
+/// The view, enforcement included, is built while the core lock is held,
+/// so a resume or a new suspension (each holds that lock until its
+/// revision is published) cannot fall between reading the member and
+/// judging its suspension (review R17).
 pub(super) fn show(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let did = member_in_path(ctx, "")?;
     let core = app.core();
@@ -226,8 +231,9 @@ pub(super) fn show(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respons
         .member(did)
         .map_err(|e| ApiError::internal(&e))?
         .ok_or_else(ApiError::not_found)?;
+    let view = member_view(app, &member);
     drop(core);
-    Ok(json(StatusCode::OK, &member_view(app, &member)))
+    Ok(json(StatusCode::OK, &view))
 }
 
 /// The current enforcement of `member`'s suspension; `None` unless it is
@@ -285,12 +291,17 @@ fn member_view(app: &App, member: &Member) -> MemberView {
 /// `node`; then the store's read-only lookup of the operation, so a resend
 /// is answered before any work is repeated or any precondition tested
 /// again. Then: the member must be `suspended` and its suspension
-/// `enforced` (409 `conflict` otherwise), a backup recipient must be
+/// `enforced` (409 `conflict` otherwise), no replaced gate's lease may
+/// still be running, counting from the controller's start and from the
+/// last answer sent to any replaced gate (409 `conflict`, saying how long
+/// to wait; see [`crate::directory`]), a backup recipient must be
 /// configured (409 `backup_refused`), and no backup or other archive may
 /// run (409 `conflict`). The archive then takes the writer lock, pauses pod
 /// writes, waits for the gate that was paused to report itself drained and
 /// untainted (503 `gate_unavailable` otherwise), reads only this member's
-/// pod data, checks the gate is still drained, resumes writes, and records
+/// pod data, hashes and signs it, checks just before publishing that the
+/// gate is still drained and that no replaced gate's lease has come into
+/// play (503 `gate_unavailable` otherwise), resumes writes, and records
 /// the archive against the generation and suspension number read before
 /// the pause. If the store answers with a stored response, or refuses
 /// because the member was resumed or removed meanwhile, the archive
@@ -329,6 +340,9 @@ pub(super) fn archive(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
             "the member's suspension is not enforced yet",
         ));
     }
+    if let Some(wait) = pods.directory.archive_hold(app.clock.monotonic()) {
+        return Err(ApiError::conflict(replaced_gate_hold(wait)));
+    }
     let config = core.runtime.running.config();
     if config.age_recipients().is_empty() {
         return Err(ApiError::backup_refused());
@@ -363,6 +377,9 @@ pub(super) fn archive(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
         }
     };
     let still_quiet = || {
+        if let Some(wait) = pods.directory.archive_hold(app.clock.monotonic()) {
+            return Err(replaced_gate_hold(wait));
+        }
         pods.directory
             .still_drained(&drained_gate, paused_rev)
             .map_err(|err| err.to_string())
@@ -385,6 +402,18 @@ pub(super) fn archive(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
     };
     drop(resume);
     record_archive(app, &mutation, did, &member, &created)
+}
+
+/// Why an archive must wait, `wait` being what is left of a replaced
+/// gate's possible lease (review R03).
+fn replaced_gate_hold(wait: std::time::Duration) -> String {
+    let secs = wait
+        .as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() > 0));
+    format!(
+        "a replaced gate may still hold a lease; \
+         archive is refused until it has run out: retry in {secs} s"
+    )
 }
 
 /// Records a finished archive, or removes it if the store answers with a

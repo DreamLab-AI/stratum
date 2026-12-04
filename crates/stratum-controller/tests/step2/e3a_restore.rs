@@ -65,6 +65,53 @@ fn restore_into(
     (target, report.members, verified.members)
 }
 
+/// Runs `stratumd restore` and then `stratumd verify-restore` on `backup`
+/// into a fresh volume; returns what each printed (review R51: the
+/// commands' own output, not the library's returned struct).
+fn restore_by_command(backup: &Path, identity: &str, node: &DidNostr) -> (String, String) {
+    let target = Volume::new();
+    let identity_file = target.dir.path().join("identity");
+    write_0600(&identity_file, identity);
+    let run = |args: &[&std::ffi::OsStr]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_stratumd"))
+            .args(args)
+            .output()
+            .expect("run stratumd");
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let node = node.to_string();
+    let restored = run(&[
+        "restore".as_ref(),
+        "--from".as_ref(),
+        backup.as_os_str(),
+        "--state-dir".as_ref(),
+        target.state.as_os_str(),
+        "--identity-file".as_ref(),
+        identity_file.as_os_str(),
+        "--expect-node-did".as_ref(),
+        node.as_ref(),
+        "--pod-data-dir".as_ref(),
+        target.pods.as_os_str(),
+    ]);
+    let verified = run(&[
+        "verify-restore".as_ref(),
+        "--state-dir".as_ref(),
+        target.state.as_os_str(),
+        "--expect-node-did".as_ref(),
+        node.as_ref(),
+        "--backup".as_ref(),
+        backup.as_os_str(),
+        "--pod-data-dir".as_ref(),
+        target.pods.as_os_str(),
+    ]);
+    (restored, verified)
+}
+
 fn summary(did: DidNostr, state: MemberState) -> MemberSummary {
     MemberSummary {
         did,
@@ -113,6 +160,19 @@ fn e3a_8_suspension_and_resumption_survive_backup_and_restore() {
             "{name}: restore prints the member"
         );
         assert_eq!(verified, printed, "{name}: verify-restore prints the same");
+        let (restore_out, verify_out) = restore_by_command(&backup_dir, &identity, &node_did);
+        for (command, out) in [("restore", &restore_out), ("verify-restore", &verify_out)] {
+            for line in [
+                "members 1".to_owned(),
+                format!("member {}", summary(a, expected)),
+                "re-apply any later suspension or removal before starting the gate".to_owned(),
+            ] {
+                assert!(
+                    out.lines().any(|l| l.contains(&line)),
+                    "{name}: stratumd {command} prints {line:?}: {out}"
+                );
+            }
+        }
         assert_eq!(
             std::fs::read(pod_dir(&target.pods, &a).join("x.txt")).expect("pod data"),
             b"a's data",

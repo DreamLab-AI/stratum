@@ -210,6 +210,7 @@ async fn directory(State(app): State<App>, RawQuery(raw): RawQuery) -> Response 
         if state.rev <= after && query.wait > 0 {
             let mut shutdown = app.shutdown.subscribe();
             let wait = std::time::Duration::from_secs(query.wait);
+            let parked = directory.park();
             let waited = tokio::time::timeout(wait, async {
                 tokio::select! {
                     newer = changes.wait_for(|s| s.rev > after) => newer.map(|s| *s).ok(),
@@ -218,6 +219,7 @@ async fn directory(State(app): State<App>, RawQuery(raw): RawQuery) -> Response 
                 }
             })
             .await;
+            drop(parked);
             if let Ok(Some(newer)) = waited {
                 state = newer;
             } else {

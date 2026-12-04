@@ -23,12 +23,14 @@
 //! sends, and the newest gate wins. A request from a boot identifier never
 //! seen before takes over at once: it becomes the tracked gate and is
 //! answered normally, so restarting the gate causes no outage. The
-//! identifier it replaced, and every earlier replaced identifier still
-//! remembered, is refused from then on, including a long poll of its that
+//! identifier it replaced, and every earlier replaced identifier, is
+//! refused for the rest of this epoch, including a long poll of its that
 //! is parked at the moment of takeover: the takeover wakes it and it is
-//! refused, never answered. At most [`REPLACED_GATES_REMEMBERED`] replaced
-//! identifiers are remembered; one that falls out of that set and appears
-//! again is treated as new and takes over.
+//! refused, never answered. Up to [`REPLACED_GATES_REMEMBERED`] replaced
+//! identifiers are remembered, none ever forgotten; once that many have
+//! been replaced in one epoch a further new identifier is refused rather
+//! than taking over, so the bound fails closed (a restart of the
+//! controller clears it).
 //!
 //! Every request's report is recorded, refused or not, in the same step
 //! as the decision to admit or refuse it. A backup or archive waiting for
@@ -41,7 +43,15 @@
 //! A suspension (key, generation, suspension number) is `enforcing` until
 //! a gate polls, in this epoch, holding a revision at or after the one that
 //! first listed it, or until [`ENFORCEMENT_FALLBACK`] has passed since the
-//! later of this start and the last answer sent to any gate. The revision
+//! later of this start and the last answer sent to any gate, with no
+//! answer being built. An admitted request holds the fallback off from the
+//! moment it is admitted until its answer is recorded as sent
+//! ([`GateVisit::answered`]) or it ends unanswered: its answer reads the
+//! members after admission and gives the gate a fresh lease, so the
+//! fallback must not pass while it could still go out (review R01). The
+//! answer is recorded as sent before its bytes are written; the gate's
+//! lease runs from the moment it sent the poll, which is earlier still, so
+//! no lease outlives the recorded time by more than 300 s. The revision
 //! that first listed a suspension made in this epoch is recorded when it is
 //! published; a suspension already in the store at start was listed by
 //! revision 1. Resume and removal forget the record, so a later suspension
@@ -62,8 +72,20 @@
 //! The gate reports, on every request, its boot identifier, whether it is
 //! drained (writes paused and no write permit held) and whether it is
 //! tainted. A backup or archive waits on those reports.
+//!
+//! # Archive and a replaced gate's lease
+//!
+//! `enforced` says the tracked gate admits no new request; a replaced gate
+//! whose lease may still run is not covered by the new gate's drained
+//! report. An archive is therefore refused until
+//! [`ENFORCEMENT_FALLBACK`] has passed since the last answer sent to any
+//! replaced gate ([`Directory::archive_hold`], review R03). A restart
+//! forgets which gates were replaced; the contract accepts that limit,
+//! because the deployment never runs two gate processes at once (review
+//! R20). Backup does not wait for a replaced gate either; the contract
+//! accepts that limit too.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -91,10 +113,13 @@ pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
 /// current gate's polls do not mark a suspension enforced.
 pub const ENFORCEMENT_FALLBACK: Duration = Duration::from_secs(310);
 
-/// How many replaced boot identifiers are remembered and refused. The set
-/// is bounded so memory cannot grow; an identifier that falls out of it and
-/// appears again is treated as a new gate and takes over.
-pub const REPLACED_GATES_REMEMBERED: usize = 16;
+/// How many replaced boot identifiers one epoch remembers and refuses:
+/// 65 536, about 2 MiB of identifiers. None is ever forgotten within the
+/// epoch. Once this many gates have been replaced, a further new boot
+/// identifier is refused instead of taking over, so the bound fails closed
+/// rather than letting a replaced gate back in; restarting the controller
+/// starts a new epoch with an empty set.
+pub const REPLACED_GATES_REMEMBERED: usize = 65_536;
 
 /// Whether the pod volume has enough free space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +216,18 @@ pub(crate) struct Directory {
     gates: Mutex<Gates>,
     /// Counts takeovers; a change wakes the replaced gate's parked poll.
     takeovers: watch::Sender<u64>,
+    /// How many long polls are parked now, waiting for a change.
+    parked: std::sync::atomic::AtomicUsize,
+}
+
+/// A long poll counted as parked while this lives.
+#[derive(Debug)]
+pub(crate) struct Parked<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Parked<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// The gate the node serves and what it has acknowledged.
@@ -200,10 +237,13 @@ struct Gates {
     started: Duration,
     /// When the last answer was sent, to any gate.
     last_answer: Option<Duration>,
+    /// Admitted requests whose answer is neither recorded as sent nor
+    /// abandoned; while any is pending the fallback does not pass.
+    pending: usize,
     tracked: Option<TrackedGate>,
-    /// Replaced boot identifiers, oldest first, at most
+    /// Every boot identifier replaced in this epoch, at most
     /// [`REPLACED_GATES_REMEMBERED`].
-    replaced: VecDeque<String>,
+    replaced: HashSet<String>,
     /// The latest answer sent to any gate since replaced.
     replaced_answer: Option<Duration>,
     /// The highest revision any gate has reported holding in this epoch.
@@ -241,10 +281,7 @@ impl Gates {
             if let Some(at) = old.last_answer {
                 self.replaced_answer = Some(self.replaced_answer.map_or(at, |seen| seen.max(at)));
             }
-            if self.replaced.len() == REPLACED_GATES_REMEMBERED {
-                self.replaced.pop_front();
-            }
-            self.replaced.push_back(old.id);
+            self.replaced.insert(old.id);
         }
         self.tracked = Some(TrackedGate {
             id: gate.to_owned(),
@@ -254,6 +291,17 @@ impl Gates {
 
     fn is_tracked(&self, gate: &str) -> bool {
         self.tracked.as_ref().is_some_and(|t| t.id == gate)
+    }
+
+    /// Whether a new identifier may take over: not once
+    /// [`REPLACED_GATES_REMEMBERED`] gates have been replaced this epoch.
+    fn may_take_over(&self) -> bool {
+        self.tracked.is_none() || self.replaced.len() < REPLACED_GATES_REMEMBERED
+    }
+
+    /// Releases one pending answer's hold on the fallback.
+    fn release(&mut self) {
+        self.pending = self.pending.saturating_sub(1);
     }
 }
 
@@ -296,24 +344,31 @@ enum Admission {
 #[error("a newer gate has taken over from this one")]
 pub(crate) struct Replaced;
 
-/// An admitted request from the tracked gate.
+/// An admitted request from the tracked gate. While it exists and has not
+/// been answered it holds the enforcement fallback off; dropping it
+/// unanswered releases that hold.
 #[derive(Debug)]
 pub(crate) struct GateVisit<'a> {
     directory: &'a Directory,
     gate: String,
     takeovers: watch::Receiver<u64>,
+    /// Whether this visit's hold on the fallback has been released.
+    settled: bool,
 }
 
 impl GateVisit<'_> {
     /// Records that an answer is being sent to this gate at `now`, the last
-    /// step before its bytes go out.
+    /// step before its bytes go out, and releases the visit's hold on the
+    /// fallback in the same step.
     ///
     /// # Errors
     ///
     /// [`Replaced`] when another gate has taken over since the request was
     /// admitted; nothing is recorded then and no answer may be sent.
-    pub(crate) fn answered(&self, now: Duration) -> Result<(), Replaced> {
+    pub(crate) fn answered(mut self, now: Duration) -> Result<(), Replaced> {
         let mut gates = self.directory.gates();
+        self.settled = true;
+        gates.release();
         let Some(tracked) = gates.tracked.as_mut().filter(|t| t.id == self.gate) else {
             return Err(Replaced);
         };
@@ -327,6 +382,14 @@ impl GateVisit<'_> {
     pub(crate) async fn replaced(&mut self) {
         if self.takeovers.changed().await.is_err() {
             std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for GateVisit<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.directory.gates().release();
         }
     }
 }
@@ -397,15 +460,29 @@ impl Directory {
             gates: Mutex::new(Gates {
                 started: now,
                 last_answer: None,
+                pending: 0,
                 tracked: None,
-                replaced: VecDeque::new(),
+                replaced: HashSet::new(),
                 replaced_answer: None,
                 acknowledged: None,
                 floor: None,
                 listed: HashMap::new(),
             }),
             takeovers: watch::Sender::new(0),
+            parked: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Counts a long poll as parked until the returned guard is dropped.
+    pub(crate) fn park(&self) -> Parked<'_> {
+        self.parked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Parked(&self.parked)
+    }
+
+    /// How many long polls are parked now.
+    pub(crate) fn parked(&self) -> usize {
+        self.parked.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn gates(&self) -> MutexGuard<'_, Gates> {
@@ -427,14 +504,16 @@ impl Directory {
     ///
     /// The tracked gate is admitted. A boot identifier never seen before
     /// takes over: the tracked gate, if any, is remembered as replaced and
-    /// its parked polls are woken. A remembered replaced identifier is
-    /// refused. An admitted request's `applied` (the revision it holds in
-    /// this epoch, if any) is recorded as acknowledged; see the module
-    /// documentation for when that counts.
+    /// its parked polls are woken. A replaced identifier is refused, and so
+    /// is a new one once [`REPLACED_GATES_REMEMBERED`] gates have been
+    /// replaced this epoch. An admitted request's `applied` (the revision
+    /// it holds in this epoch, if any) is recorded as acknowledged; see the
+    /// module documentation for when that counts. The admitted request
+    /// holds the fallback off until it is answered or dropped.
     ///
     /// # Errors
     ///
-    /// [`Replaced`] for a replaced identifier; its report is still recorded,
+    /// [`Replaced`] for a refused identifier; its report is still recorded,
     /// marked not accepted.
     pub(crate) fn visit(
         &self,
@@ -448,6 +527,15 @@ impl Directory {
             return Err(Replaced);
         }
         if !gates.is_tracked(&gate) {
+            if !gates.may_take_over() {
+                tracing::error!(
+                    gate = %gate,
+                    remembered = REPLACED_GATES_REMEMBERED,
+                    "a new gate was refused: this epoch has replaced the most gates it remembers; restart the controller"
+                );
+                self.record_report(report, Admission::Refused);
+                return Err(Replaced);
+            }
             gates.take_over(&gate, now);
             self.takeovers
                 .send_modify(|count| *count = count.wrapping_add(1));
@@ -457,10 +545,12 @@ impl Directory {
         }
         let takeovers = self.takeovers.subscribe();
         self.record_report(report, Admission::Accepted);
+        gates.pending = gates.pending.saturating_add(1);
         Ok(GateVisit {
             directory: self,
             gate,
             takeovers,
+            settled: false,
         })
     }
 
@@ -494,11 +584,22 @@ impl Directory {
         let since = gates
             .last_answer
             .map_or(gates.started, |at| at.max(gates.started));
-        if acknowledged || now.saturating_sub(since) >= ENFORCEMENT_FALLBACK {
+        let fallback = gates.pending == 0 && now.saturating_sub(since) >= ENFORCEMENT_FALLBACK;
+        if acknowledged || fallback {
             Enforcement::Enforced
         } else {
             Enforcement::Enforcing
         }
+    }
+
+    /// How long an archive must still wait at monotonic time `now` for any
+    /// replaced gate's lease to have run out; `None` when it need not. The
+    /// wait ends [`ENFORCEMENT_FALLBACK`] after the last answer sent to any
+    /// gate replaced during this run. See the module documentation.
+    pub(crate) fn archive_hold(&self, now: Duration) -> Option<Duration> {
+        let gates = self.gates();
+        let until = gates.replaced_answer?.saturating_add(ENFORCEMENT_FALLBACK);
+        (now < until).then(|| until.saturating_sub(now))
     }
 
     /// This start's epoch, 32 lowercase hex characters.
@@ -922,38 +1023,141 @@ mod tests {
         );
     }
 
-    /// E3a.2: at most 16 replaced identifiers are remembered; the oldest
-    /// one, once forgotten, is treated as new and takes over.
+    /// E3a.2 and review R18: once the most identifiers one epoch remembers
+    /// have been replaced, a further new identifier is refused rather than
+    /// taking over, and every replaced one stays refused: the bound fails
+    /// closed.
     #[test]
-    fn e3a_2_the_replaced_set_is_bounded() {
+    fn e3a_2_the_replaced_set_fails_closed_at_its_bound() {
         let directory = directory();
-        let count = u8::try_from(REPLACED_GATES_REMEMBERED).expect("small");
-        // Gates 0 to 17 in turn: 17 replaced, of which 16 are remembered.
-        for byte in 0..=count + 1 {
-            answered_poll(&directory, &gate(byte), None, at(1_000));
+        let id = |n: usize| format!("{n:032x}");
+        for n in 0..=REPLACED_GATES_REMEMBERED {
+            answered_poll(&directory, &id(n), None, at(1_000));
         }
         assert_eq!(
             directory.gates().replaced.len(),
             REPLACED_GATES_REMEMBERED,
-            "bounded"
+            "every replaced identifier is remembered"
         );
-        for byte in 1..=count {
+        let newest = id(REPLACED_GATES_REMEMBERED);
+        assert_eq!(
+            poll(
+                &directory,
+                &id(REPLACED_GATES_REMEMBERED + 1),
+                None,
+                at(1_001)
+            )
+            .err(),
+            Some(Replaced),
+            "a further new identifier is refused"
+        );
+        assert!(directory.is_current(&newest), "the tracked gate stays");
+        assert_eq!(
+            poll(&directory, &id(0), None, at(1_002)).err(),
+            Some(Replaced),
+            "the first replaced identifier is still refused"
+        );
+        answered_poll(&directory, &newest, None, at(1_003));
+    }
+
+    /// Review R03: an archive waits 310 s after the last answer sent to a
+    /// gate that has since been replaced, and not after a start alone.
+    #[test]
+    fn r03_archive_waits_out_a_replaced_gates_lease() {
+        let directory = directory();
+        assert_eq!(
+            directory.archive_hold(at(1_000)),
+            None,
+            "a start alone holds no archive"
+        );
+        answered_poll(&directory, &gate(0xa1), Some(1), at(1_400));
+        assert_eq!(
+            directory.archive_hold(at(1_401)),
+            None,
+            "answers to the tracked gate do not hold an archive"
+        );
+        answered_poll(&directory, &gate_b(), Some(1), at(1_401));
+        assert_eq!(
+            directory.archive_hold(at(1_401)),
+            Some(Duration::from_secs(309)),
+            "A, replaced, was last answered at 1 400"
+        );
+        assert_eq!(
+            directory.archive_hold(at(1_709)),
+            Some(Duration::from_secs(1)),
+            "1 709"
+        );
+        assert_eq!(directory.archive_hold(at(1_710)), None, "1 710");
+    }
+
+    /// Review R01: an answer being built holds the fallback off. The gate
+    /// was last answered long ago; a poll is admitted, so its answer will
+    /// carry the members read after this point and renew the lease. Until
+    /// it is answered (or dropped unanswered) no suspension may count as
+    /// enforced by the fallback, and once answered the 310 s run from the
+    /// answer.
+    #[test]
+    fn r01_a_poll_being_answered_holds_off_the_fallback() {
+        let directory = directory();
+        let gate = gate(0xa1);
+        let in_flight = poll(&directory, &gate, None, at(1_400)).expect("admitted");
+        assert_eq!(
+            directory.enforcement_of_new(2, at(1_400)),
+            Enforcement::Enforcing,
+            "an answer is being built: the fallback must wait for it"
+        );
+        drop(in_flight);
+        assert_eq!(
+            directory.enforcement_of_new(2, at(1_400)),
+            Enforcement::Enforced,
+            "dropped unanswered: nothing was sent, the fallback stands"
+        );
+        answered_poll(&directory, &gate, None, at(1_400));
+        assert_eq!(
+            directory.enforcement_of_new(2, at(1_709)),
+            Enforcement::Enforcing,
+            "309 s after the answer"
+        );
+        assert_eq!(
+            directory.enforcement_of_new(2, at(1_710)),
+            Enforcement::Enforced,
+            "310 s after the answer"
+        );
+        let refused = poll(&directory, &gate, None, at(1_800)).expect("admitted");
+        drop(poll(&directory, &gate_b(), None, at(1_800)).expect("takes over"));
+        assert_eq!(
+            refused.answered(at(1_800)),
+            Err(Replaced),
+            "replaced while being built"
+        );
+        assert_eq!(
+            directory.gates().pending,
+            0,
+            "a refused answer releases its hold"
+        );
+    }
+
+    fn gate_b() -> String {
+        gate(0xb2)
+    }
+
+    /// Review R18: a replaced identifier is refused for the rest of the
+    /// epoch, however many takeovers follow; none is forgotten and allowed
+    /// back as new.
+    #[test]
+    fn r18_every_replaced_gate_is_refused_for_the_whole_epoch() {
+        let directory = directory();
+        for byte in 0..=40 {
+            answered_poll(&directory, &gate(byte), None, at(1_000));
+        }
+        for byte in 0..40 {
             assert_eq!(
                 poll(&directory, &gate(byte), None, at(1_001)).err(),
                 Some(Replaced),
-                "gate {byte} is remembered"
+                "gate {byte} stays refused"
             );
         }
-        answered_poll(&directory, &gate(0), None, at(1_002));
-        assert!(
-            directory.is_current(&gate(0)),
-            "the forgotten identifier took over as new"
-        );
-        assert_eq!(
-            poll(&directory, &gate(count + 1), None, at(1_003)).err(),
-            Some(Replaced),
-            "and the one it replaced is refused"
-        );
+        assert!(directory.is_current(&gate(40)), "the newest is tracked");
     }
 
     /// K01 and E3a.2: a takeover during a pause fails the wait at once; a
@@ -1051,7 +1255,6 @@ mod tests {
         };
         let visit = poll(&directory, &gate, Some(rev - 1), at(1_001)).expect("gate");
         visit.answered(at(1_001)).expect("tracked");
-        drop(visit);
         assert_eq!(
             directory.enforcement(first, at(1_002)),
             Enforcement::Enforcing,
@@ -1088,7 +1291,6 @@ mod tests {
         other.reserve().publish_suspension(third);
         let visit = poll(&other, &gate, None, at(1_100)).expect("gate");
         visit.answered(at(1_100)).expect("tracked");
-        drop(visit);
         let edge = at(1_100) + ENFORCEMENT_FALLBACK;
         assert_eq!(
             other.enforcement(

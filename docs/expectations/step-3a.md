@@ -225,6 +225,8 @@ Decisions already taken, so that Step 3a does not close a door:
 | A gate restart during a backup or archive pause fails that backup or archive with 503 | Waiting for the new gate would need the pause to track two gates. The administrator runs it again. |
 | A controller restart forgets which gates it had replaced | It matters only if a replaced gate process is still alive, which the deployment does not allow. After a restart every suspension is `enforcing` until the gate polls again or 310 s pass, which is what archive waits for. Code review R20. |
 | A provisioning call for a cancelled membership can complete after the key is admitted again | The pod-data test runs before admission, so a call that timed out locally and lands later is not seen. The result is an empty pod for the same key, created by the pod server and holding nothing of the earlier membership; the new membership's provisioning then finds the pod already there. No bound on a stalled pod server makes any wait sufficient, so none is imposed. Code review R10. |
+| An archive resend under a new signature is answered but its event is not recorded | The stored answer comes back, but an exact resend of that second event after the 60 s freshness window is 401, not the stored answer. A client that resends later signs again. Code review R32. |
+| The controller remembers at most 65,536 replaced gates in one run | Every replaced gate is refused for the rest of the run. Past the bound a new gate is refused, not admitted, until the controller restarts. Code review R18. |
 | Purge needs the whole node stopped | It is rare, and it is the only way to be sure nothing else writes. |
 | Anyone can learn whether a key is a current member | The public profile is the purpose. |
 

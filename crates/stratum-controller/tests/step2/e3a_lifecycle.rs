@@ -228,8 +228,10 @@ fn e3a_2_a_takeover_wakes_and_refuses_the_parked_poll() {
 }
 
 /// Gate A's long poll holding `rev` of `epoch`, parked for up to 30 s on
-/// its own thread; returns once the poll has had time to park.
+/// its own thread; returns once the controller reports the poll parked
+/// (review R43: not after a sleep that assumes it has).
 fn park(node: &Node, epoch: &str, rev: u64) -> std::thread::JoinHandle<crate::common::Resp> {
+    let before = node.parked_polls();
     let socket = node.gate.clone();
     let parked_epoch = epoch.to_owned();
     let parked = std::thread::spawn(move || {
@@ -244,8 +246,73 @@ fn park(node: &Node, epoch: &str, rev: u64) -> std::thread::JoinHandle<crate::co
             },
         )
     });
-    std::thread::sleep(Duration::from_millis(300));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while node.parked_polls() <= before {
+        assert!(!parked.is_finished(), "the poll was answered, not parked");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the poll never parked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     parked
+}
+
+/// E3a.2 and review R43: the controller is killed (`abort`, no shutdown)
+/// straight after a suspension commits, before any poll. Started again, the
+/// suspension is there and `enforcing` until the gate polls naming the new
+/// epoch. The kill happens in a child process (this test, re-run).
+#[test]
+fn e3a_2_killed_after_commit_before_any_poll() {
+    const CHILD: &str = "STRATUM_TEST_KILL_AFTER_SUSPEND";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let volume = Volume::reopen(std::path::Path::new(&root));
+        let pod = PodStandIn::start(volume.pods.clone());
+        let node = Start::new(&volume, &pod).run();
+        bind(&node, &volume, &[]);
+        active(&node, &tenant_a());
+        suspend(&node, &tenant_a());
+        std::process::abort();
+    }
+    let volume = Volume::new();
+    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "e3a_lifecycle::e3a_2_killed_after_commit_before_any_poll",
+            "--test-threads=1",
+        ])
+        .env(CHILD, volume.dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run the child");
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(
+            status.signal(),
+            Some(6),
+            "the child was killed by SIGABRT: {status:?}"
+        );
+    }
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    let a = tenant_a().public();
+    let view = show(&node, &a);
+    assert_eq!(view["state"], "suspended", "the commit survived the kill");
+    assert_eq!(view["enforcement"], "enforcing", "after the kill");
+    let first = gate_poll(&node, &gate_a(), None, 0).json();
+    assert_eq!(
+        enforcement(&node, &a),
+        "enforcing",
+        "answered, not acknowledged"
+    );
+    let epoch = first["epoch"].as_str().expect("epoch");
+    gate_ack(&node, epoch, first["rev"].as_u64().expect("rev"));
+    assert_eq!(
+        enforcement(&node, &a),
+        "enforced",
+        "a poll naming the new epoch"
+    );
 }
 
 /// E3a.2 and E3a.8: a suspension committed with no poll after it survives a
@@ -546,6 +613,45 @@ fn e3a_19_repair_refuses_suspended_and_removed_before_the_pod_call() {
         show(&node, &tenant_a().public())["state"],
         "suspended",
         "unchanged"
+    );
+}
+
+/// Review R05: a repair whose operation ID is already bound to another
+/// member is refused 409 before the pod server is called; a resend of the
+/// original repair is answered from the store, also without a pod call.
+#[test]
+fn r05_repair_checks_the_operation_before_the_pod_call() {
+    let (_volume, pod, node) = fresh();
+    active(&node, &tenant_a());
+    active(&node, &tenant_b());
+    let id = crate::common::op("repair");
+    let first = node.admin_post(
+        &admin(),
+        &member_path(&tenant_a().public(), Some("repair")),
+        &action_body(&node, &id),
+    );
+    assert_eq!(first.status, 200, "repair A: {}", first.text());
+    std::thread::sleep(Duration::from_millis(100));
+    let calls = pod.provision_calls().len();
+    let reused = node.admin_post(
+        &admin(),
+        &member_path(&tenant_b().public(), Some("repair")),
+        &action_body(&node, &id),
+    );
+    assert_eq!(reused.status, 409, "reused for B: {}", reused.text());
+    node.clock.advance(1);
+    let resent = node.admin_post(
+        &admin(),
+        &member_path(&tenant_a().public(), Some("repair")),
+        &action_body(&node, &id),
+    );
+    assert_eq!(resent.status, 200, "re-signed resend: {}", resent.text());
+    assert_eq!(resent.text(), first.text(), "the stored answer");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        pod.provision_calls().len(),
+        calls,
+        "neither reached the pod server"
     );
 }
 
