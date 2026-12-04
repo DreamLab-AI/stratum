@@ -61,9 +61,23 @@ pub mod action {
     pub const MEMBER_CANCELLED: &str = "member.cancelled";
     /// The administrator ran provisioning again for a member.
     pub const MEMBER_REPAIRED: &str = "member.repaired";
+    /// The administrator suspended a `provisioned` or `active` member.
+    pub const MEMBER_SUSPENDED: &str = "member.suspended";
+    /// The administrator resumed a suspended member to the state it had.
+    pub const MEMBER_RESUMED: &str = "member.resumed";
+    /// An administrator's archive of a suspended member was recorded.
+    pub const MEMBER_ARCHIVED: &str = "member.archived";
+    /// The administrator removed a suspended member.
+    pub const MEMBER_REMOVED: &str = "member.removed";
+    /// A completed measurement changed a member's `over_quota` flag.
+    pub const MEMBER_QUOTA_CHANGED: &str = "member.quota_changed";
+    /// `purge` is about to delete a removed or cancelled key's pod data.
+    pub const PURGE_BEGUN: &str = "purge.begun";
+    /// `purge` deleted a key's pod data and synced the directory.
+    pub const PURGE_DONE: &str = "purge.done";
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 15] = [
+    pub(crate) const RESERVED: [&str; 22] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -79,6 +93,13 @@ pub mod action {
         MEMBER_ACTIVATED,
         MEMBER_CANCELLED,
         MEMBER_REPAIRED,
+        MEMBER_SUSPENDED,
+        MEMBER_RESUMED,
+        MEMBER_ARCHIVED,
+        MEMBER_REMOVED,
+        MEMBER_QUOTA_CHANGED,
+        PURGE_BEGUN,
+        PURGE_DONE,
     ];
 }
 

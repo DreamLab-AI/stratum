@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use stratum_node_core::{
@@ -69,8 +70,8 @@ pub struct Store {
     path: PathBuf,
     access: Access,
     /// The schema version of the file: [`DB_SCHEMA_VERSION`](crate::DB_SCHEMA_VERSION)
-    /// for a read-write handle, which migrates on open, and possibly 1 for
-    /// a read-only handle on a Step 1 file.
+    /// for a read-write handle, which migrates on open, and possibly 1 or 2
+    /// for a read-only handle on a Step 1 or Step 2 file.
     pub(crate) schema: u32,
 }
 
@@ -266,10 +267,36 @@ impl Store {
     /// for a foreign SQLite file. [`OpenError::Io`],
     /// [`OpenError::WalUnavailable`] and [`OpenError::Database`] report
     /// storage failures.
+    ///
+    /// A version 1 or 2 file is migrated to the current schema; rows
+    /// already `cancelled` get `purge_not_before` from their cancellation
+    /// time plus [`DEFAULT_REMOVAL_GRACE`](crate::DEFAULT_REMOVAL_GRACE).
+    /// Use [`open_with_grace`](Self::open_with_grace) to give the grace the
+    /// node is configured with.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, OpenError> {
+        Self::open_with_grace(path, crate::DEFAULT_REMOVAL_GRACE)
+    }
+
+    /// Opens the store as [`open`](Self::open) does, giving the grace a
+    /// migration from version 2 adds to the cancellation time of a row
+    /// already `cancelled`: `membership.removal_grace_days` as configured
+    /// at migration. The store applies the
+    /// [`MIN_PURGE_GRACE`](crate::MIN_PURGE_GRACE) floor. The grace is used
+    /// only by that migration; it is recorded in the `store.migrated`
+    /// audit record.
+    ///
+    /// # Errors
+    ///
+    /// As for [`open`](Self::open). A grace too large to add to a stored
+    /// time is an [`OpenError::Database`], and nothing is migrated.
+    pub fn open_with_grace(path: impl AsRef<Path>, grace: Duration) -> Result<Self, OpenError> {
         let path = path.as_ref();
+        let secs = grace.max(crate::MIN_PURGE_GRACE).as_secs();
+        let migration = schema::Migration {
+            cancelled_grace_secs: i64::try_from(secs).map_err(|_| DatabaseError::out_of_range())?,
+        };
         Ok(Self {
-            conn: schema::open_read_write(path)?,
+            conn: schema::open_read_write(path, migration)?,
             path: path.to_path_buf(),
             access: Access::ReadWrite,
             schema: crate::DB_SCHEMA_VERSION,
@@ -281,11 +308,13 @@ impl Store {
     /// every write method fails with a [`DatabaseError`] for which
     /// [`is_read_only`](DatabaseError::is_read_only) is true.
     ///
-    /// A version 1 (Step 1) file is read as it is, not migrated:
-    /// [`schema_version`](Self::schema_version) reports 1, and the
-    /// membership reads ([`members`](Self::members),
+    /// A version 1 (Step 1) or 2 (Step 2) file is read as it is, not
+    /// migrated: [`schema_version`](Self::schema_version) reports 1 or 2.
+    /// On a version 1 file the membership reads ([`members`](Self::members),
     /// [`invitations`](Self::invitations)) return nothing, because a Step 1
-    /// node has no members.
+    /// node has no members. On a version 2 file every membership and
+    /// invitation reads as generation 1, and no member is suspended,
+    /// removed, archived, purged, measured or over quota.
     ///
     /// The file checks of [`open`](Self::open) apply. A read-only handle
     /// cannot take a snapshot: [`snapshot_into`](Self::snapshot_into) fails
@@ -312,8 +341,9 @@ impl Store {
     }
 
     /// Returns the schema version of the open file:
-    /// [`DB_SCHEMA_VERSION`](crate::DB_SCHEMA_VERSION), or 1 for a Step 1
-    /// file opened with [`open_read_only`](Self::open_read_only).
+    /// [`DB_SCHEMA_VERSION`](crate::DB_SCHEMA_VERSION), or 1 or 2 for a
+    /// Step 1 or Step 2 file opened with
+    /// [`open_read_only`](Self::open_read_only).
     pub fn schema_version(&self) -> u32 {
         self.schema
     }

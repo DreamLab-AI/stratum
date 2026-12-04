@@ -304,7 +304,27 @@ struct WireAdmission {
 /// The state of a tenant's membership of a node.
 ///
 /// The text form is the lowercase name (`reserved`, `provisioned`, `active`,
-/// `cancelled`), used by [`Display`](fmt::Display), [`FromStr`] and serde.
+/// `cancelled`, `suspended`, `removed`), used by [`Display`](fmt::Display),
+/// [`FromStr`] and serde. Parsing is strict: any other text, including
+/// another case, is refused. A reader that must survive a state it does not
+/// know, such as the gate reading the directory, uses
+/// [`DirectoryMemberState`] instead.
+///
+/// The transitions are:
+///
+/// | From | To |
+/// |---|---|
+/// | (none), `removed`, `cancelled` | `reserved` (redemption; a returning key gets the next generation) |
+/// | `reserved` | `provisioned`, `cancelled` |
+/// | `provisioned` | `active` |
+/// | `provisioned`, `active` | `suspended` |
+/// | `suspended` | the state it remembered (resume), `removed` |
+///
+/// Three predicates name the sets of states the node acts on, so that every
+/// component decides them in one place: [`holds_slot`](Self::holds_slot)
+/// (capacity), [`may_provision`](Self::may_provision) (repair and the
+/// reconciler) and [`is_listed`](Self::is_listed) (the gate's directory and
+/// the unsigned profile read).
 ///
 /// # Examples
 ///
@@ -312,11 +332,13 @@ struct WireAdmission {
 /// use stratum_node_core::MemberState;
 ///
 /// # fn main() -> Result<(), stratum_node_core::ParseMemberStateError> {
-/// let state: MemberState = "provisioned".parse()?;
-/// assert_eq!(state, MemberState::Provisioned);
-/// assert_eq!(state.to_string(), "provisioned");
+/// let state: MemberState = "suspended".parse()?;
+/// assert_eq!(state, MemberState::Suspended);
+/// assert_eq!(state.to_string(), "suspended");
 /// assert!(state.holds_slot());
-/// assert!(!MemberState::Cancelled.holds_slot());
+/// assert!(!state.may_provision());
+/// assert!(state.is_listed());
+/// assert!(!MemberState::Removed.holds_slot());
 /// assert!("Active".parse::<MemberState>().is_err());
 /// # Ok(())
 /// # }
@@ -333,23 +355,133 @@ pub enum MemberState {
     Active,
     /// The administrator cancelled a reserved member; no slot is held.
     Cancelled,
+    /// The administrator stopped this member. The membership remembers
+    /// whether it was `provisioned` or `active`, holds its slot, and every
+    /// signed request by or to the member is refused.
+    Suspended,
+    /// The administrator ended this membership. No slot is held; the pod
+    /// data stays on disk until it is purged.
+    Removed,
 }
 
 impl MemberState {
+    /// Every state, in declaration order.
+    ///
+    /// Tests and the store iterate this list to check that a rule written
+    /// elsewhere, such as an SQL predicate, agrees with the predicates here
+    /// for every state.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::MemberState;
+    ///
+    /// let slot_states: Vec<&str> = MemberState::ALL
+    ///     .iter()
+    ///     .filter(|s| s.holds_slot())
+    ///     .map(|s| s.as_str())
+    ///     .collect();
+    /// assert_eq!(slot_states, ["reserved", "provisioned", "active", "suspended"]);
+    /// ```
+    pub const ALL: [Self; 6] = [
+        Self::Reserved,
+        Self::Provisioned,
+        Self::Active,
+        Self::Cancelled,
+        Self::Suspended,
+        Self::Removed,
+    ];
+
     /// Returns the lowercase name.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::MemberState;
+    ///
+    /// assert_eq!(MemberState::Removed.as_str(), "removed");
+    /// ```
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Reserved => "reserved",
             Self::Provisioned => "provisioned",
             Self::Active => "active",
             Self::Cancelled => "cancelled",
+            Self::Suspended => "suspended",
+            Self::Removed => "removed",
         }
     }
 
     /// Returns `true` for the states that count against the node's tenant
-    /// capacity: reserved, provisioned and active.
+    /// capacity: reserved, provisioned, active and suspended.
+    ///
+    /// This is the one definition of capacity. The store builds its SQL
+    /// count from it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::MemberState;
+    ///
+    /// assert!(MemberState::Suspended.holds_slot());
+    /// assert!(!MemberState::Cancelled.holds_slot());
+    /// assert!(!MemberState::Removed.holds_slot());
+    /// ```
     pub fn holds_slot(self) -> bool {
-        matches!(self, Self::Reserved | Self::Provisioned | Self::Active)
+        match self {
+            Self::Reserved | Self::Provisioned | Self::Active | Self::Suspended => true,
+            Self::Cancelled | Self::Removed => false,
+        }
+    }
+
+    /// Returns `true` for the states on which provisioning may act: the
+    /// reconciler, a recorded provisioning failure and an administrator's
+    /// repair. Those are reserved, provisioned and active.
+    ///
+    /// This is deliberately not [`holds_slot`](Self::holds_slot): a
+    /// `suspended` member holds a slot, but nothing may call the pod server
+    /// on its behalf, and neither may anything for a `removed` or
+    /// `cancelled` one. Callers test this before any external call.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::MemberState;
+    ///
+    /// assert!(MemberState::Reserved.may_provision());
+    /// assert!(MemberState::Active.may_provision());
+    /// assert!(!MemberState::Suspended.may_provision());
+    /// assert!(!MemberState::Removed.may_provision());
+    /// ```
+    pub fn may_provision(self) -> bool {
+        match self {
+            Self::Reserved | Self::Provisioned | Self::Active => true,
+            Self::Cancelled | Self::Suspended | Self::Removed => false,
+        }
+    }
+
+    /// Returns `true` for the states the controller lists in the gate's
+    /// member directory: provisioned, active and suspended.
+    ///
+    /// The same set decides whether the gate serves a key's profile
+    /// document without a signature. A `reserved`, `cancelled` or `removed`
+    /// key is absent from the directory, and the gate treats it as a key
+    /// that was never a member.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::MemberState;
+    ///
+    /// assert!(MemberState::Suspended.is_listed());
+    /// assert!(!MemberState::Reserved.is_listed());
+    /// assert!(!MemberState::Removed.is_listed());
+    /// ```
+    pub fn is_listed(self) -> bool {
+        match self {
+            Self::Provisioned | Self::Active | Self::Suspended => true,
+            Self::Reserved | Self::Cancelled | Self::Removed => false,
+        }
     }
 }
 
@@ -369,6 +501,8 @@ impl FromStr for MemberState {
             "provisioned" => Ok(Self::Provisioned),
             "active" => Ok(Self::Active),
             "cancelled" => Ok(Self::Cancelled),
+            "suspended" => Ok(Self::Suspended),
+            "removed" => Ok(Self::Removed),
             _ => Err(ParseMemberStateError::Unknown),
         }
     }
@@ -394,4 +528,132 @@ pub enum ParseMemberStateError {
     /// The text is not one of the lowercase state names.
     #[error("unknown member state")]
     Unknown,
+}
+
+/// A member state as the gate reads it from the member directory: a known
+/// [`MemberState`] or a state this build does not know.
+///
+/// Strict parsing ([`MemberState`]'s [`FromStr`] and serde) refuses an
+/// unknown name, which would make one unknown member fail the whole
+/// directory document. This type is the gate's read path only: an unknown
+/// name deserialises as [`Unknown`](Self::Unknown), so the rest of the
+/// directory is kept and that one member is refused in both roles, as
+/// requester and as owner ("unknown states fail closed, one member at a
+/// time"). Use [`MemberState`] everywhere else; nothing should store or
+/// produce an `Unknown`.
+///
+/// A non-string value is still an error: only an unknown *name* is
+/// tolerated. The unknown text is not kept, so an oversized or hostile
+/// value cannot be carried further.
+///
+/// Serialising [`Known`](Self::Known) writes the state's name;
+/// serialising [`Unknown`](Self::Unknown) writes `"unknown"`, which is not a
+/// state name and reads back as `Unknown`.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{DirectoryMemberState, MemberState};
+///
+/// # fn main() -> Result<(), serde_json::Error> {
+/// let known: DirectoryMemberState = serde_json::from_str("\"suspended\"")?;
+/// assert_eq!(known, DirectoryMemberState::Known(MemberState::Suspended));
+/// assert_eq!(known.admits(), None);
+///
+/// let unknown: DirectoryMemberState = serde_json::from_str("\"frozen\"")?;
+/// assert_eq!(unknown, DirectoryMemberState::Unknown);
+///
+/// // Strict parsing elsewhere is unchanged.
+/// assert!(serde_json::from_str::<MemberState>("\"frozen\"").is_err());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DirectoryMemberState {
+    /// A state this build knows.
+    Known(MemberState),
+    /// A state name this build does not know. The member must be refused
+    /// as requester and as owner.
+    Unknown,
+}
+
+impl DirectoryMemberState {
+    /// Returns the known state when the gate may admit the member at all:
+    /// `provisioned` or `active`. Returns `None` for `suspended`, for any
+    /// other known state and for [`Unknown`](Self::Unknown).
+    ///
+    /// Whether a `provisioned` owner is admitted still depends on who signs
+    /// (Step 2's gate decision 8); this only rules out the states that are
+    /// always refused.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::{DirectoryMemberState, MemberState};
+    ///
+    /// let active = DirectoryMemberState::Known(MemberState::Active);
+    /// assert_eq!(active.admits(), Some(MemberState::Active));
+    /// assert_eq!(DirectoryMemberState::Unknown.admits(), None);
+    /// ```
+    pub fn admits(self) -> Option<MemberState> {
+        match self {
+            Self::Known(state @ (MemberState::Provisioned | MemberState::Active)) => Some(state),
+            Self::Known(_) | Self::Unknown => None,
+        }
+    }
+
+    /// Returns the known state, or `None` for [`Unknown`](Self::Unknown).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::{DirectoryMemberState, MemberState};
+    ///
+    /// assert_eq!(DirectoryMemberState::from(MemberState::Active).known(), Some(MemberState::Active));
+    /// assert_eq!(DirectoryMemberState::Unknown.known(), None);
+    /// ```
+    pub fn known(self) -> Option<MemberState> {
+        match self {
+            Self::Known(state) => Some(state),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl From<MemberState> for DirectoryMemberState {
+    fn from(state: MemberState) -> Self {
+        Self::Known(state)
+    }
+}
+
+impl Serialize for DirectoryMemberState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Known(state) => state.serialize(serializer),
+            Self::Unknown => serializer.serialize_str("unknown"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DirectoryMemberState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = DirectoryMemberState;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a member state name")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(text
+                    .parse::<MemberState>()
+                    .map_or(DirectoryMemberState::Unknown, DirectoryMemberState::Known))
+            }
+        }
+
+        deserializer.deserialize_str(Visitor)
+    }
 }

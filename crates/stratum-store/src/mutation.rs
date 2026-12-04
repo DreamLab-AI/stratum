@@ -39,12 +39,27 @@ pub struct Mutation {
     operation_id: Option<OperationId>,
     /// The route target the store binds the operation ID to, for a
     /// mutation whose target is not in its body; set only by the store.
-    target: Option<String>,
+    target: Option<Target>,
+}
+
+/// What a targeted operation is bound to, and the domain tag of its
+/// fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    tag: &'static [u8],
+    text: String,
 }
 
 /// Domain tag of a targeted operation's fingerprint: SHA-256 over this tag,
-/// the target, a NUL and the request digest.
+/// the target, a NUL and the request digest. Used for invitations.
 const TARGET_FINGERPRINT_TAG: &[u8] = b"stratum-store/operation-target/v1\0";
+
+/// Domain tag of a member operation's fingerprint, whose target names the
+/// member and its generation (schema 3). A Step 2 operation, fingerprinted
+/// under the version 1 tag without a generation, does not match one
+/// fingerprinted under this tag, so retrying it after the upgrade is a
+/// conflict rather than a replay.
+const MEMBER_FINGERPRINT_TAG: &[u8] = b"stratum-store/operation-member/v2\0";
 
 impl Mutation {
     /// Builds a context from a verified event ID, its signer and the current
@@ -119,7 +134,25 @@ impl Mutation {
     /// operation ID cannot be replayed against another target.
     pub(crate) fn bound_to(&self, target: String) -> Self {
         Self {
-            target: Some(target),
+            target: Some(Target {
+                tag: TARGET_FINGERPRINT_TAG,
+                text: target,
+            }),
+            ..self.clone()
+        }
+    }
+
+    /// The same mutation bound to one member's generation, so that one
+    /// operation ID cannot be replayed against another member or against
+    /// a later membership of the same key. The action is compared
+    /// separately, and the request digest is part of the fingerprint.
+    /// `generation` is `None` when the key holds no membership.
+    pub(crate) fn bound_to_member(&self, did: DidNostr, generation: Option<u64>) -> Self {
+        Self {
+            target: Some(Target {
+                tag: MEMBER_FINGERPRINT_TAG,
+                text: format!("member:{}:{}", did.to_hex(), generation.unwrap_or(0)),
+            }),
             ..self.clone()
         }
     }
@@ -132,9 +165,9 @@ impl Mutation {
         let Some(target) = &self.target else {
             return Some(digest);
         };
-        let mut input = Vec::with_capacity(TARGET_FINGERPRINT_TAG.len() + target.len() + 1 + 32);
-        input.extend_from_slice(TARGET_FINGERPRINT_TAG);
-        input.extend_from_slice(target.as_bytes());
+        let mut input = Vec::with_capacity(target.tag.len() + target.text.len() + 1 + 32);
+        input.extend_from_slice(target.tag);
+        input.extend_from_slice(target.text.as_bytes());
         input.push(0);
         input.extend_from_slice(digest.as_bytes());
         Some(Sha256Digest::of(&input))
@@ -263,8 +296,37 @@ pub(crate) fn check(
     if let Some(stored) = stored_response(conn, mutation.event_id)? {
         return Ok(ReplayCheck::Replayed(stored));
     }
+    match lookup_operation(conn, mutation, action)? {
+        Some(response) => {
+            insert(conn, mutation, None, action, &response)?;
+            Ok(ReplayCheck::Replayed(response))
+        }
+        None => Ok(ReplayCheck::Fresh),
+    }
+}
+
+/// Looks the request up by event ID, then by operation ID, as [`check`]
+/// does, and writes nothing.
+pub(crate) fn peek(
+    conn: &Connection,
+    mutation: &Mutation,
+    action: &str,
+) -> Result<Option<StoredResponse>, ReplayCheckError> {
+    if let Some(stored) = stored_response(conn, mutation.event_id)? {
+        return Ok(Some(stored));
+    }
+    lookup_operation(conn, mutation, action)
+}
+
+/// The operation-ID half of [`check`]: the stored response of a matching
+/// earlier request, `None` for an unused operation ID, or a conflict.
+fn lookup_operation(
+    conn: &Connection,
+    mutation: &Mutation,
+    action: &str,
+) -> Result<Option<StoredResponse>, ReplayCheckError> {
     let Some(operation_id) = &mutation.operation_id else {
-        return Ok(ReplayCheck::Fresh);
+        return Ok(None);
     };
     let row: Option<PriorOperation> = conn
         .prepare_cached(
@@ -282,7 +344,7 @@ pub(crate) fn check(
         })
         .optional()?;
     let Some(prior) = row else {
-        return Ok(ReplayCheck::Fresh);
+        return Ok(None);
     };
     let same_actor = db::did_from_sql(&prior.actor)? == mutation.actor;
     let same_body = match (&prior.digest, mutation.fingerprint()) {
@@ -293,9 +355,10 @@ pub(crate) fn check(
     if !(same_actor && same_body && same_action) {
         return Err(ReplayCheckError::Conflict);
     }
-    let response = StoredResponse::new(status_from_sql(prior.status)?, prior.body);
-    insert(conn, mutation, None, action, &response)?;
-    Ok(ReplayCheck::Replayed(response))
+    Ok(Some(StoredResponse::new(
+        status_from_sql(prior.status)?,
+        prior.body,
+    )))
 }
 
 /// Returns the stored response for an event ID, if it was seen.

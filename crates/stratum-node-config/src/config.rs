@@ -3,11 +3,15 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::error::{ValidationError, ValidationErrorKind};
 use crate::rules;
 use crate::schema::schema;
 use crate::value::Value;
+
+/// Seconds in one day, for [`Config::removal_grace`].
+const SECS_PER_DAY: u64 = 86_400;
 
 /// An opaque reference to a secret held by a custody service.
 ///
@@ -62,11 +66,13 @@ pub struct Config {
     max_tenants: u32,
     invitations_enabled: bool,
     invitation_ttl_secs: u32,
+    removal_grace_days: u32,
     max_body_bytes: u32,
     max_outstanding_challenges: u32,
     max_pod_body_bytes: u32,
     admission_requests_per_minute: u32,
     min_pod_free_bytes: u64,
+    pod_bytes_per_tenant: u64,
 }
 
 impl Config {
@@ -97,10 +103,12 @@ impl Config {
             max_tenants: v.u32("membership.max_tenants")?,
             invitations_enabled: v.bool("membership.invitations_enabled")?,
             invitation_ttl_secs: v.u32("membership.invitation_ttl_secs")?,
+            removal_grace_days: v.u32("membership.removal_grace_days")?,
             max_outstanding_challenges: v.u32("limits.max_outstanding_challenges")?,
             max_pod_body_bytes: v.u32("limits.max_pod_body_bytes")?,
             admission_requests_per_minute: v.u32("limits.admission_requests_per_minute")?,
             min_pod_free_bytes: v.u64("limits.min_pod_free_bytes")?,
+            pod_bytes_per_tenant: v.u64("limits.pod_bytes_per_tenant")?,
         })
     }
 
@@ -187,6 +195,96 @@ impl Config {
     /// Returns `limits.min_pod_free_bytes`; zero means the check is off.
     pub fn min_pod_free_bytes(&self) -> u64 {
         self.min_pod_free_bytes
+    }
+
+    /// Returns `membership.removal_grace_days`, in `0..=3650`.
+    ///
+    /// The node stores the earliest purge time when a member is removed or
+    /// cancelled, from the value in force then, and never allows less than
+    /// 120 seconds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_config::{schema, ConfigDocument};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let doc = ConfigDocument::parse(&schema().seed_text())?;
+    /// let config = doc.config();
+    /// assert_eq!(config.removal_grace_days(), 30);
+    /// assert_eq!(config.removal_grace().as_secs(), 30 * 86_400);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn removal_grace_days(&self) -> u32 {
+        self.removal_grace_days
+    }
+
+    /// Returns `membership.removal_grace_days` as a duration of whole days.
+    /// Zero days is a zero duration; the 120 second floor is the node's to
+    /// apply.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_config::{preview, schema, Change};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let doc = preview(&schema().seed_text(), &[Change::new("membership.removal_grace_days", 0)])?
+    ///     .into_document()
+    ///     .ok_or("the edit is valid")?;
+    /// assert!(doc.config().removal_grace().is_zero());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn removal_grace(&self) -> Duration {
+        Duration::from_secs(u64::from(self.removal_grace_days) * SECS_PER_DAY)
+    }
+
+    /// Returns `limits.pod_bytes_per_tenant`; zero means no limit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_config::{schema, ConfigDocument};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let doc = ConfigDocument::parse(&schema().seed_text())?;
+    /// assert_eq!(doc.config().pod_bytes_per_tenant(), 10 * 1024 * 1024 * 1024);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn pod_bytes_per_tenant(&self) -> u64 {
+        self.pod_bytes_per_tenant
+    }
+
+    /// Returns `true` when a pod of `pod_bytes` bytes is over quota: the
+    /// limit is above zero and `pod_bytes` is strictly above it.
+    ///
+    /// This is the one definition of "over quota"; the controller decides
+    /// the flag it publishes with it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_config::{preview, schema, Change};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let limited = preview(&schema().seed_text(), &[Change::new("limits.pod_bytes_per_tenant", 100)])?
+    ///     .into_document()
+    ///     .ok_or("the edit is valid")?;
+    /// assert!(!limited.config().is_over_quota(100));
+    /// assert!(limited.config().is_over_quota(101));
+    ///
+    /// let unlimited = preview(&schema().seed_text(), &[Change::new("limits.pod_bytes_per_tenant", 0)])?
+    ///     .into_document()
+    ///     .ok_or("the edit is valid")?;
+    /// assert!(!unlimited.config().is_over_quota(u64::MAX));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn is_over_quota(&self, pod_bytes: u64) -> bool {
+        self.pod_bytes_per_tenant > 0 && pod_bytes > self.pod_bytes_per_tenant
     }
 }
 

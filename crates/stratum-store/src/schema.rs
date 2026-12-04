@@ -17,18 +17,26 @@ use crate::error::OpenError;
 /// The database schema version this crate reads and writes.
 ///
 /// It is stored in the `meta` table. Version 1 is the Step 1 schema;
-/// version 2 adds the `invitation` and `member` tables.
+/// version 2 (Step 2) adds the `invitation` and `member` tables; version 3
+/// (Step 3a) gives invitations a generation and rebuilds `member` with the
+/// `suspended` and `removed` states, the generation, the suspension number
+/// and the removal, archive, purge and quota columns.
 ///
-/// [`Store::open`](crate::Store::open) migrates a version 1 file to this
-/// version in one immediate transaction, which also appends a
+/// [`Store::open`](crate::Store::open) migrates a version 1 or 2 file to
+/// this version in one immediate transaction, which also appends one
 /// `store.migrated` audit record; a failure anywhere in it leaves the file
-/// at version 1. [`Store::open_read_only`](crate::Store::open_read_only)
-/// reads a version 1 file as it is, without migrating it. Opening a
+/// as it was. Each migration step writes its own target version, so the
+/// chain cannot skip a step. [`Store::open_read_only`](crate::Store::open_read_only)
+/// reads a version 1 or 2 file as it is, without migrating it. Opening a
 /// database with any other version fails with
 /// [`OpenError::UnsupportedSchema`] and changes nothing; so does one whose
 /// `audit_encoding_version` is not [`AUDIT_ENCODING_VERSION`]
-/// ([`OpenError::UnsupportedAuditEncoding`]).
-pub const DB_SCHEMA_VERSION: u32 = 2;
+/// ([`OpenError::UnsupportedAuditEncoding`]). There is no downgrade: a
+/// version 2 binary refuses a version 3 file without changing it.
+pub const DB_SCHEMA_VERSION: u32 = 3;
+
+/// The schema version Step 2 wrote.
+pub(crate) const STEP2_SCHEMA_VERSION: u32 = 2;
 
 /// The schema version a new file is created at before the migrations run,
 /// and the one its genesis record names.
@@ -156,6 +164,97 @@ CREATE TABLE member (
 ) STRICT;
 ";
 
+/// The migration from version 2 to version 3 (Step 3a).
+///
+/// Invitations gain the generation they admit; every earlier invitation
+/// admits generation 1. The member table is rebuilt, because its state
+/// `CHECK` is a table constraint: the old table is renamed, the new one is
+/// created under the final name and the rows are copied with generation 1,
+/// suspension number 0 and `over_quota` false, then the old table is
+/// dropped. A row already `cancelled` gets `purge_not_before` from its
+/// cancellation time plus the grace given to the migration
+/// ([`migrate_v2_to_v3`]).
+///
+/// The constraints say what the columns mean together:
+///
+/// - `suspended_from` and `suspended_at` are set exactly while `suspended`;
+/// - `purge_not_before` is set exactly while `removed` or `cancelled`;
+///   `removed_at` exactly while `removed`; `cancelled_at` exactly while
+///   `cancelled`;
+/// - a `removed` row records either the archive it relied on or who waived
+///   it, never both, and no other row records either;
+/// - the archive claim, the measurement and the purge progress are each
+///   all set or all unset.
+const MIGRATION_V3: &str = "
+ALTER TABLE invitation ADD COLUMN generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1);
+
+ALTER TABLE member RENAME TO member_v2;
+
+CREATE TABLE member (
+    did                 TEXT PRIMARY KEY,
+    state               TEXT NOT NULL
+                        CHECK (state IN ('reserved', 'provisioned', 'active', 'cancelled',
+                                         'suspended', 'removed')),
+    invitation          BLOB NOT NULL UNIQUE REFERENCES invitation (id),
+    operation_id        TEXT NOT NULL UNIQUE,
+    pod_url             TEXT NOT NULL,
+    reserved_at         INTEGER NOT NULL,
+    provisioned_at      INTEGER,
+    activated_at        INTEGER,
+    cancelled_at        INTEGER,
+    last_error          TEXT,
+    generation          INTEGER NOT NULL CHECK (generation >= 1),
+    suspension          INTEGER NOT NULL CHECK (suspension >= 0),
+    suspended_from      TEXT CHECK (suspended_from IN ('provisioned', 'active')),
+    suspended_at        INTEGER,
+    removed_at          INTEGER,
+    purge_not_before    INTEGER,
+    removal_archive     BLOB CHECK (removal_archive IS NULL OR length(removal_archive) = 32),
+    removal_waived_by   TEXT,
+    archive_event       BLOB CHECK (archive_event IS NULL OR length(archive_event) = 32),
+    archive_generation  INTEGER,
+    archive_suspension  INTEGER,
+    archive_recorded_at INTEGER,
+    purge_begun_at      INTEGER,
+    purged_at           INTEGER,
+    over_quota          INTEGER NOT NULL CHECK (over_quota IN (0, 1)),
+    pod_bytes           INTEGER CHECK (pod_bytes IS NULL OR pod_bytes >= 0),
+    measured_at         INTEGER,
+    measurement_ms      INTEGER CHECK (measurement_ms IS NULL OR measurement_ms >= 0),
+    measured_generation INTEGER,
+    CHECK ((state = 'suspended') = (suspended_from IS NOT NULL)),
+    CHECK ((suspended_from IS NULL) = (suspended_at IS NULL)),
+    CHECK ((state IN ('removed', 'cancelled')) = (purge_not_before IS NOT NULL)),
+    CHECK ((state = 'removed') = (removed_at IS NOT NULL)),
+    CHECK ((state = 'cancelled') = (cancelled_at IS NOT NULL)),
+    CHECK (state <> 'removed' OR ((removal_archive IS NULL) <> (removal_waived_by IS NULL))),
+    CHECK (state = 'removed' OR (removal_archive IS NULL AND removal_waived_by IS NULL)),
+    CHECK ((archive_event IS NULL) = (archive_generation IS NULL)
+       AND (archive_event IS NULL) = (archive_suspension IS NULL)
+       AND (archive_event IS NULL) = (archive_recorded_at IS NULL)),
+    CHECK ((pod_bytes IS NULL) = (measured_at IS NULL)
+       AND (pod_bytes IS NULL) = (measurement_ms IS NULL)
+       AND (pod_bytes IS NULL) = (measured_generation IS NULL)),
+    CHECK (purge_begun_at IS NOT NULL OR purged_at IS NULL),
+    CHECK (state IN ('removed', 'cancelled') OR purge_begun_at IS NULL)
+) STRICT;
+";
+
+/// The copy step of the version 3 migration; `:grace` is the cancelled
+/// rows' grace in seconds.
+const MIGRATION_V3_COPY: &str = "
+INSERT INTO member (did, state, invitation, operation_id, pod_url, reserved_at, provisioned_at,
+                    activated_at, cancelled_at, last_error, generation, suspension,
+                    purge_not_before, over_quota)
+SELECT did, state, invitation, operation_id, pod_url, reserved_at, provisioned_at,
+       activated_at, cancelled_at, last_error, 1, 0,
+       CASE WHEN state = 'cancelled' THEN cancelled_at + :grace END, 0
+FROM member_v2
+";
+
+/// The last step of the version 3 migration.
+const MIGRATION_V3_DROP: &str = "DROP TABLE member_v2;";
+
 /// What an existing file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Probe {
@@ -165,6 +264,8 @@ pub(crate) enum Probe {
     /// A Stratum store at version 1, which [`initialise`] migrates and a
     /// read-only handle reads as it is.
     Step1,
+    /// A Stratum store at version 2, likewise.
+    Step2,
     /// A Stratum store at the supported version.
     Current,
 }
@@ -174,15 +275,16 @@ impl Probe {
     pub(crate) fn version(self) -> Option<u32> {
         match self {
             Self::Fresh => None,
-            Self::Step1 => Some(1),
+            Self::Step1 => Some(BASE_SCHEMA_VERSION),
+            Self::Step2 => Some(STEP2_SCHEMA_VERSION),
             Self::Current => Some(DB_SCHEMA_VERSION),
         }
     }
 }
 
 /// Opens or creates a store for reading and writing, migrating a version 1
-/// file.
-pub(crate) fn open_read_write(path: &Path) -> Result<Connection, OpenError> {
+/// or 2 file with `migration`.
+pub(crate) fn open_read_write(path: &Path, migration: Migration) -> Result<Connection, OpenError> {
     let path = prepare_file(path, IfMissing::Create)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -198,7 +300,15 @@ pub(crate) fn open_read_write(path: &Path) -> Result<Connection, OpenError> {
     switch_to_wal(&conn)?;
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(DatabaseError::from)?;
-    initialise(conn)
+    initialise(conn, migration)
+}
+
+/// What the migration to version 3 needs from the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Migration {
+    /// Seconds added to a `cancelled` row's cancellation time to give its
+    /// `purge_not_before`; already floored at the minimum grace.
+    pub(crate) cancelled_grace_secs: i64,
 }
 
 /// Opens an existing store read-only, for example a snapshot, and returns
@@ -347,10 +457,14 @@ fn probe_consistently(conn: &Connection) -> Result<Probe, OpenError> {
 }
 
 /// Creates the schema and genesis record if the file is fresh, and
-/// migrates a version 1 file. Runs in an immediate transaction and probes
-/// again inside it, so two processes opening one file create or migrate the
-/// schema exactly once; a failure at any step rolls all of it back.
-fn initialise(mut conn: Connection) -> Result<Connection, OpenError> {
+/// migrates a version 1 or 2 file. Runs in an immediate transaction and
+/// probes again inside it, so two processes opening one file create or
+/// migrate the schema exactly once; a failure at any step rolls all of it
+/// back.
+///
+/// A fresh file is created at version 1 and taken through every migration,
+/// so a new file and a migrated one hold the same schema text.
+fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, OpenError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(DatabaseError::from)?;
@@ -380,40 +494,95 @@ fn initialise(mut conn: Connection) -> Result<Connection, OpenError> {
                 )]),
             )?;
             migrate_v1_to_v2(&tx)?;
+            migrate_v2_to_v3(&tx, migration)?;
         }
         Probe::Step1 => {
             migrate_v1_to_v2(&tx)?;
-            audit::append(
-                &tx,
-                migration_time(&tx)?,
-                Actor::System,
-                action::STORE_MIGRATED,
-                &AuditDetail::from([
-                    ("from".to_owned(), BASE_SCHEMA_VERSION.to_string()),
-                    ("to".to_owned(), DB_SCHEMA_VERSION.to_string()),
-                ]),
-            )?;
+            migrate_v2_to_v3(&tx, migration)?;
+            record_migration(&tx, BASE_SCHEMA_VERSION, migration)?;
+        }
+        Probe::Step2 => {
+            migrate_v2_to_v3(&tx, migration)?;
+            record_migration(&tx, STEP2_SCHEMA_VERSION, migration)?;
         }
         Probe::Current => {}
     }
+    check_foreign_keys(&tx)?;
     tx.commit().map_err(DatabaseError::from)?;
     Ok(conn)
 }
 
-/// Runs the version 2 migration inside the caller's transaction.
-fn migrate_v1_to_v2(conn: &Connection) -> Result<(), OpenError> {
-    conn.execute_batch(MIGRATION_V2)
+/// Appends the one `store.migrated` record of a migration from `from`.
+fn record_migration(conn: &Connection, from: u32, migration: Migration) -> Result<(), OpenError> {
+    audit::append(
+        conn,
+        migration_time(conn)?,
+        Actor::System,
+        action::STORE_MIGRATED,
+        &AuditDetail::from([
+            ("from".to_owned(), from.to_string()),
+            ("to".to_owned(), DB_SCHEMA_VERSION.to_string()),
+            (
+                "cancelled_grace_secs".to_owned(),
+                migration.cancelled_grace_secs.to_string(),
+            ),
+        ]),
+    )?;
+    Ok(())
+}
+
+/// Refuses to commit a schema change that left a dangling foreign key.
+fn check_foreign_keys(conn: &Connection) -> Result<(), OpenError> {
+    let dangling: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check)",
+            [],
+            |row| row.get(0),
+        )
         .map_err(DatabaseError::from)?;
+    if dangling {
+        return Err(DatabaseError::corrupt("foreign key").into());
+    }
+    Ok(())
+}
+
+/// Moves `meta.schema_version` from `from` to `to`, failing unless exactly
+/// one row held `from`.
+fn set_schema_version(conn: &Connection, from: u32, to: u32) -> Result<(), OpenError> {
     let changed = conn
         .execute(
-            "UPDATE meta SET value = ?1 WHERE key = 'schema_version' AND value = 1",
-            params![DB_SCHEMA_VERSION],
+            "UPDATE meta SET value = ?2 WHERE key = 'schema_version' AND value = ?1",
+            params![from, to],
         )
         .map_err(DatabaseError::from)?;
     if changed != 1 {
         return Err(DatabaseError::corrupt("schema version").into());
     }
     Ok(())
+}
+
+/// Runs the version 2 migration inside the caller's transaction and
+/// writes version 2.
+fn migrate_v1_to_v2(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(MIGRATION_V2)
+        .map_err(DatabaseError::from)?;
+    set_schema_version(conn, BASE_SCHEMA_VERSION, STEP2_SCHEMA_VERSION)
+}
+
+/// Runs the version 3 migration inside the caller's transaction and
+/// writes version 3. `migration` gives the grace for rows already
+/// `cancelled`.
+fn migrate_v2_to_v3(conn: &Connection, migration: Migration) -> Result<(), OpenError> {
+    conn.execute_batch(MIGRATION_V3)
+        .map_err(DatabaseError::from)?;
+    conn.execute(
+        MIGRATION_V3_COPY,
+        rusqlite::named_params! { ":grace": migration.cancelled_grace_secs },
+    )
+    .map_err(DatabaseError::from)?;
+    conn.execute_batch(MIGRATION_V3_DROP)
+        .map_err(DatabaseError::from)?;
+    set_schema_version(conn, STEP2_SCHEMA_VERSION, DB_SCHEMA_VERSION)
 }
 
 /// The time stamped on the migration record: the store has no clock, so it
@@ -429,8 +598,8 @@ fn migration_time(conn: &Connection) -> Result<UnixTime, OpenError> {
 /// A file is fresh only when it is truly empty: no schema object of any
 /// kind, and a zero `application_id` and `user_version`. Anything else
 /// without the `meta` table belongs to someone else. A file with `meta` must
-/// carry [`APPLICATION_ID`], [`DB_SCHEMA_VERSION`] or version 1, and
-/// [`AUDIT_ENCODING_VERSION`].
+/// carry [`APPLICATION_ID`], [`DB_SCHEMA_VERSION`], version 2 or version 1,
+/// and [`AUDIT_ENCODING_VERSION`].
 fn probe(conn: &Connection) -> Result<Probe, OpenError> {
     let application_id: i32 = conn
         .query_row("PRAGMA application_id", [], |row| row.get(0))
@@ -463,6 +632,8 @@ fn probe(conn: &Connection) -> Result<Probe, OpenError> {
     };
     let probe = if version == i64::from(DB_SCHEMA_VERSION) {
         Probe::Current
+    } else if version == i64::from(STEP2_SCHEMA_VERSION) {
+        Probe::Step2
     } else if version == i64::from(BASE_SCHEMA_VERSION) {
         Probe::Step1
     } else {

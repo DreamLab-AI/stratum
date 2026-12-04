@@ -25,7 +25,20 @@ nodes, shared by the node controller and the `stratum` command-line client:
   helpers.
 - `AdmissionClaim`, `InvitationId`, `ADMISSION_NOTICE_V1` and `MemberState`:
   the body a tenant signs to redeem an invitation, the notice it binds, and
-  the states a membership moves through.
+  the states a membership moves through (including `suspended` and
+  `removed`), with one predicate each for capacity, provisioning and the
+  gate's directory. `DirectoryMemberState` reads a directory entry so that
+  an unknown state refuses that one member instead of failing the document.
+- `MemberActionRequest`, `RemoveRequest`, `SuspendResponse`,
+  `ResumeResponse`, `ArchiveResponse`, `RemoveResponse`, `MemberView`,
+  `Enforcement` and `RemovalArchive`: the bodies of the administrator's
+  suspend, resume, archive, remove and member-view routes. `ErrorCode`
+  defines `suspended` (403), `archive_required` (409) and
+  `pod_data_present` (409).
+- `profile_card_path`, `profile_owner`, `profile_card`, `profile_acl` and
+  `card_names_owner`: the one public profile document per pod, the gate's
+  byte-exact matcher for its path, the Turtle document and ACL a client
+  writes, and a conservative check that an existing card names its owner.
 - `NostrSecretKey`: signs events and request headers. It is zeroised on drop
   and redacted in `Debug`.
 - `ClaimBody`: the immutable bootstrap claim an administrator signs, kept as

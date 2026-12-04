@@ -1,0 +1,307 @@
+//! The profile document: the gate's exact matcher (E3a.12, E3a.13), the
+//! document and ACL the client writes (E3a.11), and `profile init`'s check.
+
+use proptest::prelude::*;
+use stratum_node_core::{
+    card_names_owner, profile_acl, profile_card, profile_card_path, profile_owner, DidNostr,
+    NostrSecretKey, PodPath, PROFILE_CARD_RELATIVE,
+};
+
+fn key(byte: u8) -> DidNostr {
+    NostrSecretKey::from_hex(&format!("{byte:02x}").repeat(32))
+        .expect("fixed key")
+        .public()
+}
+
+fn path(owner: &DidNostr) -> String {
+    profile_card_path(owner).as_str().to_owned()
+}
+
+#[test]
+fn the_profile_path_is_fixed() {
+    let owner = key(7);
+    let hex = owner.to_hex();
+    assert_eq!(path(&owner), format!("/pods/{hex}/profile/card"), "path");
+    assert_eq!(
+        PodPath::pod_root(&owner)
+            .join(PROFILE_CARD_RELATIVE)
+            .expect("join")
+            .as_str(),
+        path(&owner),
+        "relative form"
+    );
+    assert_eq!(
+        profile_owner(path(&owner).as_bytes()),
+        Some(owner),
+        "matcher accepts it"
+    );
+}
+
+/// E3a.13's raw-byte list, and the spellings the pod server is known to
+/// serve as the card (profile-spike Q3), each refused by the matcher.
+#[test]
+fn the_refusal_table_is_refused_byte_for_byte() {
+    let hex = key(7).to_hex();
+    let upper = hex.to_uppercase();
+    let base = format!("/pods/{hex}");
+    let refused: Vec<Vec<u8>> = [
+        format!("{base}/profile/card.acl"),
+        format!("{base}/profile/card/"),
+        format!("{base}/profile/Card"),
+        format!("{base}/profile/"),
+        format!("{base}/profile"),
+        format!("{base}/profile/card.meta"),
+        format!("{base}/profile/card.meta.json"),
+        format!("{base}/profile//card"),
+        format!("{base}//profile/card"),
+        format!("{base}/profile/./card"),
+        format!("{base}/./profile/card"),
+        format!("{base}/profile/x/../card"),
+        format!("{base}/profile/%2e/card"),
+        format!("{base}/profile/%63ard"),
+        format!("{base}/profile/card%00"),
+        format!("/pods/{upper}/profile/card"),
+        format!("{base}/profile/card?"),
+        format!("{base}/profile/card?x=1"),
+        format!("{base}/profile/card#me"),
+        format!("{base}/profile/card "),
+        format!(" {base}/profile/card"),
+        format!("{base}/PROFILE/card"),
+        format!("{base}.acl"),
+        format!("{base}/"),
+        format!("/pods/{hex}0/profile/card"),
+        format!("/pods/{}/profile/card", &hex[1..]),
+        format!("/Pods/{hex}/profile/card"),
+        format!("//pods/{hex}/profile/card"),
+        format!("http://h/pods/{hex}/profile/card"),
+        format!("/pods/did:nostr:{hex}/profile/card"),
+        String::new(),
+    ]
+    .into_iter()
+    .map(String::into_bytes)
+    .chain([
+        [base.as_bytes(), b"/profile/card\0"].concat(),
+        [base.as_bytes(), b"/profile/card\r\n"].concat(),
+        [base.as_bytes(), b"/profile/c\xc3\xa1rd"].concat(),
+    ])
+    .collect();
+    for target in refused {
+        assert_eq!(
+            profile_owner(&target),
+            None,
+            "{:?}",
+            String::from_utf8_lossy(&target)
+        );
+    }
+}
+
+#[test]
+fn a_key_that_is_not_a_point_is_refused() {
+    // x = 0 is not the x-coordinate of a point on secp256k1.
+    let target = format!("/pods/{}/profile/card", "0".repeat(64));
+    assert!(DidNostr::from_hex(&"0".repeat(64)).is_err(), "not a key");
+    assert_eq!(profile_owner(target.as_bytes()), None, "refused");
+}
+
+proptest! {
+    /// Accepting a target implies it is byte for byte the canonical path of
+    /// the key it names, for arbitrary bytes.
+    #[test]
+    fn arbitrary_bytes_are_accepted_only_when_exact(target in proptest::collection::vec(any::<u8>(), 0..96)) {
+        if let Some(owner) = profile_owner(&target) {
+            prop_assert_eq!(target, path(&owner).into_bytes());
+        }
+    }
+
+    /// One edit (insert, delete or replace a byte) of a valid path is
+    /// accepted only when the result is itself exactly a valid path; an edit
+    /// outside the key is always refused.
+    #[test]
+    fn single_edits_of_a_valid_path_are_refused(
+        byte in 1u8..=0xfe,
+        at in 0usize..83,
+        edit in 0u8..3,
+        insert in any::<u8>(),
+    ) {
+        let owner = key(byte);
+        let valid = path(&owner).into_bytes();
+        let mut edited = valid.clone();
+        let at = at.min(valid.len() - 1);
+        match edit {
+            0 => edited.insert(at, insert),
+            1 => { edited.remove(at); }
+            _ => edited[at] = insert,
+        }
+        if let Some(found) = profile_owner(&edited) {
+            prop_assert_eq!(&edited, &path(&found).into_bytes());
+            // Only a replacement inside the key can name another key.
+            prop_assert_eq!(edit, 2);
+            prop_assert!((6..70).contains(&at));
+        } else {
+            prop_assert_ne!(edited, valid);
+        }
+    }
+
+    /// Every valid key's path is accepted and names that key.
+    #[test]
+    fn every_key_is_matched(byte in 1u8..=0xfe) {
+        let owner = key(byte);
+        prop_assert_eq!(profile_owner(path(&owner).as_bytes()), Some(owner));
+    }
+}
+
+#[test]
+fn the_card_is_one_subject_and_two_statements() {
+    let owner = key(9);
+    let card = profile_card(&owner);
+    assert_eq!(
+        card,
+        format!(
+            "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             \n\
+             <#me> a foaf:Person ;\n    owl:sameAs <did:nostr:{}> .\n",
+            owner.to_hex()
+        ),
+        "exact card"
+    );
+    assert!(card_names_owner(card.as_bytes(), &owner), "names its owner");
+    assert!(
+        !card_names_owner(card.as_bytes(), &key(10)),
+        "and no one else"
+    );
+}
+
+#[test]
+fn the_acl_has_exactly_the_two_measured_rules() {
+    let owner = key(9);
+    let hex = owner.to_hex();
+    let acl = profile_acl(&owner);
+    assert_eq!(
+        acl,
+        format!(
+            "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\
+             @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
+             \n\
+             <#owner> a acl:Authorization ;\n    \
+                 acl:agent <did:nostr:{hex}> ;\n    \
+                 acl:accessTo </pods/{hex}/profile/card> ;\n    \
+                 acl:mode acl:Read, acl:Write, acl:Control .\n\
+             \n\
+             <#public> a acl:Authorization ;\n    \
+                 acl:agentClass foaf:Agent ;\n    \
+                 acl:accessTo </pods/{hex}/profile/card> ;\n    \
+                 acl:mode acl:Read .\n"
+        ),
+        "exact acl"
+    );
+    assert!(!acl.contains("default"), "no acl:default");
+}
+
+fn prefixes() -> &'static str {
+    "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n"
+}
+
+#[test]
+fn customised_cards_that_name_the_owner_are_accepted() {
+    let owner = key(11);
+    let did = owner.to_string();
+    let accepted = [
+        format!("{}<#me> a foaf:Person ; foaf:name \"Ada; owl:sameAs\" ; owl:sameAs <{did}> .\n", prefixes()),
+        format!("{}<#me> owl:sameAs <{did}> .", prefixes()),
+        format!("{}<#me> owl:sameAs <https://example.org/ada>, <{did}> .\n", prefixes()),
+        format!("<#me> <http://www.w3.org/2002/07/owl#sameAs> <{did}> .\n"),
+        format!("PREFIX owl: <http://www.w3.org/2002/07/owl#>\n<#me> owl:sameAs <{did}> .\n"),
+        format!("{}# a comment <did:nostr:x> is not an IRI\n<#me> a foaf:Person.\n<#me> owl:sameAs <{did}>.\n", prefixes()),
+        format!("{}<#other> foaf:name \"x\" .\n<#me> a foaf:Person ;\n  owl:sameAs <{did}> ;\n  foaf:nick '''multi\nline''' .\n", prefixes()),
+    ];
+    for card in accepted {
+        assert!(
+            card_names_owner(card.as_bytes(), &owner),
+            "accepted:\n{card}"
+        );
+    }
+}
+
+/// The check fails toward "conflict": each of these must be `false`.
+#[test]
+fn cards_that_do_not_clearly_name_the_owner_are_refused() {
+    let owner = key(11);
+    let did = owner.to_string();
+    let stranger = key(12).to_string();
+    let refused = [
+        // The identifier only in a comment or a literal.
+        format!("{}<#me> a foaf:Person . # owl:sameAs <{did}>\n", prefixes()),
+        format!(
+            "{}<#me> foaf:name \"<#me> owl:sameAs <{did}> .\" .\n",
+            prefixes()
+        ),
+        format!(
+            "{}<#me> foaf:name '''\n<#me> owl:sameAs <{did}> .\n''' .\n",
+            prefixes()
+        ),
+        // Another subject, or another predicate.
+        format!("{}<#other> owl:sameAs <{did}> .\n", prefixes()),
+        format!("{}<#me> foaf:knows <{did}> .\n", prefixes()),
+        format!("{}<{did}> owl:sameAs <#me> .\n", prefixes()),
+        // Another key beside the owner's, or instead of it.
+        format!("{}<#me> owl:sameAs <{did}>, <{stranger}> .\n", prefixes()),
+        format!(
+            "{}<#me> owl:sameAs <{did}> .\n<#x> foaf:knows <{stranger}> .\n",
+            prefixes()
+        ),
+        format!("{}<#me> owl:sameAs <{stranger}> .\n", prefixes()),
+        format!(
+            "{}<#me> owl:sameAs <DID:NOSTR:{}> .\n",
+            prefixes(),
+            owner.to_hex()
+        ),
+        // owl: unbound, rebound, or the base changed.
+        format!("@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n<#me> owl:sameAs <{did}> .\n"),
+        format!(
+            "{}@prefix owl: <http://example.org/> .\n<#me> owl:sameAs <{did}> .\n",
+            prefixes()
+        ),
+        format!(
+            "{}@base <https://elsewhere.example/> .\n<#me> owl:sameAs <{did}> .\n",
+            prefixes()
+        ),
+        format!(
+            "BASE <https://elsewhere.example/>\n{}<#me> owl:sameAs <{did}> .\n",
+            prefixes()
+        ),
+        // A prefix that builds a DID is not followed, and refuses the card.
+        format!(
+            "{}@prefix d: <did:nostr:> .\n<#me> owl:sameAs d:{} .\n",
+            prefixes(),
+            owner.to_hex()
+        ),
+        format!(
+            "{}@prefix d: <did:> .\n<#me> owl:sameAs <{did}>, d:nostr:{} .\n",
+            prefixes(),
+            key(12).to_hex()
+        ),
+        // Any other DID, of any method, beside the owner's.
+        format!(
+            "{}<#me> owl:sameAs <{did}>, <did:web:example.org> .\n",
+            prefixes()
+        ),
+        // Blank nodes or collections in the naming statement.
+        format!("{}<#me> owl:sameAs [ owl:sameAs <{did}> ] .\n", prefixes()),
+        format!("{}<#me> owl:sameAs ( <{did}> ) .\n", prefixes()),
+        // Malformed or truncated input.
+        format!("{}<#me> owl:sameAs <{did}", prefixes()),
+        format!(
+            "{}<#me> foaf:name \"open ; owl:sameAs <{did}> .\n",
+            prefixes()
+        ),
+        String::new(),
+    ];
+    for card in refused {
+        assert!(
+            !card_names_owner(card.as_bytes(), &owner),
+            "refused:\n{card}"
+        );
+    }
+    assert!(!card_names_owner(b"\xff\xfe<#me>", &owner), "not utf-8");
+}

@@ -30,7 +30,8 @@ use stratum_node_core::{
     OperationId, UnixTime, ADMISSION_NOTICE_V1,
 };
 use stratum_store::{
-    Admission, Confirmation, Intake, Member, MemberError, Mutation, RedeemError, Redemption,
+    Admission, Confirmation, Intake, Member, MemberError, Mutation, PodData, RedeemError,
+    Redemption,
 };
 
 use super::context::{no_authorisation, Mutating, RequestCtx};
@@ -168,6 +169,9 @@ fn redeem(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
         } else {
             Intake::Closed
         },
+        // Wave 1 placeholder, fail closed: the pod data test is not built
+        // yet, so a removed or cancelled key is not re-admitted.
+        pod_data: PodData::Present,
     };
     let mutation = Mutation::from_verified(&verified, now);
     let outcome = core

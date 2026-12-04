@@ -1,29 +1,41 @@
-//! Invitations and memberships (Step 2): issuing and revoking invitations,
-//! redemption as one transaction, and the member state transitions the
-//! contract allows.
+//! Invitations and memberships: issuing and revoking invitations,
+//! redemption as one transaction, and the Step 2 member transitions.
 //!
-//! The transitions, and no others:
+//! The transitions defined here:
 //!
 //! | From | To | By |
 //! |---|---|---|
-//! | (none) | `reserved` | [`Store::redeem`], consuming an invitation |
+//! | (none) | `reserved`, generation 1 | [`Store::redeem`], consuming an invitation |
+//! | `removed`, `cancelled` | `reserved`, next generation | [`Store::redeem`], when no pod data remains |
 //! | `reserved` | `provisioned` | [`Store::mark_provisioned`] (the reconciler) or [`Store::repair_member`] |
 //! | `provisioned` | `active` | [`Store::confirm_member`] (the owner) |
 //! | `reserved` | `cancelled` | [`Store::cancel_member`] (the administrator) |
 //!
+//! Suspension, resumption and removal are in the lifecycle operations
+//! ([`Store::suspend_member`] and its neighbours).
+//!
 //! A member row is keyed by its DID, so an identity holds at most one
-//! membership, whatever its state; a cancelled identity is not admitted
-//! again in Step 2.
+//! membership, whatever its state. A returning key reuses its row under the
+//! next generation; an invitation records the generation it admits, and
+//! removal and cancellation revoke every unredeemed invitation for the key,
+//! so nothing issued for one generation acts on another.
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use stratum_node_core::{DidNostr, InvitationId, MemberState, OperationId, UnixTime};
 
 use crate::audit::{self, action, Actor, AuditDetail};
-use crate::db::{did_from_sql, time_from_sql, time_to_sql, DatabaseError};
+use crate::db::{
+    did_from_sql, from_sql_int, time_from_sql, time_to_sql, to_sql_int, DatabaseError,
+};
 use crate::error::{InvitationError, MemberError, RedeemError};
+use crate::lifecycle::{
+    check_member_operation, event_id_from_sql, member_detail, purge_not_before, ArchiveClaim,
+    Measurement, PodData, PurgeProgress, RemovalBasis,
+};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::store::{administrator, mutation_detail, Store};
 
@@ -103,9 +115,18 @@ pub struct Invitation {
     stored: StoredInvitationState,
     issued_at: UnixTime,
     expires_at: UnixTime,
+    generation: u64,
 }
 
 impl Invitation {
+    /// Returns the generation of the subject's membership this invitation
+    /// admits: 1 for a key that was never a member, and one more than the
+    /// current generation for a `removed` or `cancelled` key. A redemption
+    /// is refused unless it would create exactly this generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Returns the invitation identifier.
     pub fn id(&self) -> InvitationId {
         self.id
@@ -152,9 +173,16 @@ pub struct NewInvitation {
     pub subject: DidNostr,
     /// Its expiry; must be after the request time.
     pub expires_at: UnixTime,
+    /// Whether the subject's old pod data is on disk. Consulted only when
+    /// the subject is a `removed` or `cancelled` key; then
+    /// [`PodData::Present`] refuses the invitation.
+    pub pod_data: PodData,
 }
 
 /// One membership as stored.
+///
+/// Times other than [`reserved_at`](Self::reserved_at) are those of the
+/// current generation: re-admission clears them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     did: DidNostr,
@@ -167,6 +195,17 @@ pub struct Member {
     activated_at: Option<UnixTime>,
     cancelled_at: Option<UnixTime>,
     last_error: Option<String>,
+    generation: u64,
+    suspension: u64,
+    suspended_from: Option<MemberState>,
+    suspended_at: Option<UnixTime>,
+    removed_at: Option<UnixTime>,
+    purge_not_before: Option<UnixTime>,
+    removal: Option<RemovalBasis>,
+    archive: Option<ArchiveClaim>,
+    purge: PurgeProgress,
+    over_quota: bool,
+    measurement: Option<Measurement>,
 }
 
 impl Member {
@@ -180,7 +219,7 @@ impl Member {
         self.state
     }
 
-    /// Returns the invitation the membership consumed.
+    /// Returns the invitation the current generation consumed.
     pub fn invitation(&self) -> InvitationId {
         self.invitation
     }
@@ -196,7 +235,7 @@ impl Member {
         &self.pod_url
     }
 
-    /// Returns the time the slot was reserved.
+    /// Returns the time the current generation's slot was reserved.
     pub fn reserved_at(&self) -> UnixTime {
         self.reserved_at
     }
@@ -211,8 +250,8 @@ impl Member {
         self.activated_at
     }
 
-    /// Returns the time the administrator cancelled the membership, if they
-    /// did.
+    /// Returns the time the administrator cancelled the membership; set
+    /// exactly while it is `cancelled`.
     pub fn cancelled_at(&self) -> Option<UnixTime> {
         self.cancelled_at
     }
@@ -221,6 +260,69 @@ impl Member {
     /// succeeds.
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    /// Returns the generation: 1 for the first admission, raised by one on
+    /// each re-admission of the key.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the number of suspensions within this generation; the
+    /// current or latest suspension has this number.
+    pub fn suspension(&self) -> u64 {
+        self.suspension
+    }
+
+    /// Returns the state a suspended member returns to on resumption,
+    /// `provisioned` or `active`; `None` unless `suspended`.
+    pub fn suspended_from(&self) -> Option<MemberState> {
+        self.suspended_from
+    }
+
+    /// Returns when the current suspension began; `None` unless
+    /// `suspended`.
+    pub fn suspended_at(&self) -> Option<UnixTime> {
+        self.suspended_at
+    }
+
+    /// Returns when the member was removed; set exactly while `removed`.
+    pub fn removed_at(&self) -> Option<UnixTime> {
+        self.removed_at
+    }
+
+    /// Returns the earliest time `purge` may delete the pod data; set
+    /// exactly while `removed` or `cancelled`.
+    pub fn purge_not_before(&self) -> Option<UnixTime> {
+        self.purge_not_before
+    }
+
+    /// Returns what the removal relied on, the archive or the waiver; set
+    /// exactly while `removed`.
+    pub fn removal(&self) -> Option<RemovalBasis> {
+        self.removal
+    }
+
+    /// Returns the archive recorded in the current or latest suspension of
+    /// this generation; resumption discards it.
+    pub fn archive(&self) -> Option<ArchiveClaim> {
+        self.archive
+    }
+
+    /// Returns how far a purge of this generation's pod data has gone.
+    pub fn purge(&self) -> PurgeProgress {
+        self.purge
+    }
+
+    /// Returns whether the gate refuses `PUT` to this member's pod. Kept
+    /// across restarts until a measurement for this generation changes it.
+    pub fn over_quota(&self) -> bool {
+        self.over_quota
+    }
+
+    /// Returns the last completed measurement of this generation's pod.
+    pub fn measurement(&self) -> Option<Measurement> {
+        self.measurement
     }
 }
 
@@ -248,6 +350,10 @@ pub struct Admission {
     pub max_tenants: u32,
     /// `membership.invitations_enabled`.
     pub intake: Intake,
+    /// Whether the signer's old pod data is on disk. Consulted only when
+    /// the signer is a `removed` or `cancelled` key returning under the
+    /// next generation; then [`PodData::Present`] refuses the redemption.
+    pub pod_data: PodData,
 }
 
 /// The result of [`Store::redeem`].
@@ -263,8 +369,8 @@ pub enum Redemption {
     },
     /// The request was seen before; this is its stored response.
     Replayed(StoredResponse),
-    /// The signer already holds this membership; nothing was consumed or
-    /// stored.
+    /// The signer holds a membership that occupies a slot (`reserved`,
+    /// `provisioned` or `active`); nothing was consumed or stored.
     AlreadyMember(Member),
 }
 
@@ -295,14 +401,39 @@ pub enum Confirmation {
     AlreadyActive(Member),
 }
 
-/// The states that hold a slot, as SQL. Pinned to
-/// [`MemberState::holds_slot`] by a unit test.
-const SLOT_STATES_SQL: &str = "('reserved', 'provisioned', 'active')";
+/// Returns the states that hold a slot as an SQL list, built from
+/// [`MemberState::holds_slot`] over [`MemberState::ALL`], so the count and
+/// the code share one definition.
+fn slot_states_sql() -> String {
+    let names: Vec<String> = MemberState::ALL
+        .iter()
+        .filter(|state| state.holds_slot())
+        .map(|state| format!("'{state}'"))
+        .collect();
+    format!("({})", names.join(", "))
+}
 
+/// The member columns of a version 3 file, in the order
+/// `member_from_row` reads them.
 const MEMBER_COLUMNS: &str = "did, state, invitation, operation_id, pod_url, reserved_at, \
-     provisioned_at, activated_at, cancelled_at, last_error";
+     provisioned_at, activated_at, cancelled_at, last_error, generation, suspension, \
+     suspended_from, suspended_at, removed_at, purge_not_before, removal_archive, \
+     removal_waived_by, archive_event, archive_generation, archive_suspension, \
+     archive_recorded_at, purge_begun_at, purged_at, over_quota, pod_bytes, measured_at, \
+     measurement_ms, measured_generation";
 
-const INVITATION_COLUMNS: &str = "id, subject, issuer, state, issued_at, expires_at";
+/// The same columns read from a version 2 file opened read-only: every
+/// Step 2 membership is generation 1, never suspended, removed, archived,
+/// purged or measured, and has no stored `purge_not_before`.
+const MEMBER_COLUMNS_V2: &str = "did, state, invitation, operation_id, pod_url, reserved_at, \
+     provisioned_at, activated_at, cancelled_at, last_error, 1, 0, NULL, NULL, NULL, NULL, \
+     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL";
+
+const INVITATION_COLUMNS: &str = "id, subject, issuer, state, issued_at, expires_at, generation";
+
+/// Invitation columns of a version 2 file: every invitation admits
+/// generation 1.
+const INVITATION_COLUMNS_V2: &str = "id, subject, issuer, state, issued_at, expires_at, 1";
 
 impl Store {
     // ----- invitations ---------------------------------------------------
@@ -312,16 +443,23 @@ impl Store {
     /// In one immediate transaction: the replay check (a seen event ID, or
     /// a retried operation ID, returns the stored response), the signer must
     /// be the bound administrator, the expiry must be after
-    /// [`Mutation::now`]; then the invitation is inserted as `issued`, an
-    /// `invitation.issued` audit record is appended (actor, target,
-    /// subject, expiry, operation ID, outcome) and `respond`'s response is
-    /// stored. Whether invitations are enabled is the caller's check.
+    /// [`Mutation::now`]. The invitation records the generation it admits:
+    /// 1 for a key that was never a member; for a `removed` or `cancelled`
+    /// key one more than its generation, and only when
+    /// [`NewInvitation::pod_data`] is [`PodData::Absent`]; for a key that
+    /// holds a membership, its current generation (such an invitation
+    /// admits no one and is revoked if the member is later removed). Then
+    /// the invitation is inserted as `issued`, an `invitation.issued` audit
+    /// record is appended (actor, target, subject, generation, expiry,
+    /// operation ID, outcome) and `respond`'s response is stored. Whether
+    /// invitations are enabled is the caller's check.
     ///
     /// # Errors
     ///
     /// [`InvitationError::NotBound`], [`InvitationError::NotAdministrator`],
     /// [`InvitationError::AlreadyExpired`],
     /// [`InvitationError::DuplicateInvitation`] for an identifier in use,
+    /// [`InvitationError::PodDataPresent`],
     /// [`InvitationError::OperationConflict`] and
     /// [`InvitationError::Database`].
     pub fn issue_invitation<F>(
@@ -348,21 +486,36 @@ impl Store {
         if invitation(&tx, new.id)?.is_some() {
             return Err(InvitationError::DuplicateInvitation);
         }
+        let generation = match member(&tx, new.subject)? {
+            None => 1,
+            Some(existing) if is_departed(existing.state) => {
+                if new.pod_data != PodData::Absent {
+                    return Err(InvitationError::PodDataPresent);
+                }
+                existing
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(DatabaseError::out_of_range)?
+            }
+            Some(existing) => existing.generation,
+        };
         tx.execute(
-            "INSERT INTO invitation (id, subject, issuer, state, issued_at, expires_at) \
-             VALUES (?1, ?2, ?3, 'issued', ?4, ?5)",
+            "INSERT INTO invitation (id, subject, issuer, state, issued_at, expires_at, generation) \
+             VALUES (?1, ?2, ?3, 'issued', ?4, ?5, ?6)",
             params![
                 &new.id.as_bytes()[..],
                 new.subject.to_string(),
                 admin.to_string(),
                 time_to_sql(mutation.now())?,
                 time_to_sql(new.expires_at)?,
+                to_sql_int(generation)?,
             ],
         )?;
         let issued = invitation(&tx, new.id)?.ok_or(DatabaseError::corrupt("invitation"))?;
         let mut detail = mutation_detail(mutation);
         detail.insert("target".to_owned(), new.id.to_string());
         detail.insert("subject".to_owned(), new.subject.to_string());
+        detail.insert("generation".to_owned(), generation.to_string());
         detail.insert(
             "expires_at".to_owned(),
             new.expires_at.as_secs().to_string(),
@@ -432,6 +585,7 @@ impl Store {
         let mut detail = mutation_detail(mutation);
         detail.insert("target".to_owned(), id.to_string());
         detail.insert("subject".to_owned(), current.subject.to_string());
+        detail.insert("generation".to_owned(), current.generation.to_string());
         detail.insert("outcome".to_owned(), "revoked".to_owned());
         audit::append(
             &tx,
@@ -459,8 +613,9 @@ impl Store {
         if self.schema < 2 {
             return Ok(Vec::new());
         }
+        let columns = self.invitation_columns();
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT {INVITATION_COLUMNS} FROM invitation ORDER BY issued_at, id"
+            "SELECT {columns} FROM invitation ORDER BY issued_at, id"
         ))?;
         let mut rows = statement.query([])?;
         let mut out = Vec::new();
@@ -479,29 +634,39 @@ impl Store {
         if self.schema < 2 {
             return Ok(None);
         }
-        invitation(&self.conn, id)
+        invitation_with(&self.conn, id, self.invitation_columns())
     }
 
     // ----- redemption ----------------------------------------------------
 
-    /// Redeems an invitation (E2.2, E2.4, E2.5).
+    /// Redeems an invitation (E2.2, E2.4, E2.5, E3a.20).
     ///
     /// The caller has verified the signed request and the admission claim
     /// (node, subject equal to the signer, notice digest); the signer is
     /// [`Mutation::actor`]. In one immediate transaction, in this order:
     ///
-    /// 1. a seen event ID returns [`Redemption::Replayed`] with the stored
+    /// 1. a signer who is `suspended` is refused with
+    ///    [`RedeemError::Suspended`], before any stored response is read;
+    /// 2. a seen event ID returns [`Redemption::Replayed`] with the stored
     ///    response, whatever has changed since;
-    /// 2. a signer who already holds a membership, in any state, gets
-    ///    [`Redemption::AlreadyMember`]; nothing is consumed or stored;
-    /// 3. [`Intake::Closed`] refuses;
-    /// 4. the invitation must exist and name the signer, then be issued
+    /// 3. a signer whose membership holds a slot (`reserved`, `provisioned`
+    ///    or `active`) gets [`Redemption::AlreadyMember`]; nothing is
+    ///    consumed or stored;
+    /// 4. [`Intake::Closed`] refuses;
+    /// 5. the invitation must exist and name the signer, then be issued
     ///    (not redeemed, revoked or expired at [`Mutation::now`]);
-    /// 5. fewer than `max_tenants` members may hold a slot (`reserved`,
-    ///    `provisioned` or `active`);
-    /// 6. the invitation becomes `redeemed`, the member is created
-    ///    `reserved` with the provisioning operation and pod URL, a
-    ///    `member.reserved` audit record is appended and `respond`'s
+    /// 6. the invitation must record the generation this redemption creates:
+    ///    1 for a new key, one more than the current generation for a
+    ///    `removed` or `cancelled` key;
+    /// 7. a returning key's old pod data must be gone
+    ///    ([`Admission::pod_data`] is [`PodData::Absent`]);
+    /// 8. fewer than `max_tenants` members may hold a slot
+    ///    ([`MemberState::holds_slot`]);
+    /// 9. the invitation becomes `redeemed`; the member is created
+    ///    `reserved`, or a returning key's row is reset to `reserved` under
+    ///    the next generation with every per-generation field cleared; a
+    ///    `member.reserved` audit record (with the generation, and the
+    ///    previous one for a returning key) is appended and `respond`'s
     ///    response is stored under the event ID.
     ///
     /// Any refusal rolls everything back, so a losing racer's invitation
@@ -521,13 +686,23 @@ impl Store {
         F: FnOnce(&Member) -> StoredResponse,
     {
         let tx = self.write()?;
+        let signer = mutation.actor();
+        let existing = member(&tx, signer)?;
+        if existing
+            .as_ref()
+            .is_some_and(|m| m.state == MemberState::Suspended)
+        {
+            return Err(RedeemError::Suspended);
+        }
         if let Some(stored) = mutation::stored_response(&tx, mutation.event_id())? {
             return Ok(Redemption::Replayed(stored));
         }
-        let signer = mutation.actor();
-        if let Some(existing) = member(&tx, signer)? {
-            return Ok(Redemption::AlreadyMember(existing));
-        }
+        let returning = match existing {
+            Some(existing) if !is_departed(existing.state) => {
+                return Ok(Redemption::AlreadyMember(existing));
+            }
+            other => other,
+        };
         if admission.intake == Intake::Closed {
             return Err(RedeemError::InvitationsDisabled);
         }
@@ -542,6 +717,22 @@ impl Store {
             InvitationState::Revoked => return Err(RedeemError::Revoked),
             InvitationState::Redeemed => return Err(RedeemError::AlreadyRedeemed),
         }
+        let expected = match &returning {
+            None => 1,
+            Some(previous) => previous
+                .generation
+                .checked_add(1)
+                .ok_or_else(DatabaseError::out_of_range)?,
+        };
+        if current.generation != expected {
+            return Err(RedeemError::WrongGeneration {
+                invited: current.generation,
+                expected,
+            });
+        }
+        if returning.is_some() && admission.pod_data != PodData::Absent {
+            return Err(RedeemError::PodDataPresent);
+        }
         let used = slots_used(&tx)?;
         if used >= u64::from(admission.max_tenants) {
             return Err(RedeemError::CapacityExhausted {
@@ -553,17 +744,10 @@ impl Store {
             "UPDATE invitation SET state = 'redeemed', closed_at = ?2 WHERE id = ?1 AND state = 'issued'",
             params![&admission.invitation.as_bytes()[..], now],
         )?;
-        tx.execute(
-            "INSERT INTO member (did, state, invitation, operation_id, pod_url, reserved_at) \
-             VALUES (?1, 'reserved', ?2, ?3, ?4, ?5)",
-            params![
-                signer.to_string(),
-                &admission.invitation.as_bytes()[..],
-                admission.operation_id.as_str(),
-                admission.pod_url,
-                now,
-            ],
-        )?;
+        match &returning {
+            None => insert_member(&tx, signer, admission, now)?,
+            Some(previous) => readmit(&tx, signer, admission, now, previous.generation, expected)?,
+        }
         let reserved = member(&tx, signer)?.ok_or(DatabaseError::corrupt("member"))?;
         let mut detail = mutation_detail(mutation);
         detail.insert("target".to_owned(), signer.to_string());
@@ -572,6 +756,14 @@ impl Store {
             "operation_id".to_owned(),
             admission.operation_id.to_string(),
         );
+        detail.insert("generation".to_owned(), expected.to_string());
+        if let Some(previous) = &returning {
+            detail.insert(
+                "previous_generation".to_owned(),
+                previous.generation.to_string(),
+            );
+            detail.insert("previous_state".to_owned(), previous.state.to_string());
+        }
         detail.insert("outcome".to_owned(), "reserved".to_owned());
         audit::append(
             &tx,
@@ -612,8 +804,8 @@ impl Store {
     /// # Errors
     ///
     /// [`MemberError::UnknownMember`], [`MemberError::WrongOperation`],
-    /// [`MemberError::InvalidTransition`] for a `cancelled` member, and
-    /// [`MemberError::Database`].
+    /// [`MemberError::InvalidTransition`] for a `cancelled`, `suspended` or
+    /// `removed` member, and [`MemberError::Database`].
     pub fn mark_provisioned(
         &mut self,
         did: DidNostr,
@@ -635,6 +827,7 @@ impl Store {
         set_provisioned(&tx, did, now)?;
         let mut detail = AuditDetail::new();
         detail.insert("target".to_owned(), did.to_string());
+        detail.insert("generation".to_owned(), current.generation.to_string());
         detail.insert("operation_id".to_owned(), operation_id.to_string());
         detail.insert("outcome".to_owned(), "provisioned".to_owned());
         audit::append(&tx, now, Actor::System, action::MEMBER_PROVISIONED, &detail)?;
@@ -643,15 +836,17 @@ impl Store {
         Ok(Provisioning::Provisioned(updated))
     }
 
-    /// Records the last provisioning failure for a member that holds a
-    /// slot, shown to the administrator and the tenant. Not audited: the
-    /// reconciler retries with backoff and would otherwise grow the log
-    /// without bound. Text longer than [`MAX_LAST_ERROR_LEN`] is cut.
+    /// Records the last provisioning failure for a member provisioning may
+    /// act on ([`MemberState::may_provision`]), shown to the administrator
+    /// and the tenant. Not audited: the reconciler retries with backoff and
+    /// would otherwise grow the log without bound. Text longer than
+    /// [`MAX_LAST_ERROR_LEN`] is cut.
     ///
     /// # Errors
     ///
     /// [`MemberError::UnknownMember`], [`MemberError::InvalidTransition`]
-    /// for a `cancelled` member, and [`MemberError::Database`].
+    /// for a `cancelled`, `suspended` or `removed` member, and
+    /// [`MemberError::Database`].
     pub fn record_provision_failure(
         &mut self,
         did: DidNostr,
@@ -659,7 +854,7 @@ impl Store {
     ) -> Result<(), MemberError> {
         let tx = self.write()?;
         let current = member(&tx, did)?.ok_or(MemberError::UnknownMember)?;
-        if !current.state.holds_slot() {
+        if !current.state.may_provision() {
             return Err(MemberError::InvalidTransition {
                 from: current.state,
             });
@@ -679,18 +874,20 @@ impl Store {
     ///
     /// The signer is [`Mutation::actor`]; `operation_id` must be their
     /// membership's provisioning operation. In one immediate transaction: a
-    /// seen event ID returns its stored response; then the member must exist
-    /// and be `provisioned`, and moves to `active` with a `member.activated`
-    /// audit record and `respond`'s response stored under the event ID. A
-    /// member already `active` gets [`Confirmation::AlreadyActive`] and
-    /// nothing is written, so confirming twice is harmless.
+    /// `suspended` signer is refused with [`MemberError::Suspended`] before
+    /// any stored response is read; a seen event ID returns its stored
+    /// response; then the member must exist and be `provisioned`, and moves
+    /// to `active` with a `member.activated` audit record and `respond`'s
+    /// response stored under the event ID. A member already `active` gets
+    /// [`Confirmation::AlreadyActive`] and nothing is written, so confirming
+    /// twice is harmless.
     ///
     /// # Errors
     ///
-    /// [`MemberError::UnknownMember`] when the signer holds no membership,
-    /// [`MemberError::WrongOperation`], [`MemberError::InvalidTransition`]
-    /// for a `reserved` or `cancelled` member, and
-    /// [`MemberError::Database`].
+    /// [`MemberError::Suspended`], [`MemberError::UnknownMember`] when the
+    /// signer holds no membership, [`MemberError::WrongOperation`],
+    /// [`MemberError::InvalidTransition`] for a `reserved`, `cancelled` or
+    /// `removed` member, and [`MemberError::Database`].
     pub fn confirm_member<F>(
         &mut self,
         mutation: &Mutation,
@@ -701,11 +898,18 @@ impl Store {
         F: FnOnce(&Member) -> StoredResponse,
     {
         let tx = self.write()?;
+        let did = mutation.actor();
+        let existing = member(&tx, did)?;
+        if existing
+            .as_ref()
+            .is_some_and(|m| m.state == MemberState::Suspended)
+        {
+            return Err(MemberError::Suspended);
+        }
         if let Some(stored) = mutation::stored_response(&tx, mutation.event_id())? {
             return Ok(Confirmation::Replayed(stored));
         }
-        let did = mutation.actor();
-        let current = member(&tx, did)?.ok_or(MemberError::UnknownMember)?;
+        let current = existing.ok_or(MemberError::UnknownMember)?;
         if current.operation_id != *operation_id {
             return Err(MemberError::WrongOperation);
         }
@@ -720,6 +924,7 @@ impl Store {
         )?;
         let mut detail = mutation_detail(mutation);
         detail.insert("target".to_owned(), did.to_string());
+        detail.insert("generation".to_owned(), current.generation.to_string());
         detail.insert("operation_id".to_owned(), operation_id.to_string());
         detail.insert("outcome".to_owned(), "active".to_owned());
         audit::append(
@@ -747,52 +952,79 @@ impl Store {
     /// The administrator cancels a `reserved` member (E2.6): it becomes
     /// `cancelled`, releasing its slot; its invitation stays `redeemed`.
     ///
-    /// In one immediate transaction: the replay check, the administrator
-    /// check, the transition, a `member.cancelled` audit record and the
-    /// stored response. The operation ID is bound to `did`: the same
-    /// operation ID and body against another member is
+    /// In one immediate transaction: the replay check (the operation ID is
+    /// bound to this action, the member, its generation and the request
+    /// digest), the administrator check, the transition, with
+    /// `purge_not_before` set to now plus `grace` (never less than
+    /// [`MIN_PURGE_GRACE`](crate::MIN_PURGE_GRACE)), the revocation of every
+    /// unredeemed invitation for the key, a `member.cancelled` audit record
+    /// and the stored response. The same operation ID and body against
+    /// another member, or another generation, is
     /// [`MemberError::OperationConflict`].
     ///
     /// # Errors
     ///
     /// [`MemberError::UnknownMember`], [`MemberError::InvalidTransition`]
     /// for any state but `reserved`, [`MemberError::NotBound`],
-    /// [`MemberError::NotAdministrator`],
+    /// [`MemberError::NotAdministrator`], [`MemberError::GraceOutOfRange`],
     /// [`MemberError::OperationConflict`] and [`MemberError::Database`].
     pub fn cancel_member<F>(
         &mut self,
         mutation: &Mutation,
         did: DidNostr,
+        grace: Duration,
         respond: F,
     ) -> Result<Outcome<Member>, MemberError>
     where
         F: FnOnce(&Member) -> StoredResponse,
     {
-        let mutation = &mutation.bound_to(format!("member:{}", did.to_hex()));
         let tx = self.write()?;
-        if let ReplayCheck::Replayed(stored) =
-            mutation::check(&tx, mutation, action::MEMBER_CANCELLED)?
-        {
-            tx.commit()?;
-            return Ok(Outcome::Replayed(stored));
-        }
+        let (mutation, current) =
+            match check_member_operation(&tx, mutation, did, action::MEMBER_CANCELLED)? {
+                Ok(parts) => parts,
+                Err(stored) => {
+                    tx.commit()?;
+                    return Ok(Outcome::Replayed(stored));
+                }
+            };
+        let mutation = &mutation;
         let admin =
             require_administrator(&tx, mutation).map_err(AdminRefusal::into_member_error)?;
-        let current = member(&tx, did)?.ok_or(MemberError::UnknownMember)?;
+        let current = current.ok_or(MemberError::UnknownMember)?;
         if current.state != MemberState::Reserved {
             return Err(MemberError::InvalidTransition {
                 from: current.state,
             });
         }
+        let not_before =
+            purge_not_before(mutation.now(), grace).ok_or(MemberError::GraceOutOfRange)?;
         tx.execute(
-            "UPDATE member SET state = 'cancelled', cancelled_at = ?2 WHERE did = ?1 AND state = 'reserved'",
-            params![did.to_string(), time_to_sql(mutation.now())?],
+            "UPDATE member SET state = 'cancelled', cancelled_at = ?2, purge_not_before = ?3 \
+             WHERE did = ?1 AND state = 'reserved'",
+            params![
+                did.to_string(),
+                time_to_sql(mutation.now())?,
+                time_to_sql(not_before)?
+            ],
         )?;
-        let mut detail = mutation_detail(mutation);
-        detail.insert("target".to_owned(), did.to_string());
+        let revoked = revoke_unredeemed(&tx, did, mutation.now())?;
+        let updated = member(&tx, did)?.ok_or(DatabaseError::corrupt("member"))?;
+        let mut detail = member_detail(mutation, &updated);
         detail.insert(
             "provisioning_operation".to_owned(),
             current.operation_id.to_string(),
+        );
+        detail.insert(
+            "purge_not_before".to_owned(),
+            not_before.as_secs().to_string(),
+        );
+        detail.insert(
+            "invitations_revoked".to_owned(),
+            revoked
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
         );
         detail.insert("outcome".to_owned(), "cancelled".to_owned());
         audit::append(
@@ -802,7 +1034,6 @@ impl Store {
             action::MEMBER_CANCELLED,
             &detail,
         )?;
-        let updated = member(&tx, did)?.ok_or(DatabaseError::corrupt("member"))?;
         let response = respond(&updated);
         mutation::record(&tx, mutation, action::MEMBER_CANCELLED, &response)?;
         tx.commit()?;
@@ -821,14 +1052,17 @@ impl Store {
     /// check, the update, a `member.repaired` audit record (with the state
     /// before and after) and the stored response. The pod call happens
     /// before this, and is idempotent, so a retry after a crash repeats it
-    /// safely. The operation ID is bound to `did`, as for
+    /// safely; the caller refuses a member for which
+    /// [`MemberState::may_provision`] is false before making it. The
+    /// operation ID is bound to the member and its generation, as for
     /// [`cancel_member`](Self::cancel_member).
     ///
     /// # Errors
     ///
     /// [`MemberError::UnknownMember`], [`MemberError::InvalidTransition`]
-    /// for a `cancelled` member, and the administrator, conflict and
-    /// database errors of [`cancel_member`](Self::cancel_member).
+    /// for a `cancelled`, `suspended` or `removed` member, and the
+    /// administrator, conflict and database errors of
+    /// [`cancel_member`](Self::cancel_member).
     pub fn repair_member<F>(
         &mut self,
         mutation: &Mutation,
@@ -838,18 +1072,20 @@ impl Store {
     where
         F: FnOnce(&Member) -> StoredResponse,
     {
-        let mutation = &mutation.bound_to(format!("member:{}", did.to_hex()));
         let tx = self.write()?;
-        if let ReplayCheck::Replayed(stored) =
-            mutation::check(&tx, mutation, action::MEMBER_REPAIRED)?
-        {
-            tx.commit()?;
-            return Ok(Outcome::Replayed(stored));
-        }
+        let (mutation, current) =
+            match check_member_operation(&tx, mutation, did, action::MEMBER_REPAIRED)? {
+                Ok(parts) => parts,
+                Err(stored) => {
+                    tx.commit()?;
+                    return Ok(Outcome::Replayed(stored));
+                }
+            };
+        let mutation = &mutation;
         let admin =
             require_administrator(&tx, mutation).map_err(AdminRefusal::into_member_error)?;
-        let current = member(&tx, did)?.ok_or(MemberError::UnknownMember)?;
-        if !current.state.holds_slot() {
+        let current = current.ok_or(MemberError::UnknownMember)?;
+        if !current.state.may_provision() {
             return Err(MemberError::InvalidTransition {
                 from: current.state,
             });
@@ -863,8 +1099,7 @@ impl Store {
             )?;
         }
         let updated = member(&tx, did)?.ok_or(DatabaseError::corrupt("member"))?;
-        let mut detail = mutation_detail(mutation);
-        detail.insert("target".to_owned(), did.to_string());
+        let mut detail = member_detail(mutation, &updated);
         detail.insert(
             "provisioning_operation".to_owned(),
             current.operation_id.to_string(),
@@ -899,8 +1134,9 @@ impl Store {
         if self.schema < 2 {
             return Ok(Vec::new());
         }
+        let columns = self.member_columns();
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT {MEMBER_COLUMNS} FROM member ORDER BY reserved_at, did"
+            "SELECT {columns} FROM member ORDER BY reserved_at, did"
         ))?;
         let mut rows = statement.query([])?;
         let mut out = Vec::new();
@@ -910,7 +1146,10 @@ impl Store {
         Ok(out)
     }
 
-    /// Returns the membership of `did`, if any.
+    /// Returns the membership of `did`, if any: the single-member read
+    /// behind the administrator's member view. A read-only handle on a
+    /// Step 2 file reads every membership as generation 1, never suspended,
+    /// removed or measured.
     ///
     /// # Errors
     ///
@@ -919,11 +1158,11 @@ impl Store {
         if self.schema < 2 {
             return Ok(None);
         }
-        member(&self.conn, did)
+        member_with(&self.conn, did, self.member_columns())
     }
 
-    /// Returns how many members hold a slot: `reserved`, `provisioned` or
-    /// `active` (E2.4).
+    /// Returns how many members hold a slot ([`MemberState::holds_slot`]:
+    /// `reserved`, `provisioned`, `active` or `suspended`; E2.4, E3a.10).
     ///
     /// # Errors
     ///
@@ -934,10 +1173,61 @@ impl Store {
         }
         slots_used(&self.conn)
     }
+
+    /// The member columns this handle's schema holds.
+    fn member_columns(&self) -> &'static str {
+        if self.schema == crate::schema::STEP2_SCHEMA_VERSION {
+            MEMBER_COLUMNS_V2
+        } else {
+            MEMBER_COLUMNS
+        }
+    }
+
+    /// The invitation columns this handle's schema holds.
+    fn invitation_columns(&self) -> &'static str {
+        if self.schema == crate::schema::STEP2_SCHEMA_VERSION {
+            INVITATION_COLUMNS_V2
+        } else {
+            INVITATION_COLUMNS
+        }
+    }
+}
+
+/// Whether a key's membership has ended, so the key may be admitted again
+/// under the next generation.
+fn is_departed(state: MemberState) -> bool {
+    matches!(state, MemberState::Removed | MemberState::Cancelled)
+}
+
+/// Revokes every unredeemed (`issued`, expired or not) invitation for
+/// `subject` and returns their identifiers, oldest first.
+pub(crate) fn revoke_unredeemed(
+    conn: &Connection,
+    subject: DidNostr,
+    now: UnixTime,
+) -> Result<Vec<InvitationId>, DatabaseError> {
+    let mut ids = Vec::new();
+    {
+        let mut statement = conn.prepare_cached(
+            "SELECT id FROM invitation WHERE subject = ?1 AND state = 'issued' \
+             ORDER BY issued_at, id",
+        )?;
+        let mut rows = statement.query(params![subject.to_string()])?;
+        while let Some(row) = rows.next()? {
+            let id: Vec<u8> = row.get(0)?;
+            ids.push(invitation_id_from_sql(&id)?);
+        }
+    }
+    conn.execute(
+        "UPDATE invitation SET state = 'revoked', closed_at = ?2 \
+         WHERE subject = ?1 AND state = 'issued'",
+        params![subject.to_string(), time_to_sql(now)?],
+    )?;
+    Ok(ids)
 }
 
 /// Why the administrator check refused.
-enum AdminRefusal {
+pub(crate) enum AdminRefusal {
     NotBound,
     NotAdministrator,
     Database(DatabaseError),
@@ -952,7 +1242,7 @@ impl AdminRefusal {
         }
     }
 
-    fn into_member_error(self) -> MemberError {
+    pub(crate) fn into_member_error(self) -> MemberError {
         match self {
             Self::NotBound => MemberError::NotBound,
             Self::NotAdministrator => MemberError::NotAdministrator,
@@ -963,13 +1253,75 @@ impl AdminRefusal {
 
 /// Returns the administrator's DID when the signer is the bound
 /// administrator.
-fn require_administrator(conn: &Connection, mutation: &Mutation) -> Result<DidNostr, AdminRefusal> {
+pub(crate) fn require_administrator(
+    conn: &Connection,
+    mutation: &Mutation,
+) -> Result<DidNostr, AdminRefusal> {
     match administrator(conn) {
         Ok(Some(admin)) if admin.did() == mutation.actor() => Ok(admin.did()),
         Ok(Some(_)) => Err(AdminRefusal::NotAdministrator),
         Ok(None) => Err(AdminRefusal::NotBound),
         Err(error) => Err(AdminRefusal::Database(error)),
     }
+}
+
+/// Creates a new key's membership as `reserved`, generation 1.
+fn insert_member(
+    conn: &Connection,
+    signer: DidNostr,
+    admission: &Admission,
+    now: i64,
+) -> Result<(), DatabaseError> {
+    conn.execute(
+        "INSERT INTO member (did, state, invitation, operation_id, pod_url, reserved_at, \
+         generation, suspension, over_quota) \
+         VALUES (?1, 'reserved', ?2, ?3, ?4, ?5, 1, 0, 0)",
+        params![
+            signer.to_string(),
+            &admission.invitation.as_bytes()[..],
+            admission.operation_id.as_str(),
+            admission.pod_url,
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Resets a `removed` or `cancelled` key's row to `reserved` under
+/// `generation`, clearing every per-generation field.
+fn readmit(
+    conn: &Connection,
+    signer: DidNostr,
+    admission: &Admission,
+    now: i64,
+    previous: u64,
+    generation: u64,
+) -> Result<(), DatabaseError> {
+    let changed = conn.execute(
+        "UPDATE member SET state = 'reserved', invitation = ?2, operation_id = ?3, \
+         pod_url = ?4, reserved_at = ?5, provisioned_at = NULL, activated_at = NULL, \
+         cancelled_at = NULL, last_error = NULL, generation = ?6, suspension = 0, \
+         suspended_from = NULL, suspended_at = NULL, removed_at = NULL, \
+         purge_not_before = NULL, removal_archive = NULL, removal_waived_by = NULL, \
+         archive_event = NULL, archive_generation = NULL, archive_suspension = NULL, \
+         archive_recorded_at = NULL, purge_begun_at = NULL, purged_at = NULL, \
+         over_quota = 0, pod_bytes = NULL, measured_at = NULL, measurement_ms = NULL, \
+         measured_generation = NULL \
+         WHERE did = ?1 AND state IN ('removed', 'cancelled') AND generation = ?7",
+        params![
+            signer.to_string(),
+            &admission.invitation.as_bytes()[..],
+            admission.operation_id.as_str(),
+            admission.pod_url,
+            now,
+            to_sql_int(generation)?,
+            to_sql_int(previous)?,
+        ],
+    )?;
+    if changed != 1 {
+        return Err(DatabaseError::corrupt("member"));
+    }
+    Ok(())
 }
 
 fn set_provisioned(conn: &Connection, did: DidNostr, now: UnixTime) -> Result<(), DatabaseError> {
@@ -984,16 +1336,24 @@ fn set_provisioned(conn: &Connection, did: DidNostr, now: UnixTime) -> Result<()
 fn slots_used(conn: &Connection) -> Result<u64, DatabaseError> {
     let count: i64 = conn
         .prepare_cached(&format!(
-            "SELECT count(*) FROM member WHERE state IN {SLOT_STATES_SQL}"
+            "SELECT count(*) FROM member WHERE state IN {}",
+            slot_states_sql()
         ))?
         .query_row([], |row| row.get(0))?;
     u64::try_from(count).map_err(|_| DatabaseError::corrupt("member count"))
 }
 
 fn invitation(conn: &Connection, id: InvitationId) -> Result<Option<Invitation>, DatabaseError> {
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT {INVITATION_COLUMNS} FROM invitation WHERE id = ?1"
-    ))?;
+    invitation_with(conn, id, INVITATION_COLUMNS)
+}
+
+fn invitation_with(
+    conn: &Connection,
+    id: InvitationId,
+    columns: &str,
+) -> Result<Option<Invitation>, DatabaseError> {
+    let mut statement =
+        conn.prepare_cached(&format!("SELECT {columns} FROM invitation WHERE id = ?1"))?;
     let mut rows = statement.query(params![&id.as_bytes()[..]])?;
     match rows.next()? {
         Some(row) => Ok(Some(invitation_from_row(row)?)),
@@ -1001,10 +1361,19 @@ fn invitation(conn: &Connection, id: InvitationId) -> Result<Option<Invitation>,
     }
 }
 
-fn member(conn: &Connection, did: DidNostr) -> Result<Option<Member>, DatabaseError> {
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT {MEMBER_COLUMNS} FROM member WHERE did = ?1"
-    ))?;
+/// Reads one member from a version 3 file, inside or outside a
+/// transaction.
+pub(crate) fn member(conn: &Connection, did: DidNostr) -> Result<Option<Member>, DatabaseError> {
+    member_with(conn, did, MEMBER_COLUMNS)
+}
+
+fn member_with(
+    conn: &Connection,
+    did: DidNostr,
+    columns: &str,
+) -> Result<Option<Member>, DatabaseError> {
+    let mut statement =
+        conn.prepare_cached(&format!("SELECT {columns} FROM member WHERE did = ?1"))?;
     let row = statement
         .query_row(params![did.to_string()], |row| Ok(member_from_row(row)))
         .optional()?;
@@ -1033,6 +1402,7 @@ fn invitation_from_row(row: &Row<'_>) -> Result<Invitation, DatabaseError> {
         stored: StoredInvitationState::parse(&state)?,
         issued_at: time_from_sql(row.get(4)?)?,
         expires_at: time_from_sql(row.get(5)?)?,
+        generation: from_sql_int(row.get(6)?, "invitation generation")?,
     })
 }
 
@@ -1041,9 +1411,58 @@ fn member_from_row(row: &Row<'_>) -> Result<Member, DatabaseError> {
     let state: String = row.get(1)?;
     let invitation: Vec<u8> = row.get(2)?;
     let operation_id: String = row.get(3)?;
+    let state =
+        MemberState::from_str(&state).map_err(|_| DatabaseError::corrupt("member state"))?;
+    let suspended_from = row
+        .get::<_, Option<String>>(12)?
+        .map(|text| match MemberState::from_str(&text) {
+            Ok(from @ (MemberState::Provisioned | MemberState::Active)) => Ok(from),
+            _ => Err(DatabaseError::corrupt("suspended_from")),
+        })
+        .transpose()?;
+    let removal = match (
+        event_id_from_sql(row.get(16)?)?,
+        row.get::<_, Option<String>>(17)?,
+    ) {
+        (Some(reference), None) => Some(RemovalBasis::Archive(reference)),
+        (None, Some(by)) => Some(RemovalBasis::Waived {
+            by: did_from_sql(&by)?,
+        }),
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err(DatabaseError::corrupt("removal basis")),
+    };
+    let archive = match event_id_from_sql(row.get(18)?)? {
+        Some(reference) => Some(ArchiveClaim::from_stored(
+            reference,
+            required_int(row.get(19)?, "archive generation")?,
+            required_int(row.get(20)?, "archive suspension")?,
+            time_from_sql(required(row.get(21)?, "archive time")?)?,
+        )),
+        None => None,
+    };
+    let purge = match (optional_time(row.get(22)?)?, optional_time(row.get(23)?)?) {
+        (None, None) => PurgeProgress::NotStarted,
+        (Some(at), None) => PurgeProgress::Begun { at },
+        (Some(begun_at), Some(done_at)) => PurgeProgress::Done { begun_at, done_at },
+        (None, Some(_)) => return Err(DatabaseError::corrupt("purge progress")),
+    };
+    let over_quota = match row.get::<_, i64>(24)? {
+        0 => false,
+        1 => true,
+        _ => return Err(DatabaseError::corrupt("over_quota")),
+    };
+    let measurement = match row.get::<_, Option<i64>>(25)? {
+        Some(pod_bytes) => Some(Measurement::from_stored(
+            required_int(row.get(28)?, "measured generation")?,
+            from_sql_int(pod_bytes, "pod bytes")?,
+            time_from_sql(required(row.get(26)?, "measured_at")?)?,
+            required_int(row.get(27)?, "measurement duration")?,
+        )),
+        None => None,
+    };
     Ok(Member {
         did: did_from_sql(&did)?,
-        state: MemberState::from_str(&state).map_err(|_| DatabaseError::corrupt("member state"))?,
+        state,
         invitation: invitation_id_from_sql(&invitation)?,
         operation_id: operation_id
             .parse()
@@ -1054,7 +1473,28 @@ fn member_from_row(row: &Row<'_>) -> Result<Member, DatabaseError> {
         activated_at: optional_time(row.get(7)?)?,
         cancelled_at: optional_time(row.get(8)?)?,
         last_error: row.get(9)?,
+        generation: from_sql_int(row.get(10)?, "generation")?,
+        suspension: from_sql_int(row.get(11)?, "suspension")?,
+        suspended_from,
+        suspended_at: optional_time(row.get(13)?)?,
+        removed_at: optional_time(row.get(14)?)?,
+        purge_not_before: optional_time(row.get(15)?)?,
+        removal,
+        archive,
+        purge,
+        over_quota,
+        measurement,
     })
+}
+
+/// A column the table constraints make non-null alongside another.
+fn required(value: Option<i64>, what: &'static str) -> Result<i64, DatabaseError> {
+    value.ok_or(DatabaseError::corrupt(what))
+}
+
+/// A required non-negative integer column.
+fn required_int(value: Option<i64>, what: &'static str) -> Result<u64, DatabaseError> {
+    from_sql_int(required(value, what)?, what)
 }
 
 /// Cuts `text` to at most `max` bytes at a character boundary.
@@ -1073,17 +1513,17 @@ fn truncate(text: &str, max: usize) -> &str {
 mod tests {
     use stratum_node_core::MemberState;
 
-    use super::{truncate, StoredInvitationState, SLOT_STATES_SQL};
+    use super::{slot_states_sql, truncate, StoredInvitationState};
 
     #[test]
     fn slot_states_match_the_shared_rule() {
-        for state in [
-            MemberState::Reserved,
-            MemberState::Provisioned,
-            MemberState::Active,
-            MemberState::Cancelled,
-        ] {
-            let listed = SLOT_STATES_SQL.contains(&format!("'{state}'"));
+        let sql = slot_states_sql();
+        assert_eq!(
+            sql, "('reserved', 'provisioned', 'active', 'suspended')",
+            "sql list"
+        );
+        for state in MemberState::ALL {
+            let listed = sql.contains(&format!("'{state}'"));
             assert_eq!(listed, state.holds_slot(), "slot rule for {state}");
         }
     }

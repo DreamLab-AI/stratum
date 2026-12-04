@@ -20,18 +20,34 @@
 //! | `config_state` | One row: the active-revision marker, set separately from the head. |
 //! | `request` | The replay table: each committed request's event ID and optional operation ID, mapped to the stored response status and body. Never pruned, including on restore. |
 //! | `audit` | The hash-chained audit log, one row per record. |
-//! | `invitation` | Since schema 2. Invitations: identifier, the one subject DID that may redeem it, issuer, stored state (`issued`, `redeemed`, `revoked`; `expired` is derived), issue and expiry times. |
-//! | `member` | Since schema 2. One row per member DID: state (`reserved`, `provisioned`, `active`, `cancelled`), the invitation consumed, the provisioning operation ID, the promised pod URL, the transition times and the last provisioning failure. |
+//! | `invitation` | Since schema 2. Invitations: identifier, the one subject DID that may redeem it, issuer, stored state (`issued`, `redeemed`, `revoked`; `expired` is derived), issue and expiry times, and (since schema 3) the generation it admits. |
+//! | `member` | Since schema 2, rebuilt in schema 3. One row per member DID: state (`reserved`, `provisioned`, `active`, `cancelled`, `suspended`, `removed`), the invitation consumed, the provisioning operation ID, the promised pod URL, the transition times and the last provisioning failure; since schema 3 the generation, the suspension number and remembered state, the earliest purge time, the removal's archive or waiver, the current archive claim, the purge progress, the `over_quota` flag and the last measurement. |
 //!
 //! # Schema versions
 //!
-//! Version 1 is the Step 1 schema; version 2 ([`DB_SCHEMA_VERSION`]) adds
-//! invitations and members. [`Store::open`] migrates a version 1 file in one
-//! immediate transaction that also appends a `store.migrated` audit record;
-//! a newer file is refused unchanged. [`Store::open_read_only`] reads a
-//! version 1 file without migrating it. Membership transitions are listed
-//! on [`Store::redeem`] and its neighbours: `reserved` → `provisioned` →
-//! `active`, and `reserved` → `cancelled`, and no others.
+//! Version 1 is the Step 1 schema; version 2 adds invitations and members;
+//! version 3 ([`DB_SCHEMA_VERSION`]) adds generations, suspension, removal,
+//! purge and the quota flag. [`Store::open`] (or [`Store::open_with_grace`])
+//! migrates a version 1 or 2 file in one immediate transaction that also
+//! appends one `store.migrated` audit record, leaving every earlier audit
+//! record as it was; a newer file is refused unchanged.
+//! [`Store::open_read_only`] reads a version 1 or 2 file without migrating
+//! it.
+//!
+//! # Membership
+//!
+//! Transitions: `reserved` → `provisioned` → `active`; `reserved` →
+//! `cancelled`; `provisioned` or `active` → `suspended` → back, or →
+//! `removed`; `removed` or `cancelled` → `reserved` under the next
+//! generation once the caller reports no pod data ([`PodData`]). Capacity
+//! counts the states for which
+//! [`MemberState::holds_slot`](stratum_node_core::MemberState::holds_slot)
+//! is true, in SQL built from that one definition. Every member operation
+//! ID is bound to the action, the member, its generation and the request
+//! digest; every membership audit record names the generation. Removal
+//! and cancellation fix `purge_not_before` and revoke the key's unredeemed
+//! invitations. The store never reads the filesystem or a clock: pod data
+//! presence, the time, the grace and the quota decision are parameters.
 //!
 //! # Transactions
 //!
@@ -159,6 +175,7 @@
 mod audit;
 mod db;
 mod error;
+mod lifecycle;
 mod membership;
 mod mutation;
 mod schema;
@@ -173,7 +190,12 @@ pub use audit::{
 pub use db::DatabaseError;
 pub use error::{
     ActivateError, ApplyError, ChallengeError, ClaimError, InvitationError, MemberError, OpenError,
-    OperationError, RedeemError, SnapshotError, TokenError,
+    OperationError, PurgeError, RedeemError, SnapshotError, TokenError,
+};
+pub use lifecycle::{
+    ArchiveClaim, ArchivePolicy, Measurement, NewArchive, PodData, PurgeBasis, PurgeProgress,
+    PurgeStart, PurgeTicket, QuotaState, QuotaUpdate, Removal, RemovalBasis, DEFAULT_REMOVAL_GRACE,
+    MIN_PURGE_GRACE,
 };
 pub use membership::{
     Admission, Confirmation, Intake, Invitation, InvitationState, Member, NewInvitation,

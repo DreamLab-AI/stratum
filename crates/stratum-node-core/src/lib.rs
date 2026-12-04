@@ -35,7 +35,23 @@
 //! - **Admission.** [`AdmissionClaim`] is the body a tenant signs to redeem
 //!   an invitation ([`InvitationId`]) after reading
 //!   [`ADMISSION_NOTICE_V1`]; [`MemberState`] names the states a membership
-//!   moves through.
+//!   moves through, with one predicate each for capacity, provisioning and
+//!   the gate's directory. [`DirectoryMemberState`] is the gate's tolerant
+//!   reading of a directory entry, which keeps an unknown state as a
+//!   refused member instead of failing the whole document.
+//! - **Member administration.** [`MemberActionRequest`], [`RemoveRequest`],
+//!   [`SuspendResponse`], [`ResumeResponse`], [`ArchiveResponse`],
+//!   [`RemoveResponse`] and [`MemberView`] are the bodies of the
+//!   administrator's suspend, resume, archive, remove and member-view
+//!   routes; [`Enforcement`] reports whether the gate applies a suspension,
+//!   and [`RemovalArchive`] is an archive reference or a waiver.
+//!   [`ErrorCode`] defines the codes `suspended`, `archive_required` and
+//!   `pod_data_present`.
+//! - **Profile document.** [`profile_card_path`] and [`profile_owner`] give
+//!   the one public path per pod and the gate's byte-exact matcher for it;
+//!   [`profile_card`] and [`profile_acl`] are the document and ACL a client
+//!   writes, and [`card_names_owner`] is `profile init`'s conservative
+//!   check of an existing card.
 //!
 //! The crate never reads a clock, a random source, the environment, the
 //! filesystem or the network. The current time, auxiliary signing
@@ -78,25 +94,38 @@ mod admission;
 mod claim;
 mod did;
 mod encoding;
+mod error_code;
 mod event;
 mod id;
+mod members;
 mod pod_path;
+mod profile;
 mod request;
 mod schnorr;
 mod secret;
 
 pub use admission::{
-    admission_notice_v1_sha256, AdmissionClaim, AdmissionFields, CheckAdmissionError, MemberState,
-    ParseAdmissionError, ParseMemberStateError, ADMISSION_CLAIM_PURPOSE, ADMISSION_NOTICE_V1,
+    admission_notice_v1_sha256, AdmissionClaim, AdmissionFields, CheckAdmissionError,
+    DirectoryMemberState, MemberState, ParseAdmissionError, ParseMemberStateError,
+    ADMISSION_CLAIM_PURPOSE, ADMISSION_NOTICE_V1,
 };
 pub use claim::{CheckClaimError, ClaimBody, ClaimFields, ParseClaimError, CLAIM_BODY_VERSION};
 pub use did::{DidNostr, ParseDidError};
+pub use error_code::ErrorCode;
 pub use event::{ParseEventError, SignedEvent, UnsignedEvent};
 pub use id::{
     ChallengeId, EventId, InvitationId, OperationId, ParseIdError, Revision, Sha256Digest,
     UnixTime, OPERATION_ID_MAX_LEN,
 };
+pub use members::{
+    ArchiveResponse, Enforcement, MemberActionRequest, MemberView, ParseRemovalArchiveError,
+    RemovalArchive, RemoveRequest, RemoveResponse, ResumeResponse, SuspendResponse,
+};
 pub use pod_path::{is_valid_pod_query, ParsePodPathError, PodPath};
+pub use profile::{
+    card_names_owner, profile_acl, profile_card, profile_card_path, profile_owner,
+    PROFILE_CARD_RELATIVE, PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
+};
 pub use request::{
     verify_request, verify_request_without_body, BodyUncheckedRequest, ExpectedRequest,
     RequestPolicy, RequestPolicyError, RequestTarget, UnverifiedRequest, VerifiedRequest,

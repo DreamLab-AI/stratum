@@ -509,14 +509,20 @@ fn e2_3_refusals_table() {
     );
     // A new second, so this is a new event rather than a resend of the first.
     node.clock.advance(1);
+    // Step 3a supersedes Step 2 here: a cancelled key may be admitted again
+    // under a new invitation, so presenting its used one is refused as used.
     let used = node.tenant(&redeem_req(&node, &stranger(), c_invited));
     assert_eq!(
         used.status,
-        200,
-        "a cancelled identity is told its membership: {}",
+        403,
+        "a cancelled identity's used invitation is refused: {}",
         used.text()
     );
-    assert_eq!(used.json()["state"], "cancelled", "cancelled");
+    assert_eq!(
+        used.json()["error"]["code"],
+        "invitation_refused",
+        "refused"
+    );
 }
 
 fn with_member(bytes: &[u8], name: &str, value: Value) -> Vec<u8> {

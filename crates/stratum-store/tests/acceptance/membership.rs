@@ -8,8 +8,12 @@ use stratum_node_core::{
 };
 use stratum_store::{
     action, Admission, Confirmation, Intake, InvitationError, InvitationState, MemberError,
-    Mutation, NewInvitation, Outcome, Provisioning, RedeemError, Redemption, Store, StoredResponse,
+    Mutation, NewInvitation, Outcome, PodData, Provisioning, RedeemError, Redemption, Store,
+    StoredResponse,
 };
+
+/// The removal grace the Step 2 cancellation tests pass.
+const GRACE: std::time::Duration = std::time::Duration::from_secs(86_400);
 
 use crate::common::{admin, at, audit_len, bound, did, fixture, op, raw, state, Fixture};
 
@@ -40,6 +44,7 @@ fn issue(store: &mut Store, event: u8, id: InvitationId, subject: DidNostr, ttl:
                 id,
                 subject,
                 expires_at: at(20 + ttl),
+                pod_data: PodData::Absent,
             },
             |_| ok_response(),
         )
@@ -54,6 +59,7 @@ fn admission(id: InvitationId, subject: DidNostr, max: u32) -> Admission {
         operation_id: op(&format!("admission-{id}")),
         max_tenants: max,
         intake: Intake::Open,
+        pod_data: PodData::Absent,
     }
 }
 
@@ -139,6 +145,7 @@ fn e2_1_issue_list_revoke() {
                 id: invitation_id(9),
                 subject: tenant(20),
                 expires_at: at(9999),
+                pod_data: PodData::Absent,
             },
             |_| unreachable!("a retry does not execute"),
         )
@@ -379,7 +386,7 @@ fn e2_3_invitation_refusals_change_nothing() {
         .with_operation_id(op("cancel"))
         .with_request_sha256(Sha256Digest::of(b"c"));
     store
-        .cancel_member(&cancel, tenant(25), |_| ok_response())
+        .cancel_member(&cancel, tenant(25), GRACE, |_| ok_response())
         .expect("cancel");
     let again = redeem(
         &mut store,
@@ -387,9 +394,12 @@ fn e2_3_invitation_refusals_change_nothing() {
         tenant(25),
         &admission(invitation_id(4), tenant(25), 8),
     );
-    assert!(
-        matches!(again, Ok(Redemption::AlreadyMember(ref m)) if m.state() == MemberState::Cancelled),
-        "a cancelled identity is still a member and is not admitted again: {again:?}"
+    // Step 3a: a cancelled key is a candidate for re-admission, so its used
+    // invitation is refused as used rather than reported as a membership.
+    assert_eq!(
+        again,
+        Err(RedeemError::AlreadyRedeemed),
+        "a cancelled identity's used invitation is refused"
     );
 }
 
@@ -509,7 +519,7 @@ fn e2_6_e2_7_provisioning_and_cancel() {
         .with_operation_id(op("cancel-1"))
         .with_request_sha256(Sha256Digest::of(b"c"));
     assert_eq!(
-        store.cancel_member(&cancel, tenant(20), |_| ok_response()),
+        store.cancel_member(&cancel, tenant(20), GRACE, |_| ok_response()),
         Err(MemberError::InvalidTransition {
             from: MemberState::Provisioned
         }),
@@ -541,7 +551,7 @@ fn e2_6_e2_7_provisioning_and_cancel() {
     )
     .expect("ok");
     let cancelled = store
-        .cancel_member(&cancel_other, tenant(21), |_| ok_response())
+        .cancel_member(&cancel_other, tenant(21), GRACE, |_| ok_response())
         .expect("cancel");
     assert!(
         matches!(cancelled, Outcome::Fresh { ref value, .. } if value.state() == MemberState::Cancelled),
@@ -742,11 +752,11 @@ fn k08_operation_id_reused_on_another_target_is_a_conflict() {
     )
     .expect("B");
     store
-        .cancel_member(&admin_op(77, "c1"), tenant(21), |_| ok_response())
+        .cancel_member(&admin_op(77, "c1"), tenant(21), GRACE, |_| ok_response())
         .expect("cancel A");
     assert!(
         matches!(
-            store.cancel_member(&admin_op(78, "c1"), tenant(22), |_| ok_response()),
+            store.cancel_member(&admin_op(78, "c1"), tenant(22), GRACE, |_| ok_response()),
             Err(MemberError::OperationConflict(_))
         ),
         "c1 against B is a conflict"
@@ -757,7 +767,7 @@ fn k08_operation_id_reused_on_another_target_is_a_conflict() {
         "B is still reserved"
     );
     let retry = store
-        .cancel_member(&admin_op(79, "c1"), tenant(21), |_| {
+        .cancel_member(&admin_op(79, "c1"), tenant(21), GRACE, |_| {
             unreachable!("a retry does not execute")
         })
         .expect("retry");

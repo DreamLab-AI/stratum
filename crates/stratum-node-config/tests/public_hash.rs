@@ -28,10 +28,12 @@ limits.max_body_bytes = 262144
 limits.max_outstanding_challenges = 16
 limits.max_pod_body_bytes = 16777216
 limits.min_pod_free_bytes = 1073741824
+limits.pod_bytes_per_tenant = 10737418240
 listen.address = \"127.0.0.1:7460\"
 membership.invitation_ttl_secs = 604800
 membership.invitations_enabled = true
 membership.max_tenants = 8
+membership.removal_grace_days = 30
 node.canonical_origin = \"\"
 node.name = \"stratum\"
 storage.backup_dir = \"/var/lib/stratum/backups\"
@@ -81,7 +83,7 @@ fn public_hash_of_the_defaults_is_pinned() {
 }
 
 const PINNED_DEFAULT_HASH: &str =
-    "7d5336b0a5bf2e4e09e283839bb715dc215143bb6d4a53267307d6a3c82d0f30";
+    "33c6b7acd29d112dc03edcb005d3cae7bb851f295bc20cc29973c56d1a4e2772";
 
 #[test]
 fn secret_reference_is_excluded_from_view_and_hash() {
@@ -128,6 +130,8 @@ fn changing_any_public_field_changes_the_hash() {
         Change::new("limits.max_pod_body_bytes", 1024),
         Change::new("limits.admission_requests_per_minute", 31),
         Change::new("limits.min_pod_free_bytes", 0),
+        Change::new("membership.removal_grace_days", 0),
+        Change::new("limits.pod_bytes_per_tenant", 0),
     ];
     let public_fields = schema().fields().filter(|f| !f.is_secret_ref()).count();
     assert_eq!(changes.len(), public_fields, "one change per public field");

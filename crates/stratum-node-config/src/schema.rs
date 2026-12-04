@@ -516,7 +516,8 @@ static FIELDS: &[FieldDescriptor] = &[
         },
         default: StaticDefault::Int(8),
         description: "Largest number of tenants the node admits. Members that are \
-            reserved, provisioned or active count against it; a cancelled member does not. \
+            reserved, provisioned, active or suspended count against it; a cancelled or \
+            removed member does not. \
             A redemption that would exceed it is refused and its invitation stays issued. \
             Lowering it below the current count admits nobody new and removes nobody.",
         apply_class: ApplyClass::Live,
@@ -540,6 +541,19 @@ static FIELDS: &[FieldDescriptor] = &[
         default: StaticDefault::Int(604_800),
         description: "Lifetime, in seconds, of an invitation issued without an explicit \
             expiry: 604800 is seven days. At least 60 and at most 2592000 (30 days).",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "membership.removal_grace_days",
+        value_type: ValueType::Integer { min: 0, max: 3650 },
+        default: StaticDefault::Int(30),
+        description: "Days after a member is removed or cancelled before `stratumd purge` may \
+            delete their pod data. The grace is fixed when the member is removed or \
+            cancelled, from the value configured then, so changing it later does not \
+            shorten a grace already given. Zero is allowed; the node never allows less \
+            than 120 seconds. Purge is always an explicit offline command: nothing deletes \
+            pod data when the grace ends. At most 3650.",
         apply_class: ApplyClass::Live,
         rule: None,
     },
@@ -597,6 +611,21 @@ static FIELDS: &[FieldDescriptor] = &[
         description: "Free space, in bytes, below which the pod volume counts as low: \
             1073741824 is 1 GiB. While it is low the gate refuses every pod write with 507 \
             and reads continue. Zero turns the check off.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.pod_bytes_per_tenant",
+        value_type: ValueType::Integer {
+            min: 0,
+            max: i64::MAX,
+        },
+        default: StaticDefault::Int(10_737_418_240),
+        description: "Size limit, in bytes, of each tenant's pod: 10737418240 is 10 GiB. \
+            The node measures every pod periodically; a pod whose files total strictly \
+            more than this is over quota, and the gate then refuses PUT to it with 507 \
+            while GET, HEAD and DELETE continue. The limit is soft: writes that land \
+            between two measurements can overshoot it. Zero means no limit.",
         apply_class: ApplyClass::Live,
         rule: None,
     },

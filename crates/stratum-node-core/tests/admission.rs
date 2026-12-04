@@ -227,7 +227,14 @@ fn member_states_have_one_lowercase_text_form() {
         (MemberState::Provisioned, "provisioned", true),
         (MemberState::Active, "active", true),
         (MemberState::Cancelled, "cancelled", false),
+        (MemberState::Suspended, "suspended", true),
+        (MemberState::Removed, "removed", false),
     ];
+    assert_eq!(
+        MemberState::ALL.to_vec(),
+        all.iter().map(|(state, _, _)| *state).collect::<Vec<_>>(),
+        "ALL lists every state once, in order"
+    );
     for (state, text, slot) in all {
         assert_eq!(state.as_str(), text, "as_str");
         assert_eq!(state.to_string(), text, "display");
@@ -241,7 +248,15 @@ fn member_states_have_one_lowercase_text_form() {
             "serde round trip"
         );
     }
-    for bad in ["Active", "ACTIVE", "canceled", "suspended", "", " active"] {
+    for bad in [
+        "Active",
+        "ACTIVE",
+        "canceled",
+        "Suspended",
+        "unknown",
+        "",
+        " active",
+    ] {
         assert_eq!(
             bad.parse::<MemberState>(),
             Err(ParseMemberStateError::Unknown),

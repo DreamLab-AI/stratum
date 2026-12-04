@@ -1,5 +1,5 @@
-//! E2.26: a Step 1 database opens under the Step 2 store and is migrated in
-//! one transaction; a newer database is still refused.
+//! E2.26 and E3a.23: a Step 1 database opens under the current store and is
+//! migrated in one transaction; a newer database is still refused.
 //!
 //! `tests/fixtures/step1.db` was written by the Step 1 store (schema 1)
 //! before the schema changed: node DID, bootstrap token, a challenge, the
@@ -126,7 +126,7 @@ fn e2_26_step1_database_is_migrated() {
     );
     assert_eq!(
         last.record().detail().get("to").map(String::as_str),
-        Some("2"),
+        Some("3"),
         "to"
     );
     assert!(

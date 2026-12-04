@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use stratum_node_core::{DidNostr, InvitationId, MemberState, OperationId, UnixTime};
 use stratum_store::{
     AuditDetail, InvitationError, InvitationState, Member, MemberError, Mutation, NewInvitation,
-    Outcome,
+    Outcome, PodData,
 };
 
 use super::context::{require_admin, Mutating, RequestCtx};
@@ -224,6 +224,9 @@ pub(super) fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
         id: InvitationId::from_bytes(raw),
         subject: request.subject,
         expires_at: UnixTime::from_secs(now.as_secs().saturating_add(ttl)),
+        // Wave 1 placeholder, fail closed: the pod data test is not built
+        // yet, so a removed or cancelled subject is refused.
+        pod_data: PodData::Present,
     };
     let mutation = Mutation::from_verified(&verified, now).with_operation_id(request.operation_id);
     let node = app.node_did;
@@ -388,10 +391,11 @@ pub(super) fn cancel(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         Err(stored) => return Ok(stored),
     };
     let _writer = app.pods.as_ref().map(|pods| pods.writer.blocking_lock());
-    let outcome = app
-        .core()
+    let mut core = app.core();
+    let grace = core.runtime.running.config().removal_grace();
+    let outcome = core
         .store
-        .cancel_member(&mutation, did, state_response)
+        .cancel_member(&mutation, did, grace, state_response)
         .map_err(member_error)?;
     Ok(from_stored(outcome.into_response()))
 }

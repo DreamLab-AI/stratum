@@ -731,3 +731,70 @@ max_outstanding_challenges = 3
         "debug marks redaction"
     );
 }
+
+/// E3a.26: the removal grace and the per-tenant quota have the stated
+/// defaults, inclusive ranges and zero behaviour.
+#[test]
+fn step_three_a_fields_default_range_and_zero() {
+    let defaults = ConfigDocument::parse("schema_version = 1\n").expect("minimal");
+    let c = defaults.config();
+    assert_eq!(c.removal_grace_days(), 30, "grace default");
+    assert_eq!(c.removal_grace().as_secs(), 2_592_000, "30 days in seconds");
+    assert_eq!(c.pod_bytes_per_tenant(), 10_737_418_240, "10 GiB default");
+    assert!(!c.is_over_quota(10_737_418_240), "at the limit is not over");
+    assert!(c.is_over_quota(10_737_418_241), "one byte over is over");
+
+    accepts("[membership]\nremoval_grace_days = 0\n[limits]\npod_bytes_per_tenant = 0\n");
+    accepts(
+        "[membership]\nremoval_grace_days = 3650\n[limits]\npod_bytes_per_tenant = 9223372036854775807\n",
+    );
+    let zero = ConfigDocument::parse(
+        "schema_version = 1\n[membership]\nremoval_grace_days = 0\n[limits]\npod_bytes_per_tenant = 0\n",
+    )
+    .expect("zeros are valid");
+    let z = zero.config();
+    assert_eq!(z.removal_grace_days(), 0, "zero grace allowed");
+    assert!(z.removal_grace().is_zero(), "zero duration");
+    assert_eq!(z.pod_bytes_per_tenant(), 0, "zero quota");
+    assert!(!z.is_over_quota(u64::MAX), "zero means no limit");
+
+    let max = ConfigDocument::parse(
+        "schema_version = 1\n[membership]\nremoval_grace_days = 3650\n[limits]\npod_bytes_per_tenant = 9223372036854775807\n",
+    )
+    .expect("maxima are valid");
+    assert_eq!(
+        max.config().removal_grace().as_secs(),
+        3650 * 86_400,
+        "maximum grace"
+    );
+    assert_eq!(
+        max.config().pod_bytes_per_tenant(),
+        9_223_372_036_854_775_807,
+        "maximum quota"
+    );
+
+    for (body, path, message) in [
+        (
+            "[membership]\nremoval_grace_days = -1\n",
+            "membership.removal_grace_days",
+            "must be between 0 and 3650",
+        ),
+        (
+            "[membership]\nremoval_grace_days = 3651\n",
+            "membership.removal_grace_days",
+            "must be between 0 and 3650",
+        ),
+        (
+            "[limits]\npod_bytes_per_tenant = -1\n",
+            "limits.pod_bytes_per_tenant",
+            "must be between 0 and 9223372036854775807",
+        ),
+    ] {
+        assert_eq!(single(body, path, Kind::OutOfRange), message, "{body}");
+    }
+    single(
+        "[limits]\npod_bytes_per_tenant = \"lots\"\n",
+        "limits.pod_bytes_per_tenant",
+        Kind::WrongType,
+    );
+}

@@ -28,6 +28,10 @@ environment or secret resolution.
   `membership.invitations_enabled`, `membership.invitation_ttl_secs`,
   `limits.max_pod_body_bytes`, `limits.admission_requests_per_minute` and
   `limits.min_pod_free_bytes`, all applied live, with typed accessors.
+- Step 3a fields: `membership.removal_grace_days` (default 30, 0 allowed;
+  the node floors the grace at 120 seconds) and `limits.pod_bytes_per_tenant`
+  (default 10 GiB, 0 means no limit), both applied live, with
+  `Config::removal_grace` and `Config::is_over_quota`.
 - **Public hash.** SHA-256 over a documented canonical encoding of the
   effective configuration with secret-reference fields removed, prefixed
   with a hash-format version.

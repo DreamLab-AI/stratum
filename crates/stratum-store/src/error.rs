@@ -1,7 +1,7 @@
 //! One error type per operation family. Each wraps [`DatabaseError`] for
 //! storage failures and adds the domain refusals the caller can act on.
 
-use stratum_node_core::{MemberState, Revision};
+use stratum_node_core::{MemberState, Revision, UnixTime};
 
 use crate::audit::InvalidActionError;
 use crate::db::DatabaseError;
@@ -350,6 +350,10 @@ pub enum InvitationError {
     /// No invitation with this identifier exists.
     #[error("invitation is unknown")]
     UnknownInvitation,
+    /// The subject is a `removed` or `cancelled` key whose old pod data is
+    /// still on disk (`pod_data_present`, 409). Purge it first.
+    #[error("the subject's earlier pod data has not been purged")]
+    PodDataPresent,
     /// The invitation is not in the `issued` state.
     #[error("invitation is {state}, not issued")]
     NotIssued {
@@ -394,6 +398,23 @@ pub enum RedeemError {
         /// `membership.max_tenants` as given.
         max: u32,
     },
+    /// The signer is a suspended member (`suspended`, 403). Decided before
+    /// any stored response is looked up.
+    #[error("the signer is suspended")]
+    Suspended,
+    /// The signer is a `removed` or `cancelled` key whose old pod data is
+    /// still on disk (`pod_data_present`, 409).
+    #[error("the signer's earlier pod data has not been purged")]
+    PodDataPresent,
+    /// The invitation was issued for another generation of the signer's
+    /// membership: an invitation admits only the generation it records.
+    #[error("invitation was issued for generation {invited}, not {expected}")]
+    WrongGeneration {
+        /// The generation the invitation records.
+        invited: u64,
+        /// The generation a redemption would create now.
+        expected: u64,
+    },
     /// The database rejected the operation, including a failed audit insert.
     #[error("database error")]
     Database(#[from] DatabaseError),
@@ -422,6 +443,28 @@ pub enum MemberError {
         /// The state the member is in.
         from: MemberState,
     },
+    /// The signer is a suspended member (`suspended`, 403). For
+    /// [`Store::confirm_member`](crate::Store::confirm_member) this is
+    /// decided before any stored response is looked up.
+    #[error("member is suspended")]
+    Suspended,
+    /// `remove` requires an archive, and none was recorded for the
+    /// member's current generation and suspension number
+    /// (`archive_required`, 409).
+    #[error("no archive was taken in the member's current suspension")]
+    ArchiveRequired,
+    /// The archive being recorded was taken for another generation or
+    /// suspension number than the member's current ones.
+    #[error("archive was taken for generation {generation}, suspension {suspension}")]
+    ArchiveMismatch {
+        /// The generation the archive names.
+        generation: u64,
+        /// The suspension number the archive names.
+        suspension: u64,
+    },
+    /// The earliest purge time, now plus the grace, cannot be represented.
+    #[error("removal grace is out of range")]
+    GraceOutOfRange,
     /// The operation ID was already used by a different request.
     #[error(transparent)]
     OperationConflict(#[from] OperationConflictError),
@@ -430,7 +473,48 @@ pub enum MemberError {
     Database(#[from] DatabaseError),
 }
 
+/// The reasons [`Store::begin_purge`](crate::Store::begin_purge) and
+/// [`Store::finish_purge`](crate::Store::finish_purge) can refuse. Every
+/// refusal leaves the store unchanged, and the caller must delete nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PurgeError {
+    /// No membership exists for this identity.
+    #[error("member is unknown")]
+    UnknownMember,
+    /// Only a `removed` or `cancelled` key's pod data may be purged.
+    #[error("member is {state}; only a removed or cancelled member can be purged")]
+    NotPurgeable {
+        /// The state the member is in.
+        state: MemberState,
+    },
+    /// The grace fixed at removal or cancellation has not passed.
+    #[error("purge is not allowed before {not_before}")]
+    GraceNotElapsed {
+        /// The earliest time purge is allowed.
+        not_before: UnixTime,
+    },
+    /// The clock is earlier than the last audit record, so it cannot be
+    /// trusted to measure the grace.
+    #[error("the clock is behind the last audit record ({latest})")]
+    ClockBehindAudit {
+        /// The time of the last audit record.
+        latest: UnixTime,
+    },
+    /// [`finish_purge`](crate::Store::finish_purge) was called with no
+    /// purge begun.
+    #[error("no purge has begun for this member")]
+    NotBegun,
+    /// The purge was begun for another generation of the membership.
+    #[error("purge was begun for another generation")]
+    GenerationMismatch,
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
 database_from!(
+    PurgeError,
     InvitationError,
     RedeemError,
     MemberError,

@@ -4,7 +4,7 @@
 use stratum_node_core::{
     CheckAdmissionError, CheckClaimError, ParseAdmissionError, ParseClaimError, ParseDidError,
     ParseEventError, ParseIdError, ParseKeyError, ParseMemberStateError, ParsePodPathError,
-    RequestPolicyError, SignError, VerifyRequestError,
+    ParseRemovalArchiveError, RequestPolicyError, SignError, VerifyRequestError,
 };
 
 fn library_error<T: std::error::Error + Send + Sync + 'static>() {}
@@ -16,6 +16,7 @@ fn public_errors_are_send_sync_static() {
     library_error::<ParseAdmissionError>();
     library_error::<ParseMemberStateError>();
     library_error::<ParsePodPathError>();
+    library_error::<ParseRemovalArchiveError>();
     library_error::<ParseClaimError>();
     library_error::<ParseDidError>();
     library_error::<ParseEventError>();

@@ -58,11 +58,13 @@ fn step_one_field_set_and_classes() {
             ("membership.max_tenants", ApplyClass::Live),
             ("membership.invitations_enabled", ApplyClass::Live),
             ("membership.invitation_ttl_secs", ApplyClass::Live),
+            ("membership.removal_grace_days", ApplyClass::Live),
             ("limits.max_body_bytes", ApplyClass::Restart),
             ("limits.max_outstanding_challenges", ApplyClass::Live),
             ("limits.max_pod_body_bytes", ApplyClass::Live),
             ("limits.admission_requests_per_minute", ApplyClass::Live),
             ("limits.min_pod_free_bytes", ApplyClass::Live),
+            ("limits.pod_bytes_per_tenant", ApplyClass::Live),
         ],
         "field set"
     );
@@ -182,6 +184,19 @@ fn value_types_match_the_brief() {
             max: i64::MAX
         },
         "free bytes"
+    );
+    assert_eq!(
+        ty("membership.removal_grace_days"),
+        ValueType::Integer { min: 0, max: 3650 },
+        "removal grace"
+    );
+    assert_eq!(
+        ty("limits.pod_bytes_per_tenant"),
+        ValueType::Integer {
+            min: 0,
+            max: i64::MAX
+        },
+        "pod quota"
     );
     assert!(schema().field("node.nope").is_none(), "unknown path");
 }
