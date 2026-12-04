@@ -24,6 +24,10 @@ environment or secret resolution.
   diff, a change list in schema order with secret references redacted, each
   change's apply class, the strictest class overall, and the validation
   errors of the result.
+- **Membership and pod limits.** `membership.max_tenants`,
+  `membership.invitations_enabled`, `membership.invitation_ttl_secs`,
+  `limits.max_pod_body_bytes`, `limits.admission_requests_per_minute` and
+  `limits.min_pod_free_bytes`, all applied live, with typed accessors.
 - **Public hash.** SHA-256 over a documented canonical encoding of the
   effective configuration with secret-reference fields removed, prefixed
   with a hash-format version.

@@ -6,7 +6,7 @@ use base64::Engine as _;
 
 use crate::did::DidNostr;
 use crate::encoding;
-use crate::event::{ParseEventError, SignedEvent};
+use crate::event::{ParseEventError, ParsedEvent, SignedEvent};
 use crate::id::{EventId, Sha256Digest, UnixTime};
 
 /// The Nostr event kind for HTTP authorisation (NIP-98).
@@ -244,6 +244,323 @@ pub fn verify_request(
     now: UnixTime,
     policy: &RequestPolicy,
 ) -> Result<VerifiedRequest, VerifyRequestError> {
+    UnverifiedRequest::parse(authorization, policy)?.verify(expected, now)
+}
+
+/// Verifies an `Authorization` header in every respect except the body
+/// digest, for a caller that never sees the body.
+///
+/// This is [`verify_request`] for a proxy such as the Stratum gate, which
+/// must name the requester before it forwards a request whose body the
+/// server behind it will hash. It checks the header size and scheme, the
+/// event's structure, ID and BIP-340 signature, the kind, exactly one `u`
+/// tag equal to `target.url`, exactly one `method` tag equal to
+/// `target.method`, at most one `payload` tag that, if present, is 64
+/// lowercase hexadecimal digits, and the time window, with the same errors in
+/// the same order as [`verify_request`].
+///
+/// It does **not** compare the `payload` tag with any body, and it does not
+/// require a `payload` tag to be present or absent: it cannot know whether
+/// the request has a body worth binding. The result is therefore a
+/// [`BodyUncheckedRequest`], not a [`VerifiedRequest`]. A server that holds
+/// the body must still verify the request with [`verify_request`].
+///
+/// To look the author up before spending a signature verification, use
+/// [`UnverifiedRequest::parse`] followed by
+/// [`UnverifiedRequest::verify_without_body`] instead.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{
+///     verify_request_without_body, ExpectedRequest, NostrSecretKey, RequestPolicy, RequestTarget,
+///     Sha256Digest, UnixTime,
+/// };
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let key = NostrSecretKey::from_hex(&"05".repeat(32))?;
+/// let url = "https://stratum.example.org/pods/abc/x.txt";
+/// let now = UnixTime::from_secs(1_700_000_000);
+/// let header = key.sign_request(&ExpectedRequest::new("PUT", url, Some(b"hello")), now, &[0; 32])?;
+///
+/// let checked = verify_request_without_body(
+///     &header,
+///     &RequestTarget::new("PUT", url),
+///     now,
+///     &RequestPolicy::new(),
+/// )?;
+/// assert_eq!(checked.signer(), key.public());
+/// // The digest the signer claims; nothing has hashed a body.
+/// assert_eq!(checked.claimed_payload(), Some(Sha256Digest::of(b"hello")));
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Returns the [`VerifyRequestError`] variant naming the first failed check.
+/// It never returns [`VerifyRequestError::MissingPayloadTag`],
+/// [`VerifyRequestError::UnexpectedPayloadTag`] or
+/// [`VerifyRequestError::PayloadMismatch`].
+pub fn verify_request_without_body(
+    authorization: &str,
+    target: &RequestTarget<'_>,
+    now: UnixTime,
+    policy: &RequestPolicy,
+) -> Result<BodyUncheckedRequest, VerifyRequestError> {
+    UnverifiedRequest::parse(authorization, policy)?.verify_without_body(target, now)
+}
+
+/// The method and URL a signed header is bound to, without a body.
+///
+/// Used by [`verify_request_without_body`] and
+/// [`UnverifiedRequest::verify_without_body`]. As for [`ExpectedRequest`], the
+/// URL must be the one the server trusts, never a value copied from the
+/// token.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::RequestTarget;
+///
+/// let target = RequestTarget::new("GET", "https://stratum.example.org/pods/abc/");
+/// assert_eq!(target.method, "GET");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTarget<'a> {
+    /// The HTTP method token, compared byte for byte with the `method` tag.
+    pub method: &'a str,
+    /// The absolute URL, compared byte for byte with the `u` tag.
+    pub url: &'a str,
+}
+
+impl<'a> RequestTarget<'a> {
+    /// Groups a method and a URL.
+    pub const fn new(method: &'a str, url: &'a str) -> Self {
+        Self { method, url }
+    }
+}
+
+/// A signed request checked in every respect except its body.
+///
+/// Returned by [`verify_request_without_body`] and
+/// [`UnverifiedRequest::verify_without_body`]. The signer, event ID and
+/// creation time are verified exactly as in a [`VerifiedRequest`]. The
+/// payload is only what the signer **claims** the body hashes to: no body has
+/// been compared with it. Use it for routing and authorisation decisions that
+/// depend on who signed, never as proof of what was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BodyUncheckedRequest {
+    signer: DidNostr,
+    event_id: EventId,
+    created_at: UnixTime,
+    claimed_payload: Option<Sha256Digest>,
+}
+
+impl BodyUncheckedRequest {
+    /// Returns the principal that signed the request.
+    pub fn signer(&self) -> DidNostr {
+        self.signer
+    }
+
+    /// Returns the event ID: the key for replay protection.
+    pub fn event_id(&self) -> EventId {
+        self.event_id
+    }
+
+    /// Returns the signed creation time.
+    pub fn created_at(&self) -> UnixTime {
+        self.created_at
+    }
+
+    /// Returns the `payload` tag as a digest, if the event carries one.
+    ///
+    /// This is the signer's claim about the body, **unverified**: nothing
+    /// has hashed a body and compared it.
+    pub fn claimed_payload(&self) -> Option<Sha256Digest> {
+        self.claimed_payload
+    }
+}
+
+/// An `Authorization: Nostr` header that has been decoded and parsed but
+/// **not verified**.
+///
+/// [`UnverifiedRequest::parse`] applies the header size limit, the scheme,
+/// base64 and every structural check on the event (JSON shape, field
+/// encodings, a public key on the curve, no empty tag, supported
+/// characters). It does not recompute the event ID or verify the signature,
+/// so [`claimed_author`](Self::claimed_author) and
+/// [`claimed_event_id`](Self::claimed_event_id) are only what the header
+/// says. Their sole safe use is to decide whether verification is worth
+/// spending, for example by looking the author up in a member directory.
+///
+/// Verify with [`verify`](Self::verify) (body known) or
+/// [`verify_without_body`](Self::verify_without_body) (body not seen); the
+/// header is not parsed again. Both consume the value, and the result of
+/// either is the same as [`verify_request`] or
+/// [`verify_request_without_body`] on the original header.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{
+///     ExpectedRequest, NostrSecretKey, RequestPolicy, RequestTarget, UnixTime, UnverifiedRequest,
+/// };
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let key = NostrSecretKey::from_hex(&"05".repeat(32))?;
+/// let url = "https://stratum.example.org/pods/abc/";
+/// let now = UnixTime::from_secs(1_700_000_000);
+/// let header = key.sign_request(&ExpectedRequest::new("GET", url, None), now, &[0; 32])?;
+///
+/// let unverified = UnverifiedRequest::parse(&header, &RequestPolicy::new())?;
+/// // Cheap: no signature has been checked yet.
+/// let members = [key.public()];
+/// assert!(members.contains(&unverified.claimed_author()));
+///
+/// let checked = unverified.verify_without_body(&RequestTarget::new("GET", url), now)?;
+/// assert_eq!(checked.signer(), key.public());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct UnverifiedRequest {
+    event: ParsedEvent,
+    policy: RequestPolicy,
+}
+
+impl UnverifiedRequest {
+    /// Decodes and parses an `Authorization` header value without verifying
+    /// the event ID or the signature.
+    ///
+    /// `policy` supplies the header size limit now and the clock window
+    /// later, when the request is verified.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VerifyRequestError::TokenTooLarge`],
+    /// [`VerifyRequestError::InvalidScheme`],
+    /// [`VerifyRequestError::InvalidBase64`] or
+    /// [`VerifyRequestError::Event`] with a structural
+    /// [`ParseEventError`]. It never returns
+    /// [`ParseEventError::IdMismatch`] or [`ParseEventError::BadSignature`];
+    /// those come from verification.
+    pub fn parse(authorization: &str, policy: &RequestPolicy) -> Result<Self, VerifyRequestError> {
+        let json = decode_header(authorization, policy)?;
+        let event = ParsedEvent::from_json(&json)?;
+        Ok(Self {
+            event,
+            policy: *policy,
+        })
+    }
+
+    /// Returns the author the event names, **unverified**.
+    pub fn claimed_author(&self) -> DidNostr {
+        self.event.claimed_author()
+    }
+
+    /// Returns the event ID as the event states it, **unverified** and not
+    /// recomputed.
+    pub fn claimed_event_id(&self) -> EventId {
+        self.event.claimed_id()
+    }
+
+    /// Completes verification against the request the server received,
+    /// body included.
+    ///
+    /// The checks and their order are those of [`verify_request`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`VerifyRequestError`] variant naming the first failed
+    /// check.
+    pub fn verify(
+        self,
+        expected: &ExpectedRequest<'_>,
+        now: UnixTime,
+    ) -> Result<VerifiedRequest, VerifyRequestError> {
+        let target = RequestTarget::new(expected.method, expected.url);
+        let policy = self.policy;
+        let (event, payload_tag) = self.check_profile(&target)?;
+        let payload = match (expected.body, payload_tag) {
+            (Some(body), Some(tag)) => {
+                let claimed = parse_payload_tag(&tag)?;
+                let digest = Sha256Digest::of(body);
+                if digest != claimed {
+                    return Err(VerifyRequestError::PayloadMismatch);
+                }
+                Some(digest)
+            }
+            (Some(_), None) => return Err(VerifyRequestError::MissingPayloadTag),
+            (None, Some(_)) => return Err(VerifyRequestError::UnexpectedPayloadTag),
+            (None, None) => None,
+        };
+        check_window(event.created_at(), now, &policy)?;
+        Ok(VerifiedRequest {
+            signer: event.author(),
+            event_id: event.id(),
+            created_at: event.created_at(),
+            payload,
+        })
+    }
+
+    /// Completes verification in every respect except the body digest.
+    ///
+    /// The checks and their order are those of
+    /// [`verify_request_without_body`]; read its documentation for what is
+    /// and is not checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`VerifyRequestError`] variant naming the first failed
+    /// check.
+    pub fn verify_without_body(
+        self,
+        target: &RequestTarget<'_>,
+        now: UnixTime,
+    ) -> Result<BodyUncheckedRequest, VerifyRequestError> {
+        let policy = self.policy;
+        let (event, payload_tag) = self.check_profile(target)?;
+        let claimed_payload = payload_tag.as_deref().map(parse_payload_tag).transpose()?;
+        check_window(event.created_at(), now, &policy)?;
+        Ok(BodyUncheckedRequest {
+            signer: event.author(),
+            event_id: event.id(),
+            created_at: event.created_at(),
+            claimed_payload,
+        })
+    }
+
+    /// Verifies the event ID and signature, then the kind, the tags, the URL
+    /// and the method, in that order. Returns the verified event and its
+    /// `payload` tag value, if any, for the caller to check.
+    fn check_profile(
+        self,
+        target: &RequestTarget<'_>,
+    ) -> Result<(SignedEvent, Option<String>), VerifyRequestError> {
+        let event = self.event.verify()?;
+        if event.kind() != HTTP_AUTH_KIND {
+            return Err(VerifyRequestError::WrongKind { kind: event.kind() });
+        }
+        let tags = ProfileTags::collect(event.tags())?;
+        let url = tags.url.ok_or(VerifyRequestError::MissingUrlTag)?;
+        let method = tags.method.ok_or(VerifyRequestError::MissingMethodTag)?;
+        if url != target.url {
+            return Err(VerifyRequestError::UrlMismatch);
+        }
+        if method != target.method {
+            return Err(VerifyRequestError::MethodMismatch);
+        }
+        let payload = tags.payload.map(str::to_owned);
+        Ok((event, payload))
+    }
+}
+
+/// Applies the size limit and the scheme, and decodes the base64 token.
+fn decode_header(
+    authorization: &str,
+    policy: &RequestPolicy,
+) -> Result<Vec<u8>, VerifyRequestError> {
     if authorization.len() > policy.max_token_bytes {
         return Err(VerifyRequestError::TokenTooLarge {
             len: authorization.len(),
@@ -256,41 +573,26 @@ pub fn verify_request(
     if !scheme.eq_ignore_ascii_case(AUTHORIZATION_SCHEME) {
         return Err(VerifyRequestError::InvalidScheme);
     }
-    let json = base64::engine::general_purpose::STANDARD
+    base64::engine::general_purpose::STANDARD
         .decode(token.trim_start_matches(' '))
-        .map_err(|_| VerifyRequestError::InvalidBase64)?;
-    let event = SignedEvent::from_json(&json)?;
+        .map_err(|_| VerifyRequestError::InvalidBase64)
+}
 
-    if event.kind() != HTTP_AUTH_KIND {
-        return Err(VerifyRequestError::WrongKind { kind: event.kind() });
+/// Parses a `payload` tag value, which must be 64 lowercase hex digits.
+fn parse_payload_tag(tag: &str) -> Result<Sha256Digest, VerifyRequestError> {
+    if !(tag.len() == 64 && encoding::is_lower_hex(tag)) {
+        return Err(VerifyRequestError::InvalidPayloadTag);
     }
+    tag.parse()
+        .map_err(|_| VerifyRequestError::InvalidPayloadTag)
+}
 
-    let tags = ProfileTags::collect(event.tags())?;
-    let url = tags.url.ok_or(VerifyRequestError::MissingUrlTag)?;
-    let method = tags.method.ok_or(VerifyRequestError::MissingMethodTag)?;
-    if url != expected.url {
-        return Err(VerifyRequestError::UrlMismatch);
-    }
-    if method != expected.method {
-        return Err(VerifyRequestError::MethodMismatch);
-    }
-    let payload = match (expected.body, tags.payload) {
-        (Some(body), Some(tag)) => {
-            if !(tag.len() == 64 && encoding::is_lower_hex(tag)) {
-                return Err(VerifyRequestError::InvalidPayloadTag);
-            }
-            let digest = Sha256Digest::of(body);
-            if digest.to_hex() != tag {
-                return Err(VerifyRequestError::PayloadMismatch);
-            }
-            Some(digest)
-        }
-        (Some(_), None) => return Err(VerifyRequestError::MissingPayloadTag),
-        (None, Some(_)) => return Err(VerifyRequestError::UnexpectedPayloadTag),
-        (None, None) => None,
-    };
-
-    let created_at = event.created_at();
+/// Checks `created_at` against `now` within the policy's clock skew.
+fn check_window(
+    created_at: UnixTime,
+    now: UnixTime,
+    policy: &RequestPolicy,
+) -> Result<(), VerifyRequestError> {
     let skew = policy.max_clock_skew.as_secs();
     if created_at > now && created_at.abs_diff(now) > skew {
         return Err(VerifyRequestError::CreatedTooFarInFuture { created_at, now });
@@ -298,13 +600,7 @@ pub fn verify_request(
     if created_at < now && created_at.abs_diff(now) > skew {
         return Err(VerifyRequestError::CreatedTooLongAgo { created_at, now });
     }
-
-    Ok(VerifiedRequest {
-        signer: event.author(),
-        event_id: event.id(),
-        created_at,
-        payload,
-    })
+    Ok(())
 }
 
 /// The `u`, `method` and `payload` tag values, each seen at most once.

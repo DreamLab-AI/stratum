@@ -8,13 +8,24 @@ nodes, shared by the node controller and the `stratum` command-line client:
 
 - `DidNostr`: a `did:nostr` principal over a BIP-340 x-only public key, with
   hex and NIP-19 `npub` forms.
-- Typed identifiers: `EventId`, `Sha256Digest`, `ChallengeId`, `OperationId`,
-  `Revision` and `UnixTime`, each with one canonical text form.
+- Typed identifiers: `EventId`, `Sha256Digest`, `ChallengeId`,
+  `InvitationId`, `OperationId`, `Revision` and `UnixTime`, each with one
+  canonical text form.
 - `SignedEvent` and `UnsignedEvent`: NIP-01 events with event-ID
   recomputation and BIP-340 verification.
 - `verify_request`: a signed-request verifier for `Authorization: Nostr`
   headers that is stricter than NIP-98: exactly one `u` and `method` tag,
   mandatory body binding, byte-exact URL match and a bounded clock window.
+- `UnverifiedRequest`, `verify_request_without_body` and
+  `BodyUncheckedRequest`: read a header's claimed author before spending a
+  signature verification, and verify everything but the body digest for a
+  proxy that never sees the body.
+- `PodPath` and `is_valid_pod_query`: pod request paths under the Stratum
+  gate's allow-list and shape rules, with owner, container and sibling-ACL
+  helpers.
+- `AdmissionClaim`, `InvitationId`, `ADMISSION_NOTICE_V1` and `MemberState`:
+  the body a tenant signs to redeem an invitation, the notice it binds, and
+  the states a membership moves through.
 - `NostrSecretKey`: signs events and request headers. It is zeroised on drop
   and redacted in `Debug`.
 - `ClaimBody`: the immutable bootstrap claim an administrator signs, kept as

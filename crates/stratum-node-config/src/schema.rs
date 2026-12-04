@@ -461,8 +461,9 @@ static FIELDS: &[FieldDescriptor] = &[
         description: "Directory holding the node's store, keystore and bootstrap token. \
             It must be an absolute, normalised POSIX path (starting with /, no trailing \
             slash, no empty, . or .. components) and must neither equal, contain nor lie \
-            inside storage.backup_dir. In this release the daemon takes its state \
-            directory from the --state-dir flag and does not read this field.",
+            inside storage.backup_dir. The running state directory is given on the \
+            daemon's command line, not read from this field; if this field is set to a \
+            different directory, the node reports degraded.",
         apply_class: ApplyClass::Restart,
         rule: Some(rules::absolute_path),
     },
@@ -492,10 +493,10 @@ static FIELDS: &[FieldDescriptor] = &[
         path: "secrets.pod_admin_key_ref",
         value_type: ValueType::SecretRef,
         default: StaticDefault::Str(""),
-        description: "Opaque reference to the pod administration key held by a custody \
-            service. This library never resolves it, it is left out of the public \
-            configuration and its hash, and it is redacted in change lists. Empty means \
-            no key is configured. It must not contain whitespace or control characters.",
+        description: "Reserved and not read: the node generates the pod administration \
+            key itself. The field is kept so that existing documents stay valid. Like every \
+            secret reference it is left out of the public configuration and its hash and is \
+            redacted in change lists. It must not contain whitespace or control characters.",
         apply_class: ApplyClass::Restart,
         rule: Some(rules::secret_ref),
     },
@@ -505,6 +506,41 @@ static FIELDS: &[FieldDescriptor] = &[
         default: StaticDefault::Bool(false),
         description: "Whether the node may open outbound federation connections to other \
             nodes. Off by default.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "membership.max_tenants",
+        value_type: ValueType::Integer {
+            min: 1,
+            max: 10_000,
+        },
+        default: StaticDefault::Int(8),
+        description: "Largest number of tenants the node admits. Members that are \
+            reserved, provisioned or active count against it; a cancelled member does not. \
+            A redemption that would exceed it is refused and its invitation stays issued. \
+            Lowering it below the current count admits nobody new and removes nobody.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "membership.invitations_enabled",
+        value_type: ValueType::Boolean,
+        default: StaticDefault::Bool(true),
+        description: "Whether the administrator may issue invitations and invitees may \
+            redeem them. Turning it off refuses both; existing members keep working.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "membership.invitation_ttl_secs",
+        value_type: ValueType::Integer {
+            min: 60,
+            max: 2_592_000,
+        },
+        default: StaticDefault::Int(604_800),
+        description: "Lifetime, in seconds, of an invitation issued without an explicit \
+            expiry: 604800 is seven days. At least 60 and at most 2592000 (30 days).",
         apply_class: ApplyClass::Live,
         rule: None,
     },
@@ -526,6 +562,42 @@ static FIELDS: &[FieldDescriptor] = &[
         default: StaticDefault::Int(16),
         description: "Largest number of unexpired bootstrap challenges held at once. A \
             request for a new challenge beyond this limit is refused.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.max_pod_body_bytes",
+        value_type: ValueType::Integer {
+            min: 1024,
+            max: 1_073_741_824,
+        },
+        default: StaticDefault::Int(16_777_216),
+        description: "Largest request body, in bytes, the gate accepts on a pod route: \
+            16777216 is 16 MiB. A larger body is refused with 413 before it is forwarded. \
+            At least 1024 and at most 1073741824 (1 GiB).",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.admission_requests_per_minute",
+        value_type: ValueType::Integer { min: 1, max: 6000 },
+        default: StaticDefault::Int(30),
+        description: "Largest number of redemption requests the gate passes to the node \
+            per minute. Requests over the limit are refused with 429 and a Retry-After \
+            header.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.min_pod_free_bytes",
+        value_type: ValueType::Integer {
+            min: 0,
+            max: i64::MAX,
+        },
+        default: StaticDefault::Int(1_073_741_824),
+        description: "Free space, in bytes, below which the pod volume counts as low: \
+            1073741824 is 1 GiB. While it is low the gate refuses every pod write with 507 \
+            and reads continue. Zero turns the check off.",
         apply_class: ApplyClass::Live,
         rule: None,
     },
@@ -576,6 +648,7 @@ mod tests {
                 "backup",
                 "secrets",
                 "federation",
+                "membership",
                 "limits"
             ],
             "section order"

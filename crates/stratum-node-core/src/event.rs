@@ -196,11 +196,7 @@ impl SignedEvent {
     ///
     /// Returns a [`ParseEventError`] naming the first check that failed.
     pub fn from_json(json: &[u8]) -> Result<Self, ParseEventError> {
-        let mut deserializer = serde_json::Deserializer::from_slice(json);
-        let raw = deserialize_object(&mut deserializer)
-            .and_then(|raw| deserializer.end().map(|()| raw))
-            .map_err(|_| ParseEventError::MalformedJson)?;
-        Self::from_raw(raw)
+        ParsedEvent::from_json(json)?.verify()
     }
 
     /// Serialises the event as NIP-01 JSON with fields in the order `id`,
@@ -251,37 +247,6 @@ impl SignedEvent {
         &self.sig
     }
 
-    fn from_raw(raw: RawEvent) -> Result<Self, ParseEventError> {
-        let claimed_id =
-            encoding::decode_lower_hex::<32>(&raw.id).ok_or(ParseEventError::InvalidId)?;
-        let author = DidNostr::from_hex(&raw.pubkey).map_err(|_| ParseEventError::InvalidPubkey)?;
-        let sig =
-            encoding::decode_lower_hex::<64>(&raw.sig).ok_or(ParseEventError::InvalidSignature)?;
-        if has_empty_tag(&raw.tags) {
-            return Err(ParseEventError::EmptyTag);
-        }
-        if !is_supported_text(&raw.tags, &raw.content) {
-            return Err(ParseEventError::UnsupportedCharacter);
-        }
-        let created_at = UnixTime::from_secs(raw.created_at);
-        let id = compute_id(&author, created_at, raw.kind, &raw.tags, &raw.content);
-        if id.as_bytes() != &claimed_id {
-            return Err(ParseEventError::IdMismatch);
-        }
-        if !crate::schnorr::verify(author.as_bytes(), id.as_bytes(), &sig) {
-            return Err(ParseEventError::BadSignature);
-        }
-        Ok(Self {
-            id,
-            author,
-            created_at,
-            kind: raw.kind,
-            tags: raw.tags,
-            content: raw.content,
-            sig,
-        })
-    }
-
     fn to_raw(&self) -> RawEvent {
         RawEvent {
             id: self.id.to_hex(),
@@ -320,7 +285,101 @@ impl<'de> Deserialize<'de> for SignedEvent {
     /// [`SignedEvent::from_json`]. Only a map (a JSON object) is accepted.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = deserialize_object(deserializer)?;
-        Self::from_raw(raw).map_err(serde::de::Error::custom)
+        ParsedEvent::from_raw(raw)
+            .and_then(ParsedEvent::verify)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// An event that has passed every structural check but whose event ID and
+/// signature have not been checked yet.
+///
+/// Splitting parsing from verification lets a caller read the claimed author
+/// before spending a signature verification on it. [`ParsedEvent::verify`]
+/// runs the remaining checks in the same order [`SignedEvent::from_json`]
+/// always has, so the two paths report the same error for the same input.
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedEvent {
+    claimed_id: [u8; 32],
+    author: DidNostr,
+    created_at: UnixTime,
+    kind: u16,
+    tags: Vec<Vec<String>>,
+    content: String,
+    sig: [u8; 64],
+}
+
+impl ParsedEvent {
+    /// Parses NIP-01 event JSON and applies the structural checks only.
+    pub(crate) fn from_json(json: &[u8]) -> Result<Self, ParseEventError> {
+        let mut deserializer = serde_json::Deserializer::from_slice(json);
+        let raw = deserialize_object(&mut deserializer)
+            .and_then(|raw| deserializer.end().map(|()| raw))
+            .map_err(|_| ParseEventError::MalformedJson)?;
+        Self::from_raw(raw)
+    }
+
+    /// Checks field encodings, the public key, empty tags and the supported
+    /// character set, in that order.
+    fn from_raw(raw: RawEvent) -> Result<Self, ParseEventError> {
+        let claimed_id =
+            encoding::decode_lower_hex::<32>(&raw.id).ok_or(ParseEventError::InvalidId)?;
+        let author = DidNostr::from_hex(&raw.pubkey).map_err(|_| ParseEventError::InvalidPubkey)?;
+        let sig =
+            encoding::decode_lower_hex::<64>(&raw.sig).ok_or(ParseEventError::InvalidSignature)?;
+        if has_empty_tag(&raw.tags) {
+            return Err(ParseEventError::EmptyTag);
+        }
+        if !is_supported_text(&raw.tags, &raw.content) {
+            return Err(ParseEventError::UnsupportedCharacter);
+        }
+        Ok(Self {
+            claimed_id,
+            author,
+            created_at: UnixTime::from_secs(raw.created_at),
+            kind: raw.kind,
+            tags: raw.tags,
+            content: raw.content,
+            sig,
+        })
+    }
+
+    /// Returns the author named by the `pubkey` field. Nothing shows yet that
+    /// this key signed the event.
+    pub(crate) fn claimed_author(&self) -> DidNostr {
+        self.author
+    }
+
+    /// Returns the event ID as the `id` field states it, not recomputed.
+    pub(crate) fn claimed_id(&self) -> EventId {
+        EventId::from_bytes(self.claimed_id)
+    }
+
+    /// Recomputes the event ID, compares it with the claimed one and verifies
+    /// the BIP-340 signature over it.
+    pub(crate) fn verify(self) -> Result<SignedEvent, ParseEventError> {
+        let id = compute_id(
+            &self.author,
+            self.created_at,
+            self.kind,
+            &self.tags,
+            &self.content,
+        );
+        if id.as_bytes() != &self.claimed_id {
+            return Err(ParseEventError::IdMismatch);
+        }
+        if !crate::schnorr::verify(self.author.as_bytes(), id.as_bytes(), &self.sig) {
+            return Err(ParseEventError::BadSignature);
+        }
+        Ok(SignedEvent {
+            id,
+            author: self.author,
+            created_at: self.created_at,
+            kind: self.kind,
+            tags: self.tags,
+            content: self.content,
+            sig: self.sig,
+        })
     }
 }
 

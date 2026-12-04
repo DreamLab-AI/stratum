@@ -169,6 +169,31 @@ impl Sha256Digest {
 pub struct ChallengeId([u8; 16]);
 hex_bytes_type!(ChallengeId, 16);
 
+/// The identifier of an invitation, written as 32 lowercase hex digits.
+///
+/// An invitation is bound to one public identity and can be redeemed only by
+/// a request that identity signs, so this identifier is a name, not a
+/// credential. This crate performs no I/O, so the caller supplies the 16
+/// bytes, normally from a secure random source so that identifiers do not
+/// collide.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::InvitationId;
+///
+/// # fn main() -> Result<(), stratum_node_core::ParseIdError> {
+/// let id = InvitationId::from_bytes([0xab; 16]);
+/// assert_eq!(id.to_string(), "ab".repeat(16));
+/// assert_eq!(id.to_string().parse::<InvitationId>()?, id);
+/// assert!("AB".repeat(16).parse::<InvitationId>().is_err());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InvitationId([u8; 16]);
+hex_bytes_type!(InvitationId, 16);
+
 /// A configuration revision number.
 ///
 /// Revisions count up from zero; [`next`](Self::next) refuses to wrap.

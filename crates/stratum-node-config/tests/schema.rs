@@ -55,8 +55,14 @@ fn step_one_field_set_and_classes() {
             ("backup.age_recipients", ApplyClass::Live),
             ("secrets.pod_admin_key_ref", ApplyClass::Restart),
             ("federation.egress_enabled", ApplyClass::Live),
+            ("membership.max_tenants", ApplyClass::Live),
+            ("membership.invitations_enabled", ApplyClass::Live),
+            ("membership.invitation_ttl_secs", ApplyClass::Live),
             ("limits.max_body_bytes", ApplyClass::Restart),
             ("limits.max_outstanding_challenges", ApplyClass::Live),
+            ("limits.max_pod_body_bytes", ApplyClass::Live),
+            ("limits.admission_requests_per_minute", ApplyClass::Live),
+            ("limits.min_pod_free_bytes", ApplyClass::Live),
         ],
         "field set"
     );
@@ -134,6 +140,48 @@ fn value_types_match_the_brief() {
         ty("secrets.pod_admin_key_ref"),
         ValueType::SecretRef,
         "secret"
+    );
+    assert_eq!(
+        ty("membership.max_tenants"),
+        ValueType::Integer {
+            min: 1,
+            max: 10_000
+        },
+        "tenants"
+    );
+    assert_eq!(
+        ty("membership.invitations_enabled"),
+        ValueType::Boolean,
+        "invitations"
+    );
+    assert_eq!(
+        ty("membership.invitation_ttl_secs"),
+        ValueType::Integer {
+            min: 60,
+            max: 2_592_000
+        },
+        "ttl"
+    );
+    assert_eq!(
+        ty("limits.max_pod_body_bytes"),
+        ValueType::Integer {
+            min: 1024,
+            max: 1_073_741_824
+        },
+        "pod body"
+    );
+    assert_eq!(
+        ty("limits.admission_requests_per_minute"),
+        ValueType::Integer { min: 1, max: 6000 },
+        "admission rate"
+    );
+    assert_eq!(
+        ty("limits.min_pod_free_bytes"),
+        ValueType::Integer {
+            min: 0,
+            max: i64::MAX
+        },
+        "free bytes"
     );
     assert!(schema().field("node.nope").is_none(), "unknown path");
 }

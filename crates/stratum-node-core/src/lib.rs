@@ -10,7 +10,8 @@
 //! - **Principals.** [`DidNostr`] is a `did:nostr` identifier over a BIP-340
 //!   x-only public key, convertible to and from hex and NIP-19 `npub`.
 //! - **Identifiers.** [`EventId`], [`Sha256Digest`], [`ChallengeId`],
-//!   [`OperationId`], [`Revision`] and [`UnixTime`] each have one canonical
+//!   [`InvitationId`], [`OperationId`], [`Revision`] and [`UnixTime`] each
+//!   have one canonical
 //!   text form and validate on construction and deserialisation.
 //! - **Events.** [`SignedEvent`] is a NIP-01 event whose ID and signature
 //!   have been verified; [`UnsignedEvent`] is one waiting to be signed by a
@@ -19,8 +20,20 @@
 //!   header against the request the server received, under a profile
 //!   stricter than NIP-98, and returns a [`VerifiedRequest`].
 //!   [`NostrSecretKey::sign_request`] produces such headers.
+//!   [`verify_request_without_body`] checks everything but the body digest,
+//!   for a proxy that never sees the body, and returns a
+//!   [`BodyUncheckedRequest`]. [`UnverifiedRequest`] parses a header once so
+//!   its claimed author can be looked up before a signature is verified.
 //! - **Bootstrap claims.** [`ClaimBody`] is the immutable body an
 //!   administrator signs to claim a node, kept as the exact bytes issued.
+//! - **Pod paths.** [`PodPath`] is a request path under the pod allow-list
+//!   (`/pods/<pk>/…` or `/pods/<pk>.acl`) and its shape rules, with the
+//!   owner, container and sibling-ACL helpers a client needs;
+//!   [`is_valid_pod_query`] checks a query string.
+//! - **Admission.** [`AdmissionClaim`] is the body a tenant signs to redeem
+//!   an invitation ([`InvitationId`]) after reading
+//!   [`ADMISSION_NOTICE_V1`]; [`MemberState`] names the states a membership
+//!   moves through.
 //!
 //! The crate never reads a clock, a random source, the environment, the
 //! filesystem or the network. The current time, auxiliary signing
@@ -59,24 +72,32 @@
 //! # }
 //! ```
 
+mod admission;
 mod claim;
 mod did;
 mod encoding;
 mod event;
 mod id;
+mod pod_path;
 mod request;
 mod schnorr;
 mod secret;
 
+pub use admission::{
+    admission_notice_v1_sha256, AdmissionClaim, AdmissionFields, CheckAdmissionError, MemberState,
+    ParseAdmissionError, ParseMemberStateError, ADMISSION_CLAIM_PURPOSE, ADMISSION_NOTICE_V1,
+};
 pub use claim::{CheckClaimError, ClaimBody, ClaimFields, ParseClaimError, CLAIM_BODY_VERSION};
 pub use did::{DidNostr, ParseDidError};
 pub use event::{ParseEventError, SignedEvent, UnsignedEvent};
 pub use id::{
-    ChallengeId, EventId, OperationId, ParseIdError, Revision, Sha256Digest, UnixTime,
-    OPERATION_ID_MAX_LEN,
+    ChallengeId, EventId, InvitationId, OperationId, ParseIdError, Revision, Sha256Digest,
+    UnixTime, OPERATION_ID_MAX_LEN,
 };
+pub use pod_path::{is_valid_pod_query, ParsePodPathError, PodPath};
 pub use request::{
-    verify_request, ExpectedRequest, RequestPolicy, RequestPolicyError, VerifiedRequest,
+    verify_request, verify_request_without_body, BodyUncheckedRequest, ExpectedRequest,
+    RequestPolicy, RequestPolicyError, RequestTarget, UnverifiedRequest, VerifiedRequest,
     VerifyRequestError, HTTP_AUTH_KIND,
 };
 pub use secret::{NostrSecretKey, ParseKeyError, SignError};

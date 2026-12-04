@@ -228,6 +228,110 @@ fn integer_ranges_are_inclusive() {
 }
 
 #[test]
+fn step_two_integer_ranges_are_inclusive() {
+    accepts("[membership]\nmax_tenants = 1\ninvitation_ttl_secs = 60\n");
+    accepts("[membership]\nmax_tenants = 10000\ninvitation_ttl_secs = 2592000\n");
+    accepts(
+        "[limits]\nmax_pod_body_bytes = 1024\nadmission_requests_per_minute = 1\nmin_pod_free_bytes = 0\n",
+    );
+    accepts(
+        "[limits]\nmax_pod_body_bytes = 1073741824\nadmission_requests_per_minute = 6000\nmin_pod_free_bytes = 9223372036854775807\n",
+    );
+    let cases = [
+        (
+            "[membership]\nmax_tenants = 0\n",
+            "membership.max_tenants",
+            "must be between 1 and 10000",
+        ),
+        (
+            "[membership]\nmax_tenants = 10001\n",
+            "membership.max_tenants",
+            "must be between 1 and 10000",
+        ),
+        (
+            "[membership]\ninvitation_ttl_secs = 59\n",
+            "membership.invitation_ttl_secs",
+            "must be between 60 and 2592000",
+        ),
+        (
+            "[membership]\ninvitation_ttl_secs = 2592001\n",
+            "membership.invitation_ttl_secs",
+            "must be between 60 and 2592000",
+        ),
+        (
+            "[limits]\nmax_pod_body_bytes = 1023\n",
+            "limits.max_pod_body_bytes",
+            "must be between 1024 and 1073741824",
+        ),
+        (
+            "[limits]\nmax_pod_body_bytes = 1073741825\n",
+            "limits.max_pod_body_bytes",
+            "must be between 1024 and 1073741824",
+        ),
+        (
+            "[limits]\nadmission_requests_per_minute = 0\n",
+            "limits.admission_requests_per_minute",
+            "must be between 1 and 6000",
+        ),
+        (
+            "[limits]\nadmission_requests_per_minute = 6001\n",
+            "limits.admission_requests_per_minute",
+            "must be between 1 and 6000",
+        ),
+        (
+            "[limits]\nmin_pod_free_bytes = -1\n",
+            "limits.min_pod_free_bytes",
+            "must be between 0 and 9223372036854775807",
+        ),
+    ];
+    for (body, path, message) in cases {
+        assert_eq!(single(body, path, Kind::OutOfRange), message, "{body}");
+    }
+    single(
+        "[membership]\ninvitations_enabled = \"yes\"\n",
+        "membership.invitations_enabled",
+        Kind::WrongType,
+    );
+}
+
+#[test]
+fn step_two_fields_default_and_read_back() {
+    let defaults = ConfigDocument::parse("schema_version = 1\n").expect("minimal");
+    let c = defaults.config();
+    assert_eq!(c.max_tenants(), 8, "tenants");
+    assert!(c.invitations_enabled(), "invitations");
+    assert_eq!(c.invitation_ttl_secs(), 604_800, "ttl");
+    assert_eq!(c.max_pod_body_bytes(), 16_777_216, "pod body");
+    assert_eq!(c.admission_requests_per_minute(), 30, "admission rate");
+    assert_eq!(c.min_pod_free_bytes(), 1_073_741_824, "free bytes");
+
+    let doc = ConfigDocument::parse(
+        "schema_version = 1
+[membership]
+max_tenants = 2
+invitations_enabled = false
+invitation_ttl_secs = 3600
+[limits]
+max_pod_body_bytes = 2048
+admission_requests_per_minute = 5
+min_pod_free_bytes = 5000000000
+",
+    )
+    .expect("valid document");
+    let c = doc.config();
+    assert_eq!(c.max_tenants(), 2, "tenants");
+    assert!(!c.invitations_enabled(), "invitations");
+    assert_eq!(c.invitation_ttl_secs(), 3600, "ttl");
+    assert_eq!(c.max_pod_body_bytes(), 2048, "pod body");
+    assert_eq!(c.admission_requests_per_minute(), 5, "admission rate");
+    assert_eq!(
+        c.min_pod_free_bytes(),
+        5_000_000_000,
+        "free bytes beyond u32"
+    );
+}
+
+#[test]
 fn node_name_rules() {
     accepts("[node]\nname = \"Node One ✓\"\n");
     let path = "node.name";

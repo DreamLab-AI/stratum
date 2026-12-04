@@ -59,8 +59,14 @@ pub struct Config {
     age_recipients: Vec<String>,
     pod_admin_key_ref: Option<SecretRef>,
     federation_egress_enabled: bool,
+    max_tenants: u32,
+    invitations_enabled: bool,
+    invitation_ttl_secs: u32,
     max_body_bytes: u32,
     max_outstanding_challenges: u32,
+    max_pod_body_bytes: u32,
+    admission_requests_per_minute: u32,
+    min_pod_free_bytes: u64,
 }
 
 impl Config {
@@ -88,7 +94,13 @@ impl Config {
             pod_admin_key_ref: non_empty(v.str("secrets.pod_admin_key_ref")?).map(SecretRef),
             federation_egress_enabled: v.bool("federation.egress_enabled")?,
             max_body_bytes: v.u32("limits.max_body_bytes")?,
+            max_tenants: v.u32("membership.max_tenants")?,
+            invitations_enabled: v.bool("membership.invitations_enabled")?,
+            invitation_ttl_secs: v.u32("membership.invitation_ttl_secs")?,
             max_outstanding_challenges: v.u32("limits.max_outstanding_challenges")?,
+            max_pod_body_bytes: v.u32("limits.max_pod_body_bytes")?,
+            admission_requests_per_minute: v.u32("limits.admission_requests_per_minute")?,
+            min_pod_free_bytes: v.u64("limits.min_pod_free_bytes")?,
         })
     }
 
@@ -125,6 +137,9 @@ impl Config {
     }
 
     /// Returns `secrets.pod_admin_key_ref`, or `None` while it is empty.
+    ///
+    /// The field is reserved: a Stratum node generates its pod
+    /// administration key itself and does not read this reference.
     pub fn pod_admin_key_ref(&self) -> Option<&SecretRef> {
         self.pod_admin_key_ref.as_ref()
     }
@@ -142,6 +157,36 @@ impl Config {
     /// Returns `limits.max_outstanding_challenges`, in `1..=64`.
     pub fn max_outstanding_challenges(&self) -> u32 {
         self.max_outstanding_challenges
+    }
+
+    /// Returns `membership.max_tenants`, in `1..=10000`.
+    pub fn max_tenants(&self) -> u32 {
+        self.max_tenants
+    }
+
+    /// Returns `membership.invitations_enabled`.
+    pub fn invitations_enabled(&self) -> bool {
+        self.invitations_enabled
+    }
+
+    /// Returns `membership.invitation_ttl_secs`, in `60..=2592000`.
+    pub fn invitation_ttl_secs(&self) -> u32 {
+        self.invitation_ttl_secs
+    }
+
+    /// Returns `limits.max_pod_body_bytes`, in `1024..=1073741824`.
+    pub fn max_pod_body_bytes(&self) -> u32 {
+        self.max_pod_body_bytes
+    }
+
+    /// Returns `limits.admission_requests_per_minute`, in `1..=6000`.
+    pub fn admission_requests_per_minute(&self) -> u32 {
+        self.admission_requests_per_minute
+    }
+
+    /// Returns `limits.min_pod_free_bytes`; zero means the check is off.
+    pub fn min_pod_free_bytes(&self) -> u64 {
+        self.min_pod_free_bytes
     }
 }
 
@@ -192,6 +237,22 @@ impl<'v> Lookup<'v> {
         self.get(path)?
             .as_bool()
             .ok_or_else(|| Self::mismatch(path, "a boolean"))
+    }
+
+    /// A non-integer is [`ValidationErrorKind::WrongType`]; a negative
+    /// integer is [`ValidationErrorKind::OutOfRange`].
+    fn u64(&self, path: &'static str) -> Result<u64, ValidationError> {
+        let i = self
+            .get(path)?
+            .as_integer()
+            .ok_or_else(|| Self::mismatch(path, "an integer"))?;
+        u64::try_from(i).map_err(|_| {
+            ValidationError::at(
+                ValidationErrorKind::OutOfRange,
+                path,
+                format!("must be between 0 and {}", i64::MAX),
+            )
+        })
     }
 
     /// A non-integer is [`ValidationErrorKind::WrongType`]; an integer

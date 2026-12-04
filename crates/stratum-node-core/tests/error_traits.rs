@@ -2,7 +2,8 @@
 //! as the contract's crate rules require of library errors.
 
 use stratum_node_core::{
-    CheckClaimError, ParseClaimError, ParseDidError, ParseEventError, ParseIdError, ParseKeyError,
+    CheckAdmissionError, CheckClaimError, ParseAdmissionError, ParseClaimError, ParseDidError,
+    ParseEventError, ParseIdError, ParseKeyError, ParseMemberStateError, ParsePodPathError,
     RequestPolicyError, SignError, VerifyRequestError,
 };
 
@@ -10,7 +11,11 @@ fn library_error<T: std::error::Error + Send + Sync + 'static>() {}
 
 #[test]
 fn public_errors_are_send_sync_static() {
+    library_error::<CheckAdmissionError>();
     library_error::<CheckClaimError>();
+    library_error::<ParseAdmissionError>();
+    library_error::<ParseMemberStateError>();
+    library_error::<ParsePodPathError>();
     library_error::<ParseClaimError>();
     library_error::<ParseDidError>();
     library_error::<ParseEventError>();
