@@ -249,9 +249,10 @@ The full reasoning is in [ADR.md](docs/design/ADR.md), decisions D12 to D14.
 
 Each step ends with an acceptance run on the target host, and is ticked only after that run.
 
-- [ ] **Step 0 · Preflight.** Choose storage and ports, create the tunnel and canonical origin, install the rootless Docker daemon.
-- [ ] **Step 1 · Fresh install.** Boot an unconfigured, supply-chain-pinned Compose project and configure it only through the setup interface and CLI. Minimal backup and restore.
-- [ ] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data.
+- [x] **Step 0 · Preflight.** Storage, ports and a rootless Docker daemon on the target host. The canonical name is chosen; serving it publicly is its own item below.
+- [x] **Step 1 · Fresh install.** Boot an unconfigured, supply-chain-pinned Compose project and configure it only through the setup interface and CLI. Minimal backup and restore.
+- [ ] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Designed and reviewed, not yet built: [contract](docs/expectations/step-2.md).
+- [ ] **Public origin.** Serve the canonical name through a tunnel with TLS, and give the client a TLS transport. Until then everything runs on loopback.
 - [ ] **Step 3 · Isolated work and revocation.** Run the same application image for both members under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and suspension.
 - [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
 - [ ] **Step 4b · Sessions, instructions and skills.** Per-member agent sessions with `stratum attach` over an authenticated stream.
@@ -288,6 +289,7 @@ These are design records, not user documentation. Guides, operator runbooks and 
 | [inventory.md](docs/design/inventory.md) | Source inventory of Agentbox components and protocol edges |
 | [diagram-review.md](docs/design/diagram-review.md) | Review notes on the design diagrams |
 | [step-1.md](docs/expectations/step-1.md) | What the first build step must do, and its HTTP interface |
+| [step-2.md](docs/expectations/step-2.md) | What the second step must do: invitations, pods behind the gate, isolation, export. Not built yet |
 | [docs/crates/](docs/crates/) | One page per crate: what it is for, what it promises, what it leaves out |
 | [docs/diagrams/](docs/diagrams/README.md) | Diagrams of the first build step, each citing the code it was drawn from, with a register of known limits |
 
