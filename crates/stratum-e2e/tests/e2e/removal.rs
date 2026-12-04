@@ -133,6 +133,10 @@ fn e3a_16_archive_holds_exactly_what_the_tenant_wrote() {
                     retry_after: response.header("retry-after").is_some(),
                     at: Instant::now(),
                 });
+                // Under the gate's ten requests a second for one member:
+                // a held write answers at once, and an unpaced loop then
+                // meets 429 on a fast machine.
+                thread::sleep(Duration::from_millis(125));
             }
         });
         thread::sleep(Duration::from_millis(300));
