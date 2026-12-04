@@ -63,7 +63,7 @@ impl KeyMaterial {
         Err(KeystoreError::Randomness)
     }
 
-    fn from_bytes(bytes: Zeroizing<[u8; 32]>) -> Result<Self, KeystoreFormatError> {
+    pub(crate) fn from_bytes(bytes: Zeroizing<[u8; 32]>) -> Result<Self, KeystoreFormatError> {
         let key = NostrSecretKey::from_bytes(&bytes).map_err(|err| match err {
             ParseKeyError::OutOfRange => KeystoreFormatError::InvalidKey,
             _ => KeystoreFormatError::Malformed,
@@ -150,7 +150,7 @@ const DIR_FOREIGN_WRITE_BITS: u32 = 0o022;
 
 /// The prefix of every temporary keystore name. The controller reports
 /// leftovers by this prefix, so it must not change.
-const TEMP_PREFIX: &str = ".node-key.tmp-";
+pub(crate) const TEMP_PREFIX: &str = ".node-key.tmp-";
 
 /// A validated state directory, held open for the whole of one operation.
 ///
@@ -206,12 +206,27 @@ impl StateDir {
     }
 
     /// The path of `name` inside this directory, for error messages only.
-    fn display_path(&self, name: &str) -> PathBuf {
+    pub(crate) fn display_path(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
 
+    /// The open directory handle every operation is relative to.
+    pub(crate) fn handle(&self) -> &File {
+        &self.dir
+    }
+
+    /// The effective user ID the directory and its files must belong to.
+    pub(crate) fn euid(&self) -> u32 {
+        self.euid
+    }
+
+    /// The directory's path, for error messages only.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Flushes the directory's entries to stable storage.
-    fn sync(&self) -> Result<(), KeystoreError> {
+    pub(crate) fn sync(&self) -> Result<(), KeystoreError> {
         self.dir
             .sync_all()
             .map_err(|err| KeystoreError::io("syncing the state directory", &self.path, err))
@@ -239,7 +254,7 @@ fn check_state_dir_metadata(meta: &fs::Metadata, euid: u32) -> Result<(), Keysto
 
 /// The keystore-file policy: a regular file, owned by `euid`, with no
 /// permission beyond owner read and write.
-fn check_key_metadata(meta: &fs::Metadata, euid: u32) -> Result<(), KeystoreError> {
+pub(crate) fn check_key_metadata(meta: &fs::Metadata, euid: u32) -> Result<(), KeystoreError> {
     if !meta.file_type().is_file() {
         return Err(KeystoreError::NotRegularFile);
     }
@@ -306,12 +321,21 @@ pub(crate) fn read(state: &StateDir) -> Result<Option<KeyMaterial>, KeystoreErro
 /// Reads at most a keystore's worth of bytes into a zeroising buffer that
 /// never reallocates, or `None` when the input is longer than that.
 pub(crate) fn read_bounded(reader: impl Read) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    read_limited(reader, MAX_KEYSTORE_LEN)
+}
+
+/// Reads at most `max` bytes into a zeroising buffer that never
+/// reallocates, or `None` when the input is longer than that.
+pub(crate) fn read_limited(
+    reader: impl Read,
+    max: usize,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     // Room for the limit plus the one extra byte that detects overflow, so
     // `read_to_end` never grows (and so copies) the buffer.
-    let mut content = Zeroizing::new(Vec::with_capacity(MAX_KEYSTORE_LEN * 2));
-    let limit = u64::try_from(MAX_KEYSTORE_LEN).map_or(u64::MAX, |max| max.saturating_add(1));
+    let mut content = Zeroizing::new(Vec::with_capacity(max.saturating_mul(2).max(64)));
+    let limit = u64::try_from(max).map_or(u64::MAX, |max| max.saturating_add(1));
     reader.take(limit).read_to_end(&mut content)?;
-    Ok((content.len() <= MAX_KEYSTORE_LEN).then_some(content))
+    Ok((content.len() <= max).then_some(content))
 }
 
 /// Writes `material` as the keystore in `state` unless one exists.

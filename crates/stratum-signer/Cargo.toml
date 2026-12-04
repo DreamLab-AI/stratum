@@ -1,6 +1,6 @@
 [package]
 name = "stratum-signer"
-description = "Node key custody for Stratum: exclusive keystore, purpose-separated signing and post-quantum age backup"
+description = "Node key custody for Stratum: the signer process behind two Unix sockets, keystore version 2, purpose-separated signing and post-quantum age export"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -10,17 +10,29 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[[bin]]
+name = "stratum-signer"
+path = "src/main.rs"
+
 [dependencies]
 age.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 stratum-node-core.workspace = true
+tar.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 bech32.workspace = true
 tempfile.workspace = true
 

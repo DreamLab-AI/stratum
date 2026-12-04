@@ -1,0 +1,387 @@
+//! The two sockets: binding, bounded accept loops, and routing.
+//!
+//! Each socket has its own accept thread and its own connections, each on
+//! its own thread, at most [`MAX_CONNECTIONS`] at once; one beyond is
+//! answered 503 `busy` and closed without reading. So administration never
+//! queues behind application signing: the two share only the per-key lock,
+//! which a signature holds for the few microseconds it takes to make.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use stratum_node_core::DidNostr;
+
+use crate::custody::{Custody, KeyChange, Refusal};
+use crate::http::{self, ReadError, Request, READ_DEADLINE, WRITE_DEADLINE};
+use crate::wire::{
+    codes, BootResponse, ChallengeRequest, CreateKeyRequest, ErrorBody, ErrorDetail, ExportRequest,
+    LeaseId, Nip98Request, Nip98Response, NodeSignRequest, OpenWindowRequest, RevisionRequest,
+};
+
+/// The most connections each socket serves at once.
+pub const MAX_CONNECTIONS: usize = 32;
+
+/// The mode of both sockets: the signer, the controller and the proxy all
+/// run as one user, and each socket's volume is mounted only where it must
+/// be reached.
+const SOCKET_MODE: u32 = 0o600;
+
+/// Which socket a connection arrived on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Socket {
+    /// `signer-admin.sock`, for the controller.
+    Admin,
+    /// `signer-app.sock`, for the pod proxy.
+    App,
+}
+
+impl Socket {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::App => "app",
+        }
+    }
+}
+
+/// Binds a Unix socket at `path` with mode `0600`.
+///
+/// The socket is bound under a private temporary name in the same
+/// directory, set to its mode and renamed onto `path`, so it never exists
+/// at `path` with a wider mode. A leftover socket at `path` (from a
+/// previous run) is replaced; anything else there refuses the bind.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::AlreadyExists`] when a non-socket holds the name, and
+/// any error from binding, setting the mode or renaming.
+pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "a non-socket file holds the socket name",
+            ))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no name"))?;
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix)
+        .map_err(|_| io::Error::other("the system random source failed"))?;
+    let temporary = dir.join(format!(
+        ".{}.tmp-{}",
+        name.to_string_lossy(),
+        hex::encode(suffix)
+    ));
+    let listener = UnixListener::bind(&temporary)?;
+    let placed = fs::set_permissions(&temporary, fs::Permissions::from_mode(SOCKET_MODE))
+        .and_then(|()| fs::rename(&temporary, path));
+    if let Err(err) = placed {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(listener)
+}
+
+/// The running sockets. Dropping it leaves them running; call
+/// [`shutdown`](Self::shutdown) to stop accepting.
+#[derive(Debug)]
+pub struct Server {
+    stop: Arc<AtomicBool>,
+    accepts: Vec<(PathBuf, JoinHandle<()>)>,
+}
+
+impl Server {
+    /// Serves `custody` on both sockets, each from its own accept thread.
+    ///
+    /// # Errors
+    ///
+    /// An error when a listener's address cannot be read or a thread cannot
+    /// be spawned.
+    pub fn start(
+        custody: &Arc<Custody>,
+        admin: UnixListener,
+        app: UnixListener,
+    ) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut accepts = Vec::with_capacity(2);
+        for (socket, listener) in [(Socket::Admin, admin), (Socket::App, app)] {
+            let path = listener
+                .local_addr()?
+                .as_pathname()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unnamed socket"))?;
+            let custody = Arc::clone(custody);
+            let stop = Arc::clone(&stop);
+            let handle = thread::Builder::new()
+                .name(format!("signer-{}-accept", socket.name()))
+                .spawn(move || accept_loop(socket, &listener, &custody, &stop))?;
+            accepts.push((path, handle));
+        }
+        Ok(Self { stop, accepts })
+    }
+
+    /// Stops accepting on both sockets and waits for the accept threads.
+    /// Connections already accepted finish their request.
+    pub fn shutdown(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for (path, handle) in self.accepts {
+            // Wake the blocked accept; the connection is closed at once.
+            let _ = UnixStream::connect(&path);
+            let _ = handle.join();
+        }
+    }
+
+    /// Runs until the accept threads end, which they do only on
+    /// [`shutdown`](Self::shutdown) from another handle or a fatal accept
+    /// error.
+    pub fn wait(self) {
+        for (_, handle) in self.accepts {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Decrements the connection count when a connection ends.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn accept_loop(socket: Socket, listener: &UnixListener, custody: &Arc<Custody>, stop: &AtomicBool) {
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                tracing::warn!(socket = socket.name(), error = %err, "accept failed");
+                thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+        };
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            refuse_busy(stream);
+            continue;
+        }
+        let slot = Slot(Arc::clone(&active));
+        let custody = Arc::clone(custody);
+        let spawned = thread::Builder::new()
+            .name(format!("signer-{}", socket.name()))
+            .spawn(move || {
+                let _slot = slot;
+                serve_connection(socket, stream, &custody);
+            });
+        if let Err(err) = spawned {
+            tracing::warn!(socket = socket.name(), error = %err, "cannot spawn a connection thread");
+        }
+    }
+}
+
+fn refuse_busy(mut stream: UnixStream) {
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(100)));
+    let body = error_body(&Refusal::new(
+        503,
+        codes::BUSY,
+        "the socket is at its connection limit",
+    ));
+    let _ = http::write_response(&mut stream, 503, &body);
+}
+
+fn serve_connection(socket: Socket, mut stream: UnixStream, custody: &Custody) {
+    let deadline = Instant::now() + READ_DEADLINE;
+    let (status, body) = match http::read_request(&mut stream, deadline) {
+        Ok(request) => route(socket, &request, custody),
+        Err(ReadError::Closed) => return,
+        Err(ReadError::TooLarge) => refusal(&Refusal::new(
+            413,
+            codes::PAYLOAD_TOO_LARGE,
+            "the request exceeds 16 KiB",
+        )),
+        Err(ReadError::Timeout) => refusal(&Refusal::new(
+            408,
+            codes::REQUEST_TIMEOUT,
+            "the request did not arrive within 5 s",
+        )),
+        Err(ReadError::Grammar) => refusal(&Refusal::new(
+            400,
+            codes::BAD_REQUEST,
+            "the request breaks the http grammar",
+        )),
+    };
+    let _ = stream.set_write_timeout(Some(WRITE_DEADLINE));
+    if http::write_response(&mut stream, status, &body).is_err() {
+        tracing::debug!(socket = socket.name(), "client went away before the answer");
+    }
+}
+
+fn error_body(refusal: &Refusal) -> Vec<u8> {
+    let body = ErrorBody {
+        error: ErrorDetail {
+            code: refusal.code.to_owned(),
+            message: refusal.message.to_owned(),
+        },
+        rev: refusal.current.map(|current| current.rev),
+        state: refusal.current.map(|current| current.state),
+    };
+    serde_json::to_vec(&body).unwrap_or_else(|_| {
+        br#"{"error":{"code":"internal","message":"the signer failed"}}"#.to_vec()
+    })
+}
+
+fn refusal(refusal: &Refusal) -> (u16, Vec<u8>) {
+    (refusal.status, error_body(refusal))
+}
+
+fn ok<T: Serialize>(value: &T) -> (u16, Vec<u8>) {
+    match serde_json::to_vec(value) {
+        Ok(body) => (200, body),
+        Err(_) => refusal(&Refusal::new(500, codes::INTERNAL, "the signer failed")),
+    }
+}
+
+fn not_found() -> (u16, Vec<u8>) {
+    refusal(&Refusal::new(
+        404,
+        codes::NOT_FOUND,
+        "no such route on this socket",
+    ))
+}
+
+fn bad_request() -> Refusal {
+    Refusal::new(
+        400,
+        codes::BAD_REQUEST,
+        "the body is not this route's json shape",
+    )
+}
+
+/// Parses a JSON body of the route's shape.
+fn json<T: DeserializeOwned>(request: &Request) -> Result<T, Refusal> {
+    serde_json::from_slice(&request.body).map_err(|_| bad_request())
+}
+
+/// Parses a public-key path segment.
+fn pk_segment(segment: &str) -> Option<DidNostr> {
+    (segment.len() == 64)
+        .then(|| DidNostr::from_hex(segment).ok())
+        .flatten()
+}
+
+fn answer<T: Serialize>(result: Result<T, Refusal>) -> (u16, Vec<u8>) {
+    match result {
+        Ok(value) => ok(&value),
+        Err(refused) => {
+            tracing::debug!(
+                code = refused.code,
+                status = refused.status,
+                "request refused"
+            );
+            refusal(&refused)
+        }
+    }
+}
+
+/// Routes one request. A method and path not listed for this socket is
+/// 404; a body on `GET` or `DELETE` is 400.
+fn route(socket: Socket, request: &Request, custody: &Custody) -> (u16, Vec<u8>) {
+    let method = request.method.as_str();
+    let segments: Vec<&str> = request
+        .target
+        .strip_prefix('/')
+        .unwrap_or_default()
+        .split('/')
+        .collect();
+    let bodyless = matches!(method, "GET" | "DELETE");
+    if bodyless && !request.body.is_empty() {
+        return refusal(&bad_request());
+    }
+    match socket {
+        Socket::App => match (method, segments.as_slice()) {
+            ("POST", ["v1", "nip98"]) => answer(json::<Nip98Request>(request).and_then(|body| {
+                custody
+                    .sign_nip98(&body)
+                    .map(|authorization| Nip98Response { authorization })
+            })),
+            _ => not_found(),
+        },
+        Socket::Admin => match (method, segments.as_slice()) {
+            ("POST", ["v1", "keys"]) => {
+                answer(json::<CreateKeyRequest>(request).and_then(|body| custody.create_key(&body)))
+            }
+            ("GET", ["v1", "keys"]) => ok(&custody.list_keys()),
+            ("POST", ["v1", "keys", pk, action]) => {
+                let change = match *action {
+                    "enable" => KeyChange::Enable,
+                    "disable" => KeyChange::Disable,
+                    "destroy" => KeyChange::Destroy,
+                    "window" => {
+                        let Some(pk) = pk_segment(pk) else {
+                            return not_found();
+                        };
+                        return answer(json::<OpenWindowRequest>(request).and_then(|body| {
+                            custody
+                                .open_window(&pk, body.lease, body.until)
+                                .map(|boot| BootResponse { boot })
+                        }));
+                    }
+                    _ => return not_found(),
+                };
+                let Some(pk) = pk_segment(pk) else {
+                    return not_found();
+                };
+                answer(
+                    json::<RevisionRequest>(request)
+                        .and_then(|body| custody.change_key(&pk, change, body.rev)),
+                )
+            }
+            ("DELETE", ["v1", "keys", pk, "window", lease]) => {
+                let (Some(pk), Ok(lease)) = (pk_segment(pk), lease.parse::<LeaseId>()) else {
+                    return not_found();
+                };
+                answer(
+                    custody
+                        .close_window(&pk, lease)
+                        .map(|boot| BootResponse { boot }),
+                )
+            }
+            ("POST", ["v1", "node", "sign"]) => {
+                answer(json::<NodeSignRequest>(request).and_then(|body| custody.sign_node(&body)))
+            }
+            ("POST", ["v1", "challenge"]) => answer(
+                json::<ChallengeRequest>(request)
+                    .and_then(|body| custody.answer_challenge(body.pk, &body.challenge)),
+            ),
+            ("POST", ["v1", "export"]) => {
+                answer(json::<ExportRequest>(request).and_then(|_| custody.export()))
+            }
+            _ => not_found(),
+        },
+    }
+}

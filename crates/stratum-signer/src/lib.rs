@@ -1,19 +1,60 @@
-//! Custody of a Stratum node's signing key.
+//! Custody of a Stratum node's keys: the signer process and its library.
 //!
-//! This crate owns the node's secp256k1 secret: it generates it, keeps it in
-//! one keystore file, signs with it only for named purposes, and exports it
-//! only as a post-quantum `age` archive. It is an in-process library with a
-//! deliberately small interface, so it can move behind a socket later; only
-//! the constructors take a path, never the signing calls. It has no HTTP,
-//! async runtime or database.
+//! This crate holds every node-held secp256k1 key, the node key and one
+//! application key per installation, and signs with them only for named
+//! purposes. Two shapes share it:
+//!
+//! - **The signer process** (the `stratum-signer` binary, built on
+//!   [`Custody`] and [`server`]): no network, two Unix sockets.
+//!   `signer-admin.sock` serves the controller: create, enable, disable and
+//!   destroy application keys, open and close signing windows, node
+//!   signatures, restore challenges and the encrypted export.
+//!   `signer-app.sock` serves the pod proxy: one route, sign a NIP-98
+//!   request as an application key within a window. Every route of one
+//!   socket is 404 on the other. The wire shapes are in [`wire`], the typed
+//!   clients the controller and the proxy call are in [`client`]. The keys
+//!   live in keystore version 2 ([`Custody`] describes it), moved there
+//!   from the `state` volume once by [`keymove`].
+//! - **The in-process library of Steps 1 to 3a** ([`NodeSigner`]): the node
+//!   key in one version 1 keystore file in the state directory. It stays
+//!   for the controller until it is wired to the sockets, and for reading
+//!   version 1 keystores during the move and a restore.
 //!
 //! **Platform:** Unix only. Descriptor-relative calls (`openat`, `linkat`,
-//! `fstat`), file modes and directory sync are used directly, through the
-//! safe `rustix` API; the target is Linux.
+//! `renameat`, `fstat`), file modes and directory sync are used directly,
+//! through the safe `rustix` API; the target is Linux.
 //!
-//! # Custody
+//! # Keystore version 2
 //!
-//! The key lives in [`KEYSTORE_FILE_NAME`] inside a caller-given state
+//! A directory (the `keys` volume) with a version marker, a recipients
+//! file, and one file per key named by its public key, mode `0600`. The
+//! node key's file is the version 1 format below; an application key's file
+//! is the version 1 lines followed by its state lines (installation, owner,
+//! generation, origin, key revision, enabled or disabled). Every write is a
+//! whole-file replacement (temporary file, sync, rename, directory sync),
+//! so a key and its state never disagree after a crash. At start leftover
+//! temporaries are removed and any file whose name is not the public key
+//! derived from its secret is listed as damaged and never used. Keys are
+//! plaintext at rest, as in version 1: the protection is the volume and the
+//! mode, and the export is `age` to post-quantum recipients only, read
+//! from the signer's own configuration ([`set_recipients`]), never from a
+//! caller.
+//!
+//! # Signing as an application
+//!
+//! [`Custody::sign_nip98`] builds the event itself: kind 27235, tags `u`,
+//! `method`, `payload` exactly when the request has a body (always for
+//! `PUT`, never for `GET`, `HEAD` or `DELETE`), and a random
+//! `["nonce", <32 hex>]`, with `created_at` from the signer's clock. It
+//! signs only for an enabled key with an open window for the named lease,
+//! for a URL that is the key's origin followed by a non-ACL path in its
+//! owner's pod. Key state changes carry a key revision and are refused at
+//! or below the key's own, so a delayed enable never undoes a later
+//! disable.
+//!
+//! # The version 1 keystore
+//!
+//! The node key of Steps 1 to 3a lives in [`KEYSTORE_FILE_NAME`] inside a caller-given state
 //! directory, as a two-line text file:
 //!
 //! ```text
@@ -138,14 +179,34 @@
 
 mod archive;
 mod backup;
+pub mod client;
+mod custody;
+mod export;
+mod http;
+mod keymove;
+mod keys;
 mod keystore;
+pub mod server;
 mod signer;
+pub mod wire;
 
 pub use archive::{ArchiveReader, ArchiveWriter};
 pub use backup::{
     import_encrypted, ExportError, ImportError, ParseIdentityError, ParseRecipientError,
     PqIdentity, PqRecipient, StagedKey, MAX_BACKUP_CIPHERTEXT_LEN, MAX_BACKUP_RECIPIENTS,
     PQ_IDENTITY_PREFIX, PQ_RECIPIENT_PREFIX,
+};
+pub use custody::{
+    Clock, Custody, KeyChange, ManualClock, Refusal, MAX_WINDOWS_PER_KEY, MAX_WINDOW_SECS,
+};
+pub use export::{
+    import_keystore, StagedKeystore, MAX_EXPORT_CIPHERTEXT_LEN, MAX_EXPORT_PLAINTEXT_LEN,
+};
+pub use http::{MAX_REQUEST_BYTES, READ_DEADLINE};
+pub use keymove::{keymove, legacy_key_material, KeymoveError, KeymoveOutcome, KeymoveReport};
+pub use keys::{
+    recipients, set_recipients, KeysError, KEYS_FORMAT_VERSION, KEYS_MARKER_FILE, MAX_APP_KEYS,
+    RECIPIENTS_FILE,
 };
 pub use keystore::{
     KeystoreError, KeystoreFormatError, KEYSTORE_FILE_NAME, KEYSTORE_FORMAT_VERSION, KEY_SUITE,

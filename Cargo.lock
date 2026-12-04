@@ -2174,14 +2174,22 @@ name = "stratum-signer"
 version = "0.1.0-alpha.3"
 dependencies = [
  "age",
+ "anyhow",
  "base64",
  "bech32",
+ "clap",
  "getrandom 0.3.4",
  "hex",
  "rustix",
+ "serde",
+ "serde_json",
  "stratum-node-core",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
  "zeroize",
 ]
 

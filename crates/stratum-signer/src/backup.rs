@@ -225,10 +225,19 @@ const MAX_HEADER_STANZAS: usize = MAX_BACKUP_RECIPIENTS + 1;
 /// first `\n--- ` counts the stanzas exactly. An input without that
 /// terminator is not an intact header and is refused here too.
 fn check_archive_bounds(ciphertext: &[u8]) -> Result<(), ImportError> {
-    if ciphertext.len() > MAX_BACKUP_CIPHERTEXT_LEN {
+    check_archive_bounds_within(ciphertext, MAX_BACKUP_CIPHERTEXT_LEN)
+}
+
+/// As [`check_archive_bounds`], with `max_len` in place of
+/// [`MAX_BACKUP_CIPHERTEXT_LEN`].
+pub(crate) fn check_archive_bounds_within(
+    ciphertext: &[u8],
+    max_len: usize,
+) -> Result<(), ImportError> {
+    if ciphertext.len() > max_len {
         return Err(ImportError::TooLarge {
             len: ciphertext.len(),
-            max: MAX_BACKUP_CIPHERTEXT_LEN,
+            max: max_len,
         });
     }
     let header_end = ciphertext
