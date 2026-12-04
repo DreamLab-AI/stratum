@@ -20,20 +20,28 @@
 //! # One gate
 //!
 //! The node serves exactly one gate, tracked by the boot identifier it
-//! sends. A request from another boot identifier is refused while the
-//! tracked gate is live: it has a request in progress, or was sent an
-//! answer less than [`ENFORCEMENT_FALLBACK`] ago (its lease may still be
-//! running). A refused request is still recorded as a report, so a backup
-//! or archive waiting for the tracked gate to drain fails as soon as
-//! another gate appears; it never becomes the tracked gate or the report a
-//! later pause starts from.
+//! sends, and the newest gate wins. A request from a boot identifier never
+//! seen before takes over at once: it becomes the tracked gate and is
+//! answered normally, so restarting the gate causes no outage. The
+//! identifier it replaced, and every earlier replaced identifier still
+//! remembered, is refused from then on, including a long poll of its that
+//! is parked at the moment of takeover: the takeover wakes it and it is
+//! refused, never answered. At most [`REPLACED_GATES_REMEMBERED`] replaced
+//! identifiers are remembered; one that falls out of that set and appears
+//! again is treated as new and takes over.
+//!
+//! Every request's report is recorded, refused or not, in the same step
+//! as the decision to admit or refuse it. A backup or archive waiting for
+//! the gate to drain therefore fails as soon as any other gate reports,
+//! including a takeover during the pause; a refused report is never the
+//! report a later pause starts from.
 //!
 //! # Enforcement
 //!
 //! A suspension (key, generation, suspension number) is `enforcing` until
-//! the tracked gate polls, in this epoch, holding a revision at or after the
-//! one that first listed it, or until [`ENFORCEMENT_FALLBACK`] has passed
-//! since the later of this start and the last answer sent. The revision
+//! a gate polls, in this epoch, holding a revision at or after the one that
+//! first listed it, or until [`ENFORCEMENT_FALLBACK`] has passed since the
+//! later of this start and the last answer sent to any gate. The revision
 //! that first listed a suspension made in this epoch is recorded when it is
 //! published; a suspension already in the store at start was listed by
 //! revision 1. Resume and removal forget the record, so a later suspension
@@ -41,11 +49,21 @@
 //! every suspension is `enforcing` until the gate polls in the new epoch or
 //! the fallback passes. Times come from the clock's monotonic reading.
 //!
+//! A replaced gate's lease may still be running for up to
+//! [`ENFORCEMENT_FALLBACK`] after the last answer sent to it. Until that
+//! much time has passed since the last answer sent to any replaced gate,
+//! polls do not raise what counts as acknowledged: the floor stays at what
+//! had been acknowledged when the first of those takeovers happened. The
+//! acknowledgements made meanwhile are kept and count once the window has
+//! passed. A suspension already acknowledged before a takeover stays
+//! `enforced`: the gate that acknowledged it held its revision, and every
+//! answer to the new gate is built later and so holds it too.
+//!
 //! The gate reports, on every request, its boot identifier, whether it is
 //! drained (writes paused and no write permit held) and whether it is
 //! tainted. A backup or archive waits on those reports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -69,8 +87,14 @@ pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
 /// answer's sending by more than 300 s; 10 s more allow for the two clocks
 /// running at different rates. A gate that never received the suspension
 /// then holds an expired lease and refuses every pod request. The same
-/// span decides how long the tracked gate stays live after its last answer.
+/// span is how long after the last answer sent to a replaced gate the
+/// current gate's polls do not mark a suspension enforced.
 pub const ENFORCEMENT_FALLBACK: Duration = Duration::from_secs(310);
+
+/// How many replaced boot identifiers are remembered and refused. The set
+/// is bounded so memory cannot grow; an identifier that falls out of it and
+/// appears again is treated as a new gate and takes over.
+pub const REPLACED_GATES_REMEMBERED: usize = 16;
 
 /// Whether the pod volume has enough free space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,9 +114,6 @@ pub(crate) struct ReportedState {
     pub(crate) applied: Option<u64>,
     pub(crate) drained: bool,
     pub(crate) tainted: bool,
-    /// Whether this request came from the tracked gate (or became it);
-    /// `false` for a second gate's refused request.
-    pub(crate) accepted: bool,
 }
 
 /// What the gate said on one directory request.
@@ -108,7 +129,8 @@ pub(crate) struct GateReport {
     pub(crate) applied: Option<u64>,
     pub(crate) drained: bool,
     pub(crate) tainted: bool,
-    /// Whether the request was accepted; see [`ReportedState::accepted`].
+    /// Whether the request came from the tracked gate or took over;
+    /// `false` for a replaced gate's refused request.
     pub(crate) accepted: bool,
 }
 
@@ -140,7 +162,8 @@ pub(crate) enum DrainError {
     /// No report of a drained, untainted gate arrived in time.
     #[error("the gate did not report itself drained in time")]
     NotDrained,
-    /// A gate with another boot identifier answered after the pause.
+    /// A gate with another boot identifier reported after the pause, or
+    /// took over from the paused gate.
     #[error("the gate's boot identifier changed during the pause")]
     GateChanged,
     /// The paused gate reported itself tainted.
@@ -166,6 +189,8 @@ pub(crate) struct Directory {
     /// The last accepted report: where a pause's wait starts from.
     last_accepted: Mutex<Option<GateReport>>,
     gates: Mutex<Gates>,
+    /// Counts takeovers; a change wakes the replaced gate's parked poll.
+    takeovers: watch::Sender<u64>,
 }
 
 /// The gate the node serves and what it has acknowledged.
@@ -176,19 +201,66 @@ struct Gates {
     /// When the last answer was sent, to any gate.
     last_answer: Option<Duration>,
     tracked: Option<TrackedGate>,
-    /// The highest revision the tracked gate has reported holding in this
-    /// epoch.
+    /// Replaced boot identifiers, oldest first, at most
+    /// [`REPLACED_GATES_REMEMBERED`].
+    replaced: VecDeque<String>,
+    /// The latest answer sent to any gate since replaced.
+    replaced_answer: Option<Duration>,
+    /// The highest revision any gate has reported holding in this epoch.
     acknowledged: Option<u64>,
+    /// What counted as acknowledged when the open replaced-gate window
+    /// began; what counts while that window is open.
+    floor: Option<u64>,
     /// The revision that first listed each suspension made in this epoch.
     listed: HashMap<DidNostr, Listing>,
+}
+
+impl Gates {
+    /// Whether a replaced gate's lease may still be running at `now`.
+    fn window_open(&self, now: Duration) -> bool {
+        self.replaced_answer
+            .is_some_and(|at| now.saturating_sub(at) < ENFORCEMENT_FALLBACK)
+    }
+
+    /// The highest revision that counts as acknowledged at `now`.
+    fn effective_acknowledged(&self, now: Duration) -> Option<u64> {
+        if self.window_open(now) {
+            self.floor
+        } else {
+            self.acknowledged
+        }
+    }
+
+    /// Makes `gate` the tracked gate at `now`, remembering the one it
+    /// replaces.
+    fn take_over(&mut self, gate: &str, now: Duration) {
+        if let Some(old) = self.tracked.take() {
+            if !self.window_open(now) {
+                self.floor = self.acknowledged;
+            }
+            if let Some(at) = old.last_answer {
+                self.replaced_answer = Some(self.replaced_answer.map_or(at, |seen| seen.max(at)));
+            }
+            if self.replaced.len() == REPLACED_GATES_REMEMBERED {
+                self.replaced.pop_front();
+            }
+            self.replaced.push_back(old.id);
+        }
+        self.tracked = Some(TrackedGate {
+            id: gate.to_owned(),
+            last_answer: None,
+        });
+    }
+
+    fn is_tracked(&self, gate: &str) -> bool {
+        self.tracked.as_ref().is_some_and(|t| t.id == gate)
+    }
 }
 
 /// The tracked gate.
 #[derive(Debug)]
 struct TrackedGate {
     id: String,
-    /// Requests from it in progress.
-    in_progress: u32,
     /// When it was last sent an answer.
     last_answer: Option<Duration>,
 }
@@ -210,34 +282,51 @@ pub(crate) struct SuspensionId {
     pub(crate) suspension: u64,
 }
 
-/// A request from a second gate while the tracked one is live.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("another gate is connected to this node")]
-pub(crate) struct SecondGate;
+/// Whether a directory request was admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// From the tracked gate, or a takeover.
+    Accepted,
+    /// From a replaced gate.
+    Refused,
+}
 
-/// A request from the tracked gate, counted as in progress until dropped.
+/// A request from a gate that a newer gate has replaced.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("a newer gate has taken over from this one")]
+pub(crate) struct Replaced;
+
+/// An admitted request from the tracked gate.
 #[derive(Debug)]
 pub(crate) struct GateVisit<'a> {
     directory: &'a Directory,
     gate: String,
+    takeovers: watch::Receiver<u64>,
 }
 
 impl GateVisit<'_> {
-    /// Records that an answer is being sent to this gate now.
-    pub(crate) fn answered(&self, now: Duration) {
+    /// Records that an answer is being sent to this gate at `now`, the last
+    /// step before its bytes go out.
+    ///
+    /// # Errors
+    ///
+    /// [`Replaced`] when another gate has taken over since the request was
+    /// admitted; nothing is recorded then and no answer may be sent.
+    pub(crate) fn answered(&self, now: Duration) -> Result<(), Replaced> {
         let mut gates = self.directory.gates();
+        let Some(tracked) = gates.tracked.as_mut().filter(|t| t.id == self.gate) else {
+            return Err(Replaced);
+        };
+        tracked.last_answer = Some(now);
         gates.last_answer = Some(now);
-        if let Some(tracked) = gates.tracked.as_mut().filter(|t| t.id == self.gate) {
-            tracked.last_answer = Some(now);
-        }
+        Ok(())
     }
-}
 
-impl Drop for GateVisit<'_> {
-    fn drop(&mut self) {
-        let mut gates = self.directory.gates();
-        if let Some(tracked) = gates.tracked.as_mut().filter(|t| t.id == self.gate) {
-            tracked.in_progress = tracked.in_progress.saturating_sub(1);
+    /// Resolves when another gate takes over after this request was
+    /// admitted; a parked poll waits on it so the takeover wakes it.
+    pub(crate) async fn replaced(&mut self) {
+        if self.takeovers.changed().await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -309,9 +398,13 @@ impl Directory {
                 started: now,
                 last_answer: None,
                 tracked: None,
+                replaced: VecDeque::new(),
+                replaced_answer: None,
                 acknowledged: None,
+                floor: None,
                 listed: HashMap::new(),
             }),
+            takeovers: watch::Sender::new(0),
         })
     }
 
@@ -329,44 +422,51 @@ impl Directory {
         }
     }
 
-    /// Admits a request from boot identifier `gate` at monotonic time
-    /// `now`, or refuses it as a second gate. An admitted request is in
-    /// progress until the returned visit is dropped; `applied` (the
-    /// revision it holds in this epoch, if any) counts as acknowledged.
+    /// Admits or refuses one directory request at monotonic time `now`
+    /// and records its report in the same step.
+    ///
+    /// The tracked gate is admitted. A boot identifier never seen before
+    /// takes over: the tracked gate, if any, is remembered as replaced and
+    /// its parked polls are woken. A remembered replaced identifier is
+    /// refused. An admitted request's `applied` (the revision it holds in
+    /// this epoch, if any) is recorded as acknowledged; see the module
+    /// documentation for when that counts.
+    ///
+    /// # Errors
+    ///
+    /// [`Replaced`] for a replaced identifier; its report is still recorded,
+    /// marked not accepted.
     pub(crate) fn visit(
         &self,
-        gate: &str,
-        applied: Option<u64>,
+        report: ReportedState,
         now: Duration,
-    ) -> Result<GateVisit<'_>, SecondGate> {
+    ) -> Result<GateVisit<'_>, Replaced> {
         let mut gates = self.gates();
-        let live = gates.tracked.as_ref().is_some_and(|tracked| {
-            tracked.id != gate
-                && (tracked.in_progress > 0
-                    || tracked
-                        .last_answer
-                        .is_some_and(|at| now.saturating_sub(at) < ENFORCEMENT_FALLBACK))
-        });
-        if live {
-            return Err(SecondGate);
+        let gate = report.gate.clone();
+        if gates.replaced.contains(&gate) {
+            self.record_report(report, Admission::Refused);
+            return Err(Replaced);
         }
-        match gates.tracked.as_mut() {
-            Some(tracked) if tracked.id == gate => tracked.in_progress += 1,
-            _ => {
-                gates.tracked = Some(TrackedGate {
-                    id: gate.to_owned(),
-                    in_progress: 1,
-                    last_answer: None,
-                });
-            }
+        if !gates.is_tracked(&gate) {
+            gates.take_over(&gate, now);
+            self.takeovers
+                .send_modify(|count| *count = count.wrapping_add(1));
         }
-        if let Some(rev) = applied {
+        if let Some(rev) = report.applied {
             gates.acknowledged = Some(gates.acknowledged.map_or(rev, |seen| seen.max(rev)));
         }
+        let takeovers = self.takeovers.subscribe();
+        self.record_report(report, Admission::Accepted);
         Ok(GateVisit {
             directory: self,
-            gate: gate.to_owned(),
+            gate,
+            takeovers,
         })
+    }
+
+    /// Whether `gate` is the tracked gate now.
+    fn is_current(&self, gate: &str) -> bool {
+        self.gates().is_tracked(gate)
     }
 
     /// The enforcement of suspension `id` at monotonic time `now`, for the
@@ -388,7 +488,9 @@ impl Directory {
     }
 
     fn decide(gates: &Gates, listed: u64, now: Duration) -> Enforcement {
-        let acknowledged = gates.acknowledged.is_some_and(|rev| rev >= listed);
+        let acknowledged = gates
+            .effective_acknowledged(now)
+            .is_some_and(|rev| rev >= listed);
         let since = gates
             .last_answer
             .map_or(gates.started, |at| at.max(gates.started));
@@ -455,8 +557,10 @@ impl Directory {
         self.reports.send_modify(|_| {});
     }
 
-    /// Records one gate report.
-    pub(crate) fn record_report(&self, report: ReportedState) {
+    /// Records one gate report with the decision on its request.
+    /// [`visit`](Self::visit) calls this under the gates lock, so reports
+    /// are numbered in the order admission was decided.
+    fn record_report(&self, report: ReportedState, admission: Admission) {
         let seq = {
             let mut seq = self
                 .report_seq
@@ -471,7 +575,7 @@ impl Directory {
             applied: report.applied,
             drained: report.drained,
             tainted: report.tainted,
-            accepted: report.accepted,
+            accepted: admission == Admission::Accepted,
         };
         if report.accepted {
             *self
@@ -496,15 +600,16 @@ impl Directory {
             .clone()
     }
 
-    /// Checks, after a drain, that the latest report still comes from
-    /// `gate`, the gate that drained, applies `paused_rev` or later in this
-    /// epoch, and is drained and untainted (E2.23). A backup calls this
-    /// once its archive is built and before it publishes it.
+    /// Checks, after a drain, that `gate`, the gate that drained, is still
+    /// the tracked gate and that the latest report comes from it, applies
+    /// `paused_rev` or later in this epoch, and is drained and untainted
+    /// (E2.23). A backup or archive calls this once it has read the data
+    /// and before it publishes the result.
     pub(crate) fn still_drained(&self, gate: &str, paused_rev: u64) -> Result<(), DrainError> {
         let Some(latest) = self.last_report() else {
             return Err(DrainError::NoLongerDrained);
         };
-        if latest.gate != gate {
+        if latest.gate != gate || !latest.accepted || !self.is_current(gate) {
             return Err(DrainError::GateChanged);
         }
         if latest.tainted {
@@ -524,8 +629,10 @@ impl Directory {
     /// report having applied `paused_rev`. Only reports that apply
     /// `paused_rev` or later in this epoch count as being about the pause.
     /// The wait fails as soon as a gate with another boot identifier
-    /// reports, or the paused gate reports itself tainted, and after
-    /// `timeout` otherwise.
+    /// reports (a takeover included), or the paused gate reports itself
+    /// tainted, and after `timeout` otherwise. Only an accepted report from
+    /// the gate that is tracked when it is examined can complete the wait,
+    /// so a replaced gate's report never does.
     pub(crate) async fn wait_drained(
         &self,
         paused_rev: u64,
@@ -560,6 +667,9 @@ impl Directory {
                         return Err(DrainError::Tainted);
                     }
                     if report.drained {
+                        if !report.accepted || !self.is_current(&report.gate) {
+                            return Err(DrainError::GateChanged);
+                        }
                         return Ok(report.gate);
                     }
                 }
@@ -584,7 +694,8 @@ mod tests {
     use stratum_node_core::Enforcement;
 
     use super::{
-        Directory, DrainError, ReportedState, SecondGate, SuspensionId, ENFORCEMENT_FALLBACK,
+        Directory, DrainError, GateVisit, Replaced, ReportedState, SuspensionId,
+        ENFORCEMENT_FALLBACK, REPLACED_GATES_REMEMBERED,
     };
 
     /// A drained, untainted report from `gate` having applied `applied`.
@@ -594,8 +705,31 @@ mod tests {
             applied,
             drained: true,
             tainted: false,
-            accepted: true,
         }
+    }
+
+    /// A poll from `gate` holding `applied`, neither drained nor tainted.
+    fn poll<'d>(
+        directory: &'d Directory,
+        gate: &str,
+        applied: Option<u64>,
+        now: Duration,
+    ) -> Result<GateVisit<'d>, Replaced> {
+        directory.visit(
+            ReportedState {
+                drained: false,
+                ..report(gate, applied)
+            },
+            now,
+        )
+    }
+
+    /// A poll from `gate` that is admitted and answered at `now`.
+    fn answered_poll(directory: &Directory, gate: &str, applied: Option<u64>, now: Duration) {
+        poll(directory, gate, applied, now)
+            .expect("admitted")
+            .answered(now)
+            .expect("still the tracked gate");
     }
 
     fn directory() -> Directory {
@@ -604,6 +738,10 @@ mod tests {
 
     fn at(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    fn gate(byte: u8) -> String {
+        format!("{byte:02x}").repeat(16)
     }
 
     fn suspension(byte: u8, suspension: u64) -> SuspensionId {
@@ -616,40 +754,278 @@ mod tests {
         }
     }
 
-    /// E3a.2: a second boot identifier is refused while the tracked gate
-    /// has a request in progress or was answered less than 310 s ago, and
-    /// accepted after that.
+    /// E3a.2: a boot identifier never seen before takes over at once,
+    /// however recently the tracked gate was answered or whether it has a
+    /// request in progress; every replaced identifier is refused from then
+    /// on, including an answer being built for it at the takeover.
     #[test]
-    fn e3a_2_a_second_gate_is_refused_while_the_first_is_live() {
+    fn e3a_2_a_new_gate_takes_over_at_once_and_the_replaced_one_is_refused() {
         let directory = directory();
-        let (a, b) = ("a".repeat(32), "b".repeat(32));
-        let visit = directory.visit(&a, None, at(1_000)).expect("first gate");
+        let (a, b, c) = (gate(0xa1), gate(0xb2), gate(0xc3));
+        answered_poll(&directory, &a, None, at(1_000));
+        let in_flight = poll(&directory, &a, None, at(1_001)).expect("A again");
+        let b_visit = poll(&directory, &b, None, at(1_001)).expect("B takes over at once");
         assert_eq!(
-            directory.visit(&b, None, at(1_000)).err(),
-            Some(SecondGate),
-            "A in progress"
+            in_flight.answered(at(1_001)),
+            Err(Replaced),
+            "A's answer being built at the takeover is not sent"
         );
-        visit.answered(at(1_001));
-        drop(visit);
+        b_visit.answered(at(1_001)).expect("B is answered");
         assert_eq!(
-            directory.visit(&b, None, at(1_310)).err(),
-            Some(SecondGate),
-            "A answered 309 s ago"
+            poll(&directory, &a, None, at(1_002)).err(),
+            Some(Replaced),
+            "A is refused"
         );
-        drop(directory.visit(&a, None, at(1_310)).expect("A itself"));
-        let b_visit = directory
-            .visit(&b, None, at(1_001 + 310))
-            .expect("A's lease is over");
         assert_eq!(
-            directory.visit(&a, None, at(1_311)).err(),
-            Some(SecondGate),
-            "B is tracked now"
+            poll(&directory, &a, None, at(100_000)).err(),
+            Some(Replaced),
+            "A stays refused long after its lease"
         );
-        drop(b_visit);
+        answered_poll(&directory, &b, None, at(1_003));
+        answered_poll(&directory, &c, None, at(1_004));
+        for (name, old) in [("A", &a), ("B", &b)] {
+            assert_eq!(
+                poll(&directory, old, None, at(1_005)).err(),
+                Some(Replaced),
+                "{name} is refused after C took over"
+            );
+        }
+        let last = directory.last_report().expect("a report");
+        assert!(
+            !last.accepted && last.gate == b,
+            "a refused request is recorded, not accepted: {last:?}"
+        );
+        assert_eq!(
+            directory.last_accepted_report().map(|r| r.gate),
+            Some(c),
+            "a refused report is never where a pause starts from"
+        );
+    }
+
+    /// E3a.2: a long poll parked when its gate is replaced is woken by the
+    /// takeover, at once, and refused.
+    #[tokio::test]
+    async fn e3a_2_a_parked_poll_of_the_replaced_gate_is_woken_and_refused() {
+        let directory = directory();
+        let (a, b) = (gate(0xa1), gate(0xb2));
+        let mut parked = poll(&directory, &a, None, at(1_000)).expect("A");
+        let mut unchanged = directory.subscribe();
+        unchanged.borrow_and_update();
+        let woken = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = parked.replaced() => true,
+                _ = unchanged.changed() => false,
+            }
+        });
+        let takeover = async {
+            tokio::task::yield_now().await;
+            drop(poll(&directory, &b, None, at(1_001)).expect("B takes over"));
+        };
+        let (woken, ()) = tokio::join!(woken, takeover);
+        assert_eq!(woken, Ok(true), "woken by the takeover, not a change");
+        assert_eq!(parked.answered(at(1_001)), Err(Replaced), "and refused");
+    }
+
+    /// E3a.2: the gate restarts just before a suspension. The new gate's
+    /// acknowledgement does not mark it enforced until 310 s after the old
+    /// gate's last answer, then does with no further poll, well before the
+    /// fallback (310 s after the new gate's own later answer).
+    #[test]
+    fn e3a_2_a_restart_just_before_a_suspension() {
+        let directory = directory();
+        let (a, b) = (gate(0xa1), gate(0xb2));
+        answered_poll(&directory, &a, Some(1), at(1_000));
+        answered_poll(&directory, &b, None, at(1_100));
+        let first = suspension(0x11, 1);
+        let rev = directory.reserve().publish_suspension(first);
+        answered_poll(&directory, &b, Some(rev), at(1_101));
+        for (secs, want) in [
+            (1_101, Enforcement::Enforcing),
+            (1_309, Enforcement::Enforcing),
+            (1_310, Enforcement::Enforced),
+        ] {
+            assert_eq!(directory.enforcement(first, at(secs)), want, "at {secs}");
+        }
+        assert!(
+            at(1_101) + ENFORCEMENT_FALLBACK > at(1_310),
+            "the fallback alone would come later"
+        );
+    }
+
+    /// E3a.2: the gate restarts just after a suspension the old gate
+    /// acknowledged: it stays enforced. A suspension made after the
+    /// takeover waits for the old gate's window to pass.
+    #[test]
+    fn e3a_2_a_restart_just_after_a_suspension() {
+        let directory = directory();
+        let (a, b) = (gate(0xa1), gate(0xb2));
+        answered_poll(&directory, &a, None, at(1_000));
+        let first = suspension(0x11, 1);
+        let rev = directory.reserve().publish_suspension(first);
+        answered_poll(&directory, &a, Some(rev), at(1_000));
+        assert_eq!(
+            directory.enforcement(first, at(1_000)),
+            Enforcement::Enforced,
+            "acknowledged by A"
+        );
+        answered_poll(&directory, &b, None, at(1_001));
+        assert_eq!(
+            directory.enforcement(first, at(1_001)),
+            Enforcement::Enforced,
+            "still enforced straight after B takes over"
+        );
+        let second = suspension(0x22, 1);
+        let rev2 = directory.reserve().publish_suspension(second);
+        answered_poll(&directory, &b, Some(rev2), at(1_002));
+        assert_eq!(
+            directory.enforcement(second, at(1_309)),
+            Enforcement::Enforcing,
+            "309 s after A's last answer"
+        );
+        assert_eq!(
+            directory.enforcement(second, at(1_310)),
+            Enforcement::Enforced,
+            "310 s after A's last answer"
+        );
+        let third = suspension(0x33, 1);
+        let rev3 = directory.reserve().publish_suspension(third);
+        answered_poll(&directory, &b, Some(rev3), at(1_311));
+        assert_eq!(
+            directory.enforcement(third, at(1_311)),
+            Enforcement::Enforced,
+            "after the window, polls mark enforcement as before"
+        );
+    }
+
+    /// E3a.2: with two takeovers in one window the window runs from the
+    /// latest answer sent to any replaced gate, and the floor stays at
+    /// what was acknowledged before the first takeover.
+    #[test]
+    fn e3a_2_two_takeovers_in_one_window() {
+        let directory = directory();
+        let (a, b, c) = (gate(0xa1), gate(0xb2), gate(0xc3));
+        answered_poll(&directory, &a, Some(1), at(1_000));
+        let first = suspension(0x11, 1);
+        let rev = directory.reserve().publish_suspension(first);
+        answered_poll(&directory, &b, None, at(1_001));
+        answered_poll(&directory, &b, Some(rev), at(1_001));
+        answered_poll(&directory, &c, Some(rev), at(1_002));
+        assert_eq!(
+            directory.enforcement(first, at(1_310)),
+            Enforcement::Enforcing,
+            "B, replaced and answered at 1 001, may still hold a lease"
+        );
+        assert_eq!(
+            directory.enforcement(first, at(1_311)),
+            Enforcement::Enforced,
+            "310 s after B's last answer"
+        );
+    }
+
+    /// E3a.2: at most 16 replaced identifiers are remembered; the oldest
+    /// one, once forgotten, is treated as new and takes over.
+    #[test]
+    fn e3a_2_the_replaced_set_is_bounded() {
+        let directory = directory();
+        let count = u8::try_from(REPLACED_GATES_REMEMBERED).expect("small");
+        // Gates 0 to 17 in turn: 17 replaced, of which 16 are remembered.
+        for byte in 0..=count + 1 {
+            answered_poll(&directory, &gate(byte), None, at(1_000));
+        }
+        assert_eq!(
+            directory.gates().replaced.len(),
+            REPLACED_GATES_REMEMBERED,
+            "bounded"
+        );
+        for byte in 1..=count {
+            assert_eq!(
+                poll(&directory, &gate(byte), None, at(1_001)).err(),
+                Some(Replaced),
+                "gate {byte} is remembered"
+            );
+        }
+        answered_poll(&directory, &gate(0), None, at(1_002));
+        assert!(
+            directory.is_current(&gate(0)),
+            "the forgotten identifier took over as new"
+        );
+        assert_eq!(
+            poll(&directory, &gate(count + 1), None, at(1_003)).err(),
+            Some(Replaced),
+            "and the one it replaced is refused"
+        );
+    }
+
+    /// K01 and E3a.2: a takeover during a pause fails the wait at once; a
+    /// replaced gate's drained report about the pause never completes it;
+    /// a takeover after the drain fails the check before publishing.
+    #[tokio::test]
+    async fn e3a_2_a_takeover_during_a_pause_fails_the_drain() {
+        let (a, b) = (gate(0xa1), gate(0xb2));
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let wait = Duration::from_secs(5);
+
+        // B takes over while the pause waits for A.
+        let directory = directory();
+        drop(poll(&directory, &a, None, at(1_000)).expect("A"));
+        let before = directory.last_accepted_report();
+        let paused = directory.pause();
+        let waiting = directory.wait_drained(paused, before, wait, shutdown.clone());
+        let takeover = async {
+            tokio::task::yield_now().await;
+            drop(directory.visit(report(&b, None), at(1_001)).expect("B"));
+        };
+        let (waited, ()) = tokio::join!(waiting, takeover);
+        assert_eq!(waited, Err(DrainError::GateChanged), "takeover in a pause");
+
+        // A, replaced before the pause, reports drained under it.
+        let directory = super::tests::directory();
+        drop(poll(&directory, &a, None, at(1_000)).expect("A"));
+        drop(poll(&directory, &b, None, at(1_001)).expect("B"));
+        let before = directory.last_accepted_report();
+        let paused = directory.pause();
+        let waiting = directory.wait_drained(paused, before, wait, shutdown.clone());
+        let stale = async {
+            tokio::task::yield_now().await;
+            assert_eq!(
+                directory.visit(report(&a, Some(paused)), at(1_002)).err(),
+                Some(Replaced),
+                "A is refused"
+            );
+        };
+        let (waited, ()) = tokio::join!(waiting, stale);
+        assert_eq!(
+            waited,
+            Err(DrainError::GateChanged),
+            "a replaced gate's report does not drain the pause"
+        );
+
+        // A drains, then B takes over before the archive is published.
+        let directory = super::tests::directory();
+        drop(poll(&directory, &a, None, at(1_000)).expect("A"));
+        let before = directory.last_accepted_report();
+        let paused = directory.pause();
+        let waiting = directory.wait_drained(paused, before, wait, shutdown.clone());
+        let drains = async {
+            tokio::task::yield_now().await;
+            drop(
+                directory
+                    .visit(report(&a, Some(paused)), at(1_001))
+                    .expect("A"),
+            );
+        };
+        let (waited, ()) = tokio::join!(waiting, drains);
+        assert_eq!(waited, Ok(a.clone()), "A drained");
+        assert_eq!(directory.still_drained(&a, paused), Ok(()), "still drained");
         drop(
             directory
-                .visit(&a, None, at(1_311))
-                .expect("B was never answered, so holds no lease"),
+                .visit(report(&b, Some(paused)), at(1_002))
+                .expect("B"),
+        );
+        assert_eq!(
+            directory.still_drained(&a, paused),
+            Err(DrainError::GateChanged),
+            "B took over after the drain"
         );
     }
 
@@ -673,17 +1049,15 @@ mod tests {
             assert_eq!(published, next, "published what was reserved");
             published
         };
-        let visit = directory
-            .visit(&gate, Some(rev - 1), at(1_001))
-            .expect("gate");
-        visit.answered(at(1_001));
+        let visit = poll(&directory, &gate, Some(rev - 1), at(1_001)).expect("gate");
+        visit.answered(at(1_001)).expect("tracked");
         drop(visit);
         assert_eq!(
             directory.enforcement(first, at(1_002)),
             Enforcement::Enforcing,
             "older revision"
         );
-        drop(directory.visit(&gate, Some(rev), at(1_003)).expect("gate"));
+        drop(poll(&directory, &gate, Some(rev), at(1_003)).expect("gate"));
         assert_eq!(
             directory.enforcement(first, at(1_003)),
             Enforcement::Enforced,
@@ -693,11 +1067,7 @@ mod tests {
         // Resume, then a poll at the resume's revision: a later suspension
         // starts again at enforcing.
         let resumed = directory.reserve().publish_ended(first.did);
-        drop(
-            directory
-                .visit(&gate, Some(resumed), at(1_004))
-                .expect("gate"),
-        );
+        drop(poll(&directory, &gate, Some(resumed), at(1_004)).expect("gate"));
         let second = suspension(0x11, 2);
         let rev2 = directory.reserve().publish_suspension(second);
         assert_eq!(
@@ -705,7 +1075,7 @@ mod tests {
             Enforcement::Enforcing,
             "second suspension"
         );
-        drop(directory.visit(&gate, Some(rev2), at(1_006)).expect("gate"));
+        drop(poll(&directory, &gate, Some(rev2), at(1_006)).expect("gate"));
         assert_eq!(
             directory.enforcement(second, at(1_006)),
             Enforcement::Enforced,
@@ -716,8 +1086,8 @@ mod tests {
         let other = Directory::new(at(1_000)).expect("directory");
         let third = suspension(0x22, 1);
         other.reserve().publish_suspension(third);
-        let visit = other.visit(&gate, None, at(1_100)).expect("gate");
-        visit.answered(at(1_100));
+        let visit = poll(&other, &gate, None, at(1_100)).expect("gate");
+        visit.answered(at(1_100)).expect("tracked");
         drop(visit);
         let edge = at(1_100) + ENFORCEMENT_FALLBACK;
         assert_eq!(
@@ -759,21 +1129,13 @@ mod tests {
             "310 s after start"
         );
         let polled = Directory::new(at(1_000)).expect("directory");
-        drop(
-            polled
-                .visit(&"a".repeat(32), None, at(1_001))
-                .expect("first poll, no epoch"),
-        );
+        drop(poll(&polled, &"a".repeat(32), None, at(1_001)).expect("first poll, no epoch"));
         assert_eq!(
             polled.enforcement(old, at(1_001)),
             Enforcement::Enforcing,
             "a poll naming no epoch is not an acknowledgement"
         );
-        drop(
-            polled
-                .visit(&"a".repeat(32), Some(1), at(1_002))
-                .expect("poll in this epoch"),
-        );
+        drop(poll(&polled, &"a".repeat(32), Some(1), at(1_002)).expect("poll in this epoch"));
         assert_eq!(
             polled.enforcement(old, at(1_002)),
             Enforcement::Enforced,
@@ -821,8 +1183,12 @@ mod tests {
             (report(&a, None), Err(DrainError::NoLongerDrained)),
             (report(&a, Some(4)), Err(DrainError::NoLongerDrained)),
         ];
+        // Each case on its own directory, after A has drained: a report
+        // from B is a takeover.
         for (latest, want) in cases {
-            directory.record_report(latest.clone());
+            let directory = super::tests::directory();
+            drop(directory.visit(report(&a, Some(5)), at(1_000)));
+            drop(directory.visit(latest.clone(), at(1_001)));
             assert_eq!(directory.still_drained(&a, 5), want, "{latest:?}");
         }
     }

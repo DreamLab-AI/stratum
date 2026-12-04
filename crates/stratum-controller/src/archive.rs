@@ -14,11 +14,12 @@
 //! archive's reference is the manifest event's ID, which the store records
 //! against the member's generation and suspension number.
 //!
-//! The manifest is signed with the node key's backup-manifest signature,
-//! the only signing purpose the signer offers for a document of this kind.
-//! Its `format` is [`ARCHIVE_FORMAT_NAME`] and its fields differ from a
-//! backup manifest's, which refuses unknown fields, so neither can be taken
-//! for the other.
+//! The manifest is signed with the signer's archive-manifest purpose
+//! (`stratum/archive-manifest/v1`), which never verifies as a backup
+//! manifest nor a backup manifest as it, so restore refuses an archive and
+//! `verify-archive` refuses a backup. Its `format` is
+//! [`ARCHIVE_FORMAT_NAME`] and its fields also differ from a backup
+//! manifest's.
 
 use std::fs;
 use std::io::{self, Read};
@@ -29,7 +30,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stratum_node_core::{DidNostr, EventId, Sha256Digest, SignedEvent, UnixTime};
-use stratum_signer::{verify_backup_manifest, NodeSigner, PqRecipient, VerifyEventError};
+use stratum_signer::{verify_archive_manifest, NodeSigner, PqRecipient, VerifyEventError};
 
 use crate::backup::ManifestFile;
 use crate::boot::BACKUP_STAGING_PREFIX;
@@ -183,7 +184,7 @@ pub(crate) fn create(
         .map_err(|err| io_step("manifest encoding")(io::Error::other(err)))?;
     let event = job
         .signer
-        .sign_backup_manifest(&json, now)
+        .sign_archive_manifest(&json, now)
         .map_err(ArchiveError::Sign)?;
     fsutil::write_new(&staging.join(ARCHIVE_MANIFEST), event.to_json().as_bytes())
         .map_err(io_step("manifest write"))?;
@@ -270,7 +271,7 @@ pub struct VerifyArchiveReport {
 /// Verifies an archive directory (E3a.16) without unpacking it to disk.
 ///
 /// Checks, in order: the directory holds exactly [`ARCHIVE_FILES`] as
-/// regular files (links refused); the manifest is a backup-manifest
+/// regular files (links refused); the manifest is an archive-manifest
 /// signature by `expected_node` whose content is an [`ArchiveManifest`] of
 /// [`ARCHIVE_FORMAT_VERSION`] naming that node and [`ARCHIVE_POD_FILE`],
 /// and, given `expected_member`, that member; then, reading the encrypted
@@ -416,7 +417,7 @@ fn parse_manifest(
     expected: &DidNostr,
 ) -> Result<(ArchiveManifest, SignedEvent), VerifyArchiveError> {
     let event = SignedEvent::from_json(bytes).map_err(|_| VerifyArchiveError::ManifestSignature)?;
-    let content = verify_backup_manifest(&event, expected).map_err(|err| match err {
+    let content = verify_archive_manifest(&event, expected).map_err(|err| match err {
         VerifyEventError::WrongSigner { expected, found } => {
             VerifyArchiveError::ManifestSigner { expected, found }
         }

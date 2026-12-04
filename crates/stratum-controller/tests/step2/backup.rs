@@ -48,11 +48,11 @@ fn backup_dirs(volume: &Volume) -> Vec<String> {
     listing(&volume.backups)
 }
 
-fn pod_writes(node: &Node) -> String {
+fn pod_writes(node: &Node, gate: &str) -> String {
     poll(
         &node.gate,
         &Poll {
-            gate: &crate::common::gate_id(0xa1),
+            gate,
             applied: None,
             drained: false,
             tainted: false,
@@ -142,7 +142,11 @@ fn e2_22_backup_with_pods() {
         gate.seen.lock().expect("log").iter().any(|w| w == "paused"),
         "the gate saw the pause"
     );
-    assert_eq!(pod_writes(&node), "open", "writes resumed");
+    assert_eq!(
+        pod_writes(&node, &crate::common::gate_id(0xa1)),
+        "open",
+        "writes resumed"
+    );
     wait_for_state(&node, &tenant_b().public(), "provisioned");
     assert!(
         pod.provision_calls().len() > calls_before,
@@ -279,10 +283,13 @@ fn e2_23_backup_fails_unless_the_same_gate_drains_cleanly() {
     provisioned(&node, &tenant_a());
     let cases = [
         ("never drained", Some(GateMode::NeverDrains)),
-        ("boot identifier changed", Some(GateMode::Restarts)),
         ("tainted", Some(GateMode::Tainted)),
+        // After this case gate A's boot identifier is replaced for good
+        // (E3a.2), so it runs after every case that starts gate A.
+        ("boot identifier changed", Some(GateMode::Restarts)),
         ("no gate at all", None),
     ];
+    let mut current = crate::common::gate_id(0xa1);
     for (name, mode) in cases {
         let gate = mode.map(|mode| {
             let gate = GateSim::start(node.gate.clone(), mode);
@@ -295,7 +302,15 @@ fn e2_23_backup_fails_unless_the_same_gate_drains_cleanly() {
         assert_eq!(refused.code(), "gate_unavailable", "{name}");
         assert!(backup_dirs(&volume).is_empty(), "{name}: nothing written");
         assert_eq!(node.audit_len(), audit, "{name}: nothing recorded");
-        assert_eq!(pod_writes(&node), "open", "{name}: writes resumed");
+        // Once the restarted gate has taken over, gate A is refused.
+        if matches!(mode, Some(GateMode::Restarts)) {
+            current = crate::common::gate_id(0xb2);
+        }
+        assert_eq!(
+            pod_writes(&node, &current),
+            "open",
+            "{name}: writes resumed"
+        );
         drop(gate);
     }
 }
@@ -358,8 +373,8 @@ type LateReportFor = fn(&str, &str, u64) -> LateReport;
 
 /// K01: the gate is checked again after the pod archive is built and
 /// before the backup is published. Gate A drains; then, while the backup
-/// is being written, A restarts tainted, or reports itself tainted, or no
-/// longer drained. Each is 503 `gate_unavailable`, leaves no backup or
+/// is being written, A reports itself tainted, or no longer drained, or a
+/// restarted gate takes over from A. Each is 503 `gate_unavailable`, leaves no backup or
 /// staging directory, records nothing and resumes writes.
 #[test]
 fn k01_gate_change_after_the_drain_fails_the_backup() {
@@ -388,15 +403,10 @@ fn k01_gate_change_after_the_drain_fails_the_backup() {
                                 wait: 0,
                             },
                         );
-                        // A report from another boot identifier is refused
-                        // while gate A is live (E3a.2), but still fails the
-                        // backup; A's own reports are answered.
-                        let expected = if report.gate == crate::common::gate_id(0xa1) {
-                            200
-                        } else {
-                            409
-                        };
-                        assert_eq!(sent.status, expected, "late report: {}", sent.text());
+                        // A report from another boot identifier takes over
+                        // at once (E3a.2) and fails the backup; A's own
+                        // reports are answered too.
+                        assert_eq!(sent.status, 200, "late report: {}", sent.text());
                     }
                 })
         })
@@ -411,12 +421,6 @@ fn k01_gate_change_after_the_drain_fails_the_backup() {
 
     let gate_a = crate::common::gate_id(0xa1);
     let cases: [(&str, LateReportFor); 3] = [
-        ("restarted tainted", |_, _, _| LateReport {
-            gate: crate::common::gate_id(0xb2),
-            applied: None,
-            drained: false,
-            tainted: true,
-        }),
         ("same gate tainted", |gate, epoch, rev| LateReport {
             gate: gate.to_owned(),
             applied: Some((epoch.to_owned(), rev)),
@@ -430,6 +434,14 @@ fn k01_gate_change_after_the_drain_fails_the_backup() {
                 drained: false,
                 tainted: false,
             }
+        }),
+        // Last: the restarted gate takes over, and gate A is refused from
+        // then on (E3a.2).
+        ("restarted tainted", |_, _, _| LateReport {
+            gate: crate::common::gate_id(0xb2),
+            applied: None,
+            drained: false,
+            tainted: true,
         }),
     ];
     for (name, late_report) in cases {
@@ -488,7 +500,12 @@ fn k01_gate_change_after_the_drain_fails_the_backup() {
             listing(&volume.backups)
         );
         assert_eq!(node.audit_len(), audit, "{name}: nothing recorded");
-        assert_eq!(pod_writes(&node), "open", "{name}: writes resumed");
+        let reader = if name.starts_with("restarted") {
+            crate::common::gate_id(0xb2)
+        } else {
+            gate_a.clone()
+        };
+        assert_eq!(pod_writes(&node, &reader), "open", "{name}: writes resumed");
         *late.lock().expect("late report") = None;
     }
 }

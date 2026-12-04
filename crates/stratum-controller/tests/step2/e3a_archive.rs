@@ -357,9 +357,10 @@ fn copy_archive(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// E3a.16: `verify-archive` refuses a changed ciphertext, a truncated one,
-/// one with bytes appended after the stream, another signer, another member and an extra file, and `stratumd
+/// one with bytes appended after the stream, another signer, another
+/// member, an extra file and a backup's manifest, and `stratumd
 /// verify-archive` prints what it verified. A backup restore refuses an
-/// archive directory.
+/// archive directory, and a backup whose manifest is an archive's.
 #[test]
 fn e3a_16_verify_archive_refusals() {
     let fx = setup(Duration::ZERO);
@@ -473,5 +474,53 @@ fn e3a_16_verify_archive_refusals() {
     assert!(
         restored.is_err(),
         "an archive is not a backup: {restored:?}"
+    );
+
+    // The two manifests carry different signing purposes: a backup's
+    // manifest in an archive is refused by `verify-archive`, and an
+    // archive's manifest in a backup is refused by restore, each before
+    // its content is read.
+    let backup = run_backup(node);
+    assert_eq!(backup.status, 200, "backup: {}", backup.text());
+    let backup_dir = PathBuf::from(
+        backup.json()["directory"]
+            .as_str()
+            .expect("backup directory"),
+    );
+    let swapped = copy_archive(&dir, "backup-manifest");
+    std::fs::copy(
+        backup_dir.join("manifest.json"),
+        swapped.join(ARCHIVE_MANIFEST),
+    )
+    .expect("backup manifest");
+    let result = verify_archive(&swapped, &fx.identity_file, &node.did, None);
+    assert!(
+        matches!(result, Err(VerifyArchiveError::ManifestSignature)),
+        "a backup manifest is not an archive manifest: {result:?}"
+    );
+    let relabelled = fx.volume.dir.path().join("archive-manifest-backup");
+    std::fs::create_dir(&relabelled).expect("relabelled backup");
+    for entry in std::fs::read_dir(&backup_dir).expect("backup listing") {
+        let entry = entry.expect("entry");
+        std::fs::copy(entry.path(), relabelled.join(entry.file_name())).expect("copy");
+    }
+    std::fs::copy(dir.join(ARCHIVE_MANIFEST), relabelled.join("manifest.json"))
+        .expect("archive manifest");
+    let empty_pods = scratch.join("pods-2");
+    std::fs::create_dir(&empty_pods).expect("empty pod destination");
+    let restored = stratum_controller::restore_with_pods(
+        &relabelled,
+        &scratch.join("state-2"),
+        Some(&empty_pods),
+        &fx.identity_file,
+        &node.did,
+        stratum_node_core::UnixTime::from_secs(crate::common::T0),
+    );
+    assert!(
+        matches!(
+            restored,
+            Err(stratum_controller::RestoreError::ManifestPurpose)
+        ),
+        "restore refuses an archive manifest: {restored:?}"
     );
 }

@@ -220,6 +220,8 @@ Decisions already taken, so that Step 3a does not close a door:
 | A returning key regains access other members' ACLs still grant | ACLs name keys, and the node cannot read them. Stated at removal. Owner-level; see below. |
 | The quota can be overshot by an unbounded amount within one measuring interval | The gate holds no state and the pod server has no quota. |
 | An over-quota owner cannot replace a file with a smaller one | One rule is simpler than a carve-out; the administrator can raise the limit. |
+| A backup started within 310 s of a gate restart does not wait out the replaced gate's lease | The deployment runs one gate process, and a restarted one is gone. A second live gate would need an operator error. Archive is not affected: it requires `enforced`. |
+| A gate restart during a backup or archive pause fails that backup or archive with 503 | Waiting for the new gate would need the pause to track two gates. The administrator runs it again. |
 | Purge needs the whole node stopped | It is rare, and it is the only way to be sure nothing else writes. |
 | Anyone can learn whether a key is a current member | The public profile is the purpose. |
 

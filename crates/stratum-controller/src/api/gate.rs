@@ -6,10 +6,13 @@
 //! other parameter, a repeated one or a malformed value is 400. The report
 //! is recorded before the answer is decided.
 //!
-//! The node serves one gate (E3a.2). A request from another boot
-//! identifier while the tracked gate is live is recorded as a report (so a
-//! drain in progress fails) and refused with 409 `conflict`; it renews no
-//! lease. See [`crate::directory`] for "live".
+//! The node serves one gate, and the newest wins (E3a.2). A request from a
+//! boot identifier never seen before takes over at once and is answered
+//! normally. A request from a replaced identifier is recorded as a report
+//! (so a drain in progress fails) and refused with 409 `conflict`; it
+//! renews no lease. A long poll parked when its gate is replaced is woken
+//! and refused the same way, and so is any request whose gate is replaced
+//! while its answer is being built. See [`crate::directory`].
 //!
 //! The answer is immediate when `epoch` is absent or not this start's, or
 //! when the current revision is greater than `after`; otherwise it waits up
@@ -32,7 +35,7 @@ use stratum_node_core::MemberState;
 use super::error::{json, ApiError};
 use super::policy::secure;
 use crate::directory::{
-    DirectoryState, ReportedState, DIRECTORY_LEASE_SECS, MAX_DIRECTORY_WAIT_SECS,
+    DirectoryState, Replaced, ReportedState, DIRECTORY_LEASE_SECS, MAX_DIRECTORY_WAIT_SECS,
 };
 use crate::listener::Connection;
 use crate::server::App;
@@ -191,22 +194,15 @@ async fn directory(State(app): State<App>, RawQuery(raw): RawQuery) -> Response 
         .as_ref()
         .filter(|(their_epoch, _)| *their_epoch == epoch)
         .map(|(_, after)| *after);
-    let visit = directory.visit(&query.gate, applied, app.clock.monotonic());
-    directory.record_report(ReportedState {
+    let report = ReportedState {
         gate: query.gate.clone(),
         applied,
         drained: query.drained,
         tainted: query.tainted,
-        accepted: visit.is_ok(),
-    });
-    let visit = match visit {
+    };
+    let mut visit = match directory.visit(report, app.clock.monotonic()) {
         Ok(visit) => visit,
-        Err(err) => {
-            tracing::warn!(gate = %query.gate, "directory request from a second gate refused");
-            let mut response = ApiError::conflict(err.to_string()).into_response();
-            secure(&mut response);
-            return response;
-        }
+        Err(err) => return refused(&query.gate, &err),
     };
     let mut changes = directory.subscribe();
     let mut state = *changes.borrow_and_update();
@@ -218,6 +214,7 @@ async fn directory(State(app): State<App>, RawQuery(raw): RawQuery) -> Response 
                 tokio::select! {
                     newer = changes.wait_for(|s| s.rev > after) => newer.map(|s| *s).ok(),
                     _ = shutdown.wait_for(|stopping| *stopping) => None,
+                    () = visit.replaced() => None,
                 }
             })
             .await;
@@ -231,14 +228,21 @@ async fn directory(State(app): State<App>, RawQuery(raw): RawQuery) -> Response 
     let responder = app.clone();
     let mut response =
         match tokio::task::spawn_blocking(move || answer(&responder, &epoch, state)).await {
-            Ok(Ok(response)) => {
-                visit.answered(app.clock.monotonic());
-                response
-            }
+            Ok(Ok(response)) => match visit.answered(app.clock.monotonic()) {
+                Ok(()) => response,
+                Err(err) => return refused(&query.gate, &err),
+            },
             Ok(Err(err)) => err.into_response(),
             Err(err) => ApiError::internal(&err).into_response(),
         };
-    drop(visit);
+    secure(&mut response);
+    response
+}
+
+/// The 409 for a replaced gate.
+fn refused(gate: &str, err: &Replaced) -> Response {
+    tracing::warn!(gate = %gate, "directory request from a replaced gate refused");
+    let mut response = ApiError::conflict(err.to_string()).into_response();
     secure(&mut response);
     response
 }

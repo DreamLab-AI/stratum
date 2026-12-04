@@ -22,7 +22,8 @@ pub trait Clock: Send + Sync + fmt::Debug {
     ///
     /// Only differences between two readings mean anything. The controller
     /// times the gate's lease with it (the 310 second enforcement fallback
-    /// and how long a gate stays live), so that setting the wall clock
+    /// and the window after a replaced gate's last answer), so that setting
+    /// the wall clock
     /// cannot make a suspension look enforced early.
     fn monotonic(&self) -> Duration;
 }

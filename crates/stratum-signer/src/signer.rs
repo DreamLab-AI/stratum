@@ -15,6 +15,9 @@ pub const APP_DATA_KIND: u16 = 30_078;
 /// The `d` tag value that marks a signed backup manifest.
 pub const BACKUP_MANIFEST_DOMAIN: &str = "stratum/backup-manifest/v1";
 
+/// The `d` tag value that marks a signed member archive manifest.
+pub const ARCHIVE_MANIFEST_DOMAIN: &str = "stratum/archive-manifest/v1";
+
 /// The `d` tag value that marks a restore proof.
 pub const RESTORE_PROOF_DOMAIN: &str = "stratum/restore-proof/v1";
 
@@ -143,6 +146,31 @@ impl NodeSigner {
         self.sign(&event)
     }
 
+    /// Signs a member archive manifest: the administrator's copy of one
+    /// member's pod data.
+    ///
+    /// The result is a kind [`APP_DATA_KIND`] event whose only tag is
+    /// `["d", ARCHIVE_MANIFEST_DOMAIN]` and whose content is
+    /// `manifest_json` unchanged. Check it with [`verify_archive_manifest`];
+    /// it never verifies as a backup manifest, so an archive cannot be
+    /// restored as a backup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SignError::Event`] when the manifest holds a control
+    /// character NIP-01 cannot carry, and [`SignError::Randomness`] when
+    /// the random source fails.
+    pub fn sign_archive_manifest(
+        &self,
+        manifest_json: &str,
+        created_at: UnixTime,
+    ) -> Result<SignedEvent, SignError> {
+        let event = UnsignedEvent::new(APP_DATA_KIND, created_at)
+            .with_tag(["d", ARCHIVE_MANIFEST_DOMAIN])
+            .with_content(manifest_json);
+        self.sign(&event)
+    }
+
     /// Answers a restore challenge, proving this process holds the node key.
     ///
     /// The result is a kind [`APP_DATA_KIND`] event with exactly the tags
@@ -228,12 +256,37 @@ fn check_challenge_len(len: usize) -> Result<(), usize> {
 /// Returns [`VerifyEventError::WrongSigner`] when another key signed it,
 /// [`VerifyEventError::WrongKind`] for a kind other than [`APP_DATA_KIND`],
 /// and [`VerifyEventError::WrongPurpose`] unless the tags are exactly
-/// `["d", BACKUP_MANIFEST_DOMAIN]`, which is what a restore proof fails on.
+/// `["d", BACKUP_MANIFEST_DOMAIN]`, which is what an archive manifest or a
+/// restore proof fails on.
 pub fn verify_backup_manifest<'e>(
     event: &'e SignedEvent,
     expected: &DidNostr,
 ) -> Result<&'e str, VerifyEventError> {
     check_envelope(event, expected, BACKUP_MANIFEST_DOMAIN)?;
+    if event.tags().len() != 1 {
+        return Err(VerifyEventError::WrongPurpose);
+    }
+    Ok(event.content())
+}
+
+/// Checks that `event` is a member archive manifest signed by `expected`
+/// and returns the manifest JSON.
+///
+/// The event must already be signature-checked, which every [`SignedEvent`]
+/// is. This needs no key.
+///
+/// # Errors
+///
+/// Returns [`VerifyEventError::WrongSigner`] when another key signed it,
+/// [`VerifyEventError::WrongKind`] for a kind other than [`APP_DATA_KIND`],
+/// and [`VerifyEventError::WrongPurpose`] unless the tags are exactly
+/// `["d", ARCHIVE_MANIFEST_DOMAIN]`, which is what a backup manifest or a
+/// restore proof fails on.
+pub fn verify_archive_manifest<'e>(
+    event: &'e SignedEvent,
+    expected: &DidNostr,
+) -> Result<&'e str, VerifyEventError> {
+    check_envelope(event, expected, ARCHIVE_MANIFEST_DOMAIN)?;
     if event.tags().len() != 1 {
         return Err(VerifyEventError::WrongPurpose);
     }
@@ -249,7 +302,8 @@ pub fn verify_backup_manifest<'e>(
 ///
 /// Returns [`VerifyEventError::WrongSigner`],
 /// [`VerifyEventError::WrongKind`] and [`VerifyEventError::WrongPurpose`]
-/// as for [`verify_backup_manifest`] (a manifest fails with the last), and
+/// as for [`verify_backup_manifest`] (either kind of manifest fails with
+/// the last), and
 /// [`VerifyEventError::ChallengeMismatch`] when the event answers a
 /// different challenge, has content, or `challenge` itself is out of range.
 pub fn verify_restore_proof(

@@ -84,6 +84,7 @@
 //! | Operation | Kind | Tags | Verifier |
 //! |---|---|---|---|
 //! | [`NodeSigner::sign_backup_manifest`] | 30078 | `["d", "stratum/backup-manifest/v1"]` | [`verify_backup_manifest`] |
+//! | [`NodeSigner::sign_archive_manifest`] | 30078 | `["d", "stratum/archive-manifest/v1"]` | [`verify_archive_manifest`] |
 //! | [`NodeSigner::sign_restore_proof`] | 30078 | `["d", "stratum/restore-proof/v1"]`, `["challenge", <hex>]` | [`verify_restore_proof`] |
 //!
 //! The verifiers take the expected node [`DidNostr`](stratum_node_core::DidNostr)
@@ -150,7 +151,7 @@ pub use keystore::{
     KeystoreError, KeystoreFormatError, KEYSTORE_FILE_NAME, KEYSTORE_FORMAT_VERSION, KEY_SUITE,
 };
 pub use signer::{
-    verify_backup_manifest, verify_restore_proof, NodeSigner, SignError, VerifyEventError,
-    APP_DATA_KIND, BACKUP_MANIFEST_DOMAIN, MAX_CHALLENGE_LEN, MIN_CHALLENGE_LEN,
-    RESTORE_PROOF_DOMAIN,
+    verify_archive_manifest, verify_backup_manifest, verify_restore_proof, NodeSigner, SignError,
+    VerifyEventError, APP_DATA_KIND, ARCHIVE_MANIFEST_DOMAIN, BACKUP_MANIFEST_DOMAIN,
+    MAX_CHALLENGE_LEN, MIN_CHALLENGE_LEN, RESTORE_PROOF_DOMAIN,
 };

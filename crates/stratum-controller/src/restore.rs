@@ -1077,8 +1077,10 @@ mod tests {
     use super::{check_pod_destination, commit, install, rename, Installed, RestoreError};
 
     /// E3a.16: an administrator's archive manifest, signed by the node with
-    /// the same purpose as a backup manifest, is refused as a backup
-    /// manifest, so an archive can never be restored as a backup.
+    /// the archive-manifest purpose, is refused as a backup manifest by its
+    /// purpose, so an archive can never be restored as a backup. Content
+    /// alone would also be refused: the same JSON under the backup purpose
+    /// fails as a format.
     #[test]
     fn an_archive_manifest_is_not_a_backup_manifest() {
         let dir = tempfile::tempdir().expect("temporary directory");
@@ -1102,12 +1104,20 @@ mod tests {
         };
         let json = serde_json::to_string(&manifest).expect("json");
         let event = signer
-            .sign_backup_manifest(&json, manifest.created_at)
+            .sign_archive_manifest(&json, manifest.created_at)
             .expect("sign");
         let refused = super::parse_manifest(event.to_json().as_bytes(), &node);
         assert!(
+            matches!(refused, Err(RestoreError::ManifestPurpose)),
+            "refused as a backup manifest by its purpose: {refused:?}"
+        );
+        let mislabelled = signer
+            .sign_backup_manifest(&json, manifest.created_at)
+            .expect("sign");
+        let refused = super::parse_manifest(mislabelled.to_json().as_bytes(), &node);
+        assert!(
             matches!(refused, Err(RestoreError::ManifestFormat)),
-            "refused as a backup manifest: {refused:?}"
+            "archive content under the backup purpose: {refused:?}"
         );
     }
 

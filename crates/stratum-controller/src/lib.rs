@@ -65,13 +65,15 @@
 //! revision in the same step as the commit: the directory lock is taken
 //! before the store transaction and the revision published after it, so
 //! no other change can publish that number first. The node serves exactly
-//! one gate, tracked by boot identifier; another is refused 409 while the
-//! tracked gate has a request in progress or was answered less than
-//! [`ENFORCEMENT_FALLBACK`] (310 s) ago. A suspension is `enforcing` until
-//! that gate polls in this epoch holding the revision that first listed it,
-//! or 310 s after the later of the start and the last answer sent; nothing
-//! about enforcement is stored, so a restart begins at `enforcing`. Times
-//! come from [`Clock::monotonic`].
+//! one gate, tracked by boot identifier, and the newest wins: a boot
+//! identifier never seen before takes over at once, and the identifiers it
+//! replaced are refused 409 from then on, a parked long poll included. A
+//! suspension is `enforcing` until a gate polls in this epoch holding the
+//! revision that first listed it, or 310 s after the later of the start and
+//! the last answer sent; for [`ENFORCEMENT_FALLBACK`] (310 s) after the last
+//! answer sent to a replaced gate, polls mark nothing newly enforced.
+//! Nothing about enforcement is stored, so a restart begins at
+//! `enforcing`. Times come from [`Clock::monotonic`].
 //!
 //! `redeem` and `confirm` refuse a `suspended` signer with 403 `suspended`
 //! before any stored response is looked up, stale resends included.
@@ -335,6 +337,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use control::{ControlError, ADMIN_KEY_FILE_NAME, CANONICAL_ORIGIN_FILE_NAME};
 pub use directory::{
     DIRECTORY_LEASE_SECS, DRAIN_TIMEOUT, ENFORCEMENT_FALLBACK, MAX_DIRECTORY_WAIT_SECS,
+    REPLACED_GATES_REMEMBERED,
 };
 pub use fsutil::ReadFileError;
 pub use listener::{MAX_CONNECTIONS, REQUEST_BODY_TIMEOUT, REQUEST_HEAD_TIMEOUT};

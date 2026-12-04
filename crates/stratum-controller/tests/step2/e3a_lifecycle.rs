@@ -9,12 +9,12 @@ use stratum_store::Actor;
 
 use crate::common::{
     active, admin, bind, confirm, fresh, gate_id, invitation, key, op, provisioned, redeem_req,
-    stranger, tenant_a, tenant_b, wait_for_state, PodStandIn, Req, Start, Volume, CONFIRM,
+    stranger, tenant_a, tenant_b, wait_for_state, Node, PodStandIn, Req, Start, Volume, CONFIRM,
     OPERATION,
 };
 use crate::e3a::{
-    act, act_did, action_body, assert_audited, enforcement, gate_ack, gate_connect, gate_poll,
-    last_audit, listed, member_path, remove, remove_body, resume, show, suspend, Basis,
+    act, act_did, action_body, assert_audited, enforcement, gate_a, gate_ack, gate_connect,
+    gate_poll, last_audit, listed, member_path, remove, remove_body, resume, show, suspend, Basis,
 };
 
 /// E3a.1: `suspend` moves a `provisioned` or `active` member to
@@ -86,8 +86,9 @@ fn e3a_1_suspend_from_every_state() {
 
 /// E3a.2: enforcement follows the gate's acknowledgement of the revision
 /// that listed the suspension, only while that suspension is current; a
-/// second gate is refused and acknowledges nothing; the fallback is 310 s
-/// after the last answer sent.
+/// restarted gate takes over at once, the replaced one is refused, and the
+/// new gate's acknowledgement counts only from 310 s after the replaced
+/// gate's last answer.
 #[test]
 fn e3a_2_enforcement_with_a_scripted_gate() {
     let (_volume, _pod, node) = fresh();
@@ -129,74 +130,53 @@ fn e3a_2_enforcement_with_a_scripted_gate() {
         "the resume's revision does not count"
     );
 
-    // A second gate is refused while A is live, and acknowledges nothing.
+    // 100 s later a restarted gate takes over at once and acknowledges the
+    // second suspension; gate A is refused from then on.
     let rev2 = second["directory_rev"].as_u64().expect("rev");
+    node.clock.advance(100);
     let other = gate_poll(&node, &gate_id(0xb2), Some((&epoch, rev2)), 0);
-    assert_eq!(other.status, 409, "second gate: {}", other.text());
-    assert_eq!(other.code(), "conflict", "second gate code");
+    assert_eq!(other.status, 200, "the new gate: {}", other.text());
+    assert_eq!(
+        other.json()["rev"].as_u64(),
+        Some(rev2),
+        "answered normally"
+    );
+    let replaced = gate_poll(&node, &gate_a(), Some((&epoch, rev2)), 0);
+    assert_eq!(replaced.status, 409, "gate A: {}", replaced.text());
+    assert_eq!(replaced.code(), "conflict", "gate A code");
     assert_eq!(
         enforcement(&node, &a),
         "enforcing",
-        "the second gate counts for nothing"
+        "gate A's lease may still run"
     );
 
-    // The fallback: every answer above was sent at T0.
-    node.clock.advance(309);
+    // Gate A was last answered at T0; the new gate at T0 + 100, so the
+    // fallback alone would wait until T0 + 410.
+    node.clock.advance(209);
     assert_eq!(
         enforcement(&node, &a),
         "enforcing",
-        "309 s after the last answer"
+        "309 s after gate A's last answer"
     );
     node.clock.advance(1);
     assert_eq!(
         enforcement(&node, &a),
         "enforced",
-        "310 s after the last answer"
-    );
-    // Gate A's lease is over: another boot identifier may take over.
-    let taken = gate_poll(&node, &gate_id(0xb2), None, 0);
-    assert_eq!(
-        taken.status,
-        200,
-        "a new gate after the lease: {}",
-        taken.text()
+        "310 s after gate A's last answer, by the new gate's acknowledgement"
     );
 }
 
 /// E3a.2: the fallback counts from when an answer was sent, not from when
 /// the poll arrived: a long poll parked across the suspension is answered
-/// then, and the 310 s run from that moment. While the poll is parked the
-/// gate is live and a second gate is refused, however long ago its last
-/// answer was.
+/// then, and the 310 s run from that moment.
 #[test]
 fn e3a_2_delayed_answer_and_a_parked_poll() {
     let (_volume, _pod, node) = fresh();
     active(&node, &tenant_a());
     let a = tenant_a().public();
     let (epoch, rev) = gate_connect(&node);
-    let socket = node.gate.clone();
-    let parked_epoch = epoch;
-    let parked = std::thread::spawn(move || {
-        crate::common::poll(
-            &socket,
-            &crate::common::Poll {
-                gate: &crate::e3a::gate_a(),
-                applied: Some((&parked_epoch, rev)),
-                drained: false,
-                tainted: false,
-                wait: 30,
-            },
-        )
-    });
-    std::thread::sleep(Duration::from_millis(300));
+    let parked = park(&node, &epoch, rev);
     node.clock.advance(400);
-    let other = gate_poll(&node, &gate_id(0xb2), None, 0);
-    assert_eq!(
-        other.status,
-        409,
-        "gate A's poll is parked: {}",
-        other.text()
-    );
 
     let answer = suspend(&node, &tenant_a());
     let woke = parked.join().expect("parked poll");
@@ -223,6 +203,49 @@ fn e3a_2_delayed_answer_and_a_parked_poll() {
         "enforced",
         "310 s after the delayed answer"
     );
+}
+
+/// E3a.2: a new gate takes over while gate A's long poll is parked. The
+/// takeover wakes the parked poll at once and it is refused, not
+/// answered; the new gate is answered normally.
+#[test]
+fn e3a_2_a_takeover_wakes_and_refuses_the_parked_poll() {
+    let (_volume, _pod, node) = fresh();
+    active(&node, &tenant_a());
+    let (epoch, rev) = gate_connect(&node);
+    let parked = park(&node, &epoch, rev);
+    let started = std::time::Instant::now();
+    let taken = gate_poll(&node, &gate_id(0xb2), None, 0);
+    assert_eq!(taken.status, 200, "the new gate: {}", taken.text());
+    let woke = parked.join().expect("parked poll");
+    assert_eq!(woke.status, 409, "the parked poll: {}", woke.text());
+    assert_eq!(woke.code(), "conflict", "parked poll code");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "woken by the takeover, not by its 30 s wait: {:?}",
+        started.elapsed()
+    );
+}
+
+/// Gate A's long poll holding `rev` of `epoch`, parked for up to 30 s on
+/// its own thread; returns once the poll has had time to park.
+fn park(node: &Node, epoch: &str, rev: u64) -> std::thread::JoinHandle<crate::common::Resp> {
+    let socket = node.gate.clone();
+    let parked_epoch = epoch.to_owned();
+    let parked = std::thread::spawn(move || {
+        crate::common::poll(
+            &socket,
+            &crate::common::Poll {
+                gate: &crate::e3a::gate_a(),
+                applied: Some((&parked_epoch, rev)),
+                drained: false,
+                tainted: false,
+                wait: 30,
+            },
+        )
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    parked
 }
 
 /// E3a.2 and E3a.8: a suspension committed with no poll after it survives a
