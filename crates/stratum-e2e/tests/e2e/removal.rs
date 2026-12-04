@@ -9,6 +9,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use stratum_node_core::{profile_card, DidNostr};
+
 use crate::support::offline::{
     identity_file, pod_entries, pod_files, pod_hash, pq_identity, purge, stratumd,
 };
@@ -387,18 +389,26 @@ fn generation(stack: &Stack, tenant: &Tenant) -> u64 {
         .expect("generation")
 }
 
-/// Joins `tenant` with `invitation` through the real client. If the
-/// client refuses, the refusal is recorded in `failures` and the member is
-/// redeemed with a request signed outside the client, then the client's
-/// `join` is run again to confirm. Either way the tenant ends `active`.
-fn rejoin(stack: &Stack, tenant: &Tenant, invitation: &str, failures: &mut Vec<String>) {
-    let run = stack.join(tenant, invitation, &[]);
-    if run.code != 0 {
-        failures.push(format!("join of re-invited {}: {run}", tenant.name));
-        stack.redeem_only(tenant, invitation);
-    }
+/// Joins a departed `tenant` again with `invitation` through the real
+/// client, which redeems it: the tenant ends `active`.
+fn rejoin(stack: &Stack, tenant: &Tenant, invitation: &str) {
     let run = stack.join(tenant, invitation, &[]).ok();
-    assert_eq!(run.json()["state"], "active", "{run}");
+    let json = run.json();
+    assert_eq!(json["state"], "active", "{run}");
+    assert_eq!(json["redeemed"], true, "the client redeemed: {run}");
+}
+
+/// Asserts that redeeming `invitation` as `tenant` is refused 403
+/// `invitation_refused`.
+#[track_caller]
+fn assert_refused_invitation(stack: &Stack, tenant: &Tenant, invitation: &str, what: &str) {
+    let response = stack.redeem_raw(tenant, invitation);
+    assert_eq!(response.status, 403, "{what}: {}", response.text());
+    assert_eq!(
+        response.code().as_deref(),
+        Some("invitation_refused"),
+        "{what}"
+    );
 }
 
 /// E3a.18 and E3a.20 on one node, so the 120 s grace is waited out once.
@@ -409,11 +419,16 @@ fn rejoin(stack: &Stack, tenant: &Tenant, invitation: &str, failures: &mut Vec<S
 /// included, leaving A's pod and a prefix-neighbouring name untouched.
 /// E3a.19: Z's data is intact after the grace until purge runs.
 ///
+/// E3a.17 and E3a.20: an invitation issued for Z while suspended is
+/// revoked by the removal; neither it nor the invitation Z first joined
+/// with admits Z after purge, while a new one does.
+///
 /// E3a.20: an invitation for Z is 409 `pod_data_present` before purge;
-/// after it Z joins under generation 2 with an empty pod and a new profile;
-/// a generation 1 operation ID is 409 in generation 2; a cancelled key that
-/// never had pod data is admitted again without a purge, and is refused at
-/// redemption while pod data appears for it.
+/// after it Z joins under generation 2 through the real client with an
+/// empty pod and the standard profile; a generation 1 operation ID is 409
+/// in generation 2; a cancelled key that never had pod data is admitted
+/// again without a purge, and is refused at redemption (exit 36) while pod
+/// data appears for it.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -424,7 +439,9 @@ fn e3a_18_e3a_20_purge_deletes_one_pod_and_the_key_is_readmitted() {
     let a = stack.new_tenant("a");
     let z = stack.new_tenant("z");
     stack.admit(&a);
-    stack.admit(&z);
+    let z_first = stack.invite(&z);
+    let joined = stack.join(&z, &z_first, &[]).ok();
+    assert_eq!(joined.json()["state"], "active", "{joined}");
     stack.put(&a, "a.txt", b"A's").ok();
     stack.put(&z, "z/one.txt", b"Z's").ok();
     stack.put(&z, "z/two.bin", &random_bytes(64 * 1024)).ok();
@@ -442,12 +459,23 @@ fn e3a_18_e3a_20_purge_deletes_one_pod_and_the_key_is_readmitted() {
         .as_str()
         .expect("operation_id")
         .to_owned();
+    // E3a.17: an invitation issued while Z is suspended is still unredeemed
+    // when Z is removed.
+    let z_unredeemed = stack.invite(&z);
+    assert_eq!(stack.invitation_state(&z_unredeemed), "issued");
     let removed = stack
         .member_action("remove", &z.did, &["--no-archive"])
         .ok();
     let purge_not_before = removed.json()["purge_not_before"]
         .as_u64()
         .expect("purge_not_before");
+
+    assert_eq!(
+        stack.invitation_state(&z_unredeemed),
+        "revoked",
+        "removal revokes the key's unredeemed invitations"
+    );
+    assert_ne!(stack.invitation_state(&z_first), "issued");
 
     // E3a.20 at issue: Z's old pod data is still on disk.
     let present = stack
@@ -522,16 +550,37 @@ fn e3a_18_e3a_20_purge_deletes_one_pod_and_the_key_is_readmitted() {
     assert!(!audit.text().is_empty(), "{audit}");
     std::fs::remove_file(&decoy).expect("remove the decoy");
 
-    // E3a.20: re-admission under generation 2. The real client's `join`
-    // is tried first; where it refuses, the failure is kept for the end
-    // and the scenario carries on through a redemption signed outside the
-    // client, so the node's half is still exercised.
-    let mut client_failures: Vec<String> = Vec::new();
+    // E3a.20: re-admission under generation 2 through the real client.
     stack.start_all();
     assert_eq!(stack.get(&a, "a.txt").expect("A reads"), b"A's");
     let invitation = stack.invite(&z);
-    rejoin(&stack, &z, &invitation, &mut client_failures);
+    // With a generation 2 invitation outstanding, neither generation 1
+    // invitation admits Z: the one revoked at removal, nor the one Z
+    // first joined with.
+    assert_refused_invitation(&stack, &z, &z_unredeemed, "the revoked invitation");
+    assert_refused_invitation(&stack, &z, &z_first, "the invitation used in generation 1");
+    let view = stack.show(&z.did);
+    assert_eq!(view["state"], "removed", "{view}");
+    assert_eq!(view["generation"], 1, "{view}");
+    rejoin(&stack, &z, &invitation);
     assert_eq!(generation(&stack, &z), 2);
+    for entry in ["z/one.txt", "z/two.bin"] {
+        assert!(
+            !stack
+                .dirs
+                .pods
+                .join(format!("pods/{}/{entry}", z.pk))
+                .exists(),
+            "{entry} from generation 1 is not on disk"
+        );
+    }
+    let served = stack.unsigned("GET", &z.pod("profile/card"), &[]);
+    assert_eq!(served.status, 200, "{}", served.text());
+    assert_eq!(
+        served.text(),
+        profile_card(&z.did.parse::<DidNostr>().expect("DID")),
+        "the new profile is the standard card"
+    );
     let listing = stack.tenant(&z, &["pod", "ls"]).ok();
     assert!(
         !listing.stdout.contains("z/"),
@@ -578,13 +627,23 @@ fn e3a_18_e3a_20_purge_deletes_one_pod_and_the_key_is_readmitted() {
     // redemption.
     let planted = stack.dirs.pods.join(format!("pods/{}.meta.json", d.pk));
     write_file(&planted, b"{}");
-    let at_redemption = stack.join(&d, &again, &[]);
-    if at_redemption.code != exit::POD_DATA_PRESENT {
-        client_failures.push(format!(
-            "join of a cancelled key with pod data present: expected exit {}, got {at_redemption}",
-            exit::POD_DATA_PRESENT
-        ));
-    }
+    let at_redemption = stack.join(&d, &again, &[]).code(exit::POD_DATA_PRESENT);
+    let error: serde_json::Value = serde_json::from_str(
+        at_redemption
+            .stderr
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or_default(),
+    )
+    .unwrap_or_else(|err| panic!("a JSON error from {at_redemption}: {err}"));
+    assert_eq!(error["error"]["code"], "pod_data_present", "{error}");
+    assert!(
+        error["error"]["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("stratumd purge --member")),
+        "{error}"
+    );
     let raw = stack.redeem_raw(&d, &again);
     assert_eq!(
         raw.status,
@@ -594,12 +653,6 @@ fn e3a_18_e3a_20_purge_deletes_one_pod_and_the_key_is_readmitted() {
     );
     assert_eq!(raw.code().as_deref(), Some("pod_data_present"));
     std::fs::remove_file(&planted).expect("remove the planted file");
-    rejoin(&stack, &d, &again, &mut client_failures);
+    rejoin(&stack, &d, &again);
     assert_eq!(generation(&stack, &d), 2);
-
-    assert!(
-        client_failures.is_empty(),
-        "the real client could not re-admit a removed or cancelled key:\n{}",
-        client_failures.join("\n\n")
-    );
 }

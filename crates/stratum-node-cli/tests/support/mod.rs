@@ -224,6 +224,12 @@ pub struct NodeState {
     /// Lifecycle POSTs that commit and then close without answering, by
     /// action, once each.
     pub drop_next_lifecycle: Option<String>,
+    /// The enforcement a suspension's answer reports: `enforcing`, or
+    /// `enforced` as if the gate polled at once, so that the stored
+    /// answer, replayed to a resend, says `enforced`.
+    pub suspend_answer_enforcement: &'static str,
+    /// How long to hold every `GET /api/v1/members/<pk>` before answering.
+    pub stall_member_reads: Option<std::time::Duration>,
 }
 
 /// A fake node on an ephemeral loopback port.
@@ -265,6 +271,8 @@ impl FakeNode {
             operations: HashMap::new(),
             enforce_after_reads: 0,
             drop_next_lifecycle: None,
+            suspend_answer_enforcement: "enforcing",
+            stall_member_reads: None,
         }));
         let (reqs, st) = (Arc::clone(&requests), Arc::clone(&state));
         thread::spawn(move || {
@@ -375,6 +383,12 @@ fn handle_connection(stream: TcpStream, requests: &Mutex<Vec<Recorded>>, state: 
         }
     }
     requests.lock().expect("lock").push(recorded.clone());
+    if recorded.method == "GET" && recorded.path.starts_with("/api/v1/members/") {
+        let stall = state.lock().expect("lock").stall_member_reads;
+        if let Some(stall) = stall {
+            thread::sleep(stall);
+        }
+    }
     let reply = respond(&recorded, &mut state.lock().expect("lock"));
     let mut stream = stream;
     if let Some((status, body)) = reply {
@@ -635,11 +649,12 @@ fn lifecycle(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
             entry["suspended_from"] = json!(state);
             entry["state"] = json!("suspended");
             entry["suspension"] = json!(suspension);
-            entry["enforcement"] = json!("enforcing");
+            let enforcement = st.suspend_answer_enforcement;
+            entry["enforcement"] = json!(enforcement);
             entry["archive"] = Json::Null;
             (
                 200,
-                json!({"state": "suspended", "enforcement": "enforcing",
+                json!({"state": "suspended", "enforcement": enforcement,
                     "directory_rev": 40 + suspension, "suspension": suspension})
                 .to_string(),
             )

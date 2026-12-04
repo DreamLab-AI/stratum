@@ -136,12 +136,18 @@ pub struct GateState {
     /// (method, path) → a response sent once instead of handling the
     /// request, then forgotten.
     pub fail_once: HashMap<(String, String), Forced>,
+    /// The next `PUT` of the path loses a race: another writer stores
+    /// these bytes first, and the `PUT` is answered 412.
+    pub lose_race_once: HashMap<String, Stored>,
     /// (method, path) → handle the request (so a write commits) and then
     /// close without answering, once.
     pub drop_once: BTreeSet<(String, String)>,
     /// Suspend this member just after the first `HEAD` of a pod resource is
     /// answered (an export's verification pass).
     pub suspend_after_head: Option<DidNostr>,
+    /// Departed (removed or cancelled) keys whose earlier pod data is still
+    /// on disk: their redemption is 409 `pod_data_present`.
+    pub pod_data_present: BTreeSet<DidNostr>,
 }
 
 /// A stand-in gate on an ephemeral loopback port.
@@ -180,8 +186,10 @@ impl StandInGate {
             busy_next: 0,
             over_quota: BTreeSet::new(),
             fail_once: HashMap::new(),
+            lose_race_once: HashMap::new(),
             drop_once: BTreeSet::new(),
             suspend_after_head: None,
+            pod_data_present: BTreeSet::new(),
         }));
         let st = Arc::clone(&state);
         thread::spawn(move || {
@@ -268,6 +276,21 @@ impl StandInGate {
                     status,
                     headers: Vec::new(),
                     body: body.to_owned(),
+                },
+            );
+        });
+    }
+
+    /// Has the next `PUT path` lose a race to another writer, who stores
+    /// `bytes` as `content_type` just before it: the `PUT` is answered 412
+    /// and the competing bytes are what the store then holds.
+    pub fn lose_race_once(&self, path: &str, content_type: &str, bytes: &[u8]) {
+        self.with(|st| {
+            st.lose_race_once.insert(
+                path.to_owned(),
+                Stored {
+                    content_type: content_type.to_owned(),
+                    bytes: bytes.to_vec(),
                 },
             );
         });
@@ -541,6 +564,12 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
             .push(("Retry-After".to_owned(), "0".to_owned()));
         return Some(reply);
     }
+    if req.method == "PUT" {
+        if let Some(competing) = st.lose_race_once.remove(&path) {
+            st.pods.insert(path.clone(), competing);
+            return Some(envelope(412, "precondition_failed", "the resource changed"));
+        }
+    }
     if let Some(forced) = st.fail_once.remove(&(req.method.clone(), path.clone())) {
         return Some(Reply {
             status: forced.status,
@@ -677,8 +706,21 @@ fn redeem(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
     {
         return Some(envelope(403, "invitation_refused", "claim refused"));
     }
-    if let Some(member) = st.members.get(&signer) {
-        return Some(ok_json(&operation_json(&signer, member)));
+    let departed = match st.members.get(&signer) {
+        Some(member) if matches!(member.state, MemberState::Removed | MemberState::Cancelled) => {
+            true
+        }
+        Some(member) => return Some(ok_json(&operation_json(&signer, member))),
+        None => false,
+    };
+    // A departed key may be admitted again under a new invitation, once
+    // its earlier pod data is gone (as the node decides at redemption).
+    if departed && st.pod_data_present.contains(&signer) {
+        return Some(envelope(
+            409,
+            "pod_data_present",
+            "this key's earlier pod data has not been purged",
+        ));
     }
     let key = claim.invitation().to_hex();
     match st.invitations.get_mut(&key) {
@@ -698,6 +740,11 @@ fn redeem(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
         "pod_url": format!("{ORIGIN}/pods/{}/", signer.to_hex()),
     })
     .to_string();
+    if departed {
+        // The purged pod held nothing; the new generation starts empty.
+        let prefix = format!("/pods/{}", signer.to_hex());
+        st.pods.retain(|path, _| !path.starts_with(&prefix));
+    }
     st.members.insert(signer, member);
     st.stored.insert(event, (200, body.clone()));
     if st.drop_next_redeem {

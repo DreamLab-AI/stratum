@@ -381,15 +381,173 @@ fn join_waits_a_bounded_time_and_shows_the_last_error() {
     );
 }
 
+/// The paths of the `POST`s the stand-in saw.
+fn posts(gate: &StandInGate) -> Vec<String> {
+    gate.take()
+        .iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.path().to_owned())
+        .collect()
+}
+
+/// E3a.20: a removed key whose old pod data is gone holds a new invitation;
+/// `join` reads `removed` from the operation route, takes it as "not a
+/// member", redeems, and is admitted again with an empty pod.
 #[test]
-fn a_cancelled_membership_stops_join() {
+fn e3a_20_a_removed_key_with_a_new_invitation_redeems_and_joins() {
+    let fx = Fixture::new();
+    let gate = StandInGate::start(node());
+    gate.add_member(tenant(), MemberState::Removed);
+    let old = format!("/pods/{}/old.txt", tenant().to_hex());
+    gate.put(&old, "text/plain", b"from the first membership");
+    let invitation = gate.invite(tenant());
+    let run = run(&fx, &gate, &refs(&join_args(&invitation.to_hex())));
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(!run.stderr.contains("already a member"), "{}", run.stderr);
+    let posts = posts(&gate);
+    assert!(
+        posts.iter().any(|p| p == "/api/v1/admission/redeem"),
+        "the join redeemed the new invitation: {posts:?}"
+    );
+    assert!(posts.iter().any(|p| p == "/api/v1/admission/confirm"));
+    assert_eq!(
+        gate.with(|st| st.members[&tenant()].state),
+        MemberState::Active
+    );
+    assert!(gate.with(|st| !st.pods.contains_key(&old)), "a new pod");
+    assert_clean(&gate);
+}
+
+/// E3a.20: a cancelled key that never had pod data is admitted again in
+/// the same way.
+#[test]
+fn e3a_20_a_cancelled_key_with_a_new_invitation_is_admitted_again() {
+    let fx = Fixture::new();
+    let gate = StandInGate::start(node());
+    gate.add_member(tenant(), MemberState::Cancelled);
+    let invitation = gate.invite(tenant());
+    let run = run(&fx, &gate, &refs(&join_args(&invitation.to_hex())));
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(posts(&gate).iter().any(|p| p == "/api/v1/admission/redeem"));
+}
+
+/// E3a.20: while the removed key's old pod data is on disk, the node
+/// refuses the redemption with `pod_data_present`; the client exits 36
+/// with the hint and confirms nothing.
+#[test]
+fn e3a_20_a_removed_key_with_pod_data_present_exits_36_with_the_hint() {
+    let fx = Fixture::new();
+    let gate = StandInGate::start(node());
+    gate.add_member(tenant(), MemberState::Removed);
+    gate.with(|st| st.pod_data_present.insert(tenant()));
+    let invitation = gate.invite(tenant());
+    let run = run(&fx, &gate, &refs(&join_args(&invitation.to_hex())));
+    assert_eq!(
+        run.code,
+        i32::from(exit::POD_DATA_PRESENT),
+        "stderr: {}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("pod_data_present"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("hint: ") && run.stderr.contains("stratumd purge --member"),
+        "{}",
+        run.stderr
+    );
+    let posts = posts(&gate);
+    assert_eq!(
+        posts,
+        ["/api/v1/admission/redeem"],
+        "redeemed, nothing else"
+    );
+    assert_eq!(
+        gate.with(|st| st.members[&tenant()].state),
+        MemberState::Removed
+    );
+}
+
+/// A redemption answered `cancelled` (the administrator cancelled the
+/// membership it created) stops `join`.
+#[test]
+fn a_redemption_answered_cancelled_stops_join() {
     let fx = Fixture::new();
     let gate = StandInGate::start(node());
     let invitation = gate.invite(tenant());
-    gate.add_member(tenant(), MemberState::Cancelled);
+    gate.force(
+        "POST",
+        "/api/v1/admission/redeem",
+        200,
+        &json!({
+            "operation_id": "op-1",
+            "did": tenant(),
+            "state": "cancelled",
+            "pod_url": format!("{ORIGIN}/pods/{}/", tenant().to_hex()),
+        })
+        .to_string(),
+    );
     let run = run(&fx, &gate, &refs(&join_args(&invitation.to_hex())));
     assert_eq!(run.code, i32::from(exit::REFUSED), "stderr: {}", run.stderr);
     assert!(run.stderr.contains("cancelled"), "{}", run.stderr);
+    assert!(!posts(&gate)
+        .iter()
+        .any(|p| p == "/api/v1/admission/confirm"));
+}
+
+/// A membership cancelled while `join` waits for provisioning stops it.
+#[test]
+fn a_membership_cancelled_during_the_wait_stops_join() {
+    let fx = Fixture::new();
+    let gate = StandInGate::start(node());
+    let invitation = gate.invite(tenant());
+    gate.with(|st| st.polls_to_provision = 1000);
+    // Every read of the operation, before and after the redemption, says
+    // `cancelled`: before it, the key is "not a member"; after it, the
+    // membership was cancelled.
+    gate.force(
+        "GET",
+        "/api/v1/admission/operation",
+        200,
+        &json!({
+            "operation_id": "op-1",
+            "did": tenant(),
+            "state": "cancelled",
+            "pod_url": format!("{ORIGIN}/pods/{}/", tenant().to_hex()),
+        })
+        .to_string(),
+    );
+    let run = run(&fx, &gate, &refs(&join_args(&invitation.to_hex())));
+    assert_eq!(run.code, i32::from(exit::REFUSED), "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("cancelled"), "{}", run.stderr);
+    let posts = posts(&gate);
+    assert_eq!(posts, ["/api/v1/admission/redeem"], "{posts:?}");
+}
+
+/// The gate's `lease_expired` and `pod_unavailable` refusals exit 37 and
+/// 38, each with its hint.
+#[test]
+fn gate_lease_expired_and_pod_unavailable_have_their_own_exit_codes() {
+    let fx = Fixture::new();
+    for (code, expected) in [
+        ("lease_expired", exit::LEASE_EXPIRED),
+        ("pod_unavailable", exit::POD_UNAVAILABLE),
+    ] {
+        let gate = StandInGate::start(node());
+        gate.add_member(tenant(), MemberState::Active);
+        gate.force(
+            "GET",
+            &format!("/pods/{}/", tenant().to_hex()),
+            503,
+            &json!({"error": {"code": code, "message": format!("the {code} message")}}).to_string(),
+        );
+        let run = run(&fx, &gate, &["pod", "ls"]);
+        assert_eq!(run.code, i32::from(expected), "{code}: {}", run.stderr);
+        assert!(
+            run.stderr
+                .contains(&format!("{code}: the {code} message\nhint: ")),
+            "{code}: {}",
+            run.stderr
+        );
+    }
 }
 
 #[test]

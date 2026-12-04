@@ -6,8 +6,9 @@
 //! administrator and every tenant act through the real `stratum` client.
 //! Every child is killed when its test ends, whatever the outcome. A
 //! scenario that must show what reached the pod server puts a recording
-//! proxy between the gate and the pod server; the controller always talks
-//! to the pod server directly.
+//! proxy between the gate and the pod server and, where the controller's
+//! calls matter too, a second one between the controller and the pod
+//! server; otherwise both talk to the pod server directly.
 //!
 //! The target fails, and does not skip, when `STRATUM_TEST_POD_SERVER` does
 //! not name the pod server binary.

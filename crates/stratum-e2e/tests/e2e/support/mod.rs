@@ -1,6 +1,7 @@
 //! Support for the end-to-end scenarios: the built binaries, child
 //! processes, raw HTTP, the client runner, the three-process stack, the
-//! recording proxy and the offline `stratumd` commands.
+//! recording proxy, uploads held part-way and the offline `stratumd`
+//! commands.
 
 pub(crate) mod binaries;
 pub(crate) mod http;
@@ -8,6 +9,7 @@ pub(crate) mod offline;
 pub(crate) mod process;
 pub(crate) mod proxy;
 pub(crate) mod stack;
+pub(crate) mod upload;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -157,6 +159,8 @@ pub(crate) mod exit {
     pub(crate) const ARCHIVE_REQUIRED: i32 = 35;
     /// `pod_data_present` (409).
     pub(crate) const POD_DATA_PRESENT: i32 = 36;
+    /// A local check refused the node's answer.
+    pub(crate) const REFUSED: i32 = 7;
     /// A bounded wait ran out (`join --wait-secs`).
     pub(crate) const TIMED_OUT: i32 = 8;
 }

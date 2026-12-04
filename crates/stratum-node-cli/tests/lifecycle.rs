@@ -1,11 +1,12 @@
 //! Step 3a for the client's administrator commands: `member suspend`,
 //! `resume`, `archive`, `remove` and `show` against a fake loopback node
 //! that binds operation IDs to action, member and body bytes, as the
-//! contract requires (E3a.1, E3a.17, E3a.25), and the three new error
-//! codes.
+//! contract requires (E3a.1, E3a.17, E3a.25), and the new error codes.
 
 mod gate_support;
 mod support;
+
+use std::time::{Duration, Instant};
 
 use gate_support::StandInGate;
 use serde_json::{json, Value as Json};
@@ -229,7 +230,89 @@ fn e3a_2_a_wait_stops_when_the_member_is_resumed_meanwhile() {
         &["member", "suspend", &did, "--wait=60", "--yes"],
     );
     assert_eq!(run.code, i32::from(exit::REFUSED), "{}", run.stderr);
-    assert!(run.stderr.contains("became active"), "{}", run.stderr);
+    assert!(run.stderr.contains("is now active"), "{}", run.stderr);
+}
+
+/// R33: a resend of a suspension whose stored answer says `enforced`,
+/// after the member was resumed, does not report enforcement: `--wait`
+/// reads the member first, finds it active, and refuses.
+#[test]
+fn e3a_2_a_wait_after_a_stale_enforced_answer_reads_the_member_first() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    node.with(|st| st.suspend_answer_enforcement = "enforced");
+    let did = member().to_string();
+    let first = run_json(
+        &fx,
+        &node,
+        &["member", "suspend", &did, "--operation-id", "s-1", "--yes"],
+    );
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    assert_eq!(first.json()["enforcement"], "enforced");
+    assert_eq!(
+        run(&fx, &node, &["member", "resume", &did, "--yes"]).code,
+        0
+    );
+    node.take();
+
+    let resent = run_json(
+        &fx,
+        &node,
+        &[
+            "member",
+            "suspend",
+            &did,
+            "--operation-id",
+            "s-1",
+            "--wait=30",
+            "--yes",
+        ],
+    );
+    assert_eq!(resent.code, i32::from(exit::REFUSED), "{}", resent.stderr);
+    assert!(resent.stderr.contains("is now active"), "{}", resent.stderr);
+    assert!(
+        !resent.stdout.contains("enforced"),
+        "no enforcement is reported: {}",
+        resent.stdout
+    );
+    let requests = node.take();
+    assert!(
+        requests.iter().any(
+            |r| r.method == "GET" && r.path == format!("/api/v1/members/{}", member().to_hex())
+        ),
+        "the member was read after the stored answer"
+    );
+}
+
+/// R34: each read inside `--wait` is bounded by the time left, so a node
+/// that holds the read does not stretch a one-second wait; the wait ends
+/// with exit 8, not exit 2 after the 30 s request timeout.
+#[test]
+fn e3a_2_a_held_read_does_not_outlast_the_wait() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    node.with(|st| {
+        st.enforce_after_reads = 1_000;
+        st.stall_member_reads = Some(Duration::from_secs(8));
+    });
+    let did = member().to_string();
+    let started = Instant::now();
+    let run = run(
+        &fx,
+        &node,
+        &["member", "suspend", &did, "--wait=1", "--yes"],
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(run.code, i32::from(exit::TIMED_OUT), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("still enforcing after 1 s"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the held read was cut off with the wait: {elapsed:?}"
+    );
 }
 
 #[test]
@@ -401,6 +484,45 @@ fn e3a_17_remove_after_an_archive_cites_it_in_json() {
     assert!(report["grants_notice"]
         .as_str()
         .is_some_and(|text| text.contains("regains")));
+}
+
+/// R35: the answer must record what the request asked for: a waiver for
+/// `--no-archive`, an archive otherwise. Either mismatch is refused.
+#[test]
+fn e3a_17_an_answer_that_contradicts_the_archive_request_is_refused() {
+    let fx = Fixture::new();
+    let did = member().to_string();
+    for (flags, archive, says) in [
+        (&[][..], json!("waived"), "required an archive"),
+        (
+            &["--no-archive"][..],
+            json!("ab".repeat(32)),
+            "waived the archive",
+        ),
+    ] {
+        let node = node_with("active");
+        assert_eq!(
+            run(&fx, &node, &["member", "suspend", &did, "--yes"]).code,
+            0
+        );
+        node.force(
+            &member_path("remove"),
+            200,
+            &json!({"state": "removed", "purge_not_before": 1_702_593_000, "archive": archive})
+                .to_string(),
+        );
+        let mut args = vec!["member", "remove", did.as_str(), "--yes"];
+        args.extend_from_slice(flags);
+        let run = run(&fx, &node, &args);
+        assert_eq!(
+            run.code,
+            i32::from(exit::REFUSED),
+            "{flags:?}: {}",
+            run.stderr
+        );
+        assert!(run.stderr.contains(says), "{flags:?}: {}", run.stderr);
+        assert!(!run.stdout.contains("removed"), "{flags:?}: {}", run.stdout);
+    }
 }
 
 #[test]
@@ -595,6 +717,8 @@ fn the_new_error_codes_map_to_their_exit_codes_with_a_hint() {
         ("suspended", 403, exit::SUSPENDED),
         ("archive_required", 409, exit::ARCHIVE_REQUIRED),
         ("pod_data_present", 409, exit::POD_DATA_PRESENT),
+        ("lease_expired", 503, exit::LEASE_EXPIRED),
+        ("pod_unavailable", 503, exit::POD_UNAVAILABLE),
     ] {
         node.force(
             "/api/v1/invitations",
@@ -618,7 +742,11 @@ fn the_new_error_codes_map_to_their_exit_codes_with_a_hint() {
         let last = run.stderr.trim().lines().last().unwrap_or("");
         let value: Json = serde_json::from_str(last).expect("json error");
         assert_eq!(value["error"]["code"], code);
-        assert!(value["error"]["hint"].is_string(), "{value}");
+        let hint = value["error"]["hint"].as_str().expect("a hint");
+        assert!(
+            !hint.contains("  ") && !hint.contains('\n'),
+            "{code}: the hint is one line with single spaces: {hint:?}"
+        );
         assert_eq!(value["exit_code"], expected);
     }
     let run = fx.run(

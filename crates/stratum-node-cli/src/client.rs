@@ -17,7 +17,7 @@ use crate::wire::ErrorEnvelope;
 pub(crate) const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The time allowed for one whole request and response.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `User-Agent` sent with every request.
 const USER_AGENT: &str = concat!("stratum/", env!("CARGO_PKG_VERSION"));
@@ -156,10 +156,25 @@ impl Client {
         path: &str,
         key: Option<&NostrSecretKey>,
     ) -> Result<Response, CliError> {
+        self.get_with_timeout(path, key, REQUEST_TIMEOUT)
+    }
+
+    /// As [`get`](Self::get), allowing `timeout` for the whole exchange
+    /// instead of the usual 30 seconds; for a read inside a bounded wait,
+    /// which must not outlast the wait.
+    pub(crate) fn get_with_timeout(
+        &self,
+        path: &str,
+        key: Option<&NostrSecretKey>,
+        timeout: Duration,
+    ) -> Result<Response, CliError> {
         let url = self.url(path);
         let mut request = self
             .agent
             .get(connect_url(&self.origin, path))
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .header("Host", self.origin.authority());
         if let Some(key) = key {
             let authorization = sign(key, "GET", &url, None)?;

@@ -12,7 +12,7 @@ use stratum_node_core::{
     SuspendResponse, UnixTime,
 };
 
-use crate::client::Client;
+use crate::client::{Client, REQUEST_TIMEOUT};
 use crate::error::CliError;
 use crate::exit;
 use crate::output::sanitize;
@@ -36,6 +36,11 @@ pub const DEFAULT_ENFORCEMENT_WAIT: Duration = Duration::from_secs(330);
 
 /// The pause between reads of the member while waiting for enforcement.
 const ENFORCEMENT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The least time one read inside the wait is allowed, so that the last
+/// read, made when the wait has all but run out, can still be answered. A
+/// wait therefore ends at most this long after its limit.
+const MIN_WAIT_READ: Duration = Duration::from_secs(1);
 
 /// The time allowed for an archive request. The node pauses writes, waits
 /// for the gate to drain, then compresses and encrypts the pod, as for a
@@ -166,17 +171,22 @@ impl Session {
     /// requests) or `enforced` (it admits none).
     ///
     /// With [`SuspendOptions::wait`], the member is then read with
-    /// `GET /api/v1/members/<pk>` every two seconds until enforcement is
-    /// `enforced`. A resend of the same operation returns the answer stored
-    /// when the suspension committed, so only the read is current.
+    /// `GET /api/v1/members/<pk>` at once, and every two seconds after that
+    /// until enforcement is `enforced`; the enforcement printed is the
+    /// read's, never the answer's. A resend of the same operation returns
+    /// the answer stored when the suspension committed, which may say
+    /// `enforced` for a member resumed since, so only the read is current.
+    /// Each read is allowed only the time left in the wait (at least one
+    /// second), so the wait ends within about a second of its limit.
     ///
     /// # Errors
     ///
     /// [`CliError::NotConfirmed`]; [`CliError::Refused`] when the answer is
-    /// not `suspended`, or when the member stops being suspended under
-    /// that suspension while waiting; [`CliError::TimedOut`] when the wait
-    /// runs out while still `enforcing`; and key, transport, protocol and
-    /// server errors (`conflict` from a state that cannot be suspended).
+    /// not `suspended`, or when the member is not, or stops being,
+    /// suspended under that suspension; [`CliError::TimedOut`] when the
+    /// wait runs out while still `enforcing`, or while a read is
+    /// unanswered; and key, transport, protocol and server errors
+    /// (`conflict` from a state that cannot be suspended).
     ///
     /// # Examples
     ///
@@ -219,16 +229,18 @@ impl Session {
         let mut enforcement = answer.enforcement;
         let mut waited = None;
         if let Some(limit) = options.wait {
+            // Always read: on a resend the answer is the stored one, and
+            // its enforcement may belong to a suspension since resumed.
+            let started = Instant::now();
             if enforcement != Enforcement::Enforced {
-                let started = Instant::now();
                 self.output().note(&format!(
                     "suspension {} is enforcing; waiting up to {} s for it to be enforced",
                     answer.suspension,
                     limit.as_secs()
                 ))?;
-                enforcement = self.wait_enforced(&member, answer.suspension, limit)?;
-                waited = Some(started.elapsed().as_secs());
             }
+            enforcement = self.wait_enforced(&member, answer.suspension, limit)?;
+            waited = Some(started.elapsed().as_secs());
         }
         self.output().json(&json!({
             "operation_id": sent.operation_id.as_str(),
@@ -407,7 +419,8 @@ impl Session {
     /// # Errors
     ///
     /// [`CliError::NotConfirmed`], [`CliError::Refused`] when the answer is
-    /// not `removed` or does not record the waiver that was asked for, and
+    /// not `removed`, or records a waiver for a request that required an
+    /// archive, or an archive for one that waived it, and
     /// key, transport, protocol and server errors (`archive_required`, and
     /// `conflict` for a member that is not suspended).
     ///
@@ -460,11 +473,20 @@ impl Session {
         if answer.state != MemberState::Removed {
             return Err(unexpected_state(&member, "remove", answer.state));
         }
-        if !options.require_archive && answer.archive != RemovalArchive::Waived {
-            return Err(CliError::Refused(format!(
-                "the node removed {member} citing archive {}, but this request waived the archive",
-                answer.archive
-            )));
+        match (options.require_archive, answer.archive) {
+            (true, RemovalArchive::Archive(_)) | (false, RemovalArchive::Waived) => {}
+            (false, other) => {
+                return Err(CliError::Refused(format!(
+                    "the node removed {member} citing archive {other}, but this request waived \
+                     the archive"
+                )));
+            }
+            (true, other) => {
+                return Err(CliError::Refused(format!(
+                    "the node removed {member} recording archive `{other}`, but this request \
+                     required an archive"
+                )));
+            }
         }
         let archive_line = match answer.archive {
             RemovalArchive::Archive(id) => format!("archive: {id}"),
@@ -572,7 +594,9 @@ impl Session {
     }
 
     /// Reads the member until the suspension numbered `suspension` is
-    /// `enforced`, for at most `limit`.
+    /// `enforced`, for at most `limit`. The first read is made at once;
+    /// each read is allowed only the time left, but at least
+    /// [`MIN_WAIT_READ`].
     fn wait_enforced(
         &self,
         member: &DidNostr,
@@ -582,12 +606,30 @@ impl Session {
         let key = self.key()?;
         let client = self.client()?;
         let deadline = Instant::now() + limit;
+        let still_enforcing = || {
+            CliError::TimedOut(format!(
+                "suspension {suspension} of {member} is still enforcing after {} s: the gate has \
+                 not yet confirmed it; `stratum member show {member}` reports when it is enforced",
+                limit.as_secs()
+            ))
+        };
         loop {
-            let (view, _raw) = read_member(&client, &key, member)?;
+            let allowed = deadline
+                .saturating_duration_since(Instant::now())
+                .clamp(MIN_WAIT_READ, REQUEST_TIMEOUT);
+            let view = match read_member_within(&client, &key, member, allowed) {
+                Ok((view, _raw)) => view,
+                // The read was cut off by the wait's own limit: the wait ran
+                // out, which is not the node being unreachable.
+                Err(CliError::Unreachable { .. }) if Instant::now() >= deadline => {
+                    return Err(still_enforcing())
+                }
+                Err(err) => return Err(err),
+            };
             if view.state != MemberState::Suspended || view.suspension != suspension {
                 return Err(CliError::Refused(format!(
-                    "while waiting, {member} became {} (suspension {}), so suspension \
-                     {suspension} will not be enforced",
+                    "{member} is now {} (suspension {}), so suspension {suspension} will not be \
+                     enforced",
                     view.state, view.suspension
                 )));
             }
@@ -602,12 +644,7 @@ impl Session {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(CliError::TimedOut(format!(
-                    "suspension {suspension} of {member} is still enforcing after {} s: the gate \
-                     has not yet confirmed it; `stratum member show {member}` reports when it is \
-                     enforced",
-                    limit.as_secs()
-                )));
+                return Err(still_enforcing());
             }
             thread::sleep(ENFORCEMENT_POLL_INTERVAL.min(deadline - now));
         }
@@ -641,8 +678,20 @@ fn read_member(
     key: &NostrSecretKey,
     member: &DidNostr,
 ) -> Result<(MemberView, Json), CliError> {
+    read_member_within(client, key, member, REQUEST_TIMEOUT)
+}
+
+/// As [`read_member`], allowing `timeout` for the exchange.
+fn read_member_within(
+    client: &Client,
+    key: &NostrSecretKey,
+    member: &DidNostr,
+    timeout: Duration,
+) -> Result<(MemberView, Json), CliError> {
     let path = format!("{MEMBERS}/{}", member.to_hex());
-    let (view, raw): (MemberView, Json) = client.get(&path, Some(key))?.into_json()?;
+    let (view, raw): (MemberView, Json) = client
+        .get_with_timeout(&path, Some(key), timeout)?
+        .into_json()?;
     if view.did != *member {
         return Err(CliError::Refused(format!(
             "asked for {member}, the node answered with {}",

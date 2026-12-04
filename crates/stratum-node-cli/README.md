@@ -72,7 +72,7 @@ listens only on IPv6 must be addressed as `[::1]`.
 | `stratum member repair <did> [--operation-id id] [--yes]` | Runs provisioning again for a member: restores a missing root ACL and leaves an existing one alone (signed). Asks first. |
 | `stratum member cancel <did> [--operation-id id] [--yes]` | Cancels a `reserved` member, releasing its slot; the invitation stays used (signed). Asks first. |
 | `stratum member show <did>` | One member as it is now (signed, `GET /api/v1/members/<pk>`, never stored): state, generation, suspension number, the time of each step, enforcement, whether the pod is over quota, its size at the last measurement with when and how long it took, `purge_not_before` and the archive reference. |
-| `stratum member suspend <did> [--wait[=<seconds>]] [--operation-id id] [--yes]` | Moves a `provisioned` or `active` member to `suspended` (signed). Every signed request by them, and every signed request to their pod, is refused; their public profile stays readable. No member key and no pod write is involved. Prints the suspension number and `enforcing` (the gate may still admit new requests until it takes the new directory, at most 310 s) or `enforced`. `--wait` then reads the member every 2 s until `enforced`, for at most the given seconds (330 by default; write `--wait=60`); exit 8 if it is still `enforcing`. Asks first. |
+| `stratum member suspend <did> [--wait[=<seconds>]] [--operation-id id] [--yes]` | Moves a `provisioned` or `active` member to `suspended` (signed). Every signed request by them, and every signed request to their pod, is refused; their public profile stays readable. No member key and no pod write is involved. Prints the suspension number and `enforcing` (the gate may still admit new requests until it takes the new directory, at most 310 s) or `enforced`. `--wait` then reads the member at once and every 2 s until `enforced`, for at most the given seconds (330 by default; write `--wait=60`), and reports the enforcement it read; exit 8 if it is still `enforcing`, exit 7 if the member is no longer under that suspension (a resend of an old operation after a resume). Asks first. |
 | `stratum member resume <did> [--operation-id id] [--yes]` | Returns a `suspended` member to the state they had, `provisioned` or `active` (signed). An archive taken during the suspension no longer counts. Asks first. |
 | `stratum member archive <did> [--operation-id id] [--yes]` | The node's encrypted archive of a suspended member's pod data (signed; allows 15 minutes). The suspension must be `enforced`; refused while a backup or another archive runs. Writes pause for every tenant while the node reads the pod, as for a backup. Prints the directory, entry and byte counts and the archive reference. Asks first. |
 | `stratum member remove <did> [--no-archive] [--operation-id id] [--yes]` | Removes a `suspended` member (signed): the slot is freed and the pod unreachable at once; the data stays on disk until the operator runs `stratumd purge`, no earlier than the printed `purge_not_before`. Needs an archive from the current suspension (`archive_required`, exit 35) unless `--no-archive`, which waives it: the prompt and the output say so, and the node records who waived it. Prints that other members' ACLs naming the key are not changed and that the key regains that access if admitted again. Asks first. |
@@ -263,7 +263,11 @@ identical signed request once, and the node returns the response it stored.
 Rerunning `join` after any partial run is safe: it asks the node for the
 tenant's operation first, and a tenant who is already a member continues
 from where the last run stopped without redeeming again. Exit 8 means the pod
-was not provisioned in time; rerun the same command.
+was not provisioned in time; rerun the same command. A key whose membership
+was removed or cancelled is not a member: with a new invitation, `join`
+redeems it and the key joins again under a new generation with an empty pod,
+once the operator has purged its old pod data (until then the node refuses
+with `pod_data_present`, exit 36).
 
 ### The public profile
 
@@ -304,7 +308,10 @@ are refused with `suspended` (exit 34) on `pod`, `profile init` and
 stops before showing the notice and redeems nothing (exit 7, naming the
 suspension). A pod over its quota refuses
 `PUT` with `insufficient_storage` (exit 30); reading and deleting still work.
-Both print a `hint:` line saying what to do.
+A gate that has lost touch with the node's controller refuses pod requests
+with `lease_expired` (exit 37), and one that cannot reach the pod server
+with `pod_unavailable` (exit 38); neither forwards the request, so it can be
+retried. Each prints a `hint:` line saying what to do.
 
 Then write, read and export:
 
@@ -395,13 +402,17 @@ manifest's `archive.sha256`.
 | 34 | `suspended` (the membership the request depends on, yours or the pod owner's, is suspended) |
 | 35 | `archive_required` (`member remove` needs an archive from the current suspension) |
 | 36 | `pod_data_present` (the key's earlier pod data has not been purged) |
+| 37 | `lease_expired` (the gate has not heard from the node's controller in time; nothing was forwarded) |
+| 38 | `pod_unavailable` (the pod server cannot be reached, or the node has no pods or no canonical origin yet) |
 | 64 | Invalid command line |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
-in Step 2, and 34 to 36 in Step 3a. Server errors are printed as
+in Step 2, and 34 to 38 in Step 3a (`lease_expired` and `pod_unavailable` exited
+21 before 37 and 38 were given to them). Server errors are printed as
 `code: message`, with any validation errors listed below and, for
-`suspended`, `archive_required`, `pod_data_present` and
-`insufficient_storage`, a `hint:` line (the `hint` member under `--json`). Text from the node has control characters escaped. On a
+`suspended`, `archive_required`, `pod_data_present`, `lease_expired`,
+`pod_unavailable` and `insufficient_storage`, a `hint:` line (the `hint`
+member under `--json`). Text from the node has control characters escaped. On a
 pod route the pod server's own error bodies are not in the error envelope;
 they are named after their HTTP status (`not_found: HTTP 404 from the pod
 server`) and never echoed.

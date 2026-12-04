@@ -75,7 +75,11 @@ impl Session {
     ///    with ([`admission_notice_v1_sha256`]).
     /// 2. Ask for the caller's own operation. A caller who is already a
     ///    member (`reserved`, `provisioned` or `active`) continues from
-    ///    where an earlier run stopped, without redeeming again.
+    ///    where an earlier run stopped, without redeeming again. A
+    ///    `suspended` member stops here. A `removed` or `cancelled` key is
+    ///    not a member: it goes on to redeem the new invitation, and the
+    ///    node decides (`pod_data_present` until its old pod data is
+    ///    purged).
     /// 3. Otherwise show the notice and ask for confirmation (a terminal is
     ///    required unless `--yes`), then redeem with the admission claim
     ///    signed by the caller. If the connection fails after the request
@@ -103,7 +107,7 @@ impl Session {
     /// # Errors
     ///
     /// [`CliError::Refused`] for a notice from another node or with another
-    /// hash, a cancelled or removed membership, a response naming another
+    /// hash, a membership cancelled or removed while joining, a response naming another
     /// member or pod URL, or a probe that does not read back; [`CliError::NotConfirmed`];
     /// [`CliError::TimedOut`] when provisioning does not finish in time
     /// (rerun `join` to continue); and key, transport and server errors

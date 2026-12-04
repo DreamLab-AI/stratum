@@ -434,10 +434,27 @@ fn e3a_11_a_replacement_lost_to_a_concurrent_change_writes_nothing() {
         "text/turtle",
         b"<#me> a <http://xmlns.com/foaf/0.1/Person> .\n",
     );
-    gate.fail_once("PUT", &card, 412, "precondition failed");
+    // Another writer replaces the card between the client's read and its
+    // conditional PUT, so the PUT finds another version.
+    let competing = format!(
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<#me> owl:sameAs <{}> ; \
+         <http://xmlns.com/foaf/0.1/name> \"written meanwhile\" .\n",
+        tenant()
+    );
+    gate.lose_race_once(&card, "text/turtle", competing.as_bytes());
     let run = run(&fx, &gate, &["profile", "init", "--replace"]);
     assert_eq!(run.code, i32::from(exit::REFUSED), "{}", run.stderr);
     assert!(run.stderr.contains("changed while"), "{}", run.stderr);
+    assert_eq!(
+        stored(&gate, &card),
+        Some(("text/turtle".to_owned(), competing.into_bytes())),
+        "the competing card survives"
+    );
+    assert_eq!(
+        profile_puts(&gate.take(), &tenant()).len(),
+        1,
+        "one conditional PUT, no second attempt"
+    );
     assert!(stored(&gate, &acl_path(&tenant())).is_none(), "no ACL");
 }
 

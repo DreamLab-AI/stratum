@@ -205,16 +205,35 @@ impl CliError {
         };
         let hint = match code.as_str() {
             "suspended" => {
-                "the node's administrator has suspended a membership this request depends on:                  yours, or that of the pod's owner. Signed requests by or to a suspended member                  are refused until the administrator resumes it; a public profile stays readable                  with `stratum profile show`"
+                "the node's administrator has suspended a membership this request depends on: \
+                 yours, or that of the pod's owner. Signed requests by or to a suspended member \
+                 are refused until the administrator resumes it; a public profile stays readable \
+                 with `stratum profile show`"
             }
             "archive_required" => {
-                "removal needs an archive taken during the member's current suspension: run                  `stratum member archive <did>` first, or pass --no-archive to remove without                  one (the waiver is signed and recorded)"
+                "removal needs an archive taken during the member's current suspension: run \
+                 `stratum member archive <did>` first, or pass --no-archive to remove without \
+                 one (the waiver is signed and recorded)"
             }
             "pod_data_present" => {
-                "this key's pod data from an earlier membership is still on disk: the operator                  must run `stratumd purge --member <did>` once its grace period has passed, and                  then issue a new invitation"
+                "this key's pod data from an earlier membership is still on disk: the operator \
+                 must run `stratumd purge --member <did>` once its grace period has passed, and \
+                 then issue a new invitation"
+            }
+            "lease_expired" => {
+                "the gate has not heard from the node's controller in time, so it refuses pod \
+                 requests; nothing was forwarded. Retry shortly; if it persists, the operator \
+                 should check that stratumd is running"
+            }
+            "pod_unavailable" => {
+                "the node's pod server could not be reached, or the node has no pods or no \
+                 canonical origin yet; nothing about your membership changed. Retry shortly; \
+                 if it persists, tell the operator"
             }
             "insufficient_storage" => {
-                "writes are refused: the pod is over its storage quota (PUT is refused; reading                  and deleting still work), or the node's pod volume is low. Delete data, or ask                  the administrator to raise limits.pod_bytes_per_tenant"
+                "writes are refused: the pod is over its storage quota (PUT is refused; reading \
+                 and deleting still work), or the node's pod volume is low. Delete data, or ask \
+                 the administrator to raise limits.pod_bytes_per_tenant"
             }
             _ => return None,
         };

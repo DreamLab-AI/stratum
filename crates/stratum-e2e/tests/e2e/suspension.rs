@@ -1,5 +1,6 @@
 //! Step 3a: suspension and resumption through the real gate (E3a.4,
-//! E3a.5, E3a.6, E3a.7).
+//! E3a.5, E3a.6, E3a.7), and resends of the member actions through the
+//! real client to the real controller (E3a.25).
 
 use std::io::Write as _;
 use std::net::TcpStream;
@@ -9,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::support::offline::pod_hash;
+use crate::support::upload::start_upload;
 use crate::support::{
     eventually, exit, http, put_acl, random_bytes, root_acl, Stack, Tenant, Upstream,
 };
@@ -69,27 +71,45 @@ fn e3a_4_suspended_requester_is_refused_although_the_acl_grants() {
     );
 }
 
-/// E3a.5: with B's key file deleted, the administrator suspends B; nothing
-/// reaches the pod server from the gate during the suspension, B's pod data
-/// is unchanged, and the suspension is in force.
+/// The one request the controller may send the pod server while nothing
+/// else happens: the `NodeInfo` health read behind `/readyz`, which the
+/// client calls before every administrator action.
+const HEALTH_READ: &str = "GET /.well-known/nodeinfo/2.1 HTTP/1.1";
+
+/// E3a.5: with B's key file deleted, the administrator suspends B. During
+/// the suspension nothing reaches the pod server from the gate, and from
+/// the controller only the health read the client's `/readyz` causes:
+/// nothing names B's pod and nothing is provisioned. B's pod data is
+/// unchanged, and the suspension is in force.
 #[test]
 fn e3a_5_suspension_needs_no_member_key_and_sends_nothing_to_the_pod_server() {
-    let stack = Stack::fresh_with(Upstream::Recorded, &[]);
+    let stack = Stack::fresh_with(Upstream::RecordedBoth, &[]);
     let b = stack.new_tenant("b");
-    stack.admit(&b);
-    stack.put(&b, "data/kept.bin", &random_bytes(4096)).ok();
 
-    // Positive control: a tenant request is seen by the recorder.
+    // Positive controls: the controller's recorder sees B's provisioning
+    // call, and the gate's recorder sees a tenant request.
+    let before_admission = stack.controller_recorder().connections();
+    stack.admit(&b);
+    let provision = format!("POST /_admin/provision/{} HTTP/1.1", b.pk);
+    let admitted = stack
+        .controller_recorder()
+        .request_lines_since(before_admission);
+    assert!(
+        admitted.contains(&provision),
+        "the controller's recorder sees its provisioning call: {admitted:?}"
+    );
+    stack.put(&b, "data/kept.bin", &random_bytes(4096)).ok();
     let before_control = stack.recorder().upstream_bytes();
     stack.get(&b, "data/kept.bin").expect("B reads");
     assert!(
         stack.recorder().upstream_bytes() > before_control,
-        "the recorder sees what the gate forwards"
+        "the gate's recorder sees what the gate forwards"
     );
 
     let hash_before = pod_hash(&stack.dirs.pods, &b.pk);
     std::fs::remove_file(&b.key).expect("delete B's key file");
     let mark = stack.recorder().upstream_bytes();
+    let controller_mark = stack.controller_recorder().connections();
 
     let report = stack.suspend(&b.did);
     let view = stack.show(&b.did);
@@ -104,8 +124,16 @@ fn e3a_5_suspension_needs_no_member_key_and_sends_nothing_to_the_pod_server() {
     assert_eq!(
         stack.recorder().upstream_bytes(),
         mark,
-        "nothing reached the pod server during the suspension: {:?}",
+        "nothing reached the pod server from the gate during the suspension: {:?}",
         stack.recorder().upstream_since(mark)
+    );
+    let from_controller = stack
+        .controller_recorder()
+        .request_lines_since(controller_mark);
+    assert!(
+        from_controller.iter().all(|line| line == HEALTH_READ),
+        "the controller sent the pod server nothing but its health read during the \
+         suspension: {from_controller:?}"
     );
     assert_eq!(
         pod_hash(&stack.dirs.pods, &b.pk),
@@ -166,41 +194,6 @@ fn signed_ms(from: Instant, to: Instant) -> i128 {
         i128::try_from((to - from).as_millis()).expect("fits")
     } else {
         -i128::try_from((from - to).as_millis()).expect("fits")
-    }
-}
-
-/// An upload whose head and first half of the body have been sent.
-struct Upload {
-    stream: TcpStream,
-    rest: Vec<u8>,
-    target: String,
-}
-
-/// Starts a signed `PUT` of `len` random bytes to `target` as `tenant`,
-/// sending the head and half the body.
-fn start_upload(stack: &Stack, tenant: &Tenant, target: &str, len: usize) -> Upload {
-    let body = random_bytes(len);
-    let request = tenant.signed_request("PUT", target, Some((&body, "application/octet-stream")));
-    let split = http::head_len(&request) + len / 2;
-    let mut stream = TcpStream::connect(stack.gate()).expect("connect to the gate");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("read timeout");
-    stream.write_all(&request[..split]).expect("send head");
-    Upload {
-        stream,
-        rest: request[split..].to_vec(),
-        target: target.to_owned(),
-    }
-}
-
-impl Upload {
-    /// Sends the rest of the body and reads the answer.
-    fn finish(mut self) -> (String, http::Response) {
-        self.stream.write_all(&self.rest).expect("send the rest");
-        let response =
-            http::read_response(&mut self.stream, Vec::new()).expect("an answer to the upload");
-        (self.target, response)
     }
 }
 
@@ -312,8 +305,11 @@ fn e3a_6_uploads_in_flight_are_refused_after_the_body_and_never_forwarded() {
 }
 
 /// E3a.7: resume returns B to `active` and P to `provisioned`; their own
-/// access and others' access to their pods works again; a grant A withdrew
-/// while B was suspended stays withdrawn.
+/// access and others' access to their pods is again what that state gives:
+/// A reads B's under B's grant, and A's request to P's pod is 404 as it was
+/// before the suspension (a `provisioned` owner's pod admits only the
+/// owner, whatever the ACL grants), not 403 `suspended`. A grant A
+/// withdrew while B was suspended stays withdrawn.
 #[test]
 fn e3a_7_resume_returns_each_remembered_state_and_a_withdrawn_grant_stays_withdrawn() {
     let stack = Stack::fresh(&[]);
@@ -328,8 +324,15 @@ fn e3a_7_resume_returns_each_remembered_state_and_a_withdrawn_grant_stays_withdr
     stack.put(&p, "p.txt", b"P's").ok();
     put_acl(&stack, &a, "", &root_acl(&a, &[(&b, "acl:Read")]));
     put_acl(&stack, &b, "", &root_acl(&b, &[(&a, "acl:Read")]));
+    put_acl(&stack, &p, "", &root_acl(&p, &[(&a, "acl:Read")]));
     assert_eq!(stack.get(&b, &a.pod("a.txt")).expect("B reads A's"), b"A's");
     assert_eq!(stack.get(&a, &b.pod("b.txt")).expect("A reads B's"), b"B's");
+    // P is `provisioned`: although P's ACL grants A read, P's pod admits
+    // only P.
+    let before = stack
+        .get(&a, &p.pod("p.txt"))
+        .expect_err("a provisioned owner's pod admits only the owner");
+    assert_eq!(before.code, exit::NOT_FOUND, "{before}");
 
     stack.suspend(&b.did);
     stack.suspend(&p.did);
@@ -337,6 +340,7 @@ fn e3a_7_resume_returns_each_remembered_state_and_a_withdrawn_grant_stays_withdr
         ("B on own", b.pod("b.txt"), stack.get(&b, "b.txt")),
         ("A on B's", b.pod("b.txt"), stack.get(&a, &b.pod("b.txt"))),
         ("P on own", p.pod("p.txt"), stack.get(&p, "p.txt")),
+        ("A on P's", p.pod("p.txt"), stack.get(&a, &p.pod("p.txt"))),
     ] {
         let run = run.expect_err("refused while suspended");
         assert_eq!(run.code, exit::SUSPENDED, "{who} {target}: {run}");
@@ -357,9 +361,93 @@ fn e3a_7_resume_returns_each_remembered_state_and_a_withdrawn_grant_stays_withdr
         b"B's"
     );
     assert_eq!(stack.get(&p, "p.txt").expect("P reads own"), b"P's");
+    let after = stack
+        .get(&a, &p.pod("p.txt"))
+        .expect_err("P is provisioned again");
+    assert_eq!(
+        after.code,
+        exit::NOT_FOUND,
+        "A's request to P's pod is answered as for a provisioned owner again: {after}"
+    );
     stack.put(&p, "after.txt", b"P writes again").ok();
     let withdrawn = stack
         .get(&b, &a.pod("a.txt"))
         .expect_err("the withdrawn grant stays withdrawn");
     assert_eq!(withdrawn.code, exit::FORBIDDEN, "{withdrawn}");
+}
+
+/// E3a.25 through the real client and controller: a resend of `suspend`,
+/// `resume` and `remove` with its operation ID gets the stored answer; the
+/// same ID for another action, or with another body, is 409. A resend of
+/// an old suspension with `--wait`, after a resume, reads the member and
+/// refuses rather than report enforcement.
+#[test]
+fn e3a_25_resends_through_the_real_client_get_the_stored_answer() {
+    let stack = Stack::fresh(&[]);
+    let b = stack.new_tenant("b");
+    stack.admit(&b);
+
+    let first = stack
+        .member_action("suspend", &b.did, &["--operation-id", "s-1", "--wait=60"])
+        .ok();
+    let again = stack
+        .member_action("suspend", &b.did, &["--operation-id", "s-1", "--wait=60"])
+        .ok();
+    for field in ["state", "suspension", "directory_rev"] {
+        assert_eq!(
+            again.json()[field],
+            first.json()[field],
+            "{field}: {first}\n{again}"
+        );
+    }
+    assert_eq!(again.json()["enforcement"], "enforced", "{again}");
+    let other_action = stack
+        .member_action("resume", &b.did, &["--operation-id", "s-1"])
+        .code(exit::CONFLICT);
+    assert!(other_action.text().contains("conflict"), "{other_action}");
+
+    let resumed = stack
+        .member_action("resume", &b.did, &["--operation-id", "r-1"])
+        .ok();
+    assert_eq!(resumed.json()["state"], "active", "{resumed}");
+    let resumed_again = stack
+        .member_action("resume", &b.did, &["--operation-id", "r-1"])
+        .ok();
+    assert_eq!(resumed_again.json()["state"], "active", "{resumed_again}");
+
+    // The stored answer to s-1 says `suspended`; the member is active.
+    let stale = stack
+        .member_action("suspend", &b.did, &["--operation-id", "s-1", "--wait=10"])
+        .code(exit::REFUSED);
+    assert!(stale.text().contains("is now active"), "{stale}");
+    assert_eq!(stack.show(&b.did)["state"], "active");
+
+    stack
+        .member_action("suspend", &b.did, &["--operation-id", "s-2", "--wait=60"])
+        .ok();
+    let removed = stack
+        .member_action(
+            "remove",
+            &b.did,
+            &["--operation-id", "rm-1", "--no-archive"],
+        )
+        .ok();
+    let removed_again = stack
+        .member_action(
+            "remove",
+            &b.did,
+            &["--operation-id", "rm-1", "--no-archive"],
+        )
+        .ok();
+    for field in ["state", "archive", "purge_not_before"] {
+        assert_eq!(
+            removed_again.json()[field],
+            removed.json()[field],
+            "{field}: {removed}\n{removed_again}"
+        );
+    }
+    let other_body = stack
+        .member_action("remove", &b.did, &["--operation-id", "rm-1"])
+        .code(exit::CONFLICT);
+    assert!(other_body.text().contains("conflict"), "{other_body}");
 }

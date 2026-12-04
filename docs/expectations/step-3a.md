@@ -223,6 +223,7 @@ Decisions already taken, so that Step 3a does not close a door:
 | An over-quota owner cannot replace a file with a smaller one | One rule is simpler than a carve-out; the administrator can raise the limit. |
 | A backup started within 310 s of a gate restart does not wait out the replaced gate's lease | The deployment runs one gate process, and a restarted one is gone. A second live gate would need an operator error. Archive is not affected: it requires `enforced`. |
 | A gate restart during a backup or archive pause fails that backup or archive with 503 | Waiting for the new gate would need the pause to track two gates. The administrator runs it again. |
+| A controller restart forgets which gates it had replaced | It matters only if a replaced gate process is still alive, which the deployment does not allow. After a restart every suspension is `enforcing` until the gate polls again or 310 s pass, which is what archive waits for. Code review R20. |
 | Purge needs the whole node stopped | It is rare, and it is the only way to be sure nothing else writes. |
 | Anyone can learn whether a key is a current member | The public profile is the purpose. |
 

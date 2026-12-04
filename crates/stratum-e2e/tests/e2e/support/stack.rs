@@ -247,13 +247,17 @@ fn free_port() -> u16 {
     panic!("no free loopback port in {POD_PORTS:?}");
 }
 
-/// Where the gate sends admitted requests.
+/// How the gate, and the controller, reach the pod server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Upstream {
-    /// Straight to the pod server.
+    /// Both straight to the pod server.
     Direct,
-    /// Through a [`Recorder`] that keeps every byte sent upstream.
+    /// The gate through a [`Recorder`] that keeps every byte it sends
+    /// upstream; the controller straight to the pod server.
     Recorded,
+    /// The gate and the controller each through a [`Recorder`] of its
+    /// own, so every byte that reaches the pod server is seen.
+    RecordedBoth,
 }
 
 /// A node: its directories and its three processes.
@@ -270,6 +274,7 @@ pub(crate) struct Stack {
     pod: Option<Proc>,
     gate: Option<Proc>,
     recorder: Option<Recorder>,
+    controller_recorder: Option<Recorder>,
     // Last, so the processes above are killed before the directories go.
     pub(crate) dirs: Dirs,
 }
@@ -307,8 +312,11 @@ impl Stack {
         let admin_key = dirs.work.join("admin.nsec");
         stratum(&["key", "generate", "--out", path_str(&admin_key)]).ok();
         let mut stack = Self::on(dirs, admin_key);
-        if upstream == Upstream::Recorded {
+        if matches!(upstream, Upstream::Recorded | Upstream::RecordedBoth) {
             stack.recorder = Some(Recorder::start(stack.pod_addr()));
+        }
+        if upstream == Upstream::RecordedBoth {
+            stack.controller_recorder = Some(Recorder::start(stack.pod_addr()));
         }
         stack.start_controller();
         stack.start_pod();
@@ -330,6 +338,7 @@ impl Stack {
             pod: None,
             gate: None,
             recorder: None,
+            controller_recorder: None,
             dirs,
         }
     }
@@ -354,9 +363,14 @@ impl Stack {
     }
 
     /// Starts `stratumd serve` with the pod flags and waits for it to
-    /// announce its address.
+    /// announce its address. Its `--pod-upstream` is the controller's
+    /// recorder when the stack has one, else the pod server.
     pub(crate) fn start_controller(&mut self) {
         assert!(self.controller.is_none(), "controller already running");
+        let pod_upstream = self
+            .controller_recorder
+            .as_ref()
+            .map_or_else(|| self.pod_addr(), Recorder::addr);
         let mut command = Command::new(&binaries().stratumd);
         command
             .arg("serve")
@@ -368,7 +382,7 @@ impl Stack {
             .arg("--control-dir")
             .arg(&self.dirs.control)
             .arg("--pod-upstream")
-            .arg(format!("127.0.0.1:{}", self.pod_port))
+            .arg(pod_upstream.to_string())
             .arg("--pod-data-dir")
             .arg(&self.dirs.pods);
         let mut proc = Proc::spawn("stratumd", command, &self.dirs.logs);
@@ -489,7 +503,14 @@ impl Stack {
     pub(crate) fn recorder(&self) -> &Recorder {
         self.recorder
             .as_ref()
-            .expect("the stack was started with Upstream::Recorded")
+            .expect("the stack was started with Upstream::Recorded or RecordedBoth")
+    }
+
+    /// The recorder between the controller and the pod server.
+    pub(crate) fn controller_recorder(&self) -> &Recorder {
+        self.controller_recorder
+            .as_ref()
+            .expect("the stack was started with Upstream::RecordedBoth")
     }
 
     /// Starts every process again over the same directories (after

@@ -1,9 +1,11 @@
 //! Step 3a: a quota per tenant, measured by the real controller and
 //! enforced by the real gate (E3a.21).
 
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::support::{eventually, exit, http, random_bytes, Stack, AUTHORITY, ORIGIN};
+use crate::support::upload::{start_upload, Upload};
+use crate::support::{eventually, exit, http, random_bytes, Stack, Upstream, AUTHORITY, ORIGIN};
 
 /// The limit the scenario configures: 256 KiB.
 const LIMIT: u64 = 256 * 1024;
@@ -13,14 +15,43 @@ const LIMIT: u64 = 256 * 1024;
 /// shorter interval.
 const MEASURED: Duration = Duration::from_secs(180);
 
+/// The pause between parts of a held upload's body: well inside the
+/// gate's 10 s idle limit for a request body.
+const TRICKLE: Duration = Duration::from_secs(2);
+
+/// Polls `check` every [`TRICKLE`], sending one more byte of `upload`'s body
+/// each time so the gate keeps waiting for it, until `check` returns
+/// `Some` or `timeout` passes.
+fn while_holding<T>(
+    upload: &mut Upload,
+    what: &str,
+    timeout: Duration,
+    mut check: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        upload.trickle(1);
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for {what}"
+        );
+        thread::sleep(TRICKLE);
+    }
+}
+
 /// E3a.21: A fills its pod past a small limit; once measured, A's `PUT` is
-/// 507 (answered on the head alone, without the body), while `GET`, `HEAD`
-/// and `DELETE` work and B's writes are unaffected; deleting brings A below
-/// the limit and the next measurement clears the flag.
+/// 507 (answered on the head alone, without the body), and so is an upload
+/// whose head was admitted before the flag landed and whose body was still
+/// arriving: it is refused after the body and never forwarded. `GET`,
+/// `HEAD` and `DELETE` work and B's writes are unaffected; deleting brings
+/// A below the limit and the next measurement clears the flag.
 #[test]
 fn e3a_21_a_pod_over_its_quota_refuses_puts_until_cleared() {
     let limit = format!("limits.pod_bytes_per_tenant={LIMIT}");
-    let stack = Stack::fresh(&[&limit]);
+    let stack = Stack::fresh_with(Upstream::Recorded, &[&limit]);
     let a = stack.new_tenant("a");
     let b = stack.new_tenant("b");
     stack.admit(&a);
@@ -28,12 +59,53 @@ fn e3a_21_a_pod_over_its_quota_refuses_puts_until_cleared() {
     let view = stack.show(&a.did);
     assert_eq!(view["over_quota"], false, "{view}");
 
+    // An upload to A's pod whose head the gate admits now, while A is
+    // under the limit; its body is held back until the flag has landed.
+    let held_target = a.pod("inflight.bin");
+    let mut upload = start_upload(&stack, &a, &held_target, 64 * 1024);
+    assert!(
+        !upload.answered_early(Duration::from_millis(500)),
+        "the head was admitted: the gate waits for the body"
+    );
+
     let fill = random_bytes(usize::try_from(LIMIT).expect("fits") + 64 * 1024);
     stack.put(&a, "fill.bin", &fill).ok();
-    let view = eventually("A to be measured over quota", MEASURED, || {
+    let view = while_holding(&mut upload, "A to be measured over quota", MEASURED, || {
         let view = stack.show(&a.did);
         (view["over_quota"] == true).then_some(view)
     });
+    // The gate holds the flag once a new write by A is refused.
+    while_holding(&mut upload, "the gate to take the flag", MEASURED, || {
+        let probe = stack.put(&a, "probe.txt", b"p");
+        (probe.code == exit::INSUFFICIENT_STORAGE).then_some(())
+    });
+    assert!(
+        !upload.answered_early(Duration::from_millis(100)),
+        "the held upload is still waiting for its body"
+    );
+    let mark = stack.recorder().upstream_bytes();
+    let (target, response) = upload.finish();
+    assert_eq!(response.status, 507, "{target}: {}", response.text());
+    assert_eq!(
+        response.code().as_deref(),
+        Some("insufficient_storage"),
+        "{target}"
+    );
+    assert!(
+        !stack
+            .recorder()
+            .upstream_since(mark)
+            .contains(&format!("PUT {target} ")),
+        "{target} was never forwarded"
+    );
+    assert!(
+        !stack
+            .dirs
+            .pods
+            .join(target.trim_start_matches('/'))
+            .exists(),
+        "{target} was not stored"
+    );
     assert!(
         view["pod_bytes"]
             .as_u64()
