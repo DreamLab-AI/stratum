@@ -662,8 +662,8 @@ impl Store {
         if current.destroyed || !current.has_reason(reason) {
             return Err(AppKeyError::InvalidTransition);
         }
-        let becomes_enabled = !current.destroy_pending
-            && current.reasons.iter().all(|&existing| existing == reason);
+        let becomes_enabled =
+            !current.destroy_pending && current.reasons.iter().all(|&existing| existing == reason);
         let next_rev = if becomes_enabled {
             current
                 .key_rev
@@ -792,7 +792,10 @@ impl Store {
     /// # Errors
     ///
     /// [`AppKeyError::Database`].
-    pub fn mark_all_app_keys_restored(&mut self, now: UnixTime) -> Result<Vec<AppKey>, AppKeyError> {
+    pub fn mark_all_app_keys_restored(
+        &mut self,
+        now: UnixTime,
+    ) -> Result<Vec<AppKey>, AppKeyError> {
         let tx = self.write()?;
         let sql = format!("{APP_KEY_SELECT} WHERE destroyed = 0 ORDER BY pk");
         let mut stmt = tx.prepare(&sql)?;

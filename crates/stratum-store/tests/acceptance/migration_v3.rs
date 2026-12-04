@@ -153,7 +153,10 @@ fn assert_step2_records_read_as_generation_one(store: &Store, count: usize) {
 /// the grace given; Step 2 audit records are kept byte for byte and one
 /// `store.migrated` record extends the chain from the pre-migration
 /// checkpoint.
-#[expect(clippy::too_many_lines, reason = "checks every migrated column and audit record")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks every migrated column and audit record"
+)]
 #[test]
 fn e3a_23_step2_database_is_migrated() {
     let fx = step2_copy();

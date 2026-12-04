@@ -106,7 +106,10 @@ fn e3b_31_step3a_database_migrates_in_place_to_version_4() {
         let ro = Store::open_read_only(&fx.path).expect("read-only open of Step 3a file");
         assert_eq!(ro.schema_version(), 3, "read as version 3");
         assert_eq!(ro.verify_audit().expect("chain"), checkpoint, "tail");
-        assert!(ro.app_keys().expect("no app_key table yet").is_empty(), "empty");
+        assert!(
+            ro.app_keys().expect("no app_key table yet").is_empty(),
+            "empty"
+        );
         assert!(
             ro.directory_app_keys().expect("empty").is_empty(),
             "directory app_keys empty on v3"
@@ -123,7 +126,9 @@ fn e3b_31_step3a_database_migrates_in_place_to_version_4() {
     let after_members = store.members().expect("members");
     assert_eq!(after_members, before_members, "members preserved exactly");
     assert!(
-        after_members.iter().any(|m| m.state() == MemberState::Suspended),
+        after_members
+            .iter()
+            .any(|m| m.state() == MemberState::Suspended),
         "suspended member kept"
     );
 

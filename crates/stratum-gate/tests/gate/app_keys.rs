@@ -273,7 +273,10 @@ async fn e3b_9_proxy_listener_body_budget_leaves_member_headroom() {
     // Release upstream so member and held proxy request both finish cleanly.
     h.upstream.set(Behaviour::Respond(ok_response()));
     let r_member = send(h.addr, &signed_put_nonce(&h, &h.a, &target, &big)).await;
-    assert_eq!(r_member.status, 201, "member succeeds during proxy saturation");
+    assert_eq!(
+        r_member.status, 201,
+        "member succeeds during proxy saturation"
+    );
     gate_release.notify_waiters();
     let r1 = hold_task.await.expect("join");
     assert_eq!(r1.status, 201, "held proxy request completes");

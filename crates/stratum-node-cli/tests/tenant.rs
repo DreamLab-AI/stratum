@@ -1279,7 +1279,11 @@ fn e3b_11a_pod_429_retries_with_fresh_nonce_up_to_five_times() {
         .iter()
         .map(|r| r.authorization.as_deref().expect("signed"))
         .collect();
-    assert_eq!(auths.len(), 3, "every retry carries a fresh signature/nonce");
+    assert_eq!(
+        auths.len(),
+        3,
+        "every retry carries a fresh signature/nonce"
+    );
 
     // 6 refusals -> 1 initial + 5 retries = 6 attempts total, then reports 429.
     gate.with(|st| {

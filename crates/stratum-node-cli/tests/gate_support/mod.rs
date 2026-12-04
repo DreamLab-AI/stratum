@@ -562,7 +562,11 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
     }
     if st.rate_limited_next > 0 && path.starts_with("/pods/") && req.authorization.is_some() {
         st.rate_limited_next -= 1;
-        let mut reply = envelope(429, "rate_limited", "signed pod request rate limit exceeded");
+        let mut reply = envelope(
+            429,
+            "rate_limited",
+            "signed pod request rate limit exceeded",
+        );
         reply.headers.push((
             "Retry-After".to_owned(),
             st.rate_limit_retry_after.to_string(),

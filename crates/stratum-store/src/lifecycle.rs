@@ -489,7 +489,9 @@ impl Store {
             Actor::Principal(admin),
             did,
             current.generation(),
-            mutation.operation_id().map(stratum_node_core::OperationId::as_str),
+            mutation
+                .operation_id()
+                .map(stratum_node_core::OperationId::as_str),
             bound.now(),
         )?;
         let response = respond(&updated);
@@ -565,7 +567,9 @@ impl Store {
             Actor::Principal(admin),
             did,
             current.generation(),
-            mutation.operation_id().map(stratum_node_core::OperationId::as_str),
+            mutation
+                .operation_id()
+                .map(stratum_node_core::OperationId::as_str),
             bound.now(),
         )?;
         let response = respond(&updated);

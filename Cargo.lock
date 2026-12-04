@@ -2077,9 +2077,13 @@ dependencies = [
  "rustix",
  "serde_json",
  "sha2",
+ "stratum-gate",
  "stratum-node-core",
+ "stratum-signer",
+ "stratum-store",
  "tar",
  "tempfile",
+ "tokio",
  "zstd",
 ]
 

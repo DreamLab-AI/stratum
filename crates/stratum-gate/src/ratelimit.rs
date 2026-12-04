@@ -189,9 +189,7 @@ impl PodRateLimiter {
             a_bucket.tokens -= SCALE;
         }
         let n_burst = self.limits.node_burst;
-        let n_bucket = guard
-            .node
-            .get_or_insert_with(|| Bucket::full(n_burst, now));
+        let n_bucket = guard.node.get_or_insert_with(|| Bucket::full(n_burst, now));
         n_bucket.tokens -= SCALE;
         // Periodically drop fully refilled per-principal entries so memory
         // stays bounded to active principals.
@@ -315,10 +313,7 @@ mod tests {
         for step in 0..=1000u64 {
             let now = Duration::from_millis(step * 10);
             for _ in 0..5 {
-                if limiter
-                    .try_take(now, &alice, ListenerKind::Member)
-                    .is_ok()
-                {
+                if limiter.try_take(now, &alice, ListenerKind::Member).is_ok() {
                     admitted += 1;
                 }
             }
@@ -376,16 +371,8 @@ mod tests {
             );
         }
         // Exhaust node bucket with a (2 tokens).
-        assert_eq!(
-            limiter.try_take(t0, &a, ListenerKind::Member),
-            Ok(()),
-            "1"
-        );
-        assert_eq!(
-            limiter.try_take(t0, &a, ListenerKind::Member),
-            Ok(()),
-            "2"
-        );
+        assert_eq!(limiter.try_take(t0, &a, ListenerKind::Member), Ok(()), "1");
+        assert_eq!(limiter.try_take(t0, &a, ListenerKind::Member), Ok(()), "2");
         // Now b is refused by node bucket with Retry-After >= 1, and b's
         // principal bucket is NOT decremented.
         let retry = limiter

@@ -75,7 +75,10 @@ fn admit_active_member(
 
 /// E3b.30: every key transition writes an audit record carrying actor, target,
 /// generation, rev and `operation_id`, and a failed guard writes nothing.
-#[expect(clippy::too_many_lines, reason = "exercises every key lifecycle transition in order")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises every key lifecycle transition in order"
+)]
 #[test]
 fn e3b_30_key_transitions_are_audited_and_failed_guards_write_nothing() {
     let fx = fixture();
@@ -138,7 +141,10 @@ fn e3b_30_key_transitions_are_audited_and_failed_guards_write_nothing() {
         "generation"
     );
     assert_eq!(
-        last.record().detail().get("operation_id").map(String::as_str),
+        last.record()
+            .detail()
+            .get("operation_id")
+            .map(String::as_str),
         Some("op-create"),
         "operation_id"
     );
@@ -146,7 +152,13 @@ fn e3b_30_key_transitions_are_audited_and_failed_guards_write_nothing() {
     // Enable -> rev 2, enabled = true, audited as `key.enabled`, still not in
     // directory until signer confirms enabled at rev 2.
     let enabled = store
-        .enable_app_key(Actor::Principal(alice), app_pk, 1, Some("op-enable"), at(45))
+        .enable_app_key(
+            Actor::Principal(alice),
+            app_pk,
+            1,
+            Some("op-enable"),
+            at(45),
+        )
         .expect("enable");
     assert_eq!(enabled.key_rev(), 2, "rev 2");
     assert!(enabled.is_enabled(), "enabled");
@@ -201,7 +213,11 @@ fn e3b_30_key_transitions_are_audited_and_failed_guards_write_nothing() {
         .expect("disable");
     assert_eq!(disabled.key_rev(), 3, "rev 3");
     assert!(!disabled.is_enabled(), "disabled");
-    assert_eq!(disabled.reasons(), &[KeyDisableReason::Withdrawal], "reason");
+    assert_eq!(
+        disabled.reasons(),
+        &[KeyDisableReason::Withdrawal],
+        "reason"
+    );
     assert!(
         store.directory_app_keys().expect("dir").is_empty(),
         "dropped from directory immediately on disable"
@@ -245,7 +261,10 @@ fn e3b_30_key_transitions_are_audited_and_failed_guards_write_nothing() {
     assert_eq!(destroyed.key_rev(), 4, "rev 4");
     assert!(destroyed.is_destroyed(), "destroyed");
     assert!(
-        store.undestroyed_app_keys().expect("undestroyed").is_empty(),
+        store
+            .undestroyed_app_keys()
+            .expect("undestroyed")
+            .is_empty(),
         "no longer undestroyed"
     );
     let last = store
@@ -324,7 +343,10 @@ fn suspend_resume_remove_and_restore_update_app_keys() {
     assert!(!key.is_enabled(), "disabled by suspension");
     assert_eq!(key.key_rev(), 3, "rev bumped");
     assert_eq!(key.reasons(), &[KeyDisableReason::Suspension], "suspension");
-    assert!(store.directory_app_keys().expect("dir").is_empty(), "dropped");
+    assert!(
+        store.directory_app_keys().expect("dir").is_empty(),
+        "dropped"
+    );
 
     // Resume -> removes `suspension` and re-enables at rev 4 (still needs
     // signer confirmation at rev 4 before reappearing in directory).

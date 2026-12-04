@@ -608,6 +608,10 @@ impl GateHandle {
 ///
 /// [`StartError`] when a listen address is refused, the boot identifier
 /// cannot be drawn, or a listener cannot be bound.
+#[expect(
+    clippy::too_many_lines,
+    reason = "binds member and optional proxy listeners and starts the directory poller"
+)]
 pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
     if !options.listen.ip().is_loopback() && options.scope != ListenScope::PrivateNetwork {
         return Err(StartError::NotLoopback(options.listen));
@@ -643,7 +647,9 @@ pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
     // The first monotonic reading fixes the system clock's origin.
     let _ = options.clock.monotonic();
     let boot_id = hex::encode(boot);
-    let proxy_budget_cap = options.proxy_body_budget_bytes.min(options.body_budget_bytes);
+    let proxy_budget_cap = options
+        .proxy_body_budget_bytes
+        .min(options.body_budget_bytes);
     let shared = Arc::new(Shared {
         clock: options.clock,
         started_at,
