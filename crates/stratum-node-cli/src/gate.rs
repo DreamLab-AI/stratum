@@ -276,6 +276,10 @@ struct BusyRetries {
 /// How many times a request refused with 503 and `Retry-After` is sent again.
 pub(crate) const BUSY_RETRIES: u32 = 3;
 
+/// How many times a signed pod request refused with 429 and `Retry-After` is
+/// sent again with a fresh signature and nonce (E3b.11a).
+pub(crate) const RATE_LIMIT_RETRIES: u32 = 5;
+
 /// The longest wait honoured from a `Retry-After`.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
@@ -320,12 +324,47 @@ impl GateClient {
     }
 
     /// Returns how long to wait before retrying after `head`, or `None`
-    /// when the response is final. Notes the wait.
-    fn retry_delay(&self, head: &Head, attempt: u32) -> Result<Option<Duration>, CliError> {
+    /// when the response is final. Notes the wait when `busy` output is set.
+    ///
+    /// Signed pod requests refused with 429 retry after `Retry-After` up to
+    /// [`RATE_LIMIT_RETRIES`] (5) times with a fresh nonce (E3b.11a).
+    /// Requests with busy retries enabled also retry 503 with `Retry-After`
+    /// up to [`BUSY_RETRIES`] (3) times.
+    fn retry_delay(
+        &self,
+        request: &Request<'_>,
+        key: Option<&NostrSecretKey>,
+        head: &Head,
+        busy_attempt: &mut u32,
+        rate_attempt: &mut u32,
+    ) -> Result<Option<Duration>, CliError> {
+        if key.is_some() && head.status == 429 && request.path.starts_with("/pods/") {
+            if *rate_attempt >= RATE_LIMIT_RETRIES {
+                return Ok(None);
+            }
+            let Some(value) = head.retry_after.as_deref() else {
+                return Ok(None);
+            };
+            let delay = value
+                .trim()
+                .parse::<u64>()
+                .map_or(DATE_RETRY_DELAY, Duration::from_secs)
+                .min(MAX_RETRY_DELAY);
+            *rate_attempt += 1;
+            if let Some(busy) = self.busy {
+                busy.output.note(&format!(
+                    "rate limited by the gate (429); retrying in {} s, signed afresh (retry {} of {})",
+                    delay.as_secs(),
+                    *rate_attempt,
+                    RATE_LIMIT_RETRIES
+                ))?;
+            }
+            return Ok(Some(delay));
+        }
         let Some(busy) = self.busy else {
             return Ok(None);
         };
-        if head.status != 503 || attempt >= busy.attempts {
+        if head.status != 503 || *busy_attempt >= busy.attempts {
             return Ok(None);
         }
         let Some(value) = head.retry_after.as_deref() else {
@@ -336,10 +375,11 @@ impl GateClient {
             .parse::<u64>()
             .map_or(DATE_RETRY_DELAY, Duration::from_secs)
             .min(MAX_RETRY_DELAY);
+        *busy_attempt += 1;
         busy.output.note(&format!(
             "the gate is busy (503); retrying in {} s, signed afresh (retry {} of {})",
             delay.as_secs(),
-            attempt + 1,
+            *busy_attempt,
             busy.attempts
         ))?;
         Ok(Some(delay))
@@ -383,17 +423,23 @@ impl GateClient {
         key: Option<&NostrSecretKey>,
         limit: u64,
     ) -> Result<Buffered, CliError> {
-        let mut attempt = 0;
+        let mut busy_attempt = 0;
+        let mut rate_attempt = 0;
         loop {
             let authorization = match key {
                 Some(key) => Some(self.sign(key, request)?),
                 None => None,
             };
             let response = self.fetch_with(request, authorization.as_deref(), limit)?;
-            match self.retry_delay(&response.head, attempt)? {
+            match self.retry_delay(
+                request,
+                key,
+                &response.head,
+                &mut busy_attempt,
+                &mut rate_attempt,
+            )? {
                 Some(delay) => {
                     thread::sleep(delay);
-                    attempt += 1;
                 }
                 None => return Ok(response),
             }
@@ -429,7 +475,8 @@ impl GateClient {
         limit: u64,
     ) -> Result<(Head, Result<Streamed, Vec<u8>>), CliError> {
         let url = self.url(request.path);
-        let mut attempt = 0;
+        let mut busy_attempt = 0;
+        let mut rate_attempt = 0;
         loop {
             let authorization = self.sign(key, request)?;
             let mut response = self.send(request, Some(&authorization))?;
@@ -440,10 +487,15 @@ impl GateClient {
             }
             let mut body = Vec::new();
             copy_capped(&mut response, &url, &mut body, MAX_RESPONSE_BYTES)?;
-            match self.retry_delay(&head, attempt)? {
+            match self.retry_delay(
+                request,
+                Some(key),
+                &head,
+                &mut busy_attempt,
+                &mut rate_attempt,
+            )? {
                 Some(delay) => {
                     thread::sleep(delay);
-                    attempt += 1;
                 }
                 None => return Ok((head, Err(body))),
             }

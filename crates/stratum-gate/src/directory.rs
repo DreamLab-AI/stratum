@@ -14,7 +14,7 @@
 //! that an answer replies to was sent, not from when the answer was applied
 //! (Step 3a review D02, Step 3b review F11).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use serde::Deserialize;
 use stratum_node_core::{DidNostr, DirectoryMemberState, MemberState, UnixTime};
 
 use crate::clock::Clock;
+use crate::ratelimit::PodRateLimiter;
 use tokio::sync::watch;
 
 /// Longest lease the gate grants a directory answer: 300 seconds. An answer
@@ -50,7 +51,16 @@ struct Answer {
     canonical_origin: String,
     pod_writes: PodWrites,
     members: Vec<AnswerMember>,
+    #[serde(default)]
+    app_keys: Vec<AnswerAppKey>,
     limits: AnswerLimits,
+}
+
+/// One listed application key: an enabled key and its active owner.
+#[derive(Debug, Deserialize)]
+struct AnswerAppKey {
+    pk: String,
+    owner: String,
 }
 
 /// One listed member. `state` is read tolerantly: a name this build does
@@ -87,6 +97,10 @@ pub(crate) enum AnswerError {
     MemberState,
     #[error("member listed twice")]
     DuplicateMember,
+    #[error("application key or owner is not a valid public key in lowercase hex")]
+    AppKey,
+    #[error("application key listed twice")]
+    DuplicateAppKey,
 }
 
 /// The canonical origin, split for the `Host` and `Origin` checks.
@@ -146,12 +160,24 @@ pub(crate) enum Access {
     Delete,
 }
 
+/// Which listener accepted a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenerKind {
+    /// The member-facing listener (admits member keys, never application keys).
+    Member,
+    /// The internal `proxy-gate` listener (admits listed application keys only,
+    /// never member keys).
+    Proxy,
+}
+
 /// The two ends of a request, judged again once its body is in.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ends<'a> {
     pub(crate) requester: &'a DidNostr,
     pub(crate) owner: &'a DidNostr,
     pub(crate) access: Access,
+    pub(crate) listener: ListenerKind,
+    pub(crate) is_acl: bool,
 }
 
 /// One applied directory.
@@ -162,6 +188,10 @@ pub(crate) struct Directory {
     pub(crate) origin: Origin,
     pub(crate) pod_writes: PodWrites,
     pub(crate) members: HashMap<DidNostr, Listed>,
+    pub(crate) app_keys: HashMap<DidNostr, DidNostr>,
+    /// Keys listed in both `members` and `app_keys`: refused in both roles
+    /// while the rest of the directory is kept (E3b.9).
+    pub(crate) conflicted: HashSet<DidNostr>,
     pub(crate) max_pod_body_bytes: u64,
     pub(crate) admission_requests_per_minute: u32,
     lease_secs: u64,
@@ -207,16 +237,70 @@ impl Directory {
                 return Err(AnswerError::DuplicateMember);
             }
         }
+        let mut app_keys = HashMap::with_capacity(answer.app_keys.len());
+        let mut conflicted = HashSet::new();
+        for entry in answer.app_keys {
+            let pk = DidNostr::from_hex(&entry.pk).map_err(|_| AnswerError::AppKey)?;
+            if pk.to_hex() != entry.pk {
+                return Err(AnswerError::AppKey);
+            }
+            let owner = DidNostr::from_hex(&entry.owner).map_err(|_| AnswerError::AppKey)?;
+            if owner.to_hex() != entry.owner {
+                return Err(AnswerError::AppKey);
+            }
+            if app_keys.insert(pk, owner).is_some() {
+                return Err(AnswerError::DuplicateAppKey);
+            }
+        }
+        // `app_keys` and `members` are disjoint: any key listed in both is
+        // refused in both roles while the rest of the directory is kept.
+        for (&pk, member) in &mut members {
+            if app_keys.remove(&pk).is_some() {
+                conflicted.insert(pk);
+                member.state = DirectoryMemberState::Unknown;
+            }
+        }
         Ok(Self {
             epoch: answer.epoch,
             rev: answer.rev,
             origin,
             pod_writes: answer.pod_writes,
             members,
+            app_keys,
+            conflicted,
             max_pod_body_bytes: answer.limits.max_pod_body_bytes,
             admission_requests_per_minute: answer.limits.admission_requests_per_minute,
             lease_secs: answer.lease_secs.min(MAX_LEASE_SECS),
         })
+    }
+
+    /// Returns the active owner of a listed application key, or `None` if
+    /// `pk` is not a listed application key, is conflicted, or its owner is
+    /// not `active`.
+    pub(crate) fn app_owner(&self, pk: &DidNostr) -> Option<DidNostr> {
+        if self.conflicted.contains(pk) {
+            return None;
+        }
+        let owner = *self.app_keys.get(pk)?;
+        if self.conflicted.contains(&owner) {
+            return None;
+        }
+        match self.state(&owner) {
+            Some(DirectoryMemberState::Known(MemberState::Active)) => Some(owner),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `pk` is listed as an application key (even if its
+    /// owner is no longer active). Used on the member listener so application
+    /// keys receive 403 `app_forbidden`.
+    pub(crate) fn is_app_key(&self, pk: &DidNostr) -> bool {
+        self.app_keys.contains_key(pk)
+    }
+
+    /// Returns `true` when `pk` was listed in both `members` and `app_keys`.
+    pub(crate) fn is_conflicted(&self, pk: &DidNostr) -> bool {
+        self.conflicted.contains(pk)
     }
 
     /// The state of `pk`, if it is in the directory.
@@ -267,21 +351,35 @@ impl Directory {
     }
 
     /// The membership and quota part of decision 9's re-test, against this
-    /// directory: `suspended` or unknown at either end is refused first,
-    /// then whatever decisions 6 and 8 would refuse now, then a `PUT` to an
-    /// owner over quota.
+    /// directory: on the proxy listener the requester must still be a listed
+    /// application key for `owner` on a non-ACL path; on the member listener
+    /// `suspended` or unknown at either end is refused first, then whatever
+    /// decisions 6 and 8 would refuse now; then a `PUT` to an owner over
+    /// quota.
     fn recheck(&self, ends: Ends<'_>) -> Result<(), WriteRefusal> {
-        let requester = self.requester(ends.requester, ends.owner);
-        let owner = self.owner(ends.owner, ends.requester);
-        let blocked = |s: Standing| matches!(s, Standing::Suspended | Standing::Unknown);
-        if blocked(requester) || blocked(owner) {
-            return Err(WriteRefusal::Suspended);
-        }
-        if requester != Standing::Admitted {
-            return Err(WriteRefusal::NotMember);
-        }
-        if owner != Standing::Admitted {
-            return Err(WriteRefusal::OwnerNotMember);
+        match ends.listener {
+            ListenerKind::Proxy => {
+                if ends.is_acl || self.app_owner(ends.requester) != Some(*ends.owner) {
+                    return Err(WriteRefusal::AppForbidden);
+                }
+            }
+            ListenerKind::Member => {
+                if self.is_app_key(ends.requester) && !self.is_conflicted(ends.requester) {
+                    return Err(WriteRefusal::AppForbidden);
+                }
+                let requester = self.requester(ends.requester, ends.owner);
+                let owner = self.owner(ends.owner, ends.requester);
+                let blocked = |s: Standing| matches!(s, Standing::Suspended | Standing::Unknown);
+                if blocked(requester) || blocked(owner) {
+                    return Err(WriteRefusal::Suspended);
+                }
+                if requester != Standing::Admitted {
+                    return Err(WriteRefusal::NotMember);
+                }
+                if owner != Standing::Admitted {
+                    return Err(WriteRefusal::OwnerNotMember);
+                }
+            }
         }
         if ends.access == Access::Put && self.over_quota(ends.owner) {
             return Err(WriteRefusal::OverQuota);
@@ -309,6 +407,9 @@ pub(crate) enum WriteRefusal {
     Suspended,
     /// The requester is no longer admitted (decision 6's 403).
     NotMember,
+    /// An application key is no longer listed, its owner is no longer active,
+    /// or it used the wrong listener/pod/ACL: 403 `app_forbidden`.
+    AppForbidden,
     /// The owner is no longer admitted (decision 8's 404).
     OwnerNotMember,
     /// A `PUT` to an owner now over quota: 507.
@@ -317,6 +418,9 @@ pub(crate) enum WriteRefusal {
     Paused,
     /// The pod volume is low: 507.
     LowSpace,
+    /// Signed pod-request rate limit exceeded: 429 `rate_limited` with
+    /// `Retry-After` in seconds.
+    RateLimited(u64),
     /// No usable directory: 503.
     NoDirectory,
 }
@@ -473,10 +577,11 @@ impl State {
     /// then, against the directory held now, the membership of both ends
     /// and, for a `PUT`, the owner's quota; then, for a write, `pod_writes`;
     /// and takes a permit for a write. A read takes none and gets `None`.
-    pub(crate) fn take_permit(
+    pub(crate) fn take_permit_with_rate_limit(
         self: &Arc<Self>,
         clock: &dyn Clock,
         ends: Ends<'_>,
+        pod_limiter: Option<&PodRateLimiter>,
     ) -> Result<Option<WritePermit>, WriteRefusal> {
         let mut inner = self.lock();
         // Read after the lock is taken (review R13).
@@ -488,19 +593,34 @@ impl State {
             return Err(WriteRefusal::LeaseExpired);
         }
         directory.recheck(ends)?;
+        if ends.access != Access::Read {
+            match directory.pod_writes {
+                PodWrites::Paused => return Err(WriteRefusal::Paused),
+                PodWrites::LowSpace => return Err(WriteRefusal::LowSpace),
+                PodWrites::Open => {}
+            }
+        }
+        if let Some(limiter) = pod_limiter {
+            if let Err(retry) = limiter.try_take(now, ends.requester, ends.listener) {
+                return Err(WriteRefusal::RateLimited(retry));
+            }
+        }
         if ends.access == Access::Read {
             return Ok(None);
         }
-        match directory.pod_writes {
-            PodWrites::Paused => Err(WriteRefusal::Paused),
-            PodWrites::LowSpace => Err(WriteRefusal::LowSpace),
-            PodWrites::Open => {
-                inner.permits += 1;
-                Ok(Some(WritePermit {
-                    state: Arc::clone(self),
-                }))
-            }
-        }
+        inner.permits += 1;
+        Ok(Some(WritePermit {
+            state: Arc::clone(self),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_permit(
+        self: &Arc<Self>,
+        clock: &dyn Clock,
+        ends: Ends<'_>,
+    ) -> Result<Option<WritePermit>, WriteRefusal> {
+        self.take_permit_with_rate_limit(clock, ends, None)
     }
 
     /// Records that a forwarded write ended at `now` without an answer.
@@ -553,6 +673,8 @@ mod tests {
             requester: &A,
             owner: &A,
             access: Access::Put,
+            listener: ListenerKind::Member,
+            is_acl: false,
         }
     }
 
@@ -839,6 +961,8 @@ mod tests {
             requester,
             owner,
             access,
+            listener: ListenerKind::Member,
+            is_acl: false,
         };
         let now = at(1000);
         apply(

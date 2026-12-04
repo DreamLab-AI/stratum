@@ -174,7 +174,7 @@ pub fn for_server_code(code: &str) -> u8 {
     match code {
         "bad_request" => BAD_REQUEST,
         "unauthorized" => UNAUTHORIZED,
-        "forbidden" => FORBIDDEN,
+        "forbidden" | "app_forbidden" => FORBIDDEN,
         "not_found" => NOT_FOUND,
         "conflict" => CONFLICT,
         "payload_too_large" => PAYLOAD_TOO_LARGE,
@@ -188,7 +188,7 @@ pub fn for_server_code(code: &str) -> u8 {
         "invitation_refused" => INVITATION_REFUSED,
         "invitations_disabled" => INVITATIONS_DISABLED,
         "gate_unavailable" => GATE_UNAVAILABLE,
-        "too_many_requests" => TOO_MANY_REQUESTS,
+        "too_many_requests" | "rate_limited" => TOO_MANY_REQUESTS,
         "misdirected_request" => MISDIRECTED_REQUEST,
         "method_not_allowed" => METHOD_NOT_ALLOWED,
         "insufficient_storage" => INSUFFICIENT_STORAGE,

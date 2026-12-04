@@ -56,6 +56,34 @@ pub(crate) fn sign(
     .expect("signing")
 }
 
+/// An `Authorization` value signed by `key` over `<ORIGIN><target>` with a
+/// unique nonce tag so repeated identical requests in one second have distinct
+/// event IDs.
+pub(crate) fn sign_nonce(
+    key: &NostrSecretKey,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    at: u64,
+) -> String {
+    static NONCE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let url = format!("{ORIGIN}{target}");
+    let n = NONCE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut aux = [0u8; 32];
+    aux[..8].copy_from_slice(&at.to_le_bytes());
+    aux[8..16].copy_from_slice(&n.to_le_bytes());
+    let mut nonce = [0u8; 16];
+    nonce[..8].copy_from_slice(&n.to_be_bytes());
+    nonce[8..16].copy_from_slice(&at.to_be_bytes());
+    key.sign_request_with_nonce(
+        &ExpectedRequest::new(method, &url, body),
+        UnixTime::from_secs(at),
+        &nonce,
+        &aux,
+    )
+    .expect("signing")
+}
+
 // ---------------------------------------------------------------- upstream
 
 /// One request the recording upstream received.
@@ -182,6 +210,8 @@ pub(crate) struct Dir {
     pub(crate) rev: u64,
     pub(crate) pod_writes: &'static str,
     pub(crate) members: Vec<(String, &'static str)>,
+    /// Listed application keys: `(app_pk, owner_pk)`.
+    pub(crate) app_keys: Vec<(String, String)>,
     /// Members sent with `"over_quota":true`; every other member is sent
     /// without the field, which means false.
     pub(crate) over_quota: Vec<String>,
@@ -196,6 +226,7 @@ impl Dir {
             rev: 1,
             pod_writes: "open",
             members,
+            app_keys: Vec::new(),
             over_quota: Vec::new(),
             max_pod_body_bytes: 1024,
             admission_per_minute: 30,
@@ -214,12 +245,23 @@ impl Dir {
                 }
             })
             .collect();
+        let app_keys_field = if self.app_keys.is_empty() {
+            String::new()
+        } else {
+            let entries: Vec<String> = self
+                .app_keys
+                .iter()
+                .map(|(pk, owner)| format!(r#"{{"pk":"{pk}","owner":"{owner}"}}"#))
+                .collect();
+            format!(r#","app_keys":[{}]"#, entries.join(","))
+        };
         format!(
-            r#"{{"epoch":"{}","rev":{},"lease_secs":300,"canonical_origin":"{ORIGIN}","pod_writes":"{}","members":[{}],"limits":{{"max_pod_body_bytes":{},"admission_requests_per_minute":{}}}}}"#,
+            r#"{{"epoch":"{}","rev":{},"lease_secs":300,"canonical_origin":"{ORIGIN}","pod_writes":"{}","members":[{}]{},"limits":{{"max_pod_body_bytes":{},"admission_requests_per_minute":{}}}}}"#,
             self.epoch,
             self.rev,
             self.pod_writes,
             members.join(","),
+            app_keys_field,
             self.max_pod_body_bytes,
             self.admission_per_minute
         )

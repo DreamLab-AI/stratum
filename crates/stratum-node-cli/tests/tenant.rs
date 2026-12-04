@@ -1246,3 +1246,58 @@ fn gateway_errors_map_to_their_exit_codes() {
         );
     }
 }
+
+/// E3b.11a: a member's client waits `Retry-After` on 429 `rate_limited` and
+/// resends with a new signature (new nonce / distinct event ID), at most 5
+/// times, then reports the refusal.
+#[test]
+fn e3b_11a_pod_429_retries_with_fresh_nonce_up_to_five_times() {
+    let fx = Fixture::new();
+    let gate = StandInGate::start(node());
+    gate.add_member(tenant(), MemberState::Active);
+    let file = fx.path("hello.txt");
+    std::fs::write(&file, "hello").expect("write");
+    let file_str = file.to_str().expect("utf8");
+
+    // 2 refusals with Retry-After: 1 -> waits, sends 3 distinct signed requests
+    // and succeeds on the 3rd.
+    gate.with(|st| {
+        st.rate_limited_next = 2;
+        st.rate_limit_retry_after = 1;
+    });
+    let start = std::time::Instant::now();
+    let put = run(&fx, &gate, &["pod", "put", "r.txt", file_str]);
+    let elapsed = start.elapsed();
+    assert_eq!(put.code, 0, "stderr: {}", put.stderr);
+    assert!(
+        elapsed >= std::time::Duration::from_secs(2),
+        "honoured Retry-After: 1 twice (elapsed {elapsed:?})"
+    );
+    let recorded = gate.take();
+    assert_eq!(recorded.len(), 3, "1 initial + 2 retries");
+    let auths: std::collections::HashSet<_> = recorded
+        .iter()
+        .map(|r| r.authorization.as_deref().expect("signed"))
+        .collect();
+    assert_eq!(auths.len(), 3, "every retry carries a fresh signature/nonce");
+
+    // 6 refusals -> 1 initial + 5 retries = 6 attempts total, then reports 429.
+    gate.with(|st| {
+        st.rate_limited_next = 6;
+        st.rate_limit_retry_after = 0;
+    });
+    let get = run(&fx, &gate, &["pod", "get", "r.txt"]);
+    assert_eq!(
+        get.code,
+        i32::from(exit::TOO_MANY_REQUESTS),
+        "stderr: {}",
+        get.stderr
+    );
+    let recorded = gate.take();
+    assert_eq!(recorded.len(), 6, "at most 5 retries (6 attempts total)");
+    let auths: std::collections::HashSet<_> = recorded
+        .iter()
+        .map(|r| r.authorization.as_deref().expect("signed"))
+        .collect();
+    assert_eq!(auths.len(), 6, "all 6 attempts carry distinct signatures");
+}

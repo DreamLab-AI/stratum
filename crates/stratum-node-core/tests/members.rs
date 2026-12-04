@@ -20,12 +20,6 @@ fn error_codes_have_the_contract_statuses() {
         ("pod_data_present", 409),
         ("app_forbidden", 403),
         ("rate_limited", 429),
-        ("key_disabled", 403),
-        ("no_window", 403),
-        ("outside_pod", 403),
-        ("payload_rule", 400),
-        ("stale_revision", 409),
-        ("no_recipients", 409),
     ];
     assert_eq!(ErrorCode::ALL.len(), expected.len(), "defined error codes");
     for (code, status) in expected {

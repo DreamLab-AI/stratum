@@ -131,6 +131,8 @@ pub struct GateState {
     /// Refuse this many more signed pod requests with 503 `gate_unavailable`
     /// and `Retry-After: 0`, as a paused gate does.
     pub busy_next: u32,
+    pub rate_limited_next: u32,
+    pub rate_limit_retry_after: u64,
     /// Owners whose pods are over quota: `PUT` is 507 before the body.
     pub over_quota: BTreeSet<DidNostr>,
     /// (method, path) → a response sent once instead of handling the
@@ -184,6 +186,8 @@ impl StandInGate {
             echo_authorization: false,
             corrupt_probe: false,
             busy_next: 0,
+            rate_limited_next: 0,
+            rate_limit_retry_after: 0,
             over_quota: BTreeSet::new(),
             fail_once: HashMap::new(),
             lose_race_once: HashMap::new(),
@@ -555,6 +559,15 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
                 return Some(envelope(401, "unauthorized", "event already used"));
             }
         }
+    }
+    if st.rate_limited_next > 0 && path.starts_with("/pods/") && req.authorization.is_some() {
+        st.rate_limited_next -= 1;
+        let mut reply = envelope(429, "rate_limited", "signed pod request rate limit exceeded");
+        reply.headers.push((
+            "Retry-After".to_owned(),
+            st.rate_limit_retry_after.to_string(),
+        ));
+        return Some(reply);
     }
     if st.busy_next > 0 && path.starts_with("/pods/") && req.authorization.is_some() {
         st.busy_next -= 1;

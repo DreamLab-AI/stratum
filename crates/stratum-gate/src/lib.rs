@@ -177,17 +177,30 @@ pub use directory::{MAX_LEASE_SECS, TAINT_SECS};
 pub use handler::{BUDGET_RETRY_AFTER_SECS, MAX_ADMISSION_BODY_BYTES, PAUSED_RETRY_AFTER_SECS};
 pub use http::MAX_HEAD_BYTES;
 pub use poller::POLL_WAIT_SECS;
+pub use ratelimit::{
+    PodRateLimits, DEFAULT_APP_KEYS_BURST, DEFAULT_APP_KEYS_RATE, DEFAULT_NODE_BURST,
+    DEFAULT_NODE_RATE, DEFAULT_PRINCIPAL_BURST, DEFAULT_PRINCIPAL_RATE,
+};
 pub use replay::{DEFAULT_REPLAY_CAPACITY, REPLAY_RETENTION_SECS};
 
 use crate::budget::BodyBudget;
-use crate::directory::State;
+use crate::directory::{ListenerKind, State};
 use crate::log::RequestLog;
-use crate::ratelimit::RateLimiter;
+use crate::ratelimit::{PodRateLimiter, RateLimiter};
 use crate::replay::ReplayCache;
 
 /// Most connections served at once: 256. Further callers wait in the
 /// kernel's listen backlog until one closes.
 pub const MAX_CONNECTIONS: usize = 256;
+
+/// Most connections served at once on the proxy listener (`proxy-gate`): 16,
+/// counting toward [`MAX_CONNECTIONS`] so members keep at least 240.
+pub const MAX_PROXY_CONNECTIONS: usize = 16;
+
+/// Default buffered pod request body budget on the proxy listener: 128 MiB,
+/// counting toward [`DEFAULT_BODY_BUDGET_BYTES`] so members keep at least
+/// 384 MiB.
+pub const DEFAULT_PROXY_BODY_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Longest time to receive a complete request head, from accept or from the
 /// end of the previous response: 10 seconds.
@@ -254,7 +267,9 @@ pub(crate) struct Shared {
     pub(crate) state: Arc<State>,
     pub(crate) replay: ReplayCache,
     pub(crate) body_budget: Arc<BodyBudget>,
+    pub(crate) proxy_body_budget: Arc<BodyBudget>,
     pub(crate) limiter: RateLimiter,
+    pub(crate) pod_limiter: Option<PodRateLimiter>,
     pub(crate) log: RequestLog,
     pub(crate) upstream: String,
     pub(crate) tenant_sock: PathBuf,
@@ -276,6 +291,7 @@ enum ListenScope {
 /// Options for [`start`].
 pub struct GateOptions {
     listen: SocketAddr,
+    proxy_listen: Option<SocketAddr>,
     scope: ListenScope,
     upstream: String,
     run_dir: PathBuf,
@@ -284,6 +300,9 @@ pub struct GateOptions {
     timeouts: Timeouts,
     replay_capacity: usize,
     body_budget_bytes: u64,
+    proxy_body_budget_bytes: u64,
+    proxy_max_connections: usize,
+    pod_rate_limits: Option<PodRateLimits>,
     reconnect_max: Duration,
 }
 
@@ -291,6 +310,7 @@ impl std::fmt::Debug for GateOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GateOptions")
             .field("listen", &self.listen)
+            .field("proxy_listen", &self.proxy_listen)
             .field("scope", &self.scope)
             .field("upstream", &self.upstream)
             .field("run_dir", &self.run_dir)
@@ -298,6 +318,9 @@ impl std::fmt::Debug for GateOptions {
             .field("timeouts", &self.timeouts)
             .field("replay_capacity", &self.replay_capacity)
             .field("body_budget_bytes", &self.body_budget_bytes)
+            .field("proxy_body_budget_bytes", &self.proxy_body_budget_bytes)
+            .field("proxy_max_connections", &self.proxy_max_connections)
+            .field("pod_rate_limits", &self.pod_rate_limits)
             .field("reconnect_max", &self.reconnect_max)
             .finish_non_exhaustive()
     }
@@ -311,6 +334,7 @@ impl GateOptions {
     pub fn new(upstream: impl Into<String>, run_dir: impl Into<PathBuf>) -> Self {
         Self {
             listen: DEFAULT_LISTEN,
+            proxy_listen: None,
             scope: ListenScope::LoopbackOnly,
             upstream: upstream.into(),
             run_dir: run_dir.into(),
@@ -326,6 +350,9 @@ impl GateOptions {
             },
             replay_capacity: DEFAULT_REPLAY_CAPACITY,
             body_budget_bytes: DEFAULT_BODY_BUDGET_BYTES,
+            proxy_body_budget_bytes: DEFAULT_PROXY_BODY_BUDGET_BYTES,
+            proxy_max_connections: MAX_PROXY_CONNECTIONS,
+            pod_rate_limits: Some(PodRateLimits::default()),
             reconnect_max: RECONNECT_BACKOFF_MAX,
         }
     }
@@ -335,6 +362,42 @@ impl GateOptions {
     #[must_use]
     pub fn with_listen(mut self, addr: SocketAddr) -> Self {
         self.listen = addr;
+        self
+    }
+
+    /// Enables the second listener on `proxy-gate` for application keys only.
+    /// Must be a loopback address unless
+    /// [`with_bind_private_network`](Self::with_bind_private_network) is set.
+    #[must_use]
+    pub fn with_proxy_listen(mut self, addr: SocketAddr) -> Self {
+        self.proxy_listen = Some(addr);
+        self
+    }
+
+    /// Replaces the proxy listener's buffered pod body budget
+    /// ([`DEFAULT_PROXY_BODY_BUDGET_BYTES`] by default), always capped by the
+    /// global body budget.
+    #[must_use]
+    pub fn with_proxy_body_budget_bytes(mut self, bytes: u64) -> Self {
+        self.proxy_body_budget_bytes = bytes;
+        self
+    }
+
+    /// Replaces the proxy listener's connection limit
+    /// ([`MAX_PROXY_CONNECTIONS`] by default), always capped by
+    /// [`MAX_CONNECTIONS`].
+    #[must_use]
+    pub fn with_proxy_max_connections(mut self, connections: usize) -> Self {
+        self.proxy_max_connections = connections;
+        self
+    }
+
+    /// Replaces the signed pod-request rate limits
+    /// ([`PodRateLimits::default`] by default), or disables them when `None`.
+    /// For tests only (E3b.11a); the gate binary always uses the defaults.
+    #[must_use]
+    pub fn with_pod_rate_limits(mut self, limits: Option<PodRateLimits>) -> Self {
+        self.pod_rate_limits = limits;
         self
     }
 
@@ -461,17 +524,26 @@ pub enum StartError {
 #[derive(Debug)]
 pub struct GateHandle {
     addr: SocketAddr,
+    proxy_addr: Option<SocketAddr>,
     boot_id: String,
     shutdown: Option<oneshot::Sender<()>>,
+    proxy_shutdown: Option<oneshot::Sender<()>>,
     accept: JoinHandle<()>,
+    proxy_accept: Option<JoinHandle<()>>,
     poller: JoinHandle<()>,
     body_budget: Arc<BodyBudget>,
+    proxy_body_budget: Arc<BodyBudget>,
 }
 
 impl GateHandle {
-    /// Returns the address the listener is bound to.
+    /// Returns the address the member listener is bound to.
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Returns the address the proxy listener is bound to, if enabled.
+    pub fn proxy_addr(&self) -> Option<SocketAddr> {
+        self.proxy_addr
     }
 
     /// Returns this gate's boot identifier: 16 random bytes in hex, new at
@@ -504,6 +576,12 @@ impl GateHandle {
         self.body_budget.used()
     }
 
+    /// Returns how many bytes are reserved from the proxy listener's body
+    /// budget now.
+    pub fn proxy_body_bytes_reserved(&self) -> u64 {
+        self.proxy_body_budget.used()
+    }
+
     /// Stops accepting connections and stops the directory client.
     /// Requests already accepted run to completion on their own tasks, so an
     /// upstream write in flight is not abandoned.
@@ -511,21 +589,33 @@ impl GateHandle {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
+        if let Some(tx) = self.proxy_shutdown.take() {
+            let _ = tx.send(());
+        }
         let _ = (&mut self.accept).await;
+        if let Some(mut handle) = self.proxy_accept.take() {
+            let _ = (&mut handle).await;
+        }
         self.poller.abort();
         let _ = (&mut self.poller).await;
     }
 }
 
-/// Starts the gate: binds the listener and starts the directory client.
+/// Starts the gate: binds the listener (and optional proxy listener) and
+/// starts the directory client.
 ///
 /// # Errors
 ///
-/// [`StartError`] when the listen address is refused, the boot identifier
-/// cannot be drawn, or the listener cannot be bound.
+/// [`StartError`] when a listen address is refused, the boot identifier
+/// cannot be drawn, or a listener cannot be bound.
 pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
     if !options.listen.ip().is_loopback() && options.scope != ListenScope::PrivateNetwork {
         return Err(StartError::NotLoopback(options.listen));
+    }
+    if let Some(proxy_listen) = options.proxy_listen {
+        if !proxy_listen.ip().is_loopback() && options.scope != ListenScope::PrivateNetwork {
+            return Err(StartError::NotLoopback(proxy_listen));
+        }
     }
     let mut boot = [0u8; 16];
     getrandom::fill(&mut boot).map_err(|_| StartError::Random)?;
@@ -533,6 +623,16 @@ pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
         .await
         .map_err(StartError::Bind)?;
     let addr = listener.local_addr().map_err(StartError::Bind)?;
+    let proxy_listener = match options.proxy_listen {
+        Some(proxy_addr) => {
+            let bound = TcpListener::bind(proxy_addr)
+                .await
+                .map_err(StartError::Bind)?;
+            let local = bound.local_addr().map_err(StartError::Bind)?;
+            Some((bound, local))
+        }
+        None => None,
+    };
     if !addr.ip().is_loopback() {
         tracing::warn!(
             %addr,
@@ -543,6 +643,7 @@ pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
     // The first monotonic reading fixes the system clock's origin.
     let _ = options.clock.monotonic();
     let boot_id = hex::encode(boot);
+    let proxy_budget_cap = options.proxy_body_budget_bytes.min(options.body_budget_bytes);
     let shared = Arc::new(Shared {
         clock: options.clock,
         started_at,
@@ -550,7 +651,9 @@ pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
         state: Arc::new(State::new(started_at)),
         replay: ReplayCache::new(options.replay_capacity),
         body_budget: BodyBudget::new(options.body_budget_bytes),
+        proxy_body_budget: BodyBudget::new(proxy_budget_cap),
         limiter: RateLimiter::default(),
+        pod_limiter: options.pod_rate_limits.map(PodRateLimiter::new),
         log: RequestLog::new(options.log),
         upstream: options.upstream,
         tenant_sock: options.run_dir.join(TENANT_SOCKET),
@@ -561,28 +664,76 @@ pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
         profile_slots: Arc::new(Semaphore::new(MAX_PROFILE_READS)),
     });
     let body_budget = Arc::clone(&shared.body_budget);
+    let proxy_body_budget = Arc::clone(&shared.proxy_body_budget);
     let poller = tokio::spawn(poller::run(Arc::clone(&shared)));
+    let global_permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let (tx, rx) = oneshot::channel();
-    let accept = tokio::spawn(accept_loop(listener, shared, rx));
+    let accept = tokio::spawn(accept_loop(
+        listener,
+        Arc::clone(&shared),
+        ListenerKind::Member,
+        Arc::clone(&global_permits),
+        None,
+        rx,
+    ));
+    let (proxy_addr, proxy_shutdown, proxy_accept) = match proxy_listener {
+        Some((bound, local)) => {
+            let proxy_cap = options.proxy_max_connections.min(MAX_CONNECTIONS);
+            let proxy_permits = Arc::new(Semaphore::new(proxy_cap));
+            let (ptx, prx) = oneshot::channel();
+            let handle = tokio::spawn(accept_loop(
+                bound,
+                Arc::clone(&shared),
+                ListenerKind::Proxy,
+                Arc::clone(&global_permits),
+                Some(proxy_permits),
+                prx,
+            ));
+            tracing::info!(%local, boot = %boot_id, "stratum-gate proxy listener active");
+            (Some(local), Some(ptx), Some(handle))
+        }
+        None => (None, None, None),
+    };
     tracing::info!(%addr, boot = %boot_id, "stratum-gate listening");
     Ok(GateHandle {
         addr,
+        proxy_addr,
         boot_id,
         shutdown: Some(tx),
+        proxy_shutdown,
         accept,
+        proxy_accept,
         poller,
         body_budget,
+        proxy_body_budget,
     })
 }
 
-/// Accepts at most [`MAX_CONNECTIONS`] connections at once; each runs on its
-/// own task holding a permit.
-async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: oneshot::Receiver<()>) {
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+/// Accepts at most [`MAX_CONNECTIONS`] connections globally (and, for the
+/// proxy listener, at most `listener_permits` of them); each runs on its own
+/// task holding its permit(s).
+async fn accept_loop(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    kind: ListenerKind,
+    global_permits: Arc<Semaphore>,
+    listener_permits: Option<Arc<Semaphore>>,
+    mut stop: oneshot::Receiver<()>,
+) {
     loop {
-        let permit = tokio::select! {
+        let local_permit = match &listener_permits {
+            Some(sem) => tokio::select! {
+                _ = &mut stop => return,
+                permit = Arc::clone(sem).acquire_owned() => match permit {
+                    Ok(permit) => Some(permit),
+                    Err(_) => return,
+                },
+            },
+            None => None,
+        };
+        let global_permit = tokio::select! {
             _ = &mut stop => return,
-            permit = Arc::clone(&permits).acquire_owned() => match permit {
+            permit = Arc::clone(&global_permits).acquire_owned() => match permit {
                 Ok(permit) => permit,
                 Err(_) => return,
             },
@@ -595,12 +746,14 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: onesh
             Ok((stream, _)) => {
                 let shared = Arc::clone(&shared);
                 tokio::spawn(async move {
-                    handler::serve_connection(shared, stream).await;
-                    drop(permit);
+                    handler::serve_connection(shared, stream, kind).await;
+                    drop(global_permit);
+                    drop(local_permit);
                 });
             }
             Err(err) => {
-                drop(permit);
+                drop(global_permit);
+                drop(local_permit);
                 if !matches!(
                     err.kind(),
                     std::io::ErrorKind::ConnectionRefused

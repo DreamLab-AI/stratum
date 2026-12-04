@@ -235,6 +235,15 @@ impl CliError {
                  and deleting still work), or the node's pod volume is low. Delete data, or ask \
                  the administrator to raise limits.pod_bytes_per_tenant"
             }
+            "app_forbidden" => {
+                "this key is not permitted on this listener or path: application keys reach only \
+                 non-ACL paths in their owner's pod through the proxy listener, and member keys \
+                 reach only the member listener"
+            }
+            "rate_limited" => {
+                "the gate refused the signed pod request because the principal, application-key \
+                 or node rate limit is exhausted; wait for Retry-After seconds and try again"
+            }
             _ => return None,
         };
         Some(hint)

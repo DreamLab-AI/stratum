@@ -1,12 +1,248 @@
-//! The admission rate limit (E2.15): at most
-//! `limits.admission_requests_per_minute` redemption requests in each
-//! 60-second window, counted for the whole gate.
+//! Gate rate limits:
+//!
+//! 1. The admission rate limit (E2.15): at most
+//!    `limits.admission_requests_per_minute` redemption requests in each
+//!    60-second window, counted for the whole gate.
+//! 2. The signed pod-request token buckets (E3b.11a): per principal (10/s,
+//!    burst 20), all application keys together (20/s, burst 20), and the
+//!    whole node (40/s, burst 40), keeping the pod server's 10,000-entry
+//!    replay cache from filling.
 
+use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
-use stratum_node_core::UnixTime;
+use stratum_node_core::{DidNostr, UnixTime};
+
+use crate::directory::ListenerKind;
 
 const WINDOW_SECS: u64 = 60;
+
+/// Nanotokens per whole token (`10^9` nanos per second, so `rate` tokens/sec
+/// equals `rate` nanotokens per nanosecond).
+const SCALE: u128 = 1_000_000_000;
+
+/// Default sustained rate for one principal (member or application key):
+/// 10 requests a second.
+pub const DEFAULT_PRINCIPAL_RATE: u32 = 10;
+
+/// Default burst for one principal: 20 requests.
+pub const DEFAULT_PRINCIPAL_BURST: u32 = 20;
+
+/// Default sustained rate for all application keys together: 20 requests a
+/// second.
+pub const DEFAULT_APP_KEYS_RATE: u32 = 20;
+
+/// Default burst for all application keys together: 20 requests.
+pub const DEFAULT_APP_KEYS_BURST: u32 = 20;
+
+/// Default sustained rate for the whole node: 40 requests a second.
+pub const DEFAULT_NODE_RATE: u32 = 40;
+
+/// Default burst for the whole node: 40 requests.
+pub const DEFAULT_NODE_BURST: u32 = 40;
+
+/// Token-bucket limits for signed pod requests (E3b.11a).
+///
+/// The gate's binary always uses [`PodRateLimits::default`]. Tests may pass
+/// scaled limits (or disable them as a negative control) through
+/// [`GateOptions::with_pod_rate_limits`](crate::GateOptions::with_pod_rate_limits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PodRateLimits {
+    /// Sustained requests per second per principal (member or application key).
+    pub per_principal_rate: u32,
+    /// Burst capacity per principal.
+    pub per_principal_burst: u32,
+    /// Sustained requests per second for all application keys combined.
+    pub app_keys_rate: u32,
+    /// Burst capacity for all application keys combined.
+    pub app_keys_burst: u32,
+    /// Sustained requests per second for the whole node.
+    pub node_rate: u32,
+    /// Burst capacity for the whole node.
+    pub node_burst: u32,
+}
+
+impl Default for PodRateLimits {
+    fn default() -> Self {
+        Self {
+            per_principal_rate: DEFAULT_PRINCIPAL_RATE,
+            per_principal_burst: DEFAULT_PRINCIPAL_BURST,
+            app_keys_rate: DEFAULT_APP_KEYS_RATE,
+            app_keys_burst: DEFAULT_APP_KEYS_BURST,
+            node_rate: DEFAULT_NODE_RATE,
+            node_burst: DEFAULT_NODE_BURST,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: u128,
+    last: Duration,
+}
+
+impl Bucket {
+    fn full(burst: u32, now: Duration) -> Self {
+        Self {
+            tokens: u128::from(burst) * SCALE,
+            last: now,
+        }
+    }
+
+    fn refill(&mut self, rate: u32, burst: u32, now: Duration) {
+        let cap = u128::from(burst) * SCALE;
+        if now > self.last {
+            let elapsed_ns = now.saturating_sub(self.last).as_nanos();
+            let added = elapsed_ns.saturating_mul(u128::from(rate));
+            self.tokens = self.tokens.saturating_add(added).min(cap);
+            self.last = now;
+        }
+    }
+
+    fn retry_after_secs(&self, rate: u32) -> u64 {
+        if self.tokens >= SCALE {
+            return 0;
+        }
+        let deficit = SCALE - self.tokens;
+        let rate_u128 = u128::from(rate.max(1));
+        let nanos = deficit.div_ceil(rate_u128);
+        let secs = nanos.div_ceil(SCALE);
+        u64::try_from(secs).unwrap_or(u64::MAX).max(1)
+    }
+
+    fn is_full(&self, burst: u32) -> bool {
+        self.tokens >= u128::from(burst) * SCALE
+    }
+}
+
+#[derive(Debug)]
+struct PodBuckets {
+    principals: HashMap<DidNostr, Bucket>,
+    app_keys: Option<Bucket>,
+    node: Option<Bucket>,
+}
+
+/// Monotonic token-bucket rate limiter for signed pod requests.
+#[derive(Debug)]
+pub(crate) struct PodRateLimiter {
+    limits: PodRateLimits,
+    buckets: Mutex<PodBuckets>,
+}
+
+impl PodRateLimiter {
+    pub(crate) fn new(limits: PodRateLimits) -> Self {
+        Self {
+            limits,
+            buckets: Mutex::new(PodBuckets {
+                principals: HashMap::new(),
+                app_keys: None,
+                node: None,
+            }),
+        }
+    }
+
+    /// Checks whether every applicable bucket currently holds at least one
+    /// token, without consuming any token. Used at the request head so a
+    /// client does not upload a body only to be refused 429.
+    pub(crate) fn peek_available(
+        &self,
+        now: Duration,
+        principal: &DidNostr,
+        listener: ListenerKind,
+    ) -> Result<(), u64> {
+        let mut guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let wait = self.refill_and_wait(&mut guard, now, principal, listener);
+        if wait == 0 {
+            Ok(())
+        } else {
+            Err(wait)
+        }
+    }
+
+    /// Atomically checks that every applicable bucket holds at least one token
+    /// and takes one from each. If any bucket is short, takes nothing and
+    /// returns the longest `Retry-After` in whole seconds (at least 1).
+    pub(crate) fn try_take(
+        &self,
+        now: Duration,
+        principal: &DidNostr,
+        listener: ListenerKind,
+    ) -> Result<(), u64> {
+        let mut guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let wait = self.refill_and_wait(&mut guard, now, principal, listener);
+        if wait > 0 {
+            return Err(wait);
+        }
+        // All applicable buckets hold >= SCALE; take one from each.
+        let p_burst = self.limits.per_principal_burst;
+        let p_bucket = guard
+            .principals
+            .entry(*principal)
+            .or_insert_with(|| Bucket::full(p_burst, now));
+        p_bucket.tokens -= SCALE;
+        if listener == ListenerKind::Proxy {
+            let a_burst = self.limits.app_keys_burst;
+            let a_bucket = guard
+                .app_keys
+                .get_or_insert_with(|| Bucket::full(a_burst, now));
+            a_bucket.tokens -= SCALE;
+        }
+        let n_burst = self.limits.node_burst;
+        let n_bucket = guard
+            .node
+            .get_or_insert_with(|| Bucket::full(n_burst, now));
+        n_bucket.tokens -= SCALE;
+        // Periodically drop fully refilled per-principal entries so memory
+        // stays bounded to active principals.
+        if guard.principals.len() > 256 {
+            let p_rate = self.limits.per_principal_rate;
+            guard.principals.retain(|key, bucket| {
+                if key == principal {
+                    return true;
+                }
+                bucket.refill(p_rate, p_burst, now);
+                !bucket.is_full(p_burst)
+            });
+        }
+        Ok(())
+    }
+
+    fn refill_and_wait(
+        &self,
+        guard: &mut PodBuckets,
+        now: Duration,
+        principal: &DidNostr,
+        listener: ListenerKind,
+    ) -> u64 {
+        let mut wait = 0u64;
+        if let Some(bucket) = guard.principals.get_mut(principal) {
+            bucket.refill(
+                self.limits.per_principal_rate,
+                self.limits.per_principal_burst,
+                now,
+            );
+            wait = wait.max(bucket.retry_after_secs(self.limits.per_principal_rate));
+        } else if self.limits.per_principal_burst == 0 {
+            wait = wait.max(1);
+        }
+        if listener == ListenerKind::Proxy {
+            if let Some(bucket) = guard.app_keys.as_mut() {
+                bucket.refill(self.limits.app_keys_rate, self.limits.app_keys_burst, now);
+                wait = wait.max(bucket.retry_after_secs(self.limits.app_keys_rate));
+            } else if self.limits.app_keys_burst == 0 {
+                wait = wait.max(1);
+            }
+        }
+        if let Some(bucket) = guard.node.as_mut() {
+            bucket.refill(self.limits.node_rate, self.limits.node_burst, now);
+            wait = wait.max(bucket.retry_after_secs(self.limits.node_rate));
+        } else if self.limits.node_burst == 0 {
+            wait = wait.max(1);
+        }
+        wait
+    }
+}
 
 #[derive(Debug, Default)]
 struct Window {
@@ -14,7 +250,7 @@ struct Window {
     count: u32,
 }
 
-/// A fixed-window counter on the injected clock.
+/// A fixed-window counter on the injected clock for admission redemptions.
 #[derive(Debug, Default)]
 pub(crate) struct RateLimiter {
     window: Mutex<Window>,
@@ -46,6 +282,13 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stratum_node_core::NostrSecretKey;
+
+    fn key(byte: u8) -> DidNostr {
+        NostrSecretKey::from_bytes(&[byte; 32])
+            .expect("valid key")
+            .public()
+    }
 
     #[test]
     fn limits_within_a_window() {
@@ -59,5 +302,100 @@ mod tests {
             "over, retry after the window"
         );
         assert_eq!(limiter.check(t(1060), 2), Ok(()), "new window");
+    }
+
+    /// E3b.11a: one principal forwards at most `20 + 10 * T` in `T` seconds,
+    /// all app keys at most `20 + 20 * T`, and the node at most `40 + 40 * T`.
+    #[test]
+    fn e3b_11a_token_buckets_enforce_exact_bounds() {
+        let limiter = PodRateLimiter::new(PodRateLimits::default());
+        let alice = key(1);
+        let mut admitted = 0u64;
+        // Run for 10 seconds in 10 ms steps = 1000 ticks, trying 5 per tick.
+        for step in 0..=1000u64 {
+            let now = Duration::from_millis(step * 10);
+            for _ in 0..5 {
+                if limiter
+                    .try_take(now, &alice, ListenerKind::Member)
+                    .is_ok()
+                {
+                    admitted += 1;
+                }
+            }
+        }
+        assert_eq!(admitted, 20 + 10 * 10, "principal bound 20 + 10*T");
+
+        // All app keys together: 4 distinct app keys over 5 seconds -> 20 + 20*5 = 120.
+        let limiter = PodRateLimiter::new(PodRateLimits::default());
+        let apps = [key(10), key(11), key(12), key(13)];
+        let mut admitted = 0u64;
+        for step in 0..=500u64 {
+            let now = Duration::from_millis(step * 10);
+            for app in &apps {
+                if limiter.try_take(now, app, ListenerKind::Proxy).is_ok() {
+                    admitted += 1;
+                }
+            }
+        }
+        assert_eq!(admitted, 20 + 20 * 5, "app_keys bound 20 + 20*T");
+
+        // Whole node: 6 members over 5 seconds -> 40 + 40*5 = 240.
+        let limiter = PodRateLimiter::new(PodRateLimits::default());
+        let members = [key(20), key(21), key(22), key(23), key(24), key(25)];
+        let mut admitted = 0u64;
+        for step in 0..=500u64 {
+            let now = Duration::from_millis(step * 10);
+            for member in &members {
+                if limiter.try_take(now, member, ListenerKind::Member).is_ok() {
+                    admitted += 1;
+                }
+            }
+        }
+        assert_eq!(admitted, 40 + 40 * 5, "node bound 40 + 40*T");
+    }
+
+    #[test]
+    fn peek_consumes_nothing_and_refusal_is_atomic() {
+        let limiter = PodRateLimiter::new(PodRateLimits {
+            per_principal_rate: 1,
+            per_principal_burst: 5,
+            app_keys_rate: 1,
+            app_keys_burst: 2,
+            node_rate: 1,
+            node_burst: 2,
+        });
+        let a = key(31);
+        let b = key(32);
+        let t0 = Duration::ZERO;
+        // Peek never consumes tokens.
+        for _ in 0..10 {
+            assert_eq!(
+                limiter.peek_available(t0, &a, ListenerKind::Member),
+                Ok(()),
+                "peek ok"
+            );
+        }
+        // Exhaust node bucket with a (2 tokens).
+        assert_eq!(
+            limiter.try_take(t0, &a, ListenerKind::Member),
+            Ok(()),
+            "1"
+        );
+        assert_eq!(
+            limiter.try_take(t0, &a, ListenerKind::Member),
+            Ok(()),
+            "2"
+        );
+        // Now b is refused by node bucket with Retry-After >= 1, and b's
+        // principal bucket is NOT decremented.
+        let retry = limiter
+            .try_take(t0, &b, ListenerKind::Member)
+            .expect_err("node empty");
+        assert!(retry >= 1, "retry >= 1");
+        assert_eq!(
+            limiter.peek_available(t0, &b, ListenerKind::Member),
+            Err(retry),
+            "peek matches"
+        );
     }
 }

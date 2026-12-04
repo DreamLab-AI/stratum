@@ -12,7 +12,9 @@ use stratum_node_core::{
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use crate::directory::{Access, Directory, Ends, ProfileRefusal, Standing, WriteRefusal};
+use crate::directory::{
+    Access, Directory, Ends, ListenerKind, ProfileRefusal, Standing, WriteRefusal,
+};
 use crate::http::{
     parse_request_head, Conn, ConnectionEnd, HeadError, RequestHead, MAX_HEAD_BYTES,
 };
@@ -152,6 +154,25 @@ impl Refusal {
         )
     }
 
+    /// 403 `app_forbidden`: an application key used on the wrong listener,
+    /// pod, ACL or non-pod route, or a member key sent to the proxy listener.
+    fn app_forbidden(message: &'static str, decision: &'static str) -> Self {
+        let code = ErrorCode::APP_FORBIDDEN;
+        Self::new(code.status(), code.as_str(), message, decision)
+    }
+
+    /// 429 `rate_limited`: signed pod-request rate limit exceeded.
+    fn rate_limited(retry_after_secs: u64) -> Self {
+        let code = ErrorCode::RATE_LIMITED;
+        Self::new(
+            code.status(),
+            code.as_str(),
+            "signed pod request rate limit exceeded",
+            "pod_rate_limited",
+        )
+        .with_header("Retry-After", retry_after_secs.max(1).to_string())
+    }
+
     /// A `PUT` to an owner the directory marks over quota.
     fn over_quota() -> Self {
         Self::new(
@@ -189,6 +210,10 @@ impl Refusal {
                 "suspended_after_body",
             ),
             WriteRefusal::NotMember => Self::not_member(),
+            WriteRefusal::AppForbidden => Self::app_forbidden(
+                "application key is not admitted for this request",
+                "app_forbidden_after_body",
+            ),
             WriteRefusal::OwnerNotMember => Self::not_found("owner_not_member"),
             WriteRefusal::OverQuota => Self::over_quota(),
             WriteRefusal::Paused => Self::unavailable("pod writes are paused", "writes_paused")
@@ -199,6 +224,7 @@ impl Refusal {
                 "the pod volume is low on space",
                 "low_space",
             ),
+            WriteRefusal::RateLimited(retry) => Self::rate_limited(retry),
             WriteRefusal::NoDirectory => Self::unavailable("no member directory", "no_directory"),
             WriteRefusal::LeaseExpired => Self::lease_expired(),
         }
@@ -263,7 +289,11 @@ impl Refusal {
 }
 
 /// Serves one accepted connection until it closes.
-pub(crate) async fn serve_connection(shared: Arc<Shared>, stream: TcpStream) {
+pub(crate) async fn serve_connection(
+    shared: Arc<Shared>,
+    stream: TcpStream,
+    listener: ListenerKind,
+) {
     let _ = stream.set_nodelay(true);
     let mut conn = Conn::new(stream);
     loop {
@@ -288,7 +318,7 @@ pub(crate) async fn serve_connection(shared: Arc<Shared>, stream: TcpStream) {
             }
             Ok(head) => {
                 entry.method = Some(head.method.clone());
-                match handle(&shared, &mut conn, &head, &mut entry).await {
+                match handle(&shared, &mut conn, &head, &mut entry, listener).await {
                     Ok(flow) => {
                         shared.log.write(&entry);
                         flow
@@ -445,6 +475,7 @@ async fn handle(
     conn: &mut Conn<TcpStream>,
     head: &RequestHead,
     entry: &mut Entry,
+    listener: ListenerKind,
 ) -> Result<ConnectionEnd, Stop> {
     let route = classify(head.path(), entry)?;
     // Without a directory the canonical origin is unknown, so decision 2
@@ -455,8 +486,16 @@ async fn handle(
         .ok_or_else(|| Refusal::unavailable("no member directory", "no_directory"))?;
     check_host_origin(head, &directory)?;
     match route {
-        Route::Pod(path) => pod(shared, conn, head, entry, &directory, path).await,
-        Route::Admission(name) => admission(shared, conn, head, entry, &directory, &name).await,
+        Route::Pod(path) => pod(shared, conn, head, entry, &directory, path, listener).await,
+        Route::Admission(name) => {
+            if listener == ListenerKind::Proxy {
+                return Err(Stop::Refuse(Refusal::app_forbidden(
+                    "admission routes are not served on the proxy listener",
+                    "proxy_admission_forbidden",
+                )));
+            }
+            admission(shared, conn, head, entry, &directory, &name).await
+        }
     }
 }
 
@@ -471,6 +510,7 @@ async fn pod(
     entry: &mut Entry,
     directory: &Directory,
     path: PodPath,
+    listener: ListenerKind,
 ) -> Result<ConnectionEnd, Stop> {
     let now = shared.clock.now();
     // 3. Lease, on the monotonic clock. An expired lease serves nothing
@@ -492,11 +532,14 @@ async fn pod(
             )))
         }
     };
-    // Between 4 and 5: the unsigned profile read. No `Authorization`
-    // field at all (an empty or malformed one selects signed processing),
-    // and the request target as received, query included, byte for byte
-    // the profile path.
-    if access == Access::Read && head.get("authorization").is_none() {
+    // Between 4 and 5: the unsigned profile read (member listener only). No
+    // `Authorization` field at all (an empty or malformed one selects signed
+    // processing), and the request target as received, query included, byte
+    // for byte the profile path.
+    if listener == ListenerKind::Member
+        && access == Access::Read
+        && head.get("authorization").is_none()
+    {
         if let Some(owner) = profile_owner(head.target.as_bytes()) {
             return Ok(profile(shared, conn, head, entry, directory, &owner).await);
         }
@@ -511,19 +554,41 @@ async fn pod(
             "malformed_event",
         )
     })?;
-    // 6. Membership of the claimed author, before any signature work. A
-    // state this gate does not know is refused as in Step 2.
+    // 6. Membership / application-key check of the claimed author, before any
+    // signature work.
     let owner = path.owner();
     let author = unverified.claimed_author();
-    match directory.requester(&author, &owner) {
-        Standing::Admitted => {}
-        Standing::Suspended => {
-            return Err(Stop::Refuse(Refusal::suspended(
-                "requester is suspended",
-                "suspended_requester",
-            )))
+    let is_acl = path.is_acl();
+    match listener {
+        ListenerKind::Proxy => {
+            let allowed = !is_acl && directory.app_owner(&author) == Some(owner);
+            if !allowed {
+                return Err(Stop::Refuse(Refusal::app_forbidden(
+                    "only a listed application key on its owner's non-ACL pod path is admitted here",
+                    "app_forbidden",
+                )));
+            }
         }
-        Standing::Unknown | Standing::Refused => return Err(Stop::Refuse(Refusal::not_member())),
+        ListenerKind::Member => {
+            if directory.is_app_key(&author) && !directory.is_conflicted(&author) {
+                return Err(Stop::Refuse(Refusal::app_forbidden(
+                    "application keys are admitted on the proxy listener only",
+                    "app_on_member_listener",
+                )));
+            }
+            match directory.requester(&author, &owner) {
+                Standing::Admitted => {}
+                Standing::Suspended => {
+                    return Err(Stop::Refuse(Refusal::suspended(
+                        "requester is suspended",
+                        "suspended_requester",
+                    )))
+                }
+                Standing::Unknown | Standing::Refused => {
+                    return Err(Stop::Refuse(Refusal::not_member()))
+                }
+            }
+        }
     }
     // 7. Signature, event ID, kind, tags, URL, method and time.
     let url = format!("{}{}", directory.origin.origin, head.target);
@@ -547,17 +612,32 @@ async fn pod(
             return Err(Stop::Refuse(Refusal::not_found("owner_not_member")))
         }
     }
+    // Head rate-limit pre-check (E3b.11a): refuse 429 without taking a token
+    // if an applicable bucket is already empty, so a client does not send a
+    // body for nothing.
+    let is_app = listener == ListenerKind::Proxy;
+    if let Some(limiter) = shared.pod_limiter.as_ref() {
+        limiter
+            .peek_available(shared.clock.monotonic(), &signer, listener)
+            .map_err(Refusal::rate_limited)?;
+    }
     // 9. The body: its size from Content-Length, before anything is read
-    // (over the directory's limit, or over the whole budget so that it
-    // could never fit, is 413); then its reservation from the body budget;
-    // then the whole body. Then, with the clock read again because the body
-    // may have taken minutes, the lease is tested once more and, for a
-    // write, the pause and free space are tested and a permit taken, all
-    // under one lock. The permit is taken only once the body is in memory,
-    // so a slow upload cannot keep the gate from reporting drained. Each
-    // refusal drops what was taken before it, and none spends the event.
+    // (over the directory's limit, or over the listener's or whole budget so
+    // that it could never fit, is 413); then its reservation from the body
+    // budget(s); then the whole body. Then, with the clock read again because
+    // the body may have taken minutes, the lease is tested once more,
+    // membership/app_key, quota, pause/free space and rate limits are checked
+    // and a write permit (if any) is taken, all under one lock.
     let length = head.content_length.unwrap_or(0);
-    if length > directory.max_pod_body_bytes || length > shared.body_budget.total() {
+    let listener_budget_cap = if is_app {
+        shared.proxy_body_budget.total()
+    } else {
+        shared.body_budget.total()
+    };
+    if length > directory.max_pod_body_bytes
+        || length > shared.body_budget.total()
+        || length > listener_budget_cap
+    {
         return Err(Stop::Refuse(too_large()));
     }
     // A `PUT` to an owner over quota, on the head alone: nothing is
@@ -566,22 +646,39 @@ async fn pod(
     if access == Access::Put && directory.over_quota(&owner) {
         return Err(Stop::Refuse(Refusal::over_quota()));
     }
-    let reservation = shared.body_budget.try_reserve(length).ok_or_else(|| {
+    let budget_busy = || {
         Refusal::unavailable("the gate is holding too many request bodies", "body_budget")
             .with_header("Retry-After", BUDGET_RETRY_AFTER_SECS.to_string())
-    })?;
+    };
+    let proxy_reservation = if is_app {
+        Some(
+            shared
+                .proxy_body_budget
+                .try_reserve(length)
+                .ok_or_else(budget_busy)?,
+        )
+    } else {
+        None
+    };
+    let reservation = shared
+        .body_budget
+        .try_reserve(length)
+        .ok_or_else(budget_busy)?;
     let body = read_pod_body(shared, conn, length, entry).await?;
     // Under the permit lock, against the directory held now: the lease,
-    // both ends' membership, the owner's quota for a `PUT`, and for a write
-    // the pause and free space; then the permit.
+    // both ends' membership or app_key listing, the owner's quota for a `PUT`,
+    // for a write the pause and free space, the signed-pod rate limits, and
+    // then the write permit.
     let ends = Ends {
         requester: &signer,
         owner: &owner,
         access,
+        listener,
+        is_acl,
     };
     let permit = shared
         .state
-        .take_permit(&*shared.clock, ends)
+        .take_permit_with_rate_limit(&*shared.clock, ends, shared.pod_limiter.as_ref())
         .map_err(Refusal::write_refusal)?;
     // 10. The replay reservation, last, by a clock read immediately before
     // it: an event dated before this gate started, during its first
@@ -659,6 +756,7 @@ async fn pod(
         }
         drop(request);
         drop(reservation);
+        drop(proxy_reservation);
         drop(permit);
         result
     });
@@ -684,6 +782,18 @@ async fn admission(
 ) -> Result<ConnectionEnd, Stop> {
     if !matches!(head.method.as_str(), "GET" | "HEAD" | "POST") {
         return Err(Stop::Refuse(Refusal::method_not_allowed("GET, HEAD, POST")));
+    }
+    // An application key is never admitted on an admission route (E3b.9).
+    if let Some(auth) = head.get("authorization") {
+        if let Ok(unverified) = UnverifiedRequest::parse(auth, &shared.policy) {
+            let author = unverified.claimed_author();
+            if directory.is_app_key(&author) || directory.is_conflicted(&author) {
+                return Err(Stop::Refuse(Refusal::app_forbidden(
+                    "application keys are not admitted on admission routes",
+                    "app_on_admission",
+                )));
+            }
+        }
     }
     if name == "redeem" {
         shared

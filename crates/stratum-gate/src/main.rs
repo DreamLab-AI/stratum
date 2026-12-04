@@ -9,7 +9,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
-use stratum_gate::{GateOptions, DEFAULT_BODY_BUDGET_BYTES, DEFAULT_LISTEN};
+use stratum_gate::{
+    GateOptions, DEFAULT_BODY_BUDGET_BYTES, DEFAULT_LISTEN, DEFAULT_PROXY_BODY_BUDGET_BYTES,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "stratum-gate", version, about = "Stratum gate")]
@@ -18,7 +20,12 @@ struct Cli {
     /// --bind-private-network is given.
     #[arg(long, default_value_t = DEFAULT_LISTEN)]
     listen: SocketAddr,
-    /// Allow --listen to be a non-loopback address such as 0.0.0.0:7461.
+    /// Optional second listen address on `proxy-gate` for application keys
+    /// only (must be loopback unless --bind-private-network is given).
+    #[arg(long)]
+    proxy_listen: Option<SocketAddr>,
+    /// Allow --listen (and --proxy-listen) to be a non-loopback address such
+    /// as 0.0.0.0:7461.
     ///
     /// For containers, where a published port reaches the container's own
     /// interface and never its loopback. Giving this flag states that the
@@ -37,6 +44,10 @@ struct Cli {
     /// and `Retry-After: 1`; one larger than the whole budget with 413.
     #[arg(long, default_value_t = DEFAULT_BODY_BUDGET_BYTES)]
     body_budget_bytes: u64,
+    /// The most bytes of pod request bodies held in memory at once on the
+    /// proxy listener (counted toward --body-budget-bytes).
+    #[arg(long, default_value_t = DEFAULT_PROXY_BODY_BUDGET_BYTES)]
+    proxy_body_budget_bytes: u64,
 }
 
 async fn shutdown_signal() -> Result<()> {
@@ -52,7 +63,11 @@ async fn shutdown_signal() -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     let mut options = GateOptions::new(cli.upstream, cli.run_dir)
         .with_listen(cli.listen)
-        .with_body_budget_bytes(cli.body_budget_bytes);
+        .with_body_budget_bytes(cli.body_budget_bytes)
+        .with_proxy_body_budget_bytes(cli.proxy_body_budget_bytes);
+    if let Some(proxy_listen) = cli.proxy_listen {
+        options = options.with_proxy_listen(proxy_listen);
+    }
     if cli.bind_private_network {
         options = options.with_bind_private_network();
     }
