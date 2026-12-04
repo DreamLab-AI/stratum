@@ -1,0 +1,1522 @@
+#!/bin/bash
+# stratum-host.sh: Step 3b host preparation (docs/expectations/step-3b.md,
+# "Host preparation"). Commands: check (read-only), prepare, add-slots, undo.
+#
+# Bash, not POSIX sh: it relies on arrays, [[ ]] and pipefail.
+# It names no user, UID, address or path of any host: everything host-specific
+# is an argument or an environment variable. See deploy/host/README.md.
+
+set -Eeuo pipefail
+trap 'printf "%s: unexpected failure at line %s (exit %s); see the lines above\n" "${0##*/}" "$LINENO" "$?" >&2' ERR
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+export LC_ALL=C
+umask 022
+
+PROG=${0##*/}
+STATE_NAME=stratum-host.state
+UNIT_DIR=/etc/systemd/system
+MIN_SLOT_BYTES=$((64 * 1024 * 1024))
+MAX_SLOT_BYTES=$((16 * 1024 * 1024 * 1024 * 1024))
+MAX_SLOTS=256
+SLOT_ATTEMPTS=3
+
+# ---------------------------------------------------------------------------
+# Arguments (each also readable from the environment variable shown).
+
+CMD=''
+TENANT_USER=${STRATUM_TENANT_USER:-}
+TENANT_HOME=${STRATUM_TENANT_HOME:-}
+TENANT_SHELL=${STRATUM_TENANT_SHELL:-/bin/bash}
+NODE_USER=${STRATUM_NODE_USER:-}
+BRIDGE_PARENT=${STRATUM_BRIDGE_PARENT:-}
+PROJECT=${STRATUM_PROJECT:-}
+STATE_DIR=${STRATUM_STATE_DIR:-}
+EXTRAS=${STRATUM_ROOTLESS_EXTRAS:-}
+EXTRAS_SHA=${STRATUM_ROOTLESS_EXTRAS_SHA256:-}
+SLIRP=${STRATUM_SLIRP4NETNS:-}
+SLIRP_SHA=${STRATUM_SLIRP4NETNS_SHA256:-}
+ROOTFUL_SOCKET=${STRATUM_ROOTFUL_SOCKET:-/var/run/docker.sock}
+SLOT_DIR=${STRATUM_SLOT_DIR:-}
+WS_ROOT=${STRATUM_WORKSPACE_ROOT:-}
+SLOTS=${STRATUM_SLOTS:-}
+USABLE_SIZE_ARG=${STRATUM_USABLE_SIZE:-}
+IMAGES=()
+if [[ -n ${STRATUM_IMAGES:-} ]]; then
+    IFS=: read -r -a IMAGES <<<"$STRATUM_IMAGES"
+fi
+DRY_RUN=0
+UNDO_HOST=0
+DELETE_SLOT_DATA=0
+
+usage() {
+    cat <<EOF
+Usage: $PROG <command> [options]
+
+Commands:
+  check       Report every item read-only, one PASS/FAIL line each; exit 1 if any fails.
+  prepare     Items 1-6 and 8: check each, create only what is missing.
+  add-slots   Item 7: make the project's workspace slots up to --slots in total.
+  undo        Reverse what prepare/add-slots recorded, in reverse order.
+
+Options (environment variable in brackets):
+  --tenant-user NAME        tenant daemon user [STRATUM_TENANT_USER]
+  --tenant-home PATH        home for the tenant user, used only when creating it [STRATUM_TENANT_HOME]
+  --tenant-shell PATH       login shell when creating it (default /bin/bash) [STRATUM_TENANT_SHELL]
+  --node-user NAME          node daemon user, never changed [STRATUM_NODE_USER]
+  --bridge-parent PATH      root-owned 0755 directory holding <project>/lease and <project>/runner [STRATUM_BRIDGE_PARENT]
+  --project NAME            Compose project name [STRATUM_PROJECT]
+  --state-dir PATH          root-owned directory for the state file [STRATUM_STATE_DIR]
+  --rootless-extras FILE    docker-rootless-extras-<engine version>.tgz [STRATUM_ROOTLESS_EXTRAS]
+  --rootless-extras-sha256 HEX                                         [STRATUM_ROOTLESS_EXTRAS_SHA256]
+  --slirp4netns FILE        static slirp4netns binary [STRATUM_SLIRP4NETNS]
+  --slirp4netns-sha256 HEX                                             [STRATUM_SLIRP4NETNS_SHA256]
+  --image FILE              image archive to load (repeatable) [STRATUM_IMAGES, colon-separated]
+  --rootful-socket PATH     the host's rootful Docker socket (default /var/run/docker.sock) [STRATUM_ROOTFUL_SOCKET]
+  --slot-dir PATH           directory for slot image files [STRATUM_SLOT_DIR]
+  --workspace-root PATH     directory for slot mount points and markers/ [STRATUM_WORKSPACE_ROOT]
+  --slots N                 total slots the project should have (1-$MAX_SLOTS) [STRATUM_SLOTS]
+  --usable-size SIZE        usable bytes per slot, e.g. 10GiB, 1024MiB [STRATUM_USABLE_SIZE]
+  --dry-run                 prepare, add-slots, undo: print what would be done
+  --host                    undo: also reverse host-wide items (8, 5, 4, 3, 2, the bridge parent)
+  --delete-slots-with-tenant-data
+                            undo: also delete slots that hold data or a marker (NOT reversible)
+  -h, --help
+EOF
+}
+
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
+
+need_val() { [[ $# -ge 2 && -n $2 ]] || die "option $1 needs a value"; }
+
+parse_args() {
+    [[ $# -ge 1 ]] || { usage >&2; exit 2; }
+    case $1 in
+        check|prepare|add-slots|undo) CMD=$1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown command '$1' (see --help)" ;;
+    esac
+    shift
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --tenant-user) need_val "$@"; TENANT_USER=$2; shift 2 ;;
+            --tenant-home) need_val "$@"; TENANT_HOME=$2; shift 2 ;;
+            --tenant-shell) need_val "$@"; TENANT_SHELL=$2; shift 2 ;;
+            --node-user) need_val "$@"; NODE_USER=$2; shift 2 ;;
+            --bridge-parent) need_val "$@"; BRIDGE_PARENT=$2; shift 2 ;;
+            --project) need_val "$@"; PROJECT=$2; shift 2 ;;
+            --state-dir) need_val "$@"; STATE_DIR=$2; shift 2 ;;
+            --rootless-extras) need_val "$@"; EXTRAS=$2; shift 2 ;;
+            --rootless-extras-sha256) need_val "$@"; EXTRAS_SHA=$2; shift 2 ;;
+            --slirp4netns) need_val "$@"; SLIRP=$2; shift 2 ;;
+            --slirp4netns-sha256) need_val "$@"; SLIRP_SHA=$2; shift 2 ;;
+            --image) need_val "$@"; IMAGES+=("$2"); shift 2 ;;
+            --rootful-socket) need_val "$@"; ROOTFUL_SOCKET=$2; shift 2 ;;
+            --slot-dir) need_val "$@"; SLOT_DIR=$2; shift 2 ;;
+            --workspace-root) need_val "$@"; WS_ROOT=$2; shift 2 ;;
+            --slots) need_val "$@"; SLOTS=$2; shift 2 ;;
+            --usable-size) need_val "$@"; USABLE_SIZE_ARG=$2; shift 2 ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            --host) UNDO_HOST=1; shift ;;
+            --delete-slots-with-tenant-data) DELETE_SLOT_DATA=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "unknown option '$1' (see --help)" ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Validation.
+
+valid_user() { [[ $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
+valid_project() { [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]]; }
+valid_sha() { [[ $1 =~ ^[0-9a-f]{64}$ ]]; }
+
+# An absolute, canonical path (no symlinks, no '..', no trailing slash) with
+# only characters safe in the state file and in systemd unit paths.
+# An absolute path with safe characters and no '.' or '..' components; for
+# input files, the shell and the rootful socket, which may sit behind symlinks.
+valid_abs() {
+    [[ $1 =~ ^/[A-Za-z0-9._/@+-]*$ && $1 != */ ]] || return 1
+    [[ /$1/ != */./* && /$1/ != */../* ]]
+}
+
+valid_path() {
+    local p=$1 c
+    [[ $p =~ ^/[A-Za-z0-9._/@+-]*$ ]] || return 1
+    [[ $p != / ]] || return 1
+    c=$(realpath -m -- "$p") || return 1
+    [[ $c == "$p" ]]
+}
+
+# SIZE: bytes, or a number with K/KiB, M/MiB, G/GiB, T/TiB (all binary).
+parse_size() {
+    local s=$1 n u m
+    [[ $s =~ ^([0-9]{1,15})(B|K|KiB|M|MiB|G|GiB|T|TiB)?$ ]] || return 1
+    n=${BASH_REMATCH[1]}
+    u=${BASH_REMATCH[2]}
+    case $u in
+        ''|B) m=1 ;;
+        K|KiB) m=1024 ;;
+        M|MiB) m=$((1024 * 1024)) ;;
+        G|GiB) m=$((1024 * 1024 * 1024)) ;;
+        T|TiB) m=$((1024 * 1024 * 1024 * 1024)) ;;
+    esac
+    printf '%s\n' $((10#$n * m))
+}
+
+req() { [[ -n $2 ]] || die "$CMD needs $1"; }
+
+validate_common() {
+    if [[ -n $TENANT_USER ]]; then valid_user "$TENANT_USER" || die "invalid --tenant-user"; fi
+    if [[ -n $NODE_USER ]]; then valid_user "$NODE_USER" || die "invalid --node-user"; fi
+    if [[ -n $TENANT_USER && -n $NODE_USER && $TENANT_USER == "$NODE_USER" ]]; then
+        die "--tenant-user and --node-user must differ"
+    fi
+    if [[ -n $PROJECT ]]; then valid_project "$PROJECT" || die "invalid --project (lower-case letters, digits, '-', '_')"; fi
+    local v
+    local -A flag=([TENANT_HOME]=--tenant-home [BRIDGE_PARENT]=--bridge-parent [STATE_DIR]=--state-dir
+        [SLOT_DIR]=--slot-dir [WS_ROOT]=--workspace-root [TENANT_SHELL]=--tenant-shell
+        [ROOTFUL_SOCKET]=--rootful-socket [EXTRAS]=--rootless-extras [SLIRP]=--slirp4netns)
+    # Directories the script creates or compares: canonical (no symlink in the path).
+    for v in TENANT_HOME BRIDGE_PARENT STATE_DIR SLOT_DIR WS_ROOT; do
+        if [[ -n ${!v} ]]; then valid_path "${!v}" || die "invalid ${flag[$v]}: must be absolute and canonical (no symlinks, '..' or trailing '/')"; fi
+    done
+    for v in TENANT_SHELL ROOTFUL_SOCKET EXTRAS SLIRP; do
+        if [[ -n ${!v} ]]; then valid_abs "${!v}" || die "invalid ${flag[$v]}: must be an absolute path"; fi
+    done
+    for v in "${IMAGES[@]}"; do valid_abs "$v" || die "invalid image path '$v'"; done
+    if [[ -n $EXTRAS_SHA ]]; then valid_sha "$EXTRAS_SHA" || die "invalid --rootless-extras-sha256"; fi
+    if [[ -n $SLIRP_SHA ]]; then valid_sha "$SLIRP_SHA" || die "invalid --slirp4netns-sha256"; fi
+    if [[ -n $EXTRAS && -z $EXTRAS_SHA ]] || [[ -z $EXTRAS && -n $EXTRAS_SHA ]]; then
+        die "--rootless-extras and --rootless-extras-sha256 go together"
+    fi
+    if [[ -n $SLIRP && -z $SLIRP_SHA ]] || [[ -z $SLIRP && -n $SLIRP_SHA ]]; then
+        die "--slirp4netns and --slirp4netns-sha256 go together"
+    fi
+    if [[ -n $SLOTS ]]; then
+        if [[ ! $SLOTS =~ ^[0-9]{1,3}$ ]] || ((10#$SLOTS < 1 || 10#$SLOTS > MAX_SLOTS)); then die "--slots must be 1-$MAX_SLOTS"; fi
+        SLOTS=$((10#$SLOTS))
+    fi
+    USABLE=''
+    if [[ -n $USABLE_SIZE_ARG ]]; then
+        USABLE=$(parse_size "$USABLE_SIZE_ARG") || die "invalid --usable-size '$USABLE_SIZE_ARG'"
+        ((USABLE >= MIN_SLOT_BYTES && USABLE <= MAX_SLOT_BYTES)) || die "--usable-size must be between 64MiB and 16TiB"
+    fi
+    if [[ -n $SLOT_DIR && -n $WS_ROOT ]]; then
+        [[ $SLOT_DIR != "$WS_ROOT" && $SLOT_DIR != "$WS_ROOT"/* && $WS_ROOT != "$SLOT_DIR"/* ]] ||
+            die "--slot-dir and --workspace-root must be separate, neither inside the other"
+    fi
+    if [[ $DRY_RUN == 1 && $CMD == check ]]; then die "--dry-run does not apply to check (it changes nothing)"; fi
+    if [[ $UNDO_HOST == 1 && $CMD != undo ]]; then die "--host applies only to undo"; fi
+    if [[ $DELETE_SLOT_DATA == 1 && $CMD != undo ]]; then die "--delete-slots-with-tenant-data applies only to undo"; fi
+}
+
+need_cmds() {
+    local c missing=()
+    for c in "$@"; do command -v "$c" >/dev/null 2>&1 || missing+=("$c"); done
+    [[ ${#missing[@]} -eq 0 ]] || die "missing commands: ${missing[*]}"
+}
+
+# ---------------------------------------------------------------------------
+# Output, dry run and the state file.
+
+CHANGED=0
+DRY_PENDING=''
+
+out() { printf '%s\n' "$*"; }
+detail() { printf '      %s\n' "$*"; }
+item_line() { printf 'item %s %s: %s\n' "$1" "$2" "$3"; }
+# Stop the run: an item failed in prepare, add-slots or undo.
+stop() { item_line "$1" "$2" "FAILED: $3"; out "$PROG $CMD: stopped at item $1; nothing after it was done."; exit 1; }
+
+run() {
+    if [[ $DRY_RUN == 1 ]]; then
+        detail "would run: $*"
+    else
+        "$@"
+    fi
+}
+
+STATE_FILE=''
+
+state_init_rw() {
+    [[ -n $STATE_DIR ]] || die "$CMD needs --state-dir"
+    local parent
+    parent=$(dirname -- "$STATE_DIR")
+    if [[ ! -e $STATE_DIR ]]; then
+        [[ -d $parent ]] || die "parent of --state-dir does not exist: $parent"
+        if [[ $DRY_RUN == 1 ]]; then
+            detail "would create state directory $STATE_DIR (root, 0700)"
+        else
+            mkdir -m 0700 -- "$STATE_DIR"
+            chown root:root -- "$STATE_DIR"
+        fi
+    fi
+    state_dir_safe
+    STATE_FILE=$STATE_DIR/$STATE_NAME
+}
+
+state_dir_safe() {
+    [[ -e $STATE_DIR ]] || return 0
+    [[ ! -L $STATE_DIR && -d $STATE_DIR ]] || die "--state-dir is not a plain directory"
+    local owner mode
+    owner=$(stat -c %u -- "$STATE_DIR")
+    mode=$(stat -c %a -- "$STATE_DIR")
+    [[ $owner == 0 ]] || die "--state-dir is not owned by root"
+    (((8#$mode & 8#022) == 0)) || die "--state-dir is writable by group or others"
+    if [[ -e $STATE_DIR/$STATE_NAME ]]; then
+        [[ ! -L $STATE_DIR/$STATE_NAME && -f $STATE_DIR/$STATE_NAME ]] || die "state file is not a regular file"
+        [[ $(stat -c %u -- "$STATE_DIR/$STATE_NAME") == 0 ]] || die "state file is not owned by root"
+    fi
+}
+
+state_has() { [[ -n $STATE_FILE && -f $STATE_FILE ]] && grep -qxF -- "$*" "$STATE_FILE"; }
+
+state_add() {
+    [[ $DRY_RUN == 1 ]] && return 0
+    state_has "$*" && return 0
+    local tmp
+    tmp=$(mktemp -- "$STATE_FILE.XXXXXX")
+    { if [[ -f $STATE_FILE ]]; then cat -- "$STATE_FILE"; fi; printf '%s\n' "$*"; } >"$tmp"
+    chmod 0600 -- "$tmp"
+    sync -- "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$STATE_FILE"
+}
+
+state_del() {
+    [[ $DRY_RUN == 1 ]] && return 0
+    [[ -f $STATE_FILE ]] || return 0
+    local tmp
+    tmp=$(mktemp -- "$STATE_FILE.XXXXXX")
+    grep -vxF -- "$*" "$STATE_FILE" >"$tmp" || true
+    chmod 0600 -- "$tmp"
+    mv -f -- "$tmp" "$STATE_FILE"
+}
+
+# Records whose first field is $1, newest first.
+state_records() {
+    [[ -n $STATE_FILE && -f $STATE_FILE ]] || return 0
+    tac -- "$STATE_FILE" | awk -v k="$1" '$1 == k'
+}
+
+# ---------------------------------------------------------------------------
+# Users, subordinate ranges, mapped 65532.
+
+TU='' TG='' TH='' NU='' NG='' NH=''
+T_SUB_UID='' T_SUB_GID='' N_SUB_UID='' N_SUB_GID=''
+TMU='' TMG='' NMU='' NMG=''
+
+load_user() { # name -> "uid gid home" or nothing
+    local e
+    e=$(getent passwd "$1") || return 1
+    awk -F: '{print $3, $4, $6}' <<<"$e"
+}
+
+load_tenant() {
+    TU='' TG='' TH=''
+    local v
+    v=$(load_user "$TENANT_USER") || return 1
+    read -r TU TG TH <<<"$v"
+}
+
+load_node() {
+    NU='' NG='' NH=''
+    local v
+    v=$(load_user "$NODE_USER") || return 1
+    read -r NU NG NH <<<"$v"
+}
+
+subid_files_only() {
+    # Subordinate ranges must come from /etc/subuid and /etc/subgid, which the
+    # overlap check reads. An NSS subid source would hide ranges from it.
+    if [[ -r /etc/nsswitch.conf ]] && grep -Eq '^[[:space:]]*subid:' /etc/nsswitch.conf; then
+        grep -Eq '^[[:space:]]*subid:[[:space:]]*files[[:space:]]*(#.*)?$' /etc/nsswitch.conf || return 1
+    fi
+    return 0
+}
+
+# subid_start FILE NAME UID: prints the start of the one range of >= 65536
+# naming the user (by name or UID). Fails if none or more than one.
+subid_start() {
+    local f=$1 lines n
+    [[ -r $f ]] || return 1
+    lines=$(awk -F: -v u="$2" -v id="$3" '($1 == u || $1 == id) && $3 + 0 >= 65536 {print $2}' "$f")
+    n=$(grep -c . <<<"$lines" || true)
+    [[ $n == 1 ]] || return 1
+    printf '%s\n' "$lines"
+}
+
+# subid_overlaps FILE NAME UID START: other entries intersecting [START, START+65536).
+subid_overlaps() {
+    awk -F: -v u="$2" -v id="$3" -v s="$4" \
+        '$1 != u && $1 != id && NF >= 3 && ($2 + 0) < s + 65536 && s < ($2 + $3) {print $1 ":" $2 ":" $3}' "$1"
+}
+
+subid_ranges_of() { # FILE NAME UID: all ranges naming the user
+    awk -F: -v u="$2" -v id="$3" '$1 == u || $1 == id {print $2 "+" $3}' "$1" | paste -sd ' ' -
+}
+
+load_subids() {
+    T_SUB_UID='' T_SUB_GID='' N_SUB_UID='' N_SUB_GID='' TMU='' TMG='' NMU='' NMG=''
+    if [[ -n $TU ]]; then
+        T_SUB_UID=$(subid_start /etc/subuid "$TENANT_USER" "$TU") || T_SUB_UID=
+        T_SUB_GID=$(subid_start /etc/subgid "$TENANT_USER" "$TU") || T_SUB_GID=
+        [[ -n $T_SUB_UID ]] && TMU=$((T_SUB_UID + 65531))
+        [[ -n $T_SUB_GID ]] && TMG=$((T_SUB_GID + 65531))
+    fi
+    if [[ -n $NU ]]; then
+        N_SUB_UID=$(subid_start /etc/subuid "$NODE_USER" "$NU") || N_SUB_UID=
+        N_SUB_GID=$(subid_start /etc/subgid "$NODE_USER" "$NU") || N_SUB_GID=
+        [[ -n $N_SUB_UID ]] && NMU=$((N_SUB_UID + 65531))
+        [[ -n $N_SUB_GID ]] && NMG=$((N_SUB_GID + 65531))
+    fi
+    return 0
+}
+
+as_user() { # USER UID HOME CMD...: run with a clean environment as that user
+    local u=$1 id=$2 h=$3
+    shift 3
+    runuser -u "$u" -- env -i HOME="$h" USER="$u" LOGNAME="$u" \
+        PATH="$h/bin:/usr/local/bin:/usr/bin:/bin" \
+        XDG_RUNTIME_DIR="/run/user/$id" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$id/bus" "$@"
+}
+as_tenant() { as_user "$TENANT_USER" "$TU" "$TH" "$@"; }
+as_node() { as_user "$NODE_USER" "$NU" "$NH" "$@"; }
+
+tenant_writes_rootful() {
+    [[ -e $ROOTFUL_SOCKET ]] || return 1
+    as_tenant test -w "$ROOTFUL_SOCKET"
+}
+
+DOCKER_CLI=''
+
+# Every docker call goes through here: as the tenant user, to the tenant
+# daemon's socket only, never as root and never to the rootful daemon.
+tdocker() {
+    local sock=/run/user/$TU/docker.sock
+    [[ -n $DOCKER_CLI ]] || { echo "no docker CLI found" >&2; return 1; }
+    [[ -S $sock && ! -L $sock ]] || { echo "tenant daemon socket $sock is missing" >&2; return 1; }
+    [[ $(stat -c %u -- "$sock") == "$TU" ]] || { echo "tenant daemon socket is not owned by the tenant user" >&2; return 1; }
+    if tenant_writes_rootful; then
+        echo "REFUSED: the tenant user can write the rootful Docker socket $ROOTFUL_SOCKET" >&2
+        return 1
+    fi
+    as_tenant env DOCKER_HOST="unix://$sock" "$DOCKER_CLI" "$@"
+}
+
+tenant_systemctl() { as_tenant systemctl --user "$@"; }
+
+engine_version() {
+    local v
+    command -v dockerd >/dev/null 2>&1 || return 1
+    v=$(dockerd --version 2>/dev/null) || return 1   # contacts no daemon
+    v=$(sed -n 's/^Docker version \([^, ]*\),.*/\1/p' <<<"$v")
+    [[ -n $v ]] || return 1
+    printf '%s\n' "$v"
+}
+
+# ---------------------------------------------------------------------------
+# Item 1: cgroups.
+
+cgroup_unified() { [[ $(stat -f -c %T /sys/fs/cgroup 2>/dev/null) == cgroup2fs ]]; }
+
+controllers_file() { printf '/sys/fs/cgroup/user.slice/user-%s.slice/user@%s.service/cgroup.controllers\n' "$TU" "$TU"; }
+
+CG_MSG=''
+check_controllers() {
+    local f c have missing=()
+    f=$(controllers_file)
+    if [[ ! -r $f ]]; then CG_MSG="cannot read the user manager's cgroup.controllers (is the manager running?)"; return 1; fi
+    have=" $(cat -- "$f") "
+    for c in cpu memory pids; do [[ $have == *" $c "* ]] || missing+=("$c"); done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        CG_MSG="controllers missing from the tenant user's manager: ${missing[*]} (delegated: ${have# }). No delegation drop-in is written; see the contract's open question X1b"
+        return 1
+    fi
+    CG_MSG="delegated:${have% }"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Item 2: tenant daemon user.
+
+U2_MSG=''
+check_tenant_user() {
+    local uidmin pw sock_group f
+    load_tenant || { U2_MSG="user $TENANT_USER does not exist"; return 1; }
+    uidmin=$(awk '$1 == "SYS_UID_MAX" {print $2}' /etc/login.defs 2>/dev/null || true)
+    if [[ ! $uidmin =~ ^[0-9]+$ ]]; then
+        uidmin=$(awk '$1 == "UID_MIN" {print $2}' /etc/login.defs 2>/dev/null || true)
+        [[ $uidmin =~ ^[0-9]+$ ]] || uidmin=1000
+        uidmin=$((uidmin - 1))
+    fi
+    if ((TU > uidmin)); then U2_MSG="UID $TU is not a system UID (system range ends at $uidmin)"; return 1; fi
+    if [[ ! -d $TH ]] || [[ $(stat -c %u -- "$TH") != "$TU" ]]; then U2_MSG="home $TH missing or not owned by the user"; return 1; fi
+    if [[ $EUID -ne 0 ]]; then U2_MSG="cannot read the password field without root"; return 1; fi
+    pw=$(getent shadow "$TENANT_USER" | cut -d: -f2) || pw=
+    if [[ -z $pw ]]; then U2_MSG="password field is empty (must be locked: '!' or '*')"; return 1; fi
+    if [[ $pw != '!'* && $pw != '*'* ]]; then U2_MSG="the user has a password"; return 1; fi
+    for f in "$TH/.ssh/authorized_keys" "$TH/.ssh/authorized_keys2"; do
+        if [[ -s $f ]]; then U2_MSG="SSH key present in $f"; return 1; fi
+    done
+    if [[ -e $ROOTFUL_SOCKET ]]; then
+        sock_group=$(stat -c %G -- "$ROOTFUL_SOCKET")
+        if id -nG -- "$TENANT_USER" | tr ' ' '\n' | has_line "$sock_group"; then
+            U2_MSG="the user is in group '$sock_group', which owns the rootful Docker socket"; return 1
+        fi
+        if tenant_writes_rootful; then U2_MSG="the user can write the rootful Docker socket $ROOTFUL_SOCKET"; return 1; fi
+    fi
+    if [[ -n $NU ]]; then
+        if [[ $TU == "$NU" || $TG == "$NG" ]]; then U2_MSG="shares a UID or primary GID with the node daemon user"; return 1; fi
+        if id -nG -- "$TENANT_USER" | tr ' ' '\n' | has_line "$(id -gn -- "$NODE_USER")"; then
+            U2_MSG="the user is in the node daemon user's primary group"; return 1
+        fi
+        if [[ -e $NH ]] && [[ $(stat -c %u -- "$NH") == "$TU" ]]; then U2_MSG="owns the node daemon user's home"; return 1; fi
+        if [[ -e $NH ]] && as_tenant test -w "$NH"; then U2_MSG="can write the node daemon user's home"; return 1; fi
+    fi
+    U2_MSG="uid $TU, home $TH, password locked, no SSH key, cannot write the rootful socket"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Item 3: subordinate ranges.
+
+U3_MSG=''
+check_subids() {
+    local ov
+    if ! subid_files_only; then U3_MSG="nsswitch.conf names a subid source other than files; ranges cannot be checked"; return 1; fi
+    load_subids
+    if [[ -z $T_SUB_UID || -z $T_SUB_GID ]]; then
+        U3_MSG="tenant user needs exactly one UID and one GID range of 65536 (subuid: $(subid_ranges_of /etc/subuid "$TENANT_USER" "$TU"); subgid: $(subid_ranges_of /etc/subgid "$TENANT_USER" "$TU"))"
+        return 1
+    fi
+    if [[ -z $N_SUB_UID || -z $N_SUB_GID ]]; then
+        U3_MSG="node daemon user needs exactly one UID and one GID range of 65536 (subuid: $(subid_ranges_of /etc/subuid "$NODE_USER" "$NU"))"
+        return 1
+    fi
+    ov=$(subid_overlaps /etc/subuid "$TENANT_USER" "$TU" "$T_SUB_UID")
+    if [[ -n $ov ]]; then U3_MSG="tenant UID range overlaps: $(paste -sd ' ' - <<<"$ov")"; return 1; fi
+    ov=$(subid_overlaps /etc/subgid "$TENANT_USER" "$TU" "$T_SUB_GID")
+    if [[ -n $ov ]]; then U3_MSG="tenant GID range overlaps: $(paste -sd ' ' - <<<"$ov")"; return 1; fi
+    U3_MSG="tenant uid $T_SUB_UID+65536 gid $T_SUB_GID+65536; node uid $N_SUB_UID+65536 gid $N_SUB_GID+65536; no overlap; tenant-mapped 65532 = $TMU:$TMG, node-mapped 65532 = $NMU:$NMG"
+    return 0
+}
+
+# A free range: above every existing subuid and subgid entry, aligned to 65536.
+pick_subid_start() {
+    local top
+    top=$(cat /etc/subuid /etc/subgid 2>/dev/null | awk -F: 'NF >= 3 {e = $2 + $3; if (e > m) m = e} END {print m + 0}')
+    ((top < 100000)) && top=100000
+    printf '%s\n' $(( (top + 65535) / 65536 * 65536 ))
+}
+
+# ---------------------------------------------------------------------------
+# Item 4: lingering.
+
+U4_MSG=''
+check_linger() {
+    if [[ ! -e /var/lib/systemd/linger/$TENANT_USER ]]; then U4_MSG="lingering is off"; return 1; fi
+    if ! systemctl is-active --quiet "user@$TU.service"; then
+        U4_MSG="lingering is on but user@$TU.service is not running (after 'loginctl terminate-user', run 'loginctl enable-linger' again)"
+        return 1
+    fi
+    U4_MSG="lingering on, user@$TU.service active"
+    return 0
+}
+
+wait_for_manager() {
+    local i
+    for i in $(seq 1 30); do
+        if systemctl is-active --quiet "user@$TU.service" && [[ -S /run/user/$TU/bus ]]; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Item 5: tenant daemon.
+
+ROOTLESS_FILES=(dockerd-rootless-setuptool.sh dockerd-rootless.sh rootlesskit slirp4netns docker)
+# The extras members the host spike installed and the daemon needs; others in
+# the archive (proxies, vpnkit) must match if present but may be absent.
+EXTRAS_REQUIRED=" dockerd-rootless-setuptool.sh dockerd-rootless.sh rootlesskit "
+U5_MSG=''
+U5_FACTS=()
+
+extras_members() { # regular files directly under docker-rootless-extras/
+    tar -tzf "$EXTRAS" | awk '!/\/$/' | while IFS= read -r m; do
+        [[ $m =~ ^docker-rootless-extras/[A-Za-z0-9._-]+$ ]] || { echo "BAD:$m"; continue; }
+        printf '%s\n' "$m"
+    done
+}
+
+# Reads all of stdin (unlike grep -q, which can make the writer die of
+# SIGPIPE and, under pipefail, turn a match into a failure).
+has_line() { grep -xF -- "$1" >/dev/null; }
+
+sha_of() { sha256sum -- "$1" | awk '{print $1}'; }
+
+verify_inputs() { # tarball and slirp4netns checksums and engine version
+    local ev
+    [[ -n $EXTRAS && -n $SLIRP ]] || { U5_MSG="pass --rootless-extras and --slirp4netns with their SHA-256 to verify checksums"; return 1; }
+    [[ -f $EXTRAS && -r $EXTRAS ]] || { U5_MSG="cannot read $EXTRAS"; return 1; }
+    [[ -f $SLIRP && -r $SLIRP ]] || { U5_MSG="cannot read $SLIRP"; return 1; }
+    [[ $(sha_of "$EXTRAS") == "$EXTRAS_SHA" ]] || { U5_MSG="SHA-256 of $EXTRAS does not match"; return 1; }
+    [[ $(sha_of "$SLIRP") == "$SLIRP_SHA" ]] || { U5_MSG="SHA-256 of $SLIRP does not match"; return 1; }
+    ev=$(engine_version) || { U5_MSG="dockerd not found; the engine package must be installed"; return 1; }
+    [[ $(basename -- "$EXTRAS") == "docker-rootless-extras-$ev.tgz" ]] ||
+        { U5_MSG="the extras archive must be docker-rootless-extras-$ev.tgz for the installed engine $ev"; return 1; }
+    if [[ $'\n'$(extras_members)$'\n' == *$'\n'BAD:* ]]; then U5_MSG="unexpected entries in $EXTRAS"; return 1; fi
+    return 0
+}
+
+installed_checksums_match() {
+    local m name members
+    members=$(extras_members)   # collected first: an early return must not SIGPIPE a writer
+    while IFS= read -r m; do
+        name=${m#docker-rootless-extras/}
+        if [[ ! -f $TH/bin/$name ]]; then
+            if [[ $EXTRAS_REQUIRED == *" $name "* ]]; then U5_MSG="$TH/bin/$name missing"; return 1; fi
+            U5_FACTS+=("not installed (optional): $name from the extras archive")
+            continue
+        fi
+        [[ $(tar -xzOf "$EXTRAS" "$m" | sha256sum | awk '{print $1}') == "$(sha_of "$TH/bin/$name")" ]] ||
+            { U5_MSG="$TH/bin/$name differs from $EXTRAS"; return 1; }
+    done <<<"$members"
+    for name in $EXTRAS_REQUIRED; do
+        [[ $'\n'$members$'\n' == *$'\n'"docker-rootless-extras/$name"$'\n'* ]] ||
+            { U5_MSG="$EXTRAS has no $name"; return 1; }
+    done
+    [[ -x $TH/bin/docker ]] || { U5_MSG="$TH/bin/docker missing (the setup tool needs it)"; return 1; }
+    [[ $(sha_of "$TH/bin/slirp4netns") == "$SLIRP_SHA" ]] || { U5_MSG="$TH/bin/slirp4netns differs from the given SHA-256"; return 1; }
+    return 0
+}
+
+# The daemon's own state: unit enabled, docker info facts.
+check_daemon_state() {
+    local en info ver cgv drv lr root sd sec ev
+    U5_FACTS=()
+    en=$(tenant_systemctl is-enabled docker.service 2>/dev/null) || true
+    U5_FACTS+=("user unit docker.service: ${en:-not found}")
+    [[ $en == enabled ]] || { U5_MSG="the user unit docker.service is not enabled (${en:-not found})"; return 1; }
+    info=$(tdocker info --format '{{.ServerVersion}}|{{.CgroupVersion}}|{{.CgroupDriver}}|{{.LiveRestoreEnabled}}|{{.DockerRootDir}}|{{.Driver}}|{{range .SecurityOptions}}{{.}};{{end}}' 2>&1) ||
+        { U5_MSG="docker info on the tenant daemon failed: $(head -n1 <<<"$info")"; return 1; }
+    IFS='|' read -r ver cgv drv lr root sd sec <<<"$info"
+    U5_FACTS+=("docker info: version $ver, cgroup v$cgv, cgroup driver $drv, live-restore $lr, storage driver $sd, data root $root")
+    U5_FACTS+=("security options: ${sec%;}")
+    ev=$(engine_version) || ev=unknown
+    [[ $ver == "$ev" ]] || { U5_MSG="tenant daemon version $ver differs from the installed engine $ev"; return 1; }
+    [[ $cgv == 2 ]] || { U5_MSG="the tenant daemon reports cgroup version $cgv, not 2"; return 1; }
+    [[ $drv == systemd ]] || { U5_MSG="cgroup driver is $drv, not systemd"; return 1; }
+    [[ $lr == false ]] || { U5_MSG="live-restore is on; turn it off in the tenant daemon's daemon.json (not done by this script)"; return 1; }
+    [[ ";$sec" == *";name=seccomp"* ]] || { U5_MSG="seccomp is not in the security options"; return 1; }
+    [[ ";$sec" == *";name=rootless"* ]] || { U5_MSG="the tenant daemon is not rootless"; return 1; }
+    [[ -d $root && $(stat -c %u -- "$root") == "$TU" ]] || { U5_MSG="data root $root is not owned by the tenant user"; return 1; }
+    return 0
+}
+
+check_rootless() {
+    local f
+    U5_FACTS=()
+    for f in "${ROOTLESS_FILES[@]}"; do
+        [[ -e $TH/bin/$f ]] || { U5_MSG="$TH/bin/$f missing"; return 1; }
+    done
+    # Daemon state first, so check records its facts even when checksums fail.
+    check_daemon_state || return 1
+    verify_inputs || return 1
+    installed_checksums_match || return 1
+    U5_MSG="rootless daemon installed, checksums match, unit enabled, cgroup v2 with systemd, live-restore off, seccomp on"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Item 6: bridge directories.
+
+lease_dir() { printf '%s/%s/lease\n' "$BRIDGE_PARENT" "$PROJECT"; }
+runner_dir() { printf '%s/%s/runner\n' "$BRIDGE_PARENT" "$PROJECT"; }
+project_dir() { printf '%s/%s\n' "$BRIDGE_PARENT" "$PROJECT"; }
+
+acl_of() { getfacl -cpn -- "$1" 2>/dev/null | sed -e 's/[[:space:]]*#.*$//' -e '/^$/d' | sort; }
+
+lease_acl_expected() {
+    printf '%s\n' "user::rwx" "user:$TU:--x" "user:$TMU:--x" "group::---" "mask::--x" "other::---" \
+        "default:user::rwx" "default:user:$TMU:rwx" "default:group::---" "default:mask::rwx" "default:other::---" | sort
+}
+runner_acl_expected() {
+    printf '%s\n' "user::rwx" "user:$NMU:--x" "group::---" "mask::--x" "other::---" \
+        "default:user::rwx" "default:user:$NMU:rw-" "default:group::---" "default:mask::rwx" "default:other::---" | sort
+}
+
+under() { [[ $1 == "$2" || $1 == "$2"/* ]]; }
+
+U6_MSG=''
+check_parent_dir() { # PATH: root-owned 0755, outside both homes, traversable by both
+    local p=$1 rh
+    [[ -d $p && ! -L $p ]] || { U6_MSG="$p does not exist"; return 1; }
+    [[ $(stat -c '%u:%g %a' -- "$p") == "0:0 755" ]] || { U6_MSG="$p is $(stat -c '%u:%g %a' -- "$p"), must be 0:0 755"; return 1; }
+    for rh in "$TH" "$NH"; do
+        [[ -n $rh ]] || continue
+        if under "$p" "$(realpath -m -- "$rh")"; then U6_MSG="$p is inside a daemon user's home"; return 1; fi
+    done
+    as_tenant test -x "$p" || { U6_MSG="the tenant daemon user cannot traverse $p"; return 1; }
+    as_node test -x "$p" || { U6_MSG="the node daemon user cannot traverse $p"; return 1; }
+    return 0
+}
+
+check_bridge() { # KIND PATH OWNER EXPECTED_ACL_FN
+    local kind=$1 p=$2 own=$3 fn=$4 got want
+    [[ -d $p && ! -L $p ]] || { U6_MSG="$kind bridge $p does not exist"; return 1; }
+    [[ $(stat -c '%u:%g %a' -- "$p") == "$own 710" ]] ||
+        { U6_MSG="$kind bridge $p is $(stat -c '%u:%g %a' -- "$p"), expected $own 710 (drwx--x---+)"; return 1; }
+    got=$(acl_of "$p")
+    want=$("$fn")
+    [[ $got == "$want" ]] || { U6_MSG="$kind bridge $p has ACL [$(paste -sd ',' - <<<"$got")], expected [$(paste -sd ',' - <<<"$want")]"; return 1; }
+    return 0
+}
+
+check_bridges() {
+    [[ -n $TMU && -n $TMG && -n $NMU && -n $NMG ]] || { U6_MSG="mapped UIDs unknown (item 3 failed)"; return 1; }
+    check_parent_dir "$BRIDGE_PARENT" || return 1
+    check_parent_dir "$(project_dir)" || return 1
+    check_bridge lease "$(lease_dir)" "$NMU:$NMG" lease_acl_expected || return 1
+    check_bridge runner "$(runner_dir)" "$TU:$TG" runner_acl_expected || return 1
+    U6_MSG="$(lease_dir) owner $NMU:$NMG and $(runner_dir) owner $TU:$TG, both drwx--x---+ with the contract's access and default ACLs"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Item 7: workspace slots.
+
+slot_mount() { printf '%s/%s\n' "$WS_ROOT" "$1"; }
+slot_image() { printf '%s/%s.img\n' "$SLOT_DIR" "$1"; }
+slot_unit() { systemd-escape --path --suffix=mount "$(slot_mount "$1")"; }
+unit_header() { printf '# Managed by stratum-host.sh: project=%s slot=%s\n' "$PROJECT" "$1"; }
+
+fs_type() { stat -f -c %T -- "$1"; }
+
+# btrfs: copy-on-write must be off (attribute C). ext2/3/4, xfs: no
+# copy-on-write for a preallocated file. Anything else: stop.
+cow_policy() { # PATH -> "need-C" | "none" ; fails for unknown filesystems
+    case $(fs_type "$1") in
+        btrfs) echo need-C ;;
+        ext2/ext3|ext4|xfs) echo none ;;
+        *) return 1 ;;
+    esac
+}
+
+has_nocow() { [[ $(lsattr -d "$1" 2>/dev/null | awk '{print $1}') == *C* ]]; }
+
+usable_bytes() { # f_bavail x f_frsize
+    local a s
+    read -r a s < <(stat -f -c '%a %S' -- "$1")
+    printf '%s\n' $((a * s))
+}
+
+pct1() { # A B -> A/B as a percentage with one decimal
+    awk -v a="$1" -v b="$2" 'BEGIN {printf "%.1f", (b > 0 ? 100 * a / b : 0)}'
+}
+
+mib() { awk -v b="$1" 'BEGIN {printf "%.1f MiB", b / 1048576}'; }
+
+existing_slots() { # names of slot images present, sorted by number
+    local f n
+    [[ -d $SLOT_DIR ]] || return 0
+    for f in "$SLOT_DIR"/slot*.img; do
+        [[ -e $f ]] || continue
+        n=$(basename -- "$f" .img)
+        [[ $n =~ ^slot[0-9]{1,3}$ ]] && printf '%s\n' "$n"
+    done | sort -V
+}
+
+S_MSG=''
+slot_status() { # NAME -> 0 healthy; S_MSG describes it
+    local n=$1 img mnt unit src fs back own size alloc usable pol opts
+    img=$(slot_image "$n"); mnt=$(slot_mount "$n"); unit=$(slot_unit "$n")
+    [[ -f $img && ! -L $img ]] || { S_MSG="$n: image $img missing"; return 1; }
+    [[ $(stat -c %u -- "$img") == 0 ]] || { S_MSG="$n: image not owned by root"; return 1; }
+    size=$(stat -c %s -- "$img")
+    alloc=$(( $(stat -c '%b * %B' -- "$img") ))
+    ((alloc >= size)) || { S_MSG="$n: image is sparse ($alloc of $size bytes allocated)"; return 1; }
+    pol=$(cow_policy "$SLOT_DIR") || { S_MSG="$n: unsupported filesystem under $SLOT_DIR"; return 1; }
+    if [[ $pol == need-C ]] && ! has_nocow "$img"; then S_MSG="$n: copy-on-write is on for $img"; return 1; fi
+    [[ -f $UNIT_DIR/$unit ]] || { S_MSG="$n: mount unit $UNIT_DIR/$unit missing"; return 1; }
+    [[ $(head -n1 -- "$UNIT_DIR/$unit") == "$(unit_header "$n")" ]] || { S_MSG="$n: $UNIT_DIR/$unit is not this script's unit for project $PROJECT"; return 1; }
+    [[ $(systemctl is-enabled "$unit" 2>/dev/null || true) == enabled ]] || { S_MSG="$n: $unit is not enabled"; return 1; }
+    src='' fs=''
+    read -r src fs < <(findmnt -n -o SOURCE,FSTYPE --mountpoint "$mnt" 2>/dev/null || true) || true
+    [[ -n ${src:-} ]] || { S_MSG="$n: nothing mounted at $mnt"; return 1; }
+    [[ ${fs:-} == ext4 ]] || { S_MSG="$n: $mnt is $fs, not ext4"; return 1; }
+    back=$(losetup -n -O BACK-FILE "$src" 2>/dev/null | sed 's/[[:space:]]*$//') || back=
+    [[ $back == "$img" ]] || { S_MSG="$n: $mnt is mounted from $src ($back), not $img"; return 1; }
+    opts=,$(findmnt -n -o OPTIONS --mountpoint "$mnt" 2>/dev/null || true),
+    [[ $opts == *,nodev,* && $opts == *,nosuid,* && $opts == *,noexec,* ]] ||
+        { S_MSG="$n: $mnt is not mounted nodev,nosuid,noexec"; return 1; }
+    own=$(stat -c '%u:%g %a' -- "$mnt")
+    [[ $own == "$TMU:$TMG 700" ]] || { S_MSG="$n: filesystem root is $own, expected $TMU:$TMG 700"; return 1; }
+    usable=$(usable_bytes "$mnt")
+    S_MSG="$n: file $size bytes ($(mib "$size")), usable $usable bytes ($(mib "$usable")), overhead $(pct1 $((size - usable)) "$size")%"
+    if [[ -n $USABLE ]] && ((usable < USABLE)); then S_MSG="$S_MSG, BELOW the requested $USABLE"; return 1; fi
+    return 0
+}
+
+slot_holds_data() { # NAME -> 0 if it holds data, a marker, or cannot be checked
+    local n=$1 mnt
+    mnt=$(slot_mount "$n")
+    [[ -e $WS_ROOT/markers/$n ]] && return 0
+    findmnt -n --mountpoint "$mnt" >/dev/null 2>&1 || return 0
+    [[ -n $(find "$mnt" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit 2>/dev/null) ]] && return 0
+    [[ -n $(find "$mnt/lost+found" -mindepth 1 -print -quit 2>/dev/null) ]] && return 0
+    return 1
+}
+
+U7_MSG=''
+check_ws_dirs() {
+    local pol
+    [[ -d $SLOT_DIR && ! -L $SLOT_DIR ]] || { U7_MSG="slot directory $SLOT_DIR does not exist"; return 1; }
+    [[ $(stat -c %u -- "$SLOT_DIR") == 0 ]] || { U7_MSG="$SLOT_DIR is not owned by root"; return 1; }
+    pol=$(cow_policy "$SLOT_DIR") || { U7_MSG="$SLOT_DIR is on $(fs_type "$SLOT_DIR"); supported: btrfs (with copy-on-write off), ext4, xfs"; return 1; }
+    if [[ $pol == need-C ]] && ! has_nocow "$SLOT_DIR"; then U7_MSG="$SLOT_DIR is on btrfs with copy-on-write on (no attribute C)"; return 1; fi
+    [[ -d $WS_ROOT && ! -L $WS_ROOT ]] || { U7_MSG="workspace root $WS_ROOT does not exist"; return 1; }
+    [[ $(stat -c '%u:%g %a' -- "$WS_ROOT") == "0:0 755" ]] || { U7_MSG="$WS_ROOT is $(stat -c '%u:%g %a' -- "$WS_ROOT"), must be 0:0 755"; return 1; }
+    as_tenant test -x "$WS_ROOT" || { U7_MSG="the tenant daemon user cannot traverse $WS_ROOT"; return 1; }
+    [[ -d $WS_ROOT/markers && ! -L $WS_ROOT/markers ]] || { U7_MSG="$WS_ROOT/markers does not exist"; return 1; }
+    [[ $(stat -c '%u:%g %a' -- "$WS_ROOT/markers") == "$TU:$TG 700" ]] ||
+        { U7_MSG="$WS_ROOT/markers is $(stat -c '%u:%g %a' -- "$WS_ROOT/markers"), expected $TU:$TG 700"; return 1; }
+    U7_MSG="$SLOT_DIR ($(fs_type "$SLOT_DIR"), copy-on-write ${pol/need-C/off}), $WS_ROOT/markers owned by the tenant user"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# check
+
+do_check() {
+    local fails=0 s ev
+    [[ $EUID -eq 0 ]] || out "WARNING: not running as root; checks that need runuser, shadow or the state directory will fail."
+    need_cmds getent awk sed stat findmnt runuser systemctl getfacl lsattr losetup sha256sum tar systemd-escape realpath
+    req --tenant-user "$TENANT_USER"; req --node-user "$NODE_USER"
+    req --bridge-parent "$BRIDGE_PARENT"; req --project "$PROJECT"
+    DOCKER_CLI=$(command -v docker || true)
+
+    pass() { printf 'PASS  item %s %s: %s\n' "$1" "$2" "$3"; }
+    fail() { printf 'FAIL  item %s %s: %s\n' "$1" "$2" "$3"; fails=$((fails + 1)); }
+
+    out "host facts:"
+    detail "systemd: $( { systemctl --version 2>/dev/null || true; } | sed -n 1p)"
+    detail "cgroup filesystem: $(stat -f -c %T /sys/fs/cgroup 2>/dev/null || echo unknown)"
+    ev=$(engine_version) || ev="not installed"
+    detail "docker engine (dockerd --version): $ev"
+
+    load_node || true
+    if [[ -z $NU ]]; then fail 0 "node daemon user" "user $NODE_USER does not exist"; else
+        pass 0 "node daemon user" "uid $NU, home $NH (checked, never changed)"; fi
+    load_tenant || true
+
+    # 1
+    if ! cgroup_unified; then fail 1 cgroups "cgroup v2 unified hierarchy not mounted at /sys/fs/cgroup"
+    elif [[ -z $TU ]]; then fail 1 cgroups "cgroup v2 unified; controllers not checked: tenant user missing"
+    elif check_controllers; then pass 1 cgroups "cgroup v2 unified; $CG_MSG"
+    else fail 1 cgroups "cgroup v2 unified; $CG_MSG"; fi
+
+    # 2
+    if check_tenant_user; then pass 2 "tenant daemon user" "$U2_MSG"; else fail 2 "tenant daemon user" "$U2_MSG"; fi
+    if [[ -z $TU ]]; then
+        fail 3 "subordinate ranges" "not checked: tenant user missing"
+        fail 4 lingering "not checked: tenant user missing"
+        fail 5 "tenant daemon" "not checked: tenant user missing"
+        fail 6 "bridge directories" "not checked: tenant user missing"
+    else
+        # 3
+        if [[ -n $NU ]] && check_subids; then pass 3 "subordinate ranges" "$U3_MSG"
+        else fail 3 "subordinate ranges" "${U3_MSG:-node daemon user missing}"; fi
+        detail "subuid: tenant $(subid_ranges_of /etc/subuid "$TENANT_USER" "$TU"); node $(subid_ranges_of /etc/subuid "$NODE_USER" "${NU:--}")"
+        detail "subgid: tenant $(subid_ranges_of /etc/subgid "$TENANT_USER" "$TU"); node $(subid_ranges_of /etc/subgid "$NODE_USER" "${NU:--}")"
+        # 4
+        if check_linger; then pass 4 lingering "$U4_MSG"; else fail 4 lingering "$U4_MSG"; fi
+        # 5
+        if check_rootless; then pass 5 "tenant daemon" "$U5_MSG"; else fail 5 "tenant daemon" "$U5_MSG"; fi
+        for s in "${U5_FACTS[@]}"; do detail "$s"; done
+        # 6
+        if [[ -z $NU ]]; then fail 6 "bridge directories" "not checked: node daemon user missing"
+        elif check_bridges; then pass 6 "bridge directories" "$U6_MSG"
+        else fail 6 "bridge directories" "$U6_MSG"; fi
+        for s in "$(lease_dir)" "$(runner_dir)"; do
+            if [[ -e $s ]]; then detail "acl $s: $(acl_of "$s" | paste -sd ',' -)"; fi
+        done
+    fi
+
+    # 7
+    if [[ -z $SLOT_DIR && -z $WS_ROOT ]]; then
+        out "SKIP  item 7 workspace slots: no --slot-dir/--workspace-root given (3b-3 only)"
+    elif [[ -z $SLOT_DIR || -z $WS_ROOT || -z $TU || -z $TMU ]]; then
+        fail 7 "workspace slots" "needs --slot-dir, --workspace-root and a tenant user with a subordinate range"
+    elif ! check_ws_dirs; then
+        fail 7 "workspace slots" "$U7_MSG"
+    else
+        local names n bad=0 count=0
+        names=$(existing_slots)
+        for n in $names; do
+            count=$((count + 1))
+            if slot_status "$n"; then detail "ok   $S_MSG"; else detail "bad  $S_MSG"; bad=1; fi
+        done
+        if ((bad)); then fail 7 "workspace slots" "$U7_MSG; $count slot(s), at least one unhealthy"
+        elif [[ -n $SLOTS ]] && ((count < SLOTS)); then fail 7 "workspace slots" "$U7_MSG; $count slot(s), $SLOTS requested"
+        else pass 7 "workspace slots" "$U7_MSG; $count healthy slot(s)"; fi
+    fi
+
+    # 8
+    if [[ -n $TU ]] && tdocker info >/dev/null 2>&1; then
+        out "INFO  item 8 application images (nothing to check); on the tenant daemon:"
+        tdocker image ls --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>/dev/null | sed 's/^/      /' || true
+    else
+        out "INFO  item 8 application images: tenant daemon not reachable, images not listed"
+    fi
+
+    if ((fails)); then out "check: $fails item(s) failed"; return 1; fi
+    out "check: all items pass"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# prepare
+
+TMPD=''
+TMP_MOUNT=''
+TMP_IMG=''
+TMP_MNTDIR=''
+cleanup() {
+    if [[ -n $TMP_MOUNT ]]; then umount -- "$TMP_MOUNT" 2>/dev/null || true; fi
+    if [[ -n $TMP_IMG ]]; then rm -f -- "$TMP_IMG" || true; fi
+    if [[ -n $TMP_MNTDIR ]]; then rmdir -- "$TMP_MNTDIR" 2>/dev/null || true; fi
+    if [[ -n $TMPD ]]; then rm -rf -- "$TMPD" || true; fi
+}
+trap cleanup EXIT
+
+note_created() { CHANGED=1; item_line "$1" "$2" "$3"; }
+
+# Skip an item in a dry run when an earlier item would be created first.
+dry_skip() {
+    if [[ $DRY_RUN == 1 && -n $DRY_PENDING ]]; then
+        item_line "$1" "$2" "not evaluated in the dry run: depends on $DRY_PENDING, which would be created first"
+        return 0
+    fi
+    return 1
+}
+
+prep_item1_unified() {
+    cgroup_unified || stop 1 cgroups "cgroup v2 unified hierarchy not mounted at /sys/fs/cgroup"
+    item_line 1 cgroups "checked: cgroup v2 unified (controllers are checked after item 4)"
+}
+
+prep_item1_controllers() {
+    dry_skip 1 "cgroups (controllers)" && return 0
+    check_controllers || stop 1 cgroups "$CG_MSG"
+    item_line 1 "cgroups (controllers)" "checked: $CG_MSG"
+}
+
+prep_item2() {
+    if load_tenant; then
+        check_tenant_user || stop 2 "tenant daemon user" "$U2_MSG (the existing user is not changed)"
+        item_line 2 "tenant daemon user" "already present: $U2_MSG"
+        return 0
+    fi
+    [[ -n $TENANT_HOME ]] || stop 2 "tenant daemon user" "user $TENANT_USER does not exist; pass --tenant-home to create it"
+    [[ ! -e $TENANT_HOME ]] || stop 2 "tenant daemon user" "$TENANT_HOME already exists; refusing to adopt it"
+    [[ -d $(dirname -- "$TENANT_HOME") ]] || stop 2 "tenant daemon user" "parent of $TENANT_HOME does not exist"
+    [[ -x $TENANT_SHELL ]] || stop 2 "tenant daemon user" "shell $TENANT_SHELL not found"
+    if [[ $DRY_RUN == 1 ]]; then
+        run useradd -r -U -m -d "$TENANT_HOME" -s "$TENANT_SHELL" "$TENANT_USER"
+        note_created 2 "tenant daemon user" "would create $TENANT_USER (system user, home $TENANT_HOME, password locked)"
+        DRY_PENDING="item 2"
+        return 0
+    fi
+    useradd -r -U -m -d "$TENANT_HOME" -s "$TENANT_SHELL" "$TENANT_USER" || stop 2 "tenant daemon user" "useradd failed"
+    state_add "user host $TENANT_USER $TENANT_HOME"
+    load_tenant || stop 2 "tenant daemon user" "created but not found"
+    check_tenant_user || stop 2 "tenant daemon user" "created, but: $U2_MSG"
+    note_created 2 "tenant daemon user" "created: $U2_MSG"
+}
+
+prep_item3() {
+    dry_skip 3 "subordinate ranges" && return 0
+    load_node || stop 3 "subordinate ranges" "node daemon user $NODE_USER does not exist"
+    subid_files_only || stop 3 "subordinate ranges" "nsswitch.conf names a subid source other than files"
+    load_subids
+    if [[ -z $N_SUB_UID || -z $N_SUB_GID ]]; then
+        stop 3 "subordinate ranges" "the node daemon user has no single range of 65536 (never changed by this script)"
+    fi
+    local has_u has_g start
+    has_u=$(subid_ranges_of /etc/subuid "$TENANT_USER" "$TU")
+    has_g=$(subid_ranges_of /etc/subgid "$TENANT_USER" "$TU")
+    if [[ -n $has_u || -n $has_g ]]; then
+        check_subids || stop 3 "subordinate ranges" "$U3_MSG (existing ranges are not changed)"
+        item_line 3 "subordinate ranges" "already present: $U3_MSG"
+        return 0
+    fi
+    start=$(pick_subid_start)
+    if [[ $DRY_RUN == 1 ]]; then
+        run usermod --add-subuids "$start-$((start + 65535))" --add-subgids "$start-$((start + 65535))" "$TENANT_USER"
+        note_created 3 "subordinate ranges" "would add UID and GID range $start+65536"
+        DRY_PENDING=${DRY_PENDING:-"item 3"}
+        return 0
+    fi
+    usermod --add-subuids "$start-$((start + 65535))" --add-subgids "$start-$((start + 65535))" "$TENANT_USER" ||
+        stop 3 "subordinate ranges" "usermod failed"
+    state_add "subids host $TENANT_USER $start"
+    check_subids || stop 3 "subordinate ranges" "added, but: $U3_MSG"
+    note_created 3 "subordinate ranges" "created: $U3_MSG"
+}
+
+prep_item4() {
+    dry_skip 4 lingering && return 0
+    if check_linger; then item_line 4 lingering "already present: $U4_MSG"; return 0; fi
+    if [[ -e /var/lib/systemd/linger/$TENANT_USER ]]; then
+        # Lingering was on before: re-applying it starts the manager (host spike X3). Not recorded.
+        run loginctl enable-linger "$TENANT_USER" || stop 4 lingering "loginctl enable-linger failed"
+        if [[ $DRY_RUN == 1 ]]; then item_line 4 lingering "would re-apply lingering to start the user manager"; return 0; fi
+        wait_for_manager || stop 4 lingering "user@$TU.service did not start within 30 s"
+        item_line 4 lingering "already present (lingering re-applied; the user manager was not running and is now)"
+        return 0
+    fi
+    if [[ $DRY_RUN == 1 ]]; then
+        run loginctl enable-linger "$TENANT_USER"
+        note_created 4 lingering "would enable lingering"
+        DRY_PENDING=${DRY_PENDING:-"item 4"}
+        return 0
+    fi
+    loginctl enable-linger "$TENANT_USER" || stop 4 lingering "loginctl enable-linger failed"
+    state_add "linger host $TENANT_USER"
+    wait_for_manager || stop 4 lingering "lingering on, but user@$TU.service did not start within 30 s"
+    check_linger || stop 4 lingering "$U4_MSG"
+    note_created 4 lingering "created: $U4_MSG"
+}
+
+install_tenant_file() { # SRC NAME
+    local src=$1 dest=$TH/bin/$2
+    if [[ -e $dest || -L $dest ]]; then
+        [[ -f $dest && ! -L $dest && $(sha_of "$dest") == "$(sha_of "$src")" ]] ||
+            stop 5 "tenant daemon" "$dest exists and differs; refusing to overwrite it"
+        return 0
+    fi
+    run install -o "$TU" -g "$TG" -m 0755 "$src" "$dest" || stop 5 "tenant daemon" "cannot install $dest"
+    state_add "file host $dest"
+}
+
+prep_item5() {
+    dry_skip 5 "tenant daemon" && return 0
+    if tenant_writes_rootful; then stop 5 "tenant daemon" "REFUSED: the tenant user can write $ROOTFUL_SOCKET"; fi
+    if check_rootless; then item_line 5 "tenant daemon" "already present: $U5_MSG"; return 0; fi
+    local why=$U5_MSG f m name dataroot members
+    # Only an incomplete install is completed. A complete install that fails a
+    # check (live-restore on, wrong driver, ...) is reported, never changed.
+    if [[ -e $TH/bin/docker && -e $TH/bin/dockerd-rootless-setuptool.sh ]] &&
+        [[ $(tenant_systemctl is-enabled docker.service 2>/dev/null || true) == enabled ]]; then
+        stop 5 "tenant daemon" "installed but: $why"
+    fi
+    verify_inputs || stop 5 "tenant daemon" "$U5_MSG"
+    item_line 5 "tenant daemon" "checked: incomplete ($why); installing from $(basename -- "$EXTRAS") and slirp4netns, checksums verified"
+    if [[ ! -d $TH/bin ]]; then
+        run install -d -o "$TU" -g "$TG" -m 0755 "$TH/bin" || stop 5 "tenant daemon" "cannot create $TH/bin"
+        state_add "dir host tenant-bin $TH/bin"
+    fi
+    TMPD=$(mktemp -d)
+    tar -xzf "$EXTRAS" -C "$TMPD" || stop 5 "tenant daemon" "cannot unpack $EXTRAS"
+    members=$(extras_members)
+    while IFS= read -r m; do
+        name=${m#docker-rootless-extras/}
+        install_tenant_file "$TMPD/$m" "$name"
+    done <<<"$members"
+    install_tenant_file "$SLIRP" slirp4netns
+    if [[ ! -e $TH/bin/docker && ! -L $TH/bin/docker ]]; then
+        [[ -n $DOCKER_CLI ]] || stop 5 "tenant daemon" "no docker CLI on the host for the setup tool"
+        run ln -s "$DOCKER_CLI" "$TH/bin/docker" || stop 5 "tenant daemon" "cannot link $TH/bin/docker"
+        run chown -h "$TU:$TG" "$TH/bin/docker"
+        state_add "file host $TH/bin/docker"
+    fi
+    dataroot=$TH/.local/share/docker
+    if [[ ! -e $dataroot ]]; then state_add "dataroot host $dataroot"; fi
+    if [[ $DRY_RUN == 1 ]]; then
+        detail "would run as $TENANT_USER: $TH/bin/dockerd-rootless-setuptool.sh install"
+        note_created 5 "tenant daemon" "would install the rootless daemon and enable its user unit"
+        DRY_PENDING=${DRY_PENDING:-"item 5"}
+        return 0
+    fi
+    as_tenant "$TH/bin/dockerd-rootless-setuptool.sh" install || stop 5 "tenant daemon" "the setup tool failed"
+    state_add "rootless host $TENANT_USER"
+    for f in "${ROOTLESS_FILES[@]}"; do [[ -e $TH/bin/$f ]] || stop 5 "tenant daemon" "$TH/bin/$f missing after install"; done
+    check_daemon_state || stop 5 "tenant daemon" "installed, but: $U5_MSG"
+    note_created 5 "tenant daemon" "created: rootless daemon installed, unit enabled, cgroup v2 with systemd, live-restore off, seccomp on"
+}
+
+make_root_dir() { # ITEM NAME PATH MODE SCOPE KIND
+    local p=$3
+    [[ -d $(dirname -- "$p") ]] || stop "$1" "$2" "parent of $p does not exist"
+    run install -d -o root -g root -m "$4" "$p" || stop "$1" "$2" "cannot create $p"
+    state_add "dir $5 $6 $p"
+}
+
+make_bridge() { # KIND PATH OWNER GROUP ACCESS DEFAULT
+    run install -d -o "$3" -g "$4" -m 0700 "$2" || stop 6 "bridge directories" "cannot create $2"
+    state_add "dir $PROJECT $1 $2"
+    run setfacl -m "$5" "$2" || stop 6 "bridge directories" "setfacl on $2 failed"
+    run setfacl -d -m "$6" "$2" || stop 6 "bridge directories" "default setfacl on $2 failed"
+}
+
+prep_item6() {
+    dry_skip 6 "bridge directories" && return 0
+    load_subids
+    [[ -n $TMU && -n $NMU ]] || stop 6 "bridge directories" "mapped UIDs unknown"
+    local made=0 lease runner pdir
+    lease=$(lease_dir); runner=$(runner_dir); pdir=$(project_dir)
+    if [[ ! -e $BRIDGE_PARENT ]]; then make_root_dir 6 "bridge directories" "$BRIDGE_PARENT" 0755 host bridge-parent; made=1; fi
+    if [[ $DRY_RUN == 0 || -e $BRIDGE_PARENT ]]; then
+        check_parent_dir "$BRIDGE_PARENT" || stop 6 "bridge directories" "$U6_MSG (existing directories are not changed)"
+    fi
+    if [[ ! -e $pdir ]]; then make_root_dir 6 "bridge directories" "$pdir" 0755 "$PROJECT" project-dir; made=1; fi
+    if [[ $DRY_RUN == 0 || -e $pdir ]]; then
+        check_parent_dir "$pdir" || stop 6 "bridge directories" "$U6_MSG"
+    fi
+    if [[ ! -e $lease ]]; then
+        make_bridge lease "$lease" "$NMU" "$NMG" "u:$TU:x,u:$TMU:x" "u::rwx,g::---,o::---,u:$TMU:rwx,m::rwx"
+        made=1
+    fi
+    if [[ ! -e $runner ]]; then
+        make_bridge runner "$runner" "$TU" "$TG" "u:$NMU:x" "u::rwx,g::---,o::---,u:$NMU:rw,m::rwx"
+        made=1
+    fi
+    if [[ $DRY_RUN == 1 ]]; then
+        if ((made)); then note_created 6 "bridge directories" "would create the missing bridge directories and ACLs"
+        else
+            check_bridges || stop 6 "bridge directories" "$U6_MSG (existing directories are not changed)"
+            item_line 6 "bridge directories" "already present: $U6_MSG"
+        fi
+        return 0
+    fi
+    check_bridges || stop 6 "bridge directories" "$U6_MSG (existing directories are not changed)"
+    if ((made)); then note_created 6 "bridge directories" "created: $U6_MSG"
+    else item_line 6 "bridge directories" "already present: $U6_MSG"; fi
+}
+
+prep_item8() {
+    if [[ ${#IMAGES[@]} -eq 0 ]]; then item_line 8 "application images" "nothing to load (no --image given)"; return 0; fi
+    dry_skip 8 "application images" && return 0
+    local img before after new id
+    for img in "${IMAGES[@]}"; do
+        [[ -f $img && -r $img ]] || stop 8 "application images" "cannot read $img"
+    done
+    for img in "${IMAGES[@]}"; do
+        if [[ $DRY_RUN == 1 ]]; then
+            detail "would run as $TENANT_USER: docker load < $img (DOCKER_HOST=unix:///run/user/$TU/docker.sock)"
+            continue
+        fi
+        before=$(tdocker image ls -q --no-trunc | sort -u) || stop 8 "application images" "cannot list images on the tenant daemon"
+        # The archive is read by root and fed on stdin: the tenant user need not read it.
+        tdocker load <"$img" >/dev/null || stop 8 "application images" "docker load of $img failed"
+        after=$(tdocker image ls -q --no-trunc | sort -u) || stop 8 "application images" "cannot list images on the tenant daemon"
+        new=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | sed '/^$/d')
+        if [[ -z $new ]]; then
+            item_line 8 "application images" "already present: $(basename -- "$img")"
+        else
+            for id in $new; do state_add "image host $id"; done
+            note_created 8 "application images" "created: loaded $(basename -- "$img") as $(paste -sd ' ' - <<<"$new")"
+        fi
+    done
+    [[ $DRY_RUN == 1 ]] && note_created 8 "application images" "would load ${#IMAGES[@]} archive(s)"
+    return 0
+}
+
+do_prepare() {
+    [[ $EUID -eq 0 ]] || die "prepare must run as root"
+    need_cmds getent awk sed stat findmnt runuser systemctl loginctl useradd usermod getfacl setfacl \
+        install sha256sum tar comm tac realpath mktemp seq
+    req --tenant-user "$TENANT_USER"; req --node-user "$NODE_USER"
+    req --bridge-parent "$BRIDGE_PARENT"; req --project "$PROJECT"; req --state-dir "$STATE_DIR"
+    DOCKER_CLI=$(command -v docker || true)
+    load_node || die "node daemon user $NODE_USER does not exist"
+    [[ $DRY_RUN == 1 ]] && out "DRY RUN: nothing will be changed."
+    state_init_rw
+    prep_item1_unified
+    prep_item2
+    prep_item3
+    prep_item4
+    prep_item1_controllers
+    prep_item5
+    prep_item6
+    prep_item8
+    if ((CHANGED)); then
+        if [[ $DRY_RUN == 1 ]]; then out "prepare (dry run): the items above marked 'would' would be created."
+        else out "prepare: done; created items are recorded in $STATE_FILE."; fi
+    else
+        out "prepare: nothing to do; every item was already present. Nothing was changed."
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# add-slots
+
+write_unit() { # NAME
+    local n=$1 unit tmp
+    unit=$(slot_unit "$n")
+    tmp=$(mktemp -- "$UNIT_DIR/.stratum-host.XXXXXX")
+    {
+        unit_header "$n"
+        cat <<EOF
+[Unit]
+Description=Stratum workspace slot $PROJECT/$n
+RequiresMountsFor=$SLOT_DIR $WS_ROOT
+Before=user@$TU.service
+
+[Mount]
+What=$(slot_image "$n")
+Where=$(slot_mount "$n")
+Type=ext4
+Options=loop,nodev,nosuid,noexec
+
+[Install]
+WantedBy=user@$TU.service
+WantedBy=multi-user.target
+EOF
+    } >"$tmp"
+    chmod 0644 -- "$tmp"
+    mv -f -- "$tmp" "$UNIT_DIR/$unit"
+}
+
+create_slot() { # NAME
+    local n=$1 img mnt unit size usable attempt=1 ok=0 pol alloc fsize
+    img=$(slot_image "$n"); mnt=$(slot_mount "$n"); unit=$(slot_unit "$n")
+    [[ ! -e $img && ! -L $img ]] || stop 7 "workspace slots" "$img exists but is not a healthy slot; resolve it by hand"
+    [[ ! -e $mnt && ! -L $mnt ]] || stop 7 "workspace slots" "$mnt exists; refusing to reuse it"
+    [[ ! -e $UNIT_DIR/$unit ]] || stop 7 "workspace slots" "$UNIT_DIR/$unit exists; refusing to overwrite it"
+    if [[ $DRY_RUN == 1 ]]; then
+        detail "would create $n: fallocate $img, mkfs.ext4 -m 0, measure f_bavail x f_frsize, enlarge up to $SLOT_ATTEMPTS times to reach $USABLE usable bytes"
+        detail "would mount it at $mnt via $UNIT_DIR/$unit (Before= and WantedBy= user@$TU.service), root $TMU:$TMG 0700"
+        CHANGED=1
+        return 0
+    fi
+    mkdir -m 0755 -- "$mnt" || stop 7 "workspace slots" "cannot create $mnt"
+    TMP_MNTDIR=$mnt
+    TMP_IMG=$img
+    size=$USABLE
+    while ((attempt <= SLOT_ATTEMPTS)); do
+        fallocate -l "$size" -- "$img" || stop 7 "workspace slots" "fallocate $img failed"
+        chmod 0600 -- "$img"
+        mkfs.ext4 -q -F -m 0 "$img" || stop 7 "workspace slots" "mkfs.ext4 $img failed"
+        mount -o loop,nodev,nosuid,noexec -- "$img" "$mnt" || stop 7 "workspace slots" "mount of $img failed"
+        TMP_MOUNT=$mnt
+        usable=$(usable_bytes "$mnt")
+        detail "$n attempt $attempt: file $size bytes, usable $usable bytes (target $USABLE)"
+        if ((usable >= USABLE)); then
+            chown "$TMU:$TMG" -- "$mnt" || stop 7 "workspace slots" "cannot set the owner of $n's root"
+            chmod 0700 -- "$mnt" || stop 7 "workspace slots" "cannot set the mode of $n's root"
+            umount -- "$mnt" || stop 7 "workspace slots" "cannot unmount $mnt"
+            TMP_MOUNT=''
+            ok=1
+            break
+        fi
+        umount -- "$mnt" || stop 7 "workspace slots" "cannot unmount $mnt"
+        TMP_MOUNT=''
+        size=$((size + (USABLE - usable) + USABLE / 100))
+        attempt=$((attempt + 1))
+    done
+    ((ok)) || stop 7 "workspace slots" "$n is below $USABLE usable bytes after $SLOT_ATTEMPTS attempts; image removed"
+    fsize=$(stat -c %s -- "$img")
+    alloc=$(( $(stat -c '%b * %B' -- "$img") ))
+    ((alloc >= fsize)) || stop 7 "workspace slots" "$img is sparse; image removed"
+    pol=$(cow_policy "$SLOT_DIR")
+    if [[ $pol == need-C ]] && ! has_nocow "$img"; then stop 7 "workspace slots" "copy-on-write is on for $img; image removed"; fi
+    # From here the slot is recorded and undo owns it.
+    state_add "dir $PROJECT mountpoint $mnt"
+    state_add "slot $PROJECT $n $img $mnt $unit"
+    TMP_IMG='' TMP_MNTDIR=''
+    if [[ ! -e $UNIT_DIR/user@$TU.service.wants ]]; then state_add "dir host wants $UNIT_DIR/user@$TU.service.wants"; fi
+    write_unit "$n" || stop 7 "workspace slots" "cannot write $UNIT_DIR/$unit"
+    systemctl daemon-reload || stop 7 "workspace slots" "systemctl daemon-reload failed"
+    systemctl enable --now "$unit" || stop 7 "workspace slots" "systemctl enable --now $unit failed"
+    slot_status "$n" || stop 7 "workspace slots" "created, but: $S_MSG"
+    note_created 7 "workspace slots" "created $S_MSG"
+}
+
+do_add_slots() {
+    [[ $EUID -eq 0 ]] || die "add-slots must run as root"
+    need_cmds getent awk sed stat findmnt losetup runuser systemctl systemd-escape fallocate mkfs.ext4 mount umount \
+        lsattr chattr install tac realpath mktemp sort
+    req --tenant-user "$TENANT_USER"; req --project "$PROJECT"; req --state-dir "$STATE_DIR"
+    req --slot-dir "$SLOT_DIR"; req --workspace-root "$WS_ROOT"; req --slots "$SLOTS"; req --usable-size "$USABLE"
+    load_tenant || die "tenant daemon user $TENANT_USER does not exist; run prepare first"
+    subid_files_only || die "nsswitch.conf names a subid source other than files"
+    load_subids
+    [[ -n $TMU && -n $TMG ]] || die "the tenant daemon user has no single subordinate range; run prepare first"
+    [[ $DRY_RUN == 1 ]] && out "DRY RUN: nothing will be changed."
+    state_init_rw
+    item_line 7 "workspace slots" "checked: tenant-mapped 65532 is $TMU:$TMG"
+
+    local pol n i have names count
+    # Slot directory: copy-on-write off.
+    if [[ ! -e $SLOT_DIR ]]; then
+        pol=$(cow_policy "$(dirname -- "$SLOT_DIR")") || stop 7 "workspace slots" "$(dirname -- "$SLOT_DIR") is on $(fs_type "$(dirname -- "$SLOT_DIR")"); supported: btrfs, ext4, xfs"
+        make_root_dir 7 "workspace slots" "$SLOT_DIR" 0700 "$PROJECT" slot-dir
+        if [[ $pol == need-C ]]; then run chattr +C "$SLOT_DIR" || stop 7 "workspace slots" "chattr +C $SLOT_DIR failed"; fi
+        note_created 7 "workspace slots" "created slot directory $SLOT_DIR (copy-on-write ${pol/need-C/off})"
+    fi
+    if [[ ! -e $WS_ROOT ]]; then
+        make_root_dir 7 "workspace slots" "$WS_ROOT" 0755 "$PROJECT" workspace-root
+        note_created 7 "workspace slots" "created workspace root $WS_ROOT"
+    fi
+    if [[ ! -e $WS_ROOT/markers ]]; then
+        run install -d -o "$TU" -g "$TG" -m 0700 "$WS_ROOT/markers" || stop 7 "workspace slots" "cannot create $WS_ROOT/markers"
+        state_add "dir $PROJECT markers $WS_ROOT/markers"
+        note_created 7 "workspace slots" "created $WS_ROOT/markers (owner $TENANT_USER, 0700)"
+    fi
+    if [[ $DRY_RUN == 0 ]] || [[ -e $SLOT_DIR && -e $WS_ROOT && -e $WS_ROOT/markers ]]; then
+        check_ws_dirs || stop 7 "workspace slots" "$U7_MSG (existing directories are not changed)"
+    fi
+
+    names=$(existing_slots)
+    count=0
+    for n in $names; do
+        count=$((count + 1))
+        slot_status "$n" || stop 7 "workspace slots" "existing slot unhealthy: $S_MSG"
+        item_line 7 "workspace slots" "already present: $S_MSG"
+    done
+    if ((count >= SLOTS)); then
+        ((count > SLOTS)) && out "note: $count slots exist, more than the $SLOTS requested; none is removed."
+        if ((CHANGED == 0)); then out "add-slots: nothing to do; $count slot(s) present. Nothing was changed."; fi
+        return 0
+    fi
+    i=0
+    while ((count < SLOTS)); do
+        have=0
+        for n in $names; do [[ $n == "slot$i" ]] && have=1; done
+        if ((have == 0)); then
+            create_slot "slot$i"
+            count=$((count + 1))
+        fi
+        i=$((i + 1))
+    done
+    if [[ $DRY_RUN == 1 ]]; then out "add-slots (dry run): the slots above marked 'would' would be created."
+    else out "add-slots: done; $count slot(s) present. Members are told the usable size, never the file size."; fi
+}
+
+# ---------------------------------------------------------------------------
+# undo
+
+UNDO_FAILED=0
+undo_line() { item_line "$1" "$2" "$3"; }
+undo_fail() { item_line "$1" "$2" "FAILED: $3"; UNDO_FAILED=1; }
+
+expected_dir() { # SCOPE KIND -> the path this record must have, from the arguments
+    case $2 in
+        bridge-parent) printf '%s\n' "$BRIDGE_PARENT" ;;
+        project-dir) [[ -n $BRIDGE_PARENT ]] && project_dir ;;
+        lease) [[ -n $BRIDGE_PARENT ]] && lease_dir ;;
+        runner) [[ -n $BRIDGE_PARENT ]] && runner_dir ;;
+        slot-dir) printf '%s\n' "$SLOT_DIR" ;;
+        workspace-root) printf '%s\n' "$WS_ROOT" ;;
+        markers) [[ -n $WS_ROOT ]] && printf '%s/markers\n' "$WS_ROOT" ;;
+        tenant-bin) [[ -n $TH ]] && printf '%s/bin\n' "$TH" ;;
+        wants) [[ -n $TU ]] && printf '%s/user@%s.service.wants\n' "$UNIT_DIR" "$TU" ;;
+        *) return 1 ;;
+    esac
+}
+
+undo_dir_record() { # ITEM NAME SCOPE KIND PATH
+    local item=$1 name=$2 scope=$3 kind=$4 p=$5 want
+    want=$(expected_dir "$scope" "$kind" || true)
+    if [[ -z $want || $want != "$p" ]]; then
+        undo_fail "$item" "$name" "recorded $kind $p does not match the arguments given (${want:-none}); left in place"
+        return 0
+    fi
+    if [[ ! -e $p ]]; then state_del "dir $scope $kind $p"; undo_line "$item" "$name" "already gone: $p"; return 0; fi
+    [[ -d $p && ! -L $p ]] || { undo_fail "$item" "$name" "$p is not a directory; left in place"; return 0; }
+    if [[ -n $(find "$p" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+        if [[ $DRY_RUN == 1 ]]; then
+            undo_line "$item" "$name" "would remove $p if the steps above leave it empty (it is not empty now)"
+            return 0
+        fi
+        undo_fail "$item" "$name" "$p is not empty; left in place (its contents were not made by this script)"
+        return 0
+    fi
+    run rmdir -- "$p" || { undo_fail "$item" "$name" "rmdir $p failed"; return 0; }
+    state_del "dir $scope $kind $p"
+    undo_line "$item" "$name" "$(verb remove removed) $p"
+}
+
+verb() { if [[ $DRY_RUN == 1 ]]; then printf 'would %s' "$1"; else printf '%s' "$2"; fi; }
+
+undo_slot() { # SCOPE NAME IMG MNT UNIT
+    local scope=$1 n=$2 img=$3 mnt=$4 unit=$5 rec="slot $1 $2 $3 $4 $5"
+    if [[ -z $SLOT_DIR || -z $WS_ROOT || $img != "$(slot_image "$n")" || $mnt != "$(slot_mount "$n")" || $unit != "$(slot_unit "$n")" ]]; then
+        undo_fail 7 "workspace slots" "$n: recorded paths do not match --slot-dir/--workspace-root; left in place"
+        return 0
+    fi
+    if [[ -f $UNIT_DIR/$unit && $(head -n1 -- "$UNIT_DIR/$unit") != "$(unit_header "$n")" ]]; then
+        undo_fail 7 "workspace slots" "$n: $UNIT_DIR/$unit is not this script's unit; left in place"
+        return 0
+    fi
+    if slot_holds_data "$n"; then
+        if [[ $DELETE_SLOT_DATA != 1 ]]; then
+            undo_fail 7 "workspace slots" "$n holds tenant data or a marker (or is not mounted, so it cannot be checked); left in place. Deleting it is NOT reversible: only --delete-slots-with-tenant-data does it"
+            return 0
+        fi
+        undo_line 7 "workspace slots" "$n holds data or a marker; deleting it because --delete-slots-with-tenant-data was given"
+    fi
+    if [[ -f $UNIT_DIR/$unit ]]; then
+        run systemctl disable --now "$unit" || { undo_fail 7 "workspace slots" "$n: cannot stop $unit (in use?)"; return 0; }
+        run rm -f -- "$UNIT_DIR/$unit"
+        run systemctl daemon-reload
+    fi
+    if findmnt -n --mountpoint "$mnt" >/dev/null 2>&1; then
+        run umount -- "$mnt" || { undo_fail 7 "workspace slots" "$n: cannot unmount $mnt"; return 0; }
+    fi
+    if [[ -e $WS_ROOT/markers/$n ]]; then run rm -f -- "$WS_ROOT/markers/$n"; fi
+    if [[ -f $img ]]; then run rm -f -- "$img"; fi
+    if [[ -d $mnt ]]; then run rmdir -- "$mnt" || { undo_fail 7 "workspace slots" "$n: $mnt not empty after unmount"; return 0; }; fi
+    state_del "$rec"
+    state_del "dir $scope mountpoint $mnt"
+    undo_line 7 "workspace slots" "$(verb remove removed) $n (unit, image, mount point); its space is released"
+}
+
+do_undo() {
+    [[ $EUID -eq 0 ]] || die "undo must run as root"
+    need_cmds awk sed stat findmnt losetup runuser systemctl systemd-escape loginctl userdel usermod tac realpath mktemp find
+    req --state-dir "$STATE_DIR"
+    [[ -n $PROJECT || $UNDO_HOST == 1 ]] || die "undo needs --project, --host or both"
+    state_dir_safe
+    STATE_FILE=$STATE_DIR/$STATE_NAME
+    [[ -f $STATE_FILE ]] || { out "undo: no state file at $STATE_FILE; nothing was recorded, nothing to undo."; return 0; }
+    DOCKER_CLI=$(command -v docker || true)
+    if [[ -n $TENANT_USER ]]; then load_tenant || true; load_subids; fi
+    [[ $DRY_RUN == 1 ]] && out "DRY RUN: nothing will be changed."
+
+    local scope kind p rec n img mnt unit u start id f any
+    # Project scope: item 7 then item 6.
+    if [[ -n $PROJECT ]]; then
+        while read -r _ scope n img mnt unit; do
+            [[ $scope == "$PROJECT" ]] || continue
+            undo_slot "$scope" "$n" "$img" "$mnt" "$unit"
+        done < <(state_records slot)
+        while read -r _ scope kind p; do
+            [[ $scope == "$PROJECT" ]] || continue
+            case $kind in
+                markers|workspace-root|slot-dir) undo_dir_record 7 "workspace slots" "$scope" "$kind" "$p" ;;
+            esac
+        done < <(state_records dir)
+        while read -r _ scope kind p; do
+            [[ $scope == "$PROJECT" ]] || continue
+            case $kind in
+                lease|runner|project-dir) undo_dir_record 6 "bridge directories" "$scope" "$kind" "$p" ;;
+            esac
+        done < <(state_records dir)
+    fi
+
+    if [[ $UNDO_HOST == 1 ]]; then
+        # Host-wide items only when no project's records remain.
+        any=$(awk '($1 == "slot" || $1 == "dir") && $2 != "host"' "$STATE_FILE" | head -n1 || true)
+        if [[ -n $any && $DRY_RUN == 0 ]]; then
+            undo_fail - "host-wide items" "project records remain (e.g. '$any'); undo each project first"
+            out "undo: stopped before host-wide items."
+            return 1
+        fi
+        [[ -n $TENANT_USER ]] || die "undo --host needs --tenant-user"
+        # Item 8.
+        while read -r _ _ id; do
+            if [[ -z $TU ]] || ! tdocker image inspect "$id" >/dev/null 2>&1; then
+                state_del "image host $id"; undo_line 8 "application images" "already gone: $id"; continue
+            fi
+            run tdocker image rm "$id" || { undo_fail 8 "application images" "cannot remove $id (in use?)"; continue; }
+            state_del "image host $id"
+            undo_line 8 "application images" "$(verb remove removed) $id"
+        done < <(state_records image)
+        # Item 7: the user manager's .wants directory that enabling slot units created.
+        while read -r _ scope kind p; do
+            [[ $scope == host && $kind == wants ]] || continue
+            undo_dir_record 7 "workspace slots" host wants "$p"
+        done < <(state_records dir)
+        # Item 6: the shared bridge parent.
+        while read -r _ scope kind p; do
+            [[ $scope == host && $kind == bridge-parent ]] || continue
+            undo_dir_record 6 "bridge directories" host bridge-parent "$p"
+        done < <(state_records dir)
+        # Item 5.
+        while read -r _ _ u; do
+            [[ $u == "$TENANT_USER" && -n $TU ]] || { undo_fail 5 "tenant daemon" "record for $u does not match --tenant-user"; continue; }
+            local ctrs
+            if ! ctrs=$(tdocker ps -aq); then
+                undo_fail 5 "tenant daemon" "cannot list the tenant daemon's containers (is it running?); nothing removed"
+                return 1
+            fi
+            if [[ -n $ctrs ]]; then
+                undo_fail 5 "tenant daemon" "the tenant daemon still has containers; remove them first"
+                return 1
+            fi
+            run as_tenant "$TH/bin/dockerd-rootless-setuptool.sh" uninstall || { undo_fail 5 "tenant daemon" "the setup tool's uninstall failed"; return 1; }
+            state_del "rootless host $u"
+            undo_line 5 "tenant daemon" "$(verb uninstall uninstalled) the rootless daemon (setup tool's uninstall)"
+        done < <(state_records rootless)
+        while read -r _ _ p; do
+            if [[ -z $TH || $p != "$TH/.local/share/docker" ]]; then undo_fail 5 "tenant daemon" "recorded data root $p does not match the tenant home"; continue; fi
+            if [[ -n $(state_records rootless) ]]; then undo_fail 5 "tenant daemon" "data root kept: the daemon is still installed"; continue; fi
+            if [[ -e $p ]]; then run rm -rf --one-file-system -- "$p"; fi
+            state_del "dataroot host $p"
+            undo_line 5 "tenant daemon" "$(verb remove removed) data root $p (and the images in it)"
+        done < <(state_records dataroot)
+        while read -r _ _ f; do
+            if [[ -z $TH || $(dirname -- "$f") != "$TH/bin" ]]; then undo_fail 5 "tenant daemon" "recorded file $f is not in the tenant's bin; left in place"; continue; fi
+            if [[ -e $f || -L $f ]]; then run rm -f -- "$f"; fi
+            state_del "file host $f"
+            undo_line 5 "tenant daemon" "$(verb remove removed) $f"
+        done < <(state_records file)
+        while read -r _ scope kind p; do
+            [[ $scope == host && $kind == tenant-bin ]] || continue
+            undo_dir_record 5 "tenant daemon" host tenant-bin "$p"
+        done < <(state_records dir)
+        # Item 4.
+        while read -r _ _ u; do
+            [[ $u == "$TENANT_USER" ]] || { undo_fail 4 lingering "record for $u does not match --tenant-user"; continue; }
+            run loginctl disable-linger "$u" || { undo_fail 4 lingering "disable-linger failed"; continue; }
+            state_del "linger host $u"
+            undo_line 4 lingering "$(verb disable disabled) lingering for $u"
+        done < <(state_records linger)
+        # Item 3.
+        while read -r _ _ u start; do
+            [[ $u == "$TENANT_USER" && $start =~ ^[0-9]+$ ]] || { undo_fail 3 "subordinate ranges" "record for $u does not match"; continue; }
+            run usermod --del-subuids "$start-$((start + 65535))" --del-subgids "$start-$((start + 65535))" "$u" ||
+                { undo_fail 3 "subordinate ranges" "usermod failed"; continue; }
+            state_del "subids host $u $start"
+            undo_line 3 "subordinate ranges" "$(verb remove removed) range $start+65536 (reversible with care: files left under those numeric owners stay until deleted; never reissue the range while they exist)"
+        done < <(state_records subids)
+        # Item 2.
+        while read -r _ _ u p; do
+            [[ $u == "$TENANT_USER" && $p == "$TH" ]] || { undo_fail 2 "tenant daemon user" "record for $u ($p) does not match"; continue; }
+            if [[ -n $(state_records rootless) || -n $(state_records linger) ]]; then
+                undo_fail 2 "tenant daemon user" "kept: items 4 or 5 are not undone"; continue
+            fi
+            if [[ -n $TU ]] && systemctl is-active --quiet "user@$TU.service"; then
+                run loginctl terminate-user "$u" || true
+            fi
+            run userdel -r "$u" || { undo_fail 2 "tenant daemon user" "userdel failed"; continue; }
+            state_del "user host $u $p"
+            undo_line 2 "tenant daemon user" "$(verb remove removed) $u and its home $p"
+        done < <(state_records user)
+    fi
+
+    if ((UNDO_FAILED)); then out "undo: some items were left in place (see FAILED lines)"; return 1; fi
+    out "undo: done."
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+
+main() {
+    parse_args "$@"
+    validate_common
+    case $CMD in
+        check) do_check ;;
+        prepare) do_prepare ;;
+        add-slots) do_add_slots ;;
+        undo) do_undo ;;
+    esac
+}
+
+main "$@"
