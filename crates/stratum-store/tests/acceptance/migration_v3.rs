@@ -153,6 +153,7 @@ fn assert_step2_records_read_as_generation_one(store: &Store, count: usize) {
 /// the grace given; Step 2 audit records are kept byte for byte and one
 /// `store.migrated` record extends the chain from the pre-migration
 /// checkpoint.
+#[expect(clippy::too_many_lines, reason = "checks every migrated column and audit record")]
 #[test]
 fn e3a_23_step2_database_is_migrated() {
     let fx = step2_copy();
@@ -169,7 +170,11 @@ fn e3a_23_step2_database_is_migrated() {
     let grace = Duration::from_secs(7 * 86_400);
     let store = Store::open_with_grace(&fx.path, grace).expect("migrate");
     assert_eq!(store.schema_version(), DB_SCHEMA_VERSION, "current");
-    assert_eq!(schema_version(&fx.path), 3, "stored version 3");
+    assert_eq!(
+        schema_version(&fx.path),
+        i64::from(DB_SCHEMA_VERSION),
+        "stored current version"
+    );
 
     let after = store.members().expect("members");
     assert_eq!(after.len(), 4, "four members");
@@ -232,7 +237,11 @@ fn e3a_23_step2_database_is_migrated() {
     assert_eq!(last.record().actor(), Actor::System, "actor");
     let detail = last.record().detail();
     assert_eq!(detail.get("from").map(String::as_str), Some("2"), "from");
-    assert_eq!(detail.get("to").map(String::as_str), Some("3"), "to");
+    assert_eq!(
+        detail.get("to").map(String::as_str),
+        Some(DB_SCHEMA_VERSION.to_string().as_str()),
+        "to"
+    );
     assert_eq!(
         detail.get("cancelled_grace_secs").map(String::as_str),
         Some("604800"),
@@ -297,7 +306,11 @@ fn e3a_23_fresh_step1_and_step2_files_have_one_schema() {
     assert_eq!(schema_text(&one.path), expected, "Step 1 file");
     assert_eq!(schema_text(&two.path), expected, "Step 2 file");
     for path in [&fresh.path, &one.path, &two.path] {
-        assert_eq!(schema_version(path), 3, "version 3");
+        assert_eq!(
+            schema_version(path),
+            i64::from(DB_SCHEMA_VERSION),
+            "current version"
+        );
     }
     let one_store = Store::open(&one.path).expect("reopen");
     let last = one_store
@@ -305,13 +318,14 @@ fn e3a_23_fresh_step1_and_step2_files_have_one_schema() {
         .expect("entries")
         .pop()
         .expect("record");
+    let current = DB_SCHEMA_VERSION.to_string();
     assert_eq!(
         (
             last.record().action(),
             last.record().detail().get("from").map(String::as_str),
             last.record().detail().get("to").map(String::as_str),
         ),
-        (action::STORE_MIGRATED, Some("1"), Some("3")),
+        (action::STORE_MIGRATED, Some("1"), Some(current.as_str())),
         "one record for the whole chain from version 1"
     );
 }
@@ -456,29 +470,33 @@ fn a_step2_operation_retried_after_the_upgrade_is_a_conflict() {
     );
 }
 
-/// The newest supported version is 3; a file one newer is refused by both
-/// open paths and left unchanged (the downgrade direction, D48).
+/// The newest supported version is `DB_SCHEMA_VERSION`; a file one newer is
+/// refused by both open paths and left unchanged (the downgrade direction, D48).
 #[test]
 fn e3a_23_a_newer_file_is_refused_unchanged() {
     let fx = step2_copy();
     drop(Store::open(&fx.path).expect("migrate"));
+    let newer = i64::from(DB_SCHEMA_VERSION) + 1;
     raw(&fx.path)
-        .execute("UPDATE meta SET value = 4 WHERE key = 'schema_version'", [])
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+            [newer],
+        )
         .expect("bump");
     checkpoint_wal(&fx.path);
     let bytes = std::fs::read(&fx.path).expect("read");
     assert_eq!(
         Store::open(&fx.path).expect_err("refused"),
         OpenError::UnsupportedSchema {
-            found: 4,
-            supported: 3
+            found: newer,
+            supported: DB_SCHEMA_VERSION
         },
         "read-write"
     );
     assert!(
         matches!(
             Store::open_read_only(&fx.path),
-            Err(OpenError::UnsupportedSchema { found: 4, .. })
+            Err(OpenError::UnsupportedSchema { found, .. }) if found == newer
         ),
         "read-only"
     );

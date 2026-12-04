@@ -484,6 +484,14 @@ impl Store {
             action::MEMBER_SUSPENDED,
             &detail,
         )?;
+        crate::app_key::suspend_member_keys(
+            &tx,
+            Actor::Principal(admin),
+            did,
+            current.generation(),
+            mutation.operation_id().map(stratum_node_core::OperationId::as_str),
+            bound.now(),
+        )?;
         let response = respond(&updated);
         mutation::record(&tx, &bound, action::MEMBER_SUSPENDED, &response)?;
         tx.commit()?;
@@ -551,6 +559,14 @@ impl Store {
             Actor::Principal(admin),
             action::MEMBER_RESUMED,
             &detail,
+        )?;
+        crate::app_key::resume_member_keys(
+            &tx,
+            Actor::Principal(admin),
+            did,
+            current.generation(),
+            mutation.operation_id().map(stratum_node_core::OperationId::as_str),
+            bound.now(),
         )?;
         let response = respond(&updated);
         mutation::record(&tx, &bound, action::MEMBER_RESUMED, &response)?;
@@ -720,6 +736,7 @@ impl Store {
             ],
         )?;
         let revoked = revoke_unredeemed(&tx, did, bound.now())?;
+        crate::app_key::mark_member_keys_destroy_pending(&tx, did, current.generation())?;
         let updated = member(&tx, did)?.ok_or(DatabaseError::corrupt("member"))?;
         let mut detail = member_detail(&bound, &updated);
         match basis {

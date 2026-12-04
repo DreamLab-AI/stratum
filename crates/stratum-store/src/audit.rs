@@ -75,6 +75,14 @@ pub mod action {
     pub const PURGE_BEGUN: &str = "purge.begun";
     /// `purge` deleted a key's pod data and synced the directory.
     pub const PURGE_DONE: &str = "purge.done";
+    /// An application key was created for an installation.
+    pub const KEY_CREATED: &str = "key.created";
+    /// An application key was enabled.
+    pub const KEY_ENABLED: &str = "key.enabled";
+    /// A disable reason was added to an application key.
+    pub const KEY_DISABLED: &str = "key.disabled";
+    /// An application key was destroyed at the signer.
+    pub const KEY_DESTROYED: &str = "key.destroyed";
 
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
@@ -96,7 +104,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 22] = [
+    pub(crate) const RESERVED: [&str; 26] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -119,6 +127,10 @@ pub mod action {
         MEMBER_QUOTA_CHANGED,
         PURGE_BEGUN,
         PURGE_DONE,
+        KEY_CREATED,
+        KEY_ENABLED,
+        KEY_DISABLED,
+        KEY_DESTROYED,
     ];
 }
 

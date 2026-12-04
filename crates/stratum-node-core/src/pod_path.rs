@@ -157,6 +157,16 @@ impl PodPath {
         Self::parse(&format!("{}{child}", self.path))
     }
 
+    /// Returns `true` when this path is an access-control resource: the root
+    /// ACL `/pods/<pk>.acl` or a non-container whose last segment ends in the
+    /// four bytes `.acl`, compared byte for byte and case-sensitively.
+    ///
+    /// Uses [`is_acl_path`], the one ACL predicate shared by the gate, signer,
+    /// proxy and manifest validation.
+    pub fn is_acl(&self) -> bool {
+        is_acl_path(&self.path)
+    }
+
     /// Returns the path of the access-control resource beside this one, or
     /// `None` when this path is itself an access-control resource.
     ///
@@ -167,7 +177,7 @@ impl PodPath {
     /// in `.acl`, and the root ACL, are access-control resources and have no
     /// ACL of their own.
     pub fn acl_path(&self) -> Option<Self> {
-        if self.is_root_acl() || (!self.is_container() && self.path.ends_with(ACL_SUFFIX)) {
+        if self.is_acl() {
             return None;
         }
         let base = self.path.strip_suffix('/').unwrap_or(&self.path);
@@ -176,6 +186,33 @@ impl PodPath {
             owner: self.owner,
         })
     }
+}
+
+/// Returns `true` when `path` names an access-control resource.
+///
+/// This is the single ACL predicate shared by the gate, the signer, the pod
+/// proxy and manifest validation. `path` may be a full pod path
+/// (`/pods/<owner>/…` or `/pods/<owner>.acl`) or a relative path inside a pod.
+/// It is an ACL if and only if it does not end in `/` and its last segment
+/// ends in the four ASCII bytes `.acl`, compared byte for byte and
+/// case-sensitively.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::is_acl_path;
+///
+/// assert!(is_acl_path(".acl"));
+/// assert!(is_acl_path("a.acl"));
+/// assert!(is_acl_path("profile/card.acl"));
+/// assert!(is_acl_path("reports.acl"));
+/// assert!(is_acl_path("/pods/79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798.acl"));
+/// assert!(!is_acl_path("a.acl/"));
+/// assert!(!is_acl_path("a.ACL"));
+/// assert!(!is_acl_path("/pods/79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798/"));
+/// ```
+pub fn is_acl_path(path: &str) -> bool {
+    !path.ends_with('/') && path.ends_with(ACL_SUFFIX)
 }
 
 /// Checks the prefix and the key, and what immediately follows the key.

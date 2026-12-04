@@ -2,7 +2,9 @@
 //! properties over generated paths.
 
 use proptest::prelude::*;
-use stratum_node_core::{is_valid_pod_query, DidNostr, NostrSecretKey, ParsePodPathError, PodPath};
+use stratum_node_core::{
+    is_acl_path, is_valid_pod_query, DidNostr, NostrSecretKey, ParsePodPathError, PodPath,
+};
 
 /// A valid owner key, the public key of the secret key `[n; 32]` for `n` in
 /// `1..=254` (`[255; 32]` is above the group order).
@@ -383,5 +385,38 @@ proptest! {
         prop_assert_eq!(PodPath::parse(&path), Err(ParsePodPathError::NotAPodPath));
         let upper = format!("/pods/{}/{rest}", owner(n).to_hex().to_uppercase());
         prop_assert_eq!(PodPath::parse(&upper), Err(ParsePodPathError::NotAPodPath));
+    }
+}
+
+/// Step 3b contract ("The ACL test"): `.acl`, `a.acl`, `a.acl/`, `a.ACL`,
+/// `profile/card.acl`, `reports.acl` and the root ACL, both directly and
+/// parsed as `PodPath`.
+#[test]
+fn acl_test_matches_every_contract_case() {
+    let pk = pk();
+    let root_acl = format!("/pods/{pk}.acl");
+    let cases = [
+        (".acl", true),
+        ("a.acl", true),
+        ("a.acl/", false),
+        ("a.ACL", false),
+        ("profile/card.acl", true),
+        ("reports.acl", true),
+        (root_acl.as_str(), true),
+    ];
+    for (path, expected) in cases {
+        assert_eq!(is_acl_path(path), expected, "is_acl_path({path:?})");
+        let full = if path.starts_with("/pods/") {
+            path.to_owned()
+        } else {
+            format!("/pods/{pk}/{path}")
+        };
+        let parsed = parse(&full).unwrap_or_else(|e| panic!("{full}: {e}"));
+        assert_eq!(parsed.is_acl(), expected, "PodPath::is_acl({full:?})");
+        assert_eq!(
+            parsed.acl_path().is_none(),
+            expected,
+            "acl_path agrees with is_acl({full:?})"
+        );
     }
 }

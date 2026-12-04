@@ -8,6 +8,7 @@
 //! adds the schema 3 migration (E3a.23) and the membership lifecycle:
 //! suspension, removal, purge, re-admission and the quota flag.
 
+mod app_keys;
 mod apply;
 mod audit;
 mod challenge;
@@ -18,6 +19,7 @@ mod lifecycle;
 mod membership;
 mod migration;
 mod migration_v3;
+mod migration_v4;
 mod open;
 mod review_fixes;
 mod snapshot;

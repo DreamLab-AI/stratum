@@ -172,6 +172,7 @@
 //! # }
 //! ```
 
+mod app_key;
 mod audit;
 mod db;
 mod error;
@@ -181,6 +182,11 @@ mod mutation;
 mod schema;
 mod snapshot;
 mod store;
+
+pub use app_key::{
+    AppKey, AppKeyError, ConfirmedKeyState, DirectoryAppKey, KeyConfirmation, KeyDisableReason,
+    NewAppKey,
+};
 
 pub use audit::{
     action, Actor, AppendAuditError, AuditDetail, AuditEntry, AuditError, AuditRecord, Checkpoint,

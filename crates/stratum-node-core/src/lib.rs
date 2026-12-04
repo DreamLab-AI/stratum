@@ -121,7 +121,7 @@ pub use members::{
     ArchiveResponse, Enforcement, MemberActionRequest, MemberView, ParseRemovalArchiveError,
     RemovalArchive, RemoveRequest, RemoveResponse, ResumeResponse, SuspendResponse,
 };
-pub use pod_path::{is_valid_pod_query, ParsePodPathError, PodPath};
+pub use pod_path::{is_acl_path, is_valid_pod_query, ParsePodPathError, PodPath};
 pub use profile::{
     card_names_owner, profile_acl, profile_card, profile_card_path, profile_owner,
     PROFILE_CARD_RELATIVE, PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,

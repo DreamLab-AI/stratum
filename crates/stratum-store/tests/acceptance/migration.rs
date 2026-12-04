@@ -126,7 +126,7 @@ fn e2_26_step1_database_is_migrated() {
     );
     assert_eq!(
         last.record().detail().get("to").map(String::as_str),
-        Some("3"),
+        Some(DB_SCHEMA_VERSION.to_string().as_str()),
         "to"
     );
     assert!(

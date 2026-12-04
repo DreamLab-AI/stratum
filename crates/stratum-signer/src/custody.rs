@@ -930,9 +930,8 @@ fn check_url(url: &str, meta: &AppKeyMeta) -> Result<(), Refusal> {
     if parsed.owner() != meta.owner || !path.starts_with(&owner_root) {
         return Err(Refusal::outside_pod());
     }
-    // `acl_path` is `None` exactly for the root ACL and for a non-container
-    // whose last segment ends in `.acl`: the contract's ACL test.
-    if parsed.acl_path().is_none() {
+    // The contract's single ACL test in `stratum-node-core`.
+    if parsed.is_acl() {
         return Err(Refusal::outside_pod());
     }
     Ok(())

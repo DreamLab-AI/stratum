@@ -20,20 +20,25 @@ use crate::error::OpenError;
 /// version 2 (Step 2) adds the `invitation` and `member` tables; version 3
 /// (Step 3a) gives invitations a generation and rebuilds `member` with the
 /// `suspended` and `removed` states, the generation, the suspension number
-/// and the removal, archive, purge and quota columns.
+/// and the removal, archive, purge and quota columns; version 4 (Step 3b)
+/// adds `application`, `installation`, `grant_record`, `app_key`, `job`,
+/// `lease` and `workspace_slot`.
 ///
-/// [`Store::open`](crate::Store::open) migrates a version 1 or 2 file to
+/// [`Store::open`](crate::Store::open) migrates a version 1, 2 or 3 file to
 /// this version in one immediate transaction, which also appends one
 /// `store.migrated` audit record; a failure anywhere in it leaves the file
 /// as it was. Each migration step writes its own target version, so the
 /// chain cannot skip a step. [`Store::open_read_only`](crate::Store::open_read_only)
-/// reads a version 1 or 2 file as it is, without migrating it. Opening a
+/// reads a version 1, 2 or 3 file as it is, without migrating it. Opening a
 /// database with any other version fails with
 /// [`OpenError::UnsupportedSchema`] and changes nothing; so does one whose
 /// `audit_encoding_version` is not [`AUDIT_ENCODING_VERSION`]
 /// ([`OpenError::UnsupportedAuditEncoding`]). There is no downgrade: a
-/// version 2 binary refuses a version 3 file without changing it.
-pub const DB_SCHEMA_VERSION: u32 = 3;
+/// Step 3a binary refuses a version 4 file without changing it.
+pub const DB_SCHEMA_VERSION: u32 = 4;
+
+/// The schema version Step 3a wrote.
+pub(crate) const STEP3_SCHEMA_VERSION: u32 = 3;
 
 /// The schema version Step 2 wrote.
 pub(crate) const STEP2_SCHEMA_VERSION: u32 = 2;
@@ -255,6 +260,136 @@ FROM member_v2
 /// The last step of the version 3 migration.
 const MIGRATION_V3_DROP: &str = "DROP TABLE member_v2;";
 
+/// The migration from version 3 to version 4 (Step 3b).
+///
+/// All seven Step 3b tables are created in 3b-1 (E3b.31): `application`,
+/// `installation`, `grant_record`, `app_key`, `job`, `lease` and
+/// `workspace_slot`.
+const MIGRATION_V4: &str = "
+CREATE TABLE application (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    version       TEXT NOT NULL,
+    image_id      TEXT NOT NULL,
+    manifest_json TEXT NOT NULL,
+    state         TEXT NOT NULL CHECK (state IN ('approved', 'withdrawn', 'disabled')),
+    approved_at   INTEGER NOT NULL,
+    withdrawn_at  INTEGER,
+    disabled_at   INTEGER,
+    updated_at    INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE installation (
+    id              TEXT PRIMARY KEY,
+    application_id  TEXT NOT NULL REFERENCES application (id),
+    owner           TEXT NOT NULL REFERENCES member (did),
+    generation      INTEGER NOT NULL CHECK (generation >= 1),
+    schedule_secs   INTEGER NOT NULL CHECK (schedule_secs >= 0),
+    workspace_mode  TEXT NOT NULL CHECK (workspace_mode IN ('none', 'read', 'write')),
+    state           TEXT NOT NULL CHECK (state IN ('pending_consent', 'active', 'withdrawn', 'removed')),
+    app_pk          TEXT UNIQUE,
+    consent_request BLOB,
+    consent_event   BLOB,
+    created_at      INTEGER NOT NULL,
+    activated_at    INTEGER,
+    withdrawn_at    INTEGER,
+    removed_at      INTEGER
+) STRICT;
+
+CREATE TABLE grant_record (
+    installation_id     TEXT NOT NULL REFERENCES installation (id),
+    container_path      TEXT NOT NULL,
+    offered_turtle      TEXT NOT NULL,
+    offered_sha256      BLOB NOT NULL CHECK (length(offered_sha256) = 32),
+    state               TEXT NOT NULL CHECK (state IN ('offered', 'consented', 'withdrawn', 'cleanup_reported')),
+    consented_at        INTEGER,
+    withdrawn_at        INTEGER,
+    cleanup_reported_at INTEGER,
+    cleanup_event       BLOB,
+    PRIMARY KEY (installation_id, container_path)
+) STRICT;
+
+CREATE TABLE app_key (
+    pk                  TEXT PRIMARY KEY,
+    installation_id     TEXT NOT NULL UNIQUE,
+    owner               TEXT NOT NULL REFERENCES member (did),
+    generation          INTEGER NOT NULL CHECK (generation >= 1),
+    origin              TEXT NOT NULL,
+    key_rev             INTEGER NOT NULL CHECK (key_rev >= 1),
+    enabled             INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    reason_suspension   INTEGER NOT NULL DEFAULT 0 CHECK (reason_suspension IN (0, 1)),
+    reason_application  INTEGER NOT NULL DEFAULT 0 CHECK (reason_application IN (0, 1)),
+    reason_withdrawal   INTEGER NOT NULL DEFAULT 0 CHECK (reason_withdrawal IN (0, 1)),
+    reason_restore      INTEGER NOT NULL DEFAULT 0 CHECK (reason_restore IN (0, 1)),
+    destroyed           INTEGER NOT NULL DEFAULT 0 CHECK (destroyed IN (0, 1)),
+    destroy_pending     INTEGER NOT NULL DEFAULT 0 CHECK (destroy_pending IN (0, 1)),
+    confirmed_state     TEXT CHECK (confirmed_state IN ('enabled', 'disabled', 'destroyed')),
+    confirmed_rev       INTEGER CHECK (confirmed_rev IS NULL OR confirmed_rev >= 1),
+    confirmed_boot      TEXT,
+    created_at          INTEGER NOT NULL,
+    destroyed_at        INTEGER,
+    CHECK ((destroyed = 1) = (destroyed_at IS NOT NULL)),
+    CHECK (destroyed = 0 OR enabled = 0),
+    CHECK ((reason_suspension = 0 AND reason_application = 0
+        AND reason_withdrawal = 0 AND reason_restore = 0) OR enabled = 0),
+    CHECK ((confirmed_state IS NULL) = (confirmed_rev IS NULL)
+       AND (confirmed_state IS NULL) = (confirmed_boot IS NULL))
+) STRICT;
+
+CREATE TABLE job (
+    id                 TEXT PRIMARY KEY,
+    installation_id    TEXT NOT NULL REFERENCES installation (id),
+    period             INTEGER NOT NULL,
+    generation         INTEGER NOT NULL CHECK (generation >= 1),
+    state              TEXT NOT NULL CHECK (state IN ('pending', 'running', 'succeeded', 'failed', 'cancelled', 'conflict', 'skipped')),
+    attempts           INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_eligible_at   INTEGER,
+    outcome            TEXT,
+    result_resource    TEXT,
+    result_sha256      BLOB CHECK (result_sha256 IS NULL OR length(result_sha256) = 32),
+    result_length      INTEGER CHECK (result_length IS NULL OR result_length >= 0),
+    result_body_sha256 BLOB CHECK (result_body_sha256 IS NULL OR length(result_body_sha256) = 32),
+    exit_code          INTEGER,
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    UNIQUE (installation_id, period)
+) STRICT;
+
+CREATE TABLE lease (
+    id                 TEXT PRIMARY KEY,
+    job_id             TEXT NOT NULL REFERENCES job (id),
+    installation_id    TEXT NOT NULL REFERENCES installation (id),
+    owner              TEXT NOT NULL REFERENCES member (did),
+    generation         INTEGER NOT NULL CHECK (generation >= 1),
+    attempt            INTEGER NOT NULL CHECK (attempt >= 1),
+    state              TEXT NOT NULL CHECK (state IN ('claimed', 'started', 'ended', 'revoked', 'expired')),
+    secret_sha256      BLOB NOT NULL CHECK (length(secret_sha256) = 32),
+    deadline           INTEGER NOT NULL,
+    container_name     TEXT,
+    result_body_sha256 BLOB CHECK (result_body_sha256 IS NULL OR length(result_body_sha256) = 32),
+    result_response    BLOB,
+    claimed_at         INTEGER NOT NULL,
+    started_at         INTEGER,
+    ended_at           INTEGER
+) STRICT;
+
+CREATE TABLE workspace_slot (
+    slot              TEXT PRIMARY KEY,
+    state             TEXT NOT NULL CHECK (state IN ('free', 'reserved', 'assigned', 'wipe_pending', 'quarantined')),
+    owner             TEXT REFERENCES member (did),
+    generation        INTEGER CHECK (generation IS NULL OR generation >= 1),
+    total_bytes       INTEGER CHECK (total_bytes IS NULL OR total_bytes >= 0),
+    usable_bytes      INTEGER CHECK (usable_bytes IS NULL OR usable_bytes >= 0),
+    wipe_begun_at     INTEGER,
+    quarantine_reason TEXT,
+    updated_at        INTEGER NOT NULL,
+    CHECK ((owner IS NULL) = (generation IS NULL)),
+    CHECK (state <> 'free' OR owner IS NULL),
+    CHECK (state NOT IN ('reserved', 'assigned', 'wipe_pending') OR owner IS NOT NULL),
+    UNIQUE (owner, generation)
+) STRICT;
+";
+
 /// What an existing file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Probe {
@@ -266,6 +401,8 @@ pub(crate) enum Probe {
     Step1,
     /// A Stratum store at version 2, likewise.
     Step2,
+    /// A Stratum store at version 3 (Step 3a), likewise.
+    Step3,
     /// A Stratum store at the supported version.
     Current,
 }
@@ -277,6 +414,7 @@ impl Probe {
             Self::Fresh => None,
             Self::Step1 => Some(BASE_SCHEMA_VERSION),
             Self::Step2 => Some(STEP2_SCHEMA_VERSION),
+            Self::Step3 => Some(STEP3_SCHEMA_VERSION),
             Self::Current => Some(DB_SCHEMA_VERSION),
         }
     }
@@ -495,15 +633,22 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             )?;
             migrate_v1_to_v2(&tx)?;
             migrate_v2_to_v3(&tx, migration)?;
+            migrate_v3_to_v4(&tx)?;
         }
         Probe::Step1 => {
             migrate_v1_to_v2(&tx)?;
             migrate_v2_to_v3(&tx, migration)?;
+            migrate_v3_to_v4(&tx)?;
             record_migration(&tx, BASE_SCHEMA_VERSION, migration)?;
         }
         Probe::Step2 => {
             migrate_v2_to_v3(&tx, migration)?;
+            migrate_v3_to_v4(&tx)?;
             record_migration(&tx, STEP2_SCHEMA_VERSION, migration)?;
+        }
+        Probe::Step3 => {
+            migrate_v3_to_v4(&tx)?;
+            record_migration(&tx, STEP3_SCHEMA_VERSION, migration)?;
         }
         Probe::Current => {}
     }
@@ -589,6 +734,16 @@ fn migrate_v2_to_v3(conn: &Connection, migration: Migration) -> Result<(), OpenE
     set_schema_version(conn, 2, 3)
 }
 
+/// Runs the version 4 migration inside the caller's transaction and writes
+/// version 4.
+fn migrate_v3_to_v4(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(MIGRATION_V4)
+        .map_err(DatabaseError::from)?;
+    // The literal versions of this step (contract, "Store"): it must not
+    // move when a later step changes `DB_SCHEMA_VERSION`.
+    set_schema_version(conn, 3, 4)
+}
+
 /// The time stamped on the migration record: the store has no clock, so it
 /// is the latest time already in the audit chain, which keeps the chain's
 /// times non-decreasing.
@@ -636,6 +791,8 @@ fn probe(conn: &Connection) -> Result<Probe, OpenError> {
     };
     let probe = if version == i64::from(DB_SCHEMA_VERSION) {
         Probe::Current
+    } else if version == i64::from(STEP3_SCHEMA_VERSION) {
+        Probe::Step3
     } else if version == i64::from(STEP2_SCHEMA_VERSION) {
         Probe::Step2
     } else if version == i64::from(BASE_SCHEMA_VERSION) {
