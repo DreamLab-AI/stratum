@@ -402,7 +402,9 @@ pub(super) fn cancel(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
 /// repair restores a deleted ACL and leaves an existing one alone. A
 /// `reserved` member becomes `provisioned`. A failed pod call records the
 /// last error and answers 503 `pod_unavailable`; nothing is audited or
-/// stored, so the request can be retried.
+/// stored, so the request can be retried. The member is read again once
+/// the writer lock is held, so a cancel that committed while this repair
+/// waited is refused with no pod call.
 pub(super) fn repair(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let did = member_in_path(ctx, "/repair")?;
     let mutation = match member_mutation(app, ctx, now)? {
@@ -415,18 +417,25 @@ pub(super) fn repair(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
     let origin = app
         .canonical_origin()
         .ok_or_else(|| ApiError::pod_unavailable("the node has no canonical origin yet"))?;
-    let current = app
-        .core()
-        .store
-        .member(did)
-        .map_err(|e| ApiError::internal(&e))?
-        .ok_or_else(ApiError::not_found)?;
-    if current.state() == MemberState::Cancelled {
-        return Err(member_error(MemberError::InvalidTransition {
-            from: MemberState::Cancelled,
-        }));
-    }
+    let read_member = || {
+        let current = app
+            .core()
+            .store
+            .member(did)
+            .map_err(|e| ApiError::internal(&e))?
+            .ok_or_else(ApiError::not_found)?;
+        if current.state() == MemberState::Cancelled {
+            return Err(member_error(MemberError::InvalidTransition {
+                from: MemberState::Cancelled,
+            }));
+        }
+        Ok(current)
+    };
+    // Refuse early without waiting for the lock, then read again under it:
+    // a cancel queued ahead of this repair may have committed meanwhile.
+    read_member()?;
     let _writer = pods.writer.blocking_lock();
+    let current = read_member()?;
     if let Err(err) = pods.client.provision(&did, &pod_url(&origin, &did)) {
         tracing::warn!(member = %did, error = %err, "repair: provisioning failed");
         let _ = app

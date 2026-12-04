@@ -490,6 +490,7 @@ pub fn restore_with_pods(
         &parent,
         rename,
         fsutil::sync_dir,
+        fsutil::sync_dir,
     )? {
         Installed::Durable => Ok(report),
         Installed::Unconfirmed(source) => Err(RestoreError::InstalledUnconfirmed {
@@ -605,25 +606,31 @@ fn remove_stale_pod_staging(pods: &Path) {
 }
 
 /// Checks the pod data destination is an existing, empty directory, after
-/// removing what an interrupted restore left there.
+/// removing what an interrupted restore left there. A destination that is
+/// not a directory itself (a symbolic link to one included) is refused
+/// before anything is listed or removed through it.
 fn check_pod_destination(pods: &Path) -> Result<(), RestoreError> {
-    remove_stale_pod_staging(pods);
     match fs::symlink_metadata(pods) {
-        Ok(meta) if meta.file_type().is_dir() => {
-            let mut entries = fs::read_dir(pods).map_err(io_step("pod destination listing"))?;
-            if entries.next().is_some() {
-                return Err(RestoreError::PodDestinationNotEmpty);
-            }
-            Ok(())
-        }
-        _ => Err(RestoreError::PodDestinationNotEmpty),
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => return Err(RestoreError::PodDestinationNotEmpty),
     }
+    remove_stale_pod_staging(pods);
+    let mut entries = fs::read_dir(pods).map_err(io_step("pod destination listing"))?;
+    if entries.next().is_some() {
+        return Err(RestoreError::PodDestinationNotEmpty);
+    }
+    Ok(())
 }
 
 /// Renames every top-level entry of `staged` into `pods`, then removes the
-/// empty staging directory and syncs `pods`. Returns the installed paths.
-/// If a rename fails, the entries already moved are moved back.
-fn install_pods(staged: &Path, pods: &Path) -> Result<Vec<PathBuf>, RestoreError> {
+/// empty staging directory and syncs `pods` with `sync_pods`. Returns the
+/// installed paths. If any step fails, the entries already moved are
+/// removed again with [`roll_back_pods`], so `pods` is as empty as it was.
+fn install_pods(
+    staged: &Path,
+    pods: &Path,
+    sync_pods: fn(&Path) -> io::Result<()>,
+) -> Result<Vec<PathBuf>, RestoreError> {
     let mut names: Vec<_> = fs::read_dir(staged)
         .map_err(io_step("pod install"))?
         .map(|entry| entry.map(|e| e.file_name()))
@@ -634,19 +641,37 @@ fn install_pods(staged: &Path, pods: &Path) -> Result<Vec<PathBuf>, RestoreError
     for name in names {
         let target = pods.join(&name);
         if let Err(err) = fs::rename(staged.join(&name), &target) {
-            for done in &moved {
-                let back: &PathBuf = done;
-                if let Some(file) = back.file_name() {
-                    let _ = fs::rename(back, staged.join(file));
-                }
-            }
+            roll_back_pods(&moved, pods, sync_pods);
             return Err(io_step("pod install")(err));
         }
         moved.push(target);
     }
-    fs::remove_dir(staged).map_err(io_step("pod install"))?;
-    fsutil::sync_dir(pods).map_err(io_step("pod install sync"))?;
+    let tail = fs::remove_dir(staged)
+        .map_err(io_step("pod install"))
+        .and_then(|()| sync_pods(pods).map_err(io_step("pod install sync")));
+    if let Err(err) = tail {
+        roll_back_pods(&moved, pods, sync_pods);
+        return Err(err);
+    }
     Ok(moved)
+}
+
+/// Removes pod entries a failed commit had installed into `pods`, then
+/// syncs `pods`, both best effort: the one rollback for every failure
+/// after the first rename.
+fn roll_back_pods(installed: &[PathBuf], pods: &Path, sync_pods: fn(&Path) -> io::Result<()>) {
+    for path in installed {
+        let is_dir = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir());
+        let removed = if is_dir {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        if let Err(err) = removed {
+            tracing::error!(path = %path.display(), error = %err, "restore rollback could not remove an installed pod entry");
+        }
+    }
+    let _ = sync_pods(pods);
 }
 
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
@@ -664,18 +689,16 @@ fn commit(
     parent: &Path,
     rename: fn(&Path, &Path) -> io::Result<()>,
     sync_parent: fn(&Path) -> io::Result<()>,
+    sync_pods: fn(&Path) -> io::Result<()>,
 ) -> Result<Installed, RestoreError> {
     let installed_pods = match pods {
-        Some((staged, destination)) => install_pods(staged, destination)?,
+        Some((staged, destination)) => install_pods(staged, destination, sync_pods)?,
         None => Vec::new(),
     };
     let installed = install(state, dest, parent, rename, sync_parent);
     if installed.is_err() {
-        for path in &installed_pods {
-            let _ = fs::remove_dir_all(path).or_else(|_| fs::remove_file(path));
-        }
         if let Some((_, destination)) = pods {
-            let _ = fsutil::sync_dir(destination);
+            roll_back_pods(&installed_pods, destination, sync_pods);
         }
     }
     installed
@@ -812,6 +835,13 @@ pub enum VerifyRestoreError {
         /// The member.
         did: DidNostr,
     },
+    /// No pod data directory was given, but the backup holds a pod archive
+    /// or the restored store holds a `provisioned` or `active` member, so
+    /// the pods cannot be checked.
+    #[error(
+        "the backup has pods: pass --pod-data-dir with the restored pod data directory to verify them"
+    )]
+    PodDataDirRequired,
 }
 
 /// The result of a successful `verify-restore`.
@@ -856,9 +886,15 @@ pub fn verify_restore(
 /// every `provisioned` or `active` member has its pod directory
 /// `pods/<pk>/` and its root ACL `pods/<pk>.acl` (E2.24).
 ///
+/// The pod data directory may be left out only when there are no pods to
+/// check: the backup's manifest has no pod archive (format 1) and the
+/// restored store holds no `provisioned` or `active` member.
+///
 /// # Errors
 ///
-/// One [`VerifyRestoreError`] variant per failed check.
+/// One [`VerifyRestoreError`] variant per failed check, and
+/// [`VerifyRestoreError::PodDataDirRequired`] when `pod_data_dir` is `None`
+/// but there are pods to check.
 pub fn verify_restore_with_pods(
     state_dir: &Path,
     expected: &DidNostr,
@@ -901,26 +937,38 @@ pub fn verify_restore_with_pods(
     let checkpoint = store
         .verify_audit_against(backup_checkpoint)
         .map_err(VerifyRestoreError::AuditChain)?;
-    if let Some(pods) = pod_data_dir {
-        let members = store
-            .members()
-            .map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
-        for member in members {
-            if !matches!(
+    let members = store
+        .members()
+        .map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
+    let with_pods: Vec<DidNostr> = members
+        .iter()
+        .filter(|member| {
+            matches!(
                 member.state(),
                 stratum_node_core::MemberState::Provisioned
                     | stratum_node_core::MemberState::Active
-            ) {
-                continue;
-            }
-            let pk = member.did().to_hex();
-            let dir_ok = fs::symlink_metadata(pods.join("pods").join(&pk))
-                .is_ok_and(|meta| meta.file_type().is_dir());
-            let acl_ok = fs::symlink_metadata(pods.join("pods").join(format!("{pk}.acl")))
-                .is_ok_and(|meta| meta.file_type().is_file());
-            if !(dir_ok && acl_ok) {
-                return Err(VerifyRestoreError::PodMissing { did: member.did() });
-            }
+            )
+        })
+        .map(stratum_store::Member::did)
+        .collect();
+    let Some(pods) = pod_data_dir else {
+        if manifest.pod_archive.is_some() || !with_pods.is_empty() {
+            return Err(VerifyRestoreError::PodDataDirRequired);
+        }
+        return Ok(VerifyRestoreReport {
+            node_did: *expected,
+            backup_checkpoint,
+            checkpoint,
+        });
+    };
+    for did in with_pods {
+        let pk = did.to_hex();
+        let dir_ok = fs::symlink_metadata(pods.join("pods").join(&pk))
+            .is_ok_and(|meta| meta.file_type().is_dir());
+        let acl_ok = fs::symlink_metadata(pods.join("pods").join(format!("{pk}.acl")))
+            .is_ok_and(|meta| meta.file_type().is_file());
+        if !(dir_ok && acl_ok) {
+            return Err(VerifyRestoreError::PodMissing { did });
         }
     }
     Ok(VerifyRestoreReport {
@@ -967,7 +1015,7 @@ mod tests {
     use std::io;
     use std::path::Path;
 
-    use super::{commit, install, rename, Installed, RestoreError};
+    use super::{check_pod_destination, commit, install, rename, Installed, RestoreError};
 
     fn failing_sync(_: &Path) -> io::Result<()> {
         Err(io::Error::other("injected sync failure"))
@@ -999,6 +1047,7 @@ mod tests {
             dir.path(),
             failing_rename,
             |_| Ok(()),
+            |_| Ok(()),
         );
         assert!(
             matches!(
@@ -1025,6 +1074,7 @@ mod tests {
             dir.path(),
             rename,
             |_| Ok(()),
+            |_| Ok(()),
         );
         assert!(
             matches!(outcome, Ok(Installed::Durable)),
@@ -1035,6 +1085,70 @@ mod tests {
             "both installed"
         );
         assert!(!staged_pods.exists(), "pod staging removed");
+    }
+
+    /// K03: a failure after every pod entry has moved (here the sync of
+    /// the pod destination) takes the same rollback as a failed rename:
+    /// the pod destination is empty again and the state destination
+    /// untouched, so a retry starts from an empty destination.
+    #[test]
+    fn failure_after_the_pod_renames_rolls_back_the_pods() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let pods = dir.path().join("pods");
+        let staged_pods = pods.join(".stratum-restore-test");
+        std::fs::create_dir_all(staged_pods.join("pods").join("a")).expect("staged pods");
+        std::fs::write(staged_pods.join("pods").join("a.acl"), b"acl").expect("staged acl");
+        std::fs::create_dir(staged_pods.join(".server")).expect("staged server dir");
+        let staged_state = dir.path().join("staging").join("state");
+        std::fs::create_dir_all(&staged_state).expect("staged state");
+        let dest = dir.path().join("state");
+
+        let outcome = commit(
+            Some((&staged_pods, &pods)),
+            &staged_state,
+            &dest,
+            dir.path(),
+            rename,
+            |_| Ok(()),
+            failing_sync,
+        );
+        assert!(
+            matches!(
+                outcome,
+                Err(RestoreError::Io {
+                    step: "pod install sync",
+                    ..
+                })
+            ),
+            "refused: {outcome:?}"
+        );
+        let left: Vec<_> = std::fs::read_dir(&pods)
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name != ".stratum-restore-test")
+            .collect();
+        assert!(left.is_empty(), "pod destination empty again: {left:?}");
+        assert!(!dest.exists(), "state destination untouched");
+        assert!(staged_state.is_dir(), "state still staged");
+    }
+
+    /// K11: a pod destination that is a symbolic link is refused before
+    /// anything is listed or removed through it, so a staging-named
+    /// directory in the link's target survives.
+    #[test]
+    fn symlinked_pod_destination_is_refused_before_cleanup() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let real = dir.path().join("real");
+        let staged = real.join(".stratum-restore-0123456789abcdef");
+        std::fs::create_dir_all(&staged).expect("staging-named directory");
+        let link = dir.path().join("pods");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let refused = check_pod_destination(&link);
+        assert!(
+            matches!(refused, Err(RestoreError::PodDestinationNotEmpty)),
+            "symlinked destination refused: {refused:?}"
+        );
+        assert!(staged.is_dir(), "nothing removed through the link");
     }
 
     /// A21: a sync failure after the install rename is reported as

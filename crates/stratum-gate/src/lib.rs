@@ -19,8 +19,7 @@
 //!    the canonical origin (403);
 //! 3. no directory, or its lease has run out (503);
 //! 4. method other than `GET`, `HEAD`, `PUT`, `DELETE`, or `DELETE` of a
-//!    root ACL (405); then a body larger than `max_pod_body_bytes`, or than
-//!    the whole body budget, by its `Content-Length` (413);
+//!    root ACL (405);
 //! 5. `Authorization` missing or not a well-formed event (401 with
 //!    `WWW-Authenticate: Nostr`);
 //! 6. the claimed author is not `active`, and not a `provisioned` owner
@@ -29,16 +28,21 @@
 //! 7. signature, event ID, kind, tags, URL (`<canonical origin><path>[?query]`
 //!    exactly as received), method or time (401);
 //! 8. the owner in the path is not `active` and not the requester (404);
-//! 9. dated before the gate's start during its first 60 seconds (401);
-//! 10. the body's `Content-Length` is reserved from the body budget (503
-//!     with `Retry-After: 1` if it does not fit now); the whole body is read
-//!     (408 if it stalls or misses the whole-body deadline); for a write,
-//!     under one lock: writes paused (503 with `Retry-After`), pod volume
-//!     low (507), otherwise a write permit is taken; last, the event is
-//!     reserved in the replay cache: already reserved (401), cache full
-//!     (503). A refusal here returns what was taken before it, so a request
-//!     refused with 408, 503 or 507 spends nothing and can be sent again
-//!     unchanged, and a slow upload never holds a write permit;
+//! 9. a body larger than `max_pod_body_bytes`, or than the whole body
+//!    budget, by its `Content-Length` (413); the length is reserved from the
+//!    body budget (503 with `Retry-After: 1` if it does not fit now); the
+//!    whole body is read (408 if it stalls or misses the whole-body
+//!    deadline). Then, by the clock read again: the lease is tested once
+//!    more (503, as in decision 3); and for a write, under that same lock,
+//!    writes paused (503 with `Retry-After`), pod volume low (507),
+//!    otherwise a write permit is taken. A refusal here returns what was
+//!    taken before it, so a request refused with 408, 503 or 507 spends
+//!    nothing and can be sent again unchanged, and a slow upload never
+//!    holds a write permit;
+//! 10. by a clock read immediately before it, the replay reservation: an
+//!     event dated before the gate's start during its first 60 seconds
+//!     (401), one that has left the signing window while its body arrived
+//!     (401), one already reserved (401), cache full (503);
 //! 11. the upstream request is built from the parsed parts and sent once;
 //!     the permit and the budget are released when the pod server answers.
 //!

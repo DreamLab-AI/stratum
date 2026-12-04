@@ -628,3 +628,28 @@ pub(crate) async fn send_raw(addr: SocketAddr, bytes: &[u8]) -> Vec<u8> {
     let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw)).await;
     raw
 }
+
+/// Writes `raw` in two parts with the clock moved in between: everything but
+/// the last `tail` bytes, then a pause long enough for the gate to take its
+/// decisions on the head at the old time, then `between` (which moves the
+/// clock, and may send other requests), then the last `tail` bytes. Returns the reply once the gate closes.
+///
+/// The pause matters: if the clock moved before the gate read the head, the
+/// top-of-request checks would see the new time and a test could pass for
+/// the wrong reason.
+pub(crate) async fn send_split(
+    addr: SocketAddr,
+    raw: &[u8],
+    tail: usize,
+    between: impl std::future::Future<Output = ()>,
+) -> Reply {
+    let split = raw.len() - tail;
+    let mut stream = TcpStream::connect(addr).await.expect("connect to gate");
+    stream.write_all(&raw[..split]).await.expect("write head");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    between.await;
+    stream.write_all(&raw[split..]).await.expect("write tail");
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf)).await;
+    parse_reply(&buf).expect("a reply")
+}

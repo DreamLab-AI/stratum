@@ -272,3 +272,107 @@ fn e2_7_kill_between_pod_call_and_store_write() {
         .count();
     assert_eq!(transitions, 1, "one audit record for the transition");
 }
+
+/// Provisioning calls the stand-in received for `did`.
+fn calls_for(pod: &PodStandIn, did: &stratum_node_core::DidNostr) -> usize {
+    let path = format!("/_admin/provision/{}", did.to_hex());
+    pod.provision_calls()
+        .iter()
+        .filter(|call| call.path == path)
+        .count()
+}
+
+/// K12: a repair queued behind a cancel on the writer lock re-reads the
+/// member under the lock, refuses the now-cancelled member with 409 and
+/// makes no pod call for it.
+#[test]
+fn k12_repair_queued_behind_a_cancel_makes_no_pod_call() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    pod.set(|b| {
+        b.fail_next = u32::MAX;
+        b.delay = Duration::from_millis(1500);
+    });
+    let node = Start::new(&volume, &pod).run();
+    bind(&node, &volume, &[]);
+    let a = tenant_a().public();
+    admit(&node, &tenant_a());
+    // The reconciler's call is in flight and holds the writer lock.
+    wait_until("the reconciler's pod call", || calls_for(&pod, &a) > 0);
+    let before = calls_for(&pod, &a);
+
+    let cancel_path = format!("/api/v1/members/{}/cancel", a.to_hex());
+    let cancel_req = node.admin_post_req(&admin(), &cancel_path, &operation_body(&node, "cancel"));
+    let repair_path = format!("/api/v1/members/{}/repair", a.to_hex());
+    let repair_req = node.admin_post_req(&admin(), &repair_path, &operation_body(&node, "repair"));
+    let addr = node.addr;
+    let cancel = std::thread::spawn(move || {
+        crate::common::send_tcp(addr, &cancel_req.host(&addr.to_string()))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let repair = std::thread::spawn(move || {
+        crate::common::send_tcp(addr, &repair_req.host(&addr.to_string()))
+    });
+    let cancel = cancel.join().expect("cancel");
+    assert_eq!(cancel.status, 200, "cancel: {}", cancel.text());
+    let repair = repair.join().expect("repair");
+    assert_eq!(
+        repair.status,
+        409,
+        "the cancelled member is refused: {}",
+        repair.text()
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        calls_for(&pod, &a),
+        before,
+        "no pod call for the cancelled key"
+    );
+}
+
+/// K12: the reconciler re-reads each member under the writer lock. With
+/// two members listed as reserved, cancelling the second while the first
+/// is being provisioned leaves the second without a pod call.
+#[test]
+fn k12_reconciler_skips_a_member_cancelled_while_it_waited() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    pod.set(|b| b.fail_next = u32::MAX);
+    let (a, b) = (tenant_a().public(), tenant_b().public());
+    {
+        let node = Start::new(&volume, &pod).run();
+        bind(&node, &volume, &[]);
+        admit(&node, &tenant_a());
+        admit(&node, &tenant_b());
+        node.stop();
+    }
+    pod.set(|b| {
+        b.fail_next = 0;
+        b.delay = Duration::from_millis(1500);
+    });
+    let (a_before, b_before) = (calls_for(&pod, &a), calls_for(&pod, &b));
+    let node = Start::new(&volume, &pod).run();
+    // The first pass lists both; whichever it calls first holds the lock.
+    wait_until("the first pod call", || {
+        calls_for(&pod, &a) > a_before || calls_for(&pod, &b) > b_before
+    });
+    let (first, second, second_before) = if calls_for(&pod, &a) > a_before {
+        (a, b, b_before)
+    } else {
+        (b, a, a_before)
+    };
+    let cancel = format!("/api/v1/members/{}/cancel", second.to_hex());
+    let cancelled = node.admin_post(&admin(), &cancel, &operation_body(&node, "cancel"));
+    assert_eq!(cancelled.status, 200, "cancel: {}", cancelled.text());
+    wait_for_state(&node, &first, "provisioned");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        calls_for(&pod, &second),
+        second_before,
+        "no pod call for the member cancelled while the reconciler waited"
+    );
+    assert!(
+        !volume.pods.join("pods").join(second.to_hex()).exists(),
+        "no pod created for the cancelled key"
+    );
+}

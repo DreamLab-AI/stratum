@@ -1,9 +1,10 @@
 //! Exclusive creation and checked reading of files that hold secrets.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -120,33 +121,107 @@ pub(crate) fn read(
 /// Creates `path` exclusively with mode `0600`, writes `contents` and syncs
 /// the file and its directory.
 ///
-/// The mode is set at creation, so the file is never readable by others,
-/// and an existing file or symbolic link at `path` is never followed or
-/// overwritten. A partly written file is removed.
+/// The contents are written to a new temporary file in the same directory
+/// (`.<name>.tmp-<random>`, created exclusively with mode `0600`), synced,
+/// and only then moved to `path` with [`place_new`], which never replaces
+/// anything already there. So the file is never readable by others, an
+/// existing file or symbolic link at `path` is never followed or
+/// overwritten (including one that appears while the contents are being
+/// written), and a process killed part-way never leaves a partial file
+/// under the final name: at worst it leaves the hidden temporary file,
+/// which no later run reads or collides with. On any error the temporary
+/// file is removed.
 pub(crate) fn create(path: &Path, contents: &[u8]) -> Result<(), PrivateFileError> {
+    create_with(path, |file| file.write_all(contents))
+}
+
+/// As [`create`], with `write` filling the file; the seam the tests use to
+/// stop a write part-way.
+fn create_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), PrivateFileError> {
+    // Refuse early, so a secret is not written to disk only to be discarded.
+    // The exclusive placement below is what guarantees it.
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(PrivateFileError::AlreadyExists);
+    }
+    let temp = temporary_name(path)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(PRIVATE_MODE)
-        .open(path)
-        .map_err(|err| {
+        .open(&temp)
+        .map_err(PrivateFileError::Io)?;
+    let written = write(&mut file)
+        .and_then(|()| file.sync_all())
+        .map_err(PrivateFileError::Io);
+    drop(file);
+    let placed = written.and_then(|()| {
+        place_new(&temp, path).map_err(|err| {
             if err.kind() == io::ErrorKind::AlreadyExists {
                 PrivateFileError::AlreadyExists
             } else {
                 PrivateFileError::Io(err)
             }
-        })?;
-    let written = file
-        .write_all(contents)
-        .and_then(|()| file.sync_all())
-        .map_err(PrivateFileError::Io);
-    if let Err(err) = written {
-        drop(file);
+        })
+    });
+    if let Err(err) = placed {
         // Best effort: the error being returned is the one that matters.
-        let _removed = fs::remove_file(path);
+        let _removed = fs::remove_file(&temp);
         return Err(err);
     }
     sync_parent(path);
+    Ok(())
+}
+
+/// A fresh hidden name beside `path`: `.<name>.tmp-<12 hex digits>`.
+fn temporary_name(path: &Path) -> Result<PathBuf, PrivateFileError> {
+    let name = path.file_name().ok_or_else(|| {
+        PrivateFileError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the path does not name a file",
+        ))
+    })?;
+    let mut tag = [0u8; 6];
+    getrandom::fill(&mut tag).map_err(|_| {
+        PrivateFileError::Io(io::Error::other("the system random source is unavailable"))
+    })?;
+    let mut temp = OsString::from(".");
+    temp.push(name);
+    temp.push(format!(".tmp-{}", hex::encode(tag)));
+    Ok(path.with_file_name(temp))
+}
+
+/// Moves the file at `temp` to `target` only if nothing exists at `target`;
+/// an existing file, directory or symbolic link there is never replaced and
+/// gives [`io::ErrorKind::AlreadyExists`].
+///
+/// On Linux this is one `renameat2(RENAME_NOREPLACE)`. Where the kernel or
+/// filesystem lacks that flag (and on other systems) it is a hard link to
+/// `target`, which fails the same way when `target` exists, followed by
+/// removing `temp`. Either way there is no window in which a file at
+/// `target` could be overwritten. Both names must be in the same
+/// filesystem.
+pub(crate) fn place_new(temp: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        match renameat_with(CWD, temp, CWD, target, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(errno) if [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP].contains(&errno) => {}
+            Err(errno) => return Err(io::Error::from(errno)),
+        }
+    }
+    link_new(temp, target)
+}
+
+/// The portable half of [`place_new`]: a hard link, which never replaces
+/// an existing `target`, then removing `temp`.
+fn link_new(temp: &Path, target: &Path) -> io::Result<()> {
+    fs::hard_link(temp, target)?;
+    // Best effort: the file is in place under `target` already.
+    let _removed = fs::remove_file(temp);
     Ok(())
 }
 
@@ -168,5 +243,105 @@ fn sync_parent(path: &Path) {
     };
     if let Ok(dir) = File::open(parent) {
         let _synced = dir.sync_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{self, AssertUnwindSafe};
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_complete_file_is_private_and_nothing_else_is_left() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("key.nsec");
+        create(&path, b"secret\n").expect("create");
+        assert_eq!(fs::read(&path).expect("read"), b"secret\n", "contents");
+        let mode = fs::metadata(&path).expect("metadata").mode() & 0o7777;
+        assert_eq!(mode, PRIVATE_MODE, "mode");
+        assert_eq!(names(dir.path()), ["key.nsec"], "no temporary file is left");
+        assert!(
+            matches!(
+                create(&path, b"other"),
+                Err(PrivateFileError::AlreadyExists)
+            ),
+            "an existing file is refused"
+        );
+        assert_eq!(fs::read(&path).expect("read"), b"secret\n", "and kept");
+    }
+
+    #[test]
+    fn a_write_stopped_part_way_leaves_nothing_under_the_final_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("key.nsec");
+        // A panic part-way stands in for a kill: no error path runs.
+        let stopped = panic::catch_unwind(AssertUnwindSafe(|| {
+            create_with(&path, |file| {
+                file.write_all(b"nsec1part")?;
+                panic!("killed mid-write");
+            })
+        }));
+        assert!(stopped.is_err(), "the write was stopped");
+        assert!(
+            fs::symlink_metadata(&path).is_err(),
+            "no partial file under the final name: {:?}",
+            names(dir.path())
+        );
+        create(&path, b"secret\n").expect("the next create succeeds");
+    }
+
+    #[test]
+    fn a_file_appearing_during_the_write_is_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("key.nsec");
+        let result = create_with(&path, |file| {
+            fs::write(&path, b"theirs")?;
+            file.write_all(b"ours")
+        });
+        assert!(
+            matches!(result, Err(PrivateFileError::AlreadyExists)),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&path).expect("read"), b"theirs", "never replaced");
+        assert_eq!(
+            names(dir.path()),
+            ["key.nsec"],
+            "the temporary file is removed"
+        );
+    }
+
+    #[test]
+    fn both_placements_refuse_an_existing_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("final");
+        for place in [place_new, link_new] {
+            let temp = dir.path().join("temp");
+            fs::write(&temp, b"ours").expect("temp");
+            fs::write(&target, b"theirs").expect("theirs");
+            let err = place(&temp, &target).expect_err("refused");
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+            assert_eq!(fs::read(&target).expect("target"), b"theirs", "kept");
+            fs::remove_file(&target).expect("clear");
+            place(&temp, &target).expect("placed");
+            assert_eq!(fs::read(&target).expect("target"), b"ours", "placed");
+            assert!(fs::metadata(&temp).is_err(), "the temporary name is gone");
+            fs::remove_file(&target).expect("clear");
+        }
     }
 }

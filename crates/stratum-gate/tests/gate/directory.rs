@@ -505,3 +505,39 @@ async fn an_upload_in_progress_holds_no_permit() {
         "the identical bytes succeed"
     );
 }
+
+/// K02: the lease is tested again once the body is in memory. A write that
+/// passed decision 3 inside the lease and finished its body after the lease
+/// ran out gets the same 503 as one refused at decision 3, and nothing goes
+/// upstream.
+#[tokio::test]
+async fn lease_is_tested_again_once_the_body_is_in() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/slow", pk(&h.a));
+    // The last directory answer was at T0, so the lease ends at T0 + 300.
+    h.controller.stop().await;
+    h.clock.advance(299);
+    // Signed at T0 + 299, so still fresh at T0 + 300.
+    let raw = h.signed_put(&h.a, &target, b"0123456789");
+    let r = crate::common::send_split(h.addr, &raw, 5, async { h.clock.advance(1) }).await;
+    assert_eq!(r.status, 503, "lease ran out while the body arrived");
+    assert_eq!(r.error_code(), "gate_unavailable", "code");
+    assert_eq!(h.upstream.count(), 0, "nothing forwarded");
+    // Refused once the body was in (its 10 bytes are counted), not at
+    // decision 3 (which would mean the clock moved before the head was
+    // judged).
+    let line = h
+        .log
+        .text()
+        .lines()
+        .find(|l| l.contains(r#""decision":"lease_expired""#))
+        .map(str::to_owned)
+        .expect("a lease_expired line");
+    let entry: serde_json::Value = serde_json::from_str(&line).expect("json line");
+    let head_len = u64::try_from(raw.len() - 10).expect("length");
+    assert_eq!(
+        entry["bytes_in"].as_u64(),
+        Some(head_len + 10),
+        "the body was read before the refusal: {line}"
+    );
+}

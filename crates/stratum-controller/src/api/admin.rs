@@ -20,7 +20,7 @@ use super::wire::{
 };
 use crate::backup::{self, BACKUP_CREATED_ACTION, BACKUP_REFUSED_ACTION};
 use crate::configs;
-use crate::server::{App, Core};
+use crate::server::{App, Core, Pods};
 
 fn apply_error(err: ApplyError) -> ApiError {
     match err {
@@ -220,13 +220,36 @@ pub(super) fn backup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
             snapshot: &snapshot,
             signer: &app.signer,
             pod_data_dir: None,
+            still_quiet: None,
+            hook: app.backup_testing.hook(),
         };
-        let created = backup::create(&sources, &backup_dir, &recipients, now, app.backup_fault)
-            .map_err(|e| ApiError::internal(&e))?;
+        let created = backup::create(
+            &sources,
+            &backup_dir,
+            &recipients,
+            now,
+            app.backup_testing.fault,
+        )
+        .map_err(|e| ApiError::internal(&e))?;
         return record_backup(store, &mutation, &created);
     };
     drop(core);
+    backup_with_pods(app, pods, &mutation, &backup_dir, &recipients, now)
+}
 
+/// The quiesced part of [`backup`] on a node with pods: the writer lock,
+/// the pause, the wait for the drain, the backup itself and its record.
+/// After the archive is built and before the backup is published, the gate
+/// that drained must still be the gate reporting, drained and untainted;
+/// otherwise the backup is 503 `gate_unavailable` and nothing is published.
+fn backup_with_pods(
+    app: &App,
+    pods: &Pods,
+    mutation: &Mutation,
+    backup_dir: &Path,
+    recipients: &[PqRecipient],
+    now: UnixTime,
+) -> Result<Response, ApiError> {
     let _running = BackupRunning::claim(&pods.backup_running)
         .ok_or_else(|| ApiError::conflict("a backup is already running"))?;
     let _writer = pods.writer.blocking_lock();
@@ -243,20 +266,42 @@ pub(super) fn backup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         pods.drain_timeout,
         app.shutdown.subscribe(),
     ));
-    if let Err(err) = drained {
-        tracing::warn!(error = %err, "backup refused: the gate did not quiesce");
-        return Err(ApiError::gate_unavailable(err.to_string()));
-    }
+    let drained_gate = match drained {
+        Ok(gate) => gate,
+        Err(err) => {
+            tracing::warn!(error = %err, "backup refused: the gate did not quiesce");
+            return Err(ApiError::gate_unavailable(err.to_string()));
+        }
+    };
     let snapshot = |dest: &Path| app.core().store.snapshot_into(dest);
+    let still_quiet = || {
+        pods.directory
+            .still_drained(&drained_gate, paused_rev)
+            .map_err(|err| err.to_string())
+    };
     let sources = backup::Sources {
         snapshot: &snapshot,
         signer: &app.signer,
         pod_data_dir: Some(&pods.pod_data_dir),
+        still_quiet: Some(&still_quiet),
+        hook: app.backup_testing.hook(),
     };
-    let created = backup::create(&sources, &backup_dir, &recipients, now, app.backup_fault)
-        .map_err(|e| ApiError::internal(&e))?;
+    let created = match backup::create(
+        &sources,
+        backup_dir,
+        recipients,
+        now,
+        app.backup_testing.fault,
+    ) {
+        Ok(created) => created,
+        Err(backup::BackupError::GateUnavailable(reason)) => {
+            tracing::warn!(reason = %reason, "backup refused: the gate did not stay quiet");
+            return Err(ApiError::gate_unavailable(reason));
+        }
+        Err(err) => return Err(ApiError::internal(&err)),
+    };
     let mut core = app.core();
-    record_backup(&mut core.store, &mutation, &created)
+    record_backup(&mut core.store, mutation, &created)
 }
 
 /// Records a finished backup, or discards it if the store answers with a

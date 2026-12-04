@@ -98,6 +98,33 @@ impl PodOptions {
     }
 }
 
+/// What a test injects into backups: a failure at one stage
+/// ([`ServeOptions::with_backup_fault`]) and a callback at every stage
+/// ([`ServeOptions::with_backup_hook`]). Both are absent in `stratumd`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BackupTesting {
+    pub(crate) fault: Option<BackupStage>,
+    pub(crate) hook: Option<BackupHook>,
+}
+
+impl BackupTesting {
+    /// The hook as the backup builder takes it.
+    pub(crate) fn hook(&self) -> Option<&(dyn Fn(BackupStage) + Send + Sync)> {
+        self.hook.as_ref().map(|hook| &*hook.0)
+    }
+}
+
+/// A test's callback for each stage a backup reaches; see
+/// [`ServeOptions::with_backup_hook`].
+#[derive(Clone)]
+pub(crate) struct BackupHook(Arc<dyn Fn(BackupStage) + Send + Sync>);
+
+impl std::fmt::Debug for BackupHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackupHook")
+    }
+}
+
 /// Options for [`start`].
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
@@ -106,7 +133,7 @@ pub struct ServeOptions {
     override_scope: OverrideScope,
     clock: Arc<dyn Clock>,
     image_digests: Option<BTreeMap<String, String>>,
-    backup_fault: Option<BackupStage>,
+    backup_testing: BackupTesting,
     head_timeout: Duration,
     body_timeout: Duration,
     pods: Option<PodOptions>,
@@ -127,7 +154,7 @@ impl ServeOptions {
             override_scope: OverrideScope::LoopbackOnly,
             clock: Arc::new(SystemClock),
             image_digests: None,
-            backup_fault: None,
+            backup_testing: BackupTesting::default(),
             head_timeout: REQUEST_HEAD_TIMEOUT,
             body_timeout: REQUEST_BODY_TIMEOUT,
             pods: None,
@@ -239,7 +266,18 @@ impl ServeOptions {
     /// guarantee only.
     #[must_use]
     pub fn with_backup_fault(mut self, stage: BackupStage) -> Self {
-        self.backup_fault = Some(stage);
+        self.backup_testing.fault = Some(stage);
+        self
+    }
+
+    /// Calls `hook` with each [`BackupStage`] a backup reaches, before the
+    /// injected fault of [`with_backup_fault`](Self::with_backup_fault)
+    /// would fire there. For tests that must act at a known point of a
+    /// backup, such as a gate report arriving after the pod archive is
+    /// built; the hook runs on the backup's blocking thread.
+    #[must_use]
+    pub fn with_backup_hook(mut self, hook: impl Fn(BackupStage) + Send + Sync + 'static) -> Self {
+        self.backup_testing.hook = Some(BackupHook(Arc::new(hook)));
         self
     }
 
@@ -300,7 +338,7 @@ pub(crate) struct AppInner {
     pub(crate) state_dir: PathBuf,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) image_digests: Option<BTreeMap<String, String>>,
-    pub(crate) backup_fault: Option<BackupStage>,
+    pub(crate) backup_testing: BackupTesting,
     pub(crate) max_body: usize,
     /// Deadline for reading a request body before authentication.
     pub(crate) body_timeout: Duration,
@@ -515,7 +553,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         state_dir: options.state_dir,
         clock: options.clock,
         image_digests: options.image_digests,
-        backup_fault: options.backup_fault,
+        backup_testing: options.backup_testing,
         max_body,
         body_timeout: options.body_timeout,
         pods,

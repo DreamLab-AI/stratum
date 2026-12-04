@@ -212,3 +212,48 @@ async fn pod_body_past_the_whole_body_deadline_is_408_and_unspent() {
     assert_eq!(send(h.addr, &raw).await.status, 201, "resent unchanged");
     assert_eq!(h.upstream.count(), 1, "only the whole one forwarded");
 }
+
+/// K06: writes to the caller have a stall deadline equal to the body stall
+/// timeout. A caller that asks for a large resource and never reads is cut
+/// off once the gate's writes stop making progress: the request is logged
+/// (the connection task has ended and its slot is free) and the caller
+/// receives far less than the whole body.
+#[tokio::test]
+async fn caller_that_never_reads_is_cut_off() {
+    const BODY: usize = 16 * 1024 * 1024;
+    let h = Harness::start_with(
+        |o| o.with_read_timeouts(Duration::from_secs(10), Duration::from_millis(300)),
+        |_| {},
+    )
+    .await;
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {BODY}\r\n\r\n"
+    )
+    .into_bytes();
+    response.resize(response.len() + BODY, b'z');
+    h.upstream.set(crate::common::Behaviour::Respond(response));
+    let target = format!("/pods/{}/large", pk(&h.a));
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket
+        .set_recv_buffer_size(4096)
+        .expect("small receive buffer");
+    let mut s = socket.connect(h.addr).await.expect("connect");
+    s.write_all(&h.signed_get(&h.a, &target))
+        .await
+        .expect("write");
+    let mut logged = false;
+    for _ in 0..250 {
+        if h.log.text().contains(r#""decision":"forwarded""#) {
+            logged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        logged,
+        "the gate never gave up on a caller that does not read"
+    );
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut buf)).await;
+    assert!(buf.len() < BODY, "cut off: {} bytes of {BODY}", buf.len());
+}

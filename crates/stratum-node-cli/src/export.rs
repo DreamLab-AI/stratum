@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read as _, Seek as _, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value as Json};
@@ -18,6 +18,7 @@ use crate::gate::{self, GateClient, Head, Request, Route, ANY, LD_JSON, MAX_LIST
 use crate::listing::{self, Child};
 use crate::origin::GateTarget;
 use crate::output::sanitize;
+use crate::private_file;
 use crate::session::Session;
 
 /// The most entries an export holds before it stops: containers, resources
@@ -116,6 +117,8 @@ struct Targets {
     directory: PathBuf,
     archive_temp: PathBuf,
     manifest_temp: PathBuf,
+    /// Where `--force` sets the old manifest aside while the archive moves.
+    manifest_aside: PathBuf,
     spool: PathBuf,
 }
 
@@ -138,6 +141,7 @@ impl Targets {
             manifest: PathBuf::from(manifest),
             archive_temp: directory.join(format!(".{name}.partial-{tag}")),
             manifest_temp: directory.join(format!(".{name}.manifest-{tag}")),
+            manifest_aside: directory.join(format!(".{name}.manifest-old-{tag}")),
             spool: directory.join(format!(".{name}.spool-{tag}")),
             directory,
         })
@@ -538,7 +542,9 @@ fn spool_error(err: &io::Error) -> CliError {
     CliError::Local(format!("the export's temporary file failed: {err}"))
 }
 
-/// Refuses an existing file.
+/// Refuses an existing file before any work is done. This is an early,
+/// friendly refusal only: [`place`] is what guarantees that nothing that
+/// appears later is replaced.
 fn check_absent(path: &Path) -> Result<(), CliError> {
     if fs::symlink_metadata(path).is_ok() {
         return Err(CliError::Local(format!(
@@ -637,9 +643,23 @@ fn finish_archive(archive: Archive) -> Result<(u64, Sha256Digest), CliError> {
     Ok((size, Sha256Digest::from_bytes(digest)))
 }
 
-/// Writes the manifest under its temporary name, then renames the archive
-/// and the manifest into place and syncs the directory.
-fn install(targets: &Targets, manifest: &Json, cleanup: &mut Cleanup) -> Result<(), CliError> {
+/// What an export does with files already at its final names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    /// Never replace them (the default).
+    Keep,
+    /// Replace them (`--force`).
+    Replace,
+}
+
+/// Writes the manifest under its temporary name, then puts both files in
+/// place with [`place`].
+fn install(
+    targets: &Targets,
+    manifest: &Json,
+    existing: Existing,
+    cleanup: &mut Cleanup,
+) -> Result<(), CliError> {
     let mut text = serde_json::to_vec_pretty(manifest)
         .map_err(|err| CliError::Local(format!("encoding the manifest failed: {err}")))?;
     text.push(b'\n');
@@ -649,23 +669,119 @@ fn install(targets: &Targets, manifest: &Json, cleanup: &mut Cleanup) -> Result<
         .and_then(|()| file.sync_all())
         .map_err(|err| CliError::Local(format!("writing the manifest failed: {err}")))?;
     drop(file);
-    fs::rename(&targets.archive_temp, &targets.archive).map_err(|err| {
-        CliError::Local(format!(
-            "moving the archive into place at {} failed: {err}",
+    place(targets, existing)
+}
+
+/// Puts the archive and then its manifest in place and syncs the directory.
+///
+/// The manifest is the commit point: it is always placed last, so a
+/// manifest under the final name always describes the archive beside it.
+/// An archive with no manifest is an export that did not finish.
+///
+/// With [`Existing::Keep`], both files are placed with [`private_file::place_new`],
+/// which never replaces anything: a file that appeared at either name after
+/// the absence check (another export, say) is kept, and the export fails.
+/// If the manifest's name is taken, the archive placed a moment before is
+/// withdrawn again.
+///
+/// With [`Existing::Replace`] (`--force`), two files cannot be replaced in
+/// one atomic step, so the old manifest is first moved aside (and the directory synced), then the
+/// archive and the manifest are renamed over the old files. If the archive
+/// cannot be moved, the old manifest is moved back and the old pair is as
+/// it was. If the manifest cannot be moved, the old one is discarded, as it
+/// describes an archive that is gone, and the new archive stays with no
+/// manifest. A crash between the steps leaves either the old archive or the
+/// new one with no manifest, and at most a hidden `.<name>.manifest-old-…`
+/// file. Concurrent forced exports to the same name are not coordinated.
+fn place(targets: &Targets, existing: Existing) -> Result<(), CliError> {
+    match existing {
+        Existing::Keep => place_new(targets)?,
+        Existing::Replace => place_replacing(targets)?,
+    }
+    sync_directory(targets, "the archive and its manifest are in place")
+}
+
+/// [`place`] with [`Existing::Keep`].
+fn place_new(targets: &Targets) -> Result<(), CliError> {
+    let refused = |path: &Path, err: &io::Error| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            CliError::Local(format!(
+                "{} already exists; pass --force to replace it",
+                path.display()
+            ))
+        } else {
+            CliError::Local(format!(
+                "moving {} into place failed: {err}",
+                path.display()
+            ))
+        }
+    };
+    let ours = fs::symlink_metadata(&targets.archive_temp)
+        .map_err(|err| refused(&targets.archive, &err))?;
+    private_file::place_new(&targets.archive_temp, &targets.archive)
+        .map_err(|err| refused(&targets.archive, &err))?;
+    if let Err(err) = private_file::place_new(&targets.manifest_temp, &targets.manifest) {
+        // Withdraw the archive, but only if the name still holds our file.
+        if let Ok(now) = fs::symlink_metadata(&targets.archive) {
+            if (now.dev(), now.ino()) == (ours.dev(), ours.ino()) {
+                let _removed = fs::remove_file(&targets.archive);
+            }
+        }
+        return Err(refused(&targets.manifest, &err));
+    }
+    Ok(())
+}
+
+/// [`place`] with [`Existing::Replace`].
+fn place_replacing(targets: &Targets) -> Result<(), CliError> {
+    let aside = match fs::rename(&targets.manifest, &targets.manifest_aside) {
+        Ok(()) => {
+            sync_directory(targets, "the old manifest is set aside")?;
+            Some(&targets.manifest_aside)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(CliError::Local(format!(
+                "moving the old manifest {} aside failed: {err}",
+                targets.manifest.display()
+            )))
+        }
+    };
+    if let Err(err) = fs::rename(&targets.archive_temp, &targets.archive) {
+        let restored = aside.map_or(Ok(()), |old| fs::rename(old, &targets.manifest));
+        let note = match restored {
+            Ok(()) => String::new(),
+            Err(restore) => format!(
+                "; restoring the old manifest from {} failed: {restore}",
+                targets.manifest_aside.display()
+            ),
+        };
+        return Err(CliError::Local(format!(
+            "moving the archive into place at {} failed: {err}{note}",
             targets.archive.display()
-        ))
-    })?;
+        )));
+    }
+    if let Some(old) = aside {
+        // Best effort: it describes an archive that has just been replaced.
+        let _removed = fs::remove_file(old);
+    }
     fs::rename(&targets.manifest_temp, &targets.manifest).map_err(|err| {
         CliError::Local(format!(
-            "moving the manifest into place at {} failed: {err}",
+            "the archive is in place at {}, but moving its manifest into place at {} failed: \
+             {err}; no manifest is beside it",
+            targets.archive.display(),
             targets.manifest.display()
         ))
-    })?;
+    })
+}
+
+/// Syncs the target directory, so the renames so far are durable.
+fn sync_directory(targets: &Targets, done: &str) -> Result<(), CliError> {
     File::open(&targets.directory)
         .and_then(|dir| dir.sync_all())
         .map_err(|err| {
             CliError::Local(format!(
-                "the archive is in place, but syncing {} failed: {err}",
+                "{done}, but syncing {} failed: {err}",
                 targets.directory.display()
             ))
         })
@@ -695,12 +811,23 @@ impl Session {
     /// reported. The walk stops with an error at 100,000 entries or 64 GiB.
     ///
     /// Both files are written under temporary names in the target directory
-    /// (mode `0600`) and renamed into place only once complete; an existing
-    /// archive or manifest is replaced only with `force`.
+    /// (mode `0600`) and moved into place only once complete, the archive
+    /// first and the manifest last. A manifest present beside the archive
+    /// therefore always describes that archive; an archive with no manifest
+    /// is an export that did not finish and should not be trusted. Without
+    /// `force`, nothing is ever replaced, including a file that appears at
+    /// either name while the export runs: the export fails instead, and an
+    /// archive it had already placed is withdrawn. With `force`, the old
+    /// manifest is set aside before the archive is replaced, and put back if
+    /// the archive cannot be moved; the limit is that a failure or crash
+    /// between the two moves leaves the new (or old) archive with no
+    /// manifest, never with a mismatched one. Concurrent forced exports to
+    /// the same name are not coordinated.
     ///
     /// # Errors
     ///
-    /// [`CliError::Local`] when a target exists without `force`, a limit is
+    /// [`CliError::Local`] when a target exists without `force` (checked
+    /// before the walk and again when the files are placed), a limit is
     /// reached or a file cannot be written; [`CliError::ExportIncomplete`]
     /// (after both files are written) when anything changed, vanished or
     /// was skipped; and key, transport and server errors.
@@ -769,7 +896,12 @@ impl Session {
         if let Json::Object(map) = &mut manifest {
             map.extend(findings.json_members());
         }
-        install(&targets, &manifest, &mut cleanup)?;
+        let existing = if options.force {
+            Existing::Replace
+        } else {
+            Existing::Keep
+        };
+        install(&targets, &manifest, existing, &mut cleanup)?;
         drop(cleanup);
         self.report_export(&targets, archive_size, archive_sha256, &findings)
     }
@@ -873,5 +1005,136 @@ mod tests {
             .starts_with("out/.pod.tar.zst.partial-"));
         let bare = Targets::new(Path::new("pod.tar.zst")).expect("targets");
         assert_eq!(bare.directory, Path::new("."));
+    }
+    /// An export's targets in a fresh directory, with both temporary files
+    /// written: an archive holding `archive` and a manifest naming its
+    /// SHA-256.
+    fn staged(archive: &[u8]) -> (tempfile::TempDir, Targets) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let targets = Targets::new(&dir.path().join("pod.tar.zst")).expect("targets");
+        fs::write(&targets.archive_temp, archive).expect("archive");
+        fs::write(&targets.manifest_temp, manifest_for(archive)).expect("manifest");
+        (dir, targets)
+    }
+
+    /// A manifest that describes `archive`.
+    fn manifest_for(archive: &[u8]) -> Vec<u8> {
+        json!({"archive": {"sha256": Sha256Digest::of(archive)}})
+            .to_string()
+            .into_bytes()
+    }
+
+    /// Whether the manifest beside the archive, if any, describes it.
+    fn pair_is_consistent(targets: &Targets) -> bool {
+        let Ok(manifest) = fs::read(&targets.manifest) else {
+            return true;
+        };
+        let Ok(archive) = fs::read(&targets.archive) else {
+            return false;
+        };
+        let manifest: Json = serde_json::from_slice(&manifest).expect("manifest json");
+        manifest["archive"]["sha256"] == json!(Sha256Digest::of(&archive))
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_archive_appearing_after_the_check_is_never_replaced() {
+        let (_dir, targets) = staged(b"new");
+        fs::write(&targets.archive, b"theirs").expect("theirs");
+        let err = place(&targets, Existing::Keep).expect_err("refused");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(
+            fs::read(&targets.archive).expect("archive"),
+            b"theirs",
+            "kept"
+        );
+        assert!(
+            fs::metadata(&targets.manifest).is_err(),
+            "no manifest beside it"
+        );
+    }
+
+    #[test]
+    fn a_manifest_appearing_after_the_check_is_never_replaced() {
+        let (_dir, targets) = staged(b"new");
+        fs::write(&targets.manifest, b"theirs").expect("theirs");
+        let err = place(&targets, Existing::Keep).expect_err("refused");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(
+            fs::read(&targets.manifest).expect("manifest"),
+            b"theirs",
+            "kept"
+        );
+        assert!(
+            fs::metadata(&targets.archive).is_err(),
+            "the archive placed a moment earlier is withdrawn"
+        );
+    }
+
+    #[test]
+    fn a_failed_manifest_step_never_leaves_a_new_archive_beside_an_old_manifest() {
+        let (dir, targets) = staged(b"new");
+        fs::write(&targets.archive, b"old").expect("old archive");
+        fs::write(&targets.manifest, manifest_for(b"old")).expect("old manifest");
+        fs::remove_file(&targets.manifest_temp).expect("make the manifest step fail");
+        let err = place(&targets, Existing::Replace).expect_err("the manifest step fails");
+        assert!(err.to_string().contains("no manifest"), "{err}");
+        assert!(pair_is_consistent(&targets), "{:?}", names(dir.path()));
+        let visible: Vec<String> = names(dir.path())
+            .into_iter()
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        assert_eq!(
+            visible,
+            ["pod.tar.zst"],
+            "the archive alone, with no manifest"
+        );
+    }
+
+    #[test]
+    fn a_failed_archive_step_keeps_the_old_pair() {
+        let (dir, targets) = staged(b"new");
+        // A non-empty directory at the archive's name makes its rename fail.
+        fs::create_dir(&targets.archive).expect("dir");
+        fs::write(targets.archive.join("x"), b"x").expect("x");
+        fs::write(&targets.manifest, manifest_for(b"old")).expect("old manifest");
+        let err = place(&targets, Existing::Replace).expect_err("the archive step fails");
+        assert!(err.to_string().contains("moving the archive"), "{err}");
+        assert_eq!(
+            fs::read(&targets.manifest).expect("manifest"),
+            manifest_for(b"old"),
+            "the old manifest is back: {:?}",
+            names(dir.path())
+        );
+    }
+
+    #[test]
+    fn a_forced_export_replaces_the_pair() {
+        let (dir, targets) = staged(b"new");
+        fs::write(&targets.archive, b"old").expect("old archive");
+        fs::write(&targets.manifest, manifest_for(b"old")).expect("old manifest");
+        place(&targets, Existing::Replace).expect("placed");
+        assert_eq!(fs::read(&targets.archive).expect("archive"), b"new", "new");
+        assert!(pair_is_consistent(&targets), "the manifest describes it");
+        assert_eq!(
+            names(dir.path()),
+            ["pod.tar.zst", "pod.tar.zst.manifest.json"],
+            "nothing else is left"
+        );
     }
 }

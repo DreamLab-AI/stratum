@@ -96,6 +96,12 @@ impl Refusal {
         Self::new(503, "gate_unavailable", message, decision)
     }
 
+    /// The directory lease has run out: decision 3, and the same answer
+    /// when the lease is tested again once the body is in.
+    fn lease_expired() -> Self {
+        Self::unavailable("member directory lease has run out", "lease_expired")
+    }
+
     fn method_not_allowed(allow: &'static str) -> Self {
         Self::new(
             405,
@@ -117,6 +123,7 @@ impl Refusal {
                 "low_space",
             ),
             WriteRefusal::NoDirectory => Self::unavailable("no member directory", "no_directory"),
+            WriteRefusal::LeaseExpired => Self::lease_expired(),
         }
     }
 
@@ -245,11 +252,16 @@ fn grammar_message(err: crate::http::GrammarError) -> &'static str {
     }
 }
 
-/// Writes a refusal, logs it, and leaves the connection to be closed.
+/// Writes a refusal, logs it, and leaves the connection to be closed. The
+/// write has the same stall deadline as a relayed response.
 async fn finish(shared: &Shared, conn: &mut Conn<TcpStream>, entry: &mut Entry, refusal: &Refusal) {
     let bytes = refusal.encode();
     entry.decision = refusal.decision;
-    if conn.write_all(&bytes).await.is_ok() {
+    if conn
+        .write_all_within(&bytes, shared.timeouts.body)
+        .await
+        .is_ok()
+    {
         entry.status = Some(refusal.status);
         entry.bytes_out = len_u64(bytes.len());
     }
@@ -374,10 +386,7 @@ async fn pod(
     let now = shared.clock.now();
     // 3. Lease.
     if !shared.state.lease_current(now) {
-        return Err(Stop::Refuse(Refusal::unavailable(
-            "member directory lease has run out",
-            "lease_expired",
-        )));
+        return Err(Stop::Refuse(Refusal::lease_expired()));
     }
     // 4. Method.
     let write = match head.method.as_str() {
@@ -392,18 +401,6 @@ async fn pod(
             )))
         }
     };
-    // Body size, from Content-Length, before anything is read: over the
-    // directory's limit, or over the whole budget so that it could never
-    // fit.
-    let length = head.content_length.unwrap_or(0);
-    if length > directory.max_pod_body_bytes || length > shared.body_budget.total() {
-        return Err(Stop::Refuse(Refusal::new(
-            413,
-            "payload_too_large",
-            "request body is too large",
-            "too_large",
-        )));
-    }
     // 5. A well-formed event.
     let authorization = head
         .get("authorization")
@@ -440,7 +437,43 @@ async fn pod(
     if directory.state(&owner) != Some(MemberState::Active) && owner != signer {
         return Err(Stop::Refuse(Refusal::not_found("owner_not_member")));
     }
-    // 9. An event dated before this gate started, during its first minute.
+    // 9. The body: its size from Content-Length, before anything is read
+    // (over the directory's limit, or over the whole budget so that it
+    // could never fit, is 413); then its reservation from the body budget;
+    // then the whole body. Then, with the clock read again because the body
+    // may have taken minutes, the lease is tested once more and, for a
+    // write, the pause and free space are tested and a permit taken, all
+    // under one lock. The permit is taken only once the body is in memory,
+    // so a slow upload cannot keep the gate from reporting drained. Each
+    // refusal drops what was taken before it, and none spends the event.
+    let length = head.content_length.unwrap_or(0);
+    if length > directory.max_pod_body_bytes || length > shared.body_budget.total() {
+        return Err(Stop::Refuse(too_large()));
+    }
+    let reservation = shared.body_budget.try_reserve(length).ok_or_else(|| {
+        Refusal::unavailable("the gate is holding too many request bodies", "body_budget")
+            .with_header("Retry-After", BUDGET_RETRY_AFTER_SECS.to_string())
+    })?;
+    let body = read_pod_body(shared, conn, length, entry).await?;
+    let now = shared.clock.now();
+    let permit = if write {
+        Some(
+            shared
+                .state
+                .take_permit(now)
+                .map_err(Refusal::write_refusal)?,
+        )
+    } else {
+        if !shared.state.lease_current(now) {
+            return Err(Stop::Refuse(Refusal::lease_expired()));
+        }
+        None
+    };
+    // 10. The replay reservation, last, by a clock read immediately before
+    // it: an event dated before this gate started, during its first
+    // minute, is refused; so is one that has left the signing window while
+    // its body arrived; and the cache purges by this same clock.
+    let now = shared.clock.now();
     let start = shared.started_at.as_secs();
     if now.as_secs() < start.saturating_add(REPLAY_RETENTION_SECS)
         && checked.created_at().as_secs() < start
@@ -450,22 +483,6 @@ async fn pod(
             "before_start",
         )));
     }
-    // 10. The body budget, then the whole body, then for a write the
-    // permit under one lock, then, last, the replay reservation, so that a
-    // request refused here spends no event and can be sent again unchanged.
-    // Each refusal drops what was taken before it. The permit is taken only
-    // once the body is in memory, so a slow upload cannot keep the gate from
-    // reporting drained.
-    let reservation = shared.body_budget.try_reserve(length).ok_or_else(|| {
-        Refusal::unavailable("the gate is holding too many request bodies", "body_budget")
-            .with_header("Retry-After", BUDGET_RETRY_AFTER_SECS.to_string())
-    })?;
-    let body = read_pod_body(shared, conn, length, entry).await?;
-    let permit = if write {
-        Some(shared.state.take_permit().map_err(Refusal::write_refusal)?)
-    } else {
-        None
-    };
     match shared
         .replay
         .reserve(checked.event_id(), checked.created_at(), now)
@@ -475,6 +492,12 @@ async fn pod(
             return Err(Stop::Refuse(Refusal::unauthorized(
                 "event already used",
                 "replay",
+            )))
+        }
+        Err(ReserveError::Stale) => {
+            return Err(Stop::Refuse(Refusal::unauthorized(
+                "signed request is no longer fresh",
+                "stale",
             )))
         }
         Err(ReserveError::Full) => {
@@ -616,7 +639,7 @@ async fn read_pod_body(
     let n = usize::try_from(length).map_err(|_| too_large())?;
     let body = match tokio::time::timeout(
         shared.timeouts.body_total,
-        conn.read_body(n, shared.timeouts.body),
+        conn.read_body_exact(n, shared.timeouts.body),
     )
     .await
     {
@@ -670,7 +693,17 @@ async fn respond(
     };
     entry.decision = "forwarded";
     entry.status = Some(status);
-    match relay(answer, conn, end, shared.timeouts.upstream).await {
+    // A caller that stops reading is given the body stall timeout per
+    // write, as a caller that stops sending is.
+    match relay(
+        answer,
+        conn,
+        end,
+        shared.timeouts.upstream,
+        shared.timeouts.body,
+    )
+    .await
+    {
         Ok(written) => {
             entry.bytes_out = written;
             end

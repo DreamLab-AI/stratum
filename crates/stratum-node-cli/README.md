@@ -277,9 +277,24 @@ size and SHA-256, and what changed, vanished or was skipped. The export is not
 a snapshot: after the walk it asks again for each resource's entity tag and
 each container's listing and reports what changed or vanished meanwhile
 (exit 9; both files are still written). The walk stops with an error at
-100,000 entries or 64 GiB. Both files are written under temporary names
-beside the target (mode `0600`) and renamed into place when complete; an
-existing archive or manifest is replaced only with `--force`.
+100,000 entries or 64 GiB.
+
+Both files are written under temporary names beside the target (mode
+`0600`) and moved into place when complete: the archive first, then the
+manifest. The manifest is the commit point, so a manifest beside an archive
+always describes that archive. An archive with no manifest beside it is an
+export that did not finish; run it again. Without `--force` nothing is ever
+replaced, not even a file that appears at either name while the export runs
+(another export to the same name, say): the export fails, and an archive it
+had already placed is withdrawn. With `--force`, the old manifest is set
+aside before the archive is replaced and put back if the archive cannot be
+moved. Two files cannot be replaced in one atomic step, so a failure or a
+crash between the two moves leaves an archive with no manifest (and perhaps
+a hidden `.<archive>.manifest-old-…` file), never an archive beside a
+manifest that describes something else. Forced exports run at the same time
+to the same name are not coordinated. `stratum` does not read the manifest
+back; to check an archive against it, compare `sha256sum <archive>` with the
+manifest's `archive.sha256`.
 
 ## Exit codes
 
@@ -335,8 +350,12 @@ line `stratum` writes, including error text and JSON that came from the
 node, has the token (in either letter case, and its base64 forms) replaced
 by `<redacted>`, so a node that echoes it back cannot make the CLI show it.
 The claim result is printed from its checked fields only. Every
-`Authorization` value sent through the gate is redacted in the same way, so
-a server that echoes one back cannot make the CLI print it. Both are checked
+`Authorization` value `stratum` signs is redacted in the same way (the token
+after the `Nostr` scheme word becomes `<redacted>`, in any letter case and
+wherever it starts), so a server that echoes one back cannot make the CLI
+print it. Every signature stays registered until the process exits, so a
+header quoted much later, such as a provisioning error shown after many
+polls, is still caught. Both are checked
 by the test suite, which runs every command, including failures and nodes
 that reflect the token, and searches the captured output for the secret in
 hex, `nsec`, bech32 payload and base64 forms, and for the token.
@@ -348,6 +367,13 @@ swapped in at the path is refused without blocking. The key and resume
 files must belong to the user running `stratum`, except under root, so
 `sudo -E stratum setup` works with the operator's own key file. A resume
 file written under `sudo` belongs to root: rerun the resend with `sudo` too.
+
+Key and resume files are written to a hidden temporary file in the same
+directory (`.<name>.tmp-…`, mode `0600`), synced, and only then moved to
+their final name with a move that never replaces an existing file
+(`renameat2(RENAME_NOREPLACE)`, or a hard link where that is unsupported).
+An existing file is never overwritten, and a process killed mid-write leaves
+at most the hidden temporary file, never a partial key or resume file.
 
 ## Library
 

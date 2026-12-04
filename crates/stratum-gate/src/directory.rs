@@ -2,10 +2,10 @@
 //! state that shares its lock (E2.14, E2.20, E2.22, E2.23).
 //!
 //! One mutex guards the directory, the lease, the count of write permits and
-//! the time of the last write that ended without an answer. Gate decision 10
-//! tests `pod_writes` and takes a permit under that one lock, so a pause
-//! applied by the directory client can never fall between the test and the
-//! take (review C16).
+//! the time of the last write that ended without an answer. The end of gate
+//! decision 9 tests the lease and `pod_writes` and takes a permit under that
+//! one lock, so neither a pause applied by the directory client nor the end
+//! of the lease can fall between the test and the take (review C16, K02).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -162,9 +162,12 @@ pub(crate) struct Report {
     pub(crate) tainted: bool,
 }
 
-/// Why a write was not given a permit (decision 10).
+/// Why a write was not given a permit (decision 9, once the body is in).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteRefusal {
+    /// The directory lease ran out while the body arrived: 503, the same
+    /// answer as decision 3.
+    LeaseExpired,
     /// Writes are paused: 503 with `Retry-After`.
     Paused,
     /// The pod volume is low: 507.
@@ -275,10 +278,18 @@ impl State {
         }
     }
 
-    /// The first step of decision 10: under one lock, tests `pod_writes` and
-    /// takes a permit.
-    pub(crate) fn take_permit(self: &Arc<Self>) -> Result<WritePermit, WriteRefusal> {
+    /// The last step of decision 9: under one lock, tests the lease
+    /// against `now` (the time the body finished arriving, which may be up
+    /// to the body deadline after decision 3), then `pod_writes`, and takes
+    /// a permit.
+    pub(crate) fn take_permit(
+        self: &Arc<Self>,
+        now: UnixTime,
+    ) -> Result<WritePermit, WriteRefusal> {
         let mut inner = self.lock();
+        if inner.directory.is_some() && now >= inner.lease_until {
+            return Err(WriteRefusal::LeaseExpired);
+        }
         match inner.directory.as_ref().map(|d| d.pod_writes) {
             None => Err(WriteRefusal::NoDirectory),
             Some(PodWrites::Paused) => Err(WriteRefusal::Paused),
@@ -407,11 +418,11 @@ mod tests {
     fn permits_drained_and_taint() {
         let state = Arc::new(State::new(UnixTime::from_secs(1000)));
         state.apply(answer("aa", 1, "open"), UnixTime::from_secs(1000));
-        let permit = state.take_permit().expect("open");
+        let permit = state.take_permit(UnixTime::from_secs(1000)).expect("open");
         assert_eq!(state.permits(), 1, "held");
         state.apply(answer("aa", 2, "paused"), UnixTime::from_secs(1001));
         assert_eq!(
-            state.take_permit().map(|_| ()),
+            state.take_permit(UnixTime::from_secs(1001)).map(|_| ()),
             Err(WriteRefusal::Paused),
             "paused"
         );
@@ -435,7 +446,7 @@ mod tests {
         assert!(!state.report(UnixTime::from_secs(1160)).tainted, "over");
         state.apply(answer("aa", 3, "low_space"), UnixTime::from_secs(1200));
         assert_eq!(
-            state.take_permit().map(|_| ()),
+            state.take_permit(UnixTime::from_secs(1200)).map(|_| ()),
             Err(WriteRefusal::LowSpace),
             "low"
         );
@@ -443,5 +454,35 @@ mod tests {
             !state.report(UnixTime::from_secs(1200)).drained,
             "low space is not paused"
         );
+    }
+
+    /// K02: the permit re-tests the lease against the time it is asked
+    /// for, so a write whose body arrived after the lease ran out is
+    /// refused, and the lease is tested before the pause.
+    #[test]
+    fn permit_tests_the_lease_at_the_time_it_is_taken() {
+        let state = Arc::new(State::new(UnixTime::from_secs(1000)));
+        assert_eq!(
+            state.take_permit(UnixTime::from_secs(1000)).map(|_| ()),
+            Err(WriteRefusal::NoDirectory),
+            "no directory"
+        );
+        state.apply(answer("aa", 1, "open"), UnixTime::from_secs(1000));
+        let permit = state
+            .take_permit(UnixTime::from_secs(1299))
+            .expect("inside");
+        drop(permit);
+        assert_eq!(
+            state.take_permit(UnixTime::from_secs(1300)).map(|_| ()),
+            Err(WriteRefusal::LeaseExpired),
+            "lease over"
+        );
+        state.apply(answer("aa", 2, "paused"), UnixTime::from_secs(1000));
+        assert_eq!(
+            state.take_permit(UnixTime::from_secs(1300)).map(|_| ()),
+            Err(WriteRefusal::LeaseExpired),
+            "lease before pause"
+        );
+        assert_eq!(state.permits(), 0, "none held");
     }
 }

@@ -107,7 +107,9 @@ enum Command {
         #[arg(long)]
         backup: PathBuf,
         /// The restored pod data directory: every provisioned or active
-        /// member must have its pod directory and root ACL there.
+        /// member must have its pod directory and root ACL there. Required
+        /// when the backup has a pod archive or the restored store has
+        /// provisioned or active members.
         #[arg(long)]
         pod_data_dir: Option<PathBuf>,
     },

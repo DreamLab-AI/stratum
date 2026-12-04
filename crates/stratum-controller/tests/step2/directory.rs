@@ -347,3 +347,88 @@ fn e2_14_long_poll_and_kept_alive_connection_outlive_the_head_deadline() {
     assert_eq!(status, 200, "kept-alive connection answered again: {body}");
     assert_eq!(body["epoch"], epoch.as_str(), "same epoch");
 }
+
+/// K17: the gate socket answers `GET /internal/v1/directory` only. `HEAD`
+/// is 405 with `Allow: GET` and records no gate report.
+///
+/// That no report was recorded is shown through a backup: gate A reports,
+/// then a `HEAD` names gate B. Had the `HEAD` been recorded, the backup
+/// would take B as the paused gate and refuse A's drained report as a
+/// changed boot identifier.
+#[test]
+fn k17_head_on_the_directory_is_refused_and_not_recorded() {
+    let (_volume, _pod, node, _identity) =
+        crate::backup::node_with_recipient(Duration::from_secs(10));
+    let gate_a = gate_id(0xa1);
+    let gate_b = gate_id(0xb2);
+    let first = poll(
+        &node.gate,
+        &Poll {
+            gate: &gate_a,
+            applied: None,
+            drained: false,
+            tainted: false,
+            wait: 0,
+        },
+    )
+    .json();
+    let epoch = first["epoch"].as_str().expect("epoch").to_owned();
+    let rev = first["rev"].as_u64().expect("rev");
+
+    // Gate A's long poll is recorded on arrival and answers at the pause.
+    let socket = node.gate.clone();
+    let (epoch_a, a) = (epoch.clone(), gate_a.clone());
+    let long_poll = std::thread::spawn(move || {
+        poll(
+            &socket,
+            &Poll {
+                gate: &a,
+                applied: Some((&epoch_a, rev)),
+                drained: false,
+                tainted: false,
+                wait: 30,
+            },
+        )
+    });
+    std::thread::sleep(Duration::from_millis(300));
+
+    let head_path = Poll {
+        gate: &gate_b,
+        applied: None,
+        drained: true,
+        tainted: false,
+        wait: 0,
+    }
+    .path();
+    let head = crate::common::send_unix(&node.gate, &crate::common::Req::new("HEAD", &head_path));
+    assert_eq!(head.status, 405, "HEAD refused");
+    assert_eq!(head.header("allow"), Some("GET"), "Allow names GET");
+
+    let body = crate::backup::backup_body(&node);
+    let req = node.admin_post_req(&admin(), "/api/v1/backup", &body);
+    let addr = node.addr;
+    let backup =
+        std::thread::spawn(move || crate::common::send_tcp(addr, &req.host(&addr.to_string())));
+
+    let paused = long_poll.join().expect("long poll");
+    assert_eq!(paused.json()["pod_writes"], "paused", "the pause woke A");
+    let paused_rev = paused.json()["rev"].as_u64().expect("rev");
+    let drained = poll(
+        &node.gate,
+        &Poll {
+            gate: &gate_a,
+            applied: Some((&epoch, paused_rev)),
+            drained: true,
+            tainted: false,
+            wait: 0,
+        },
+    );
+    assert_eq!(drained.status, 200, "drained report: {}", drained.text());
+    let backup = backup.join().expect("backup");
+    assert_eq!(
+        backup.status,
+        200,
+        "A was the paused gate: {}",
+        backup.text()
+    );
+}

@@ -390,7 +390,9 @@ impl Store {
     /// check, then the invitation must exist and be
     /// [`InvitationState::Issued`] at [`Mutation::now`]; it becomes
     /// `revoked`, an `invitation.revoked` audit record is appended and
-    /// `respond`'s response stored.
+    /// `respond`'s response stored. The operation ID is bound to `id`: the
+    /// same operation ID and body against another invitation is
+    /// [`InvitationError::OperationConflict`].
     ///
     /// # Errors
     ///
@@ -407,6 +409,7 @@ impl Store {
     where
         F: FnOnce(&Invitation) -> StoredResponse,
     {
+        let mutation = &mutation.bound_to(format!("invitation:{id}"));
         let tx = self.write()?;
         if let ReplayCheck::Replayed(stored) =
             mutation::check(&tx, mutation, action::INVITATION_REVOKED)?
@@ -746,7 +749,9 @@ impl Store {
     ///
     /// In one immediate transaction: the replay check, the administrator
     /// check, the transition, a `member.cancelled` audit record and the
-    /// stored response.
+    /// stored response. The operation ID is bound to `did`: the same
+    /// operation ID and body against another member is
+    /// [`MemberError::OperationConflict`].
     ///
     /// # Errors
     ///
@@ -763,6 +768,7 @@ impl Store {
     where
         F: FnOnce(&Member) -> StoredResponse,
     {
+        let mutation = &mutation.bound_to(format!("member:{}", did.to_hex()));
         let tx = self.write()?;
         if let ReplayCheck::Replayed(stored) =
             mutation::check(&tx, mutation, action::MEMBER_CANCELLED)?
@@ -815,7 +821,8 @@ impl Store {
     /// check, the update, a `member.repaired` audit record (with the state
     /// before and after) and the stored response. The pod call happens
     /// before this, and is idempotent, so a retry after a crash repeats it
-    /// safely.
+    /// safely. The operation ID is bound to `did`, as for
+    /// [`cancel_member`](Self::cancel_member).
     ///
     /// # Errors
     ///
@@ -831,6 +838,7 @@ impl Store {
     where
         F: FnOnce(&Member) -> StoredResponse,
     {
+        let mutation = &mutation.bound_to(format!("member:{}", did.to_hex()));
         let tx = self.write()?;
         if let ReplayCheck::Replayed(stored) =
             mutation::check(&tx, mutation, action::MEMBER_REPAIRED)?

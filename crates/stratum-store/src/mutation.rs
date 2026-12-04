@@ -37,7 +37,14 @@ pub struct Mutation {
     now: UnixTime,
     request_sha256: Option<Sha256Digest>,
     operation_id: Option<OperationId>,
+    /// The route target the store binds the operation ID to, for a
+    /// mutation whose target is not in its body; set only by the store.
+    target: Option<String>,
 }
+
+/// Domain tag of a targeted operation's fingerprint: SHA-256 over this tag,
+/// the target, a NUL and the request digest.
+const TARGET_FINGERPRINT_TAG: &[u8] = b"stratum-store/operation-target/v1\0";
 
 impl Mutation {
     /// Builds a context from a verified event ID, its signer and the current
@@ -49,6 +56,7 @@ impl Mutation {
             now,
             request_sha256: None,
             operation_id: None,
+            target: None,
         }
     }
 
@@ -62,6 +70,7 @@ impl Mutation {
             now,
             request_sha256: request.payload(),
             operation_id: None,
+            target: None,
         }
     }
 
@@ -103,6 +112,32 @@ impl Mutation {
     /// Returns the operation ID, if set.
     pub fn operation_id(&self) -> Option<&OperationId> {
         self.operation_id.as_ref()
+    }
+
+    /// The same mutation bound to `target`, the object a route names in its
+    /// path rather than its body (an invitation, a member), so that one
+    /// operation ID cannot be replayed against another target.
+    pub(crate) fn bound_to(&self, target: String) -> Self {
+        Self {
+            target: Some(target),
+            ..self.clone()
+        }
+    }
+
+    /// What the replay table stores and compares for this request: the
+    /// request digest, or, for a mutation bound to a target, a digest over
+    /// the target and the request digest. `None` without a request digest.
+    fn fingerprint(&self) -> Option<Sha256Digest> {
+        let digest = self.request_sha256?;
+        let Some(target) = &self.target else {
+            return Some(digest);
+        };
+        let mut input = Vec::with_capacity(TARGET_FINGERPRINT_TAG.len() + target.len() + 1 + 32);
+        input.extend_from_slice(TARGET_FINGERPRINT_TAG);
+        input.extend_from_slice(target.as_bytes());
+        input.push(0);
+        input.extend_from_slice(digest.as_bytes());
+        Some(Sha256Digest::of(&input))
     }
 }
 
@@ -214,9 +249,10 @@ struct PriorOperation {
 /// caller's write transaction.
 ///
 /// A seen event ID returns its stored response. A seen operation ID returns
-/// the stored response only when the signer, the request digest and the
-/// action all match: a re-signed retry of the same request to the same
-/// operation. Any other reuse of the operation ID is a conflict. A re-signed
+/// the stored response only when the signer, the request fingerprint (the
+/// body digest, bound to the target for a targeted mutation) and the action
+/// all match: a re-signed retry of the same request to the same operation
+/// and target. Any other reuse of the operation ID is a conflict. A re-signed
 /// retry is also recorded under its own event ID, with no operation ID, so
 /// [`stored_response`] answers for it; the caller commits that row.
 pub(crate) fn check(
@@ -249,7 +285,7 @@ pub(crate) fn check(
         return Ok(ReplayCheck::Fresh);
     };
     let same_actor = db::did_from_sql(&prior.actor)? == mutation.actor;
-    let same_body = match (&prior.digest, mutation.request_sha256) {
+    let same_body = match (&prior.digest, mutation.fingerprint()) {
         (Some(stored), Some(presented)) => stored.as_slice() == presented.as_bytes().as_slice(),
         _ => false,
     };
@@ -310,7 +346,7 @@ fn insert(
         &mutation.event_id.as_bytes()[..],
         operation_id.map(OperationId::as_str),
         mutation.actor.to_string(),
-        mutation.request_sha256.map(|d| d.as_bytes().to_vec()),
+        mutation.fingerprint().map(|d| d.as_bytes().to_vec()),
         action,
         i64::from(response.status),
         response.body,

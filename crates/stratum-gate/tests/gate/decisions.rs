@@ -305,3 +305,132 @@ async fn events_from_before_start_are_refused_for_sixty_seconds() {
     assert_eq!(upstream.count(), 1, "one forwarded");
     gate.shutdown().await;
 }
+
+/// K05: the replay reservation reads the clock afresh. An event presented
+/// a second time, whose body finishes arriving after the first
+/// presentation's entry was purged by another request, is refused as stale
+/// (401) instead of being reserved against the time its head arrived.
+#[tokio::test]
+async fn slow_duplicate_is_refused_after_the_first_entry_was_purged() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/dup", pk(&h.a));
+    let raw = h.signed_put(&h.a, &target, b"0123456789");
+    assert_eq!(send(h.addr, &raw).await.status, 201, "first presentation");
+    let b_root = format!("/pods/{}/", pk(&h.b));
+    let purge = get_req(&b_root, Some(&sign(&h.b, "GET", &b_root, None, T0 + 61)));
+    let mut purged = 0;
+    // The second presentation's head is read at T0; then, at T0 + 61, an
+    // unrelated request reaches the replay cache and purges the first
+    // entry; then the body is finished.
+    let r = crate::common::send_split(h.addr, &raw, 5, async {
+        h.clock.set(T0 + 61);
+        purged = send(h.addr, &purge).await.status;
+    })
+    .await;
+    assert_eq!(purged, 201, "unrelated request forwarded");
+    assert_eq!(r.status, 401, "stale by the time the body was in");
+    assert_eq!(r.header("www-authenticate"), Some("Nostr"), "challenge");
+    // Refused at decision 10 as stale, not at decision 7 (which would mean
+    // the clock moved before the head was judged).
+    assert!(
+        h.log.text().contains(r#""decision":"stale""#),
+        "refused as stale: {}",
+        h.log.text()
+    );
+    assert_eq!(h.upstream.count(), 2, "first and unrelated only");
+}
+
+/// K05, the other side: an honest upload whose event is still fresh when
+/// its body is in is forwarded, though the clock moved while it arrived.
+#[tokio::test]
+async fn slow_upload_still_fresh_is_forwarded() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/slow", pk(&h.a));
+    let raw = h.signed_put(&h.a, &target, b"0123456789");
+    let r = crate::common::send_split(h.addr, &raw, 5, async { h.clock.advance(60) }).await;
+    assert_eq!(r.status, 201, "60 s after created_at is still inside");
+    assert_eq!(h.upstream.last().body, b"0123456789".to_vec(), "body");
+}
+
+/// K18: decision 5 comes before the body size. An unsigned PUT announcing
+/// a body over the limit is told to sign (401 `WWW-Authenticate: Nostr`),
+/// and a non-member's is refused at decision 6 (403), not 413; both on the
+/// head alone.
+#[tokio::test]
+async fn oversized_put_is_judged_on_authentication_first() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/big", pk(&h.a));
+    let unsigned = format!(
+        "PUT {target} HTTP/1.1\r\nHost: {}\r\nContent-Length: 1000000\r\n\r\n",
+        crate::common::HOST
+    );
+    let r = head_only(h.addr, unsigned.as_bytes()).await;
+    assert_eq!(r.status, 401, "unsigned");
+    assert_eq!(r.header("www-authenticate"), Some("Nostr"), "challenge");
+    let auth = sign(&h.c, "PUT", &target, Some(b"x"), h.now());
+    let stranger = format!(
+        "PUT {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: {auth}\r\nContent-Length: 1000000\r\n\r\n",
+        crate::common::HOST
+    );
+    let r = head_only(h.addr, stranger.as_bytes()).await;
+    assert_eq!(r.status, 403, "not a member");
+    assert_eq!(h.upstream.count(), 0, "nothing forwarded");
+}
+
+/// K18: the before-start rule is decision 10, after the pause test in
+/// decision 9. A write dated before the gate's start, arriving while writes
+/// are paused, gets the pause's 503 with `Retry-After`, as the contract's
+/// order gives.
+#[tokio::test]
+async fn pause_is_tested_before_the_before_start_rule() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/x", pk(&h.a));
+    h.controller.update(|d| {
+        d.rev += 1;
+        d.pod_writes = "paused";
+    });
+    h.controller
+        .wait_query(Duration::from_secs(3), |q| {
+            q.get("drained").map(String::as_str) == Some("true")
+        })
+        .await
+        .expect("pause applied");
+    // The gate started at T0; this event is fresh and dated before it.
+    let body = b"data";
+    let raw = crate::common::put_req(
+        &target,
+        &sign(&h.a, "PUT", &target, Some(body), T0 - 5),
+        body,
+    );
+    let r = send(h.addr, &raw).await;
+    assert_eq!(r.status, 503, "paused, decision 9");
+    assert_eq!(r.header("retry-after"), Some("10"), "retry-after");
+    // Writes resume: the same event is now refused by the before-start rule.
+    h.controller.update(|d| {
+        d.rev += 1;
+        d.pod_writes = "open";
+    });
+    h.controller
+        .wait_query(Duration::from_secs(3), |q| {
+            q.get("drained").map(String::as_str) == Some("false")
+        })
+        .await
+        .expect("resume applied");
+    let r = send(h.addr, &raw).await;
+    assert_eq!(r.status, 401, "dated before the gate's start, decision 10");
+    assert_eq!(h.upstream.count(), 0, "nothing forwarded");
+}
+
+/// Sends only `raw` (a head) and reads the answer, which must come without
+/// a body being sent.
+async fn head_only(addr: std::net::SocketAddr, raw: &[u8]) -> crate::common::Reply {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    s.write_all(raw).await.expect("write");
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut buf))
+        .await
+        .expect("answered without the body")
+        .expect("read");
+    crate::common::parse_reply(&buf).expect("reply")
+}

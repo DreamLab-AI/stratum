@@ -49,15 +49,19 @@ pub(crate) struct Outgoing {
     /// Path and optional `?query`.
     pub(crate) target: String,
     /// Header fields, already filtered to the forwarded set. `Host` and
-    /// `Connection` are added by [`Outgoing::encode`].
+    /// `Connection` are added by [`Outgoing::encode_head`].
     pub(crate) headers: Vec<(&'static str, String)>,
     pub(crate) host: String,
     pub(crate) body: Vec<u8>,
 }
 
 impl Outgoing {
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256 + self.body.len());
+    /// The request line and header section, through the blank line. The
+    /// body is not copied in: [`exchange`] writes it from `body` directly
+    /// after the head, so an upload is held once, which is what the body
+    /// budget counts.
+    fn encode_head(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
         out.extend_from_slice(self.method.as_bytes());
         out.push(b' ');
         out.extend_from_slice(self.target.as_bytes());
@@ -71,7 +75,6 @@ impl Outgoing {
             out.extend_from_slice(b"\r\n");
         }
         out.extend_from_slice(b"Connection: close\r\n\r\n");
-        out.extend_from_slice(&self.body);
         out
     }
 }
@@ -117,7 +120,14 @@ pub(crate) async fn exchange(
         Err(_) => return Err(UpstreamError::Timeout),
     };
     let mut conn = Conn::new(stream);
-    match tokio::time::timeout_at(deadline, conn.write_all(&request.encode())).await {
+    // Head and body are two writes, so the body is never copied to send it.
+    // The overall deadline bounds both; the per-write stall is the same.
+    let send = async {
+        conn.write_all_within(&request.encode_head(), timeout)
+            .await?;
+        conn.write_all_within(&request.body, timeout).await
+    };
+    match tokio::time::timeout_at(deadline, send).await {
         Ok(Ok(())) => {}
         Ok(Err(_)) => return Err(UpstreamError::Io),
         Err(_) => return Err(UpstreamError::Timeout),
@@ -149,7 +159,10 @@ pub(crate) async fn exchange(
 /// connection is closed, since its framing is broken.
 #[derive(Debug)]
 pub(crate) enum RelayError {
+    /// Reading the response from upstream failed or stalled.
     Upstream,
+    /// Writing to the caller failed, or made no progress within the
+    /// caller's stall deadline.
     Caller,
 }
 
@@ -205,16 +218,21 @@ async fn next_piece(answer: &mut Answer, stall: Duration) -> io::Result<Option<V
 
 /// Writes `answer` to the caller: the head from [`caller_head`], then the
 /// body, re-framed. Returns the bytes written, also on failure.
+///
+/// `stall` bounds each read from upstream; `caller_stall` bounds each write
+/// to the caller, so a caller that stops reading ends the relay (as
+/// [`RelayError::Caller`]) instead of holding its connection slot.
 pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     mut answer: Answer,
     caller: &mut Conn<S>,
     end: ConnectionEnd,
     stall: Duration,
+    caller_stall: Duration,
 ) -> Result<u64, (RelayError, u64)> {
     let head = caller_head(&answer, end);
     let mut written: u64 = 0;
     caller
-        .write_all(&head)
+        .write_all_within(&head, caller_stall)
         .await
         .map_err(|_| (RelayError::Caller, written))?;
     written += len_u64(head.len());
@@ -233,7 +251,7 @@ pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                     return Err((RelayError::Upstream, written));
                 }
                 caller
-                    .write_all(&data)
+                    .write_all_within(&data, caller_stall)
                     .await
                     .map_err(|_| (RelayError::Caller, written))?;
                 left -= len_u64(data.len());
@@ -249,13 +267,13 @@ pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                 framed.extend_from_slice(&data);
                 framed.extend_from_slice(b"\r\n");
                 caller
-                    .write_all(&framed)
+                    .write_all_within(&framed, caller_stall)
                     .await
                     .map_err(|_| (RelayError::Caller, written))?;
                 written += len_u64(framed.len());
             }
             caller
-                .write_all(b"0\r\n\r\n")
+                .write_all_within(b"0\r\n\r\n", caller_stall)
                 .await
                 .map_err(|_| (RelayError::Caller, written))?;
             written += 5;
@@ -298,4 +316,32 @@ pub(crate) async fn read_whole(
         }
     }
     Ok((answer.head.status, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// K07: the bytes built for the head do not hold the body, so an upload
+    /// is held once (in the request) and not copied again to send it.
+    #[test]
+    fn head_is_built_without_a_copy_of_the_body() {
+        let request = Outgoing {
+            method: "PUT".to_owned(),
+            target: "/pods/x/y".to_owned(),
+            headers: vec![("Content-Length", "1048576".to_owned())],
+            host: "stratum.test".to_owned(),
+            body: vec![b'a'; 1024 * 1024],
+        };
+        let head = request.encode_head();
+        assert!(
+            head.capacity() < 4096,
+            "head holds {} bytes",
+            head.capacity()
+        );
+        assert!(
+            head.ends_with(b"Connection: close\r\n\r\n"),
+            "the head only"
+        );
+    }
 }

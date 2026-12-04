@@ -14,7 +14,8 @@
 //! repeated name, stops at [`MAX_POD_ENTRIES`] entries or the byte count the
 //! manifest states, creates every file exclusively without following links,
 //! and reads the encrypted stream to its end so the final chunk is
-//! authenticated. Everything is written into a staging directory the caller
+//! authenticated, refusing more than a tar record of zero padding after
+//! the tar stream. Everything is written into a staging directory the caller
 //! removes on failure.
 
 use std::collections::BTreeSet;
@@ -40,6 +41,11 @@ const ZSTD_LEVEL: i32 = 3;
 /// default decoding limit, set explicitly so a hostile frame cannot demand
 /// more memory.
 const ZSTD_WINDOW_LOG_MAX: u32 = 27;
+
+/// The most decompressed bytes that may follow the end of the tar stream:
+/// one tar record (twenty 512-byte blocks), the most zero padding a tar
+/// writer adds after its end-of-archive marker. Every one must be zero.
+const MAX_TRAILING_BYTES: u64 = 10_240;
 
 /// What a pod archive holds, recorded in the signed manifest and enforced
 /// on extraction.
@@ -331,18 +337,100 @@ pub(crate) fn extract(
     if entries != expected.entries || bytes != expected.bytes {
         return Err(PodArchiveError::FactsMismatch);
     }
-    // Read to the end so the last encrypted chunk is authenticated and
-    // nothing trails the archive unread.
-    let mut rest = archive.into_inner();
-    io::copy(&mut rest, &mut io::sink()).map_err(|_| PodArchiveError::Malformed)?;
+    // Read to the end so the last encrypted chunk is authenticated, but
+    // read no more than the zero padding a tar trailer may carry: anything
+    // longer, or anything not zero, is not part of an archive we wrote.
+    let mut trailing = Vec::new();
+    archive
+        .into_inner()
+        .take(MAX_TRAILING_BYTES + 1)
+        .read_to_end(&mut trailing)
+        .map_err(|_| PodArchiveError::Malformed)?;
+    let too_long = u64::try_from(trailing.len()).map_or(true, |len| len > MAX_TRAILING_BYTES);
+    if too_long || trailing.iter().any(|&byte| byte != 0) {
+        return Err(PodArchiveError::Malformed);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::path::Path;
 
-    use super::{safe_relative, PodArchiveError};
+    use age::secrecy::ExposeSecret as _;
+    use stratum_signer::{ArchiveWriter, PqIdentity, PqRecipient};
+
+    use super::{extract, safe_relative, PodArchiveError, PodArchiveFacts, ZSTD_LEVEL};
+
+    /// Encrypts `tar_then` (a tar stream and whatever follows it) as one
+    /// zstd frame to a fresh identity; returns the archive file and the
+    /// identity.
+    fn archive_of(dir: &Path, tar_then: &[u8]) -> (std::fs::File, PqIdentity) {
+        let identity = age::pq::Identity::generate();
+        let recipient: PqRecipient = identity.to_public().to_string().parse().expect("recipient");
+        let identity: PqIdentity = identity
+            .to_string()
+            .expose_secret()
+            .parse()
+            .expect("identity");
+        let path = dir.join("archive");
+        let file = std::fs::File::create(&path).expect("archive file");
+        let encrypted = ArchiveWriter::new(file, &[recipient]).expect("writer");
+        let mut compressed = zstd::Encoder::new(encrypted, ZSTD_LEVEL).expect("encoder");
+        compressed.write_all(tar_then).expect("write");
+        compressed
+            .finish()
+            .expect("zstd finish")
+            .finish()
+            .expect("age finish");
+        (std::fs::File::open(&path).expect("reopen"), identity)
+    }
+
+    /// An empty tar stream: just the end-of-archive marker.
+    fn empty_tar() -> Vec<u8> {
+        tar::Builder::new(Vec::new())
+            .into_inner()
+            .expect("empty tar")
+    }
+
+    /// K10: data after the end of the tar stream, beyond the tar trailer's
+    /// zero padding, is refused rather than read to its end unchecked.
+    #[test]
+    fn trailing_data_after_the_tar_is_refused() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let none = PodArchiveFacts {
+            entries: 0,
+            bytes: 0,
+        };
+
+        let (file, identity) = archive_of(dir.path(), &empty_tar());
+        let dest = dir.path().join("plain");
+        std::fs::create_dir(&dest).expect("dest");
+        extract(file, &identity, &dest, none).expect("an empty archive extracts");
+
+        let mut zeros = empty_tar();
+        zeros.resize(zeros.len() + (1 << 20), 0);
+        let (file, identity) = archive_of(dir.path(), &zeros);
+        let dest = dir.path().join("zeros");
+        std::fs::create_dir(&dest).expect("dest");
+        let refused = extract(file, &identity, &dest, none);
+        assert!(
+            matches!(refused, Err(PodArchiveError::Malformed)),
+            "a megabyte of zeros after the tar is refused: {refused:?}"
+        );
+
+        let mut junk = empty_tar();
+        junk.extend_from_slice(b"x");
+        let (file, identity) = archive_of(dir.path(), &junk);
+        let dest = dir.path().join("junk");
+        std::fs::create_dir(&dest).expect("dest");
+        let refused = extract(file, &identity, &dest, none);
+        assert!(
+            matches!(refused, Err(PodArchiveError::Malformed)),
+            "a non-zero byte after the tar is refused: {refused:?}"
+        );
+    }
 
     #[test]
     fn only_normal_relative_paths_are_safe() {

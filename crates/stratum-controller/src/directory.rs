@@ -98,6 +98,9 @@ pub(crate) enum DrainError {
     /// The paused gate reported itself tainted.
     #[error("the gate reported itself tainted")]
     Tainted,
+    /// The gate that drained reported itself no longer drained.
+    #[error("the gate stopped reporting itself drained")]
+    NoLongerDrained,
     /// The server is shutting down.
     #[error("the server is shutting down")]
     ShuttingDown,
@@ -210,6 +213,26 @@ impl Directory {
         self.reports.borrow().clone()
     }
 
+    /// Checks, after a drain, that the latest report still comes from
+    /// `gate`, the gate that drained, applies `paused_rev` or later in this
+    /// epoch, and is drained and untainted (E2.23). A backup calls this
+    /// once its archive is built and before it publishes it.
+    pub(crate) fn still_drained(&self, gate: &str, paused_rev: u64) -> Result<(), DrainError> {
+        let Some(latest) = self.last_report() else {
+            return Err(DrainError::NoLongerDrained);
+        };
+        if latest.gate != gate {
+            return Err(DrainError::GateChanged);
+        }
+        if latest.tainted {
+            return Err(DrainError::Tainted);
+        }
+        if !latest.drained || latest.applied.is_none_or(|rev| rev < paused_rev) {
+            return Err(DrainError::NoLongerDrained);
+        }
+        Ok(())
+    }
+
     /// Waits until the paused gate reports itself drained and untainted.
     ///
     /// `paused_rev` is the revision that carries the pause and `before` the
@@ -273,7 +296,63 @@ impl Directory {
 
 #[cfg(test)]
 mod tests {
-    use super::Directory;
+    use super::{Directory, DrainError, ReportedState};
+
+    /// A drained, untainted report from `gate` having applied `applied`.
+    fn report(gate: &str, applied: Option<u64>) -> ReportedState {
+        ReportedState {
+            gate: gate.to_owned(),
+            applied,
+            drained: true,
+            tainted: false,
+        }
+    }
+
+    /// K01: after the drain, the latest report must still come from the
+    /// gate that drained, about the pause or later, drained and untainted.
+    #[test]
+    fn still_drained_checks_the_latest_report() {
+        let directory = Directory::new().expect("directory");
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        assert_eq!(
+            directory.still_drained(&a, 5),
+            Err(DrainError::NoLongerDrained),
+            "no report at all"
+        );
+        let cases = [
+            (report(&a, Some(5)), Ok(())),
+            (report(&a, Some(6)), Ok(())),
+            (
+                ReportedState {
+                    drained: false,
+                    tainted: true,
+                    ..report(&b, None)
+                },
+                Err(DrainError::GateChanged),
+            ),
+            (report(&b, Some(5)), Err(DrainError::GateChanged)),
+            (
+                ReportedState {
+                    tainted: true,
+                    ..report(&a, Some(5))
+                },
+                Err(DrainError::Tainted),
+            ),
+            (
+                ReportedState {
+                    drained: false,
+                    ..report(&a, Some(5))
+                },
+                Err(DrainError::NoLongerDrained),
+            ),
+            (report(&a, None), Err(DrainError::NoLongerDrained)),
+            (report(&a, Some(4)), Err(DrainError::NoLongerDrained)),
+        ];
+        for (latest, want) in cases {
+            directory.record_report(latest.clone());
+            assert_eq!(directory.still_drained(&a, 5), want, "{latest:?}");
+        }
+    }
 
     #[test]
     fn revision_counts_changes_and_pause_wins_over_low_space() {

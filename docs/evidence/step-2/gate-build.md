@@ -55,7 +55,7 @@ The `real_pod` target fails without `STRATUM_TEST_POD_SERVER`. I checked this: w
 ## Decisions the contract did not settle
 
 1. **Hand-rolled HTTP/1.1.** I used no HTTP library on either side. hyper normalises duplicate fields, folding and framing, which are exactly what E2.10 must refuse, and the gate never relays bytes. The result is about 870 lines in `http.rs`, with unit tests.
-2. **The body is read after decision 9 and before decision 10**, so a permit is taken only once the whole body is in memory. A member cannot hold a permit open by trickling a body, so no backup is blocked that way. A non-binding check of `pod_writes` runs before the body is read, so a paused or full gate does not take an upload only to refuse it. The binding test-and-take still happens under one lock.
+2. **The body is read after decision 9 and before decision 10**, so a permit is taken only once the whole body is in memory. A member cannot hold a permit open by trickling a body, so no backup is blocked that way. (An earlier non-binding check before the body was removed; see the follow-up below.) The binding test-and-take still happens under one lock.
 3. **Worst-case memory is 256 × `max_pod_body_bytes`.** At the 16 MiB default that is 4 GiB; at the schema's 1 GiB maximum it is 256 GiB. Nothing bounds the total. See the contract problems below.
 4. **The permit is released when the pod server's response head arrives** (or the exchange fails). The response body is then relayed without the permit. The upstream exchange runs in its own spawned task, which owns the request and the permit, so nothing the caller does can cancel it.
 5. **Taint.** A forwarded write taints on every exchange failure: connection refused, I/O error, malformed response, timeout. Reads never taint.

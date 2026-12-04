@@ -341,3 +341,146 @@ fn backup_refusals_are_unchanged_with_pods() {
     assert_eq!(stranger_backup.status, 403, "not the administrator");
     let _: Value = refused.json();
 }
+
+/// What a test's backup hook sends on `gate.sock` once every file is
+/// staged: a gate report, as owned values.
+#[derive(Debug, Clone)]
+struct LateReport {
+    gate: String,
+    applied: Option<(String, u64)>,
+    drained: bool,
+    tainted: bool,
+}
+
+/// Builds the late report from the drained gate, the epoch and the paused
+/// revision.
+type LateReportFor = fn(&str, &str, u64) -> LateReport;
+
+/// K01: the gate is checked again after the pod archive is built and
+/// before the backup is published. Gate A drains; then, while the backup
+/// is being written, A restarts tainted, or reports itself tainted, or no
+/// longer drained. Each is 503 `gate_unavailable`, leaves no backup or
+/// staging directory, records nothing and resumes writes.
+#[test]
+fn k01_gate_change_after_the_drain_fails_the_backup() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let late: std::sync::Arc<std::sync::Mutex<Option<LateReport>>> = std::sync::Arc::default();
+    let socket = volume.gate_sock();
+    let hook_late = std::sync::Arc::clone(&late);
+    let node = Start::new(&volume, &pod)
+        .tune(move |options| {
+            options
+                .with_drain_timeout(Duration::from_secs(10))
+                .with_backup_hook(move |stage| {
+                    if stage != stratum_controller::BackupStage::Rename {
+                        return;
+                    }
+                    let report = hook_late.lock().expect("late report").clone();
+                    if let Some(report) = report {
+                        let sent = poll(
+                            &socket,
+                            &Poll {
+                                gate: &report.gate,
+                                applied: report.applied.as_ref().map(|(e, r)| (e.as_str(), *r)),
+                                drained: report.drained,
+                                tainted: report.tainted,
+                                wait: 0,
+                            },
+                        );
+                        assert_eq!(sent.status, 200, "late report: {}", sent.text());
+                    }
+                })
+        })
+        .run();
+    let (_identity, recipient) = pq_identity();
+    bind(
+        &node,
+        &volume,
+        &[json!({"path": "backup.age_recipients", "value": [recipient]})],
+    );
+    provisioned(&node, &tenant_a());
+
+    let gate_a = crate::common::gate_id(0xa1);
+    let cases: [(&str, LateReportFor); 3] = [
+        ("restarted tainted", |_, _, _| LateReport {
+            gate: crate::common::gate_id(0xb2),
+            applied: None,
+            drained: false,
+            tainted: true,
+        }),
+        ("same gate tainted", |gate, epoch, rev| LateReport {
+            gate: gate.to_owned(),
+            applied: Some((epoch.to_owned(), rev)),
+            drained: true,
+            tainted: true,
+        }),
+        ("same gate no longer drained", |gate, epoch, rev| {
+            LateReport {
+                gate: gate.to_owned(),
+                applied: Some((epoch.to_owned(), rev)),
+                drained: false,
+                tainted: false,
+            }
+        }),
+    ];
+    for (name, late_report) in cases {
+        let first = poll(
+            &node.gate,
+            &Poll {
+                gate: &gate_a,
+                applied: None,
+                drained: false,
+                tainted: false,
+                wait: 0,
+            },
+        )
+        .json();
+        let epoch = first["epoch"].as_str().expect("epoch").to_owned();
+        let rev = first["rev"].as_u64().expect("rev");
+        let audit = node.audit_len();
+
+        let body = backup_body(&node);
+        let req = node.admin_post_req(&admin(), "/api/v1/backup", &body);
+        let addr = node.addr;
+        let backup =
+            std::thread::spawn(move || crate::common::send_tcp(addr, &req.host(&addr.to_string())));
+        let paused = poll(
+            &node.gate,
+            &Poll {
+                gate: &gate_a,
+                applied: Some((&epoch, rev)),
+                drained: false,
+                tainted: false,
+                wait: 30,
+            },
+        )
+        .json();
+        assert_eq!(paused["pod_writes"], "paused", "{name}: paused");
+        let paused_rev = paused["rev"].as_u64().expect("rev");
+        *late.lock().expect("late report") = Some(late_report(&gate_a, &epoch, paused_rev));
+        let drained = poll(
+            &node.gate,
+            &Poll {
+                gate: &gate_a,
+                applied: Some((&epoch, paused_rev)),
+                drained: true,
+                tainted: false,
+                wait: 0,
+            },
+        );
+        assert_eq!(drained.status, 200, "{name}: {}", drained.text());
+
+        let refused = backup.join().expect("backup");
+        assert_eq!(refused.status, 503, "{name}: {}", refused.text());
+        assert_eq!(refused.code(), "gate_unavailable", "{name}");
+        assert!(
+            listing(&volume.backups).is_empty(),
+            "{name}: nothing written: {:?}",
+            listing(&volume.backups)
+        );
+        assert_eq!(node.audit_len(), audit, "{name}: nothing recorded");
+        assert_eq!(pod_writes(&node), "open", "{name}: writes resumed");
+        *late.lock().expect("late report") = None;
+    }
+}

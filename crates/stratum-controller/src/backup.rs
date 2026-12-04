@@ -156,6 +156,10 @@ pub enum BackupError {
     /// A failure injected by a test at the named stage.
     #[error("injected failure at {0:?}")]
     Injected(BackupStage),
+    /// After the pod archive was built, the gate that drained was no longer
+    /// the gate reporting, or no longer drained, or tainted (E2.23).
+    #[error("the gate did not stay quiet during the backup: {0}")]
+    GateUnavailable(String),
 }
 
 /// A finished backup directory.
@@ -217,6 +221,12 @@ pub(crate) struct Sources<'a> {
     pub(crate) signer: &'a NodeSigner,
     /// The pod data directory, for a node with pods.
     pub(crate) pod_data_dir: Option<&'a Path>,
+    /// For a node with pods: confirms, once every file is staged and
+    /// before the rename publishes the backup, that the gate which drained
+    /// is still drained and untainted; the error is the reason it is not.
+    pub(crate) still_quiet: Option<&'a dyn Fn() -> Result<(), String>>,
+    /// A test's callback for each stage reached.
+    pub(crate) hook: Option<&'a (dyn Fn(BackupStage) + Send + Sync)>,
 }
 
 /// Builds `<backup_dir>/backup-<now>-<8 hex>/` from `sources`.
@@ -234,6 +244,12 @@ pub(crate) fn create(
     injected: Option<BackupStage>,
 ) -> Result<CreatedBackup, BackupError> {
     let signer = sources.signer;
+    let at = |stage: BackupStage| {
+        if let Some(hook) = sources.hook {
+            hook(stage);
+        }
+        fault(injected, stage)
+    };
     fsutil::create_dir_all(backup_dir).map_err(io_step("directory creation"))?;
     let name = format!(
         "{BACKUP_DIR_PREFIX}{}-{}",
@@ -244,7 +260,7 @@ pub(crate) fn create(
     fsutil::create_dir(&staging).map_err(io_step("staging"))?;
     let mut guard = DirGuard::new(staging.clone());
 
-    fault(injected, BackupStage::Snapshot)?;
+    at(BackupStage::Snapshot)?;
     let db_path = staging.join(BACKUP_DATABASE);
     (sources.snapshot)(&db_path).map_err(BackupError::Snapshot)?;
     let facts = read_snapshot(&db_path)?;
@@ -254,11 +270,11 @@ pub(crate) fn create(
         ));
     }
 
-    fault(injected, BackupStage::Config)?;
+    at(BackupStage::Config)?;
     fsutil::write_new(&staging.join(BACKUP_CONFIG), facts.text.as_bytes())
         .map_err(io_step("configuration export"))?;
 
-    fault(injected, BackupStage::Key)?;
+    at(BackupStage::Key)?;
     let ciphertext = signer
         .export_encrypted(recipients)
         .map_err(BackupError::Export)?;
@@ -267,7 +283,7 @@ pub(crate) fn create(
     let mut names = vec![BACKUP_DATABASE, BACKUP_CONFIG, BACKUP_KEY];
     let pod_archive = match sources.pod_data_dir {
         Some(pod_data_dir) => {
-            fault(injected, BackupStage::PodArchive)?;
+            at(BackupStage::PodArchive)?;
             let file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -282,7 +298,7 @@ pub(crate) fn create(
         None => None,
     };
 
-    fault(injected, BackupStage::Manifest)?;
+    at(BackupStage::Manifest)?;
     let mut files = Vec::with_capacity(names.len());
     for file in names {
         let (sha256, size) = fsutil::hash_file(&staging.join(file)).map_err(io_step("hashing"))?;
@@ -315,7 +331,10 @@ pub(crate) fn create(
         .map_err(io_step("manifest write"))?;
     fsutil::sync_dir(&staging).map_err(io_step("staging sync"))?;
 
-    fault(injected, BackupStage::Rename)?;
+    at(BackupStage::Rename)?;
+    if let Some(still_quiet) = sources.still_quiet {
+        still_quiet().map_err(BackupError::GateUnavailable)?;
+    }
     let path = backup_dir.join(&name);
     std::fs::rename(&staging, &path).map_err(io_step("rename"))?;
     guard.disarm();

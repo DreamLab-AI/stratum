@@ -679,3 +679,112 @@ fn repair_transitions() {
         "unknown"
     );
 }
+
+/// K08: an operation ID binds its target. The same operation ID with the
+/// same body against another invitation or member is a conflict, never
+/// the first target's stored success; a re-signed retry against the same
+/// target still replays.
+#[test]
+fn k08_operation_id_reused_on_another_target_is_a_conflict() {
+    let (_fx, mut store) = with_invitation();
+    issue(&mut store, 70, invitation_id(2), tenant(21), 3600);
+    let body = Sha256Digest::of(br#"{"node":"n","operation_id":"r1"}"#);
+    let admin_op = |event: u8, name: &str| {
+        Mutation::new(EventId::from_bytes([event; 32]), admin(), at(40))
+            .with_operation_id(op(name))
+            .with_request_sha256(body)
+    };
+
+    store
+        .revoke_invitation(&admin_op(71, "r1"), invitation_id(1), |_| ok_response())
+        .expect("revoke I1");
+    let rows = replay_rows(&store);
+    let audit = audit_len(&store);
+    assert!(
+        matches!(
+            store.revoke_invitation(&admin_op(72, "r1"), invitation_id(2), |_| ok_response()),
+            Err(InvitationError::OperationConflict(_))
+        ),
+        "r1 against I2 is a conflict"
+    );
+    assert_eq!(
+        store
+            .invitation(invitation_id(2))
+            .expect("read")
+            .expect("present")
+            .state(at(40)),
+        InvitationState::Issued,
+        "I2 is still redeemable"
+    );
+    assert_eq!(replay_rows(&store), rows, "nothing stored");
+    assert_eq!(audit_len(&store), audit, "nothing audited");
+    let retry = store
+        .revoke_invitation(&admin_op(73, "r1"), invitation_id(1), |_| {
+            unreachable!("a retry does not execute")
+        })
+        .expect("retry");
+    assert!(retry.is_replayed(), "a re-signed retry against I1 replays");
+
+    // Two reserved members: cancelling B with A's operation ID is a conflict.
+    issue(&mut store, 74, invitation_id(3), tenant(22), 3600);
+    redeem(
+        &mut store,
+        75,
+        tenant(21),
+        &admission(invitation_id(2), tenant(21), 8),
+    )
+    .expect("A");
+    redeem(
+        &mut store,
+        76,
+        tenant(22),
+        &admission(invitation_id(3), tenant(22), 8),
+    )
+    .expect("B");
+    store
+        .cancel_member(&admin_op(77, "c1"), tenant(21), |_| ok_response())
+        .expect("cancel A");
+    assert!(
+        matches!(
+            store.cancel_member(&admin_op(78, "c1"), tenant(22), |_| ok_response()),
+            Err(MemberError::OperationConflict(_))
+        ),
+        "c1 against B is a conflict"
+    );
+    assert_eq!(
+        store.member(tenant(22)).expect("read").expect("B").state(),
+        MemberState::Reserved,
+        "B is still reserved"
+    );
+    let retry = store
+        .cancel_member(&admin_op(79, "c1"), tenant(21), |_| {
+            unreachable!("a retry does not execute")
+        })
+        .expect("retry");
+    assert!(retry.is_replayed(), "a re-signed retry against A replays");
+
+    // Repair binds its member the same way.
+    issue(&mut store, 80, invitation_id(4), tenant(23), 3600);
+    redeem(
+        &mut store,
+        81,
+        tenant(23),
+        &admission(invitation_id(4), tenant(23), 8),
+    )
+    .expect("C");
+    store
+        .repair_member(&admin_op(82, "p1"), tenant(22), |_| ok_response())
+        .expect("repair B");
+    assert!(
+        matches!(
+            store.repair_member(&admin_op(83, "p1"), tenant(23), |_| ok_response()),
+            Err(MemberError::OperationConflict(_))
+        ),
+        "p1 against C is a conflict"
+    );
+    assert_eq!(
+        store.member(tenant(23)).expect("read").expect("C").state(),
+        MemberState::Reserved,
+        "C is untouched"
+    );
+}

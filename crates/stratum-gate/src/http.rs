@@ -443,9 +443,74 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         Ok(Some(data))
     }
 
-    /// Writes every byte of `data`.
-    pub(crate) async fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        self.stream.write_all(data).await
+    /// Reads exactly `n` body bytes into one allocation of `n` bytes; each
+    /// read must make progress within `stall`.
+    ///
+    /// Used for a pod request body, whose length the body budget has
+    /// reserved. Unlike [`read_body`](Self::read_body), the buffer is
+    /// allocated once and each read asks only for what is still missing, so
+    /// the body never sits in a buffer that grew by doubling (which could
+    /// hold up to twice the length, and briefly two copies while it grew),
+    /// and bytes the caller sent after the body stay unread on the socket.
+    pub(crate) async fn read_body_exact(
+        &mut self,
+        n: usize,
+        stall: Duration,
+    ) -> io::Result<Vec<u8>> {
+        if self.buf.len() >= n {
+            let rest = self.buf.split_off(n);
+            return Ok(std::mem::replace(&mut self.buf, rest));
+        }
+        let mut body = Vec::new();
+        body.try_reserve_exact(n)
+            .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "body allocation"))?;
+        body.append(&mut self.buf);
+        while body.len() < n {
+            let start = body.len();
+            body.resize(start + (n - start).min(READ_CHUNK), 0);
+            let read = tokio::time::timeout(stall, self.stream.read(&mut body[start..])).await;
+            let got = match read {
+                Ok(Ok(got)) => got,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "read stalled")),
+            };
+            body.truncate(start + got);
+            if got == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "body cut short",
+                ));
+            }
+        }
+        Ok(body)
+    }
+
+    /// Writes every byte of `data`; each write must make progress within
+    /// `stall`, or the write fails with [`io::ErrorKind::TimedOut`].
+    ///
+    /// This is the only way the gate writes to a connection, so a peer that
+    /// stops reading (a caller, or an upstream) cannot hold a task, and the
+    /// connection slot it owns, for longer than `stall` per write.
+    pub(crate) async fn write_all_within(
+        &mut self,
+        data: &[u8],
+        stall: Duration,
+    ) -> io::Result<()> {
+        let mut rest = data;
+        while !rest.is_empty() {
+            match tokio::time::timeout(stall, self.stream.write(rest)).await {
+                Ok(Ok(0)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "peer accepts no more bytes",
+                    ))
+                }
+                Ok(Ok(n)) => rest = &rest[n..],
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "write stalled")),
+            }
+        }
+        Ok(())
     }
 
     /// Flushes and shuts down the write side, then reads and discards what
@@ -660,6 +725,68 @@ pub(crate) fn reason(status: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// K06: a write to a peer that never reads ends within the stall
+    /// deadline instead of waiting for ever.
+    #[tokio::test]
+    async fn write_to_a_peer_that_never_reads_times_out() {
+        let (ours, _theirs) = tokio::io::duplex(64);
+        let mut conn = Conn::new(ours);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.write_all_within(&[0u8; 4096], Duration::from_millis(200)),
+        )
+        .await;
+        let err = result
+            .expect("the write ended by itself")
+            .expect_err("nothing was read");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "kind");
+    }
+
+    /// The write deadline is a stall deadline: a peer that keeps reading,
+    /// however slowly, is not cut off while it makes progress.
+    #[tokio::test]
+    async fn write_to_a_slow_reader_that_keeps_reading_completes() {
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let mut conn = Conn::new(ours);
+        let reader = tokio::spawn(async move {
+            let mut got = 0usize;
+            let mut chunk = [0u8; 64];
+            while got < 1024 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                got += theirs.read(&mut chunk).await.expect("read");
+            }
+            got
+        });
+        conn.write_all_within(&[1u8; 1024], Duration::from_millis(200))
+            .await
+            .expect("each write made progress");
+        assert_eq!(reader.await.expect("reader"), 1024, "all read");
+    }
+
+    /// A pod body is read into one allocation of exactly its length, and
+    /// bytes after it are left for the next read.
+    #[tokio::test]
+    async fn exact_body_read_allocates_once_and_stops_at_the_length() {
+        let (ours, mut theirs) = tokio::io::duplex(1 << 20);
+        let mut conn = Conn::new(ours);
+        let n = 300 * 1024;
+        let mut sent = vec![7u8; n];
+        sent.extend_from_slice(b"NEXT");
+        theirs.write_all(&sent).await.expect("write");
+        let body = conn
+            .read_body_exact(n, Duration::from_secs(1))
+            .await
+            .expect("body");
+        assert_eq!(body.len(), n, "length");
+        assert_eq!(body.capacity(), n, "one allocation of the length");
+        assert!(body.iter().all(|&b| b == 7), "content");
+        let next = conn
+            .read_some(16, Duration::from_secs(1))
+            .await
+            .expect("next");
+        assert_eq!(next, b"NEXT", "the rest is left");
+    }
 
     fn parse(text: &str) -> Result<RequestHead, GrammarError> {
         let head = text.strip_suffix("\r\n\r\n").expect("test heads end blank");

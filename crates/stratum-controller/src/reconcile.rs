@@ -2,8 +2,9 @@
 //! E2.7) and the free-space monitor (E2.20).
 //!
 //! The reconciler runs at start and whenever a redemption wakes it. For
-//! every `reserved` member it takes the writer lock, calls the pod admin
-//! route once, checks the returned pod URL, and records the result: success
+//! every `reserved` member it takes the writer lock, reads the member again
+//! and skips it if it is no longer `reserved` (a cancel may have held the
+//! lock meanwhile), calls the pod admin route once, checks the returned pod URL, and records the result: success
 //! moves the member to `provisioned` (one audit record, however often the
 //! call is repeated), failure records the last error. While any member is
 //! left `reserved` it tries again after a delay that starts at
@@ -123,6 +124,16 @@ async fn pass(app: &App) -> Pass {
             return Pass::Stop;
         }
         let _writer = pods.writer.lock().await;
+        // The list was read before the lock: a cancel (or a repair) that
+        // held the lock meanwhile may have moved the member on.
+        match still_reserved(app, member.did).await {
+            Some(true) => {}
+            Some(false) => continue,
+            None => {
+                outcome = Pass::Retry;
+                continue;
+            }
+        }
         match provision_one(app, &origin, member).await {
             Pass::Settled => {}
             Pass::Retry => outcome = Pass::Retry,
@@ -130,6 +141,21 @@ async fn pass(app: &App) -> Pass {
         }
     }
     outcome
+}
+
+/// Whether `did` is still `reserved`, read under the writer lock the caller
+/// holds; `None` when it could not be read, so the pass is retried.
+async fn still_reserved(app: &App, did: DidNostr) -> Option<bool> {
+    let reader = app.clone();
+    let state = tokio::task::spawn_blocking(move || reader.core().store.member(did)).await;
+    match state {
+        Ok(Ok(member)) => Some(member.is_some_and(|m| m.state() == MemberState::Reserved)),
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "reconciler could not re-read a member");
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 /// Provisions one member under the writer lock the caller holds.

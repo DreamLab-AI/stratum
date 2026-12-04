@@ -217,16 +217,30 @@ async fn directory(State(app): State<App>, RawQuery(raw): RawQuery) -> Response 
     response
 }
 
+/// `HEAD` on the directory route: 405 with `Allow: GET`. Without this
+/// route axum would answer `HEAD` with the `GET` handler, which records a
+/// gate report.
+async fn head_refused() -> Response {
+    let mut response = ApiError::method_not_allowed().into_response();
+    response.headers_mut().insert(
+        axum::http::header::ALLOW,
+        axum::http::HeaderValue::from_static("GET"),
+    );
+    secure(&mut response);
+    response
+}
+
 async fn not_found() -> Response {
     let mut response = ApiError::not_found().into_response();
     secure(&mut response);
     response
 }
 
-/// The gate socket's router: one route, everything else 404.
+/// The gate socket's router: one route answering `GET` only; `HEAD` on it
+/// is 405 and everything else 404.
 pub(crate) fn router(app: App) -> Router {
     Router::new()
-        .route("/internal/v1/directory", get(directory))
+        .route("/internal/v1/directory", get(directory).head(head_refused))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn(head_deadline))

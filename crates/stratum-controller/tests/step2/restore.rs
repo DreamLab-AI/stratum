@@ -186,6 +186,44 @@ fn e2_24_restore_with_pods_and_verify() {
     let _ = &fx.node_state;
 }
 
+/// K04: `verify-restore` of a backup with pods, given no pod data
+/// directory, refuses instead of reporting the restore verified without
+/// looking at the pods (here they have been deleted).
+#[test]
+fn k04_verify_restore_without_the_pod_data_dir_is_refused() {
+    let fx = fixture();
+    let (state, pods) = destinations(&fx, "nopods");
+    restore(&fx, &fx.backup, &state, Some(&pods)).expect("restore");
+    std::fs::remove_dir_all(pods.join("pods")).expect("delete the pods");
+    let refused = verify_restore_with_pods(
+        &state,
+        &fx.node_did,
+        &fx.backup,
+        None,
+        UnixTime::from_secs(T0 + 200),
+    );
+    assert!(
+        matches!(refused, Err(VerifyRestoreError::PodDataDirRequired)),
+        "refused without --pod-data-dir: {refused:?}"
+    );
+    let message = refused.err().map(|err| err.to_string()).unwrap_or_default();
+    assert!(
+        message.contains("--pod-data-dir"),
+        "the message names the flag: {message}"
+    );
+    let missing = verify_restore_with_pods(
+        &state,
+        &fx.node_did,
+        &fx.backup,
+        Some(&pods),
+        UnixTime::from_secs(T0 + 200),
+    );
+    assert!(
+        matches!(missing, Err(VerifyRestoreError::PodMissing { .. })),
+        "with the flag the missing pods are found: {missing:?}"
+    );
+}
+
 /// E2.24: the pod destination must be empty; a backup with pods needs one.
 #[test]
 fn e2_24_destination_rules() {
