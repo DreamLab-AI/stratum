@@ -1,6 +1,6 @@
-# Running Stratum in containers (Step 3a)
+# Running Stratum in containers (Step 3b-1)
 
-One Compose project with three long-running services and two one-off services, `restore` and `purge`. Only the host it runs on can reach it. There is no TLS and no remote access in this step.
+One Compose project with four long-running services (`node`, `signer`, `gate`, `pod`) and four profile-gated one-off services (`restore`, `purge`, `signer-recipients`, `keymove`). Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
 All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.3 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
@@ -8,11 +8,14 @@ All commands run from the repository root. `stratum` is the client: install it w
 
 | Service | Image | Holds | Reachable at |
 |---|---|---|---|
-| `node` | `stratum-node` (`stratumd`, `stratum`) | The state volume (store, node key, bootstrap token, backups). The control directory, where it creates the pod admin key. Read-only access to the pod data, for backups and free space. | `127.0.0.1:7460` on the host: the administrator API and setup page. Two Unix sockets in the run volume, for the gate. |
-| `gate` | `stratum-gate` | Nothing durable: no key, no database, no state. It mounts only the run volume, to reach the node's sockets. | `127.0.0.1:7461` on the host: the only listener a tenant uses. |
-| `pod` | `stratum-pod` (`stratum-pod-launch`, `solid-pod-rs-server` 0.5.0-alpha.26) | The pod data volume. Read-only access to the control directory. | Port 3000 on the two internal networks only. Nothing is published, and the network has no route out. |
-| `restore` | `stratum-node` | Runs `stratumd restore` once, with no network. It is behind the `restore` profile, so `up` never starts it. | — |
-| `purge` | `stratum-node` | Runs `stratumd purge` once, with no network, to delete one removed member's pod data. It is behind the `purge` profile, so `up` never starts it. | — |
+| `node` | `stratum-node` (`stratumd`, `stratum-signer`, `stratum`) | The state volume (store, bootstrap token, backups — no private keys). The control directory (pod admin key). Read-only access to `signer-admin` and `pods`. | `127.0.0.1:7460` on the host: the administrator API and setup page. Two Unix sockets in `run`, for the gate. |
+| `signer` | `stratum-node` (`stratum-signer`) | The `keys` volume (version 2 keystore: node key, application keys, export recipients). Creates `signer-admin.sock` and `signer-app.sock`. | No network (`network_mode: none`); Unix sockets only. |
+| `gate` | `stratum-gate` | Nothing durable: no key, no database, no state. Mounts only `run` read-only. | `127.0.0.1:7461` on the host (members) and port 7462 on internal `proxy-gate` (applications; not published). |
+| `pod` | `stratum-pod` (`stratum-pod-launch`, `solid-pod-rs-server` 0.5.0-alpha.26) | The pod data volume. Read-only access to the control directory. | Port 3000 on `gate-pod` and `node-pod` only. Nothing is published, and neither network has a route out. |
+| `restore` | `stratum-node` | Runs `stratumd restore` once, with no network, installing `state`, `keys` and `pods`. Behind the `restore` profile. | — |
+| `purge` | `stratum-node` | Runs `stratumd purge` once, with no network, to delete one removed member's pod data. Behind the `purge` profile. | — |
+| `signer-recipients` | `stratum-node` | Runs `stratum-signer recipients` once, with no network, mounting only `keys`. Behind the `signer-recipients` profile. | — |
+| `keymove` | `stratum-node` | Runs `stratum-signer keymove` once, with no network, migrating a Step 3a v1 `node-key` from `state` to `keys`. Behind the `keymove` profile. | — |
 
 The pod container's entrypoint, `stratum-pod-launch`, waits until the node has written the canonical origin and the pod admin key into the control directory. It then replaces itself with the pod server, under eight fixed environment variables and no arguments. The pod service therefore has no `environment:`, and anything put there would be discarded.
 
@@ -20,12 +23,15 @@ Every service runs as UID and GID 65532, with a read-only root filesystem, every
 
 ### Volumes
 
-| Volume | Mount point | `node` | `gate` | `pod` | `restore` | `purge` |
-|---|---|---|---|---|---|---|
-| `state` | `/var/lib/stratum` (state directory `/var/lib/stratum/state`, backups and archives `/var/lib/stratum/backups`) | read-write | — | — | read-write | read-write |
-| `run` | `/var/lib/stratum-run` (`tenant.sock`, `gate.sock`) | read-write | read-only | — | — | — |
-| `control` | `/var/lib/stratum-control` (`canonical-origin`, `admin-key`) | read-write | — | read-only | — | — |
-| `pods` | `/var/lib/stratum-pods` (the pod server's data root) | read-only | — | read-write | read-write | read-write |
+| Volume | Mount point | `node` | `signer` | `gate` | `pod` | `restore` | `purge` | `signer-recipients` | `keymove` |
+|---|---|---|---|---|---|---|---|---|---|
+| `state` | `/var/lib/stratum` (state directory `/var/lib/stratum/state`, backups and archives `/var/lib/stratum/backups`) | read-write | — | — | — | read-write | read-write | — | read-write |
+| `keys` | `/keys` (version 2 keystore, export `recipients`) | — | read-write | — | — | read-write | — | read-write | read-write |
+| `signer-admin` | `/run/signer-admin` (`signer-admin.sock`) | read-only | read-write | — | — | — | — | — | — |
+| `signer-app` | `/run/signer-app` (`signer-app.sock`) | — | read-write | — | — | — | — | — | — |
+| `run` | `/var/lib/stratum-run` (`tenant.sock`, `gate.sock`) | read-write | — | read-only | — | — | — | — | — |
+| `control` | `/var/lib/stratum-control` (`canonical-origin`, `admin-key`) | read-write | — | — | read-only | — | — | — | — |
+| `pods` | `/var/lib/stratum-pods` (the pod server's data root) | read-only | — | — | read-write | read-write | read-write | — | — |
 
 `serve`, `restore` and `purge` take one exclusive lock, a file beside the state directory in the root of the `state` volume (`/var/lib/stratum/.state.lock`). None of the three starts while another holds it, which is why each mounts the volume at `/var/lib/stratum` and not the state directory itself. The lock is created by UID 65532, so a `state` volume made some other way (a bind mount, say) must have its root owned by 65532.
 
@@ -43,16 +49,17 @@ There is no `depends_on`. The gate retries the node's socket, the launcher waits
 
 ## Networks
 
-Four networks, each joining exactly the two ends that need it:
+Five networks, each joining only the ends that need it:
 
 | Network | Joins | Carries |
 |---|---|---|
-| `gate-pod` (internal) | gate, pod | Tenant requests the gate has admitted |
+| `gate-pod` (internal) | gate, pod | Requests the gate has admitted |
 | `node-pod` (internal) | node, pod | Provisioning and health checks |
-| `gate-edge` | gate | The gate's port on the host's loopback address |
+| `proxy-gate` (internal) | gate (and proxy in Step 3b-2) | Application-key pod requests on the gate's second listener (port 7462) |
+| `gate-edge` | gate | The gate's member port on the host's loopback address |
 | `node-edge` | node | The administrator port on the host's loopback address |
 
-The gate and the node share no network: they talk only over the Unix sockets in the `run` volume, which the gate mounts read-only, so a compromised gate cannot reach the administrator API or remove the sockets. The pod server has no published port and no route out of the host. Address masquerading is off on the two edge networks, so the gate and the node cannot open connections to the outside either.
+`signer`, `restore`, `purge`, `signer-recipients` and `keymove` have `network_mode: none`. The gate and the node share no network: they talk only over the Unix sockets in the `run` volume, which the gate mounts read-only, so a compromised gate cannot reach the administrator API or remove the sockets. The pod server has no published port and no route out of the host. Address masquerading is off on the two edge networks, so the gate and the node cannot open connections to the outside either.
 
 ## Start
 
@@ -174,16 +181,19 @@ A key whose data has been purged can be invited again, and joins with an empty p
 
 ## Back up
 
-Backups encrypt to post-quantum `age` recipients, so configure one first. `age` 1.3 or later creates them:
+Backups encrypt pod archives to `backup.age_recipients` and the v2 keystore inside `stratum-signer` to the signer's own post-quantum `age` recipients (`age` 1.3 or later). Configure both before running `backup`:
 
 ```sh
 age-keygen -pq -o age-identity.txt
+RECIPIENT=$(age-keygen -y age-identity.txt)
+docker compose -f deploy/compose.yml --profile signer-recipients run --rm signer-recipients \
+  recipients --keys /keys set "$RECIPIENT"
 stratum --key-file ./operator.nsec config apply \
-  --set "backup.age_recipients=$(age-keygen -y age-identity.txt)"
+  --set "backup.age_recipients=$RECIPIENT"
 stratum --key-file ./operator.nsec backup
 ```
 
-Run the backup with all three services up. The node pauses pod writes at the gate, waits for it to drain, and archives the pod data with the store. Without a gate the backup fails with `gate_unavailable` and writes nothing.
+Run the backup with all four services up. The node verifies signer-vs-store application-key consistency, pauses pod writes at the gate, waits for it to drain, exports the encrypted keystore from `stratum-signer`, and archives the pod data with the store. Without a gate the backup fails with `gate_unavailable` and writes nothing.
 
 Backups are written inside the state volume. Copy each one off it, and keep `age-identity.txt` somewhere other than this host:
 
@@ -194,7 +204,7 @@ docker compose -f deploy/compose.yml cp node:/var/lib/stratum/backups/<backup di
 
 ## Restore
 
-Restore is offline. The `restore` service runs `stratumd restore` once with no network, writing into the `state` and `pods` volumes. Both must be fresh (empty), and the node, the gate and the pod server must be stopped. The service reads its input from a host directory with this layout:
+Restore is offline. The `restore` service runs `stratumd restore` once with no network, writing into the `state`, `keys` and `pods` volumes. All three must be fresh (empty), and `node`, `signer`, `gate` and `pod` must be stopped. The service reads its input from a host directory with this layout:
 
 ```
 restore-input/
@@ -202,13 +212,13 @@ restore-input/
   identity     the age identity (AGE-SECRET-KEY-PQ-1…), mode 0600
 ```
 
-Both must be readable by UID 65532. The identity must have no group or other permission bits.
+Both must be readable by UID 65532. The identity must have no group or other permission bits. (If the signer used a different export recipient from `backup.age_recipients`, pass `--signer-identity-file /restore/signer-identity` as well.)
 
 ```sh
-# 1. Stop everything and remove the two volumes being replaced. Copy every
+# 1. Stop everything and remove the three volumes being replaced. Copy every
 #    backup off the state volume first: removing it removes them.
 docker compose -f deploy/compose.yml down
-docker volume rm stratum_state stratum_pods
+docker volume rm stratum_state stratum_keys stratum_pods
 
 # 2. Prepare the input.
 mkdir -m 0700 restore-input
@@ -219,12 +229,17 @@ sudo chown -R 65532:65532 restore-input
 #    65532; hand the directory over from inside a container instead:
 #      docker run --rm -v "$PWD/restore-input":/x alpine:3 chown -R 65532:65532 /x
 
-# 3. Restore, then verify.
+# 3. Restore offline, then start the signer alone so verify-restore can
+#    challenge the node key and every restored application key.
 export STRATUM_RESTORE_INPUT="$PWD/restore-input"
 STRATUM_RESTORE_NODE_DID=did:nostr:<node> \
   docker compose -f deploy/compose.yml --profile restore run --rm -T restore
-docker compose -f deploy/compose.yml --profile restore run --rm -T restore \
-  verify-restore --state-dir /var/lib/stratum/state --backup /restore/backup \
+docker compose -f deploy/compose.yml up -d signer
+docker compose -f deploy/compose.yml run --rm -T \
+  -v "$STRATUM_RESTORE_INPUT:/restore:ro" node \
+  verify-restore --state-dir /var/lib/stratum/state \
+  --signer-admin-socket /run/signer-admin/signer-admin.sock \
+  --backup /restore/backup \
   --pod-data-dir /var/lib/stratum-pods --expect-node-did did:nostr:<node>
 
 # 4. Start the node and the pod server, but not yet the gate.
@@ -236,6 +251,8 @@ docker compose -f deploy/compose.yml up -d gate
 sudo rm -rf restore-input
 #    (rootless: docker run --rm -v "$PWD":/w alpine:3 rm -rf /w/restore-input)
 ```
+
+Every restored application key is installed disabled with reason `restore` and is omitted from the gate's `app_keys` until resumed. `verify-restore` challenges the node key and every application key and prints each installation with its owner, state and disable reasons.
 
 A restore brings back the membership exactly as the backup held it. `restore` and `verify-restore` print it, one `member <did> <state> generation <n>` line per member. A member suspended, removed or purged after the backup was taken is back as they were then. Before the gate starts, while nobody can reach a pod, compare that list with the suspensions and removals made since the backup, and re-apply each one:
 
@@ -255,6 +272,33 @@ The `run`, `control` and `pods` volumes do not need to be restored:
 - `pods` is restored from the backup's pod archive. A Step 1 backup has no pod archive and restores with the same command, leaving the pod data empty.
 
 To restore into a separate project instead (for example, to test a backup without touching the running one), add `-p <name>` to every command and skip step 1.
+
+## Upgrading a Step 3a deployment
+
+1. Take a backup and copy it off the volume.
+2. Upgrade the gate first (it accepts both Step 3a and Step 3b-1 directories):
+
+   ```sh
+   docker compose -f deploy/compose.yml up -d --build gate
+   ```
+
+3. Stop the node, move the version 1 keystore from `state` into `keys` with `keymove`, and set the signer's export recipients:
+
+   ```sh
+   docker compose -f deploy/compose.yml stop node
+   docker compose -f deploy/compose.yml --profile keymove run --rm -T keymove
+   docker compose -f deploy/compose.yml --profile signer-recipients run --rm -T signer-recipients \
+     recipients --keys /keys set "<age1pq1...>"
+   ```
+
+   Running `keymove` again changes nothing. `stratumd` refuses to start while `node-key` or any `.node-key.tmp-*` file remains in `state`.
+4. Start the signer and the upgraded node (which migrates SQLite in place to schema version 4):
+
+   ```sh
+   docker compose -f deploy/compose.yml up -d --build signer node pod
+   ```
+
+There is no downgrade: a Step 3a `stratumd` refuses schema version 4 and leaves it unchanged.
 
 ## Upgrading a Step 2 deployment
 

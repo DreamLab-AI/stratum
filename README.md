@@ -23,7 +23,7 @@
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** The current release is `0.1.0-alpha.2` and runs on loopback only. It carries the first two build steps, the node and then members and pods, both run end to end on their target host. Everything after that is design. Sections below that describe what Stratum *does* beyond that step describe what the design commits to building, and interfaces may change.
+> **Stratum is a pre-release.** The current release on crates.io is `0.1.0-alpha.2` (Steps 1–2, running on loopback only). On `main`, **Step 3a** (suspension, archive, removal, purge, quotas, public profiles) and **Step 3b-1** (isolated `stratum-signer` daemon, keystore v2, application-key gate confinement, `proxy-gate` listener, signed-pod rate limits, schema v4) are built and passing end to end against the real binaries. Everything beyond that is design: sections below describing later steps reflect what the design commits to building, and interfaces may change.
 
 ## What works today
 
@@ -31,28 +31,53 @@ The first build step: a node you can start, claim, configure, back up and restor
 
 | | |
 |---|---|
-| **`stratumd`** | The node daemon. Creates the node's identity on first start, serves a setup page and a small HTTP API on loopback, and keeps its state in SQLite with a tamper-evident audit log. |
-| **`stratum`** | The operator's command-line client. Generates the administrator key, claims a fresh node with a one-time bootstrap token, previews and applies configuration changes, and takes backups. |
-| **Signed requests** | Every administrative request is signed by the administrator's key and checked by the node. There are no passwords and no sessions. |
+| **`stratumd`** | The node daemon. Serves a setup page and a small HTTP API on loopback, keeps its state in SQLite with a tamper-evident audit log, and holds no private key material (all signing goes over `signer-admin.sock`). |
+| **`stratum`** | The operator's and member's command-line client. Generates keys, claims a fresh node with a one-time bootstrap token, previews and applies configuration changes, manages members, backs up the node, and reads/writes/exports pods (retrying `429 Retry-After` with a fresh nonce up to five times). |
+| **Signed requests** | Every administrative and tenant request is signed with NIP-98 (`did:nostr`) and checked by the node or gate. There are no passwords and no sessions. |
 | **Configuration** | Changes are previewed as a diff, applied as numbered revisions, and written back to a commented `stratum.toml` without losing the comments. |
-| **Backup and restore** | A backup is a signed manifest, the database, the configuration, and the node key encrypted to post-quantum `age` recipients. Restore is offline and is verified before the node is trusted again. |
+| **Backup and restore** | A backup is a signed manifest, the database, the configuration, encrypted pod data, and the v2 keystore encrypted by `stratum-signer` to its own post-quantum `age` recipients. Restore is offline and `stratumd verify-restore` challenges the node key and every restored application key before the node is trusted again. |
 
-Not here yet: suspending or removing a member, running applications or a workspace inside the node, workers, federation, TLS or any remote access. See the [roadmap](#roadmap).
+### Members and pods (Step 2)
 
-### Members and pods
-
-The second build step: members and their pods. It is in the release, and the quick start below ends with a tenant in their own pod.
+The second build step: members and their pods, released in `0.1.0-alpha.2`.
 
 | | |
 |---|---|
 | **Invitations** | The administrator invites one public identity. Only that key can redeem the invitation, with a signed request; there is no secret to leak. |
-| **Pods** | Each member gets a [Solid](https://solidproject.org/) pod on an unmodified upstream [`solid-pod-rs`](https://crates.io/crates/solid-pod-rs-server) server, pinned to an exact version and started so that open registration cannot be switched on. |
+| **Pods** | Each member gets a [Solid](https://solidproject.org/) pod on an unmodified upstream [`solid-pod-rs`](https://crates.io/crates/solid-pod-rs-server) server, pinned to an exact version (`0.5.0-alpha.26`) and started through `stratum-pod-launch` so open registration cannot be switched on. |
 | **`stratum-gate`** | The only door to the pods. It serves pod paths and admission routes and nothing else, checks membership on every request, and holds no key and no database. The pod server checks every signature and access rule again. |
 | **Isolation** | A member reads and writes their own pod with requests signed by their own key. Another member is refused unless the owner writes a grant naming them. |
 | **Export** | `stratum export` walks a member's own pod and writes an archive with a manifest of hashes. |
-| **Backups with pods** | A backup briefly pauses pod writes and takes the database and every pod together, encrypted to the backup recipients. |
+| **Backups with pods** | A backup briefly pauses pod writes, waits for the gate to drain, and takes the database, keystore and every pod together, encrypted to post-quantum recipients. |
 
-What it must do is in the [Step 2 contract](docs/expectations/step-2.md), with the independent reviews of its [design](docs/expectations/step-2-design-review.md) and its [code](docs/expectations/step-2-code-review.md).
+What Step 2 must do is in the [Step 2 contract](docs/expectations/step-2.md), with the independent reviews of its [design](docs/expectations/step-2-design-review.md) and its [code](docs/expectations/step-2-code-review.md).
+
+### Suspension, quotas and departure (Step 3a, on `main`)
+
+Built on `main` to the [Step 3a contract](docs/expectations/step-3a.md) and independently [code-reviewed](docs/expectations/step-3a-code-review.md).
+
+| | |
+|---|---|
+| **Suspend & resume** | `stratum member suspend` blocks a member at the gate without needing their key and tracks enforcement against the active gate boot ID; `resume` restores their remembered state. |
+| **Archive & remove** | `stratum member archive` pauses pod writes and exports one suspended member's pod to an encrypted archive verifiable offline with `stratumd verify-archive`. `member remove` frees the slot while keeping data on disk until the grace period expires. |
+| **Offline purge** | `stratumd purge` deletes a removed or cancelled member's pod data by descriptor after `membership.removal_grace_days`, never following symlinks or crossing mount boundaries, under an exclusive state lock shared with `serve` and `restore`. |
+| **Soft pod quotas** | Background per-pod measurement against `limits.pod_bytes_per_tenant` (default 10 GiB); over-quota pods return `507` on writes while reads and deletes stay available. |
+| **Public profile** | Each member's `/pods/<pk>/profile/card` is served read-only even to unsigned callers and stays readable during suspension. |
+
+### Keys behind the signer (Step 3b-1, on `main`)
+
+The first part of the [Step 3b contract](docs/expectations/step-3b.md) (after its [independent design review](docs/expectations/step-3b-design-review.md)), built on `main` and passing end to end against all real binaries.
+
+| | |
+|---|---|
+| **`stratum-signer`** | Dedicated networkless daemon (`network_mode: none`) holding the node key and every per-installation application key in keystore v2 (`keys` volume) behind two Unix sockets: `signer-admin.sock` (controller only) and `signer-app.sock` (pod proxy only). |
+| **Migration & recipients** | `stratum-signer keymove` migrates a Step 3a v1 keystore in place and is idempotent; `stratumd` refuses to start while legacy `node-key` material remains in `state`. `stratum-signer recipients` manages the post-quantum `age` export recipients solely inside the signer's volume. |
+| **Windows & custody** | Application signing requires both a durable `enabled` key state and an in-memory lease window; restarting the signer clears windows and rotates its boot identifier, and the controller reconciles keys and reopens live windows on boot change. |
+| **Restore safety** | Backups verify signer-vs-store application-key consistency (`409 keys_inconsistent` on mismatch). Restored application keys start disabled with reason `restore` (omitted from `app_keys`), and `stratumd verify-restore` challenges the node key and every restored application key over `signer-admin.sock`. |
+| **Gate confinement & rate limits** | `stratum-gate` serves `app_keys` on a separate `proxy-gate` listener (`--proxy-listen`, 16 connections, 128 MiB body budget), refuses cross-pod requests and byte-exact `.acl` paths with `403 app_forbidden` even when another member's ACL names the key, and enforces token-bucket signed-pod rate limits (`10/s` burst 20 per principal, `20/s` burst 20 all app keys, `40/s` burst 40 node; `429 Retry-After`) to keep the pod server's replay cache from filling. |
+| **Schema v4 & readiness** | In-place SQLite migration from Steps 1, 2 and 3a creates all Step 3b tables. `/readyz` reports `signer: { reachable, boot }` and marks the node `degraded` if the signer stops, while `stratum-gate` keeps serving member pod traffic unaffected. |
+
+Not here yet: Step 3b-2 (`stratum-pod-proxy`, `stratum-runner`, rootless tenant daemon and job containers), Step 3b-3 (workspace slots), federation, agent sessions/memory/model routing, Obsidian sync, TLS or any remote access. See the [roadmap](#roadmap).
 
 <p align="center">
   <img src="assets/screenshots/setup-page-fresh-node.png" alt="The setup page of a fresh, unconfigured node: its DID, status, and the first configuration fields with their descriptions and defaults." width="720">
@@ -61,7 +86,7 @@ What it must do is in the [Step 2 contract](docs/expectations/step-2.md), with t
 
 ## Quick start
 
-Three small containers on one machine (the node, the gate in front of tenants' pods, and the pod server), driven entirely from a terminal, so it works over SSH on a headless host. You need Docker with Compose (rootless Docker under a dedicated user is a good fit) and `git`. Nothing here opens a port to the network: the node and the gate answer on the host's loopback address only, and the pod server is not reachable from the host at all.
+Four small containers on one machine (`node`, `signer`, `gate`, and `pod`), driven entirely from a terminal, so it works over SSH on a headless host. You need Docker with Compose (rootless Docker under a dedicated user is a good fit) and `git`. Nothing here opens a port to the network: `node` and `gate` answer on the host's loopback address only, `pod` sits on internal networks only, and `signer` has no network at all (`network_mode: none`).
 
 **1. Start the node.** The first build takes a few minutes.
 
@@ -115,15 +140,18 @@ revision: head 1, active 1
 
 Once it says `ready` the token is spent, so remove your copy: `rm ~/.config/stratum/bootstrap-token`.
 
-**5. Set up backups.** A backup encrypts the node's key to a post-quantum [`age`](https://age-encryption.org) recipient (`age` 1.3 or later), and is refused until one is configured.
+**5. Set up backups.** A backup encrypts pod archives to the node's `backup.age_recipients` and the v2 keystore inside `stratum-signer` to the signer's own post-quantum [`age`](https://age-encryption.org) recipients (`age` 1.3 or later); a backup is refused until both are configured.
 
 ```sh
 age-keygen -pq -o ~/.config/stratum/backup-identity.txt
-stratum config apply --set "backup.age_recipients=$(age-keygen -y ~/.config/stratum/backup-identity.txt)"
+RECIPIENT=$(age-keygen -y ~/.config/stratum/backup-identity.txt)
+docker compose -f deploy/compose.yml --profile signer-recipients run --rm signer-recipients \
+  recipients --keys /keys set "$RECIPIENT"
+stratum config apply --set "backup.age_recipients=$RECIPIENT"
 stratum backup
 ```
 
-`config apply` shows the change and asks before applying. Move `backup-identity.txt` off this machine: it is what decrypts the node key in every backup.
+`config apply` shows the change and asks before applying. Move `backup-identity.txt` off this machine: it is what decrypts the keystore and pod archive in every backup.
 
 **6. Name the node and admit a tenant.** Pods are addressed under one canonical name, fixed when the first member joins. Until a public origin exists (a later step) the name is only a label that clients send while connecting to loopback, so choose the name you intend to serve from. Set it, then restart the node so the pod server starts:
 
@@ -176,7 +204,22 @@ To throw the node away, including its identity and state:
 docker compose -f deploy/compose.yml down -v
 ```
 
-Without a container (Rust 1.89 or later): `cargo build --release`, then `./target/release/stratumd serve --state-dir ./state --listen 127.0.0.1:7460`. The token is then at `./state/bootstrap-token` and the client at `./target/release/stratum`.
+Without a container (Rust 1.89 or later):
+
+```sh
+cargo build --release
+mkdir -p -m 700 ./keys ./run
+./target/release/stratum-signer serve \
+  --keys ./keys \
+  --admin-socket ./run/signer-admin.sock \
+  --app-socket ./run/signer-app.sock &
+./target/release/stratumd serve \
+  --state-dir ./state \
+  --signer-admin-socket ./run/signer-admin.sock \
+  --listen 127.0.0.1:7460
+```
+
+The bootstrap token is then at `./state/bootstrap-token` and the client at `./target/release/stratum`.
 </details>
 
 ## What Stratum is
@@ -238,16 +281,17 @@ The gate and the controller are separate processes on purpose. The gate carries 
 
 | Component | Role |
 |---|---|
-| `stratum-gate` | Pod data plane. Checks that both the pod owner and the requester are active members, strips administrative headers, forwards to the pod server. Also hosts the per-lease proxy that applications use. |
-| `stratum-controller` | Setup, invitations, provisioning, quotas, drain and upgrade, and the authenticated terminal relay for `stratum attach`. |
-| `solid-pod-rs` | The unmodified upstream pod server, reachable only from inside the node, with open registration disabled. |
-| `stratum-signer` | Isolated key custody for the node key, per-installation application keys and the capability-token key. |
-| `stratum-runner` | Launches hardened containers on a rootless Docker daemon in two profiles: locked-down batch jobs and interactive workspaces. |
-| `stratum-sessions` | Per-member agent sessions in tmux, with layered instructions and three tiers of skills. |
-| `stratum-memory` | One memory sidecar per member, over that member's own database. |
-| `stratum-model-gateway` | Authorises model routes by member, provider and data class, and enforces budgets on the routes it carries. |
-| `stratum-federation` | Node-to-node message exchange using the same wire profile as Agentbox's `nostr-pod-bridge`. |
-| `stratum-vault-sync` | Obsidian-facing sync adapter and change feed for VisionClaw. |
+| `stratum-gate` | Pod data plane. Checks membership and application-key confinement (`.acl` and cross-pod refusals), enforces per-principal/app/node rate limits, strips administrative headers, and serves members on the edge listener and applications on the internal `proxy-gate` listener. |
+| `stratum-controller` | Setup, invitations, provisioning, suspension/archive/removal lifecycle, soft pod quotas, backup/restore orchestration, signer key reconciliation, and (later) job orchestration and attach relay. |
+| `solid-pod-rs` | The unmodified upstream pod server (`0.5.0-alpha.26`), launched by `stratum-pod-launch`, reachable only from inside the node, with open registration disabled. |
+| `stratum-signer` | Networkless isolated key custody (`network_mode: none`) for the node key and per-installation application keys in keystore v2 behind `signer-admin.sock` and `signer-app.sock`. |
+| `stratum-pod-proxy` | *(Step 3b-2)* Per-lease pod proxy bridging job containers' Unix sockets to `stratum-signer`'s `signer-app.sock` and `stratum-gate`'s `proxy-gate` listener. |
+| `stratum-runner` | *(Step 3b-2 / 3b-3)* Launches hardened containers on a rootless tenant Docker daemon and manages isolated workspace slots. |
+| `stratum-sessions` | *(Step 4b)* Per-member agent sessions in tmux, with layered instructions and three tiers of skills. |
+| `stratum-memory` | *(Step 4c)* One memory sidecar per member, over that member's own database. |
+| `stratum-model-gateway` | *(Step 4c)* Authorises model routes by member, provider and data class, and enforces budgets on the routes it carries. |
+| `stratum-federation` | *(Step 4a)* Node-to-node message exchange using the same wire profile as Agentbox's `nostr-pod-bridge`. |
+| `stratum-vault-sync` | *(Step 5)* Obsidian-facing sync adapter and change feed for VisionClaw. |
 
 ## Where Stratum sits in the VisionFlow estate
 
@@ -273,7 +317,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 | Pod access | Operator-wide | Per member, by owner-signed grant |
 | Key custody | Operator and agent keys on the box | Member keys stay on member devices |
 | Build | Nix flake | Digest-pinned OCI images and Compose |
-| Status | Running | Second build step, alpha |
+| Status | Running | Step 3a + Step 3b-1 on `main` (`0.1.0-alpha.2` on crates.io) |
 
 **Federation with Agentbox is deferred.** Stratum's side is designed and will be proved against a fixture peer running Agentbox's unmodified bridge binary. The live exchange waits for changes on the Agentbox side: a peer relay, client mesh mode and an allowlist that can be reloaded at runtime.
 
@@ -297,7 +341,10 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 - [x] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Released in `0.1.0-alpha.2`: [contract](docs/expectations/step-2.md).
 - [ ] **Public origin.** Serve the canonical name through a tunnel with TLS, and give the client a TLS transport. Until then everything runs on loopback.
 - [ ] **Step 3a · Suspension and departure.** Suspend, resume, archive and remove a member without their key; a public profile document per pod; a size limit per pod. Built on `main` to its [contract](docs/expectations/step-3a.md) and passing end to end against the real binaries, with an [independent code review](docs/expectations/step-3a-code-review.md) answered. Not yet released, and not yet run on the target host.
-- [ ] **Step 3b · Isolated work and revocation.** Run the same application image for both members on a separate tenant daemon under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and that suspension stops running work. The [contract](docs/expectations/step-3b.md) is settled after an [independent design review](docs/expectations/step-3b-design-review.md) and measurements on the host; the first part, keys held by a separate signer process, is in build.
+- [ ] **Step 3b · Isolated work and revocation.** Run the same application image for both members on a separate tenant daemon under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and that suspension stops running work. The [contract](docs/expectations/step-3b.md) is settled after an [independent design review](docs/expectations/step-3b-design-review.md) and measurements on the host:
+  - **3b-1 · Keys behind the signer:** Built on `main` and passing end to end against all real binaries (`stratum-signer`, `stratumd`, `stratum-gate`, `solid-pod-rs-server`, `stratum`). Not yet run on the target host.
+  - **3b-2 · Isolated work:** `stratum-pod-proxy`, `stratum-runner`, installation/job/lease flows and rootless tenant daemon — next, waiting on target host preparation.
+  - **3b-3 · Workspace slots:** Fixed ext4 loopback slots and wipe-workspace — follows 3b-2.
 - [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
 - [ ] **Step 4b · Sessions, instructions and skills.** Per-member agent sessions with `stratum attach` over an authenticated stream.
 - [ ] **Step 4c · Memory and model routing.** One memory sidecar per member; the model gateway with budgets.
@@ -312,14 +359,15 @@ Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.2`. The othe
 
 | Crate | Purpose | |
 |---|---|---|
-| [`stratum-node-core`](crates/stratum-node-core) | `did:nostr` identity, typed identifiers, signed-request signing and verification, bootstrap claim types | [crates.io](https://crates.io/crates/stratum-node-core) · [docs.rs](https://docs.rs/stratum-node-core) |
+| [`stratum-node-core`](crates/stratum-node-core) | `did:nostr` identity, typed identifiers, shared `.acl` path check, signed-request signing and verification, error codes, bootstrap claim types | [crates.io](https://crates.io/crates/stratum-node-core) · [docs.rs](https://docs.rs/stratum-node-core) |
 | [`stratum-node-config`](crates/stratum-node-config) | Versioned `stratum.toml` schema, validation, change preview and public-config hash | [crates.io](https://crates.io/crates/stratum-node-config) · [docs.rs](https://docs.rs/stratum-node-config) |
-| [`stratum-node-cli`](crates/stratum-node-cli) | The `stratum` command-line client | [crates.io](https://crates.io/crates/stratum-node-cli) · [docs.rs](https://docs.rs/stratum-node-cli) |
-| [`stratum-store`](crates/stratum-store) | SQLite state: configuration revisions, bootstrap claim, replay table, audit log, snapshots | Internal |
-| [`stratum-signer`](crates/stratum-signer) | Node key custody, purpose-bound signing, encrypted key backup | Internal |
-| [`stratum-controller`](crates/stratum-controller) | The `stratumd` daemon | Internal |
-| [`stratum-gate`](crates/stratum-gate) | The gate in front of the pods: allow-list, membership check, replay cache, write pause | Internal |
-| [`stratum-pod-launch`](crates/stratum-pod-launch) | Starts the upstream pod server under a fixed environment | Internal |
+| [`stratum-node-cli`](crates/stratum-node-cli) | The `stratum` command-line client (operator and tenant flows, `429 Retry-After` fresh-nonce retry) | [crates.io](https://crates.io/crates/stratum-node-cli) · [docs.rs](https://docs.rs/stratum-node-cli) |
+| [`stratum-store`](crates/stratum-store) | SQLite state (schema v4): configuration revisions, memberships, application keys, replay table, hash-chained audit log, snapshots | Internal |
+| [`stratum-signer`](crates/stratum-signer) | The `stratum-signer` daemon and one-offs (`keymove`, `recipients`): keystore v2, purpose-bound signing, lease windows, two Unix sockets, encrypted export | Internal |
+| [`stratum-controller`](crates/stratum-controller) | The `stratumd` daemon and offline commands (`restore`, `verify-restore`, `purge`, `verify-archive`, `audit verify`) | Internal |
+| [`stratum-gate`](crates/stratum-gate) | The gate in front of the pods: member and `proxy-gate` listeners, `app_keys` confinement, token-bucket rate limits, write pause | Internal |
+| [`stratum-pod-launch`](crates/stratum-pod-launch) | Starts the upstream pod server under a fixed eight-variable environment | Internal |
+| [`stratum-e2e`](crates/stratum-e2e) | Real-binary end-to-end test suite exercising `stratum-signer`, `stratumd`, `stratum-gate`, `stratum-pod-launch`, `solid-pod-rs-server` and `stratum` together | Internal |
 
 ## Design documents
 
@@ -337,6 +385,8 @@ These are design records, not user documentation. Guides, operator runbooks and 
 | [diagram-review.md](docs/design/diagram-review.md) | Review notes on the design diagrams |
 | [step-1.md](docs/expectations/step-1.md) | What the first build step must do, and its HTTP interface |
 | [step-2.md](docs/expectations/step-2.md) | What the second step must do: invitations, pods behind the gate, isolation, export. Released |
+| [step-3a.md](docs/expectations/step-3a.md) | Step 3a contract: suspension, archive, removal, offline purge, soft pod quotas, public profiles ([code review](docs/expectations/step-3a-code-review.md)) |
+| [step-3b.md](docs/expectations/step-3b.md) | Step 3b contract: isolated signer (3b-1), proxy and rootless worker daemon (3b-2), workspace slots (3b-3) ([design review](docs/expectations/step-3b-design-review.md)) |
 | [docs/crates/](docs/crates/) | One page per crate: what it is for, what it promises, what it leaves out |
 | [docs/diagrams/](docs/diagrams/README.md) | Diagrams of the first build step, each citing the code it was drawn from, with a register of known limits |
 
