@@ -4,7 +4,7 @@
 
 <p align="center">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-e8a86b?style=for-the-badge">
-  <img alt="Stage: build step 2 of 5" src="https://img.shields.io/badge/stage-build%20step%202%20of%205-f4d9a0?style=for-the-badge">
+  <img alt="Stage: build step 3 of 5" src="https://img.shields.io/badge/stage-build%20step%203%20of%205-f4d9a0?style=for-the-badge">
   <a href="LICENSE"><img alt="Licence: AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-3fb8a5?style=for-the-badge"></a>
 </p>
 
@@ -294,7 +294,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 
 - [x] **Step 0 · Preflight.** Storage, ports and a rootless Docker daemon on the target host. The canonical name is chosen; serving it publicly is its own item below.
 - [x] **Step 1 · Fresh install.** Boot an unconfigured, supply-chain-pinned Compose project and configure it only through the setup interface and CLI. Minimal backup and restore.
-- [ ] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Released in `0.1.0-alpha.2`: [contract](docs/expectations/step-2.md).
+- [x] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Released in `0.1.0-alpha.2`: [contract](docs/expectations/step-2.md).
 - [ ] **Public origin.** Serve the canonical name through a tunnel with TLS, and give the client a TLS transport. Until then everything runs on loopback.
 - [ ] **Step 3 · Isolated work and revocation.** Run the same application image for both members under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and suspension.
 - [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
