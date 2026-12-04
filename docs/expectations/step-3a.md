@@ -1,12 +1,12 @@
 # Step 3a expectations: suspension, removal, the profile document, a quota per tenant
 
-Source requirements: the membership half of R07 in [PRD](../design/PRD.md); decisions D04, D10 and D12 in [ADR](../design/ADR.md); the items [Step 2](step-2.md) deferred to Step 3. This file is the contract the Step 3a work is built and accepted against. An expectation is met only when its named check has been run and its output read. Steps 1 and 2 stay in force; this file adds to them.
+Source requirements: the membership half of R07 in [PRD](../design/PRD.md); decisions D04, D10 and D12 in [ADR](../design/ADR.md); the items [Step 2](step-2.md) deferred to Step 3. This file is the contract the Step 3a work is built and accepted against. An expectation is met only when its named check has been run and its output read. Steps 1 and 2 stay in force; this file adds to them and [supersedes them in the places listed](#what-this-supersedes-in-step-2).
 
-The facts this contract was written from are in [design-facts.md](../evidence/step-3/design-facts.md).
+The facts this contract was written from are in [design-facts.md](../evidence/step-3/design-facts.md) and [profile-spike.md](../evidence/step-3/profile-spike.md).
 
 ## Status of this contract
 
-Revision 1, a working draft on the same terms as Step 2: the build lead resolves internal tensions by the trust boundary and the simpler mechanism, edits the text and logs it under [Contract changes](#contract-changes). Only irreversible or owner-level choices go back to the owner.
+Revision 2, after an independent design review ([step-3a-design-review.md](step-3a-design-review.md), 56 findings) and an experiment against the pod server. It is a working draft on the same terms as Step 2: the build lead resolves internal tensions by the trust boundary and the simpler mechanism, edits the text and logs it under [Contract changes](#contract-changes). Only irreversible or owner-level choices go back to the owner. How each review finding was answered is in [Review dispositions](#review-dispositions).
 
 ## Why Step 3 is split
 
@@ -14,7 +14,7 @@ The design's Step 3 joins two things that share no code: what the node does when
 
 ## What Step 3a delivers, and what it leaves out
 
-An administrator can suspend a member: within a stated time the member can no longer read or write any pod, their own included, and no one can reach theirs, without the node needing the member's key. A suspended member can be resumed. A suspended member can be removed; the administrator can first take an encrypted archive of that member's pod. Removed data is deleted only by an explicit offline command after a period of grace, never automatically. A key whose data has been deleted can be invited again. Every member's pod has a small public profile document that says which key owns it, and it stays readable while they are suspended. Each pod has a size limit.
+An administrator can suspend a member without needing the member's key. Suspension denies every signed request by the member and every signed request to their pod. A suspended member can be resumed. A suspended member can be removed; the administrator can first take an encrypted archive of that member's pod. Removed data is deleted only by an explicit offline command after a period of grace, never automatically. A key whose data has been deleted can be invited again. A member's client writes a small public profile document into their pod that says which key owns it; anyone can read it without a signature, and suspension does not take it away. Each pod has a size limit.
 
 Left out, with where it goes:
 
@@ -22,111 +22,184 @@ Left out, with where it goes:
 |---|---|
 | Applications, installations, grants to application keys, leases, the runner, the pod proxy, application keys in the signer | Step 3b. |
 | Stopping a suspended member's running work and disabling their application keys | Step 3b, which adds those to the suspension procedure defined here. |
+| D04's preview of an ACL change and verification by reading it back | Step 3b, with application grants, the first ACLs the node helps write. |
+| D04's rotation of the pod administration key when the administrator changes | Not in Step 3a. Step 5, with transfer of administration. |
 | `authority_rev` and anything bound to it | Step 4b, with the sessions it invalidates. Nothing in Step 3a would read the counter. |
 | Reads without a signature, other than the profile document | With the public origin. A public entry a tenant writes in any other ACL still has no effect through the gate. |
 | The persistent workspace volume per tenant | Storage in Step 3b; interactive use in Step 4b. |
-| Importing an archive back into a pod | The owner writes their data back with `pod put`; a bulk import is Step 5, with full restore. |
+| Importing an archive back into a pod; R07's "verified restore" of one member | Step 5, with full restore. Until then the owner writes their data back with `pod put`. |
+| More than one gate | Its own step. Step 3a supports exactly one. |
 | The public origin and TLS | Its own step, as before. |
 
 ## Trust boundary
 
-Unchanged from Step 2, with one addition. The gate now forwards one kind of request that carries no signature: a `GET` or `HEAD` of a profile document. Such a request is treated as hostile like any other, is confined to one fixed path per pod, carries no body, and reaches the pod server with no `Authorization` header, so the pod server serves it only if the owner's ACL makes that document public.
+Unchanged from Step 2, with one addition. The gate now forwards one kind of request that carries no signature: a `GET` or `HEAD` of a profile document. Such a request is treated as hostile like any other. The gate, not the pod server, confines it to one fixed path per pod. It carries no body and reaches the pod server with no `Authorization` field, so the pod server serves it only if an ACL makes that document public. An ACL the owner writes can make more of their pod public to the pod server; it never widens what the gate forwards.
 
 The administrator can stop a member's access and can delete a removed member's data. The administrator still cannot act as a member: no step here gives the node a member's key or lets it write to a pod over HTTP.
+
+Serving the profile tells any caller, member or not, that a key is a `provisioned`, `active` or `suspended` member. Step 2 disclosed membership only to members. This is accepted: a public profile is the purpose.
 
 ## Member states
 
 | State | Meaning | Holds a slot | At the gate, as requester | At the gate, as owner of the pod in the path |
 |---|---|---|---|---|
 | `reserved`, `provisioned`, `active`, `cancelled` | As in Step 2 | As in Step 2 | As in Step 2 | As in Step 2 |
-| `suspended` | The administrator stopped this member. Remembers whether it was `provisioned` or `active` | Yes | Refused, 403 | Refused, 403; the profile document is still served |
+| `suspended` | The administrator stopped this member. Remembers whether it was `provisioned` or `active` | Yes | Refused, 403 | Refused, 403; the profile document is still served unsigned |
 | `removed` | The administrator ended this membership | No | Refused, 403 | 404, as for a key that was never a member |
 
-Transitions added: `provisioned` or `active` → `suspended` (suspend); `suspended` → the state it remembered (resume); `suspended` → `removed` (remove); `removed` or `cancelled` → `reserved` (a new invitation redeemed after the data was purged, or where no pod directory was ever created). No other transition into or out of the new states exists. `reserved` is not suspended: the administrator cancels it, as in Step 2.
+Transitions added: `provisioned` or `active` → `suspended` (suspend); `suspended` → the state it remembered (resume); `suspended` → `removed` (remove); `removed` or `cancelled` → `reserved` (a new invitation redeemed after the data was purged, or where no pod data was ever created). No other transition into or out of the new states exists. `reserved` is not suspended: the administrator cancels it, as in Step 2.
 
-One row per key, as in Step 2. Each row gains a membership generation, starting at 1 and raised by one on each re-admission, so audit entries about one key over several memberships can be told apart.
+One row per key, as in Step 2. Each row gains:
+
+- a **generation**, starting at 1 and raised by one on each re-admission;
+- a **suspension number**, raised by one on each suspension within a generation;
+- `purge_not_before`, set when the row becomes `removed` or `cancelled`.
+
+Which states hold a slot is one definition, used by the store's count and by the code, and tested over every state. Whether repair may act on a member is a separate rule: repair and the reconciler refuse `suspended` and `removed` members before any external call.
 
 ## Fixed design choices
 
-- **Suspension is a change to the directory, nothing more.** The gate already refuses a requester who is not `active` and already learns membership by long poll. Suspending a member changes their state in the store and publishes a new directory revision in the same step. No new channel, no key and no pod write is involved.
-- **Suspension reports when it is enforced.** The gate names, in each poll, the revision it holds. A suspension is `enforcing` until a gate has polled with that revision or a later one of the current epoch, or until 300 seconds have passed since the last directory answer sent to any gate, by which time every gate's lease has run out and it refuses everything. Then it is `enforced`. The administrator's command shows which.
-- **The bound is stated.** After `enforced`, no new request by or to the suspended member is admitted. A request the gate had already admitted before it held the new revision runs to its end; an upload is bounded by the 300 second body deadline. The acceptance test measures the time from the command to the first refusal.
-- **403 for a suspended owner, 404 for a removed one.** A member can already tell which keys are members; saying "suspended" reveals nothing more and tells the caller not to retry. A removed key is indistinguishable from a stranger. This follows D04 and R07 and changes Step 2's rule (404 for any owner not active) for this one state.
-- **A suspended member's request against another pod is refused by the same rule.** No rule about the other pod's ACL is needed: the requester is not `active`.
-- **The profile document has one fixed path,** `/pods/<pk>/profile/card`, and the owner writes it. The owner's client writes the document and an ACL on it, as part of `join`, after the probe and before `confirm`; `stratum profile init` does the same for a member admitted before this step. The node does not write it and does not synthesise it. The pod server applies an ACL on one resource in place of the inherited one, so the ACL the client writes has exactly two rules: the owner with read, write and control, and everyone with read. Its text is fixed in the client, with the resource named by a root-relative IRI.
-- **Only that path is served without a signature.** `GET` or `HEAD` of exactly `/pods/<pk>/profile/card`, with no query and no `Authorization` field, is forwarded when the owner is `provisioned`, `active` or `suspended`. Anything else without a signature is 401 as before. With an `Authorization` field the request takes the ordinary signed path.
-- **The gate, not the pod server, confines the unsigned read.** The pod server serves the same document for `profile/./card`, `profile//card`, `profile/%2e/card` and `card?x=1`, so the gate compares the request target as received, byte for byte, with `/pods/<64 lower-case hex>/profile/card`. Any `%`, `?`, `#`, empty segment or dot segment fails the comparison. The gate sends the pod server `Accept: text/turtle` whatever the caller sent, returns 200 with the body and only `Content-Type`, `Content-Length`, `ETag` and `Last-Modified`, and answers 404 for every other upstream status. A caller without a key therefore cannot tell a private profile from a missing one, and never sees the pod server's `Link`, `Updates-Via` or `WAC-Allow` fields.
+### Suspension
+
+- **Suspension is a change to the directory.** The gate already refuses a requester who is not `active` and already learns membership by long poll. Suspending a member changes their state in the store and publishes a new directory revision in the same step. No new channel, no key and no pod write is involved.
+- **Exactly one gate.** The controller tracks one gate, by the boot identifier it sends. A poll from a second boot identifier while the first is live is refused, as Step 2's backup already assumes.
+- **Enforcement belongs to one suspension,** named by key, generation and suspension number. It is `enforcing` until one of these holds, and then `enforced`:
+  - the gate has polled, in the current epoch, holding a revision at or after the one that first listed this suspension, while this suspension is still current;
+  - 335 seconds have passed since the later of the controller's start and the last directory answer sent. That is the 300 second lease plus the longest an answer can wait before the gate applies it (the 30 second poll and 5 second reconnect). By then a gate that never received the revision holds an expired lease and refuses every pod request with 503.
+  Resume ends the suspension and its enforcement record; a later suspension starts again at `enforcing`. Enforcement is not stored: after a controller restart it is `enforcing` until the gate polls in the new epoch or 335 seconds pass. The gate measures its lease on a monotonic clock.
+- **The gate tests membership twice.** Before the body, as in Step 2, and again after the body, when it takes the write permit: under the permit's lock it reads the requester's and the owner's state and the owner's `over_quota` from the directory it now holds. A write whose body was arriving when the suspension landed is therefore refused, not forwarded. A request that already holds a permit, or a read already forwarded, runs to its end; the pod server's work on it is bounded by the 60 second upstream deadline.
+- **What `enforced` does and does not mean.** After `enforced`, the gate admits no new signed request by or to the member. It does not mean earlier requests have ended. Archive therefore does not rely on it alone: it also pauses writes and waits for the gate to report itself drained, as backup does.
+- **403 for a suspended owner, 404 for a removed one.** This follows D04 and R07 and changes Step 2's rule for this one state. A removed key is indistinguishable from a stranger.
+- **A suspended member's request against another pod is refused by the same rule,** whatever that pod's ACL says: the requester is not `active`.
+- **Admission routes are closed to a suspended key.** `redeem` and `confirm` for a `suspended` key are 403 `suspended`, decided before any stored response is looked up. The key may still read `operation` for its own membership.
+- **Unknown states fail closed, one member at a time.** A gate that reads a member state it does not know keeps the rest of the directory and refuses that member in both roles.
+
+### The profile document
+
+- **One fixed path,** `/pods/<pk>/profile/card`, written by the owner's client as part of `join`, after the probe and before `confirm`; `stratum profile init` does the same for a member admitted before this step. The node does not write it and does not synthesise it.
+- **The document** is Turtle with one subject, `<#me>`, typed `foaf:Person`, with one further statement naming the owner's `did:nostr` identifier. Nothing else.
+- **The ACL** on it has exactly two rules, with the resource named by a root-relative IRI: the owner with read, write and control; everyone (`foaf:Agent`) with read. No `acl:default`. The pod server applies an ACL on one resource in place of the inherited one and refuses one that would remove the writer's control.
+- **`profile init` does not overwrite.** If a card exists and names the owner, it is left alone and only a missing ACL is written. If a card exists and does not name the owner, the command reports the conflict and changes nothing unless `--replace` is given. Repeating it changes nothing.
+- **Suspension keeps unsigned access to an existing public profile.** It does not create, repair or guarantee one: a member who never ran `profile init`, who deleted the card or who made it private has none. Writes to the card and its ACL are ordinary signed writes and are refused while suspended.
+- **The gate confines the unsigned read.** The pod server serves the same document for `profile/./card`, `profile//card`, `profile/%2e/card` and `card?x=1`. The gate therefore compares the request target as received, byte for byte, with `/pods/<64 lower-case hex>/profile/card`, with no decoding and no normalisation. Any `%`, `?` (even a bare one), `#`, empty segment or dot segment fails the comparison.
+- **Any `Authorization` field, even empty or malformed, selects signed processing.** An unsigned request that fails Step 2's decisions 1 to 4 (grammar, host, method, path) is refused by those decisions as before; one that passes them and is not the profile read is 401 as before.
+- **The gate fixes what goes upstream and what comes back.** Upstream: no `Authorization`, no body, `Accept: text/turtle` whatever the caller sent, no conditional or range fields, only the fixed forwarded fields. Back: for an upstream 200 whose content type is `text/turtle` and whose length is at most 64 KiB, the gate answers 200 with `Content-Type: text/turtle`, `Content-Length`, `ETag`, `Last-Modified`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` and `Cache-Control: no-store`, and nothing else from upstream. Every other upstream answer, including a private or missing document, another content type or an oversize one, is 404. An upstream failure is 503 `pod_unavailable`. A caller without a key cannot tell a private profile from a missing one and never sees the pod server's `Link`, `Updates-Via` or `WAC-Allow` fields.
+- **Unsigned reads are limited.** A profile exchange must finish within 10 seconds. At most 32 are in flight at once; a further one is 503. They take no write permit and spend no event, and count against the connection limit like any other request.
+
+### Removal, archive, purge, re-admission
+
 - **Removal is not deletion.** `removed` frees the slot and makes the pod unreachable at once. The data stays on disk until purged.
-- **A pod on disk is a fixed set of names.** The pod server keeps a container's ACL and its metadata beside the directory, not inside it. One pod is therefore the directory `pods/<pk>/` and every regular file in `pods/` whose name is `<pk>` followed by a dot and a suffix (`<pk>.acl`, `<pk>.meta.json`, `<pk>.acl.meta.json`). Archive, purge, the quota measurement and the `pod_data_present` test all use this one definition, written once in the code. Where this file says "pod directory and root ACL" it means this set.
-- **Purge is offline, explicit and delayed.** `stratumd purge` is a one-off command in its own container with no network, the only process besides the pod server and restore that can write the pod volume. It deletes the pod directory and root ACL of one named key, and refuses unless that key is `removed` or `cancelled` and `membership.removal_grace_days` (30 by default) have passed since. Nothing deletes tenant data on a timer.
-- **An archive is taken by the controller from the pod data directory,** the way a backup is, for one suspended member: a tar of that pod's directory and root ACL, compressed and encrypted to the backup recipients, with a manifest signed by the node. It is the administrator's copy. The owner's own copy is `stratum export`, which they must take before suspension, because a suspended member cannot read their pod.
-- **Re-admission reuses the key's row, after purge.** A `removed` or `cancelled` key whose pod directory no longer exists can be invited and admitted again; the row returns to `reserved` under a new generation. While the directory exists the invitation is refused, so a returning member never inherits old data by accident.
-- **The quota is measured, not metered.** The gate cannot see how full a pod is. The controller measures each pod directory's size at least every 60 seconds and after every provisioning, and marks a member `over_quota` in the directory when it exceeds `limits.pod_bytes_per_tenant`. The gate refuses `PUT` to an over-quota owner's pod with 507 and still allows `DELETE`. A pod can therefore overshoot by what can be written in one measuring interval; the limit on one body (16 MiB by default) and the interval bound it.
-- **Unknown states fail closed.** A gate that reads a member state it does not know treats that member as refused, both as requester and as owner.
+- **A pod on disk is a fixed set of names.** The pod server keeps a container's ACL and metadata beside the directory, not inside it. One pod is the directory `pods/<pk>/` under the pod data root and every regular file in `pods/` whose name is `<pk>` followed by a dot and a suffix (`<pk>.acl`, `<pk>.meta.json`, `<pk>.acl.meta.json`). Archive, purge, the quota measurement and the `pod_data_present` test all use this one definition, written once in the code. "Pod data" below means this set.
+- **An archive is the administrator's copy,** taken by the controller from the pod data root the way a backup is, for one suspended member. It uses Step 2's pause: writes are paused at the gate, the gate reports drained, the pod data is read, writes resume. It is refused 409 while a backup or another archive runs. The result is a tar of that pod data, compressed and encrypted to the backup recipients with Step 2's `age` rules, and a sibling manifest signed by the node naming the node, the key, the generation, the suspension number, the entry count, the unpacked byte count and the ciphertext's hash and size. The owner's own copy is `stratum export`, which they must take before suspension.
+- **An archive counts only for the suspension it was taken in.** `remove` with an archive required needs one whose generation and suspension number are the current ones. Resuming discards the claim, because the member may write afterwards.
+- **Removing without an archive is a recorded decision.** `require_archive` defaults to true. Setting it false is part of the signed request; the audit entry records who waived it, and `purge` prints either the archive's manifest reference or the waiver before it deletes.
+- **The grace is fixed at removal.** When a row becomes `removed` or `cancelled` the controller stores `purge_not_before`: that time plus `membership.removal_grace_days` as configured then, and never less than 120 seconds, which outlasts any signed request made under the old membership. Changing the setting later does not shorten a grace already given.
+- **Purge is offline, explicit and delayed.** `stratumd purge` is a one-off command in its own container with no network. It runs with the controller, the gate and the pod server all stopped. `serve`, `restore` and `purge` share one exclusive lock on the state directory, so none can run beside another; stopping the gate and pod server is the operator's procedure, which the deployment guide gives as one command. Purge refuses unless the key is `removed` or `cancelled`, `purge_not_before` has passed, and the clock is not earlier than the last audit entry.
+- **Purge deletes by descriptor, and can be resumed.** It opens `pods/` once and removes that key's pod data relative to that descriptor, never following a symbolic link and never crossing a mount point. It appends `purge.begun` to the audit chain before deleting and `purge.done` after the directory is synced. A run that finds `purge.begun` without `purge.done` finishes the job.
+- **Purge deletes the live copy only.** Earlier backups and administrator archives still hold the data until the administrator deletes them. Purge does not certify deletion from every copy.
+- **Tenant data is deleted only by an explicit act.** A tenant's own `DELETE`, `purge` and restore are the only things that remove pod data. No background process does.
+- **Re-admission reuses the key's row, after purge.** A `removed` or `cancelled` key with no pod data on disk can be invited and admitted again; the row returns to `reserved` under the next generation. The test for pod data is made when the invitation is issued and again when it is redeemed. A cancelled key that never had pod data needs no purge.
+- **Nothing from an earlier generation acts on a later one.** Removal and cancellation revoke every unredeemed invitation for that key. An invitation records the generation it admits. An operation ID is bound to its action, member and generation; reuse against another is 409. Every membership audit entry records the generation; entries written before this step are read as generation 1 and are not rewritten.
+- **A returning key regains what others still grant it.** ACLs name keys. If member A's ACL still names B when B returns, B's new membership has that access. The node cannot read ACLs and so cannot list such grants; `remove` says so in its output, and members withdraw grants themselves.
+
+### Quota
+
+- **The quota is soft and sampled.** The gate cannot see how full a pod is, and the pod server offers no quota. The controller measures, and the gate refuses new writes once told. There is no bound in bytes on the overshoot: several bodies of up to 16 MiB can land within one measuring interval. A hard limit needs the filesystem, which Step 3b's workspace volume uses.
+- **What is measured.** `pod_bytes` is the sum of the lengths of the regular files in the pod data, metadata files included. Links are not followed; a file with several hard links counts once. A member is over quota when `limits.pod_bytes_per_tenant` is above 0 and `pod_bytes` is strictly above it.
+- **How it is measured.** One pod at a time, on a blocking worker, holding no store or directory lock. A round starts 60 seconds after the previous round ended, and a pod is also measured right after it is provisioned. A walk that takes over 90 seconds is logged as a warning. The measurement time and duration are shown by `member show`.
+- **Stale results cannot clear the flag.** `over_quota` is stored. After a controller start it keeps its stored value until the first walk. A measurement carries the generation it was taken for; one for an earlier generation, or one that failed part way, changes nothing. A change of the flag publishes a directory revision and is audited.
+- **What an over-quota owner can do.** `PUT` to their pod is 507, including a smaller replacement, an ACL and the profile. `GET`, `HEAD` and `DELETE` work. `DELETE` is still a write for Step 2's purposes, so a backup pause or low free space refuses it as before. The administrator can raise the limit. Suspension takes precedence over quota.
 
 ## Wire shapes
 
 Conventions are those of Steps 1 and 2.
 
-**Directory** (`GET /internal/v1/directory` on `gate.sock`). `members[].state` may also be `suspended`. Each member gains `over_quota` (boolean, absent means false). `removed`, `cancelled` and `reserved` members are not listed, as before. The shape is otherwise unchanged; a Step 2 gate reading a Step 3a directory refuses a `suspended` member because the state is not one it admits, and ignores `over_quota`.
+**Directory** (`GET /internal/v1/directory` on `gate.sock`). `members[].state` may also be `suspended`. Each member carries `over_quota` (boolean; absent means false). `removed`, `cancelled` and `reserved` members are not listed, as before.
 
-**Administrator routes** on the loopback API, each signed, each taking an `operation_id` and answering a resend with the stored response, each refused 409 `conflict` from a state the transition table does not allow:
+A Step 2 gate cannot read a directory that lists a `suspended` member: it rejects the whole answer, keeps its old directory until the lease runs out, and then answers 503. So the gate is upgraded before the controller, and nobody is suspended until it is.
+
+**Administrator routes** on the loopback API, each signed. Each `POST` takes an `operation_id` bound to the action, the member, the generation and the request body; a resend returns the stored response, and any mismatch is 409. Each is refused 409 `conflict` from a state the transition table does not allow.
 
 | Route | Does | Answers |
 |---|---|---|
-| `POST /api/v1/members/{pk}/suspend` | `provisioned` or `active` → `suspended` | `{state, enforcement: "enforcing"\|"enforced", directory_rev}` |
-| `GET /api/v1/members/{pk}` | Reads one member | State, generation, times, `enforcement`, `over_quota`, `pod_bytes` |
+| `POST /api/v1/members/{pk}/suspend` | `provisioned` or `active` → `suspended` | `{state, enforcement, directory_rev, suspension}`. The stored response is what was true then; `GET` is current. |
+| `GET /api/v1/members/{pk}` | Reads one member. No `operation_id`; never stored | State, generation, suspension number, times, `enforcement`, `over_quota`, `pod_bytes`, when and how long the last measurement was, `purge_not_before`, archive reference if any |
 | `POST /api/v1/members/{pk}/resume` | `suspended` → remembered state | `{state}` |
-| `POST /api/v1/members/{pk}/archive` | Archives a `suspended` member whose suspension is `enforced` | Directory, entry and byte counts, manifest event |
-| `POST /api/v1/members/{pk}/remove` | `suspended` → `removed`. Body must name whether an archive is required (`require_archive`, default true); with it true and no archive of the current generation, 409 | `{state, purge_not_before}` |
+| `POST /api/v1/members/{pk}/archive` | Archives a `suspended` member whose suspension is `enforced` | Directory, entry and byte counts, manifest reference |
+| `POST /api/v1/members/{pk}/remove` | `suspended` → `removed`. Body: `require_archive` (default true) | `{state, purge_not_before, archive}` where `archive` is the reference or `"waived"` |
 
-**Gate.** New refusal `suspended` (403) and reuse of `insufficient_storage` (507) for an over-quota pod.
+`enforcement` is `"enforcing"` or `"enforced"`.
 
-**New error codes:** `suspended` 403, `archive_required` 409, `pod_data_present` 409 (invitation for a key whose old data has not been purged).
+**Gate.** New refusal `suspended` (403). `insufficient_storage` (507) is reused for an over-quota pod.
 
-**Configuration.** `limits.pod_bytes_per_tenant` (default 10 GiB; 0 means no limit), `membership.removal_grace_days` (default 30; 0 allowed). Both change the public configuration hash on upgrade, as in Step 2.
+**New error codes:** `suspended` 403, `archive_required` 409, `pod_data_present` 409 (invitation or redemption for a key whose old data has not been purged).
+
+**Configuration.** `limits.pod_bytes_per_tenant` (default 10 GiB; 0 means no limit), `membership.removal_grace_days` (default 30; 0 allowed, subject to the 120 second floor). Both change the public configuration hash on upgrade, as in Step 2.
+
+**Store.** Schema version 3. The migration rebuilds the member table in one transaction, keeping every existing constraint and adding the new states, `generation`, `suspension`, the remembered state, `over_quota` and `purge_not_before`. Each migration step writes its own literal version number. Existing audit records are kept byte for byte and one `store.migrated` entry is appended in the same transaction. A row already `cancelled` gets `purge_not_before` from its cancellation time and the grace configured at migration. Downgrade is not supported: a Step 2 binary refuses a version 3 database without changing it, and going back means restoring a backup taken before the upgrade with the Step 2 images.
 
 ## Gate decisions, changes to Step 2's list
 
-- Between steps 4 and 5: a `GET` or `HEAD` with no `Authorization` field, no query, and a path exactly `/pods/<pk>/profile/card` → if the owner is `provisioned`, `active` or `suspended`, forward with no `Authorization`, no body, `Accept: text/turtle` and only the fixed forwarded headers; otherwise 404. The path test is on the request target as received, before any normalisation. An upstream 200 is returned with the four permitted response fields; any other upstream status becomes 404, and an upstream failure is 503 `pod_unavailable` as elsewhere. Such a request takes no write permit and spends no event. It counts against the connection limit like any other.
-- Step 6: a `suspended` author → 403 `suspended`. A `provisioned` owner on their own pod is admitted as before.
-- Step 8: the owner in the path is `suspended` → 403 `suspended`, for every signed request including the owner's own and including a signed request for the profile document. Any other non-active owner → 404 as before.
-- Step 9, for `PUT`: the owner is `over_quota` → 507 `insufficient_storage`, decided before any body is read.
+- Between steps 4 and 5: a `GET` or `HEAD` with no `Authorization` field whose target is byte for byte `/pods/<pk>/profile/card` → if the owner is `provisioned`, `active` or `suspended` and fewer than 32 unsigned reads are in flight, forward as described under [The profile document](#the-profile-document); if the owner is in no such state, 404 with the same fields and body as the 404 for a private profile. The full request parser runs first, as for any request. A later request on the same connection is authenticated on its own.
+- Step 6: a `suspended` author → 403 `suspended`. Any other author is treated as in Step 2.
+- Step 8: a `suspended` owner → 403 `suspended`, for every signed request, the owner's own included and a signed request for the profile included. Otherwise an `active` owner, or a `provisioned` owner who is the verified requester, is admitted, as in Step 2; any other owner → 404.
+- Step 9, for `PUT`, before any body is read and after Step 2's 413 from `Content-Length`: the owner is `over_quota` → 507 `insufficient_storage`. Bytes that arrived with the header are discarded.
+- Step 9, after the body, under the permit lock: re-read requester state, owner state and `over_quota` from the directory now held. `suspended` or unknown → 403 `suspended`; `over_quota` on a `PUT` → 507. The permit is not taken and nothing is forwarded.
+- A gate whose lease has run out answers 503 `lease_expired` on pod routes, as in Step 2. 403 `suspended` comes only from a gate that holds the revision.
 
 ## Expectations
 
 | ID | Expectation | Check |
 |---|---|---|
-| E3a.1 | `stratum member suspend <did>` moves a `provisioned` or `active` member to `suspended`, records who and when in the audit log, and publishes a directory revision in the same transaction. From any other state it is refused 409 and changes nothing. | Store and controller tests for every source state. |
-| E3a.2 | The command reports `enforcing`, then `enforced` once a gate has polled with that revision, and `stratum member show` reports the same. With no gate connected it becomes `enforced` when 300 s have passed since the last directory answer. | Controller test with a scripted gate; a test with none and a controlled clock. |
-| E3a.3 | Once `enforced`: every signed request by the suspended member, to any pod, is 403 `suspended`; every signed request by any member to the suspended member's pod is 403 `suspended`; none reaches the pod server. | Gate tests for each method, both directions, asserting the upstream saw nothing. |
-| E3a.4 | A request signed by a suspended member B against A's pod is refused although A's ACL still grants B. | End-to-end: A grants B, B reads, B is suspended, B is refused, A's ACL is unchanged. |
-| E3a.5 | Suspension needs no member key and writes nothing to any pod. | End-to-end: pod data directory hash before and after suspension is identical. |
-| E3a.6 | A request the gate admitted before it held the new revision completes; a request arriving after is refused. On the target host the time from the command to the first refused request is under 2 seconds. | Gate test with an upload in flight; timed run on the host. |
-| E3a.7 | `stratum member resume <did>` returns the member to the state it had, and their access and others' access to their pod work again. A grant another member withdrew during the suspension stays withdrawn. | End-to-end. |
-| E3a.8 | Suspension and resumption survive a controller restart and a backup and restore: the restored node's first directory lists the member as `suspended`. | Restart test; restore test. |
-| E3a.9 | A suspended member holds their slot: with every slot used, suspending one does not let another join. | Store test. |
-| E3a.10 | `stratum join` writes `/pods/<pk>/profile/card` and its ACL before confirming. The document is Turtle, names the owner's `did:nostr` as the subject's identity, and contains nothing else the client did not put there. `stratum profile init` does the same for an existing member and is harmless to repeat; `stratum profile show <did>` reads any member's profile without a key. | Client tests; end-to-end reading it back unsigned. |
-| E3a.11 | An unsigned `GET` or `HEAD` of exactly the profile path is served for a `provisioned`, `active` or `suspended` owner and is 404 for any other key. Unsigned requests for any other path, the profile path with a query, with a body, or with another method, are refused exactly as in Step 2; so are `profile/./card`, `profile//card`, `profile/%2e/card`, `profile/x/../card`, an upper-case key and a trailing slash. | Gate refusal table as raw bytes; end-to-end against the real pod server. |
-| E3a.12 | The profile request reaches the pod server with no `Authorization` field and only the fixed forwarded headers; the upstream `Accept` is `text/turtle` whatever the caller sent. The response carries only `Content-Type`, `Content-Length`, `ETag` and `Last-Modified`. If the owner's ACL does not make the document public, or the document is absent, the answer is 404. | Gate test inspecting the upstream request and the response fields; end-to-end with the ACL replaced by an owner-only one, and with the document deleted. |
-| E3a.13 | While B is suspended, B's profile document is readable unsigned and every other resource of B's is refused. | End-to-end. |
-| E3a.14 | `stratum member archive <did>` is refused unless the member is `suspended` and enforcement is `enforced`. It writes one directory holding the encrypted archive and a manifest signed by the node, naming the key, the generation, entry and unpacked byte counts and the archive's hash. `stratumd verify-archive` decrypts it with the `age` identity, unpacks it into a scratch directory and confirms every entry against the manifest. | Controller tests; end-to-end verifying byte equality with what the tenant wrote. |
-| E3a.15 | `stratum member remove <did>` moves a `suspended` member to `removed`, frees the slot, and is refused 409 `archive_required` when an archive is required and none exists for this generation. A removed key is 404 as an owner and 403 as a requester, and is not in the directory. | Store, controller and gate tests. |
-| E3a.16 | `stratumd purge --member <did>` deletes that key's pod directory and root ACL and records it in the audit log. It refuses when the member is in any state but `removed` or `cancelled`, when the grace period has not passed, when the state directory is in use by a running controller, and for a path that is not a direct child of the pod data directory or is a symbolic link. It deletes nothing belonging to any other key. | Controller tests including a symlink and a neighbouring pod; end-to-end hash of the other tenant's pod before and after. |
-| E3a.17 | Nothing deletes pod data except `purge` and restore. | Review of every writer of the pod data path; a test that a removed member's data is intact after the grace period with no purge run. |
-| E3a.18 | An invitation for a `removed` or `cancelled` key is refused 409 `pod_data_present` while its pod directory or root ACL exists. After purge it is accepted; the member joins under generation 2 with an empty pod and a new profile document. | End-to-end across remove, purge and rejoin. |
-| E3a.19 | The controller measures each pod at least every 60 s. A pod over `limits.pod_bytes_per_tenant` is `over_quota` in the next directory revision; the gate then answers `PUT` to it with 507 before reading a body and still serves `GET`, `HEAD` and `DELETE`. Deleting below the limit clears it at the next measurement. Another tenant's writes are unaffected throughout. | Controller test with a controlled clock; end-to-end filling one pod. |
-| E3a.20 | A Step 2 state database upgrades in place: every member keeps their state, gains generation 1, and the audit chain continues. A database with members in every Step 2 state is the fixture. | Migration test on a committed fixture. |
-| E3a.21 | A gate that reads a member state it does not know refuses that member in both roles. | Gate test with an invented state. |
-| E3a.22 | Every new administrator route is refused without the administrator's signature, answers a resend with the stored response, and refuses an operation ID reused against another member. | Controller tests, as for Step 2's routes. |
-| E3a.23 | The published crates are released as `0.1.0-alpha.3` with the new states, routes and commands documented; `cargo doc` is warning-free and each new public item has an example. | The Step 1 release checks. |
-| E3a.24 | On the target host, as a second project beside the operator's node: two tenants; B suspended and refused within the bound while A works; B's profile readable; B resumed; B suspended again, archived, removed, purged after a grace period set to 0, invited again and joined with an empty pod; one pod filled past a small quota and refused. The operator's own node is untouched. | Host trial, evidence in `docs/evidence/step-3/`. |
+| E3a.1 | `stratum member suspend <did>` moves a `provisioned` or `active` member to `suspended`, raises the suspension number, audits actor, target, generation and operation, and publishes a directory revision in the same transaction. From any other state it is 409 and changes nothing. Resume, archive, remove, purge, re-admission and each change of `over_quota` are audited with the same fields. | Store and controller tests for every source state and every audited act. |
+| E3a.2 | Enforcement is `enforcing`, then `enforced` when the gate polls holding the revision while that suspension is current, or 335 s after the later of controller start and the last answer. A poll after a resume does not mark the ended suspension enforced; a second suspension starts at `enforcing`. After a controller restart it is `enforcing` until the gate polls in the new epoch. A second gate boot identifier is refused. | Controller tests with a scripted gate and a controlled clock: suspend, resume, poll; crash after commit before any poll; delayed answer; second gate. |
+| E3a.3 | From a gate holding the revision: every signed request by the suspended member, to any pod, is 403 `suspended`; every signed request by any member to the suspended member's pod is 403 `suspended`, the owner's signed read and write of their own profile included; none reaches the pod server. From a gate whose lease ran out, 503 `lease_expired`. `redeem` and `confirm` by a suspended key are 403 before any stored response is read. | Gate tests for each method, both directions, asserting the upstream saw nothing; controller tests for the admission routes. |
+| E3a.4 | A request signed by suspended member B against A's pod is refused although A's ACL still grants B. | End-to-end: A grants B, B reads, B is suspended, B is refused, A's ACL is unchanged. |
+| E3a.5 | Suspension needs no member key and sends nothing to the pod server. | End-to-end with the member's key file deleted before the suspension: a recording upstream sees zero requests during it, and the pod data hash is unchanged. |
+| E3a.6 | A `PUT` whose body is still arriving when the gate takes the suspension is refused after the body and never forwarded; so is A's upload into B's pod. A request already forwarded completes. On the target host, with the gate connected and a control stream of successful requests running, the time from the controller's commit to the first 403 `suspended` is under 2 s for a request by the member and for a request to their pod. | Gate tests with an upload in flight in each direction; timed run on the host. A replayed event does not count as the refusal. |
+| E3a.7 | `stratum member resume <did>` returns the member to the state it had, `provisioned` or `active`, and their access and others' access to their pod work again. A grant another member withdrew during the suspension stays withdrawn. | End-to-end, once for each remembered state. |
+| E3a.8 | Suspension and resumption survive a controller restart and a backup and restore. | Restart test. Restore tests for three fixtures: suspended; suspended then resumed to `provisioned`; suspended then resumed to `active`. Each checks the first directory, access and the pod data. |
+| E3a.9 | A restore reinstates the membership the backup held, exactly. `verify-restore` and `restore` print every member with state and generation, so the administrator can see who must be suspended or removed again. The guide says to start the node, re-apply those, and only then start the gate. | Restore test from a backup taken before a suspension, before a removal and before a purge; the printed list; the guide. |
+| E3a.10 | A suspended member holds their slot: with every slot used, suspending one does not let another join; removing one does. The store's count and the code's rule agree for every state. | Store tests, one racing a re-admission against another redemption for the last slot. |
+| E3a.11 | `stratum join` writes the card and its ACL while `provisioned`, before confirming, with exactly the document and ACL described. `stratum profile init` does the same for an existing member, leaves a card that names the owner, reports a card that does not, and changes nothing on repeat. `stratum profile show <did>` reads any member's profile without a key. | Client tests comparing the parsed statements; an interrupted join resumed; a customised card; end-to-end reading it back unsigned. |
+| E3a.12 | An unsigned `GET` or `HEAD` of exactly the profile path is served for a `provisioned`, `active` or `suspended` owner and is 404, with identical fields and body, for any other key. With the pod's root ACL private, a neighbouring private file is refused. | Gate tests; end-to-end against the real pod server. |
+| E3a.13 | Every other unsigned request is refused exactly as in Step 2. The raw-byte list includes `card.acl`, `card/`, `Card`, `profile/`, `card.meta`, `card.meta.json`, `profile//card`, `profile/./card`, `profile/x/../card`, `profile/%2e/card`, `card%00`, an upper-case key, a bare `?`, a query, a body, an empty `Authorization`, and every other method. With a public `acl:default` on `profile/`, unsigned requests for the listing and for neighbours are still refused by the gate. | Gate refusal table as raw bytes; end-to-end with the container ACL made public. |
+| E3a.14 | The profile request reaches the pod server with no `Authorization`, no conditional or range field, `Accept: text/turtle` whatever the caller sent, and only the fixed forwarded fields. The answer carries exactly the seven permitted fields. A private card, a deleted card, a card stored with another content type and a card over 64 KiB are each 404. A 33rd concurrent unsigned read is 503; one that does not finish in 10 s is closed. A signed request after an unsigned one on the same connection is verified normally. | Gate tests inspecting the upstream request and the response; end-to-end with the ACL replaced by an owner-only one, with the card deleted, and with the owner changing the content type. |
+| E3a.15 | While B is suspended, B's existing public profile is readable unsigned and every other resource of B's is refused. A member suspended before any profile existed has none, and the answer is 404. | End-to-end, both cases. |
+| E3a.16 | `stratum member archive <did>` is refused unless the member is `suspended` and that suspension is `enforced`, and 409 while a backup or another archive runs. It pauses writes, waits for the gate to report drained, and writes one directory holding the encrypted archive and the signed manifest described. `stratumd verify-archive` checks the signer, the hash and size, a complete authenticated stream, Step 2's extraction limits, and the entry and byte counts. | Controller tests, including a write by another tenant held during the pause; end-to-end comparing the unpacked bytes with what the tenant wrote. |
+| E3a.17 | `stratum member remove <did>` moves a `suspended` member to `removed`, frees the slot, stores `purge_not_before`, revokes that key's unredeemed invitations, and prints that other members' grants to the key are untouched. With an archive required it is 409 `archive_required` unless an archive exists for this generation and suspension number; archive, resume, write, suspend, remove is refused. A waiver is audited. A removed key is 404 as an owner and 403 as a requester and is not in the directory. | Store, controller and gate tests. |
+| E3a.18 | `stratumd purge --member <did>` deletes exactly that key's pod data, auditing `purge.begun` and `purge.done`, and prints the archive reference or the waiver first. It refuses for a member in any state but `removed` or `cancelled`, before `purge_not_before`, when the clock is behind the last audit entry, and while `serve` or `restore` holds the state lock. It deletes nothing of any other key, including a key that is a prefix-neighbour by name. A purge killed between any two steps finishes when run again. | Controller tests: a symbolic link swapped in between check and delete, a nested mount, a neighbouring pod, each kill point, a grace changed to 0 after removal; end-to-end hash of the other tenant's pod before and after. |
+| E3a.19 | No background process deletes pod data. Repair and the reconciler refuse `suspended` and `removed` members before any external call. | Review of every writer of the pod data path; a test that a removed member's data is intact after the grace with no purge run; repair tests. |
+| E3a.20 | An invitation for a `removed` or `cancelled` key is 409 `pod_data_present` while any of its pod data exists, at issue and again at redemption. After purge it is accepted; the member joins under the next generation with an empty pod and a new profile. An invitation issued under generation 1 does not admit generation 2. An operation ID from generation 1 reused in generation 2 is 409. A cancelled key that never had pod data is admitted without a purge. | End-to-end across remove, purge and rejoin; store tests for the invitation, the operation ID and data appearing between issue and redemption. |
+| E3a.21 | The controller measures each pod as described. A pod over the limit is `over_quota` in the next directory revision; the gate then answers `PUT` to it with 507 without reading a body, also for a `PUT` whose body was arriving when the flag landed, and still serves `GET`, `HEAD` and `DELETE`. Deleting below the limit clears it at the next measurement. A limit of 0 never sets it. A measurement for an earlier generation, or a failed one, does not clear it; a restart keeps it. Another tenant's writes are unaffected. | Controller tests with a controlled clock and a tree with hard links, links and metadata files; gate tests; end-to-end filling one pod. |
+| E3a.22 | On the target host a pod of 1,000,000 small files is measured without holding up a suspension made during the walk. | Host trial. |
+| E3a.23 | A Step 2 state database, and a Step 1 one, upgrade in place to the same schema a fresh database has: every member keeps their state and gains generation 1; the audit chain verifies from a checkpoint taken before the migration; a failure during the copy or the version update rolls everything back; a second open changes nothing. The Step 2 binary refuses the upgraded database and leaves it unchanged. | Migration tests on committed fixtures with members in every Step 2 state. |
+| E3a.24 | A gate that reads a member state it does not know refuses that member in both roles and keeps serving the others. | Gate test with an invented state beside a valid member. |
+| E3a.25 | Every new administrator route is refused without the administrator's signature. Each `POST` answers a resend with the stored response and is 409 for an operation ID reused with another action, member, generation or body. `GET /members/{pk}` is never stored and reports current enforcement. | Controller tests, as for Step 2's routes. |
+| E3a.26 | Both configuration fields have the stated defaults and zero behaviour and change the public configuration hash. | Configuration tests. |
+| E3a.27 | The published crates are released as `0.1.0-alpha.3` with the new states, routes and commands documented; `cargo doc` is warning-free and each new public item has an example. | The Step 1 release checks. |
+| E3a.28 | On the target host, as a second project beside the operator's node: two tenants; B suspended and refused within the bound while A works; B's profile readable; B resumed; B suspended again, archived, removed, purged after a grace set to 0, invited again and joined with an empty pod; one pod filled past a small quota and refused. The operator's own node is untouched. | Host trial, evidence in `docs/evidence/step-3/`. |
 
 ## Deployment
 
 The Compose file gains one profile-gated one-off service, `purge`, shaped like `restore`: the node image, no network, the state volume and the pod data volume mounted read-write, never started by `up`. The controller's pod data mount stays read-only. Nothing else changes: no new network, port, volume or long-running service.
 
-`purge` runs with the node stopped, because it opens the state database for writing. The gate and the pod server may stay up: the gate has refused that key since removal, and its lease on the last directory runs out within 300 seconds of the node stopping, so tenants see a short outage, the same as for any node restart longer than the lease.
+`purge` runs with all three services stopped. Tenants see an outage for as long as it takes, which is the cost of deleting with nothing else able to write.
+
+Upgrade order from Step 2: take and verify a backup; upgrade the gate; upgrade the node; suspend nobody until both are done. There is no downgrade short of restoring that backup with the Step 2 images.
+
+## What this supersedes in Step 2
+
+| Step 2 said | Step 3a says |
+|---|---|
+| Any owner who is not `active` is 404 | A `suspended` owner is 403 `suspended` |
+| Every pod request needs a signature | One unsigned read per pod, the profile document |
+| Membership is disclosed only to members | The profile path discloses it to anyone |
+| A `cancelled` key cannot be admitted again | It can, after purge or where no pod data exists, under a new generation |
+| Capacity counts `reserved`, `provisioned` and `active` | It also counts `suspended` |
+| A stored response is returned before state is examined | Not for `redeem` and `confirm` by a suspended key |
+| The gate tests membership before the body only | Also after the body, under the permit lock |
+| An operation ID is bound to its target | Also to its action, generation and body |
 
 ## What Step 3b will add
 
@@ -139,20 +212,66 @@ Decisions already taken, so that Step 3a does not close a door:
 - **The workspace volume is a directory per tenant with a size limit enforced by the host's filesystem,** prepared by the host's root, and bind-mounted. Docker's own volume size option does not work under a rootless daemon.
 - **`stratum-node-sdk` stays unpublished** until a second consumer exists.
 
+## Accepted limits
+
+| Limit | Why it is accepted |
+|---|---|
+| Restoring a backup brings back the membership it held, so a member suspended, removed or purged since is back as they were | A record of later revocations would have to live outside what a disaster destroys. Restore prints the membership so the administrator re-applies it before starting the gate (E3a.9). Owner-level; see below. |
+| A returning key regains access other members' ACLs still grant | ACLs name keys, and the node cannot read them. Stated at removal. Owner-level; see below. |
+| The quota can be overshot by an unbounded amount within one measuring interval | The gate holds no state and the pod server has no quota. |
+| An over-quota owner cannot replace a file with a smaller one | One rule is simpler than a carve-out; the administrator can raise the limit. |
+| Purge needs the whole node stopped | It is rare, and it is the only way to be sure nothing else writes. |
+| Anyone can learn whether a key is a current member | The public profile is the purpose. |
+
+Two of these are the owner's to overturn: the restore behaviour (the alternative is a revocation log kept in the control volume and applied by restore) and re-admission of the same key (the alternative is to refuse a departed key for good).
+
 ## Contract changes
 
 | Change | Why |
 |---|---|
 | Step 3 is split into 3a (this file) and 3b | Two bodies of work with no shared code; 3b needs host changes that 3a does not, and suspension has to exist before running work does. |
-| A suspended owner's pod answers 403, not Step 2's 404 | D04 and R07 say 403; it reveals nothing a member cannot already learn. Step 2 promised to settle this here. |
-| Only the profile document is readable without a signature | Step 2 deferred "resources an owner has made public" to Step 3. General public reads belong with the public origin, where there are callers who hold no key; the profile is the one R07 needs now. |
+| A suspended owner's pod answers 403, not Step 2's 404 | D04 and R07 say 403. Step 2 promised to settle this here. |
+| Only the profile document is readable without a signature | Step 2 deferred "resources an owner has made public" to Step 3. General public reads belong with the public origin; the profile is the one R07 needs now. |
 | The owner's client writes the profile | The controller has no pod access over HTTP and must not gain it. |
-| The gate matches the profile path byte for byte, fixes `Accept`, filters response fields and turns every upstream refusal into 404 | Measured against the pod server (`docs/evidence/step-3/profile-spike.md`): it serves the document under several equivalent paths, offers JSON-LD with absolute IRIs, and returns `Link` and `Updates-Via` fields. Revision 1 passed the pod server's refusal back. |
-| A pod on disk is the directory plus the sibling files named for the key | Measured: the pod server writes a container's ACL and metadata files beside the directory. A purge that removed only the directory would leave them and block re-admission. |
-| The profile ACL names the owner with control as well as everyone with read | Measured: an ACL on one resource replaces the inherited one, and the pod server refuses an ACL that would lock the owner out. |
+| The gate matches the profile path byte for byte, fixes `Accept`, filters response fields and turns every upstream refusal into 404 | Measured against the pod server: it serves the document under several equivalent paths, offers JSON-LD with absolute IRIs, and returns `Link` and `Updates-Via` fields. |
+| A pod on disk is the directory plus the sibling files named for the key | Measured: the pod server writes a container's ACL and metadata beside the directory. |
+| The profile ACL names the owner with control as well as everyone with read | Measured: an ACL on one resource replaces the inherited one. |
 | `authority_rev` is not added | Nothing reads it until sessions exist. R07's "increments `authority_rev`" is met in Step 4b. |
-| Departure is two acts, remove then purge, and purge is never automatic | Deleting a person's data cannot be undone. The design's "after the same grace period" is kept as the earliest moment purge is allowed, not as a timer. |
-| Re-admission reuses the key's row under a new generation, only after purge | Keeps Step 2's one row per key while letting a person return; refuses to hand old data to a new membership silently. |
+| Departure is two acts, remove then purge, and purge is never automatic | Deleting a person's data cannot be undone. The design's grace period is the earliest moment purge is allowed, not a timer. |
+| Re-admission reuses the key's row under a new generation, only after purge | Keeps one row per key while letting a person return without inheriting old data. |
 | "Record and retry incomplete external revocations" is not in 3a | It concerns application grants, which arrive in 3b. |
-| The quota is a measured limit with a stated overshoot | The gate holds no state and the pod server offers no quota; a hard limit would need the filesystem. Step 3b's workspace volume gets a hard one. |
+| The quota is soft and sampled, with no stated bound | Revision 1 claimed a bound that was false. |
 | The administrator's archive is not the owner's export | The node cannot read a pod over HTTP as its owner; it reads the data directory, as backup does. |
+| Revision 2: enforcement is per suspension, for one gate, with a 335 s fallback and no claim across restarts | Review D01, D02, D03, D06. |
+| Revision 2: the gate re-tests membership and quota after the body; archive uses the backup pause | Review D09, D10, D26, D42. A write in flight could otherwise land after an archive. |
+| Revision 2: purge needs every service stopped, deletes by descriptor, is resumable, and the grace is fixed at removal | Review D22 to D25. |
+| Revision 2: invitations and operation IDs carry the generation | Review D30, D31. |
+| Revision 2: the compatibility claim about a Step 2 gate is withdrawn; upgrade order stated | Review D05. It was false. |
+
+## Review dispositions
+
+Findings are in [step-3a-design-review.md](step-3a-design-review.md).
+
+| Findings | Answer | Where |
+|---|---|---|
+| D01, D02, D03, D06, D12 | Changed | Suspension; E3a.2, E3a.6 |
+| D04 | Accepted limit, stated, with the printed list | E3a.9; Accepted limits |
+| D05, D48, D49 | Changed | Wire shapes (Directory, Store); Deployment; E3a.24 |
+| D07 | Changed | Suspension; E3a.3 |
+| D08 | Changed | Gate decisions, step 8 |
+| D09, D10, D42 | Changed | Suspension; Gate decisions, step 9; E3a.6 |
+| D11, D20 | Changed | Delivers; The profile document; E3a.15 |
+| D13, D14, D15 | Settled by experiment, tests added | The profile document; E3a.12, E3a.13 |
+| D16, D17 | Changed; D17's hardening text and test adopted | The profile document; E3a.13, E3a.14 |
+| D18, D21 | Changed | The profile document; E3a.14 |
+| D19 | Accepted, stated | Trust boundary |
+| D22, D23, D24, D25 | Changed | Removal; E3a.18 |
+| D26, D27, D28 | Changed. The manifest holds counts, bytes and a hash, not a hash per entry | Removal; E3a.16, E3a.17 |
+| D29, D37 | Changed | Member states; Removal; E3a.10, E3a.19 |
+| D30, D31, D35, D36 | Changed | Removal; E3a.20 |
+| D32 | Changed: a 120 s floor on the grace | Removal |
+| D33, D34 | Accepted limits, stated | Removal; Accepted limits |
+| D38 to D41, D43, D44, D45 | Changed. D44's carve-out for small files not adopted | Quota; E3a.21, E3a.22 |
+| D46, D47 | Changed | Wire shapes (Store); E3a.23 |
+| D50, D56 | Changed | Left out; What this supersedes |
+| D51, D52, D53, D54, D55 | Changed | E3a.5, E3a.8, E3a.11, E3a.25, E3a.1, E3a.26 |

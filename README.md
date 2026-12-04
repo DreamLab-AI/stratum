@@ -37,7 +37,7 @@ The first build step: a node you can start, claim, configure, back up and restor
 | **Configuration** | Changes are previewed as a diff, applied as numbered revisions, and written back to a commented `stratum.toml` without losing the comments. |
 | **Backup and restore** | A backup is a signed manifest, the database, the configuration, and the node key encrypted to post-quantum `age` recipients. Restore is offline and is verified before the node is trusted again. |
 
-Not here yet: workers, federation, TLS or any remote access. See the [roadmap](#roadmap).
+Not here yet: suspending or removing a member, running applications or a workspace inside the node, workers, federation, TLS or any remote access. See the [roadmap](#roadmap).
 
 ### Members and pods
 
@@ -273,7 +273,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 | Pod access | Operator-wide | Per member, by owner-signed grant |
 | Key custody | Operator and agent keys on the box | Member keys stay on member devices |
 | Build | Nix flake | Digest-pinned OCI images and Compose |
-| Status | Running | First build step, alpha |
+| Status | Running | Second build step, alpha |
 
 **Federation with Agentbox is deferred.** Stratum's side is designed and will be proved against a fixture peer running Agentbox's unmodified bridge binary. The live exchange waits for changes on the Agentbox side: a peer relay, client mesh mode and an allowlist that can be reloaded at runtime.
 
@@ -296,7 +296,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 - [x] **Step 1 · Fresh install.** Boot an unconfigured, supply-chain-pinned Compose project and configure it only through the setup interface and CLI. Minimal backup and restore.
 - [x] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Released in `0.1.0-alpha.2`: [contract](docs/expectations/step-2.md).
 - [ ] **Public origin.** Serve the canonical name through a tunnel with TLS, and give the client a TLS transport. Until then everything runs on loopback.
-- [ ] **Step 3a · Suspension and departure.** Suspend, resume, archive and remove a member without their key; a public profile document per pod; a size limit per pod. [Contract](docs/expectations/step-3a.md), under design review.
+- [ ] **Step 3a · Suspension and departure.** Suspend, resume, archive and remove a member without their key; a public profile document per pod; a size limit per pod. The [contract](docs/expectations/step-3a.md) is settled after an [independent design review](docs/expectations/step-3a-design-review.md) and an experiment against the pod server; the build is next.
 - [ ] **Step 3b · Isolated work and revocation.** Run the same application image for both members on a separate tenant daemon under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and that suspension stops running work.
 - [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
 - [ ] **Step 4b · Sessions, instructions and skills.** Per-member agent sessions with `stratum attach` over an authenticated stream.
