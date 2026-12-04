@@ -44,53 +44,96 @@ Not here yet: members, pods, the gate, workers, federation, TLS or any remote ac
 </p>
 <p align="center"><sub>The setup page of a fresh node, served on loopback. It never handles a private key: it describes each field and prints the <code>stratum</code> commands to run. <a href="assets/screenshots/setup-page-claimed-node.png">The same page after the node is claimed.</a></sub></p>
 
-Claiming that node from the command line:
+## Quick start
 
-```console
-$ stratum setup --token-file ./bootstrap-token --expect-node did:nostr:c662ba2e… --set node.name=trial-node
--name = "stratum"
-+name = "trial-node"
-changes:
-  node.name: "stratum" -> "trial-node" (live)
-claim body:
-  node: did:nostr:c662ba2e…
-  claimant: did:nostr:e9223d40…
-  config sha256: 58b821e9…
-the claim binds did:nostr:e9223d40… as the administrator of did:nostr:c662ba2e…
-revision: 1
-$ stratum status
-status: ready
-revision: head 1, active 1
-```
+One container on one machine, driven entirely from a terminal, so it works over SSH on a headless host. You need Docker with Compose (rootless Docker under a dedicated user is a good fit) and `git`. Nothing here opens a port to the network: the node answers on the host's loopback address only.
 
-<sub>Output shortened; the keys are throwaway.</sub>
-
-### Try it in a container
+**1. Start the node.** The first build takes a few minutes.
 
 ```sh
+git clone https://github.com/DreamLab-AI/stratum && cd stratum
 docker compose -f deploy/compose.yml up -d --build
 ```
 
-One container, published on the host's loopback address only. [deploy/README.md](deploy/README.md) covers claiming the node, backup and restore.
-
-### Try it from source
-
-Needs Rust 1.89 or later.
+**2. Get the client.** It is in the image; copy it onto your path.
 
 ```sh
-cargo build --release
-./target/release/stratumd serve --state-dir ./state --listen 127.0.0.1:7460
+mkdir -p ~/.local/bin
+docker compose -f deploy/compose.yml cp node:/usr/local/bin/stratum ~/.local/bin/stratum
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-In a second terminal:
+**3. Choose the administrator key.** This key will own the node. Either generate one:
 
 ```sh
-./target/release/stratum key generate --out ./operator.nsec
-./target/release/stratum --key-file ./operator.nsec setup --token-file ./state/bootstrap-token
-./target/release/stratum status
+mkdir -p -m 700 ~/.config/stratum
+stratum key generate --out ~/.config/stratum/operator.nsec
 ```
 
-The setup page is at `http://127.0.0.1:7460/setup`. The client's own [README](crates/stratum-node-cli/README.md) covers configuration changes, backup and restore.
+or use a Nostr key you already hold, by putting its `nsec1…` line in that file yourself (`chmod 600` it; paste it into an editor, not onto a command line). Then:
+
+```sh
+export STRATUM_KEY_FILE=~/.config/stratum/operator.nsec
+```
+
+**4. Claim the node.** A fresh node writes a one-time token and prints its own identity. Fetch both, then claim:
+
+```sh
+(umask 077; docker compose -f deploy/compose.yml cp node:/var/lib/stratum/state/bootstrap-token ~/.config/stratum/bootstrap-token)
+NODE=$(docker compose -f deploy/compose.yml logs node | grep -o 'did:nostr:[0-9a-f]\{64\}' | head -1)
+echo "$NODE"
+
+stratum setup --token-file ~/.config/stratum/bootstrap-token --expect-node "$NODE" --set node.name=my-node
+```
+
+`setup` shows the configuration change and the claim it is about to sign, and asks before sending. Afterwards the token is spent:
+
+```sh
+rm ~/.config/stratum/bootstrap-token
+stratum status
+```
+
+```console
+status: ready
+node: did:nostr:c662ba2e…
+revision: head 1, active 1
+```
+
+**5. Set up backups.** A backup encrypts the node's key to a post-quantum [`age`](https://age-encryption.org) recipient (`age` 1.3 or later), and is refused until one is configured.
+
+```sh
+age-keygen -pq -o ~/.config/stratum/backup-identity.txt
+stratum config apply --set "backup.age_recipients=$(age-keygen -y ~/.config/stratum/backup-identity.txt)"
+stratum backup
+```
+
+Move `backup-identity.txt` off this machine: it is what decrypts the node key in every backup.
+
+**From here.** `stratum config show`, `stratum config preview --set path=value` and `stratum config apply --set path=value` change the configuration; `stratum audit checkpoint` shows the head of the audit log. [deploy/README.md](deploy/README.md) covers restore, and the client's [README](crates/stratum-node-cli/README.md) lists every command.
+
+<details>
+<summary>The setup page, from a headless host</summary>
+
+The node also serves a read-only setup page that describes every field and prints the commands to run. It is on loopback, so from another machine forward the port over SSH and open <code>http://127.0.0.1:7460/setup</code> locally:
+
+```sh
+ssh -L 7460:127.0.0.1:7460 you@the-host
+```
+
+It never handles a key, and nothing in the quick start needs it.
+</details>
+
+<details>
+<summary>Starting again, or running from source</summary>
+
+To throw the node away, including its identity and state:
+
+```sh
+docker compose -f deploy/compose.yml down -v
+```
+
+Without a container (Rust 1.89 or later): `cargo build --release`, then `./target/release/stratumd serve --state-dir ./state --listen 127.0.0.1:7460`. The token is then at `./state/bootstrap-token` and the client at `./target/release/stratum`.
+</details>
 
 ## What Stratum is
 
