@@ -120,8 +120,10 @@ impl Output {
     }
 
     /// Reports a failed command on standard error: `error: <message>` and
-    /// its causes, then any validation details. Under `--json` the report is
-    /// one JSON object, `{"error": {"code", "message", "details"}, "exit_code"}`.
+    /// its causes, then any validation details, then a `hint:` line when
+    /// [`CliError::hint`] has one. Under `--json` the report is one JSON
+    /// object, `{"error": {"code", "message", "details", "hint"}, "exit_code"}`,
+    /// where `hint` is `null` when there is none.
     ///
     /// Failures to write the report itself are ignored: there is nowhere
     /// left to report them.
@@ -134,6 +136,7 @@ impl Output {
                     "code": error.code(),
                     "message": message,
                     "details": error.details(),
+                    "hint": error.hint(),
                 },
                 "exit_code": error.exit_code(),
             });
@@ -142,6 +145,9 @@ impl Output {
             let _written = writeln!(err, "{}", redact(&format!("error: {message}")));
             for detail in error.details() {
                 let _detail = writeln!(err, "{}", redact(&format!("  {detail}")));
+            }
+            if let Some(hint) = error.hint() {
+                let _hint = writeln!(err, "hint: {hint}");
             }
         }
         let _flushed = err.flush();

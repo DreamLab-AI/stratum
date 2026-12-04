@@ -14,7 +14,9 @@ use stratum_node_core::{NostrSecretKey, PodPath, Sha256Digest, UnixTime};
 use crate::client::{self, MAX_RESPONSE_BYTES};
 use crate::error::CliError;
 use crate::exit;
-use crate::gate::{self, GateClient, Head, Request, Route, ANY, LD_JSON, MAX_LISTING_BYTES};
+use crate::gate::{
+    self, GateClient, Head, Request, Route, ANY, LD_JSON, MAX_LISTING_BYTES, SUSPENDED,
+};
 use crate::listing::{self, Child};
 use crate::origin::GateTarget;
 use crate::output::sanitize;
@@ -431,8 +433,24 @@ impl Walk<'_> {
         Ok(true)
     }
 
+    /// Fails with the gate's `suspended` refusal when a signed read of the
+    /// pod root is refused that way: an export cannot finish once the
+    /// owner is suspended, and its archive would be missing entries.
+    fn abort_if_suspended(&self) -> Result<(), CliError> {
+        let response = self.gate.fetch(
+            &Request::new("GET", self.root.as_str(), LD_JSON),
+            Some(self.key),
+            MAX_LISTING_BYTES,
+        )?;
+        if gate::envelope_code(&response.body).as_deref() == Some(SUSPENDED) {
+            return Err(response.into_error(Route::Pod));
+        }
+        Ok(())
+    }
+
     /// After the walk: asks again for every resource's entity tag and every
     /// container's listing, and records what changed or vanished meanwhile.
+    /// A `suspended` refusal ends the export with that error.
     fn verify(&mut self) -> Result<(), CliError> {
         let files: Vec<Entry> = self
             .entries
@@ -447,6 +465,11 @@ impl Walk<'_> {
                 MAX_RESPONSE_BYTES,
             )?;
             let head: &Head = &response.head;
+            if head.status == 403 {
+                // A `HEAD` refusal has no body to name its reason, so ask
+                // once whether the gate now refuses this member outright.
+                self.abort_if_suspended()?;
+            }
             if head.status == 404 {
                 self.vanished.push(entry.path);
             } else if head.is_success() {
@@ -477,6 +500,9 @@ impl Walk<'_> {
             if response.head.status == 404 {
                 self.vanished.push(container.clone());
                 continue;
+            }
+            if gate::envelope_code(&response.body).as_deref() == Some(SUSPENDED) {
+                return Err(response.into_error(Route::Pod));
             }
             if !response.head.is_success() {
                 self.unverified

@@ -43,6 +43,9 @@ zeroize.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+# Parses the profile card and ACL the client writes, so tests compare RDF
+# statements rather than bytes (E3a.11). Test-only; not shipped.
+oxttl = { version = "0.2.4", default-features = false }
 tempfile.workspace = true
 
 [lints]

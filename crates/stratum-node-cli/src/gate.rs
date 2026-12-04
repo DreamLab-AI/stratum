@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
-use stratum_node_core::{NostrSecretKey, Sha256Digest};
+use stratum_node_core::{ErrorCode, NostrSecretKey, Sha256Digest};
 
 use crate::client::{self, MAX_RESPONSE_BYTES};
 use crate::error::CliError;
@@ -170,6 +170,17 @@ pub(crate) fn error_from(head: &Head, body: &[u8], route: Route) -> CliError {
             details: Vec::new(),
         },
     }
+}
+
+/// The gate's refusal code for a suspended requester or owner.
+pub(crate) const SUSPENDED: &str = ErrorCode::SUSPENDED.as_str();
+
+/// Returns the `error.code` of a body in the error envelope, or `None` for
+/// any other body.
+pub(crate) fn envelope_code(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<ErrorEnvelope>(body)
+        .ok()
+        .map(|envelope| envelope.error.code)
 }
 
 /// Names a bare HTTP status with the error code the contract uses for it.

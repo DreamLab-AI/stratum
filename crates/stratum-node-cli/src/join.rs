@@ -5,16 +5,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as Json};
 use stratum_node_core::{
-    admission_notice_v1_sha256, AdmissionClaim, AdmissionFields, DidNostr, InvitationId,
-    MemberState, NostrSecretKey, PodPath, Sha256Digest,
+    admission_notice_v1_sha256, profile_card_path, AdmissionClaim, AdmissionFields, DidNostr,
+    InvitationId, MemberState, NostrSecretKey, PodPath, Sha256Digest,
 };
 
 use crate::client::{self, MAX_RESPONSE_BYTES};
 use crate::error::CliError;
 use crate::exit;
-use crate::gate::{GateClient, Precondition, Request, Route, ANY, JSON};
+use crate::gate::{self, GateClient, Precondition, Request, Route, ANY, JSON};
 use crate::origin::GateTarget;
 use crate::output::sanitize;
+use crate::profile::{self, CardOutcome, Conflicting};
 use crate::session::{to_body, Confirmation, Session};
 use crate::wire::{ConfirmRequest, ConfirmResponse, NoticeResponse, OperationResponse};
 
@@ -85,7 +86,15 @@ impl Session {
     ///    reports one.
     /// 5. Write a probe resource in the pod (create only), read it back and
     ///    compare, and delete it.
-    /// 6. Confirm, and print the pod URL.
+    /// 6. Write the public profile document while the member is still
+    ///    `provisioned`: the card `/pods/<pk>/profile/card` and then its ACL
+    ///    `/pods/<pk>/profile/card.acl`, each read first and created with
+    ///    `If-None-Match: *` only when missing, so a resumed run neither
+    ///    fails nor writes twice. An existing card that names the caller is
+    ///    left alone; one that does not is reported and left alone, with no
+    ///    ACL written, and the join continues (`stratum profile init
+    ///    --replace` fixes it later). See [`Session::profile_init`].
+    /// 7. Confirm, and print the pod URL.
     ///
     /// Every request is signed with a fresh event over the canonical URL;
     /// only the single resend reuses one. Every pod URL the node reports must
@@ -94,12 +103,13 @@ impl Session {
     /// # Errors
     ///
     /// [`CliError::Refused`] for a notice from another node or with another
-    /// hash, a cancelled membership, a response naming another member or pod
-    /// URL, or a probe that does not read back; [`CliError::NotConfirmed`];
+    /// hash, a cancelled or removed membership, a response naming another
+    /// member or pod URL, or a probe that does not read back; [`CliError::NotConfirmed`];
     /// [`CliError::TimedOut`] when provisioning does not finish in time
     /// (rerun `join` to continue); and key, transport and server errors
     /// (`invitation_refused`, `invitations_disabled`, `capacity_exhausted`,
-    /// `too_many_requests` among them).
+    /// `too_many_requests`, `suspended`, `pod_data_present` and
+    /// `insufficient_storage` among them).
     pub fn join(&self, target: &GateTarget, options: &JoinOptions) -> Result<u8, CliError> {
         let key = self.key()?;
         let me = key.public();
@@ -140,6 +150,18 @@ impl Session {
         }
 
         let (probe, probe_sha256) = self.probe(&gate, &key, &me)?;
+        let profile = profile::ensure_profile(&gate, &key, Conflicting::Report)?;
+        let card_path = profile_card_path(&me);
+        profile.note(*self.output(), &card_path)?;
+        if matches!(profile.card, CardOutcome::Conflict(_)) {
+            self.output().note(
+                "the join continues; run `stratum profile init --replace` to replace that card \
+                 with the standard one",
+            )?;
+        }
+        let card_acl = card_path
+            .acl_path()
+            .ok_or_else(|| CliError::Local("the profile card has no ACL path".to_owned()))?;
         let body = to_body(&ConfirmRequest {
             node: options.node,
             operation_id: &operation.operation_id,
@@ -176,10 +198,15 @@ impl Session {
             "redeemed": progress.redeemed,
             "resent": progress.resent,
             "probe": {"path": probe, "sha256": probe_sha256},
+            "profile": profile.to_json(&card_path, &card_acl),
         }))?;
         self.output().line(&format!("member: {me}"))?;
         self.output().line("state: active")?;
         self.output().line(&format!("pod: {pod_url}"))?;
+        self.output().line(&format!(
+            "profile: {}",
+            target.origin().url(card_path.as_str())
+        ))?;
         Ok(exit::OK)
     }
 
@@ -273,6 +300,8 @@ impl Session {
             match operation.state {
                 MemberState::Provisioned | MemberState::Active => return Ok(operation),
                 MemberState::Cancelled => return Err(cancelled()),
+                MemberState::Suspended => return Err(suspended()),
+                MemberState::Removed => return Err(removed()),
                 _ => {}
             }
         }
@@ -379,6 +408,13 @@ fn own_operation(
         Some(key),
         MAX_RESPONSE_BYTES,
     )?;
+    // A suspended member is refused 403 `suspended`: say so now, rather
+    // than show the notice and have the redemption refused after a prompt.
+    if response.head.status == 403
+        && gate::envelope_code(&response.body).as_deref() == Some(gate::SUSPENDED)
+    {
+        return Err(response.into_error(Route::Admission));
+    }
     // A caller who is not a member holds a valid signature and is refused
     // by the route (403 or 404); a 401 means the request itself was refused
     // (clock, replay, signature) and is reported as such.
@@ -386,10 +422,12 @@ fn own_operation(
         return Ok(None);
     }
     let (operation, _raw): (OperationResponse, Json) = response.into_json(Route::Admission)?;
-    if operation.state == MemberState::Cancelled {
-        return Err(cancelled());
+    match operation.state {
+        MemberState::Cancelled => Err(cancelled()),
+        MemberState::Suspended => Err(suspended()),
+        MemberState::Removed => Err(removed()),
+        _ => Ok(Some(operation)),
     }
-    Ok(Some(operation))
 }
 
 /// Checks that an operation names the caller and the caller's pod URL (or,
@@ -415,6 +453,24 @@ fn check_operation(
         )));
     }
     Ok(())
+}
+
+/// The error for a suspended membership.
+fn suspended() -> CliError {
+    CliError::Refused(
+        "the administrator has suspended this membership; nothing can be done with this key on \
+         this node until they resume it"
+            .to_owned(),
+    )
+}
+
+/// The error for a removed membership.
+fn removed() -> CliError {
+    CliError::Refused(
+        "the administrator removed this membership; ask them for a new invitation, which they \
+         can issue once the old pod data has been purged"
+            .to_owned(),
+    )
 }
 
 /// The error for a cancelled membership.

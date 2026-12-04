@@ -9,8 +9,8 @@
 //! | 4 | `status`: the node is `degraded` |
 //! | 5 | The node sent a response that does not follow the API contract |
 //! | 6 | Changes were previewed but not applied: no confirmation |
-//! | 7 | A local check refused the node's answer (claim body, manifest signature, admission notice, probe) |
-//! | 8 | `join`: the pod was not provisioned within `--wait-secs` |
+//! | 7 | A local check refused the node's answer (claim body, manifest signature, admission notice, probe), or a profile card that does not name its owner |
+//! | 8 | A bounded wait ran out: `join` (the pod was not provisioned within `--wait-secs`) or `member suspend --wait` (the suspension was not yet enforced) |
 //! | 9 | `export`: the archive was written, but an entry changed, vanished or was skipped during the walk |
 //! | 10 | Server error `bad_request` |
 //! | 11 | Server error `unauthorized` |
@@ -36,6 +36,9 @@
 //! | 31 | `precondition_failed`: a conditional pod write found another version |
 //! | 32 | Server error `bad_gateway` (the gate got no valid answer upstream) |
 //! | 33 | Server error `gateway_timeout` (the gate's upstream did not answer in time) |
+//! | 34 | Server error `suspended` (the administrator suspended the membership the request depends on) |
+//! | 35 | Server error `archive_required` (`member remove` needs an archive from the current suspension) |
+//! | 36 | Server error `pod_data_present` (the key's earlier pod data has not been purged) |
 //! | 64 | Invalid command line |
 
 /// Success. For `status`, the node is `ready`.
@@ -54,8 +57,10 @@ pub const PROTOCOL: u8 = 5;
 pub const NOT_CONFIRMED: u8 = 6;
 /// A local check refused the node's answer.
 pub const REFUSED: u8 = 7;
-/// `join`: the pod was not provisioned within the wait; rerun `join` to
-/// continue.
+/// A bounded wait ran out. For `join`, the pod was not provisioned within
+/// the wait; rerun `join` to continue. For `member suspend --wait`, the
+/// suspension is still `enforcing`; `member show` reports when it is
+/// `enforced`.
 pub const TIMED_OUT: u8 = 8;
 /// `export`: the archive and manifest were written, but at least one entry
 /// changed, vanished or was skipped during the walk; the manifest lists
@@ -123,6 +128,19 @@ pub const BAD_GATEWAY: u8 = 32;
 /// controller did not answer the gate in time. A write may or may not have
 /// happened; read before writing again.
 pub const GATEWAY_TIMEOUT: u8 = 33;
+/// Server error `suspended` (HTTP 403): the administrator has suspended the
+/// membership the request depends on, the caller's own or the pod owner's.
+/// Signed requests by or to a suspended member are refused until the
+/// administrator resumes it; an existing public profile stays readable.
+pub const SUSPENDED: u8 = 34;
+/// Server error `archive_required` (HTTP 409): `member remove` needs an
+/// archive taken during the member's current suspension. Run
+/// `member archive` first, or waive it with `--no-archive`.
+pub const ARCHIVE_REQUIRED: u8 = 35;
+/// Server error `pod_data_present` (HTTP 409): an invitation or redemption
+/// for a removed or cancelled key whose earlier pod data has not been
+/// purged yet.
+pub const POD_DATA_PRESENT: u8 = 36;
 /// The command line could not be parsed.
 pub const USAGE: u8 = 64;
 
@@ -136,6 +154,7 @@ pub const USAGE: u8 = 64;
 /// assert_eq!(exit::for_server_code("conflict"), exit::CONFLICT);
 /// assert_eq!(exit::for_server_code("request_timeout"), exit::REQUEST_TIMEOUT);
 /// assert_eq!(exit::for_server_code("capacity_exhausted"), exit::CAPACITY_EXHAUSTED);
+/// assert_eq!(exit::for_server_code("suspended"), exit::SUSPENDED);
 /// assert_eq!(exit::for_server_code("something_new"), exit::UNKNOWN_SERVER_ERROR);
 /// ```
 pub fn for_server_code(code: &str) -> u8 {
@@ -163,6 +182,9 @@ pub fn for_server_code(code: &str) -> u8 {
         "precondition_failed" => PRECONDITION_FAILED,
         "bad_gateway" => BAD_GATEWAY,
         "gateway_timeout" => GATEWAY_TIMEOUT,
+        "suspended" => SUSPENDED,
+        "archive_required" => ARCHIVE_REQUIRED,
+        "pod_data_present" => POD_DATA_PRESENT,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

@@ -1,0 +1,661 @@
+//! Step 3a for the client's administrator commands: `member suspend`,
+//! `resume`, `archive`, `remove` and `show` against a fake loopback node
+//! that binds operation IDs to action, member and body bytes, as the
+//! contract requires (E3a.1, E3a.17, E3a.25), and the three new error
+//! codes.
+
+mod gate_support;
+mod support;
+
+use gate_support::StandInGate;
+use serde_json::{json, Value as Json};
+use stratum_node_cli::{exit, CliError};
+use stratum_node_core::{DidNostr, ErrorCode};
+use support::{
+    assert_signed_by_operator, key, lifecycle_member, FakeNode, Fixture, Recorded, Run,
+    NODE_SECRET_HEX, OTHER_SECRET_HEX,
+};
+
+/// The member acted on.
+fn member() -> DidNostr {
+    key(OTHER_SECRET_HEX).public()
+}
+
+/// A bound node with `member()` in `state`.
+fn node_with(state: &str) -> FakeNode {
+    let node = FakeNode::start_bound();
+    node.with(|st| st.members.push(lifecycle_member(member(), state)));
+    node
+}
+
+/// The member's state as the fake node now holds it.
+fn state_of(node: &FakeNode) -> Json {
+    node.with(|st| {
+        st.members
+            .iter()
+            .find(|m| m["did"] == json!(member()))
+            .map_or(Json::Null, |m| m["state"].clone())
+    })
+}
+
+/// The POSTs to member routes, in order.
+fn posts(requests: &[Recorded]) -> Vec<&Recorded> {
+    requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.path.starts_with("/api/v1/members/"))
+        .collect()
+}
+
+fn member_path(action: &str) -> String {
+    format!("/api/v1/members/{}/{action}", member().to_hex())
+}
+
+fn run(fx: &Fixture, node: &FakeNode, args: &[&str]) -> Run {
+    fx.run(&node.url(), args)
+}
+
+#[test]
+fn e3a_1_suspend_sends_the_core_body_signed_and_reports_enforcement() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    let did = member().to_string();
+    let run = run(
+        &fx,
+        &node,
+        &[
+            "member",
+            "suspend",
+            &did,
+            "--yes",
+            "--operation-id",
+            "sus-1",
+        ],
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        run.stdout
+            .contains(&format!("{did}: suspended (suspension 1)")),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("enforcement: enforcing"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("directory revision: 41"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(state_of(&node), json!("suspended"));
+
+    let requests = node.take();
+    let sent = posts(&requests);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, member_path("suspend"));
+    assert_signed_by_operator(sent[0]);
+    assert_eq!(
+        String::from_utf8(sent[0].body.clone()).expect("utf8"),
+        format!(
+            r#"{{"node":"{}","operation_id":"sus-1"}}"#,
+            key(NODE_SECRET_HEX).public()
+        ),
+        "exactly core's MemberActionRequest"
+    );
+
+    // From a state that cannot be suspended, the node's 409 is shown.
+    let run = fx.run(&node.url(), &["member", "suspend", &did, "--yes"]);
+    assert_eq!(run.code, i32::from(exit::CONFLICT), "{}", run.stderr);
+}
+
+#[test]
+fn e3a_1_suspend_without_yes_and_no_terminal_sends_nothing() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    let did = member().to_string();
+    for action in ["suspend", "resume", "archive", "remove"] {
+        let run = run(&fx, &node, &["member", action, &did]);
+        assert_eq!(
+            run.code,
+            i32::from(exit::NOT_CONFIRMED),
+            "{action}: {}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("pass --yes"),
+            "{action}: {}",
+            run.stderr
+        );
+    }
+    assert!(posts(&node.take()).is_empty(), "nothing was sent");
+    assert_eq!(state_of(&node), json!("active"));
+}
+
+#[test]
+fn e3a_2_suspend_wait_reads_the_member_until_enforced() {
+    let fx = Fixture::new();
+    let node = node_with("provisioned");
+    node.with(|st| st.enforce_after_reads = 2);
+    let did = member().to_string();
+    // `--wait` with no value, before the positional DID, must not swallow it.
+    let run = run(&fx, &node, &["member", "suspend", "--wait", &did, "--yes"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        run.stdout.contains("enforcement: enforced"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stderr.contains("waiting up to 330 s"),
+        "default wait: {}",
+        run.stderr
+    );
+    let requests = node.take();
+    let reads: Vec<&Recorded> = requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path == format!("/api/v1/members/{}", member().to_hex()))
+        .collect();
+    assert_eq!(reads.len(), 3, "two enforcing reads, then enforced");
+    for read in &reads {
+        assert_signed_by_operator(read);
+        assert!(read.body.is_empty(), "the read carries no operation id");
+    }
+}
+
+#[test]
+fn e3a_2_suspend_wait_json_and_timeout() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    node.with(|st| st.enforce_after_reads = 1_000);
+    let did = member().to_string();
+    let run = run(
+        &fx,
+        &node,
+        &["member", "suspend", &did, "--wait=1", "--yes"],
+    );
+    assert_eq!(run.code, i32::from(exit::TIMED_OUT), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("still enforcing after 1 s"),
+        "{}",
+        run.stderr
+    );
+
+    let node = node_with("active");
+    node.with(|st| st.enforce_after_reads = 0);
+    let run = run_json(
+        &fx,
+        &node,
+        &["member", "suspend", &did, "--wait=30", "--yes"],
+    );
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let report = run.json();
+    assert_eq!(report["state"], "suspended");
+    assert_eq!(report["enforcement"], "enforced");
+    assert_eq!(report["suspension"], 1);
+    assert_eq!(report["did"], json!(member()));
+    assert!(report["waited_secs"].is_u64(), "{report}");
+}
+
+#[test]
+fn e3a_2_a_wait_stops_when_the_member_is_resumed_meanwhile() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    let did = member().to_string();
+    let mut view = lifecycle_member(member(), "active");
+    for (name, value) in [
+        ("provisioned_at", json!(1_700_000_010)),
+        ("suspended_at", Json::Null),
+        ("cancelled_at", Json::Null),
+        ("removed_at", Json::Null),
+        ("enforcement", Json::Null),
+        ("over_quota", json!(false)),
+        ("pod_bytes", Json::Null),
+        ("measured_at", Json::Null),
+        ("measurement_ms", Json::Null),
+        ("purge_not_before", Json::Null),
+        ("archive", Json::Null),
+    ] {
+        view[name] = value;
+    }
+    node.force(
+        &format!("/api/v1/members/{}", member().to_hex()),
+        200,
+        &view.to_string(),
+    );
+    let run = run(
+        &fx,
+        &node,
+        &["member", "suspend", &did, "--wait=60", "--yes"],
+    );
+    assert_eq!(run.code, i32::from(exit::REFUSED), "{}", run.stderr);
+    assert!(run.stderr.contains("became active"), "{}", run.stderr);
+}
+
+#[test]
+fn e3a_7_resume_returns_the_remembered_state() {
+    let fx = Fixture::new();
+    for remembered in ["provisioned", "active"] {
+        let node = node_with(remembered);
+        let did = member().to_string();
+        assert_eq!(
+            run(&fx, &node, &["member", "suspend", &did, "--yes"]).code,
+            0
+        );
+        let run = run(&fx, &node, &["member", "resume", &did, "--yes"]);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert!(
+            run.stdout
+                .contains(&format!("{did}: resumed, now {remembered}")),
+            "{}",
+            run.stdout
+        );
+        assert_eq!(state_of(&node), json!(remembered));
+        let requests = node.take();
+        let sent = posts(&requests);
+        assert_eq!(sent[1].path, member_path("resume"));
+        let body: Json = serde_json::from_slice(&sent[1].body).expect("json");
+        assert_eq!(
+            body.as_object().map(serde_json::Map::len),
+            Some(2),
+            "node and operation_id only: {body}"
+        );
+    }
+}
+
+#[test]
+fn e3a_16_archive_needs_an_enforced_suspension_and_prints_the_reference() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    node.with(|st| st.enforce_after_reads = 1_000);
+    let did = member().to_string();
+    assert_eq!(
+        run(&fx, &node, &["member", "suspend", &did, "--yes"]).code,
+        0
+    );
+    let run1 = run(&fx, &node, &["member", "archive", &did, "--yes"]);
+    assert_eq!(run1.code, i32::from(exit::CONFLICT), "{}", run1.stderr);
+
+    node.with(|st| {
+        st.enforce_after_reads = 0;
+        st.members[0]["enforcement"] = json!("enforced");
+    });
+    let run2 = run(&fx, &node, &["member", "archive", &did, "--yes"]);
+    assert_eq!(run2.code, 0, "{}", run2.stderr);
+    let reference = "ab".repeat(32);
+    assert!(
+        run2.stdout
+            .contains(&format!("archive reference: {reference}")),
+        "{}",
+        run2.stdout
+    );
+    assert!(run2.stdout.contains("entries: 4 (812 bytes unpacked)"));
+}
+
+#[test]
+fn e3a_17_remove_requires_an_archive_unless_waived() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    let did = member().to_string();
+    assert_eq!(
+        run(&fx, &node, &["member", "suspend", &did, "--yes"]).code,
+        0
+    );
+    let refused = run(&fx, &node, &["member", "remove", &did, "--yes"]);
+    assert_eq!(
+        refused.code,
+        i32::from(exit::ARCHIVE_REQUIRED),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        refused.stderr.contains("hint:") && refused.stderr.contains("--no-archive"),
+        "{}",
+        refused.stderr
+    );
+    assert_eq!(state_of(&node), json!("suspended"));
+    let requests = node.take();
+    let body: Json = serde_json::from_slice(&posts(&requests)[1].body).expect("json");
+    assert_eq!(
+        body["require_archive"],
+        json!(true),
+        "always written: {body}"
+    );
+
+    // Without --yes the waiver is stated before anything is sent.
+    let unconfirmed = run(&fx, &node, &["member", "remove", &did, "--no-archive"]);
+    assert_eq!(unconfirmed.code, i32::from(exit::NOT_CONFIRMED));
+    assert!(
+        unconfirmed.stderr.contains("WITHOUT an archive"),
+        "{}",
+        unconfirmed.stderr
+    );
+    assert!(posts(&node.take()).is_empty());
+
+    let waived = run(
+        &fx,
+        &node,
+        &["member", "remove", &did, "--no-archive", "--yes"],
+    );
+    assert_eq!(waived.code, 0, "{}", waived.stderr);
+    assert!(
+        waived.stderr.contains("WITHOUT an archive") && waived.stderr.contains("records who"),
+        "{}",
+        waived.stderr
+    );
+    assert!(
+        waived.stdout.contains("archive: waived"),
+        "{}",
+        waived.stdout
+    );
+    assert!(
+        waived.stdout.contains("purge not before: 1702593000"),
+        "{}",
+        waived.stdout
+    );
+    assert!(
+        waived
+            .stdout
+            .contains("ACLs that name this key are not changed")
+            && waived.stdout.contains("regains whatever access"),
+        "{}",
+        waived.stdout
+    );
+    assert_eq!(state_of(&node), json!("removed"));
+    let requests = node.take();
+    let sent = posts(&requests);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, member_path("remove"));
+    let body: Json = serde_json::from_slice(&sent[0].body).expect("json");
+    assert_eq!(body["require_archive"], json!(false));
+    assert!(
+        String::from_utf8_lossy(&sent[0].body).ends_with(r#""require_archive":false}"#),
+        "core's field order"
+    );
+}
+
+#[test]
+fn e3a_17_remove_after_an_archive_cites_it_in_json() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    let did = member().to_string();
+    assert_eq!(
+        run(
+            &fx,
+            &node,
+            &["member", "suspend", &did, "--wait=30", "--yes"]
+        )
+        .code,
+        0
+    );
+    assert_eq!(
+        run(&fx, &node, &["member", "archive", &did, "--yes"]).code,
+        0
+    );
+    let removed = run_json(&fx, &node, &["member", "remove", &did, "--yes"]);
+    assert_eq!(removed.code, 0, "{}", removed.stderr);
+    let report = removed.json();
+    assert_eq!(report["state"], "removed");
+    assert_eq!(report["archive"], json!("ab".repeat(32)));
+    assert_eq!(report["archive_waived"], json!(false));
+    assert!(report["grants_notice"]
+        .as_str()
+        .is_some_and(|text| text.contains("regains")));
+}
+
+#[test]
+fn e3a_25_a_resend_sends_identical_bytes_and_another_body_is_refused() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    let did = member().to_string();
+    assert_eq!(
+        run(&fx, &node, &["member", "suspend", &did, "--yes"]).code,
+        0
+    );
+    node.take();
+
+    // The answer to the first removal is lost after it committed.
+    node.with(|st| st.drop_next_lifecycle = Some("remove".to_owned()));
+    let lost = run(
+        &fx,
+        &node,
+        &[
+            "member",
+            "remove",
+            &did,
+            "--no-archive",
+            "--yes",
+            "--operation-id",
+            "rm-1",
+        ],
+    );
+    assert_eq!(lost.code, i32::from(exit::UNREACHABLE), "{}", lost.stderr);
+    assert!(
+        lost.stderr
+            .contains("pass --operation-id rm-1 --no-archive"),
+        "the retry note repeats the waiver: {}",
+        lost.stderr
+    );
+
+    let resent = run(
+        &fx,
+        &node,
+        &[
+            "member",
+            "remove",
+            &did,
+            "--no-archive",
+            "--yes",
+            "--operation-id",
+            "rm-1",
+        ],
+    );
+    assert_eq!(resent.code, 0, "the stored answer: {}", resent.stderr);
+    assert!(resent.stdout.contains("archive: waived"));
+
+    let requests = node.take();
+    let sent = posts(&requests);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].body, sent[1].body, "byte-identical bodies");
+    assert_ne!(
+        sent[0].header("authorization"),
+        sent[1].header("authorization"),
+        "each send is signed afresh"
+    );
+
+    // The same operation ID with another body (the archive now required)
+    // is refused by the node, and the client shows the 409.
+    let other = run(
+        &fx,
+        &node,
+        &["member", "remove", &did, "--yes", "--operation-id", "rm-1"],
+    );
+    assert_eq!(other.code, i32::from(exit::CONFLICT), "{}", other.stderr);
+    // So is the same operation ID for another action.
+    let other_action = run(
+        &fx,
+        &node,
+        &["member", "resume", &did, "--yes", "--operation-id", "rm-1"],
+    );
+    assert_eq!(other_action.code, i32::from(exit::CONFLICT));
+}
+
+#[test]
+fn e3a_25_member_show_reads_the_current_view() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    let did = member().to_string();
+    node.with(|st| st.enforce_after_reads = 1);
+    assert_eq!(
+        run(&fx, &node, &["member", "suspend", &did, "--yes"]).code,
+        0
+    );
+    let first = run(&fx, &node, &["member", "show", &did]);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    for expected in [
+        format!("member: {did}"),
+        "state: suspended".to_owned(),
+        "generation: 1".to_owned(),
+        "suspension: 1".to_owned(),
+        "enforcement: enforcing".to_owned(),
+        "over quota: no".to_owned(),
+        "pod size: 4096 bytes, measured at 1700000600 (unix time) in 12 ms".to_owned(),
+        "suspended at: 1700000900".to_owned(),
+        "purge not before: -".to_owned(),
+        "archive: -".to_owned(),
+    ] {
+        assert!(
+            first.stdout.contains(&expected),
+            "{expected}: {}",
+            first.stdout
+        );
+    }
+    // Never stored: the next read is current.
+    let second = run_json(&fx, &node, &["member", "show", &did]);
+    assert_eq!(second.code, 0);
+    assert_eq!(second.json()["enforcement"], "enforced");
+    let requests = node.take();
+    let shows: Vec<&Recorded> = requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.starts_with("/api/v1/members/"))
+        .collect();
+    assert_eq!(shows.len(), 2);
+    for show in shows {
+        assert_signed_by_operator(show);
+    }
+
+    let unknown = key(NODE_SECRET_HEX).public().to_string();
+    let missing = run(&fx, &node, &["member", "show", &unknown]);
+    assert_eq!(missing.code, i32::from(exit::NOT_FOUND));
+}
+
+#[test]
+fn e3a_25_a_view_naming_another_member_is_refused() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    let mut view = support::lifecycle_member(key(NODE_SECRET_HEX).public(), "active");
+    for name in [
+        "provisioned_at",
+        "suspended_at",
+        "cancelled_at",
+        "removed_at",
+        "enforcement",
+        "pod_bytes",
+        "measured_at",
+        "measurement_ms",
+        "purge_not_before",
+        "archive",
+    ] {
+        view[name] = Json::Null;
+    }
+    view["over_quota"] = json!(false);
+    node.force(
+        &format!("/api/v1/members/{}", member().to_hex()),
+        200,
+        &view.to_string(),
+    );
+    let run = run(&fx, &node, &["member", "show", &member().to_string()]);
+    assert_eq!(run.code, i32::from(exit::REFUSED), "{}", run.stderr);
+}
+
+#[test]
+fn e3a_5_suspension_contacts_only_the_loopback_api() {
+    // D51: the client sends nothing towards the gate or the pod server, and
+    // reads no member key: the fixture holds only the operator's.
+    let fx = Fixture::new();
+    let node = node_with("active");
+    let gate = StandInGate::start(key(NODE_SECRET_HEX).public());
+    let did = member().to_string();
+    let env = gate.env();
+    let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    for args in [
+        vec!["member", "suspend", did.as_str(), "--wait=30", "--yes"],
+        vec!["member", "show", did.as_str()],
+        vec!["member", "resume", did.as_str(), "--yes"],
+    ] {
+        let run = fx.run_env(&node.url(), &args, &pairs);
+        assert_eq!(run.code, 0, "{args:?}: {}", run.stderr);
+    }
+    assert!(gate.take().is_empty(), "the gate saw no request");
+    for request in node.take() {
+        assert!(
+            request.path.starts_with("/api/v1/") || request.path == "/readyz",
+            "{}",
+            request.path
+        );
+    }
+}
+
+#[test]
+fn the_new_error_codes_map_to_their_exit_codes_with_a_hint() {
+    let fx = Fixture::new();
+    let node = node_with("active");
+    let did = member().to_string();
+    for (code, status, expected) in [
+        ("suspended", 403, exit::SUSPENDED),
+        ("archive_required", 409, exit::ARCHIVE_REQUIRED),
+        ("pod_data_present", 409, exit::POD_DATA_PRESENT),
+    ] {
+        node.force(
+            "/api/v1/invitations",
+            status,
+            &json!({"error": {"code": code, "message": "m"}}).to_string(),
+        );
+        let run = fx.run(
+            &node.url(),
+            &["invite", "create", &did, "--expires-in", "1h"],
+        );
+        assert_eq!(run.code, i32::from(expected), "{code}: {}", run.stderr);
+        assert!(
+            run.stderr.contains(&format!("error: {code}: m\nhint: ")),
+            "{code}: {}",
+            run.stderr
+        );
+        let run = fx.run(
+            &node.url(),
+            &["--json", "invite", "create", &did, "--expires-in", "1h"],
+        );
+        let last = run.stderr.trim().lines().last().unwrap_or("");
+        let value: Json = serde_json::from_str(last).expect("json error");
+        assert_eq!(value["error"]["code"], code);
+        assert!(value["error"]["hint"].is_string(), "{value}");
+        assert_eq!(value["exit_code"], expected);
+    }
+    let run = fx.run(
+        &node.url(),
+        &[
+            "--json",
+            "member",
+            "show",
+            &key(NODE_SECRET_HEX).public().to_string(),
+        ],
+    );
+    let value: Json = serde_json::from_str(run.stderr.trim()).expect("json error");
+    assert_eq!(value["error"]["hint"], Json::Null, "no hint for not_found");
+}
+
+#[test]
+fn no_step_3a_error_code_is_unknown_to_the_client() {
+    for code in ErrorCode::ALL {
+        assert_ne!(
+            exit::for_server_code(code.as_str()),
+            exit::UNKNOWN_SERVER_ERROR,
+            "{}",
+            code.as_str()
+        );
+        let err = CliError::Server {
+            status: code.status(),
+            code: code.as_str().to_owned(),
+            message: String::new(),
+            details: Vec::new(),
+        };
+        assert!(err.hint().is_some(), "{} has a hint", code.as_str());
+    }
+}
+
+/// Runs with `--json`.
+fn run_json(fx: &Fixture, node: &FakeNode, args: &[&str]) -> Run {
+    let mut all = vec!["--json"];
+    all.extend_from_slice(args);
+    fx.run(&node.url(), &all)
+}

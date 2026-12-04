@@ -25,19 +25,29 @@
 //! - **Commands.** [`Session`] runs each command against one node: `status`,
 //!   `config` (`schema`, `show`, `preview`, `apply`), `setup`,
 //!   `sign-challenge`, `audit checkpoint`, `backup`, `invite`
-//!   (`create`, `list`, `revoke`) and `member` (`list`, `repair`, `cancel`).
+//!   (`create`, `list`, `revoke`) and `member` (`list`, `show`, `repair`,
+//!   `cancel`, `suspend`, `resume`, `archive`, `remove`; see
+//!   [`SuspendOptions`] and [`RemoveOptions`]).
 //!   Every authenticated request is signed with
 //!   [`NostrSecretKey::sign_request_with_nonce`](stratum_node_core::NostrSecretKey::sign_request_with_nonce)
 //!   over the exact URL, method and body bytes sent, with a fresh random
 //!   nonce so no two signings are the same event.
 //! - **Tenant commands.** `join`, `pod` (`ls`, `get`, `put`, `rm`, `acl get`,
-//!   `acl put`) and `export` take a [`GateTarget`]: the node's
+//!   `acl put`), `export`, `profile init` and `profile show` take a
+//!   [`GateTarget`]: the node's
 //!   [`CanonicalOrigin`], which every request is signed for and named in
 //!   `Host`, and a loopback [`ConnectAddress`] the request is sent to over
 //!   plain HTTP. Every pod path is checked as a
 //!   [`PodPath`](stratum_node_core::PodPath) before anything is sent.
+//! - **The public profile.** `join` and `profile init` write the card
+//!   `/pods/<pk>/profile/card` and its public-read ACL with the exact texts
+//!   of [`profile_card`](stratum_node_core::profile_card) and
+//!   [`profile_acl`](stratum_node_core::profile_acl), reading first and
+//!   creating only what is missing ([`ProfileInitOptions`]). `profile show`
+//!   reads anyone's card with an unsigned request and needs no key.
 //! - **Exit codes.** Failures are [`CliError`]s, each mapped to a stable
-//!   code in [`exit`].
+//!   code in [`exit`]; [`CliError::hint`] adds advice for the codes that
+//!   need it.
 //!
 //! The crate targets Unix: key files rely on Unix permission bits.
 //!
@@ -69,11 +79,13 @@ mod export;
 mod gate;
 mod join;
 mod key;
+mod lifecycle;
 mod listing;
 mod origin;
 mod output;
 mod pod;
 mod private_file;
+mod profile;
 mod redact;
 mod resume;
 mod session;
@@ -91,12 +103,14 @@ pub use export::{
 };
 pub use join::{JoinOptions, DEFAULT_WAIT};
 pub use key::{generate_key_file, load_key_file, KeyFileError};
+pub use lifecycle::{RemoveOptions, SuspendOptions, DEFAULT_ENFORCEMENT_WAIT};
 pub use origin::{
     CanonicalOrigin, ConnectAddress, GateTarget, ParseConnectError, ParseOriginError, Scheme,
 };
 pub use output::{Output, OutputFormat};
 pub use pod::{PutOptions, WriteCondition};
 pub use private_file::PrivateFileError;
+pub use profile::ProfileInitOptions;
 pub use session::{ApplyOptions, Confirmation, Session, SetupOptions};
 pub use token::{BootstrapToken, TokenFileError};
 pub use url::{LoopbackUrl, ParseUrlError};

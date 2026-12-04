@@ -12,7 +12,8 @@ use clap::{Args, Parser, Subcommand};
 use stratum_node_cli::{
     exit, parse_duration, ApplyOptions, CanonicalOrigin, CliError, Confirmation, ConnectAddress,
     ExportOptions, GateTarget, InviteOptions, JoinOptions, LoopbackUrl, Output, OutputFormat,
-    PutOptions, Session, SetupOptions, WriteCondition, DEFAULT_URL,
+    ProfileInitOptions, PutOptions, RemoveOptions, Session, SetupOptions, SuspendOptions,
+    WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{DidNostr, InvitationId};
 
@@ -27,8 +28,9 @@ Exit codes:
    5  the node's response does not follow the API contract
    6  previewed but not applied: no confirmation (pass --yes)
    7  a local check refused the node's answer (claim body, backup manifest,
-      admission notice, join probe)
-   8  join: the pod was not provisioned within --wait-secs (rerun to continue)
+      admission notice, join probe, a profile card that does not name you)
+   8  a bounded wait ran out: join (pod not provisioned within --wait-secs;
+      rerun to continue) or member suspend --wait (not yet enforced)
    9  export: written, but entries changed, vanished or were skipped
   10  bad_request            11  unauthorized          12  forbidden
   13  not_found              14  conflict              15  payload_too_large
@@ -38,7 +40,8 @@ Exit codes:
   23  capacity_exhausted     24  invitation_refused    25  invitations_disabled
   26  gate_unavailable       27  too_many_requests     28  misdirected_request
   29  method_not_allowed     30  insufficient_storage  31  precondition_failed
-  32  bad_gateway            33  gateway_timeout
+  32  bad_gateway            33  gateway_timeout       34  suspended
+  35  archive_required       36  pod_data_present
   64  invalid command line
 
 Server errors are printed as `code: message`.";
@@ -48,8 +51,8 @@ Server errors are printed as `code: message`.";
 /// Administrator commands talk to the node's loopback API (--url) over plain
 /// HTTP and sign requests with the operator's Nostr key. Tenant commands
 /// (join, pod, export) reach the node's gate (--origin, --connect) and sign
-/// with the tenant's own key. PRE-RELEASE (0.1.0-alpha): commands and output
-/// may change.
+/// with the tenant's own key. `profile show` needs no key at all.
+/// PRE-RELEASE (0.1.0-alpha): commands and output may change.
 #[derive(Debug, Parser)]
 #[command(name = "stratum", version, after_help = EXIT_CODES)]
 struct Cli {
@@ -61,7 +64,7 @@ struct Cli {
     url: LoopbackUrl,
 
     /// Key file (one nsec line, mode 0600): the operator's for administrator
-    /// commands, the tenant's own for join, pod and export.
+    /// commands, the tenant's own for join, pod, export and profile init.
     #[arg(long, global = true, env = "STRATUM_KEY_FILE", value_name = "FILE")]
     key_file: Option<PathBuf>,
 
@@ -129,7 +132,8 @@ enum Command {
         #[command(subcommand)]
         command: InviteCommand,
     },
-    /// List, repair and cancel members (administrator).
+    /// List, show, repair, cancel, suspend, resume, archive and remove
+    /// members (administrator).
     Member {
         #[command(subcommand)]
         command: MemberCommand,
@@ -152,6 +156,44 @@ enum Command {
     },
     /// Export your own pod to a .tar.zst archive and a manifest (tenant).
     Export(ExportArgs),
+    /// Write your public profile document, or read anyone's.
+    ///
+    /// The profile is `/pods/<pk>/profile/card`: a short Turtle document
+    /// saying which key owns the pod, readable by anyone without a
+    /// signature, even while the owner is suspended.
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfileCommand {
+    /// Write the standard profile card and its public-read ACL into your
+    /// own pod (tenant), changing nothing already right.
+    ///
+    /// A card that names you is left alone and only a missing ACL is
+    /// written; an existing ACL is never changed. A card that does not name
+    /// you is reported and left alone unless --replace. Running it again
+    /// changes nothing. `join` does this for you.
+    Init {
+        /// Replace an existing card that does not name you with the
+        /// standard card (only if it has not changed since it was read).
+        #[arg(long)]
+        replace: bool,
+
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Print a member's public profile, read without a signature (no key
+    /// needed). Exit 13 when there is no public profile.
+    Show {
+        /// The member's did:nostr.
+        did: DidNostr,
+
+        #[command(flatten)]
+        gate: GateArgs,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -197,10 +239,67 @@ enum InviteCommand {
 enum MemberCommand {
     /// List members, their state and pod, and the capacity in use.
     List,
+    /// Show one member now: state, generation, suspension, enforcement,
+    /// quota, last measurement, purge time and archive.
+    Show {
+        /// The member's did:nostr.
+        did: DidNostr,
+    },
     /// Run provisioning again for a member (restores a missing root ACL).
     Repair(MemberArgs),
     /// Cancel a reserved member, releasing its slot.
     Cancel(MemberArgs),
+    /// Suspend a provisioned or active member: every signed request by
+    /// them, or to their pod, is refused. Needs no member key.
+    ///
+    /// Reports `enforcing` (the gate may still admit new requests) or
+    /// `enforced` (it admits none). --wait reads the member until enforced.
+    Suspend(SuspendArgs),
+    /// Return a suspended member to the state they had.
+    Resume(MemberArgs),
+    /// Take the node's encrypted archive of a suspended member's pod (the
+    /// suspension must be enforced; writes pause while it runs).
+    Archive(MemberArgs),
+    /// Remove a suspended member: frees the slot, makes the pod
+    /// unreachable; the data stays on disk until the operator purges it.
+    ///
+    /// Requires an archive taken during this suspension unless
+    /// --no-archive. Other members' ACLs naming the key are not changed.
+    Remove(RemoveArgs),
+}
+
+// `--wait`'s default below is written as text; keep it equal to the library's.
+const _: () = assert!(
+    DEFAULT_ENFORCEMENT_WAIT.as_secs() == 330,
+    "--wait's default_missing_value must equal DEFAULT_ENFORCEMENT_WAIT"
+);
+
+#[derive(Debug, Args)]
+struct SuspendArgs {
+    #[command(flatten)]
+    member: MemberArgs,
+
+    /// After suspending, wait until the suspension is enforced, for at
+    /// most SECONDS (330 when given without a value). Write --wait=SECONDS.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "330"
+    )]
+    wait: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct RemoveArgs {
+    #[command(flatten)]
+    member: MemberArgs,
+
+    /// Remove without an archive. The waiver is part of the signed request
+    /// and the node records who waived it.
+    #[arg(long)]
+    no_archive: bool,
 }
 
 #[derive(Debug, Args)]
@@ -607,6 +706,14 @@ fn main() -> ExitCode {
             })
         }
         Command::Pod { command } => run_pod(&session, command),
+        Command::Profile { command } => match command {
+            ProfileCommand::Init { replace, gate } => gate
+                .target()
+                .and_then(|target| session.profile_init(&target, ProfileInitOptions { replace })),
+            ProfileCommand::Show { did, gate } => gate
+                .target()
+                .and_then(|target| session.profile_show(&target, &did)),
+        },
         Command::Export(args) => args.gate.target().and_then(|target| {
             session.export(
                 &target,
@@ -654,6 +761,25 @@ fn run_invite(session: &Session, command: InviteCommand) -> Result<u8, CliError>
 fn run_member(session: &Session, command: MemberCommand) -> Result<u8, CliError> {
     match command {
         MemberCommand::List => session.member_list(),
+        MemberCommand::Show { did } => session.member_show(&did),
+        MemberCommand::Suspend(args) => session.member_suspend(&SuspendOptions {
+            member: args.member.did,
+            confirmation: args.member.confirmation(),
+            operation_id: args.member.operation_id,
+            wait: args.wait.map(Duration::from_secs),
+        }),
+        MemberCommand::Resume(args) => {
+            session.member_resume(&args.did, args.operation_id.as_deref(), args.confirmation())
+        }
+        MemberCommand::Archive(args) => {
+            session.member_archive(&args.did, args.operation_id.as_deref(), args.confirmation())
+        }
+        MemberCommand::Remove(args) => session.member_remove(&RemoveOptions {
+            member: args.member.did,
+            confirmation: args.member.confirmation(),
+            operation_id: args.member.operation_id,
+            require_archive: !args.no_archive,
+        }),
         MemberCommand::Repair(args) => {
             session.member_repair(&args.did, args.operation_id.as_deref(), args.confirmation())
         }

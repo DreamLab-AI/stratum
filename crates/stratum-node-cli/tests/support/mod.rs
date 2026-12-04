@@ -185,6 +185,10 @@ pub enum Manifest {
     FactsInFormatOne,
 }
 
+/// A stored Step 3a member operation: (action, member key hex, body bytes,
+/// stored answer).
+pub type StoredOperation = (String, String, Vec<u8>, (u16, String));
+
 /// Mutable state of the fake node.
 pub struct NodeState {
     pub node_key: NostrSecretKey,
@@ -210,6 +214,16 @@ pub struct NodeState {
     pub members: Vec<Json>,
     /// The origin invitations name.
     pub origin: String,
+    /// Step 3a member operations: operation ID → (action, member key hex,
+    /// body bytes, stored answer). A resend with the same action, member
+    /// and bytes gets the stored answer; anything else is 409.
+    pub operations: HashMap<String, StoredOperation>,
+    /// How many more reads of a suspended member report `enforcing`
+    /// before the suspension is `enforced`.
+    pub enforce_after_reads: u32,
+    /// Lifecycle POSTs that commit and then close without answering, by
+    /// action, once each.
+    pub drop_next_lifecycle: Option<String>,
 }
 
 /// A fake node on an ephemeral loopback port.
@@ -248,6 +262,9 @@ impl FakeNode {
             invitations: Vec::new(),
             members: Vec::new(),
             origin: "https://stratum.test".to_owned(),
+            operations: HashMap::new(),
+            enforce_after_reads: 0,
+            drop_next_lifecycle: None,
         }));
         let (reqs, st) = (Arc::clone(&requests), Arc::clone(&state));
         thread::spawn(move || {
@@ -439,6 +456,8 @@ fn membership(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
             200,
             json!({"capacity": 8, "used": st.members.len(), "members": st.members}).to_string(),
         )),
+        "GET" if path.starts_with("/api/v1/members/") => member_view(path, st),
+        "POST" if lifecycle_action(path).is_some() => lifecycle(req, st),
         "POST" if path == "/api/v1/invitations" => {
             let Ok(body) = serde_json::from_slice::<InviteBody>(&req.body) else {
                 return error(400, "bad_request", "malformed invitation body");
@@ -505,6 +524,181 @@ fn membership(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
         }
         _ => error(404, "not_found", "no such route"),
     }
+}
+
+/// A Step 3a member, as the member list and the single-member read show it.
+pub fn lifecycle_member(did: DidNostr, state: &str) -> Json {
+    json!({
+        "did": did,
+        "state": state,
+        "pod_url": format!("https://stratum.test/pods/{}/", did.to_hex()),
+        "operation_id": format!("op-{}", &did.to_hex()[..8]),
+        "reserved_at": 1_700_000_000,
+        "activated_at": 1_700_000_020,
+        "last_error": null,
+        "generation": 1,
+        "suspension": 0,
+    })
+}
+
+/// `(member key hex, action)` for a Step 3a lifecycle route.
+fn lifecycle_action(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("/api/v1/members/")?;
+    let (pk, action) = rest.split_once('/')?;
+    matches!(action, "suspend" | "resume" | "archive" | "remove")
+        .then(|| (pk.to_owned(), action.to_owned()))
+}
+
+/// `GET /api/v1/members/<pk>`: never stored; enforcement is current.
+fn member_view(path: &str, st: &mut NodeState) -> Option<(u16, String)> {
+    let pk = path.trim_start_matches("/api/v1/members/");
+    let did = format!("did:nostr:{pk}");
+    let enforce_now = st.enforce_after_reads == 0;
+    let Some(entry) = st.members.iter_mut().find(|m| m["did"] == did) else {
+        return error(404, "not_found", "no such member");
+    };
+    if entry["state"] == "suspended" {
+        if enforce_now {
+            entry["enforcement"] = json!("enforced");
+        } else {
+            st.enforce_after_reads -= 1;
+        }
+    }
+    let state = entry["state"].clone();
+    let suspended = state == "suspended";
+    Some((
+        200,
+        json!({
+            "did": did,
+            "state": state,
+            "generation": entry["generation"].as_u64().unwrap_or(1),
+            "suspension": entry["suspension"].as_u64().unwrap_or(0),
+            "reserved_at": entry["reserved_at"],
+            "provisioned_at": 1_700_000_010,
+            "activated_at": entry["activated_at"],
+            "suspended_at": if suspended { json!(1_700_000_900) } else { Json::Null },
+            "cancelled_at": null,
+            "removed_at": entry.get("removed_at").cloned().unwrap_or(Json::Null),
+            "enforcement": if suspended { entry["enforcement"].clone() } else { Json::Null },
+            "over_quota": entry.get("over_quota").cloned().unwrap_or(json!(false)),
+            "pod_bytes": 4096,
+            "measured_at": 1_700_000_600,
+            "measurement_ms": 12,
+            "purge_not_before": entry.get("purge_not_before").cloned().unwrap_or(Json::Null),
+            "archive": entry.get("archive").cloned().unwrap_or(Json::Null),
+        })
+        .to_string(),
+    ))
+}
+
+/// `POST /api/v1/members/<pk>/{suspend,resume,archive,remove}`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the four transitions and the operation binding read best in one place"
+)]
+fn lifecycle(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
+    let (pk, action) = lifecycle_action(&req.path)?;
+    let body: Json = match serde_json::from_slice(&req.body) {
+        Ok(Json::Object(map)) => Json::Object(map),
+        _ => return error(400, "bad_request", "malformed body"),
+    };
+    let expected: &[&str] = if action == "remove" {
+        &["node", "operation_id", "require_archive"]
+    } else {
+        &["node", "operation_id"]
+    };
+    let keys: Vec<&str> = body
+        .as_object()
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if keys.len() != expected.len() || !expected.iter().all(|k| keys.contains(k)) {
+        return error(400, "bad_request", "unexpected body members");
+    }
+    if body["node"] != json!(st.node_key.public()) {
+        return error(403, "forbidden", "wrong node");
+    }
+    let operation = body["operation_id"].as_str().unwrap_or("").to_owned();
+    if let Some((was_action, was_pk, was_body, answer)) = st.operations.get(&operation) {
+        if *was_action == action && *was_pk == pk && *was_body == req.body {
+            return Some(answer.clone());
+        }
+        return error(409, "conflict", "operation id reused for another request");
+    }
+    let did = format!("did:nostr:{pk}");
+    let Some(entry) = st.members.iter_mut().find(|m| m["did"] == did) else {
+        return error(404, "not_found", "no such member");
+    };
+    let state = entry["state"].as_str().unwrap_or("").to_owned();
+    let answer = match action.as_str() {
+        "suspend" if matches!(state.as_str(), "provisioned" | "active") => {
+            let suspension = entry["suspension"].as_u64().unwrap_or(0) + 1;
+            entry["suspended_from"] = json!(state);
+            entry["state"] = json!("suspended");
+            entry["suspension"] = json!(suspension);
+            entry["enforcement"] = json!("enforcing");
+            entry["archive"] = Json::Null;
+            (
+                200,
+                json!({"state": "suspended", "enforcement": "enforcing",
+                    "directory_rev": 40 + suspension, "suspension": suspension})
+                .to_string(),
+            )
+        }
+        "resume" if state == "suspended" => {
+            let back = entry["suspended_from"].clone();
+            entry["state"] = back.clone();
+            entry["enforcement"] = Json::Null;
+            entry["archive"] = Json::Null;
+            (200, json!({"state": back}).to_string())
+        }
+        "archive" if state == "suspended" && entry["enforcement"] == "enforced" => {
+            let manifest = "ab".repeat(32);
+            entry["archive"] = json!(manifest);
+            (
+                200,
+                json!({"directory": "archive-20261204T120000Z", "entries": 4,
+                    "bytes": 812, "manifest": manifest})
+                .to_string(),
+            )
+        }
+        "remove" if state == "suspended" => {
+            let required = body["require_archive"] != json!(false);
+            let archive = entry.get("archive").cloned().unwrap_or(Json::Null);
+            if required && archive.is_null() {
+                return error(
+                    409,
+                    "archive_required",
+                    "no archive taken in this suspension",
+                );
+            }
+            let recorded = if required { archive } else { json!("waived") };
+            entry["state"] = json!("removed");
+            entry["removed_at"] = json!(1_700_001_000);
+            entry["purge_not_before"] = json!(1_702_593_000);
+            (
+                200,
+                json!({"state": "removed", "purge_not_before": 1_702_593_000,
+                    "archive": recorded})
+                .to_string(),
+            )
+        }
+        _ => {
+            return error(
+                409,
+                "conflict",
+                &format!("cannot {action} a {state} member"),
+            )
+        }
+    };
+    st.operations.insert(
+        operation,
+        (action.clone(), pk, req.body.clone(), answer.clone()),
+    );
+    if st.drop_next_lifecycle.as_deref() == Some(action.as_str()) {
+        st.drop_next_lifecycle = None;
+        return None;
+    }
+    Some(answer)
 }
 
 /// Returns the response for a request, or `None` to close silently.

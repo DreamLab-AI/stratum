@@ -131,6 +131,17 @@ pub struct GateState {
     /// Refuse this many more signed pod requests with 503 `gate_unavailable`
     /// and `Retry-After: 0`, as a paused gate does.
     pub busy_next: u32,
+    /// Owners whose pods are over quota: `PUT` is 507 before the body.
+    pub over_quota: BTreeSet<DidNostr>,
+    /// (method, path) → a response sent once instead of handling the
+    /// request, then forgotten.
+    pub fail_once: HashMap<(String, String), Forced>,
+    /// (method, path) → handle the request (so a write commits) and then
+    /// close without answering, once.
+    pub drop_once: BTreeSet<(String, String)>,
+    /// Suspend this member just after the first `HEAD` of a pod resource is
+    /// answered (an export's verification pass).
+    pub suspend_after_head: Option<DidNostr>,
 }
 
 /// A stand-in gate on an ephemeral loopback port.
@@ -167,6 +178,10 @@ impl StandInGate {
             echo_authorization: false,
             corrupt_probe: false,
             busy_next: 0,
+            over_quota: BTreeSet::new(),
+            fail_once: HashMap::new(),
+            drop_once: BTreeSet::new(),
+            suspend_after_head: None,
         }));
         let st = Arc::clone(&state);
         thread::spawn(move || {
@@ -240,6 +255,29 @@ impl StandInGate {
                     bytes: bytes.to_vec(),
                 },
             );
+        });
+    }
+
+    /// Answers the next `method path` with `status` and `body` instead of
+    /// handling it, once.
+    pub fn fail_once(&self, method: &str, path: &str, status: u16, body: &str) {
+        self.with(|st| {
+            st.fail_once.insert(
+                (method.to_owned(), path.to_owned()),
+                Forced {
+                    status,
+                    headers: Vec::new(),
+                    body: body.to_owned(),
+                },
+            );
+        });
+    }
+
+    /// Handles the next `method path` and then closes without answering,
+    /// once: the write commits but its answer is lost.
+    pub fn drop_once(&self, method: &str, path: &str) {
+        self.with(|st| {
+            st.drop_once.insert((method.to_owned(), path.to_owned()));
         });
     }
 
@@ -407,7 +445,13 @@ fn handle(stream: TcpStream, state: &Mutex<GateState>) {
                 "the stand-in gate refused the request",
             ))
         } else {
-            respond(&request, &mut st)
+            let reply = respond(&request, &mut st);
+            let key = (request.method.clone(), request.path().to_owned());
+            if st.drop_once.remove(&key) {
+                None
+            } else {
+                reply
+            }
         }
     };
     let mut stream = stream;
@@ -496,6 +540,13 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
             .headers
             .push(("Retry-After".to_owned(), "0".to_owned()));
         return Some(reply);
+    }
+    if let Some(forced) = st.fail_once.remove(&(req.method.clone(), path.clone())) {
+        return Some(Reply {
+            status: forced.status,
+            headers: forced.headers,
+            body: forced.body.into_bytes(),
+        });
     }
     if let Some(forced) = st.forced.get(&(req.method.clone(), path.clone())) {
         let mut body = forced.body.clone();
@@ -672,6 +723,11 @@ fn owner_of(path: &str) -> Option<DidNostr> {
     reason = "the stand-in pod server's whole routing table in one match"
 )]
 fn pod(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
+    if req.authorization.is_none() {
+        if let Some(reply) = unsigned_profile(req, st) {
+            return reply;
+        }
+    }
     let Some(signer) = req.signer else {
         return Reply {
             status: 401,
@@ -682,6 +738,17 @@ fn pod(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
     let Some(owner) = owner_of(path) else {
         return envelope(404, "not_found", "not a pod path");
     };
+    let suspended = |who: &DidNostr| {
+        st.members
+            .get(who)
+            .is_some_and(|m| m.state == MemberState::Suspended)
+    };
+    if suspended(&signer) || suspended(&owner) {
+        return envelope(403, "suspended", "the membership is suspended");
+    }
+    if req.method == "PUT" && st.over_quota.contains(&owner) {
+        return envelope(507, "insufficient_storage", "the pod is over its quota");
+    }
     let member_ok = st
         .members
         .get(&signer)
@@ -714,6 +781,13 @@ fn pod(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
                     headers: vec![("Content-Type".to_owned(), "application/ld+json".to_owned())],
                     body: body.to_string().into_bytes(),
                 };
+            }
+            if req.method == "HEAD" {
+                if let Some(who) = st.suspend_after_head.take() {
+                    if let Some(member) = st.members.get_mut(&who) {
+                        member.state = MemberState::Suspended;
+                    }
+                }
             }
             let Some(stored) = st.pods.get(path).cloned() else {
                 return plain(404, "not found");
@@ -778,6 +852,47 @@ fn pod(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
             }
         }
         _ => envelope(405, "method_not_allowed", "method not allowed"),
+    }
+}
+
+/// The unsigned profile read, as the Step 3a gate forwards it: only a
+/// `GET` or `HEAD` whose target is byte for byte `/pods/<pk>/profile/card`,
+/// for an owner who is `provisioned`, `active` or `suspended`, served when
+/// the card is Turtle and its ACL grants `foaf:Agent` read. Every other
+/// answer is the same bare 404. `None` for a request that is not this read.
+fn unsigned_profile(req: &GateRequest, st: &GateState) -> Option<Reply> {
+    if !matches!(req.method.as_str(), "GET" | "HEAD") {
+        return None;
+    }
+    let owner = stratum_node_core::profile_owner(req.target.as_bytes())?;
+    let not_found = Reply {
+        status: 404,
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let listed = st.members.get(&owner).is_some_and(|m| {
+        matches!(
+            m.state,
+            MemberState::Provisioned | MemberState::Active | MemberState::Suspended
+        )
+    });
+    let card = st.pods.get(&req.target);
+    let acl = st.pods.get(&format!("{}.acl", req.target));
+    let public = acl.is_some_and(|acl| {
+        String::from_utf8_lossy(&acl.bytes).contains("acl:agentClass foaf:Agent")
+    });
+    match card {
+        Some(card) if listed && public && card.content_type == "text/turtle" => Some(Reply {
+            status: 200,
+            headers: vec![
+                ("Content-Type".to_owned(), "text/turtle".to_owned()),
+                ("ETag".to_owned(), etag(&card.bytes)),
+                ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+                ("Cache-Control".to_owned(), "no-store".to_owned()),
+            ],
+            body: card.bytes.clone(),
+        }),
+        _ => Some(not_found),
     }
 }
 

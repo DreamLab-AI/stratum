@@ -91,7 +91,9 @@ pub enum CliError {
     /// A local check refused what the node sent: a claim body naming
     /// another claimant or node, an expired claim, a manifest with a bad
     /// signature or another author, an admission notice for another node or
-    /// with another hash, or a probe that did not read back.
+    /// with another hash, a probe that did not read back, an answer naming
+    /// another member or state than the one acted on, or an existing
+    /// profile card that does not name its owner.
     #[error("refused: {0}")]
     Refused(String),
     /// A preview reported validation errors, so nothing was sent to apply.
@@ -105,8 +107,9 @@ pub enum CliError {
     /// `member repair`, `member cancel`): nothing was sent.
     #[error("not applied: confirm interactively or pass --yes")]
     NotConfirmed,
-    /// `join` waited for the node to provision the pod and it did not
-    /// finish in time; rerunning `join` continues from where it stopped.
+    /// A bounded wait ran out: `join` waited for the node to provision the
+    /// pod (rerunning `join` continues from where it stopped), or
+    /// `member suspend --wait` waited for the suspension to be `enforced`.
     #[error("{0}")]
     TimedOut(String),
     /// `export` wrote its archive and manifest, but entries changed,
@@ -176,6 +179,46 @@ impl CliError {
             Self::TimedOut(_) => "timed_out",
             Self::ExportIncomplete(_) => "export_incomplete",
         }
+    }
+
+    /// Returns advice for a server error whose code alone does not say what
+    /// to do next, or `None`. The code, message and exit code are not
+    /// changed; the hint is printed after them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_cli::CliError;
+    ///
+    /// let err = CliError::Server {
+    ///     status: 409,
+    ///     code: "archive_required".into(),
+    ///     message: "no archive for this suspension".into(),
+    ///     details: Vec::new(),
+    /// };
+    /// assert!(err.hint().is_some_and(|hint| hint.contains("--no-archive")));
+    /// assert_eq!(CliError::NotConfirmed.hint(), None);
+    /// ```
+    pub fn hint(&self) -> Option<&'static str> {
+        let Self::Server { code, .. } = self else {
+            return None;
+        };
+        let hint = match code.as_str() {
+            "suspended" => {
+                "the node's administrator has suspended a membership this request depends on:                  yours, or that of the pod's owner. Signed requests by or to a suspended member                  are refused until the administrator resumes it; a public profile stays readable                  with `stratum profile show`"
+            }
+            "archive_required" => {
+                "removal needs an archive taken during the member's current suspension: run                  `stratum member archive <did>` first, or pass --no-archive to remove without                  one (the waiver is signed and recorded)"
+            }
+            "pod_data_present" => {
+                "this key's pod data from an earlier membership is still on disk: the operator                  must run `stratumd purge --member <did>` once its grace period has passed, and                  then issue a new invitation"
+            }
+            "insufficient_storage" => {
+                "writes are refused: the pod is over its storage quota (PUT is refused; reading                  and deleting still work), or the node's pod volume is low. Delete data, or ask                  the administrator to raise limits.pod_bytes_per_tenant"
+            }
+            _ => return None,
+        };
+        Some(hint)
     }
 
     /// Returns the validation errors attached to an `invalid` failure, as
