@@ -2,7 +2,7 @@
 id: NODE-04
 title: The stratum-gate request filter
 area: node
-governing: [docs/expectations/step-2.md, docs/design/ADR.md]
+governing: [docs/expectations/step-2.md, docs/expectations/step-3a.md, docs/expectations/step-3b.md, docs/design/ADR.md]
 adrs: [D03, D04, D08]
 sources:
   - crates/stratum-gate/src/lib.rs
@@ -17,27 +17,38 @@ sources:
   - crates/stratum-gate/src/log.rs
   - crates/stratum-gate/src/ratelimit.rs
   - crates/stratum-gate/src/clock.rs
+  - crates/stratum-node-core/src/profile.rs
+  - crates/stratum-node-core/src/admission.rs
+  - deploy/compose.yml
   - docs/expectations/step-2.md
+  - docs/expectations/step-3a.md
+  - docs/expectations/step-3b.md
   - docs/design/ADR.md
-verified_commit: ac0750dff26258985cff322e888502238b845356
+verified_commit: ba066696b7687bfb19ce9a2a0a9ccabc2395e6e6
 ---
 ## For developers
 
-`stratum-gate` is the unpublished crate and binary that owns the only listener a remote caller reaches (`crates/stratum-gate/src/lib.rs:1`). It holds no key, no database and no state volume: an in-memory copy of the member directory, a replay cache and a random boot identifier (`crates/stratum-gate/src/lib.rs:425`, `crates/stratum-gate/src/lib.rs:442`, `crates/stratum-gate/src/lib.rs:443`). It is trusted for three things only: the membership check, confining callers to pod and admission routes, and filtering headers (`docs/expectations/step-2.md:34`). The pod server verifies every signature and access rule again, and ADR D04 gives the gate its own binary so that controller restarts never interrupt pod traffic (`docs/design/ADR.md:10`).
+`stratum-gate` is the unpublished crate and binary that owns the only listener a remote caller reaches (`crates/stratum-gate/src/lib.rs:1`). It holds no key, no database and no state volume: an in-memory copy of the member directory, a replay cache and a random boot identifier (`crates/stratum-gate/src/lib.rs:625`, `crates/stratum-gate/src/lib.rs:657`, `crates/stratum-gate/src/lib.rs:658`). It is trusted for three things only: the membership check, confining callers to pod and admission routes, and filtering headers (`docs/expectations/step-2.md:34`). The pod server verifies every signature and access rule again, and ADR D04 gives the gate its own binary so that controller restarts never interrupt pod traffic (`docs/design/ADR.md:10`).
 
-Read this topic to learn: the order in which `pod` and `admission` in `crates/stratum-gate/src/handler.rs` actually take their decisions, compared with the contract's list; what the strict HTTP/1.1 reader refuses before any decision; how the member directory arrives by long poll and what a lease and an epoch do to it; how write permits, the pause and the taint rule let a backup know the gate is quiet; what the replay cache and the body budget reserve and when they give it back; what leaves for the pod server and what comes back; and what one request log line holds.
+Step 3a and Step 3b-1 add five things to the Step 2 gate. A `suspended` member is refused 403 `suspended` as requester and as owner, and both ends are judged again after the body, under the write permit's lock (`docs/expectations/step-3a.md:70`). One unsigned request is served: a `GET` or `HEAD` of a member's profile card, confined byte for byte to one path (`docs/expectations/step-3a.md:84`). A `PUT` to an owner the directory marks `over_quota` is 507 (`docs/expectations/step-3a.md:111`). The directory lists enabled application keys, which the gate admits only on a second listener meant for the pod proxy (`docs/expectations/step-3b.md:355`, `docs/expectations/step-3b.md:356`). Signed pod requests pass through token buckets per principal, for application keys together and for the node (`crates/stratum-gate/src/ratelimit.rs:6`). The pod proxy itself is Step 3b-2 and is not built; at this revision the proxy listener is reached by the 3b-1 test harness.
 
-Each connection runs on its own task under a 256-permit accept loop (`crates/stratum-gate/src/lib.rs:469`). A request that passes every decision is forwarded once and never retried (`crates/stratum-gate/src/upstream.rs:111`). The directory client runs on a separate task for the life of the process (`crates/stratum-gate/src/lib.rs:454`).
+Read this topic to learn: the order in which `pod` and `admission` in `crates/stratum-gate/src/handler.rs` take their decisions; what the strict HTTP/1.1 reader refuses before any decision; how the member directory arrives by long poll and what a lease and an epoch do to it; how each member state is judged as requester, as owner and for the profile; how write permits, the pause and the taint rule let a backup or an archive know the gate is quiet; what the replay cache, the body budget and the rate limits reserve and when they give it back; what leaves for the pod server and what comes back; how the unsigned profile read is confined; and what one request log line holds.
 
-Not covered here: the controller side of the directory and the tenant routes (the controller topic, NODE-03), the pod server's entrypoint (NODE-05), the Compose wiring (FLOW-03.11), and the whole-system picture across gate, controller and pod server (the step 2 system flow). Every time-dependent rule reads one injected clock (`crates/stratum-gate/src/clock.rs:17`).
+Each connection runs on its own task under a 256-permit accept loop shared by both listeners, with at most 16 of the permits on the proxy listener (`crates/stratum-gate/src/lib.rs:675`, `crates/stratum-gate/src/lib.rs:687`). A request that passes every decision is forwarded once and never retried (`crates/stratum-gate/src/upstream.rs:111`). The directory client runs on a separate task for the life of the process (`crates/stratum-gate/src/lib.rs:674`).
+
+Not covered here: the controller side of the directory, enforcement tracking and the tenant routes (NODE-03), the member lifecycle end to end (FLOW-04), the pod server's entrypoint (NODE-05), the Compose wiring (DEP-01), and the whole-system pictures (FLOW-03 for Step 2, FLOW-06 for Step 3). Every time-dependent rule reads one injected clock, with the directory lease on its monotonic reading (`crates/stratum-gate/src/clock.rs:20`).
 
 ## For the business
 
 The gate is the front door of a node that has members. Everything arriving from outside goes through it, and it assumes every request is hostile whether or not it carries a signature. It lets through only two kinds of request: those addressed to a member's pod, and the few admission routes a new member uses to join. Everything else the pod server might offer is invisible from outside.
 
-For a pod request it asks, in order and cheaply first: is the request well formed, is it addressed to this node under the canonical name, does the gate currently know who the members are, is the sender a member, is the signature genuine and fresh, is the pod's owner a member, has this exact signed message been used before. Only then does it pass the request to the pod server, which checks again. A message that was refused for being too busy or too large to hold is not spent, so an honest sender can send it again unchanged.
+For a pod request it asks, in order and cheaply first: is the request well formed, is it addressed to this node under the canonical name, does the gate currently know who the members are, is the sender a member in good standing, is the signature genuine and fresh, is the pod's owner a member in good standing, is the request too large or is the pod full, is the sender sending too fast, and has this exact signed message been used before. Only then does it pass the request to the pod server, which checks again. A message refused for being too busy, too large to hold or too fast is not spent, so an honest sender can send it again.
 
-The gate keeps no records of its own beyond one log line per request. The line names who asked for what and what was decided, and never holds a password, a signature header, a query string or a body. If the controller is stopped, members' reads and writes carry on for up to five minutes on the last member list; after that the gate stops serving pods rather than trust a list that may be stale. When the operator takes a backup, the gate is what stops new writes and tells the controller when the last one has finished, so the backup is a consistent copy.
+When the administrator suspends a member, the gate refuses everything that member signs and everything sent to their pod, within the time the gate takes to pick up the change, and an upload already arriving when the suspension lands is refused once it has arrived rather than stored. Anyone may read a member's public profile card without a signature, suspended members included; nothing else in a pod is readable without one. A pod over its storage limit refuses new uploads but still allows reads and deletions.
+
+Applications (Step 3b-2, not built) will reach pods through a separate internal door that admits only application keys, each only on its owner's pod and never on access-control files, and that can never use more than a fixed share of the gate's connections and memory. Every key, and the node as a whole, is limited in how fast it may send signed requests, so no one member or application can exhaust the pod server's protection against replayed messages.
+
+The gate keeps no records of its own beyond one log line per request. The line names who asked for what and what was decided, and never holds a password, a signature header, a query string or a body. If the controller is stopped, members' reads and writes carry on for up to five minutes on the last member list; after that the gate stops serving pods rather than trust a list that may be stale. When the operator takes a backup or an archive, the gate is what stops new writes and tells the controller when the last one has finished.
 
 ## NODE-04.1 The order a pod request is decided in
 
@@ -108,17 +119,17 @@ flowchart TB
     UR -- "yes" --> RS
 ```
 
-**What it shows.** The decisions in the order `pod` takes them, from the grammar to the relay. The listener, the head read and the allow-list run for every route; the lease and everything after it are pod-only. Every refusal is written in the Step 1 error shape and ends the connection (`crates/stratum-gate/src/handler.rs:177`, `crates/stratum-gate/src/handler.rs:216`); only a forwarded answer can keep the connection alive (`crates/stratum-gate/src/handler.rs:689`). Without a directory the canonical origin is unknown, so the request is refused as no directory before `Host` can be tested (`crates/stratum-gate/src/handler.rs:361`).
+**What it shows.** The decisions in the order `pod` takes them, from the grammar to the relay. The listener, the head read and the allow-list run for every route; the lease and everything after it are pod-only. Every refusal is written in the Step 1 error shape and ends the connection (`crates/stratum-gate/src/handler.rs:283`, `crates/stratum-gate/src/handler.rs:329`); only a forwarded answer can keep the connection alive (`crates/stratum-gate/src/handler.rs:1145`). Without a directory the canonical origin is unknown, so the request is refused as no directory before `Host` can be tested (`crates/stratum-gate/src/handler.rs:481`).
 
 **Why it is this way.** The contract lists eleven decisions, cheapest and least informative first, so that an unauthenticated caller learns as little as possible and no signature work is spent on a key that is not a member (`docs/expectations/step-2.md:115`, `docs/expectations/step-2.md:120`). An active member can learn that another key is an active member, because step 8 answers 404 where the pod server would answer 403 (`docs/expectations/step-2.md:129`). The write pause and the body budget are checked before the event is recorded so that a refused write does not spend its event (`docs/expectations/step-2.md:213`). Unsigned reads are refused outright, because the WebID profile and every read without a signature are a Step 3 behaviour (`docs/expectations/step-2.md:193`).
 
-**Invariant:** no signature is verified for a key that is not in the directory: the membership match at `crates/stratum-gate/src/handler.rs:417` returns before `verify_without_body` at `crates/stratum-gate/src/handler.rs:432`.
+**Invariant:** no signature is verified for a key that is not in the directory: the membership match at `crates/stratum-gate/src/handler.rs:579` returns before `verify_without_body` at `crates/stratum-gate/src/handler.rs:596`.
 
 **Drift (contract vs code):** the contract places the body-size 413 in step 9, after the signature, and only for a body larger than the whole budget (step 9 of the pod decisions in `docs/expectations/step-2.md` at 9137098). The code refuses by declared `Content-Length` before `Authorization` is read, and also against the directory's `max_pod_body_bytes` (`pod` in `crates/stratum-gate/src/handler.rs` at 9137098), so an unsigned caller declaring a large body gets 413 where the contract's order would give 401.
 
 **Drift (contract vs code):** the contract groups "dated before the gate's start" with the replay check in step 10, after the body is read (step 10 of the pod decisions in `docs/expectations/step-2.md` at 9137098). The code takes it before the budget is reserved and before any body byte is read (decision 9 of `pod` in `crates/stratum-gate/src/handler.rs` at 9137098). The 401 is the same; the order of side effects differs.
 
-**Debt:** the lease is tested once, before the body is read, and the `now` taken there is reused for the replay reservation (`pod` in `crates/stratum-gate/src/handler.rs` at 9137098). A body allowed to arrive over up to 300 s (`crates/stratum-gate/src/lib.rs:157`) can therefore be forwarded after the lease has run out.
+**Debt:** the lease is tested once, before the body is read, and the `now` taken there is reused for the replay reservation (`pod` in `crates/stratum-gate/src/handler.rs` at 9137098). A body allowed to arrive over up to 300 s (`crates/stratum-gate/src/lib.rs:216`) can therefore be forwarded after the lease has run out.
 
 ## NODE-04.2 What the reader refuses before any decision
 
@@ -139,7 +150,7 @@ flowchart TB
     H13{"GET, HEAD or DELETE with a positive length?<br/>crates/stratum-gate/src/http.rs:279"}
     H14{"query holds a character outside the path set<br/>and equals, ampersand, percent, plus?<br/>crates/stratum-gate/src/http.rs:285"}
     OK["RequestHead accepted, length and close recorded<br/>crates/stratum-gate/src/http.rs:289"]
-    BAD["GrammarError, fixed text, answered 400<br/>crates/stratum-gate/src/handler.rs:203"]
+    BAD["GrammarError, fixed text, answered 400<br/>crates/stratum-gate/src/handler.rs:315"]
     H1 -- "no" --> H2 -- "no" --> H3 -- "ok" --> H4 -- "yes" --> H5 -- "no" --> H6 -- "no" --> H7 -- "no" --> H8 -- "no" --> H9 -- "no" --> H10 -- "no" --> H11 -- "no" --> H12 -- "no" --> H13 -- "no" --> H14 -- "no" --> OK
     H1 -- "yes" --> BAD
     H2 -- "yes" --> BAD
@@ -157,9 +168,9 @@ flowchart TB
     H14 -- "yes" --> BAD
 ```
 
-**What it shows.** `parse_request_head` (`crates/stratum-gate/src/http.rs:169`) turns the bytes before the blank line into a `RequestHead`, or a `GrammarError` whose text is fixed and never taken from the request (`crates/stratum-gate/src/handler.rs:233`). The reader also refuses while still reading: a head that outgrows 16 KiB (`crates/stratum-gate/src/http.rs:362`) and a bare line feed seen mid-read (`crates/stratum-gate/src/http.rs:546`) are refused before the blank line arrives. A head that never completes, or a peer that closes, ends the connection without a response (`crates/stratum-gate/src/handler.rs:197`).
+**What it shows.** `parse_request_head` (`crates/stratum-gate/src/http.rs:169`) turns the bytes before the blank line into a `RequestHead`, or a `GrammarError` whose text is fixed and never taken from the request (`crates/stratum-gate/src/handler.rs:346`). The reader also refuses while still reading: a head that outgrows 16 KiB (`crates/stratum-gate/src/http.rs:373`) and a bare line feed seen mid-read (`crates/stratum-gate/src/http.rs:576`) are refused before the blank line arrives. A head that never completes, or a peer that closes, ends the connection without a response (`crates/stratum-gate/src/handler.rs:309`). The same reader serves both listeners: the proxy listener's connections run the same `serve_connection` (`crates/stratum-gate/src/lib.rs:755`).
 
-**Why it is this way.** The gate builds the upstream request from what it parsed and never relays the caller's bytes, so the parser's result must be the whole of what it acts on; a general HTTP library normalises exactly the duplicate fields, folded lines and alternative framings the grammar has to refuse (`crates/stratum-gate/src/http.rs:13`, `docs/expectations/step-2.md:201`). The grammar is the contract's, applied before any other decision (`docs/expectations/step-2.md:109`).
+**Why it is this way.** The gate builds the upstream request from what it parsed and never relays the caller's bytes, so the parser's result must be the whole of what it acts on; a general HTTP library normalises exactly the duplicate fields, folded lines and alternative framings the grammar has to refuse (`crates/stratum-gate/src/http.rs:13`, `docs/expectations/step-2.md:201`). The grammar is the contract's, applied before any other decision (`docs/expectations/step-2.md:109`). The unsigned profile read adds no exception: the full parser runs first, as for any request (`docs/expectations/step-3a.md:143`).
 
 **Invariant:** a duplicated `Host`, `Authorization`, `Content-Length`, `Content-Type` or `Origin` is refused rather than resolved by picking one (`crates/stratum-gate/src/http.rs:248`).
 
@@ -169,22 +180,28 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    CL{"path under the admission prefix,<br/>name of lowercase letters, digits, hyphen?<br/>crates/stratum-gate/src/handler.rs:294"}
-    DH["directory held, Host and Origin checked<br/>crates/stratum-gate/src/handler.rs:367"]
-    ME{"GET, HEAD or POST?<br/>crates/stratum-gate/src/handler.rs:571"}
-    RD{"redeem: inside the per-minute window?<br/>crates/stratum-gate/src/handler.rs:574"}
-    WN["fixed 60 s window counted for the whole gate<br/>crates/stratum-gate/src/ratelimit.rs:33"]
-    SZ{"declared length at most 64 KiB?<br/>crates/stratum-gate/src/handler.rs:589"}
-    BD{"body arrives with no stall over 10 s?<br/>crates/stratum-gate/src/handler.rs:597"}
-    HD["Authorization, Content-Type, Content-Length only<br/>crates/stratum-gate/src/handler.rs:598"]
-    TS["exchange with the controller tenant socket<br/>crates/stratum-gate/src/handler.rs:615"]
-    OK["answer relayed unchanged<br/>crates/stratum-gate/src/handler.rs:619"]
-    FN["refusal written, logged, connection closed<br/>crates/stratum-gate/src/handler.rs:257"]
-    CC["connection closed, no response<br/>crates/stratum-gate/src/handler.rs:218"]
+    CL{"path under the admission prefix,<br/>name of lowercase letters, digits, hyphen?<br/>crates/stratum-gate/src/handler.rs:413"}
+    DH["directory held, Host and Origin checked<br/>crates/stratum-gate/src/handler.rs:487"]
+    PX{"arrived on the member listener?<br/>crates/stratum-gate/src/handler.rs:491"}
+    ME{"GET, HEAD or POST?<br/>crates/stratum-gate/src/handler.rs:783"}
+    AK{"Authorization parses and names a listed<br/>or conflicted application key?<br/>crates/stratum-gate/src/handler.rs:787"}
+    RD{"redeem: inside the per-minute window?<br/>crates/stratum-gate/src/handler.rs:798"}
+    WN["fixed 60 s window counted for the whole gate<br/>crates/stratum-gate/src/ratelimit.rs:263"]
+    SZ{"declared length at most 64 KiB?<br/>crates/stratum-gate/src/handler.rs:813"}
+    BD{"body arrives with no stall over 10 s?<br/>crates/stratum-gate/src/handler.rs:821"}
+    HD["Authorization, Content-Type, Content-Length only<br/>crates/stratum-gate/src/handler.rs:822"]
+    TS["exchange with the controller tenant socket<br/>crates/stratum-gate/src/handler.rs:839"]
+    OK["answer relayed unchanged<br/>crates/stratum-gate/src/handler.rs:843"]
+    FN["refusal written, logged, connection closed<br/>crates/stratum-gate/src/handler.rs:370"]
+    CC["connection closed, no response<br/>crates/stratum-gate/src/handler.rs:331"]
     CL -- "no, 404" --> FN
-    CL -- "yes" --> DH --> ME
+    CL -- "yes" --> DH --> PX
+    PX -- "no, proxy listener, 403 app_forbidden" --> FN
+    PX -- "yes" --> ME
     ME -- "no, 405" --> FN
-    ME -- "yes" --> RD
+    ME -- "yes" --> AK
+    AK -- "yes, 403 app_forbidden" --> FN
+    AK -- "no" --> RD
     RD -- "over, 429 with Retry-After" --> FN
     RD -.-> WN
     RD -- "yes" --> SZ
@@ -196,17 +213,19 @@ flowchart TB
     TS -- "answered" --> OK
 ```
 
-**What it shows.** An admission request is classified before the directory is consulted, then shares the pod path's `Host` and `Origin` test (`crates/stratum-gate/src/handler.rs:367`). It has no membership check, no signature check and no replay reservation: the controller authenticates it. The gate forwards three headers and the body, and nothing else the caller sent (`crates/stratum-gate/src/handler.rs:599`). A failed connection to the tenant socket is 503 `gate_unavailable`, where the same failure towards the pod server is 502 (`crates/stratum-gate/src/handler.rs:132`). The lease is not consulted on this path: `admission` never calls `lease_current` (`crates/stratum-gate/src/handler.rs:563`).
+**What it shows.** An admission request is classified before the directory is consulted, then shares the pod path's `Host` and `Origin` test (`crates/stratum-gate/src/handler.rs:487`). Admission routes are not served on the proxy listener (`crates/stratum-gate/src/handler.rs:491`). An `Authorization` that parses as an event whose claimed author is a listed or conflicted application key is refused 403 `app_forbidden` before the rate limit is counted (`crates/stratum-gate/src/handler.rs:787`, `crates/stratum-gate/src/handler.rs:790`). There is no membership check, no signature check and no replay reservation: the controller authenticates the request. The gate forwards three headers and the body, and nothing else the caller sent (`crates/stratum-gate/src/handler.rs:823`). A failed connection to the tenant socket is 503 `gate_unavailable`, where the same failure towards the pod server is 502 (`crates/stratum-gate/src/handler.rs:235`). The lease is not consulted on this path: `admission` never calls `lease_current` (`crates/stratum-gate/src/handler.rs:775`). A suspended key's `redeem` and `confirm` reach the controller, which refuses them (`docs/expectations/step-3a.md:74`).
 
-**Why it is this way.** Admission has to work for a person who is not yet a member, so it cannot ask the directory who they are; ADR D03 keeps admission closed behind invitations that the controller owns (`docs/design/ADR.md:9`). The gate's only added protections are the rate limit on `redeem`, the 64 KiB body bound and confinement to a fixed route prefix (`docs/expectations/step-2.md:131`, `docs/expectations/step-2.md:80`).
+**Why it is this way.** Admission has to work for a person who is not yet a member, so it cannot ask the directory who they are; ADR D03 keeps admission closed behind invitations that the controller owns (`docs/design/ADR.md:9`). The gate's only added protections are the rate limit on `redeem`, the 64 KiB body bound and confinement to a fixed route prefix (`docs/expectations/step-2.md:131`, `docs/expectations/step-2.md:80`). An application key is never admitted on an admission route, and the gate refuses it by the claimed author alone, since the signature is the controller's to check (`crates/stratum-gate/src/handler.rs:786`).
 
-**Invariant:** only `Authorization`, `Content-Type` and `Content-Length` leave for the controller from an admission request: the header list is built from three explicit reads (`crates/stratum-gate/src/handler.rs:599`, `crates/stratum-gate/src/handler.rs:602`, `crates/stratum-gate/src/handler.rs:605`).
+**Invariant:** only `Authorization`, `Content-Type` and `Content-Length` leave for the controller from an admission request: the header list is built from three explicit reads (`crates/stratum-gate/src/handler.rs:823`, `crates/stratum-gate/src/handler.rs:826`, `crates/stratum-gate/src/handler.rs:829`).
 
-**Debt:** the admission body read has only the 10 s stall bound and no whole-body deadline (`crates/stratum-gate/src/handler.rs:673`), where a pod body also has the 300 s total (`crates/stratum-gate/src/handler.rs:640`). A caller that sends one byte every few seconds can hold an admission connection, though never more than 64 KiB of memory.
+**Debt:** the admission body read has only the 10 s stall bound and no whole-body deadline (`crates/stratum-gate/src/handler.rs:1129`), where a pod body also has the 300 s total (`crates/stratum-gate/src/handler.rs:1096`). A caller that sends one byte every few seconds can hold an admission connection, though never more than 64 KiB of memory.
 
-**Debt:** the rate limit is a fixed window that resets whole (`crates/stratum-gate/src/ratelimit.rs:29`), so up to twice the configured count can pass across a window boundary.
+**Debt:** the rate limit is a fixed window that resets whole (`crates/stratum-gate/src/ratelimit.rs:263`), so up to twice the configured count can pass across a window boundary.
 
 ## NODE-04.4 The directory long poll
+
+> **Superseded** by NODE-04.12 at ba06669 (frozen at ac0750d).
 
 ```mermaid
 sequenceDiagram
@@ -232,13 +251,13 @@ sequenceDiagram
     Note over RN: a request waits at most the 30 s wait plus a 15 s grace,<br/>crates/stratum-gate/src/poller.rs:61
 ```
 
-**What it shows.** One iteration of `run`: read the report, send a request on `gate.sock` that names this gate's boot identifier, ask for a 30 s wait and say whether the gate is drained and tainted, then either apply an answer, restart because the report changed, or back off (`crates/stratum-gate/src/poller.rs:90`). The request carries `Host: localhost` and no other header (`crates/stratum-gate/src/poller.rs:58`). A refused body (not valid JSON of the expected shape, an epoch that is not lowercase hex, an origin that is not an http or https origin, a member key that is not lowercase hex, a state other than `provisioned` or `active`, or a member listed twice) is treated as a failure and the gate keeps what it held (`crates/stratum-gate/src/directory.rs:115`, `crates/stratum-gate/src/directory.rs:134`, `crates/stratum-gate/src/directory.rs:137`).
+**What it shows.** One iteration of `run`: read the report, send a request on `gate.sock` that names this gate's boot identifier, ask for a 30 s wait and say whether the gate is drained and tainted, then either apply an answer, restart because the report changed, or back off (`crates/stratum-gate/src/poller.rs:110`). The request carries `Host: localhost` and no other header (`crates/stratum-gate/src/poller.rs:73`). A refused body (not valid JSON of the expected shape, an epoch that is not lowercase hex, an origin that is not an http or https origin, a member key that is not lowercase hex, a state other than `provisioned` or `active`, or a member listed twice) is treated as a failure and the gate keeps what it held (`crates/stratum-gate/src/directory.rs:202`, `crates/stratum-gate/src/directory.rs:230`, `crates/stratum-gate/src/directory.rs:237`).
 
-**Why it is this way.** A change of membership has to reach the gate without a restart, and a backup waiting for `drained` has to learn of it without waiting out the poll, so a changed report drops the parked request (`docs/expectations/step-2.md:79`, `crates/stratum-gate/src/poller.rs:73`). The gate and controller share no network and talk only over the socket the gate mounts read-only (`docs/expectations/step-2.md:215`). The directory is a push in effect, built on a pull, so the gate never needs to be reachable from the controller.
+**Why it is this way.** A change of membership has to reach the gate without a restart, and a backup waiting for `drained` has to learn of it without waiting out the poll, so a changed report drops the parked request (`docs/expectations/step-2.md:79`, `crates/stratum-gate/src/poller.rs:93`). The gate and controller share no network and talk only over the socket the gate mounts read-only (`docs/expectations/step-2.md:215`). The directory is a push in effect, built on a pull, so the gate never needs to be reachable from the controller.
 
-**Invariant:** a directory answer that fails validation never replaces a held directory: `parse` returns an error before `apply` is called (`crates/stratum-gate/src/directory.rs:115`, `crates/stratum-gate/src/poller.rs:109`).
+**Invariant:** a directory answer that fails validation never replaces a held directory: `parse` returns an error before `apply` is called (`crates/stratum-gate/src/directory.rs:202`, `crates/stratum-gate/src/poller.rs:132`).
 
-**Tension (poller comment vs apply):** the module comment says every answer renews the lease (`crates/stratum-gate/src/poller.rs:9`), but `apply` renews it only when it replaces the directory, and a same-epoch answer at an older revision is ignored with the lease untouched (`crates/stratum-gate/src/directory.rs:253`, `crates/stratum-gate/src/directory.rs:255`).
+**Tension (poller comment vs apply):** the module comment says every answer renews the lease (module comment of `crates/stratum-gate/src/poller.rs` at ac0750d), but `apply` renews it only when it replaces the directory, and a same-epoch answer at an older revision is ignored with the lease untouched (`apply` in `crates/stratum-gate/src/directory.rs` at ac0750d).
 
 ## NODE-04.5 The directory, its lease and its replacement
 
@@ -249,78 +268,98 @@ stateDiagram-v2
     Leased --> Leased: same epoch and a revision not older replaces and renews
     Leased --> Leased: a different epoch replaces whatever the revision
     Leased --> Leased: same epoch and an older revision is ignored, lease not renewed
-    Leased --> Expired: now reaches lease_until
+    Leased --> Expired: monotonic now reaches lease_until
     Expired --> Leased: next answer applied
     note right of NoDirectory
         every route answers 503 no directory
-        crates/stratum-gate/src/handler.rs:366
+        crates/stratum-gate/src/handler.rs:486
     end note
     note right of Leased
         lease is the answer's lease_secs, at most 300
-        crates/stratum-gate/src/directory.rs:148
+        crates/stratum-gate/src/directory.rs:273
+        counted from the sending of the poll
+        crates/stratum-gate/src/directory.rs:549
         pod routes served while now is below lease_until
-        crates/stratum-gate/src/directory.rs:235
+        crates/stratum-gate/src/directory.rs:501
     end note
     note right of Expired
-        pod routes answer 503, the directory is kept
-        crates/stratum-gate/src/handler.rs:388
+        pod routes and the profile read answer 503,
+        the directory is kept
+        crates/stratum-gate/src/handler.rs:518
         admission routes are not refused for the lease
-        crates/stratum-gate/src/handler.rs:563
+        crates/stratum-gate/src/handler.rs:775
     end note
 ```
 
-**What it shows.** `State` holds one directory and one `lease_until`, both under one mutex (`crates/stratum-gate/src/directory.rs:190`). `apply` replaces the directory when none is held, when the epoch differs, or when the revision is not older (`crates/stratum-gate/src/directory.rs:253`), and then sets the lease from the answer's `lease_secs`, capped at 300 s (`crates/stratum-gate/src/directory.rs:148`, `crates/stratum-gate/src/directory.rs:256`). At start there is no directory and the lease is zero (`crates/stratum-gate/src/directory.rs:203`). An expired directory is not dropped: `Host` and `Origin` are still tested against it (`crates/stratum-gate/src/handler.rs:367`).
+**What it shows.** `State` holds one directory and one `lease_until`, both under one mutex (`crates/stratum-gate/src/directory.rs:452`, `crates/stratum-gate/src/directory.rs:441`). `lease_until` is a reading of the monotonic clock, so a step of the wall clock neither lengthens nor shortens the lease (`crates/stratum-gate/src/directory.rs:444`, `crates/stratum-gate/src/clock.rs:17`). `apply` replaces the directory when none is held, when the epoch differs, or when the revision is not older (`crates/stratum-gate/src/directory.rs:546`), and then sets the lease to the poll's sending time plus the answer's `lease_secs`, capped at 300 s (`crates/stratum-gate/src/directory.rs:549`, `crates/stratum-gate/src/directory.rs:273`). At start there is no directory and the lease is zero (`crates/stratum-gate/src/directory.rs:465`). The lease is read after the lock is taken, so a wait for the lock cannot carry an old reading past the end of the lease (`crates/stratum-gate/src/directory.rs:500`). An expired directory is not dropped: `Host` and `Origin` are still tested against it (`crates/stratum-gate/src/handler.rs:487`).
 
-**Why it is this way.** Each controller start has a new epoch, so a restarted or restored controller whose revision number is lower can still make the gate drop a stale directory, and a gate with no controller stops serving after five minutes instead of for ever (`docs/expectations/step-2.md:205`, `docs/expectations/step-2.md:79`). ADR D04's "controller restarts never interrupt pod traffic" is read as "for up to five minutes" (`docs/design/ADR.md:10`).
+**Why it is this way.** Each controller start has a new epoch, so a restarted or restored controller whose revision number is lower can still make the gate drop a stale directory, and a gate with no controller stops serving after five minutes instead of for ever (`docs/expectations/step-2.md:205`, `docs/expectations/step-2.md:79`). ADR D04's "controller restarts never interrupt pod traffic" is read as "for up to five minutes" (`docs/design/ADR.md:10`). Counting the lease from the sending of the poll, not from when the answer was applied, is what lets the controller derive its 310 s enforcement fallback: no lease can outlive the answer's sending by more than 300 s (`docs/expectations/step-3a.md:68`).
 
-**Invariant:** a directory answer naming a longer lease is held only for 300 s: `lease_secs` is clamped with `min(MAX_LEASE_SECS)` when the answer is parsed (`crates/stratum-gate/src/directory.rs:148`, `crates/stratum-gate/src/directory.rs:19`).
+**Invariant:** a directory answer naming a longer lease is held only for 300 s: `lease_secs` is clamped with `min(MAX_LEASE_SECS)` when the answer is parsed (`crates/stratum-gate/src/directory.rs:273`, `crates/stratum-gate/src/directory.rs:30`).
 
-**Invariant:** a new epoch always replaces the held directory, whatever its revision number (`crates/stratum-gate/src/directory.rs:253`).
+**Invariant:** a new epoch always replaces the held directory, whatever its revision number (`crates/stratum-gate/src/directory.rs:546`).
+
+**Invariant:** no lease outlives the sending of the poll it answers by more than 300 s: the poll's monotonic reading is taken before anything is sent and is the base `apply` adds the lease to (`crates/stratum-gate/src/poller.rs:120`, `crates/stratum-gate/src/directory.rs:549`).
 
 ## NODE-04.6 Write permits, the pause and the taint rule
 
 ```mermaid
 flowchart TB
-    BI["write whose body is in memory,<br/>clock read again<br/>crates/stratum-gate/src/handler.rs:463"]
-    LK["one lock taken<br/>crates/stratum-gate/src/directory.rs:289"]
-    LE{"lease run out by that clock?<br/>crates/stratum-gate/src/directory.rs:290"}
-    EX5["503 lease expired, as decision 3<br/>crates/stratum-gate/src/directory.rs:291"]
-    TP{"pod_writes, tested and permit taken<br/>under the same lock<br/>crates/stratum-gate/src/directory.rs:293"}
-    NO["no directory, 503<br/>crates/stratum-gate/src/directory.rs:294"]
-    PA["paused, 503 with Retry-After 10<br/>crates/stratum-gate/src/directory.rs:295"]
-    LS["low space, 507<br/>crates/stratum-gate/src/directory.rs:296"]
-    OP["open, permit count plus one<br/>crates/stratum-gate/src/directory.rs:298"]
-    SP["request sent from its own task holding the permit<br/>crates/stratum-gate/src/handler.rs:541"]
-    ER{"exchange ended with an error?<br/>crates/stratum-gate/src/handler.rs:543"}
-    MU["unanswered time recorded<br/>crates/stratum-gate/src/directory.rs:308"]
-    DP["permit dropped, count minus one, report may change<br/>crates/stratum-gate/src/directory.rs:329"]
-    RPT["report: drained is paused with no permit,<br/>tainted is within 60 s of start or of an unanswered write<br/>crates/stratum-gate/src/directory.rs:276"]
-    BI --> LK --> LE
+    BI["request whose body is in memory<br/>crates/stratum-gate/src/handler.rs:667"]
+    LK["one lock taken, monotonic clock read under it<br/>crates/stratum-gate/src/directory.rs:588"]
+    ND{"a directory held?<br/>crates/stratum-gate/src/directory.rs:589"}
+    LE{"lease run out by that clock?<br/>crates/stratum-gate/src/directory.rs:592"}
+    RC{"both ends and the owner's quota pass<br/>the re-test, NODE-04.16?<br/>crates/stratum-gate/src/directory.rs:595"}
+    WR{"PUT or DELETE?<br/>crates/stratum-gate/src/directory.rs:596"}
+    TP{"pod_writes<br/>crates/stratum-gate/src/directory.rs:597"}
+    RL{"rate tokens taken, NODE-04.15?<br/>crates/stratum-gate/src/directory.rs:604"}
+    RD["read: no permit<br/>crates/stratum-gate/src/directory.rs:609"]
+    OP["write: permit count plus one<br/>crates/stratum-gate/src/directory.rs:611"]
+    SP["request sent from its own task holding the permit<br/>crates/stratum-gate/src/handler.rs:752"]
+    ER{"exchange ended with an error?<br/>crates/stratum-gate/src/handler.rs:754"}
+    MU["unanswered time recorded<br/>crates/stratum-gate/src/directory.rs:628"]
+    DP["permit dropped, count minus one, report may change<br/>crates/stratum-gate/src/directory.rs:649"]
+    RPT["report: drained is paused with no permit,<br/>tainted is within 60 s of start or of an unanswered write<br/>crates/stratum-gate/src/directory.rs:568"]
+    NO["503 no directory<br/>crates/stratum-gate/src/directory.rs:590"]
+    EX5["503 lease expired, as decision 3<br/>crates/stratum-gate/src/directory.rs:593"]
+    RF["403 suspended, 403, 403 app_forbidden,<br/>404 or 507<br/>crates/stratum-gate/src/handler.rs:206"]
+    PA["paused, 503 with Retry-After 10<br/>crates/stratum-gate/src/directory.rs:598"]
+    LS["low space, 507<br/>crates/stratum-gate/src/directory.rs:599"]
+    R429["429 rate_limited with Retry-After<br/>crates/stratum-gate/src/directory.rs:605"]
+    BI --> LK --> ND
+    ND -- "no" --> NO
+    ND -- "yes" --> LE
     LE -- "yes" --> EX5
-    LE -- "no" --> TP
-    TP -- "none" --> NO
+    LE -- "no" --> RC
+    RC -- "no" --> RF
+    RC -- "yes" --> WR
+    WR -- "no" --> RL
+    WR -- "yes" --> TP
     TP -- "paused" --> PA
     TP -- "low_space" --> LS
-    TP -- "open" --> OP --> SP --> ER
+    TP -- "open" --> RL
+    RL -- "no" --> R429
+    RL -- "yes, read" --> RD
+    RL -- "yes, write" --> OP --> SP --> ER
     ER -- "yes" --> MU --> DP
     ER -- "no" --> DP
     DP --> RPT
     MU --> RPT
 ```
 
-**What it shows.** Only `PUT` and `DELETE` take a permit; reads take none (`crates/stratum-gate/src/handler.rs:459`). The permit is taken after the body is in memory, so a slow upload cannot keep the gate from reporting drained, and it is held until the pod server has answered or the exchange has failed (`crates/stratum-gate/src/handler.rs:457`, `crates/stratum-gate/src/handler.rs:548`). Before the pause is tested, the lease is tested against the clock read once the body arrived, which may be up to the body deadline after decision 3 (`crates/stratum-gate/src/directory.rs:281`, `crates/stratum-gate/src/handler.rs:458`). The exchange runs in a spawned task, so a caller that disconnects mid-write does not abandon the upstream request (`crates/stratum-gate/src/handler.rs:541`). When the exchange ends in an error the time is recorded, which keeps `tainted` true for 60 s (`crates/stratum-gate/src/handler.rs:544`, `crates/stratum-gate/src/directory.rs:23`). The report, built on each poll, is `drained` when writes are paused and no permit is held, and `tainted` when the gate started, or a write ended unanswered, within the last 60 s (`crates/stratum-gate/src/directory.rs:276`, `crates/stratum-gate/src/directory.rs:277`). `low_space` is not paused, so it never makes the gate report drained (`crates/stratum-gate/src/directory.rs:296`).
+**What it shows.** The last step of decision 9 is one call, `take_permit_with_rate_limit`, made for every pod request once its body is in memory, reads included (`crates/stratum-gate/src/handler.rs:679`, `crates/stratum-gate/src/directory.rs:580`). Under one lock, with the monotonic clock read once the lock is held, it tests that a directory is held and its lease is current, re-tests both ends and the owner's quota against the directory held now, tests `pod_writes` for a write, takes the rate tokens, and takes a permit for a write; a read takes none (`crates/stratum-gate/src/directory.rs:586`, `crates/stratum-gate/src/directory.rs:608`). The permit is taken after the body is in memory, so a slow upload cannot keep the gate from reporting drained, and it is held until the pod server has answered or the exchange has failed (`crates/stratum-gate/src/handler.rs:760`). The exchange runs in a spawned task, so a caller that disconnects mid-write does not abandon the upstream request (`crates/stratum-gate/src/handler.rs:752`). When a write's exchange ends in an error the time is recorded, which keeps `tainted` true for 60 s (`crates/stratum-gate/src/handler.rs:755`, `crates/stratum-gate/src/directory.rs:34`). The report, built on each poll, is `drained` when writes are paused and no permit is held, and `tainted` when the gate started, or a write ended unanswered, within the last 60 s (`crates/stratum-gate/src/directory.rs:568`, `crates/stratum-gate/src/directory.rs:569`). `low_space` is not paused, so it never makes the gate report drained (`crates/stratum-gate/src/directory.rs:599`).
 
-**Why it is this way.** A backup pauses writes at the gate and waits for it to report drained, and fails with 503 when the gate does not drain in 90 s, is not the gate that was paused, or is tainted (`docs/expectations/step-2.md:88`). Holding the permit until the pod server answers, and counting an unanswered write as taint, stops a backup from treating an abandoned write as finished (`docs/expectations/step-2.md:206`). A write refused while paused must not have spent its event, so the pause is tested before the replay reservation (`docs/expectations/step-2.md:213`). ADR D08 requires the backup to be quiesced (`docs/design/ADR.md:14`).
+**Why it is this way.** A backup pauses writes at the gate and waits for it to report drained, and fails with 503 when the gate does not drain in 90 s, is not the gate that was paused, or is tainted (`docs/expectations/step-2.md:88`). An archive uses the same pause, because `enforced` does not mean earlier requests have ended (`docs/expectations/step-3a.md:71`). Holding the permit until the pod server answers, and counting an unanswered write as taint, stops a backup from treating an abandoned write as finished (`docs/expectations/step-2.md:206`). A write refused while paused must not have spent its event, so the pause is tested before the replay reservation (`docs/expectations/step-2.md:213`). The membership re-test sits under the same lock so that a suspension that lands while a body is arriving is not missed (`docs/expectations/step-3a.md:70`). ADR D08 requires the backup to be quiesced (`docs/design/ADR.md:14`).
 
-**Invariant:** the lease test, the pause test and the permit take happen under one lock, so neither a pause applied by the directory client nor the end of the lease can fall between them (`crates/stratum-gate/src/directory.rs:289`, `crates/stratum-gate/src/directory.rs:290`, `crates/stratum-gate/src/directory.rs:293`).
+**Invariant:** the lease test, the membership and quota re-test, the pause test, the rate tokens and the permit take happen under one lock, so neither a pause or a suspension applied by the directory client nor the end of the lease can fall between them (`crates/stratum-gate/src/directory.rs:586`, `crates/stratum-gate/src/directory.rs:592`, `crates/stratum-gate/src/directory.rs:595`, `crates/stratum-gate/src/directory.rs:597`, `crates/stratum-gate/src/directory.rs:611`).
 
-**Invariant:** a permit is returned however the exchange ends: the task drops it after `exchange` returns, and `Drop` lowers the count and wakes the poller (`crates/stratum-gate/src/handler.rs:548`, `crates/stratum-gate/src/directory.rs:329`).
+**Invariant:** a permit is returned however the exchange ends: the task drops it after `exchange` returns, and `Drop` lowers the count and wakes the poller (`crates/stratum-gate/src/handler.rs:760`, `crates/stratum-gate/src/directory.rs:649`).
 
 ## NODE-04.7 The replay cache
 
 ```mermaid
 flowchart TB
-    CALL["reserve called with event id, created_at and a clock<br/>read just before it, after the permit, before the send<br/>crates/stratum-gate/src/handler.rs:486"]
+    CALL["reserve called with event id, created_at and a clock<br/>read just before it, after the permit, before the send<br/>crates/stratum-gate/src/handler.rs:697"]
     LK["one lock held for the whole check and insert<br/>crates/stratum-gate/src/replay.rs:76"]
     TM["cache time: that reading, raised to the last<br/>reservation's time by at most 1 s<br/>crates/stratum-gate/src/replay.rs:78"]
     PU["purge entries whose expiry is before the cache time<br/>crates/stratum-gate/src/replay.rs:82"]
@@ -328,10 +367,10 @@ flowchart TB
     SL{"created_at plus 60 s already<br/>before the cache time?<br/>crates/stratum-gate/src/replay.rs:92"}
     FU{"held count at capacity 65536?<br/>crates/stratum-gate/src/replay.rs:95"}
     IN["insert id with expiry created_at plus 60 s<br/>crates/stratum-gate/src/replay.rs:98"]
-    R401["401 event already used<br/>crates/stratum-gate/src/handler.rs:491"]
-    R401S["401 signed request is no longer fresh<br/>crates/stratum-gate/src/handler.rs:497"]
-    R503["503 replay cache is full<br/>crates/stratum-gate/src/handler.rs:503"]
-    GO["send upstream<br/>crates/stratum-gate/src/handler.rs:541"]
+    R401["401 event already used<br/>crates/stratum-gate/src/handler.rs:702"]
+    R401S["401 signed request is no longer fresh<br/>crates/stratum-gate/src/handler.rs:708"]
+    R503["503 replay cache is full<br/>crates/stratum-gate/src/handler.rs:714"]
+    GO["send upstream<br/>crates/stratum-gate/src/handler.rs:752"]
     CALL --> LK --> TM --> PU --> DU
     DU -- "yes" --> R401
     DU -- "no" --> SL
@@ -341,9 +380,9 @@ flowchart TB
     FU -- "no" --> IN --> GO
 ```
 
-**What it shows.** An event is reserved after every refusal that could be retried and before the request leaves, so one that is refused for being paused, over budget or late has spent nothing (`crates/stratum-gate/src/handler.rs:472`). The clock it is given is read immediately before the call, not when the head arrived, because the body may have taken minutes (`crates/stratum-gate/src/handler.rs:476`, `crates/stratum-gate/src/replay.rs:66`). The entry stays until 60 s after the event's own `created_at`, which is the width of the signed-request window (`crates/stratum-gate/src/replay.rs:16`, `crates/stratum-gate/src/replay.rs:91`); it is live while the cache time is not past that expiry (`crates/stratum-gate/src/replay.rs:82`). The cache time is the caller's reading raised to the time of the last reservation, but by at most one second, so of two readings that straddle a second the earlier cannot undo the later one's purge, and a clock that jumped ahead and came back is forgotten after one reservation (`crates/stratum-gate/src/replay.rs:38`, `crates/stratum-gate/src/replay.rs:78`). Only requests that have passed the membership and signature checks reach the cache, so an unauthenticated caller cannot fill it. The cache is memory only (`crates/stratum-gate/src/lib.rs:443`), so after a restart the start-time rule is what protects the first 60 s (`crates/stratum-gate/src/handler.rs:478`).
+**What it shows.** An event is reserved after every refusal that could be retried and before the request leaves, so one that is refused for being paused, over budget, over quota, too fast or late has spent nothing in this cache (`crates/stratum-gate/src/handler.rs:683`). The clock it is given is read immediately before the call, not when the head arrived, because the body may have taken minutes (`crates/stratum-gate/src/handler.rs:687`, `crates/stratum-gate/src/replay.rs:66`). The entry stays until 60 s after the event's own `created_at`, which is the width of the signed-request window (`crates/stratum-gate/src/replay.rs:16`, `crates/stratum-gate/src/replay.rs:91`); it is live while the cache time is not past that expiry (`crates/stratum-gate/src/replay.rs:82`). The cache time is the caller's reading raised to the time of the last reservation, but by at most one second, so of two readings that straddle a second the earlier cannot undo the later one's purge, and a clock that jumped ahead and came back is forgotten after one reservation (`crates/stratum-gate/src/replay.rs:38`, `crates/stratum-gate/src/replay.rs:78`). Only requests that have passed the membership and signature checks reach the cache, so an unauthenticated caller cannot fill it, and the unsigned profile read never reaches it. The cache is memory only (`crates/stratum-gate/src/lib.rs:658`), so after a restart the start-time rule is what protects the first 60 s (`crates/stratum-gate/src/handler.rs:689`).
 
-**Why it is this way.** Reserving before the send closes the window in which two copies of one event could both be forwarded, and refusing rather than evicting when the cache is full means a live event can never be spent twice (`docs/expectations/step-2.md:78`). The capacity is 65,536 live events by default (`crates/stratum-gate/src/replay.rs:19`).
+**Why it is this way.** Reserving before the send closes the window in which two copies of one event could both be forwarded, and refusing rather than evicting when the cache is full means a live event can never be spent twice (`docs/expectations/step-2.md:78`). The capacity is 65,536 live events by default (`crates/stratum-gate/src/replay.rs:19`). With the rate limits in front of it, at most 4,840 pod-route events are live at once (`docs/expectations/step-3b.md:375`).
 
 **Invariant:** of two racing presentations of one event exactly one succeeds: the membership test and the insert are under the same guard (`crates/stratum-gate/src/replay.rs:76`, `crates/stratum-gate/src/replay.rs:88`, `crates/stratum-gate/src/replay.rs:98`).
 
@@ -351,35 +390,38 @@ flowchart TB
 
 **Invariant:** an event already outside its window is refused, never reserved, so a slow request cannot put back an event ID that another request has purged (`crates/stratum-gate/src/replay.rs:92`, `crates/stratum-gate/src/replay.rs:93`).
 
-**Invariant:** an event dated before the gate started is refused during the gate's first 60 s, which covers the empty cache after a restart (`crates/stratum-gate/src/handler.rs:478`, `crates/stratum-gate/src/lib.rs:436`).
+**Invariant:** an event dated before the gate started is refused during the gate's first 60 s, which covers the empty cache after a restart (`crates/stratum-gate/src/handler.rs:689`, `crates/stratum-gate/src/lib.rs:646`).
 
-**Debt:** the reservation is made before the send and kept whatever the pod server then does, so an event whose exchange ends in 502 or 504 stays spent for 60 s and the caller must sign a new one (`crates/stratum-gate/src/handler.rs:486`, `crates/stratum-gate/src/handler.rs:552`).
+**Debt:** the reservation is made before the send and kept whatever the pod server then does, so an event whose exchange ends in 502 or 504 stays spent for 60 s and the caller must sign a new one (`crates/stratum-gate/src/handler.rs:697`, `crates/stratum-gate/src/handler.rs:764`).
 
 ## NODE-04.8 The body budget
 
 ```mermaid
 flowchart TB
-    LN["declared Content-Length, after decision 8<br/>crates/stratum-gate/src/handler.rs:449"]
-    BG{"over max_pod_body_bytes or over the whole budget?<br/>crates/stratum-gate/src/handler.rs:450"}
-    RS{"bytes already reserved plus this length<br/>within the total?<br/>crates/stratum-gate/src/budget.rs:45"}
-    HOLD["reservation held<br/>crates/stratum-gate/src/budget.rs:46"]
-    BD["body read into one allocation of its length<br/>crates/stratum-gate/src/http.rs:465"]
-    EX["request task ends, body freed first,<br/>then the reservation dropped<br/>crates/stratum-gate/src/handler.rs:546"]
-    RET["bytes returned to the budget<br/>crates/stratum-gate/src/budget.rs:70"]
-    R413["413 payload too large<br/>crates/stratum-gate/src/handler.rs:655"]
-    R503["503 with Retry-After 1<br/>crates/stratum-gate/src/handler.rs:453"]
+    LN["declared Content-Length, after decision 8<br/>crates/stratum-gate/src/handler.rs:631"]
+    BG{"over max_pod_body_bytes, the whole budget<br/>or the listener's budget?<br/>crates/stratum-gate/src/handler.rs:637"}
+    PL{"proxy listener: fits the proxy budget now?<br/>crates/stratum-gate/src/handler.rs:653"}
+    RS{"fits the whole budget now?<br/>crates/stratum-gate/src/budget.rs:45"}
+    HOLD["reservation or reservations held<br/>crates/stratum-gate/src/budget.rs:46"]
+    BD["body read into one allocation of its length<br/>crates/stratum-gate/src/http.rs:495"]
+    EX["request task ends, body freed first,<br/>then the reservations dropped<br/>crates/stratum-gate/src/handler.rs:757"]
+    RET["bytes returned to the budget<br/>crates/stratum-gate/src/budget.rs:69"]
+    R413["413 payload too large<br/>crates/stratum-gate/src/handler.rs:1111"]
+    R503["503 with Retry-After 1<br/>crates/stratum-gate/src/handler.rs:650"]
     LN --> BG
     BG -- "yes" --> R413
-    BG -- "no" --> RS
+    BG -- "no" --> PL
+    PL -- "no" --> R503
+    PL -- "yes, or member listener" --> RS
     RS -- "no" --> R503
     RS -- "yes" --> HOLD --> BD --> EX --> RET
 ```
 
-**What it shows.** The gate buffers a pod body whole before sending it, so it reserves the declared length from one gate-wide total (512 MiB by default, set by `--body-budget-bytes`) before reading a byte (`crates/stratum-gate/src/budget.rs:12`, `crates/stratum-gate/src/main.rs:39`, `crates/stratum-gate/src/handler.rs:453`). A body that cannot fit now is 503 with `Retry-After: 1` and a body larger than the whole budget is 413 (`crates/stratum-gate/src/handler.rs:29`, `crates/stratum-gate/src/handler.rs:450`). Both are decided only after the signature and owner checks (NODE-04.11). The body is read into one allocation of exactly its declared length, and each read asks only for the bytes still missing, so it never sits in a buffer that grew by doubling and bytes sent after it stay on the socket (`crates/stratum-gate/src/handler.rs:642`, `crates/stratum-gate/src/http.rs:455`). A refusal after the reservation, such as a 408, returns the bytes when the reservation value drops (`crates/stratum-gate/src/budget.rs:67`). Admission bodies are outside the budget and bounded at 64 KiB each (`crates/stratum-gate/src/handler.rs:22`).
+**What it shows.** The gate buffers a pod body whole before sending it, so it reserves the declared length from one gate-wide total (512 MiB by default, set by `--body-budget-bytes`) before reading a byte (`crates/stratum-gate/src/budget.rs:12`, `crates/stratum-gate/src/main.rs:46`, `crates/stratum-gate/src/handler.rs:663`). A request on the proxy listener first reserves from the proxy listener's own budget, 128 MiB by default and never more than the whole budget, and then from the whole budget as well, so members always keep the rest (`crates/stratum-gate/src/handler.rs:653`, `crates/stratum-gate/src/lib.rs:203`, `crates/stratum-gate/src/lib.rs:650`). A body that cannot fit now is 503 with `Retry-After: 1`, and a body larger than either budget could ever hold is 413 (`crates/stratum-gate/src/handler.rs:34`, `crates/stratum-gate/src/handler.rs:637`). Both are decided only after the signature and owner checks (NODE-04.11). The body is read into one allocation of exactly its declared length, and each read asks only for the bytes still missing, so it never sits in a buffer that grew by doubling and bytes sent after it stay on the socket (`crates/stratum-gate/src/handler.rs:1098`, `crates/stratum-gate/src/http.rs:485`). A refusal after the reservation, such as a 408, a 403 at the re-test or a 429, returns the bytes when the reservation value drops (`crates/stratum-gate/src/budget.rs:66`). Admission bodies are outside the budget and bounded at 64 KiB each (`crates/stratum-gate/src/handler.rs:27`).
 
-**Why it is this way.** Without the budget, 256 connections could each hold a body of up to `max_pod_body_bytes` (`docs/expectations/step-2.md:213`, `crates/stratum-gate/src/lib.rs:144`).
+**Why it is this way.** Without the budget, 256 connections could each hold a body of up to `max_pod_body_bytes` (`docs/expectations/step-2.md:213`, `crates/stratum-gate/src/lib.rs:194`). The proxy listener's share bounds a compromised pod proxy by the gate's own accounting, not only by the proxy's limits (`docs/expectations/step-3b.md:356`).
 
-**Invariant:** the budget never counts less than the memory held: the request, with its body, is dropped before the reservation (`crates/stratum-gate/src/handler.rs:546`, `crates/stratum-gate/src/handler.rs:547`).
+**Invariant:** the budget never counts less than the memory held: the request, with its body, is dropped before the reservations (`crates/stratum-gate/src/handler.rs:757`, `crates/stratum-gate/src/handler.rs:758`, `crates/stratum-gate/src/handler.rs:759`).
 
 **Invariant:** an upload is held once while it is sent: the bytes built for the upstream head do not include the body, which is written from the request itself as a second write (`crates/stratum-gate/src/upstream.rs:63`, `crates/stratum-gate/src/upstream.rs:128`).
 
@@ -389,15 +431,15 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    PT["method, validated path, query as received<br/>crates/stratum-gate/src/handler.rs:523"]
-    HF["Authorization unchanged, plus Content-Type, Content-Length,<br/>Accept, If-Match, If-None-Match, Range<br/>crates/stratum-gate/src/handler.rs:39"]
+    PT["method, validated path, query as received<br/>crates/stratum-gate/src/handler.rs:734"]
+    HF["Authorization unchanged, plus Content-Type, Content-Length,<br/>Accept, If-Match, If-None-Match, Range<br/>crates/stratum-gate/src/handler.rs:44"]
     EN["head only: request line, gate-set Host,<br/>Connection close<br/>crates/stratum-gate/src/upstream.rs:63"]
     EX["connect, write the head then the body,<br/>read the head, under one 60 s deadline<br/>crates/stratum-gate/src/upstream.rs:111"]
-    OC{"outcome<br/>crates/stratum-gate/src/handler.rs:130"}
-    E504["timeout, 504 gateway_timeout<br/>crates/stratum-gate/src/handler.rs:135"]
-    E502["connect, protocol or io failure, 502 bad_gateway<br/>crates/stratum-gate/src/handler.rs:141"]
+    OC{"outcome<br/>crates/stratum-gate/src/handler.rs:233"}
+    E504["timeout, 504 gateway_timeout<br/>crates/stratum-gate/src/handler.rs:238"]
+    E502["connect, protocol or io failure, 502 bad_gateway<br/>crates/stratum-gate/src/handler.rs:244"]
     SK["1xx heads skipped, 101 refused<br/>crates/stratum-gate/src/upstream.rs:143"]
-    CH["response head: hop-by-hop, framing, Set-Cookie,<br/>proxy and Access-Control fields dropped<br/>crates/stratum-gate/src/http.rs:665"]
+    CH["response head: hop-by-hop, framing, Set-Cookie,<br/>proxy and Access-Control fields dropped<br/>crates/stratum-gate/src/http.rs:696"]
     FR["gate sets its own framing<br/>crates/stratum-gate/src/upstream.rs:187"]
     RL["body relayed in pieces, each write<br/>to the caller within the 10 s stall<br/>crates/stratum-gate/src/upstream.rs:225"]
     PT --> HF --> EN --> EX --> OC
@@ -407,72 +449,74 @@ flowchart TB
     OC -- "answered" --> CH --> FR --> RL
 ```
 
-**What it shows.** The upstream request is built from the parsed method, the validated path and the query exactly as received, the `Authorization` value unchanged, and a fixed list of other fields; repeated values of a listed field are each forwarded, and `Content-Length` is rewritten from the parsed number (`crates/stratum-gate/src/handler.rs:511`, `crates/stratum-gate/src/handler.rs:519`). `Host` is the canonical authority (`crates/stratum-gate/src/handler.rs:531`), every request opens one connection and asks for it to close (`crates/stratum-gate/src/upstream.rs:77`), and nothing is retried (`crates/stratum-gate/src/upstream.rs:2`). On the way back, hop-by-hop fields, `Set-Cookie`, every `proxy-` field and every `access-control-` field are dropped (`crates/stratum-gate/src/http.rs:676`, `crates/stratum-gate/src/http.rs:678`, `crates/stratum-gate/src/http.rs:679`) and the gate states its own `Content-Length` or chunked framing (`crates/stratum-gate/src/upstream.rs:188`, `crates/stratum-gate/src/upstream.rs:190`). Each write to the caller, relayed or the gate's own refusal, must make progress within the body stall timeout of 10 s, so a caller that stops reading ends the relay and frees its connection slot (`crates/stratum-gate/src/upstream.rs:222`, `crates/stratum-gate/src/handler.rs:703`, `crates/stratum-gate/src/handler.rs:261`, `crates/stratum-gate/src/lib.rs:153`).
+**What it shows.** The upstream request for a signed pod request is built from the parsed method, the validated path and the query exactly as received, the `Authorization` value unchanged, and a fixed list of other fields; repeated values of a listed field are each forwarded, and `Content-Length` is rewritten from the parsed number (`crates/stratum-gate/src/handler.rs:722`, `crates/stratum-gate/src/handler.rs:730`). `Host` is the canonical authority (`crates/stratum-gate/src/handler.rs:742`), every request opens one connection and asks for it to close (`crates/stratum-gate/src/upstream.rs:77`), and nothing is retried (`crates/stratum-gate/src/upstream.rs:2`). On the way back, hop-by-hop fields, `Set-Cookie`, every `proxy-` field and every `access-control-` field are dropped (`crates/stratum-gate/src/http.rs:707`, `crates/stratum-gate/src/http.rs:709`, `crates/stratum-gate/src/http.rs:710`) and the gate states its own `Content-Length` or chunked framing (`crates/stratum-gate/src/upstream.rs:188`, `crates/stratum-gate/src/upstream.rs:190`). Each write to the caller, relayed or the gate's own refusal, must make progress within the body stall timeout of 10 s, so a caller that stops reading ends the relay and frees its connection slot (`crates/stratum-gate/src/upstream.rs:222`, `crates/stratum-gate/src/handler.rs:1159`, `crates/stratum-gate/src/handler.rs:380`, `crates/stratum-gate/src/lib.rs:212`). The unsigned profile read builds a different, smaller request and answer (NODE-04.13).
 
 **Why it is this way.** Relaying bytes left room for the gate and the pod server to read one request two ways, and an allow-list of headers replaces a list of headers to strip, so `x-pod-admin-key`, `x-invite-token`, `Cookie` and forwarding headers cannot reach the pod server (`docs/expectations/step-2.md:201`, `docs/expectations/step-2.md:77`). ADR D04 first said the gate strips those two headers; the contract replaced that with the allow-list (`docs/design/ADR.md:10`).
 
-**Invariant:** only the six listed fields, plus `Authorization`, are copied from the caller: the loop reads `POD_FORWARDED` and nothing else (`crates/stratum-gate/src/handler.rs:39`, `crates/stratum-gate/src/handler.rs:512`).
+**Invariant:** only the six listed fields, plus `Authorization`, are copied from the caller: the loop reads `POD_FORWARDED` and nothing else (`crates/stratum-gate/src/handler.rs:44`, `crates/stratum-gate/src/handler.rs:723`).
 
-**Invariant:** the caller's framing is never relayed: `Content-Length` is dropped from the answer and re-stated, and `Transfer-Encoding` is dropped and re-stated only when the gate frames the body as chunked (`crates/stratum-gate/src/http.rs:673`, `crates/stratum-gate/src/upstream.rs:179`).
+**Invariant:** the caller's framing is never relayed: `Content-Length` is dropped from the answer and re-stated, and `Transfer-Encoding` is dropped and re-stated only when the gate frames the body as chunked (`crates/stratum-gate/src/http.rs:704`, `crates/stratum-gate/src/upstream.rs:179`).
 
-**Invariant:** no peer can hold a connection task by not reading: the gate writes to a connection only through `write_all_within`, which fails a write that makes no progress within its stall bound (`crates/stratum-gate/src/http.rs:491`, `crates/stratum-gate/src/http.rs:494`).
+**Invariant:** no peer can hold a connection task by not reading: the gate writes to a connection only through `write_all_within`, which fails a write that makes no progress within its stall bound (`crates/stratum-gate/src/http.rs:521`, `crates/stratum-gate/src/http.rs:524`).
 
-**Debt:** the log line takes its status from the upstream head before the body is relayed (`crates/stratum-gate/src/handler.rs:695`). A body that fails mid-relay closes the caller's connection and records the upstream status with fewer bytes out (`crates/stratum-gate/src/handler.rs:711`).
+**Debt:** the log line takes its status from the upstream head before the body is relayed (`crates/stratum-gate/src/handler.rs:1151`). A body that fails mid-relay closes the caller's connection and records the upstream status with fewer bytes out (`crates/stratum-gate/src/handler.rs:1167`).
 
 ## NODE-04.10 The request log line
 
 ```mermaid
 flowchart TB
-    EN["Entry created per head, route unparsed<br/>crates/stratum-gate/src/handler.rs:199"]
-    RT["route class and owner key from the path<br/>crates/stratum-gate/src/handler.rs:309"]
-    RQ["requester set only after the signature verifies<br/>crates/stratum-gate/src/handler.rs:435"]
-    DC["decision set by the refusal or by forwarded<br/>crates/stratum-gate/src/handler.rs:259"]
-    ST["status and bytes out set when written<br/>crates/stratum-gate/src/handler.rs:265"]
+    EN["Entry created per head, route unparsed<br/>crates/stratum-gate/src/handler.rs:311"]
+    RT["route class and owner key from the path<br/>crates/stratum-gate/src/handler.rs:428"]
+    RQ["requester set only after the signature verifies<br/>crates/stratum-gate/src/handler.rs:599"]
+    DC["decision set by the refusal, the profile read<br/>or forwarded<br/>crates/stratum-gate/src/handler.rs:378"]
+    ST["status and bytes out set when written<br/>crates/stratum-gate/src/handler.rs:384"]
     WR["one JSON line on standard output<br/>crates/stratum-gate/src/log.rs:80"]
     DR["a failed write is dropped, the gate still answers<br/>crates/stratum-gate/src/log.rs:85"]
-    NL["connection closed with no response,<br/>no status, no line when no head arrived<br/>crates/stratum-gate/src/handler.rs:197"]
+    NL["connection closed with no response,<br/>no status, no line when no head arrived<br/>crates/stratum-gate/src/handler.rs:309"]
     EN --> RT --> RQ --> DC --> ST --> WR --> DR
     EN -.-> NL
 ```
 
-**What it shows.** An `Entry` holds the time, the method, the route class, the owner key from the path, the verified requester key, the decision, the status and the byte counts (`crates/stratum-gate/src/log.rs:30`). It is written once per request, at the end of `finish` for a refusal or after `handle` for a forwarded answer (`crates/stratum-gate/src/handler.rs:268`, `crates/stratum-gate/src/handler.rs:211`). The requester is the verified signer, not the claimed author, so a request refused before verification logs it as null (`crates/stratum-gate/src/handler.rs:435`). Standard output carries the log alone; operational messages go to standard error (`crates/stratum-gate/src/main.rs:78`).
+**What it shows.** An `Entry` holds the time, the method, the route class, the owner key from the path, the verified requester key, the decision, the status and the byte counts (`crates/stratum-gate/src/log.rs:30`). It is written once per request, at the end of `finish` for a refusal or after `handle` returns for a forwarded answer or a profile read (`crates/stratum-gate/src/handler.rs:387`, `crates/stratum-gate/src/handler.rs:323`). The requester is the verified signer, not the claimed author, so a request refused before verification, and every unsigned profile read, logs it as null (`crates/stratum-gate/src/handler.rs:599`). A profile exchange that misses its deadline is logged as `profile_timeout` with no status (`crates/stratum-gate/src/handler.rs:879`). Standard output carries the log alone; operational messages go to standard error (`crates/stratum-gate/src/main.rs:93`).
 
-**Why it is this way.** The contract asks for one line per request holding no `Authorization` value, no query string and no body (`docs/expectations/step-2.md:81`). The type has no field that could carry one, so a later change cannot log them by accident.
+**Why it is this way.** The contract asks for one line per request holding no `Authorization` value, no query string and no body (`docs/expectations/step-2.md:81`). The type has no field that could carry one, so a later change cannot log them by accident. A refusal of a `HEAD` request carries no body, so its reason shows only as the status and in this line (`docs/expectations/step-3a.md:148`).
 
 **Invariant:** no secret can reach the log: `Entry` has no field for an `Authorization` value, a query string or a body (`crates/stratum-gate/src/log.rs:30`).
 
-**Tension (E2.16 vs code):** the contract says the gate writes one line per request (`docs/expectations/step-2.md:81`), but a connection that closes or times out before a head is complete is ended without a response and without a line (`crates/stratum-gate/src/handler.rs:197`).
+**Tension (E2.16 vs code):** the contract says the gate writes one line per request (`docs/expectations/step-2.md:81`), but a connection that closes or times out before a head is complete is ended without a response and without a line (`crates/stratum-gate/src/handler.rs:309`).
 
 ## NODE-04.11 The order a pod request is decided in
 
 ```mermaid
 flowchart TB
-    AC["accept waits for one of 256 permits<br/>crates/stratum-gate/src/lib.rs:474"]
-    HD["head read within 10 s of accept<br/>or of the previous response<br/>crates/stratum-gate/src/handler.rs:189"]
-    GR{"1. head obeys the grammar,<br/>path in the allow-list and well shaped?<br/>crates/stratum-gate/src/handler.rs:360"}
-    DI{"a directory is held?<br/>crates/stratum-gate/src/handler.rs:366"}
-    HO{"2. Host is the canonical authority,<br/>Origin absent or canonical?<br/>crates/stratum-gate/src/handler.rs:367"}
-    RT{"pod or admission route?<br/>crates/stratum-gate/src/handler.rs:368"}
-    ADM["admission path, NODE-04.3<br/>crates/stratum-gate/src/handler.rs:370"]
-    LE{"3. lease current?<br/>crates/stratum-gate/src/handler.rs:388"}
-    ME{"4. GET, HEAD, PUT or DELETE,<br/>and not DELETE of a root ACL?<br/>crates/stratum-gate/src/handler.rs:392"}
-    AU{"5. Authorization present and a<br/>well-formed event?<br/>crates/stratum-gate/src/handler.rs:405"}
-    MB{"6. claimed author active, or a provisioned<br/>owner of this pod?<br/>crates/stratum-gate/src/handler.rs:417"}
-    SG{"7. signature, id, kind, tags, URL,<br/>method and time verify?<br/>crates/stratum-gate/src/handler.rs:431"}
-    OW{"8. owner in the path active, or the requester?<br/>crates/stratum-gate/src/handler.rs:437"}
-    SZ{"9. declared length within the directory limit<br/>and the whole body budget?<br/>crates/stratum-gate/src/handler.rs:450"}
-    BU{"length fits the body budget now?<br/>crates/stratum-gate/src/handler.rs:453"}
-    BD{"whole body in memory, stall under 10 s,<br/>total under 300 s?<br/>crates/stratum-gate/src/handler.rs:457"}
-    CK["clock read again<br/>crates/stratum-gate/src/handler.rs:458"]
-    WP{"write: lease current, not paused,<br/>not low on space, permit taken, one lock<br/>crates/stratum-gate/src/handler.rs:463"}
-    RL{"read: lease current?<br/>crates/stratum-gate/src/handler.rs:467"}
-    C2["10. clock read again<br/>crates/stratum-gate/src/handler.rs:476"]
-    BS{"event dated before gate start<br/>in its first 60 s?<br/>crates/stratum-gate/src/handler.rs:478"}
-    RP{"event not held, still inside its window,<br/>cache has room? reserved<br/>crates/stratum-gate/src/handler.rs:486"}
-    UP["11. request built from parsed parts and sent<br/>once, in its own task<br/>crates/stratum-gate/src/handler.rs:541"]
-    UR{"pod server answered in time?<br/>crates/stratum-gate/src/handler.rs:551"}
-    RS["answer relayed, decision forwarded<br/>crates/stratum-gate/src/handler.rs:560"]
-    FN["refusal written, logged, connection closed<br/>crates/stratum-gate/src/handler.rs:257"]
+    AC["accept: a listener permit, then one of 256 global permits<br/>crates/stratum-gate/src/lib.rs:740"]
+    HD["head read within 10 s of accept<br/>or of the previous response<br/>crates/stratum-gate/src/handler.rs:301"]
+    GR{"1. head obeys the grammar,<br/>path in the allow-list and well shaped?<br/>crates/stratum-gate/src/handler.rs:480"}
+    DI{"a directory is held?<br/>crates/stratum-gate/src/handler.rs:486"}
+    HO{"2. Host is the canonical authority,<br/>Origin absent or canonical?<br/>crates/stratum-gate/src/handler.rs:487"}
+    RT{"pod or admission route?<br/>crates/stratum-gate/src/handler.rs:488"}
+    ADM["admission path, NODE-04.3<br/>crates/stratum-gate/src/handler.rs:497"]
+    LE{"3. lease current?<br/>crates/stratum-gate/src/handler.rs:518"}
+    ME{"4. GET, HEAD, PUT or DELETE,<br/>and not DELETE of a root ACL?<br/>crates/stratum-gate/src/handler.rs:522"}
+    PR{"member listener, read, no Authorization,<br/>target exactly the profile path?<br/>crates/stratum-gate/src/handler.rs:539"}
+    PF["unsigned profile read, NODE-04.13<br/>crates/stratum-gate/src/handler.rs:544"]
+    AU{"5. Authorization present and a<br/>well-formed event?<br/>crates/stratum-gate/src/handler.rs:548"}
+    MB{"6. claimed author admitted on this listener,<br/>NODE-04.14 and NODE-04.16?<br/>crates/stratum-gate/src/handler.rs:562"}
+    SG{"7. signature, id, kind, tags, URL,<br/>method and time verify?<br/>crates/stratum-gate/src/handler.rs:595"}
+    OW{"8. owner in the path admitted?<br/>crates/stratum-gate/src/handler.rs:603"}
+    PK{"rate buckets not already empty?<br/>crates/stratum-gate/src/handler.rs:619"}
+    SZ{"9. declared length within the directory limit<br/>and every budget?<br/>crates/stratum-gate/src/handler.rs:637"}
+    QU{"PUT to an owner over quota?<br/>crates/stratum-gate/src/handler.rs:646"}
+    BU{"length fits the body budget now?<br/>crates/stratum-gate/src/handler.rs:663"}
+    BD{"whole body in memory, stall under 10 s,<br/>total under 300 s?<br/>crates/stratum-gate/src/handler.rs:667"}
+    TK{"under one lock: lease, both ends, quota,<br/>pause, rate tokens, permit, NODE-04.6<br/>crates/stratum-gate/src/handler.rs:679"}
+    C2["10. clock read again<br/>crates/stratum-gate/src/handler.rs:687"]
+    BS{"event dated before gate start<br/>in its first 60 s?<br/>crates/stratum-gate/src/handler.rs:689"}
+    RP{"event not held, still inside its window,<br/>cache has room? reserved<br/>crates/stratum-gate/src/handler.rs:697"}
+    UP["11. request built from parsed parts and sent<br/>once, in its own task<br/>crates/stratum-gate/src/handler.rs:752"]
+    UR{"pod server answered in time?<br/>crates/stratum-gate/src/handler.rs:763"}
+    RS["answer relayed, decision forwarded<br/>crates/stratum-gate/src/handler.rs:772"]
+    FN["refusal written, logged, connection closed<br/>crates/stratum-gate/src/handler.rs:370"]
     AC --> HD --> GR
     GR -- "no, 400 or 404" --> FN
     GR -- "yes" --> DI
@@ -485,28 +529,29 @@ flowchart TB
     LE -- "no, 503" --> FN
     LE -- "yes" --> ME
     ME -- "no, 405" --> FN
-    ME -- "yes" --> AU
+    ME -- "yes" --> PR
+    PR -- "yes" --> PF
+    PR -- "no" --> AU
     AU -- "no, 401" --> FN
     AU -- "yes" --> MB
-    MB -- "no, 403" --> FN
+    MB -- "no, 403 suspended, 403 or 403 app_forbidden" --> FN
     MB -- "yes" --> SG
     SG -- "no, 401" --> FN
     SG -- "yes" --> OW
-    OW -- "no, 404" --> FN
-    OW -- "yes" --> SZ
+    OW -- "no, 403 suspended or 404" --> FN
+    OW -- "yes" --> PK
+    PK -- "no, 429" --> FN
+    PK -- "yes" --> SZ
     SZ -- "no, 413" --> FN
-    SZ -- "yes" --> BU
+    SZ -- "yes" --> QU
+    QU -- "yes, 507" --> FN
+    QU -- "no" --> BU
     BU -- "no, 503" --> FN
     BU -- "yes" --> BD
     BD -- "no, 408" --> FN
-    BD -- "yes" --> CK
-    CK -- "PUT or DELETE" --> WP
-    CK -- "GET or HEAD" --> RL
-    WP -- "no, 503 or 507" --> FN
-    RL -- "no, 503" --> FN
-    WP -- "yes" --> C2
-    RL -- "yes" --> C2
-    C2 --> BS
+    BD -- "yes" --> TK
+    TK -- "no, 503, 403, 404, 507 or 429" --> FN
+    TK -- "yes" --> C2 --> BS
     BS -- "yes, 401" --> FN
     BS -- "no" --> RP
     RP -- "no, 401 or 503" --> FN
@@ -515,16 +560,200 @@ flowchart TB
     UR -- "yes" --> RS
 ```
 
-**What it shows.** The decisions in the order `pod` takes them, numbered as the contract numbers them (`docs/expectations/step-2.md:115`) and as the crate documentation lists them (`crates/stratum-gate/src/lib.rs:15`). The listener, the head read and the allow-list run for every route; the lease and everything after it are pod-only. Every refusal is written in the Step 1 error shape and ends the connection (`crates/stratum-gate/src/handler.rs:177`, `crates/stratum-gate/src/handler.rs:216`); only a forwarded answer can keep the connection alive (`crates/stratum-gate/src/handler.rs:689`). Without a directory the canonical origin is unknown, so the request is refused as no directory before `Host` can be tested (`crates/stratum-gate/src/handler.rs:361`). Decisions 3 to 8 use the clock read when the head arrived (`crates/stratum-gate/src/handler.rs:386`). The clock is read again once the body is in, because the body may have taken minutes, and once more immediately before the replay reservation (`crates/stratum-gate/src/handler.rs:458`, `crates/stratum-gate/src/handler.rs:476`).
+**What it shows.** The decisions in the order `pod` takes them, numbered as the contract numbers them (`docs/expectations/step-2.md:115`) and as the crate documentation lists them (`crates/stratum-gate/src/lib.rs:17`). The listener, the head read and the allow-list run for every route; the lease and everything after it are pod-only. Every refusal is written in the Step 1 error shape and ends the connection (`crates/stratum-gate/src/handler.rs:283`, `crates/stratum-gate/src/handler.rs:329`); only a forwarded answer or a served profile card can keep the connection alive (`crates/stratum-gate/src/handler.rs:1145`, `crates/stratum-gate/src/handler.rs:932`). A refusal of `HEAD` carries the same fields and no body (`crates/stratum-gate/src/handler.rs:284`). Without a directory the canonical origin is unknown, so the request is refused as no directory before `Host` can be tested (`crates/stratum-gate/src/handler.rs:481`). Decisions 3 to 8 use the wall clock read when the head arrived for the signature's time window (`crates/stratum-gate/src/handler.rs:515`) and the monotonic clock for the lease (`crates/stratum-gate/src/directory.rs:500`). Once the body is in, the lease, both ends and the owner's quota are judged again by a clock read under the permit lock, and the wall clock is read once more immediately before the replay reservation (`crates/stratum-gate/src/directory.rs:588`, `crates/stratum-gate/src/handler.rs:687`). A `PUT` to an owner over quota is refused on the head alone, with nothing reserved and no body read (`crates/stratum-gate/src/handler.rs:643`).
 
-**Why it is this way.** The contract lists eleven decisions, cheapest and least informative first, so that an unauthenticated caller learns as little as possible and no signature work is spent on a key that is not a member (`docs/expectations/step-2.md:115`, `docs/expectations/step-2.md:120`). The size refusal sits in step 9 and is decided from `Content-Length` with nothing read, so an unsigned or non-member caller declaring a large body gets its 401 or 403, not 413 (`docs/expectations/step-2.md:123`). Step 9 tests the lease again after the body and step 10 reads the clock again, so a slow upload can neither outlive the lease nor be reserved by a clock reading from minutes earlier (`docs/expectations/step-2.md:124`). The code review's findings on the gate are recorded as fixed in the contract (`docs/expectations/step-2.md:222`). An active member can learn that another key is an active member, because step 8 answers 404 where the pod server would answer 403 (`docs/expectations/step-2.md:129`). Unsigned reads are refused outright, because the WebID profile and every read without a signature are a Step 3 behaviour (`docs/expectations/step-2.md:193`).
+**Why it is this way.** The contract lists eleven decisions, cheapest and least informative first, so that an unauthenticated caller learns as little as possible and no signature work is spent on a key that is not a member (`docs/expectations/step-2.md:115`, `docs/expectations/step-2.md:120`). The size refusal sits in step 9 and is decided from `Content-Length` with nothing read, so an unsigned or non-member caller declaring a large body gets its 401 or 403, not 413 (`docs/expectations/step-2.md:123`). Step 3a inserts the profile read between steps 4 and 5, the `suspended` refusals into steps 6 and 8, the quota refusal into step 9 before the body, and the second membership test after it (`docs/expectations/step-3a.md:143`, `docs/expectations/step-3a.md:144`, `docs/expectations/step-3a.md:145`, `docs/expectations/step-3a.md:146`, `docs/expectations/step-3a.md:147`). A suspended owner is 403 and a removed one 404, so a removed key is indistinguishable from a stranger (`docs/expectations/step-3a.md:72`). The rate tokens are taken at forwarding, after the body, and only checked at the head, because counting at the head would add the 300 s body deadline to the window the pod server's replay cache is sized for (`docs/expectations/step-3b.md:373`). Unsigned reads other than the profile card are refused at step 5 as before (`docs/expectations/step-3a.md:85`).
 
-**Invariant:** no signature is verified for a key that is not in the directory: the membership match at `crates/stratum-gate/src/handler.rs:417` returns before `verify_without_body` at `crates/stratum-gate/src/handler.rs:432`.
+**Invariant:** no signature is verified for a key that is not in the directory: on the member listener the requester's standing at `crates/stratum-gate/src/handler.rs:579` and on the proxy listener the application-key match at `crates/stratum-gate/src/handler.rs:564` both return before `verify_without_body` at `crates/stratum-gate/src/handler.rs:596`.
 
-**Invariant:** a declared length is judged only after authentication: the `Authorization` test, the membership match and the signature check all return before the 413 test (`crates/stratum-gate/src/handler.rs:407`, `crates/stratum-gate/src/handler.rs:421`, `crates/stratum-gate/src/handler.rs:433`, `crates/stratum-gate/src/handler.rs:450`).
+**Invariant:** a declared length is judged only after authentication: the `Authorization` test, the membership match and the signature check all return before the 413 test (`crates/stratum-gate/src/handler.rs:550`, `crates/stratum-gate/src/handler.rs:588`, `crates/stratum-gate/src/handler.rs:597`, `crates/stratum-gate/src/handler.rs:637`).
 
-**Invariant:** a request whose body finishes arriving after the lease has run out is never forwarded: a write's permit tests the lease against the clock read after the body, under the same lock as the pause, and a read tests it at the same point; both refuse with the 503 decision 3 gives (`crates/stratum-gate/src/directory.rs:290`, `crates/stratum-gate/src/handler.rs:467`, `crates/stratum-gate/src/handler.rs:102`).
+**Invariant:** a request whose body finishes arriving after the lease has run out, or after its requester or owner was suspended, is never forwarded: reads and writes alike pass `take_permit_with_rate_limit`, which tests the lease and re-tests both ends against the directory held at that moment (`crates/stratum-gate/src/handler.rs:679`, `crates/stratum-gate/src/directory.rs:592`, `crates/stratum-gate/src/directory.rs:595`).
 
-**Invariant:** nothing refused in step 9 has spent its event: the replay reservation is the last decision before the send (`crates/stratum-gate/src/handler.rs:472`, `crates/stratum-gate/src/handler.rs:486`).
+**Invariant:** nothing refused in step 9 has spent its event: the replay reservation is the last decision before the send (`crates/stratum-gate/src/handler.rs:683`, `crates/stratum-gate/src/handler.rs:697`).
 
-**Debt:** a body is read for up to 300 s (`crates/stratum-gate/src/lib.rs:157`), but an event more than 60 s past its `created_at` is refused as stale once the body is in (`crates/stratum-gate/src/replay.rs:92`). An upload that takes longer than about a minute is therefore read in full, holding its share of the body budget, and then refused; the pod server checks the same window and would refuse it too.
+**Debt:** a body is read for up to 300 s (`crates/stratum-gate/src/lib.rs:216`), but an event more than 60 s past its `created_at` is refused as stale once the body is in (`crates/stratum-gate/src/replay.rs:92`). An upload that takes longer than about a minute is therefore read in full, holding its share of the body budget, and then refused; the pod server checks the same window and would refuse it too.
+
+## NODE-04.12 The directory long poll
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant RN as run<br/>crates/stratum-gate/src/poller.rs:110
+    participant ST as State<br/>crates/stratum-gate/src/directory.rs:452
+    participant CT as controller gate socket<br/>crates/stratum-gate/src/poller.rs:77
+    participant DR as Directory<br/>crates/stratum-gate/src/directory.rs:202
+    RN->>ST: report drained and tainted for now (crates/stratum-gate/src/directory.rs:560)
+    RN->>RN: monotonic reading taken before anything is sent (crates/stratum-gate/src/poller.rs:120)
+    RN->>CT: GET directory with gate, wait 30, drained, tainted (crates/stratum-gate/src/poller.rs:57)
+    Note over RN,CT: epoch and after are added only once a directory is held,<br/>crates/stratum-gate/src/poller.rs:61
+    Note over CT: parks until the directory changes or the wait ends,<br/>answers at once for a new epoch or a newer revision,<br/>docs/expectations/step-2.md:172
+    alt the report changes while parked
+        ST-->>RN: report differs from the one sent (crates/stratum-gate/src/poller.rs:103)
+        RN->>RN: drop the parked request and send a new one (crates/stratum-gate/src/poller.rs:123)
+    else an answer arrives within the one deadline
+        CT-->>RN: status 200 and the whole body (crates/stratum-gate/src/poller.rs:85)
+        RN->>DR: parse and validate (crates/stratum-gate/src/poller.rs:127)
+        RN->>ST: apply with the sending time, lease counted from it (crates/stratum-gate/src/poller.rs:129)
+    else the request fails, misses the deadline or the body is refused
+        RN->>RN: wait, doubling up to the reconnect maximum (crates/stratum-gate/src/poller.rs:150)
+    end
+    Note over RN: one deadline, the 30 s wait plus 15 s, covers connect,<br/>send, head and body, crates/stratum-gate/src/poller.rs:37
+```
+
+**What it shows.** One iteration of `run`: read the report, take a monotonic reading, send a request on `gate.sock` that names this gate's boot identifier, asks for a 30 s wait and says whether the gate is drained and tainted, then either apply an answer, restart because the report changed, or back off (`crates/stratum-gate/src/poller.rs:110`). The request carries `Host: localhost` and no other header (`crates/stratum-gate/src/poller.rs:73`). The whole poll, head and body, runs under one deadline; an answer that misses it is abandoned and never applied (`crates/stratum-gate/src/poller.rs:82`). An answer body is at most 8 MiB (`crates/stratum-gate/src/poller.rs:53`). A refused body is treated as a failure and the gate keeps what it held: not valid JSON of the expected shape, an epoch that is not lowercase hex, an origin that is not an http or https origin, a member or application key that is not lowercase hex, a member listed twice, an application key listed twice, or a member in a state that is known and never listed (`reserved`, `cancelled`, `removed`) (`crates/stratum-gate/src/directory.rs:85`, `crates/stratum-gate/src/directory.rs:224`, `crates/stratum-gate/src/directory.rs:230`, `crates/stratum-gate/src/directory.rs:251`). A state name this gate does not know is kept, and only that member is refused (NODE-04.16).
+
+**Why it is this way.** A change of membership has to reach the gate without a restart, and a backup or archive waiting for `drained` has to learn of it without waiting out the poll, so a changed report drops the parked request (`docs/expectations/step-2.md:79`, `crates/stratum-gate/src/poller.rs:93`). The gate and controller share no network and talk only over the socket the gate mounts read-only (`docs/expectations/step-2.md:215`). The controller tracks one gate by its boot identifier, a new identifier takes over at once, and the replaced one is refused, so a restarted gate has no outage and a surviving old one fails closed (`docs/expectations/step-3a.md:65`). The lease is counted from the sending, and one deadline covers the whole answer, so that the controller can bound how long a gate it can no longer reach keeps serving (`docs/expectations/step-3a.md:69`).
+
+**Invariant:** a directory answer that fails validation never replaces a held directory: `parse` returns an error before `apply` is called (`crates/stratum-gate/src/directory.rs:202`, `crates/stratum-gate/src/poller.rs:132`).
+
+**Invariant:** an answer that arrives after the poll's deadline renews nothing: the timeout wraps the exchange and the body read together, and only a completed body is parsed (`crates/stratum-gate/src/poller.rs:82`, `crates/stratum-gate/src/poller.rs:84`).
+
+## NODE-04.13 The unsigned profile read
+
+```mermaid
+flowchart TB
+    SE{"member listener, GET or HEAD,<br/>no Authorization field at all?<br/>crates/stratum-gate/src/handler.rs:539"}
+    TG{"target as received byte for byte<br/>pods, 64 lowercase hex, profile, card?<br/>crates/stratum-node-core/src/profile.rs:131"}
+    SIG["signed processing, decision 5: 401<br/>crates/stratum-gate/src/handler.rs:550"]
+    DL["one 10 s deadline from here to the answer<br/>crates/stratum-gate/src/handler.rs:866"]
+    C1{"under the lock: directory, lease current,<br/>owner provisioned, active or suspended?<br/>crates/stratum-gate/src/directory.rs:509"}
+    SL{"one of 32 slots free?<br/>crates/stratum-gate/src/handler.rs:872"}
+    FE["fixed request: no Authorization, no body,<br/>Accept text/turtle only<br/>crates/stratum-gate/src/handler.rs:1025"]
+    UP{"pod server answered?<br/>crates/stratum-gate/src/handler.rs:1033"}
+    JD{"200, exactly one text/turtle, at most one ETag<br/>and Last-Modified, body at most 64 KiB?<br/>crates/stratum-gate/src/handler.rs:1036"}
+    C2{"checked again under the lock<br/>once the answer is in<br/>crates/stratum-gate/src/handler.rs:883"}
+    WC["200 with the seven permitted fields<br/>crates/stratum-gate/src/handler.rs:969"]
+    R404["404, the same as a private or missing card<br/>crates/stratum-gate/src/handler.rs:202"]
+    R503["503 no directory, lease expired or busy<br/>crates/stratum-gate/src/handler.rs:197"]
+    RPU["503 pod_unavailable<br/>crates/stratum-gate/src/handler.rs:188"]
+    TO["deadline passed: closed with no answer<br/>crates/stratum-gate/src/handler.rs:878"]
+    SE -- "no" --> SIG
+    SE -- "yes" --> TG
+    TG -- "no" --> SIG
+    TG -- "yes" --> DL --> C1
+    C1 -- "owner not served" --> R404
+    C1 -- "no directory or lease out" --> R503
+    C1 -- "yes" --> SL
+    SL -- "no" --> R503
+    SL -- "yes" --> FE --> UP
+    UP -- "no or broke off" --> RPU
+    UP -- "yes" --> JD
+    JD -- "no" --> R404
+    JD -- "yes" --> C2
+    C2 -- "no" --> R404
+    C2 -- "yes" --> WC
+    DL -.-> TO
+```
+
+**What it shows.** The one request the gate serves without a signature. It is selected between decisions 4 and 5, only on the member listener, only for `GET` or `HEAD`, only with no `Authorization` field at all, and only when the target as received equals the profile path with no decoding (`crates/stratum-gate/src/handler.rs:535`, `crates/stratum-gate/src/handler.rs:543`, `crates/stratum-node-core/src/profile.rs:131`). Anything else falls through to decision 5 and is 401 as in Step 2 (`crates/stratum-gate/src/handler.rs:550`). The owner and the lease are judged against the directory held at the time, under its lock, before forwarding and again once the answer is in (`crates/stratum-gate/src/handler.rs:868`, `crates/stratum-gate/src/handler.rs:883`). Upstream carries only `Host`, `Accept: text/turtle` and `Connection: close` (`crates/stratum-gate/src/handler.rs:1028`). Any upstream answer other than a small Turtle 200 becomes the gate's own 404 (`crates/stratum-gate/src/handler.rs:1021`, `crates/stratum-gate/src/handler.rs:1037`, `crates/stratum-gate/src/handler.rs:1044`); for `HEAD` the stated length must be present and at most 64 KiB (`crates/stratum-gate/src/handler.rs:1050`, `crates/stratum-node-core/src/profile.rs:49`). The answer is exactly `Content-Type`, `Content-Length`, `ETag` and `Last-Modified` when upstream sent one, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` and `Cache-Control: no-store` (`crates/stratum-gate/src/handler.rs:969`, `crates/stratum-gate/src/handler.rs:984`). The exchange takes no write permit, no body budget, no rate token and no replay entry, because it returns before any of them (`crates/stratum-gate/src/handler.rs:544`).
+
+**Why it is this way.** A member's public profile is the purpose of Step 3a's one unsigned route, and suspension keeps it readable (`docs/expectations/step-3a.md:36`, `docs/expectations/step-3a.md:83`). The pod server serves the same document under several spellings, so the gate, not the pod server, confines the read by exact bytes (`docs/expectations/step-3a.md:84`). A caller without a key must not tell a private card from a missing one, nor see the pod server's `Link`, `Updates-Via` or `WAC-Allow` fields (`docs/expectations/step-3a.md:86`). Serving the card discloses to anyone that a key is a `provisioned`, `active` or `suspended` member; the contract accepts this (`docs/expectations/step-3a.md:40`). The 32 slots and the 10 s deadline bound what unauthenticated callers can hold (`docs/expectations/step-3a.md:87`).
+
+**Invariant:** any `Authorization` field, even empty or malformed, selects signed processing: the branch tests that the field is absent, not that it is valid (`crates/stratum-gate/src/handler.rs:541`).
+
+**Invariant:** a card is never relayed for an owner who left the served states, or after the lease ran out, while the exchange was in flight: the second check runs after the answer and before the write (`crates/stratum-gate/src/handler.rs:883`, `crates/stratum-gate/src/handler.rs:884`).
+
+**Invariant:** every refused profile answer is written within the same deadline as a served one, and a write that misses it closes the connection with no status (`crates/stratum-gate/src/handler.rs:907`, `crates/stratum-gate/src/handler.rs:917`).
+
+## NODE-04.14 Application keys and the proxy listener
+
+```mermaid
+flowchart TB
+    PL["--proxy-listen binds a second listener<br/>crates/stratum-gate/src/lib.rs:630"]
+    PP["at most 16 proxy connections, each also<br/>holding one of the 256 global permits<br/>crates/stratum-gate/src/lib.rs:687"]
+    AKP["directory app_keys: key and owner,<br/>lowercase hex, no key listed twice<br/>crates/stratum-gate/src/directory.rs:242"]
+    CF["a key in both members and app_keys:<br/>dropped from app_keys, member state unknown<br/>crates/stratum-gate/src/directory.rs:257"]
+    LS{"which listener?<br/>crates/stratum-gate/src/handler.rs:562"}
+    PX{"listed key, not conflicted, owner active,<br/>owner is the pod in the path, not an ACL?<br/>crates/stratum-gate/src/handler.rs:564"}
+    MM{"a listed application key<br/>that is not conflicted?<br/>crates/stratum-gate/src/handler.rs:573"}
+    MS["member rules, NODE-04.16<br/>crates/stratum-gate/src/handler.rs:579"]
+    RT["after the body, under the permit lock:<br/>the same application-key test again<br/>crates/stratum-gate/src/directory.rs:362"]
+    OK["signature, owner, size, budgets, rate,<br/>replay, as any signed request<br/>crates/stratum-gate/src/handler.rs:595"]
+    AF["403 app_forbidden<br/>crates/stratum-gate/src/handler.rs:159"]
+    PL --> PP --> LS
+    AKP --> CF --> LS
+    LS -- "proxy" --> PX
+    LS -- "member" --> MM
+    PX -- "no" --> AF
+    PX -- "yes" --> OK --> RT
+    RT -- "no longer" --> AF
+    MM -- "yes" --> AF
+    MM -- "no" --> MS
+```
+
+**What it shows.** The gate has a second listener, bound only when `--proxy-listen` is given (`crates/stratum-gate/src/main.rs:26`, `crates/stratum-gate/src/lib.rs:630`). Its connections take a permit from a 16-permit semaphore and then one of the 256 global permits, so members keep at least 240 (`crates/stratum-gate/src/lib.rs:198`, `crates/stratum-gate/src/lib.rs:730`, `crates/stratum-gate/src/lib.rs:740`). On it, decision 6 admits a claimed author only when the directory lists it as an application key, the key is not conflicted, its owner is `active` and not conflicted, the owner is the pod in the path, and the path is not an ACL (`crates/stratum-gate/src/handler.rs:564`, `crates/stratum-gate/src/directory.rs:280`, `crates/stratum-gate/src/directory.rs:288`). On the member listener a listed application key is refused 403 `app_forbidden` before the member rules (`crates/stratum-gate/src/handler.rs:573`). A key listed in both roles is removed from `app_keys` and its member state set to unknown, so it is refused in both roles while the rest of the directory is kept (`crates/stratum-gate/src/directory.rs:257`, `crates/stratum-gate/src/directory.rs:260`). After the body the same test runs again under the permit lock (`crates/stratum-gate/src/directory.rs:362`). Admission routes and the unsigned profile read are not served on the proxy listener (`crates/stratum-gate/src/handler.rs:491`, `crates/stratum-gate/src/handler.rs:539`). The ACL test is the one shared function of `stratum-node-core` (PUB-01).
+
+**Why it is this way.** A compromised pod proxy must be bound by the gate's own listener limits, not only by its own (`docs/expectations/step-3b.md:356`). The directory lists only enabled keys whose owner is `active`, and the gate refuses any key not listed, so a suspension or a disabled key takes effect at the gate when it applies the revision, before the signer acts (`docs/expectations/step-3b.md:355`). The application key is re-checked after the body as Step 3a's second test is (`docs/expectations/step-3b.md:358`). At this revision the pod proxy (Step 3b-2) is not built: the listener's only client is the 3b-1 direct-signing test harness (`docs/expectations/step-3b.md:356`).
+
+**Invariant:** an application key is never admitted on the member listener and a member key never on the proxy listener: the member branch refuses any listed, non-conflicted application key, and `app_owner` returns nothing for a key that is not in `app_keys` (`crates/stratum-gate/src/handler.rs:573`, `crates/stratum-gate/src/directory.rs:284`).
+
+**Invariant:** an application key reaches only its owner's pod and never an ACL: decision 6 on the proxy listener and the re-test after the body both demand `app_owner` equal to the path's owner and a non-ACL path (`crates/stratum-gate/src/handler.rs:564`, `crates/stratum-gate/src/directory.rs:362`).
+
+**Drift (contract vs deploy):** the contract puts the second listener "on `proxy-gate` only" (`docs/expectations/step-3b.md:356`), but the Compose file binds it to every interface of the gate container (`deploy/compose.yml:120`), which also joins `gate-pod` and `gate-edge` (`deploy/compose.yml:134`, `deploy/compose.yml:135`), so the proxy listener is reachable from those networks too. Only the member port is published to the host (`deploy/compose.yml:127`).
+
+## NODE-04.15 The signed pod-request rate limits
+
+```mermaid
+flowchart TB
+    HDK{"head pre-check after decision 8:<br/>every applicable bucket holds a token?<br/>crates/stratum-gate/src/ratelimit.rs:148"}
+    R429A["429 rate_limited with Retry-After,<br/>no token taken, no body read<br/>crates/stratum-gate/src/handler.rs:622"]
+    BODY["size, quota, budget, body read<br/>crates/stratum-gate/src/handler.rs:637"]
+    TK{"at forwarding, under the permit lock:<br/>every applicable bucket holds a token?<br/>crates/stratum-gate/src/ratelimit.rs:166"}
+    PB["principal bucket, verified signer,<br/>10 a second, burst 20<br/>crates/stratum-gate/src/ratelimit.rs:27"]
+    AB["application keys together, proxy listener only,<br/>20 a second, burst 20<br/>crates/stratum-gate/src/ratelimit.rs:184"]
+    NB["the whole node, 40 a second, burst 40<br/>crates/stratum-gate/src/ratelimit.rs:191"]
+    TAKE["one token taken from each<br/>crates/stratum-gate/src/ratelimit.rs:183"]
+    R429B["429 with the longest Retry-After,<br/>nothing taken, budget returned<br/>crates/stratum-gate/src/ratelimit.rs:175"]
+    NEXT["replay reservation, then the send<br/>crates/stratum-gate/src/handler.rs:687"]
+    HDK -- "no" --> R429A
+    HDK -- "yes" --> BODY --> TK
+    TK -.-> PB
+    TK -.-> AB
+    TK -.-> NB
+    TK -- "no" --> R429B
+    TK -- "yes" --> TAKE --> NEXT
+```
+
+**What it shows.** Every signed pod request passes token buckets on the monotonic clock: one per principal, keyed on the verified signer; one for all application keys together, applied only on the proxy listener; and one for the whole node (`crates/stratum-gate/src/ratelimit.rs:6`, `crates/stratum-gate/src/handler.rs:621`, `crates/stratum-gate/src/directory.rs:604`). When the head has passed decision 8, the buckets are only looked at: if one is already empty the request is 429 then, so the client does not send a body for nothing (`crates/stratum-gate/src/handler.rs:615`, `crates/stratum-gate/src/ratelimit.rs:145`). The tokens are taken once the body is in, under the permit lock, after the re-test and the pause, all at once or not at all (`crates/stratum-gate/src/directory.rs:603`, `crates/stratum-gate/src/ratelimit.rs:163`). `Retry-After` is the longest wait among the short buckets, at least 1 s (`crates/stratum-gate/src/ratelimit.rs:111`, `crates/stratum-gate/src/handler.rs:173`). Full per-principal buckets are dropped once more than 256 are held (`crates/stratum-gate/src/ratelimit.rs:196`). The binary always uses the default limits; only tests replace them (`crates/stratum-gate/src/ratelimit.rs:47`, `crates/stratum-gate/src/lib.rs:355`). Admission and the unsigned profile read are not counted.
+
+**Why it is this way.** The pod server's replay guard refuses rather than evicts when its 10,000-entry cache is full, so without a limit one client could make every member's signed requests fail with 401 (`docs/expectations/step-3b.md:363`). Tokens are taken at forwarding so that the 122 s the pod server keeps an entry plus the 60 s upstream deadline bound the window, and the node bucket keeps that cache at most about three quarters full from gated traffic (`docs/expectations/step-3b.md:371`, `docs/expectations/step-3b.md:373`). The limits are constants of the gate, not node configuration (`docs/expectations/step-3b.md:379`).
+
+**Invariant:** a 429 reserves no replay entry and is not forwarded: the take happens inside the permit call, which returns before the replay reservation is reached (`crates/stratum-gate/src/directory.rs:605`, `crates/stratum-gate/src/handler.rs:682`, `crates/stratum-gate/src/handler.rs:697`).
+
+**Invariant:** a refused take changes no bucket: every applicable bucket is refilled and tested before any is debited (`crates/stratum-gate/src/ratelimit.rs:173`, `crates/stratum-gate/src/ratelimit.rs:174`).
+
+**Debt:** the tokens are taken before the start-time test, the replay reservation and the exchange, so a request then refused 401 or 503 at decision 10, or ending in 502 or 504, has spent its tokens without reaching the pod server's cache (`crates/stratum-gate/src/directory.rs:604`, `crates/stratum-gate/src/handler.rs:689`, `crates/stratum-gate/src/handler.rs:697`). The contract places the take immediately before the reservation and accepts this (`docs/expectations/step-3b.md:373`).
+
+## NODE-04.16 How each member state is judged
+
+```mermaid
+flowchart TB
+    LK["state of the key in the directory held<br/>crates/stratum-gate/src/directory.rs:307"]
+    PA["provisioned: requester only on own pod,<br/>owner only to itself, profile served<br/>crates/stratum-gate/src/directory.rs:321"]
+    AC["active: admitted as requester and owner,<br/>profile served<br/>crates/stratum-gate/src/directory.rs:320"]
+    SU["suspended: 403 suspended as requester<br/>and as owner, profile served<br/>crates/stratum-gate/src/directory.rs:324"]
+    NL["not listed, removed included: 403 as requester,<br/>404 as owner, profile 404<br/>crates/stratum-gate/src/directory.rs:325"]
+    UN["a state this gate does not know:<br/>refused in both roles, profile 404<br/>crates/stratum-gate/src/directory.rs:326"]
+    PS["profile served for provisioned, active, suspended<br/>crates/stratum-gate/src/directory.rs:347"]
+    RQ["after the body: suspended or unknown at<br/>either end is 403 suspended<br/>crates/stratum-gate/src/directory.rs:372"]
+    LK --> PA
+    LK --> AC
+    LK --> SU
+    LK --> NL
+    LK --> UN
+    PA --> PS
+    AC --> PS
+    SU --> PS
+    SU --> RQ
+    UN --> RQ
+```
+
+**What it shows.** `requester` and `owner` turn a key's directory state into a standing for decisions 6 and 8, and `recheck` uses the same two functions after the body (`crates/stratum-gate/src/directory.rs:318`, `crates/stratum-gate/src/directory.rs:333`, `crates/stratum-gate/src/directory.rs:359`). A `suspended` requester is refused 403 `suspended` at decision 6, and a `suspended` owner 403 `suspended` at decision 8 whoever signs, the owner included (`crates/stratum-gate/src/handler.rs:582`, `crates/stratum-gate/src/handler.rs:606`). A key that is not listed, which covers `removed`, `cancelled` and `reserved`, is 403 as a requester and 404 as an owner, as a stranger is (`crates/stratum-gate/src/handler.rs:588`, `crates/stratum-gate/src/handler.rs:612`). The directory's members are `provisioned`, `active`, `suspended` or a name this build does not know; a known state that is never listed makes the whole answer invalid (`crates/stratum-gate/src/directory.rs:224`, `crates/stratum-node-core/src/admission.rs:480`). A suspended owner's profile card is still served (`crates/stratum-gate/src/directory.rs:347`).
+
+**Why it is this way.** Suspension is a change to the directory: the controller commits the state and publishes a revision, and the gate needs no new channel or key to enforce it (`docs/expectations/step-3a.md:64`). 403 for a suspended owner and 404 for a removed one follow D04 and R07 (`docs/expectations/step-3a.md:72`). Unknown states fail closed one member at a time, so a newer controller cannot make an older gate drop the whole directory (`docs/expectations/step-3a.md:75`).
+
+**Invariant:** a suspended key reaches no pod while the gate holds the revision: decision 6, decision 8 and the re-test after the body each refuse `suspended` at either end (`crates/stratum-gate/src/directory.rs:324`, `crates/stratum-gate/src/directory.rs:335`, `crates/stratum-gate/src/directory.rs:373`).
+
+**Tension (code vs code):** a requester in a state this gate does not know is refused 403 `forbidden` (`not_member`) at decision 6 (`crates/stratum-gate/src/handler.rs:587`), but 403 `suspended` when the same state is met in the re-test after the body (`crates/stratum-gate/src/directory.rs:372`, `crates/stratum-gate/src/directory.rs:374`), so the error code for one state depends on when the gate read it. The contract specifies `suspended` only for the re-test (`docs/expectations/step-3a.md:147`).
+

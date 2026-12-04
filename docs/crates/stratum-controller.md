@@ -2,13 +2,15 @@
 
 The node controller and its binary, `stratumd`. Unpublished (`publish = false`): it depends on the internal store and signer crates, so it is built from this repository, never installed from crates.io.
 
-Diagrams: [the controller](../diagrams/node/03-controller.md) · [bootstrap claim end to end](../diagrams/flows/01-bootstrap-claim.md) · [backup and restore end to end](../diagrams/flows/02-backup-restore.md) · [container deployment](../diagrams/deploy/01-container-deployment.md) · [Step 2 end to end](../diagrams/flows/03-step2-system.md)
+Diagrams: [the controller](../diagrams/node/03-controller.md) · [bootstrap claim end to end](../diagrams/flows/01-bootstrap-claim.md) · [backup and restore end to end](../diagrams/flows/02-backup-restore.md) · [container deployment](../diagrams/deploy/01-container-deployment.md) · [Step 2 end to end](../diagrams/flows/03-step2-system.md) · [member lifecycle](../diagrams/flows/04-member-lifecycle.md) · [key custody](../diagrams/flows/05-key-custody.md) · [Step 3 system](../diagrams/flows/06-step3-system.md)
 
 ## What it is for
 
-`stratumd` is the program that runs the node. It owns the state directory, serves a loopback-only HTTP API and setup page, and carries out the three operations that act on the state volume directly rather than through the API: restore, verify-restore and audit verification.
+`stratumd` is the program that runs the node. It owns the state directory, serves a loopback-only HTTP API and setup page, and carries out the offline operations that act on the state volume directly rather than through the API: restore, verify-restore, purge, verify-archive and audit verification.
 
-Run with pods, it also owns membership: it serves the tenant admission routes and the member directory to `stratum-gate` over two Unix sockets, holds the pod admin key, provisions each new member's pod by calling the pod server's one admin route, and includes the pod data in backups. Without the pod flags it behaves exactly as in Step 1.
+Run with pods, it also owns membership: it serves the tenant admission routes and the member directory to `stratum-gate` over two Unix sockets, holds the pod admin key, provisions each new member's pod by calling the pod server's one admin route, and includes the pod data in backups. It suspends, resumes, archives and removes members, tracks whether a suspension is enforced at the gate, serves one gate at a time, and measures each pod against the quota. Without the pod flags it behaves exactly as in Step 1.
+
+It holds no private key. `stratum-signer` runs as its own process and holds the node key and every application key; the controller calls its administration socket to sign backup and archive manifests, to obtain the encrypted keystore export for a backup, to enable, disable and destroy application keys, and to reopen signing windows after a signer restart. It reconciles the signer's keys with the store at start and whenever the signer's boot identifier changes.
 
 It composes four libraries and adds no protocol of its own:
 
@@ -16,19 +18,20 @@ It composes four libraries and adds no protocol of its own:
 |---|---|
 | `stratum-node-core` | Verifying signed requests, building and checking the bootstrap claim body, DIDs and identifiers |
 | `stratum-node-config` | The schema, change preview, validation, apply classes and the public-config hash |
-| `stratum-store` | The SQLite database: configuration revisions, administrator binding, challenges, replay table, audit chain, snapshots, invitations and members |
-| `stratum-signer` | Creating and holding the node key, signing backup manifests and restore proofs, encrypting the key and the pod archive for backup |
+| `stratum-store` | The SQLite database: configuration revisions, administrator binding, challenges, replay table, audit chain, snapshots, invitations, members, application key records, archives and purges |
+| `stratum-signer` | The client of its administration socket and the verifiers and importers it exports: node signatures, the encrypted keystore export, restore challenges, application key operations; the pod archive is encrypted to the backup recipients here |
 
 ## State directory
 
 | File | Content |
 |---|---|
 | `stratum.db` | The store. The only source of truth for configuration and bindings. |
-| `node-key` | The node keystore, mode `0600`, created exclusively. |
 | `bootstrap-token` | Present only while the node is unclaimed: 64 lowercase hex characters and a newline, mode `0600`. Never served over HTTP. |
 | `stratum.toml` | A copy of the current configuration revision for people to read. Never read back as state. |
 
-The state directory must be a real directory owned by the running user and closed to group and other writers, and must not itself be a mount point, because restore installs it by renaming a sibling into place.
+The state directory holds no key. A version 1 keystore (`node-key` or a `.node-key.tmp-*` temporary) found there refuses the start until `stratum-signer keymove` has moved it into the signer's keys directory. The state directory must be a real directory owned by the running user and closed to group and other writers, and must not itself be a mount point, because restore installs it by renaming a sibling into place.
+
+`serve`, `restore` and `purge` each take an exclusive lock on a file `.<state directory name>.lock` in the directory's parent, so none runs beside another on the same state. The lock file is never removed and is released when its holder exits.
 
 ## Run and control directories (with pods)
 
@@ -39,22 +42,26 @@ The state directory must be a real directory owned by the running user and close
 | `<control-dir>/admin-key` | The pod admin key: 32 random bytes as hex, mode `0600`, created only if absent, never rewritten, logged, served or backed up. |
 | `<control-dir>/canonical-origin` | The canonical origin and a newline, rewritten atomically at start and after each commit that sets one. |
 
+Backups and member archives are written under the configured backup directory as `backup-<time>-<hex>` and `archive-<time>-<hex>`.
+
 A control directory inside the pod data or backup directory refuses the start. A socket is bound under a temporary name, set to `0600` and renamed into place; only a stale socket at its name is replaced.
 
 ## Commands
 
 | Command | Flags | What it does |
 |---|---|---|
-| `stratumd serve` | `--state-dir <dir>` (required); `--listen <addr>` (optional override); `--bind-private-network` (requires `--listen`); `--run-dir`, `--control-dir`, `--pod-upstream <host:port>`, `--pod-data-dir` (all four or none, to run with pods) | Boots the state directory and serves the API. Prints `listening on http://<addr> node <did>` once bound, so the operator can pin the node DID with `stratum setup --expect-node`. Stops cleanly on Ctrl-C or SIGTERM. |
-| `stratumd restore` | `--from <backup dir>`, `--state-dir <dir>` (absent or empty), `--identity-file <file>` (a `0600` file holding the post-quantum `age` identity), `--expect-node-did <did>`, `--pod-data-dir <dir>` (empty; required for a backup with pods) | Run with the node, gate and pod server stopped. Validates the store, the keystore and the pod archive completely in staging and installs them only if every check passes; a failure after the first pod entry is installed removes the installed entries again. A pod data destination that is a symbolic link is refused before anything is listed or removed through it. A backup without a pod archive restores only if its store holds no members. Prints the restored node DID, the backup checkpoint and the new checkpoint. |
-| `stratumd verify-restore` | `--state-dir <dir>`, `--expect-node-did <did>`, `--backup <backup dir>`, `--pod-data-dir <dir>` (optional) | Proves the restored key signs a fresh challenge for the expected DID and that the restored audit chain extends the backup's checkpoint; with pods, that every `provisioned` or `active` member has its pod directory and root ACL. Without `--pod-data-dir` it refuses when the backup has a pod archive or the store has such a member. |
+| `stratumd serve` | `--state-dir <dir>` (required); `--signer-admin-socket <path>` (default `/run/signer-admin/signer-admin.sock`); `--listen <addr>` (optional override); `--bind-private-network` (requires `--listen`); `--run-dir`, `--control-dir`, `--pod-upstream <host:port>`, `--pod-data-dir` (all four or none, to run with pods) | Takes the state directory lock, boots the state directory against the signer and serves the API. Refuses to start while the signer cannot be reached or a version 1 keystore remains. Prints `listening on http://<addr> node <did>` once bound, so the operator can pin the node DID with `stratum setup --expect-node`. Stops cleanly on Ctrl-C or SIGTERM. |
+| `stratumd restore` | `--from <backup dir>`, `--state-dir <dir>` (absent or empty), `--keys-dir <dir>` (the signer's keys directory, empty), `--identity-file <file>` (a `0600` file holding the post-quantum `age` identity for the pod archive), `--signer-identity-file <file>` (the identity for the signer's keystore export; defaults to `--identity-file`), `--expect-node-did <did>`, `--pod-data-dir <dir>` (empty; required for a backup with pods) | Run with the node, signer, gate and pod server stopped; it takes the state directory lock. Validates the store, the keystore export and the pod archive completely in staging, checks that the exported keys match the store's, and installs them only if every check passes, with every application key restored disabled; a failure after the first pod entry is installed removes the installed entries again. A pod data destination that is a symbolic link is refused before anything is listed or removed through it. A backup without a pod archive restores only if its store holds no members. Prints the restored node DID, the backup checkpoint and the new checkpoint. |
+| `stratumd verify-restore` | `--state-dir <dir>`, `--signer-admin-socket <path>`, `--expect-node-did <did>`, `--backup <backup dir>`, `--pod-data-dir <dir>` (optional) | Proves the restored signer signs a fresh challenge for the expected DID, that it holds exactly the store's application keys and that the restored audit chain extends the backup's checkpoint; with pods, that every `provisioned`, `active` or `suspended` member has its pod directory and root ACL. It prints every member with state and generation and every restored key with its state. Without `--pod-data-dir` it refuses when the backup has a pod archive or the store has such a member. |
+| `stratumd purge` | `--state-dir <dir>`, `--pod-data-dir <dir>` (read-write), `--member <did>` | Offline, with the node, gate and pod server stopped; it takes the state directory lock. Refuses unless the member is `removed` or `cancelled`, its `purge_not_before` has passed and the clock is not behind the last audit entry. Prints what it rests on (the archive reference, the waiver or the cancellation), records `purge.begun`, deletes exactly that key's pod data without following links or crossing mounts, and records `purge.done`. An interrupted run is finished by running it again. Needs a kernel that reports mount IDs (Linux 5.8 or later). Backups and archives keep their copies. |
+| `stratumd verify-archive` | `--archive <dir>`, `--identity-file <file>`, `--expect-node-did <did>`, `--member <did>` (optional) | Checks an administrator's archive without writing to disk: exactly `pod.tar.zst.age` and `manifest.json`, the signer, the hash and size, one complete authenticated stream, the extraction limits and the entry and byte counts. |
 | `stratumd audit verify` | `--state-dir <dir>`, `--checkpoint <seq>:<hex>` (optional) | Verifies the audit chain, and that it extends a checkpoint the operator kept. Prints the current checkpoint. |
 
 Exit status: 0 on success; 1 when a command refuses or fails (for `restore`, the destination is then untouched); 2 for a usage error; 3 from `restore` only, when the restored directory was installed but the final directory sync failed ("installed, durability not confirmed"; run `sync`, then `verify-restore`).
 
 `--listen` must be a loopback address unless `--bind-private-network` is given. That flag exists for containers, where a published port reaches the container's own interface; it states that the network namespace is private and the port is published on the host's loopback address only. It relaxes nothing else. The `listen.address` field in the configuration is always loopback-only.
 
-If the environment variable `STRATUM_IMAGE_DIGESTS` holds a JSON object of image name to digest, `/readyz` reports it; otherwise it reports `null`. A malformed value refuses the start. `/readyz` also reports `build`, the crate version and the lock-file SHA-256 supplied at build time, and `pod`: `null` without pods, otherwise whether the pod server is reachable, its version, whether it reports open registration, and the pod volume's free space. Open registration, or a reachable pod server whose version is not the pinned one, makes the node `degraded`; an unreachable one does not.
+If the environment variable `STRATUM_IMAGE_DIGESTS` holds a JSON object of image name to digest, `/readyz` reports it; otherwise it reports `null`. A malformed value refuses the start. `/readyz` also reports `build`, the crate version and the lock-file SHA-256 supplied at build time, `signer` (whether the signer is reachable, and its boot identifier), and `pod`: `null` without pods, otherwise whether the pod server is reachable, its version, whether it reports open registration, and the pod volume's free space. Open registration, a reachable pod server whose version is not the pinned one, an unreachable signer or a key reconcile that is not clean makes the node `degraded`; an unreachable pod server does not.
 
 ## HTTP routes
 
@@ -71,9 +78,12 @@ All under the loopback policy below. Request and response shapes are in the cont
 | `GET /api/v1/config`, `POST /api/v1/config/apply` | the administrator |
 | `GET /api/v1/audit/checkpoint`, `POST /api/v1/backup` | the administrator |
 | `POST /api/v1/invitations`, `GET /api/v1/invitations`, `POST /api/v1/invitations/{invitation}/revoke` | the administrator |
-| `GET /api/v1/members`, `POST /api/v1/members/{pk}/repair`, `POST /api/v1/members/{pk}/cancel` | the administrator; repair and cancel wait for the writer lock |
+| `GET /api/v1/members`, `POST /api/v1/members/{pk}/repair`, `POST /api/v1/members/{pk}/cancel` | the administrator; repair and cancel wait for the writer lock; repair refuses a `suspended` or `removed` member |
+| `GET /api/v1/members/{pk}` | the administrator; one member as it is now, with current enforcement, never stored |
+| `POST /api/v1/members/{pk}/suspend`, `.../resume`, `.../remove` | the administrator; need a node with pods; each carries an operation ID bound to the member and its generation |
+| `POST /api/v1/members/{pk}/archive` | the administrator; only for a `suspended` member whose suspension is `enforced`; 409 while a backup or another archive runs |
 
-On `tenant.sock`, reached only through the gate: `GET /api/v1/admission/notice` (no signature), `POST /api/v1/admission/redeem` (the invited identity), `GET /api/v1/admission/operation` (a member), `POST /api/v1/admission/confirm` (a `provisioned` or `active` member). Signed URLs are verified against the canonical origin, whatever `Host` says; while no origin is configured every route answers 503 `pod_unavailable`. On `gate.sock`: the directory long poll, with a random epoch per start, an in-memory revision, a 300 s lease and the gate's `drained` and `tainted` reports.
+On `tenant.sock`, reached only through the gate: `GET /api/v1/admission/notice` (no signature), `POST /api/v1/admission/redeem` (the invited identity), `GET /api/v1/admission/operation` (a member), `POST /api/v1/admission/confirm` (a `provisioned` or `active` member). Signed URLs are verified against the canonical origin, whatever `Host` says; while no origin is configured every route answers 503 `pod_unavailable`. On `gate.sock`: the directory long poll, with a random epoch per start, an in-memory revision, a 300 s lease and the gate's `drained` and `tainted` reports. It lists `provisioned`, `active` and `suspended` members with `over_quota`, and the enabled application keys. The node serves one gate, tracked by boot identifier: a new identifier takes over at once and a replaced one is refused 409. `redeem` and `confirm` refuse a suspended signer with 403 `suspended`, and an invitation or redemption for a `removed` or `cancelled` key is 409 `pod_data_present` while any of its pod data is on disk.
 
 Any other path, or a known path with the wrong method, is 404.
 
@@ -101,6 +111,10 @@ Mutating routes are checked in this order: signature, administrator, stored resp
 - A backup of a node with pods takes the writer lock, pauses pod writes in the directory and proceeds only when the gate that was paused reports itself drained and untainted within 90 s; otherwise it fails with 503 `gate_unavailable`, writes nothing and resumes writes. Once the archive is built and before the backup is published, the same gate must still be reporting itself drained and untainted, or the backup fails the same way and nothing is published. Writes resume on every path.
 - A redemption is decided in one store transaction; the reconciler provisions every `reserved` member at start and after each redemption, checks the returned pod URL, and retries with backoff capped at 60 s. The reconciler and repair read the member again once they hold the writer lock, so neither calls the pod server for a member cancelled while it waited.
 - An operation ID used for a revoke, cancel or repair is bound to the invitation or member it names: reusing it against another is 409 `conflict`.
+- A suspension is `enforcing` until a gate polls holding the revision that first listed it, or 310 s after the later of the start and the last directory answer sent; nothing about it is stored, so a restart begins at `enforcing`. A directory revision is never visible before the change it announces is committed.
+- The controller holds no private key material; every node signature and key operation goes through the signer. A backup is refused with 409 `keys_inconsistent` when the signer's key set and the store's differ.
+- A member's pod data is one set of names (`pods/<pk>/` and `pods/<pk>.<suffix>`) used by the quota measurer, the archive, purge and the `pod_data_present` test. No background task deletes pod data; purge is explicit and offline.
+- Locks are taken in one order: the writer lock, then the core lock, then the directory lock.
 - The bootstrap token and key bytes never appear in responses, errors, `Debug` output or logs.
 
 ## What it deliberately does not do
@@ -109,9 +123,10 @@ Mutating routes are checked in this order: signature, administrator, stored resp
 - No administrator rotation and no rebind route. A lost administrator key means restore or reinstall.
 - No secret resolution: secret references in the configuration are stored and redacted, never resolved.
 - `storage.state_dir` in the configuration has no effect in Step 1; `--state-dir` is authoritative.
-- Leftover temporary key files from a crashed key creation are reported at start and left for the operator to remove while no controller runs.
 - No federation. `federation.egress_enabled` is stored but nothing acts on it yet.
-- No HTTP access to pod data. It calls only the pod server's provision route and its NodeInfo; it reads the pod data directory only to back it up and to measure free space, and writes it only in an offline restore.
+- No custody of keys, and no route that creates an application key.
+- No deletion of pod data from the running server: removal leaves the data until `stratumd purge`.
+- No HTTP access to pod data. It calls only the pod server's provision route and its NodeInfo; it reads the pod data directory only to back it up, to archive one member, to measure free space and each pod's size, and to test for a key's pod data; it writes it only in an offline restore and deletes from it only in an offline purge.
 - No proof that a member's pod works. `active` records the owner's signed statement; the owner's client writes and reads the probe.
 
 ## Known limits
@@ -122,6 +137,10 @@ Mutating routes are checked in this order: signature, administrator, stored resp
 - A gate that started within the last 60 s reports itself tainted, so a backup in that window fails.
 - The check before a backup is published sees only gate reports that have already arrived: a gate that drained and then died, replaced by one that has not yet polled, still looks drained.
 - A backup runs to its end if the administrator disconnects, and pod writes stay paused until then. A pod server that stalls past the 10 s provisioning timeout may finish that work after the controller has released its writer lock.
-- `stratumd restore` does not itself check that the node, gate and pod server are stopped.
+- `stratumd restore` and `purge` exclude another `serve`, `restore` or `purge` with the state directory lock, but do not themselves check that the signer, gate and pod server are stopped.
+- A restart forgets which gates were replaced, and a backup does not wait out a replaced gate's lease, as an archive does.
+- A key disable or destroy that fails after a suspension or removal is logged and deferred until the next reconcile, which runs at start, on a change of the signer's boot identifier and in a backup that finds no clean reconcile.
+- Signer calls are made while a request holds the core lock, each with a 10 s timeout.
+- The stored `over_quota` flag stands after a start until the first measurement of that pod.
 - A crash after a backup directory is published but before the operation is recorded leaves a complete, valid backup that the node has no record of.
-- Start-up removes leftover backup staging directories without coordinating with a backup running in another process on the same state.
+- Start-up removes leftover backup and archive staging directories; a second server on the same state is excluded by the lock, so nothing else can be mid-backup.

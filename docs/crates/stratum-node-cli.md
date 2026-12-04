@@ -1,12 +1,12 @@
 # stratum-node-cli
 
-Published on crates.io. Installs the `stratum` binary. Diagrams: [PUB-03 The stratum operator client](../diagrams/published/03-node-cli.md) · [Step 2 end to end](../diagrams/flows/03-step2-system.md).
+Published on crates.io. Installs the `stratum` binary. Diagrams: [PUB-03 The stratum operator client](../diagrams/published/03-node-cli.md) · [Step 2 end to end](../diagrams/flows/03-step2-system.md) · [Member lifecycle](../diagrams/flows/04-member-lifecycle.md) · [Step 3 system](../diagrams/flows/06-step3-system.md).
 
 ## What it is for
 
 `stratum` is the operator's client for a Stratum node's administrative API. It runs on the machine the operator administers the node from, holds the operator's own Nostr key, and talks to the node over plain HTTP on the loopback interface. It never holds the node key and never reads the node's state volume, with one exception: `stratum setup` reads the bootstrap token file the operator points it at.
 
-The same binary is the tenant's client. A tenant uses it with their own key to join a node and to read, write and export their own pod through the node's gate.
+The same binary is the tenant's client. A tenant uses it with their own key to join a node, to read, write and export their own pod through the node's gate, and to write and read the public profile card. The administrator also uses it to suspend, resume, archive and remove a member.
 
 It depends only on the two other published crates, `stratum-node-core` (identities, signed requests, claim bodies) and `stratum-node-config` (the configuration schema and preview engine), so it installs with `cargo install stratum-node-cli` on any Unix machine. Commands that act on a node's state directory directly (`restore`, `verify-restore`, `audit verify`) belong to `stratumd`, not to this crate.
 
@@ -38,8 +38,15 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `invite create <did> [--expires-in D] [--connect H:P] [--operation-id ID] [--expect-node DID]` | Issues an invitation for one `did:nostr` and prints the `stratum join` line the invitee runs. | yes | yes |
 | `invite list`, `invite revoke <invitation> [--operation-id ID]` | Lists invitations with their state; revokes one that is still `issued`. | yes | yes |
 | `member list`, `member repair <did>`, `member cancel <did>` | Lists members, capacity and last provisioning errors; runs provisioning again; cancels a `reserved` member. Repair and cancel ask first. | yes | yes |
-| `join --invitation ID --node DID --origin … [--connect …] [--wait-secs N] [-y]` | Tenant. Checks the admission notice, redeems the invitation, waits for the pod, writes, reads and deletes a probe, then confirms. | tenant key | gate |
+| `member show <did>` | Reads one member as the node has it now: state, generation, suspension number, times, enforcement, quota flag, last measured pod size, purge date and archive reference. | yes | yes |
+| `member suspend <did> [--wait[=SECONDS]] [--operation-id ID] [-y]` | Suspends a `provisioned` or `active` member without needing their key. Asks first and prints the operation ID before sending. With `--wait` (330 seconds when given without a value, written `--wait=SECONDS`) it polls until the node reports that suspension `enforced`, and exits 8 if the wait runs out. | yes | yes |
+| `member resume <did> [--operation-id ID] [-y]` | Returns a suspended member to the state it had. An archive taken in that suspension no longer counts for removal. | yes | yes |
+| `member archive <did> [--operation-id ID] [-y]` | Asks the node for an encrypted archive of a suspended member's pod and prints its directory, entry and byte counts and the archive reference. Writes to every pod pause while the node reads it, so it waits up to 15 minutes. | yes | yes |
+| `member remove <did> [--no-archive] [--operation-id ID] [-y]` | Removes a suspended member. The node requires an archive from the current suspension unless `--no-archive` is given; the waiver is written into the signed request, announced before the question, and recorded by the node. Prints the purge date, the archive reference or the waiver, and that other members' ACLs naming the key are untouched. | yes | yes |
+| `join --invitation ID --node DID --origin … [--connect …] [--wait-secs N] [-y]` | Tenant. Checks the admission notice, redeems the invitation, waits for the pod, writes, reads and deletes a probe, writes the profile card and its ACL, then confirms. A suspended key stops before the notice is shown. | tenant key | gate |
 | `pod ls`, `pod get`, `pod put`, `pod rm`, `pod acl get`, `pod acl put` | Tenant. Reads and writes resources and ACLs through the gate; `rm` never deletes the root ACL. | tenant key | gate |
+| `profile init [--replace]` | Tenant. Writes the public profile card `/pods/<key>/profile/card` and its ACL, reading first and creating only what is missing. A card that names the owner is left alone. A card that does not is reported and left alone, exit 7, unless `--replace`. An existing ACL is kept as it is. | tenant key | gate |
+| `profile show <did>` | Reads any member's profile with an unsigned request and prints it. Needs no key. Exit 13 when there is none. | no | gate |
 | `export -o ARCHIVE [--force]` | Tenant. Walks the caller's own pod into a `.tar.zst` archive with a manifest file beside it. Without `--force` neither name is ever replaced, even by a file that appears during the walk. | tenant key | gate |
 
 `--set` values are typed by the schema: `true`/`false`, decimal integers, strings as written, and lists either comma-separated or by repeating the path (`path=` is the empty list).
@@ -55,20 +62,25 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 4 | `status`: degraded |
 | 5 | The node's response does not follow the API contract |
 | 6 | Previewed but not applied: no confirmation |
-| 7 | A local check refused the node's answer (claim body, backup manifest, admission notice, probe) |
-| 8 | `join`: the pod was not provisioned within `--wait-secs` |
+| 7 | A local check refused the node's answer (claim body, backup manifest, admission notice, probe, a removal answer that contradicts the request), or a profile card that does not name its owner |
+| 8 | A bounded wait ran out: `join` (the pod was not provisioned within `--wait-secs`) or `member suspend --wait` (the suspension is still `enforcing`) |
 | 9 | `export`: the archive was written, but an entry changed, vanished or was skipped during the walk |
 | 10–20 | One per server error code: `bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `payload_too_large`, `unsupported_media_type`, `invalid` (also an invalid preview), `too_many_challenges`, `backup_refused`, `internal` |
 | 21 | A server error code the client does not know |
-| 22–33 | `request_timeout`, `capacity_exhausted`, `invitation_refused`, `invitations_disabled`, `gate_unavailable`, `too_many_requests`, `misdirected_request`, `method_not_allowed`, `insufficient_storage`, `precondition_failed`, `bad_gateway`, `gateway_timeout` |
+| 22–33 | `request_timeout`, `capacity_exhausted`, `invitation_refused`, `invitations_disabled`, `gate_unavailable`, `too_many_requests` (also `rate_limited`), `misdirected_request`, `method_not_allowed`, `insufficient_storage`, `precondition_failed`, `bad_gateway`, `gateway_timeout` |
+| 34–38 | `suspended`, `archive_required`, `pod_data_present`, `lease_expired`, `pod_unavailable` |
 | 64 | Invalid command line, or a command that needs `--key-file` without one |
+
+`app_forbidden` exits with the status of `forbidden` (12). For `suspended`, `archive_required`, `pod_data_present`, `lease_expired`, `pod_unavailable`, `insufficient_storage` and `rate_limited` a `hint:` line says what to do (the `hint` member under `--json`).
 
 ## What it guarantees
 
 - **Nothing is signed before setup's checks pass.** Setup confirms the node is unconfigured at revision 0, derives the initial configuration itself from its own copy of the schema, and refuses unless the node's preview matches byte for byte. The claim body must name this key, the node reported by `/readyz`, the challenge it answered, revision 0, and the SHA-256 of exactly the text shown. The client and `stratumd` must therefore be built on the same `stratum-node-config` version.
 - **A lost claim response is recoverable.** The signed claim and the token are saved to a `0600` resume file before sending. A rerun resends the identical bytes; the file is deleted after success or any 4xx and kept after a transport failure or 5xx.
+- **A member command signs one body and checks the answer against it.** `member remove` refuses, exit 7, an answer that records an archive for a request that waived one or a waiver for a request that required an archive. `member suspend --wait` always reads the current view, and stops with a refusal if the member is no longer suspended or the suspension number differs. Archive directory names from the node are escaped before printing.
+- **`profile init` never overwrites without the pod's entity tag.** `--replace` sends `If-Match`; if the card changed meanwhile nothing is written. An existing card or ACL is never replaced by plain `profile init`.
 - **Backup facts come from the signed manifest.** The manifest must be a valid NIP-78 event authored by the node, name the node, list exactly the three backup files (four, with the pod archive last, for a format 2 backup of a node with pods), and carry the same audit checkpoint the response reports. Only the directory path is the node's unsigned statement.
-- **Requests go only where they were signed for.** No proxies, no redirects, no compression, no name lookups. Each request body is serialised once, and those bytes are signed and sent. Every signed request carries a fresh 16-byte random nonce, so no two signings are the same event and no command waits for the clock to reach a new second; a request that must be resent as the same event reuses the header it already has.
+- **Requests go only where they were signed for.** No proxies, no redirects, no compression, no name lookups. Each request body is serialised once, and those bytes are signed and sent. Every signed request carries a fresh 16-byte random nonce, so no two signings are the same event and no command waits for the clock to reach a new second; a request that must be resent as the same event reuses the header it already has. A signed pod request that the gate refuses with 429 and a `Retry-After` is sent again up to five times, each time with a new signature, waiting at most 30 seconds between attempts; a 429 with no `Retry-After`, and the redemption route's 429, are not retried.
 - **A tenant signs nothing for a node it did not mean to join.** `join` checks that the notice names the node the invitation names and the canonical origin, and that its text is exactly the notice this client was built with, before it asks for confirmation. Every pod URL the node reports must be `<origin>/pods/<caller's key>/`.
 - **A signed tenant request does not leave the machine.** The connect address must be a loopback literal.
 - **`export` follows only what it should.** A listed child is followed only if it resolves onto the canonical origin, obeys the gate's path rules and lies under the container it was listed in; redirects are never followed; the walk stops at 100,000 entries or 64 GiB.
@@ -80,6 +92,8 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 - **It cannot prove it is talking to the real node.** Step 1 has no TLS and `/readyz` is unsigned. `--expect-node` stops a wrong URL or a responder that does not know the node's DID, but not an impostor that has learned it. Without `--expect-node`, setup sends the bootstrap token to whatever answers on the loopback port.
 - **Offline signing cannot check the configuration.** `sign-challenge` checks claimant, node and expiry, but signs the configuration hash and base revision as the file states them. Use `setup` when the node is reachable.
 - **It does not check backup files.** It verifies the manifest, not the files in the backup directory; `stratumd restore` checks those.
+- **It does not check an archive's files.** `member archive` reports the node's counts and the manifest reference; `stratumd verify-archive` checks the archive.
+- **It does not delete pod data.** `member remove` frees the slot and makes the pod unreachable; purging is `stratumd purge`, offline, after the grace.
 - **It does not restore, verify a restore or verify the audit chain.** Those are `stratumd` commands that work on the state directory.
 - **It does not talk to anything but loopback**, and it does not run on non-Unix systems. There is no TLS transport until the public origin step.
 - **An export is not a snapshot.** Entries that change or vanish during the walk are reported, not prevented.

@@ -2,11 +2,15 @@
 
 The entrypoint of the pod container, and its binary of the same name. Unpublished (`publish = false`): it exists to start the node's own pod server, so it is built from this repository and never installed from crates.io. Unix only.
 
-Diagrams and the findings recorded against this crate: [NODE-05, the pod server's entrypoint](../diagrams/node/05-pod-launch.md) · [the Step 2 system](../diagrams/flows/03-step2-system.md)
+Diagrams and the findings recorded against this crate: [NODE-05, the pod server's entrypoint](../diagrams/node/05-pod-launch.md) · [the Step 2 system](../diagrams/flows/03-step2-system.md) · [the Step 3 system](../diagrams/flows/06-step3-system.md) · [the pod image and its mounts](../diagrams/deploy/01-container-deployment.md)
 
 ## What it is for
 
 The pod server will open registration to anyone if it is told to. This program is the only thing that starts it, and it starts it under a fixed environment that it builds from nothing, so closed registration is a property of how the server is started and not a setting someone could change. It waits for the node to be ready, checks the two files that make it ready, and then replaces itself with the pod server. It stays in memory for no longer than that, and it does not supervise the server.
+
+## Where it runs
+
+In the compose project it is the entrypoint of the `pod` service, whose image holds only this binary and the unmodified pod server at an exact pinned version (checked against a committed archive hash before it is built). The service passes the flags above as its command and has no `environment:`, because anything set there would be discarded. It mounts the control volume read-only and the pod data volume read-write, and sits on the two internal networks that carry the gate's and the node's requests, with no published port. Step 3a and Step 3b-1 add no behaviour to this crate; the node, signer and gate changes of those steps sit around it.
 
 ## How it is invoked
 
