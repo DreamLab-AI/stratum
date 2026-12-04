@@ -804,19 +804,7 @@ Each part ends with its own run and its own evidence, and is accepted on its own
 
 ### Where the design documents differ
 
-These are places where the design documents say otherwise. The contract wins; the documents are to be corrected afterwards.
-
-| Where | Says | Step 3b says | Why |
-|---|---|---|---|
-| scope.md:9, :91, :112 | The pod proxy is half of `stratum-gate` (or of the controller) and reaches the signer | A separate process; the gate keyless | Step 3a's decision: a gate that can ask for signatures is a gate that holds keys in effect |
-| ADR D05; PRD R06, PRD:50 | A "per-lease" proxy | One process with one socket and one secret per lease | One process meets the isolation the design wants (a socket and a secret per lease) without a container per lease |
-| agent-runtime.md:36 | A named Docker volume with a size limit, created when first needed, which the administrator can raise per tenant from the node | A fixed-size disk image per slot, made by root in advance; resized only by root | A rootless daemon refuses a volume size (`no quota support`) and ignores `--storage-opt size=` (host spike, X1); mounting a loop device needs host root (host spike, X5) |
-| agent-runtime.md:36 | Departure deletes the workspace after the same grace period as the pod | Only the administrator's explicit `wipe-workspace` after purge | Deleting a person's data cannot be undone; the build lead's decision 6 |
-| PRD:47, scope.md:125 | The host runs rootful Docker | The node runs rootless (facts Q1); the tenant daemon is a second rootless daemon. The host's rootful daemon is left alone | Measured: facts Q1, host spike |
-| PRD:50, scope.md:86, :88, ADR D05 | `stratum-node-sdk` is published and carries a JWS verifier | Unpublished, no JWS in 3b | Step 3a's decision; Q12, Q13 |
-| DDD:11 | A grant has a lifetime | No lifetime | WAC has no expiry, and none is invented |
-| PRD R07 | "Record and retry incomplete external revocations" | The node records, per container; only the member's client can retry; no unattended retry | Only the member can sign the ACL change |
-| PRD R07; DDD:53 | "Archive yields an owner-scoped LDP export with a verified restore"; "archive follows a completed suspension and a verified owner LDP export" | Step 3a's archive is the administrator's copy of the pod data; the owner's own copy is `stratum export`; per-member restore is Step 5 | The node cannot read a pod over HTTP as its owner (Step 3a) |
+The design documents were corrected to match this contract on 4 December 2026.
 
 ## Review dispositions
 
