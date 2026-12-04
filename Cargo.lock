@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-controller"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "age",
  "anyhow",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-e2e"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "age",
  "base64",
@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-gate"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64",
  "bech32",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-config"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "bech32",
  "proptest",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64",
  "bech32",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-pod-launch"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "clap",
  "rustix",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-signer"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "age",
  "base64",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-store"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "hex",
  "rusqlite",
