@@ -1,4 +1,25 @@
-target
-.git
-docs
-assets
+# Allow-list for the image build context (deploy/Dockerfile, context = the
+# repository root). Everything is excluded, then only what the build copies
+# is let back in, so evidence, docs, assets, target directories, backups and
+# restore inputs never enter the context. A new file the build needs must be
+# added here as well as to the Dockerfile.
+*
+
+!Cargo.toml
+
+# The unpublished crates. Their tests/ stay in: the manifests name test
+# targets by path, and cargo checks those paths when it loads a manifest.
+!crates/stratum-store
+!crates/stratum-signer
+!crates/stratum-controller
+!crates/stratum-gate
+!crates/stratum-pod-launch
+
+!deploy/registry-workspace.sh
+!deploy/Cargo.lock
+!deploy/stratum-node-cli.sha256
+!deploy/solid-pod-rs-server.sha256
+!deploy/cargo-auditable.sha256
+
+# Re-excluded inside what was let back in.
+**/target

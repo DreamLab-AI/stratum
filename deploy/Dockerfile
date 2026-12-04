@@ -1,51 +1,180 @@
 # syntax=docker/dockerfile:1
 #
-# Stratum node image, Step 1: the stratumd daemon plus the stratum client.
+# Stratum images, Step 2. Three runtime targets from one file:
 #
-# Build context is the repository root:
-#   docker build -f deploy/Dockerfile -t stratum-node:0.1.0-alpha.1 .
+#   node  stratumd and the stratum client
+#   gate  stratum-gate
+#   pod   stratum-pod-launch and the unmodified solid-pod-rs-server
 #
-# What comes from where (expectation E1.18):
+# Build context is the repository root. deploy/compose.yml builds all three;
+# by hand:
+#   docker build -f deploy/Dockerfile --target node -t stratum-node:0.1.0-alpha.2 .
+#
+# What comes from where (expectations E1.18 and E2.28):
 #   - stratum-node-core, stratum-node-config: crates.io, pinned by checksum
 #     in deploy/Cargo.lock.
 #   - stratum-node-cli: crates.io, built with the lock file it ships, its
 #     archive checked against deploy/stratum-node-cli.sha256.
-#   - stratum-store, stratum-signer, stratum-controller: this repository.
+#   - solid-pod-rs-server: crates.io at exactly SOLID_POD_RS_SERVER_VERSION,
+#     its archive checked against deploy/solid-pod-rs-server.sha256 before
+#     anything in it runs, built with the lock file packaged inside it and
+#     default features.
+#   - stratum-store, stratum-signer, stratum-controller, stratum-gate,
+#     stratum-pod-launch: this repository.
+# Every Rust binary is built with cargo-auditable, and the build fails if a
+# binary lacks the .dep-v0 section that holds its dependency list.
 #
 # Both base images are pinned by digest. To move one, change the tag and the
-# digest together.
+# digest together. Each version string lives in one ARG below; after a bump,
+# run deploy/refresh-lock.sh (see deploy/README.md).
 
-FROM rust:1.99-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS build
+ARG STRATUM_VERSION=0.1.0-alpha.2
+ARG SOLID_POD_RS_SERVER_VERSION=0.5.0-alpha.26
+ARG CARGO_AUDITABLE_VERSION=0.7.8
+
+
+# --- Shared builder: toolchain, binutils for the section check, and
+# cargo-auditable from crates.io, archive checked against its pin.
+FROM rust:1.99-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS tools
+ARG CARGO_AUDITABLE_VERSION
+
+# The C compiler (gcc, libc6-dev) ships with the image; ring, secp256k1-sys
+# and rusqlite's bundled SQLite need nothing else. binutils provides readelf.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends binutils \
+ && rm -rf /var/lib/apt/lists/* \
+ && command -v readelf >/dev/null
+
+COPY deploy/cargo-auditable.sha256 /pins/
+RUN cargo install cargo-auditable --version "=${CARGO_AUDITABLE_VERSION}" --locked \
+ && archive=$(find "$CARGO_HOME/registry/cache" -name "cargo-auditable-${CARGO_AUDITABLE_VERSION}.crate") \
+ && test -n "$archive" \
+ && echo "$(cat /pins/cargo-auditable.sha256)  $archive" | sha256sum -c -
+
+# Fails the build if any named binary lacks the cargo-auditable section, so a
+# silent fallback to a plain build cannot pass. Also lists each binary's
+# shared libraries, which the distroless runtime must provide.
+RUN printf '%s\n' \
+      '#!/bin/sh' \
+      'set -eu' \
+      'for bin in "$@"; do' \
+      '  readelf -S -W "$bin" | grep -q " \.dep-v0 " || { echo "$bin: no .dep-v0 section" >&2; exit 1; }' \
+      '  echo "$bin: .dep-v0 present; needs: $(readelf -d -W "$bin" | sed -n "s/.*Shared library: \[\(.*\)\]/\1/p" | tr "\n" " ")"' \
+      'done' > /usr/local/bin/assert-auditable \
+ && chmod 0755 /usr/local/bin/assert-auditable
+
+
+# --- The workspace binaries: stratumd, stratum-gate, stratum-pod-launch.
+FROM tools AS workspace
+ARG STRATUM_VERSION
 
 WORKDIR /src
 COPY Cargo.toml ./
 COPY crates/stratum-store crates/stratum-store
 COPY crates/stratum-signer crates/stratum-signer
 COPY crates/stratum-controller crates/stratum-controller
-COPY deploy/registry-workspace.sh deploy/Cargo.lock deploy/stratum-node-cli.sha256 deploy/
+COPY crates/stratum-gate crates/stratum-gate
+COPY crates/stratum-pod-launch crates/stratum-pod-launch
+COPY deploy/registry-workspace.sh deploy/Cargo.lock deploy/
+
+# The workspace must already carry the version this file builds.
+RUN grep -qx "version = \"${STRATUM_VERSION}\"" Cargo.toml \
+ || { echo "Cargo.toml is not at version ${STRATUM_VERSION}" >&2; exit 1; }
 
 RUN sh deploy/registry-workspace.sh /src /build \
  && cp deploy/Cargo.lock /build/Cargo.lock
 
+# /readyz reports the SHA-256 of this lock file as build.lock_sha256; the
+# controller reads it at compile time with option_env!. Only the launcher
+# binary is built from its crate, never its test stand-in.
 WORKDIR /build
-RUN cargo build --release --locked -p stratum-controller --bin stratumd
+RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
+ && export STRATUM_BUILD_LOCK_SHA256 \
+ && echo "lock file sha256 ${STRATUM_BUILD_LOCK_SHA256}" \
+ && cargo auditable build --release --locked \
+      -p stratum-controller --bin stratumd \
+      -p stratum-gate --bin stratum-gate \
+      -p stratum-pod-launch --bin stratum-pod-launch \
+ && assert-auditable \
+      target/release/stratumd \
+      target/release/stratum-gate \
+      target/release/stratum-pod-launch
 
-# The client, from crates.io with its own lock file. The downloaded archive
-# must match the committed checksum.
-RUN cargo install stratum-node-cli --version "=0.1.0-alpha.1" --locked --root /out \
- && archive=$(find "$CARGO_HOME/registry/cache" -name 'stratum-node-cli-0.1.0-alpha.1.crate') \
- && echo "$(cat /src/deploy/stratum-node-cli.sha256)  $archive" | sha256sum -c -
-
-# Volume root owned by the unprivileged runtime user. A new named volume
-# takes its ownership and mode from it.
-RUN install -d -o 65532 -g 65532 -m 0700 /vol/state
+# Mount points, owned by the unprivileged runtime user with mode 0700 and
+# empty. A new named volume takes its ownership and mode from the directory
+# the first container to mount it has at that path, so every image that
+# mounts a volume carries its mount point in exactly this form. Nothing may
+# be created inside them: restore needs an empty pod data directory.
+RUN install -d -o 65532 -g 65532 -m 0700 /vol/state /vol/run /vol/control /vol/pods
 
 
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+# --- The client, from crates.io with its own lock file. The downloaded
+# archive must match the committed checksum.
+FROM tools AS client
+ARG STRATUM_VERSION
+COPY deploy/stratum-node-cli.sha256 /pins/
+RUN cargo auditable install stratum-node-cli --version "=${STRATUM_VERSION}" --locked --root /out \
+ && archive=$(find "$CARGO_HOME/registry/cache" -name "stratum-node-cli-${STRATUM_VERSION}.crate") \
+ && test -n "$archive" \
+ && echo "$(cat /pins/stratum-node-cli.sha256)  $archive" | sha256sum -c - \
+ && assert-auditable /out/bin/stratum
 
-COPY --from=build /build/target/release/stratumd /usr/local/bin/stratumd
-COPY --from=build /out/bin/stratum /usr/local/bin/stratum
-COPY --from=build --chown=65532:65532 /vol/state /var/lib/stratum
+
+# --- The pod server, from its crates.io archive. The archive is checked
+# before it is unpacked, and built outside any other workspace with the lock
+# file it carries.
+FROM tools AS podserver
+ARG SOLID_POD_RS_SERVER_VERSION
+COPY deploy/solid-pod-rs-server.sha256 /pins/
+ADD https://static.crates.io/crates/solid-pod-rs-server/solid-pod-rs-server-${SOLID_POD_RS_SERVER_VERSION}.crate /pod/solid-pod-rs-server.crate
+WORKDIR /pod
+RUN echo "$(cat /pins/solid-pod-rs-server.sha256)  solid-pod-rs-server.crate" | sha256sum -c - \
+ && tar -xzf solid-pod-rs-server.crate --no-same-owner \
+ && test -f "solid-pod-rs-server-${SOLID_POD_RS_SERVER_VERSION}/Cargo.lock" \
+ && cd "solid-pod-rs-server-${SOLID_POD_RS_SERVER_VERSION}" \
+ && cargo auditable build --release --locked --bin solid-pod-rs-server \
+ && install -D -m 0755 target/release/solid-pod-rs-server /out/solid-pod-rs-server \
+ && assert-auditable /out/solid-pod-rs-server
+
+
+# --- Runtime: gate. Holds nothing durable; mounts only the run volume.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS gate
+
+COPY --from=workspace /build/target/release/stratum-gate /usr/local/bin/stratum-gate
+COPY --from=workspace --chown=65532:65532 /vol/run /var/lib/stratum-run
+
+USER 65532:65532
+EXPOSE 7461
+
+# The flags (listen address, pod server, run directory) are given by
+# deploy/compose.yml, where the network names live.
+ENTRYPOINT ["/usr/local/bin/stratum-gate"]
+
+
+# --- Runtime: pod. The launcher waits for the control files, then replaces
+# itself with the pod server under eight variables and no arguments.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS pod
+
+COPY --from=workspace /build/target/release/stratum-pod-launch /usr/local/bin/stratum-pod-launch
+COPY --from=podserver /out/solid-pod-rs-server /usr/local/bin/solid-pod-rs-server
+COPY --from=workspace --chown=65532:65532 /vol/control /var/lib/stratum-control
+COPY --from=workspace --chown=65532:65532 /vol/pods /var/lib/stratum-pods
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/stratum-pod-launch"]
+
+
+# --- Runtime: node. Last, so a build without --target gives the node image
+# as in Step 1. Also the image of the one-off restore service.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS node
+
+COPY --from=workspace /build/target/release/stratumd /usr/local/bin/stratumd
+COPY --from=client /out/bin/stratum /usr/local/bin/stratum
+COPY --from=workspace --chown=65532:65532 /vol/state /var/lib/stratum
+COPY --from=workspace --chown=65532:65532 /vol/run /var/lib/stratum-run
+COPY --from=workspace --chown=65532:65532 /vol/control /var/lib/stratum-control
+COPY --from=workspace --chown=65532:65532 /vol/pods /var/lib/stratum-pods
 
 USER 65532:65532
 VOLUME ["/var/lib/stratum"]
@@ -54,5 +183,7 @@ EXPOSE 7460
 # stratumd refuses any address that is not loopback unless told the network
 # is private. Inside a container the published port is the only way in, and
 # deploy/compose.yml publishes it on the host's loopback address alone.
+# This default runs the node without pods, as in Step 1; deploy/compose.yml
+# gives the full Step 2 command.
 ENTRYPOINT ["/usr/local/bin/stratumd"]
 CMD ["serve", "--state-dir", "/var/lib/stratum/state", "--listen", "0.0.0.0:7460", "--bind-private-network"]

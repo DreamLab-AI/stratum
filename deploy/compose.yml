@@ -1,32 +1,198 @@
-# Stratum node, Step 1: one container, reachable only from the host itself.
+# Stratum, Step 2: the node, the gate and the pod server, reachable only
+# from the host itself. See deploy/README.md.
 #
 #   docker compose -f deploy/compose.yml up -d --build
 #
-# The port is published on the host's loopback address only. Do not change
-# the "127.0.0.1:" prefix: Step 1 has no TLS and no remote access.
+# Ports are published on the host's loopback address only. Do not change the
+# "127.0.0.1:" prefixes: Step 2 has no TLS and no remote access. The pod
+# server publishes nothing and sits only on internal networks.
+#
+# Networks are split so that no service can reach one it has no reason to
+# talk to; the table is at the foot of this file.
+#
+# A second project beside the first:
+#   STRATUM_NODE_PORT=7470 STRATUM_GATE_PORT=7471 \
+#     docker compose -f deploy/compose.yml -p other up -d
+# Nothing here names a container, volume or network outside the project, so
+# each project gets its own.
+#
+# There is no depends_on: each process waits for what it needs (the gate
+# retries the controller's socket, the launcher waits for the control files,
+# the controller retries the pod server), and stopping the node alone must
+# leave the gate and the pod server running.
 
 name: stratum
 
+x-hardening: &hardening
+  user: "65532:65532"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp
+
 services:
   node:
+    <<: *hardening
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: stratum-node:0.1.0-alpha.1
+      target: node
+    image: stratum-node:0.1.0-alpha.2
     restart: unless-stopped
+    command:
+      - serve
+      - --state-dir
+      - /var/lib/stratum/state
+      - --listen
+      - 0.0.0.0:7460
+      - --bind-private-network
+      - --run-dir
+      - /var/lib/stratum-run
+      - --control-dir
+      - /var/lib/stratum-control
+      - --pod-upstream
+      - pod:3000
+      - --pod-data-dir
+      - /var/lib/stratum-pods
     ports:
-      - "127.0.0.1:7460:7460"
+      - "127.0.0.1:${STRATUM_NODE_PORT:-7460}:7460"
     volumes:
-      # Node state and, by default, backups (storage.backup_dir). Copy backups
-      # off this volume: a backup beside the state it protects is not one.
+      # Node state and, by default, backups (storage.backup_dir). The state
+      # directory is a subdirectory of the mount, as in Step 1, so an
+      # existing Step 1 volume is used unchanged. Copy backups off this
+      # volume: a backup beside the state it protects is not one.
       - state:/var/lib/stratum
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
+      - run:/var/lib/stratum-run
+      - control:/var/lib/stratum-control
+      # Read-only: the node reads pod data to back it up and to measure
+      # free space. Only the restore service writes it.
+      - pods:/var/lib/stratum-pods:ro
+    networks:
+      - node-pod
+      - node-edge
+
+  gate:
+    <<: *hardening
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: gate
+    image: stratum-gate:0.1.0-alpha.2
+    restart: unless-stopped
+    command:
+      - --listen
+      - 0.0.0.0:7461
+      - --bind-private-network
+      - --upstream
+      - pod:3000
+      - --run-dir
+      - /var/lib/stratum-run
+    ports:
+      - "127.0.0.1:${STRATUM_GATE_PORT:-7461}:7461"
+    volumes:
+      # The controller's sockets only, read-only: the gate connects to them
+      # and cannot remove or replace them. No mount that holds the pod admin
+      # key, state or pod data (E2.18).
+      - run:/var/lib/stratum-run:ro
+    networks:
+      - gate-pod
+      - gate-edge
+
+  pod:
+    <<: *hardening
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: pod
+    image: stratum-pod:0.1.0-alpha.2
+    restart: unless-stopped
+    # No environment: the launcher builds the pod server's environment from
+    # nothing and refuses any flag it does not define.
+    command:
+      - --control-dir
+      - /var/lib/stratum-control
+      - --pod-root
+      - /var/lib/stratum-pods
+      - --listen-host
+      - 0.0.0.0
+      - --listen-port
+      - "3000"
+    volumes:
+      - control:/var/lib/stratum-control:ro
+      - pods:/var/lib/stratum-pods
+    networks:
+      - gate-pod
+      - node-pod
+
+  # One-off offline restore, never started by `up`. Run it with the other
+  # three services stopped; deploy/README.md has the commands. It reads the
+  # backup and the age identity from a host directory laid out as
+  #   <dir>/backup/    one backup directory, as written by `stratum backup`
+  #   <dir>/identity   the AGE-SECRET-KEY-PQ-1 identity, mode 0600
+  # both owned by UID 65532.
+  restore:
+    <<: *hardening
+    profiles:
+      - restore
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: node
+    image: stratum-node:0.1.0-alpha.2
+    restart: "no"
+    network_mode: none
+    command:
+      - restore
+      - --from
+      - /restore/backup
+      - --identity-file
+      - /restore/identity
+      - --expect-node-did
+      - ${STRATUM_RESTORE_NODE_DID:-}
+      - --state-dir
+      - /var/lib/stratum/state
+      - --pod-data-dir
+      - /var/lib/stratum-pods
+    volumes:
+      - state:/var/lib/stratum
+      - pods:/var/lib/stratum-pods
+      - type: bind
+        source: ${STRATUM_RESTORE_INPUT:-./restore-input}
+        target: /restore
+        read_only: true
+        bind:
+          create_host_path: false
 
 volumes:
   state:
+  run:
+  control:
+  pods:
+
+# Who can reach whom over the network:
+#
+#   host loopback -> gate:7461      gate-edge   (tenants)
+#   host loopback -> node:7460      node-edge   (the administrator)
+#   gate          -> pod:3000       gate-pod    (tenant requests)
+#   node          -> pod:3000       node-pod    (provisioning, health)
+#
+# and nothing else. The gate and the node share no network: they talk only
+# over the Unix sockets in the run volume, so the gate cannot reach the
+# administrator API. The pod server has no route out of the host and no
+# published port. The two edge networks exist only to carry a published
+# port; address masquerading is off on them, so the gate and the node
+# cannot open connections to the outside either.
+networks:
+  gate-pod:
+    internal: true
+  node-pod:
+    internal: true
+  gate-edge:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  node-edge:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"

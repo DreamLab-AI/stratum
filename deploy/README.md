@@ -1,29 +1,69 @@
-# Running the Step 1 node in a container
+# Running Stratum in containers (Step 2)
 
-One container, reachable only from the host it runs on. There is no TLS and no remote access in this step.
+One Compose project with three long-running services and a one-off restore service. Only the host it runs on can reach it. There is no TLS and no remote access in this step.
+
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.2 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+
+## What runs
+
+| Service | Image | Holds | Reachable at |
+|---|---|---|---|
+| `node` | `stratum-node` (`stratumd`, `stratum`) | The state volume (store, node key, bootstrap token, backups). The control directory, where it creates the pod admin key. Read-only access to the pod data, for backups and free space. | `127.0.0.1:7460` on the host: the administrator API and setup page. Two Unix sockets in the run volume, for the gate. |
+| `gate` | `stratum-gate` | Nothing durable: no key, no database, no state. It mounts only the run volume, to reach the node's sockets. | `127.0.0.1:7461` on the host: the only listener a tenant uses. |
+| `pod` | `stratum-pod` (`stratum-pod-launch`, `solid-pod-rs-server` 0.5.0-alpha.26) | The pod data volume. Read-only access to the control directory. | Port 3000 on the two internal networks only. Nothing is published, and the network has no route out. |
+| `restore` | `stratum-node` | Runs `stratumd restore` once, with no network. It is behind the `restore` profile, so `up` never starts it. | — |
+
+The pod container's entrypoint, `stratum-pod-launch`, waits until the node has written the canonical origin and the pod admin key into the control directory. It then replaces itself with the pod server, under eight fixed environment variables and no arguments. The pod service therefore has no `environment:`, and anything put there would be discarded.
+
+Every service runs as UID and GID 65532, with a read-only root filesystem, every capability dropped and `no-new-privileges`. `/tmp` is a tmpfs. All images pin their base by digest.
+
+### Volumes
+
+| Volume | Mount point | `node` | `gate` | `pod` | `restore` |
+|---|---|---|---|---|---|
+| `state` | `/var/lib/stratum` (state directory `/var/lib/stratum/state`, backups `/var/lib/stratum/backups`) | read-write | — | — | read-write |
+| `run` | `/var/lib/stratum-run` (`tenant.sock`, `gate.sock`) | read-write | read-write | — | — |
+| `control` | `/var/lib/stratum-control` (`canonical-origin`, `admin-key`) | read-write | — | read-only | — |
+| `pods` | `/var/lib/stratum-pods` (the pod server's data root) | read-only | — | read-write | read-write |
+
+Each image contains its mount points, empty, owned by 65532 with mode `0700`. A new named volume takes that owner and mode the first time it is mounted, so first start needs no ownership fix.
+
+There is no `depends_on`. The gate retries the node's socket, the launcher waits for the control files, and the node retries the pod server. Stopping the node alone leaves pod traffic running for the directory lease (five minutes).
+
+### How the images are built
+
+- `stratum-node-core` and `stratum-node-config` come from crates.io, pinned by checksum in `deploy/Cargo.lock`. The internal crates come from this repository; `deploy/registry-workspace.sh` builds the workspace that joins the two.
+- `stratum` is installed from crates.io with its own lock file, and its archive is checked against `deploy/stratum-node-cli.sha256`.
+- The pod server's archive is downloaded from crates.io and checked against `deploy/solid-pod-rs-server.sha256` before it is unpacked. It is then built with the lock file it ships and its default features.
+- Every binary is built with `cargo-auditable` (version pinned, archive checked against `deploy/cargo-auditable.sha256`). The build fails if any binary lacks the embedded dependency list. `cargo audit bin <binary>` reads it.
+- `/readyz` reports `build`: the workspace version and the SHA-256 of `deploy/Cargo.lock`. Compare it with `sha256sum deploy/Cargo.lock`.
+
+## Networks
+
+Four networks, each joining exactly the two ends that need it:
+
+| Network | Joins | Carries |
+|---|---|---|
+| `gate-pod` (internal) | gate, pod | Tenant requests the gate has admitted |
+| `node-pod` (internal) | node, pod | Provisioning and health checks |
+| `gate-edge` | gate | The gate's port on the host's loopback address |
+| `node-edge` | node | The administrator port on the host's loopback address |
+
+The gate and the node share no network: they talk only over the Unix sockets in the `run` volume, which the gate mounts read-only, so a compromised gate cannot reach the administrator API or remove the sockets. The pod server has no published port and no route out of the host. Address masquerading is off on the two edge networks, so the gate and the node cannot open connections to the outside either.
 
 ## Start
-
-From the repository root:
 
 ```sh
 docker compose -f deploy/compose.yml up -d --build
 docker compose -f deploy/compose.yml logs node    # prints the node DID
 ```
 
-The image is built from this repository plus crates.io: the two libraries are pinned by checksum in `deploy/Cargo.lock`, and the `stratum` client is installed from crates.io and checked against `deploy/stratum-node-cli.sha256`. Both base images are pinned by digest.
+Until the node is claimed and has a canonical origin, the launcher waits, which is normal: `logs pod` shows one "waiting" line. The gate answers 503 to everything.
 
-## Claim the node
-
-The client runs on the host and talks to `http://127.0.0.1:7460`. Install it with `cargo install stratum-node-cli --version 0.1.0-alpha.1 --locked`, or copy it out of the image:
+### Claim the node
 
 ```sh
 docker compose -f deploy/compose.yml cp node:/usr/local/bin/stratum ./stratum
-```
-
-The one-time bootstrap token is inside the volume. Copy it out, keep it private, and claim the node with the DID from the log:
-
-```sh
 umask 077
 docker compose -f deploy/compose.yml cp node:/var/lib/stratum/state/bootstrap-token ./bootstrap-token
 stratum key generate --out ./operator.nsec
@@ -32,9 +72,59 @@ stratum --key-file ./operator.nsec setup --token-file ./bootstrap-token --expect
 
 The setup page is at <http://127.0.0.1:7460/setup>.
 
+### Set the canonical origin
+
+Step 2 runs under the fixed canonical origin named in `docs/expectations/step-2.md`. It is empty by default, and the node reads it only at start:
+
+```sh
+stratum --key-file ./operator.nsec config apply --set "node.canonical_origin=https://<canonical origin>"
+docker compose -f deploy/compose.yml restart node
+curl -s http://127.0.0.1:7460/readyz
+```
+
+The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
+
+## A second project beside the first
+
+Pick two other loopback ports and a project name:
+
+```sh
+STRATUM_NODE_PORT=7470 STRATUM_GATE_PORT=7471 \
+  docker compose -f deploy/compose.yml -p other up -d
+docker compose -f deploy/compose.yml -p other logs node
+```
+
+The second project has its own containers, volumes (`other_state`, `other_pods` and so on) and networks; it shares only the images. Point the client at it with `--url http://127.0.0.1:7470` (or `STRATUM_URL`), and tenant commands with `--connect 127.0.0.1:7471`. Every later `docker compose` command for it needs `-p other` and, where it starts containers, the same two port variables.
+
+## Check what the host can reach
+
+The pod server must not be reachable from the host:
+
+```sh
+pod=$(docker compose -f deploy/compose.yml ps -q pod)
+docker port "$pod"                     # prints nothing
+for ip in $(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$pod"); do
+  if curl -s -o /dev/null -m 3 "http://$ip:3000/"; then echo "REACHABLE on $ip"; else echo "not reachable on $ip"; fi
+done
+```
+
+Every line must say "not reachable". If one says "REACHABLE", stop and report it: the internal network is not isolating the pod server on this Docker version.
+
+The two published ports must be bound to loopback only:
+
+```sh
+ss -ltn | grep -E ':(7460|7461|3000)\b'
+```
+
+Only `127.0.0.1:7460` and `127.0.0.1:7461` may appear. With Docker's userland proxy turned off, `ss` shows nothing at all, so also try the host's own non-loopback addresses. Both requests must fail, from the host and from another machine on the same network:
+
+```sh
+for port in 7460 7461; do curl -s -o /dev/null -m 3 "http://<host address>:$port/" && echo "EXPOSED on $port"; done
+```
+
 ## Back up
 
-Backups encrypt the node key to post-quantum `age` recipients, so one must be configured first. `age` 1.3 or later creates them:
+Backups encrypt to post-quantum `age` recipients, so configure one first. `age` 1.3 or later creates them:
 
 ```sh
 age-keygen -pq -o age-identity.txt
@@ -43,19 +133,86 @@ stratum --key-file ./operator.nsec config apply \
 stratum --key-file ./operator.nsec backup
 ```
 
-Keep `age-identity.txt` somewhere other than this host. Backups are written inside the state volume; copy them off it.
+Run the backup with all three services up. The node pauses pod writes at the gate, waits for it to drain, and archives the pod data with the store. Without a gate the backup fails with `gate_unavailable` and writes nothing.
+
+Backups are written inside the state volume. Copy each one off it, and keep `age-identity.txt` somewhere other than this host:
+
+```sh
+docker cp "$(docker compose -f deploy/compose.yml ps -q node)":/var/lib/stratum/backups - | tar -tf - | grep -E '^backups/[^/]+/$'
+docker compose -f deploy/compose.yml cp node:/var/lib/stratum/backups/<backup directory> ./<backup directory>
+```
 
 ## Restore
 
-Restore is offline: it runs in a one-off container with no network, into an empty directory.
+Restore is offline. The `restore` service runs `stratumd restore` once with no network, writing into the `state` and `pods` volumes. Both must be fresh (empty), and the node, the gate and the pod server must be stopped. The service reads its input from a host directory with this layout:
 
-```sh
-docker run --rm --network none \
-  -v stratum_state:/var/lib/stratum:ro -v "$PWD/restore:/work" \
-  stratum-node:0.1.0-alpha.1 restore \
-  --from /var/lib/stratum/backups/<backup directory> \
-  --state-dir /work/state --identity-file /work/identity \
-  --expect-node-did did:nostr:<node>
+```
+restore-input/
+  backup/      one backup directory, as copied off the volume
+  identity     the age identity (AGE-SECRET-KEY-PQ-1…), mode 0600
 ```
 
-Run `verify-restore` with the same mounts before serving the restored state. The identity file and the destination must belong to the user the container runs as; under rootless Docker, add `--user 0:0` so that is your own user.
+Both must be readable by UID 65532. The identity must have no group or other permission bits.
+
+```sh
+# 1. Stop everything and remove the two volumes being replaced. Copy every
+#    backup off the state volume first: removing it removes them.
+docker compose -f deploy/compose.yml down
+docker volume rm stratum_state stratum_pods
+
+# 2. Prepare the input.
+mkdir -m 0700 restore-input
+cp -R ./<backup directory> restore-input/backup
+install -m 0600 age-identity.txt restore-input/identity
+sudo chown -R 65532:65532 restore-input
+
+# 3. Restore, then verify.
+export STRATUM_RESTORE_INPUT="$PWD/restore-input"
+STRATUM_RESTORE_NODE_DID=did:nostr:<node> \
+  docker compose -f deploy/compose.yml --profile restore run --rm restore
+docker compose -f deploy/compose.yml --profile restore run --rm restore \
+  verify-restore --state-dir /var/lib/stratum/state --backup /restore/backup \
+  --pod-data-dir /var/lib/stratum-pods --expect-node-did did:nostr:<node>
+
+# 4. Start the restored node, and remove the input.
+docker compose -f deploy/compose.yml up -d
+sudo rm -rf restore-input
+```
+
+`STRATUM_RESTORE_INPUT` must be an absolute path; a relative one is resolved from `deploy/`. Under rootless Docker, UID 65532 inside the containers is a subordinate UID on the host. Run the `chown` (and the final `rm`) inside Docker's user namespace instead of with `sudo`, for example `nsenter -U --preserve-credentials -t "$(cat "$XDG_RUNTIME_DIR/docker.pid")" chown -R 65532:65532 restore-input`.
+
+The `run`, `control` and `pods` volumes do not need to be restored:
+
+- `run` holds only sockets.
+- The pod admin key in `control` is never backed up. The node keeps the one there, or makes a new one if the volume is new.
+- `pods` is restored from the backup's pod archive. A Step 1 backup has no pod archive and restores with the same command, leaving the pod data empty.
+
+To restore into a separate project instead (for example, to test a backup without touching the running one), add `-p <name>` to every command and skip step 1.
+
+## Upgrading a Step 1 deployment
+
+There is nothing to do to the volume. The Step 1 project used the same project name (`stratum`), the same volume (`stratum_state`), the same mount point (`/var/lib/stratum`) and the same state directory (`/var/lib/stratum/state`). The node service keeps all four.
+
+1. Take a backup and copy it off the volume, as above.
+2. Build and start the new project:
+
+   ```sh
+   docker compose -f deploy/compose.yml up -d --build
+   ```
+
+   The Step 2 `stratumd` migrates the database in one transaction on first start. `/readyz` then shows a different configuration hash, because Step 2 adds six settings with defaults.
+3. [Set the canonical origin](#set-the-canonical-origin) and restart the node.
+
+The new `run`, `control` and `pods` volumes are created on this first start. The old `stratum-node:0.1.0-alpha.1` image can then be removed.
+
+## After a version bump: refresh the pins
+
+`deploy/Cargo.lock` and `deploy/stratum-node-cli.sha256` describe the published crates at the version in the Dockerfile's `STRATUM_VERSION` argument. After bumping the workspace version and publishing `stratum-node-core`, `stratum-node-config` and `stratum-node-cli`:
+
+```sh
+sh deploy/refresh-lock.sh
+```
+
+It checks that the root manifest carries the Dockerfile's version and builds the deployment workspace in a temporary directory, seeded with the repository's `Cargo.lock` so that only the two published libraries change source. It then proves the lock complete with `--locked`, and checks the client's archive hash against the crates.io index before writing both files. Commit them with the bump.
+
+To move the pod server or `cargo-auditable`, change its argument in the Dockerfile and record the new archive's SHA-256 (from `https://static.crates.io/crates/<name>/<name>-<version>.crate`, cross-checked against the crates.io index) in its `.sha256` file.
