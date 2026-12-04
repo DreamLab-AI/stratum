@@ -423,9 +423,12 @@ fn own_operation(
     }
     let (operation, _raw): (OperationResponse, Json) = response.into_json(Route::Admission)?;
     match operation.state {
-        MemberState::Cancelled => Err(cancelled()),
         MemberState::Suspended => Err(suspended()),
-        MemberState::Removed => Err(removed()),
+        // An ended membership is not a membership: a removed or cancelled
+        // key may hold a new invitation, so the join goes on to redeem it
+        // and the node decides (`pod_data_present` until the old data is
+        // purged, `forbidden` for an invitation already used).
+        MemberState::Cancelled | MemberState::Removed => Ok(None),
         _ => Ok(Some(operation)),
     }
 }

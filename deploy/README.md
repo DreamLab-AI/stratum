@@ -1,8 +1,8 @@
-# Running Stratum in containers (Step 2)
+# Running Stratum in containers (Step 3a)
 
-One Compose project with three long-running services and a one-off restore service. Only the host it runs on can reach it. There is no TLS and no remote access in this step.
+One Compose project with three long-running services and two one-off services, `restore` and `purge`. Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.2 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.3 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -12,6 +12,7 @@ All commands run from the repository root. `stratum` is the client: install it w
 | `gate` | `stratum-gate` | Nothing durable: no key, no database, no state. It mounts only the run volume, to reach the node's sockets. | `127.0.0.1:7461` on the host: the only listener a tenant uses. |
 | `pod` | `stratum-pod` (`stratum-pod-launch`, `solid-pod-rs-server` 0.5.0-alpha.26) | The pod data volume. Read-only access to the control directory. | Port 3000 on the two internal networks only. Nothing is published, and the network has no route out. |
 | `restore` | `stratum-node` | Runs `stratumd restore` once, with no network. It is behind the `restore` profile, so `up` never starts it. | — |
+| `purge` | `stratum-node` | Runs `stratumd purge` once, with no network, to delete one removed member's pod data. It is behind the `purge` profile, so `up` never starts it. | — |
 
 The pod container's entrypoint, `stratum-pod-launch`, waits until the node has written the canonical origin and the pod admin key into the control directory. It then replaces itself with the pod server, under eight fixed environment variables and no arguments. The pod service therefore has no `environment:`, and anything put there would be discarded.
 
@@ -19,12 +20,14 @@ Every service runs as UID and GID 65532, with a read-only root filesystem, every
 
 ### Volumes
 
-| Volume | Mount point | `node` | `gate` | `pod` | `restore` |
-|---|---|---|---|---|---|
-| `state` | `/var/lib/stratum` (state directory `/var/lib/stratum/state`, backups `/var/lib/stratum/backups`) | read-write | — | — | read-write |
-| `run` | `/var/lib/stratum-run` (`tenant.sock`, `gate.sock`) | read-write | read-only | — | — |
-| `control` | `/var/lib/stratum-control` (`canonical-origin`, `admin-key`) | read-write | — | read-only | — |
-| `pods` | `/var/lib/stratum-pods` (the pod server's data root) | read-only | — | read-write | read-write |
+| Volume | Mount point | `node` | `gate` | `pod` | `restore` | `purge` |
+|---|---|---|---|---|---|---|
+| `state` | `/var/lib/stratum` (state directory `/var/lib/stratum/state`, backups and archives `/var/lib/stratum/backups`) | read-write | — | — | read-write | read-write |
+| `run` | `/var/lib/stratum-run` (`tenant.sock`, `gate.sock`) | read-write | read-only | — | — | — |
+| `control` | `/var/lib/stratum-control` (`canonical-origin`, `admin-key`) | read-write | — | read-only | — | — |
+| `pods` | `/var/lib/stratum-pods` (the pod server's data root) | read-only | — | read-write | read-write | read-write |
+
+`serve`, `restore` and `purge` take one exclusive lock, a file beside the state directory in the root of the `state` volume (`/var/lib/stratum/.state.lock`). None of the three starts while another holds it, which is why each mounts the volume at `/var/lib/stratum` and not the state directory itself. The lock is created by UID 65532, so a `state` volume made some other way (a bind mount, say) must have its root owned by 65532.
 
 Each image contains its mount points, empty, owned by 65532 with mode `0700`. A new named volume takes that owner and mode the first time it is mounted, so first start needs no ownership fix.
 
@@ -84,6 +87,19 @@ curl -s http://127.0.0.1:7460/readyz
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
 
+## Settings added in Step 3a
+
+Two settings, each changing the public configuration hash `/readyz` reports:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `limits.pod_bytes_per_tenant` | 10 GiB | The size above which a member's pod is over quota. The node measures each pod about once a minute; once a pod is over, the gate answers every `PUT` to it with 507 until a later measurement finds it below. `GET`, `HEAD` and `DELETE` keep working. 0 means no limit. The limit is soft: writes that land between two measurements can pass it. |
+| `membership.removal_grace_days` | 30 | How long a removed member's pod data must be kept before `purge` may delete it, fixed at the moment of removal. 0 is allowed, but the grace is never shorter than 120 seconds. Changing it later does not shorten a grace already given. |
+
+```sh
+stratum --key-file ./operator.nsec config apply --set "limits.pod_bytes_per_tenant=<bytes>"
+```
+
 ## A second project beside the first
 
 Pick two other loopback ports and a project name:
@@ -121,6 +137,40 @@ Only `127.0.0.1:7460` and `127.0.0.1:7461` may appear. With Docker's userland pr
 ```sh
 for port in 7460 7461; do curl -s -o /dev/null -m 3 "http://<host address>:$port/" && echo "EXPOSED on $port"; done
 ```
+
+## Suspend, remove and purge a member
+
+Suspension needs no key of the member's and does not touch their pod. It takes effect at the gate within moments:
+
+```sh
+stratum --key-file ./operator.nsec member suspend did:nostr:<member> --wait
+stratum --key-file ./operator.nsec member show did:nostr:<member>
+stratum --key-file ./operator.nsec member resume did:nostr:<member>
+```
+
+`--wait` returns once the suspension is `enforced`, which means the gate admits no new request by or to the member. A suspended member's public profile stays readable.
+
+To end a membership, suspend the member, take the node's encrypted archive of their pod (it needs backup recipients, and pauses pod writes while it runs, as a backup does), then remove them:
+
+```sh
+stratum --key-file ./operator.nsec member archive did:nostr:<member>
+stratum --key-file ./operator.nsec member remove did:nostr:<member>
+```
+
+`remove --no-archive` removes without an archive; the waiver is recorded. The archive is written beside the backups in the state volume; copy it off as you would a backup. Removal frees the member's slot and makes their pod unreachable at once, but keeps the data on disk. Other members' ACLs that name the key are not changed.
+
+The data is deleted only by `purge`, once the grace has passed, with the whole node stopped. Tenants see an outage for as long as it takes.
+
+```sh
+docker compose -f deploy/compose.yml stop
+STRATUM_PURGE_MEMBER=did:nostr:<member> \
+  docker compose -f deploy/compose.yml --profile purge run --rm -T purge
+docker compose -f deploy/compose.yml up -d
+```
+
+Purge prints the archive reference or the waiver first, then every name it deletes. It refuses while the node holds the state lock, for a member who is not removed or cancelled, and before the grace has passed. If it is interrupted, run it again: it finishes the job. It deletes the live copy only; backups and archives still hold the data until you delete them.
+
+A key whose data has been purged can be invited again, and joins with an empty pod.
 
 ## Back up
 
@@ -177,11 +227,24 @@ docker compose -f deploy/compose.yml --profile restore run --rm -T restore \
   verify-restore --state-dir /var/lib/stratum/state --backup /restore/backup \
   --pod-data-dir /var/lib/stratum-pods --expect-node-did did:nostr:<node>
 
-# 4. Start the restored node, and remove the input.
-docker compose -f deploy/compose.yml up -d
+# 4. Start the node and the pod server, but not yet the gate.
+docker compose -f deploy/compose.yml up -d node pod
+
+# 5. Re-apply every suspension and removal made since the backup (see below),
+#    then start the gate, and remove the input.
+docker compose -f deploy/compose.yml up -d gate
 sudo rm -rf restore-input
 #    (rootless: docker run --rm -v "$PWD":/w alpine:3 rm -rf /w/restore-input)
 ```
+
+A restore brings back the membership exactly as the backup held it. `restore` and `verify-restore` print it, one `member <did> <state> generation <n>` line per member. A member suspended, removed or purged after the backup was taken is back as they were then. Before the gate starts, while nobody can reach a pod, compare that list with the suspensions and removals made since the backup, and re-apply each one:
+
+```sh
+stratum --key-file ./operator.nsec member suspend did:nostr:<member>
+stratum --key-file ./operator.nsec member remove did:nostr:<member> --no-archive
+```
+
+Without the gate the suspension stays `enforcing`; that is expected, and it becomes `enforced` once the gate has started. Remove with `--no-archive`: an archive cannot be taken until the gate is running, and the archive taken before the disaster, if you copied it off, is still the copy of record. A member whose data was purged has it back from the backup, so remove them again and purge again once the new grace has passed.
 
 `STRATUM_RESTORE_INPUT` must be an absolute path; a relative one is resolved from `deploy/`. Under rootless Docker, UID 65532 inside the containers is a subordinate UID on the host. Run the `chown` (and the final `rm`) inside Docker's user namespace instead of with `sudo`, for example `nsenter -U --preserve-credentials -t "$(cat "$XDG_RUNTIME_DIR/docker.pid")" chown -R 65532:65532 restore-input`.
 
@@ -192,6 +255,28 @@ The `run`, `control` and `pods` volumes do not need to be restored:
 - `pods` is restored from the backup's pod archive. A Step 1 backup has no pod archive and restores with the same command, leaving the pod data empty.
 
 To restore into a separate project instead (for example, to test a backup without touching the running one), add `-p <name>` to every command and skip step 1.
+
+## Upgrading a Step 2 deployment
+
+The order matters, because a Step 2 gate cannot read a directory that lists a suspended member: it would keep its old directory until its lease ran out and then refuse every tenant.
+
+1. Take a backup, copy it off the volume, and check it by restoring it into a separate project (see [Restore](#restore)).
+2. Upgrade the gate first:
+
+   ```sh
+   docker compose -f deploy/compose.yml up -d --build gate
+   ```
+
+3. Then the node and the pod server:
+
+   ```sh
+   docker compose -f deploy/compose.yml up -d --build node pod
+   ```
+
+   The Step 3a `stratumd` migrates the database in one transaction on first start. `/readyz` then shows a different configuration hash, because Step 3a adds two settings with defaults (see [Settings added in Step 3a](#settings-added-in-step-3a)).
+4. Suspend nobody until both are done.
+
+There is no downgrade. A Step 2 `stratumd` refuses the migrated database and leaves it unchanged; going back means restoring the backup from step 1 with the Step 2 images.
 
 ## Upgrading a Step 1 deployment
 
@@ -204,7 +289,7 @@ There is nothing to do to the volume. The Step 1 project used the same project n
    docker compose -f deploy/compose.yml up -d --build
    ```
 
-   The Step 2 `stratumd` migrates the database in one transaction on first start. `/readyz` then shows a different configuration hash, because Step 2 adds six settings with defaults.
+   The new `stratumd` migrates the database in one transaction on first start, through every intermediate version. `/readyz` then shows a different configuration hash, because Steps 2 and 3a add eight settings with defaults. A Step 1 node has no gate to upgrade first, so the order in the previous section does not apply.
 3. [Set the canonical origin](#set-the-canonical-origin) and restart the node.
 
 The new `run`, `control` and `pods` volumes are created on this first start. The old `stratum-node:0.1.0-alpha.1` image can then be removed.

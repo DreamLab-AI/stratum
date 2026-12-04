@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use stratum_node_core::NostrSecretKey;
+use stratum_node_core::{
+    admission_notice_v1_sha256, AdmissionClaim, AdmissionFields, DidNostr, InvitationId,
+    NostrSecretKey,
+};
 use tempfile::TempDir;
 
 use super::binaries::binaries;
 use super::http::{self, Response};
 use super::process::{Proc, Stream};
+use super::proxy::Recorder;
 use super::{eventually, now_secs, path_str, random_hex16, write_file, AUTHORITY, ORIGIN};
 
 /// How long a process may take to start and announce itself.
@@ -181,16 +185,75 @@ impl Tenant {
     pub(crate) fn root_acl(&self) -> String {
         format!("/pods/{}.acl", self.pk)
     }
+
+    /// A request signed by this tenant with a fresh nonce tag, so no two
+    /// are one event: the bytes [`Stack::signed_as`] sends.
+    pub(crate) fn signed_request(
+        &self,
+        method: &str,
+        target: &str,
+        body: Option<(&[u8], &str)>,
+    ) -> Vec<u8> {
+        let url = format!("{ORIGIN}{target}");
+        let nonce = random_hex16();
+        let authorization = http::sign_with_tags(
+            &self.secret,
+            method,
+            &url,
+            body.map(|(bytes, _)| bytes),
+            now_secs(),
+            &[["nonce", &nonce]],
+        );
+        let mut headers = vec![("Authorization", authorization.as_str())];
+        if let Some((_, content_type)) = body {
+            headers.push(("Content-Type", content_type));
+        }
+        http::request(
+            method,
+            target,
+            AUTHORITY,
+            &headers,
+            body.map(|(bytes, _)| bytes),
+        )
+    }
 }
 
-/// A picked loopback port that was free a moment ago. The launcher refuses
-/// port 0, so the test chooses one.
+/// The ports the pod server is given: below the kernel's ephemeral range
+/// (32768 and up on Linux by default), so no listener that binds port 0
+/// (a gate, a controller, a proxy, in this or a parallel test) can be
+/// handed the port between the test choosing it and the launcher binding
+/// it.
+const POD_PORTS: std::ops::Range<u16> = 20_000..32_000;
+
+/// A loopback port for the pod server that is free now. The launcher
+/// refuses port 0, so the test chooses one. Ports are taken in turn from a
+/// random starting point in [`POD_PORTS`], so parallel tests and parallel
+/// test processes do not pick the same one.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::OnceLock;
+    static NEXT: OnceLock<AtomicU16> = OnceLock::new();
+    let span = POD_PORTS.end - POD_PORTS.start;
+    let next = NEXT.get_or_init(|| {
+        let [hi, lo] = [super::random_bytes(1)[0], super::random_bytes(1)[0]];
+        AtomicU16::new(u16::from_be_bytes([hi, lo]) % span)
+    });
+    for _ in 0..span {
+        let port = POD_PORTS.start + next.fetch_add(1, Ordering::Relaxed) % span;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free loopback port in {POD_PORTS:?}");
+}
+
+/// Where the gate sends admitted requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Upstream {
+    /// Straight to the pod server.
+    Direct,
+    /// Through a [`Recorder`] that keeps every byte sent upstream.
+    Recorded,
 }
 
 /// A node: its directories and its three processes.
@@ -206,6 +269,7 @@ pub(crate) struct Stack {
     controller: Option<Proc>,
     pod: Option<Proc>,
     gate: Option<Proc>,
+    recorder: Option<Recorder>,
     // Last, so the processes above are killed before the directories go.
     pub(crate) dirs: Dirs,
 }
@@ -215,7 +279,12 @@ impl Stack {
     /// origin, a backup directory and `sets` in the claim, every process
     /// running and the gate holding its first directory.
     pub(crate) fn fresh(sets: &[&str]) -> Self {
-        let mut stack = Self::start_unclaimed();
+        Self::fresh_with(Upstream::Direct, sets)
+    }
+
+    /// As [`Stack::fresh`], with the gate's upstream chosen.
+    pub(crate) fn fresh_with(upstream: Upstream, sets: &[&str]) -> Self {
+        let mut stack = Self::start_unclaimed_with(upstream);
         let mut all = vec![
             format!("node.canonical_origin={ORIGIN}"),
             format!("storage.backup_dir={}", stack.dirs.backups.display()),
@@ -229,10 +298,18 @@ impl Stack {
     /// Fresh directories, the three processes started and an administrator
     /// key generated; the node is not claimed.
     pub(crate) fn start_unclaimed() -> Self {
+        Self::start_unclaimed_with(Upstream::Direct)
+    }
+
+    /// As [`Stack::start_unclaimed`], with the gate's upstream chosen.
+    pub(crate) fn start_unclaimed_with(upstream: Upstream) -> Self {
         let dirs = Dirs::new();
         let admin_key = dirs.work.join("admin.nsec");
         stratum(&["key", "generate", "--out", path_str(&admin_key)]).ok();
         let mut stack = Self::on(dirs, admin_key);
+        if upstream == Upstream::Recorded {
+            stack.recorder = Some(Recorder::start(stack.pod_addr()));
+        }
         stack.start_controller();
         stack.start_pod();
         stack.start_gate();
@@ -252,6 +329,7 @@ impl Stack {
             controller: None,
             pod: None,
             gate: None,
+            recorder: None,
             dirs,
         }
     }
@@ -366,11 +444,15 @@ impl Stack {
     /// Starts the gate and waits for it to announce its address.
     pub(crate) fn start_gate(&mut self) {
         assert!(self.gate.is_none(), "gate already running");
+        let upstream = self
+            .recorder
+            .as_ref()
+            .map_or_else(|| self.pod_addr(), Recorder::addr);
         let mut command = Command::new(&binaries().gate);
         command
             .args(["--listen", "127.0.0.1:0"])
             .arg("--upstream")
-            .arg(format!("127.0.0.1:{}", self.pod_port))
+            .arg(upstream.to_string())
             .arg("--run-dir")
             .arg(&self.dirs.run);
         self.gate_started = Some(Instant::now());
@@ -401,6 +483,22 @@ impl Stack {
         let mut proc = self.gate.take().expect("gate running");
         proc.terminate();
         self.gate_addr = None;
+    }
+
+    /// The recorder between the gate and the pod server.
+    pub(crate) fn recorder(&self) -> &Recorder {
+        self.recorder
+            .as_ref()
+            .expect("the stack was started with Upstream::Recorded")
+    }
+
+    /// Starts every process again over the same directories (after
+    /// [`Stack::stop_all`]) and waits until the gate holds a directory.
+    pub(crate) fn start_all(&mut self) {
+        self.start_controller();
+        self.start_pod();
+        self.start_gate();
+        self.wait_ready();
     }
 
     /// Stops every process.
@@ -607,6 +705,110 @@ impl Stack {
         } else {
             Err(run)
         }
+    }
+
+    /// The administrator's DID.
+    pub(crate) fn admin_did(&self) -> String {
+        let run = stratum(&[
+            "--json",
+            "--key-file",
+            path_str(&self.admin_key),
+            "key",
+            "show",
+        ])
+        .ok();
+        run.json()["did"].as_str().expect("did").to_owned()
+    }
+
+    /// Runs `stratum --json member <action> <did> --yes` with `extra`.
+    pub(crate) fn member_action(&self, action: &str, did: &str, extra: &[&str]) -> Run {
+        let mut args = vec!["--json", "member", action, did, "--yes"];
+        args.extend_from_slice(extra);
+        self.admin(&args)
+    }
+
+    /// Suspends `did` and waits until the suspension is enforced. Returns
+    /// the client's JSON report.
+    pub(crate) fn suspend(&self, did: &str) -> serde_json::Value {
+        let run = self.member_action("suspend", did, &["--wait=60"]).ok();
+        let json = run.json();
+        assert_eq!(json["state"], "suspended", "{run}");
+        assert_eq!(json["enforcement"], "enforced", "{run}");
+        json
+    }
+
+    /// Resumes `did` and returns the state it went back to.
+    pub(crate) fn resume(&self, did: &str) -> String {
+        let run = self.member_action("resume", did, &[]).ok();
+        run.json()["state"].as_str().expect("state").to_owned()
+    }
+
+    /// `member show --json` of `did`: the node's `MemberView`.
+    pub(crate) fn show(&self, did: &str) -> serde_json::Value {
+        self.admin(&["--json", "member", "show", did]).ok().json()
+    }
+
+    /// Redeems `invitation` as `tenant` with a request signed outside the
+    /// client, and waits until the node has provisioned the pod. The member
+    /// is left `provisioned`: nothing confirms it.
+    pub(crate) fn redeem_only(&self, tenant: &Tenant, invitation: &str) {
+        let response = self.redeem_raw(tenant, invitation);
+        assert_eq!(response.status, 200, "redeem: {}", response.text());
+        eventually("the pod to be provisioned", Duration::from_secs(60), || {
+            (self.member_state(&tenant.did).as_deref() == Some("provisioned")).then_some(())
+        });
+    }
+
+    /// The answer to a redemption of `invitation` by `tenant`, signed
+    /// outside the client.
+    pub(crate) fn redeem_raw(&self, tenant: &Tenant, invitation: &str) -> Response {
+        let node: DidNostr = self.node_did.parse().expect("node DID");
+        let invitation: InvitationId = invitation.parse().expect("invitation ID");
+        let claim = AdmissionClaim::new(AdmissionFields {
+            node,
+            subject: tenant.secret.public(),
+            invitation,
+            notice_sha256: admission_notice_v1_sha256(),
+        });
+        self.signed_as(
+            tenant,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some((claim.as_bytes(), "application/json")),
+        )
+    }
+
+    /// Invites `tenant` and redeems without confirming: the tenant ends
+    /// `provisioned`.
+    pub(crate) fn admit_provisioned(&self, tenant: &Tenant) {
+        let invitation = self.invite(tenant);
+        self.redeem_only(tenant, &invitation);
+    }
+
+    /// A request signed by `tenant` with a fresh nonce tag, so no two are
+    /// one event, sent raw to the gate. `body` is the bytes and their
+    /// content type.
+    pub(crate) fn signed_as(
+        &self,
+        tenant: &Tenant,
+        method: &str,
+        target: &str,
+        body: Option<(&[u8], &str)>,
+    ) -> Response {
+        http::exchange(self.gate(), &tenant.signed_request(method, target, body))
+    }
+
+    /// An unsigned request sent raw to the gate.
+    pub(crate) fn unsigned(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+    ) -> Response {
+        http::exchange(
+            self.gate(),
+            &http::request(method, target, AUTHORITY, headers, None),
+        )
     }
 
     /// A request signed by `tenant` over `<origin><target>` at the current

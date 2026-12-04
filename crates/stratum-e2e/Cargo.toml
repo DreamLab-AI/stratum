@@ -1,6 +1,6 @@
 [package]
 name = "stratum-e2e"
-description = "End-to-end tests for Stratum Step 2: the real stratumd, stratum-gate, stratum-pod-launch, pod server and stratum client run together"
+description = "End-to-end tests for Stratum Steps 2 and 3a: the real stratumd, stratum-gate, stratum-pod-launch, pod server and stratum client run together"
 publish = false
 version.workspace = true
 edition.workspace = true

@@ -1,10 +1,13 @@
-//! End-to-end scenarios for Step 2 against the real binaries.
+//! End-to-end scenarios for Steps 2 and 3a against the real binaries.
 //!
 //! Every test starts its own node: `stratumd serve` with the pod flags, the
 //! upstream pod server through `stratum-pod-launch`, and `stratum-gate`, on
 //! loopback ports and in temporary directories of its own. The
 //! administrator and every tenant act through the real `stratum` client.
-//! Every child is killed when its test ends, whatever the outcome.
+//! Every child is killed when its test ends, whatever the outcome. A
+//! scenario that must show what reached the pod server puts a recording
+//! proxy between the gate and the pod server; the controller always talks
+//! to the pod server directly.
 //!
 //! The target fails, and does not skip, when `STRATUM_TEST_POD_SERVER` does
 //! not name the pod server binary.
@@ -18,6 +21,11 @@ mod isolation;
 mod launcher;
 mod lifecycle;
 mod nonce;
+mod profile;
+mod quota;
 mod refusals;
+mod removal;
 mod repair;
 mod restart;
+mod restore3a;
+mod suspension;

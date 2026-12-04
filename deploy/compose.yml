@@ -1,4 +1,4 @@
-# Stratum, Step 2: the node, the gate and the pod server, reachable only
+# Stratum, Step 3a: the node, the gate and the pod server, reachable only
 # from the host itself. See deploy/README.md.
 #
 #   docker compose -f deploy/compose.yml up -d --build
@@ -40,7 +40,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: node
-    image: stratum-node:0.1.0-alpha.2
+    image: stratum-node:0.1.0-alpha.3
     restart: unless-stopped
     command:
       - serve
@@ -80,7 +80,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: gate
-    image: stratum-gate:0.1.0-alpha.2
+    image: stratum-gate:0.1.0-alpha.3
     restart: unless-stopped
     command:
       - --listen
@@ -107,7 +107,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: pod
-    image: stratum-pod:0.1.0-alpha.2
+    image: stratum-pod:0.1.0-alpha.3
     restart: unless-stopped
     # No environment: the launcher builds the pod server's environment from
     # nothing and refuses any flag it does not define.
@@ -141,7 +141,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: node
-    image: stratum-node:0.1.0-alpha.2
+    image: stratum-node:0.1.0-alpha.3
     restart: "no"
     network_mode: none
     command:
@@ -165,6 +165,39 @@ services:
         read_only: true
         bind:
           create_host_path: false
+
+  # One-off offline purge of one removed or cancelled member's pod data,
+  # never started by `up`. Run it with the other three services stopped;
+  # deploy/README.md has the commands. `serve`, `restore` and `purge` share
+  # one lock file in the root of the state volume, so purge refuses to run
+  # while the node or a restore holds it. The member is given as
+  #   STRATUM_PURGE_MEMBER=did:nostr:<hex>
+  purge:
+    <<: *hardening
+    profiles:
+      - purge
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: node
+    image: stratum-node:0.1.0-alpha.3
+    restart: "no"
+    network_mode: none
+    command:
+      - purge
+      - --state-dir
+      - /var/lib/stratum/state
+      - --pod-data-dir
+      - /var/lib/stratum-pods
+      - --member
+      - ${STRATUM_PURGE_MEMBER:-}
+    volumes:
+      # The parent of the state directory, as for node and restore, so the
+      # three share the lock file beside it.
+      - state:/var/lib/stratum
+      # Read-write: purge is the one service besides restore that deletes
+      # pod data. The node's own mount stays read-only.
+      - pods:/var/lib/stratum-pods
 
 volumes:
   state:

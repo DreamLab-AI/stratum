@@ -51,7 +51,12 @@ pub(crate) fn try_exchange(addr: SocketAddr, request: &[u8]) -> Option<Response>
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("read timeout");
     stream.write_all(request).ok()?;
-    let mut received = Vec::new();
+    read_response(&mut stream, Vec::new())
+}
+
+/// Reads one response from `stream`, after the `already` bytes received.
+pub(crate) fn read_response(stream: &mut TcpStream, already: Vec<u8>) -> Option<Response> {
+    let mut received = already;
     let mut buf = [0u8; 16 * 1024];
     loop {
         if let Some(response) = parse(&received) {
@@ -62,6 +67,11 @@ pub(crate) fn try_exchange(addr: SocketAddr, request: &[u8]) -> Option<Response>
             Ok(n) => received.extend_from_slice(&buf[..n]),
         }
     }
+}
+
+/// Where the head of `request` ends.
+pub(crate) fn head_len(request: &[u8]) -> usize {
+    head_end(request).expect("a complete head")
 }
 
 /// As [`try_exchange`], panicking when no response arrives.

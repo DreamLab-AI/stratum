@@ -8,7 +8,7 @@
 #
 # Build context is the repository root. deploy/compose.yml builds all three;
 # by hand:
-#   docker build -f deploy/Dockerfile --target node -t stratum-node:0.1.0-alpha.2 .
+#   docker build -f deploy/Dockerfile --target node -t stratum-node:0.1.0-alpha.3 .
 #
 # What comes from where (expectations E1.18 and E2.28):
 #   - stratum-node-core, stratum-node-config: crates.io, pinned by checksum
@@ -28,7 +28,7 @@
 # digest together. Each version string lives in one ARG below; after a bump,
 # run deploy/refresh-lock.sh (see deploy/README.md).
 
-ARG STRATUM_VERSION=0.1.0-alpha.2
+ARG STRATUM_VERSION=0.1.0-alpha.3
 ARG SOLID_POD_RS_SERVER_VERSION=0.5.0-alpha.26
 ARG CARGO_AUDITABLE_VERSION=0.7.8
 

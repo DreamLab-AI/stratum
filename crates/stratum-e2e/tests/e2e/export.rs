@@ -1,9 +1,11 @@
-//! Scenario 4: owner export against the real gate and pod server (E2.21).
+//! Scenario 4: owner export against the real gate and pod server (E2.21),
+//! including the profile card and ACL `join` writes since Step 3a.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
 
 use sha2::{Digest as _, Sha256};
+use stratum_node_core::{profile_acl, profile_card, DidNostr};
 
 use crate::support::{path_str, random_bytes, random_hex16, Stack, Tenant};
 
@@ -155,6 +157,21 @@ fn export_holds_the_owners_bytes_and_nothing_else() {
         let disk = std::fs::read(stack.dirs.pods.join(&acl)).expect("ACL on disk");
         expected.insert(acl, disk);
     }
+    // The profile card and its ACL, which `join` wrote (Step 3a, E3a.11):
+    // exactly the standard document and ACL, as stored on disk.
+    let owner: DidNostr = a.did.parse().expect("DID");
+    for (path, standard) in [
+        (format!("{root}/profile/card"), profile_card(&owner)),
+        (format!("{root}/profile/card.acl"), profile_acl(&owner)),
+    ] {
+        let disk = std::fs::read(stack.dirs.pods.join(&path)).expect("profile file on disk");
+        assert_eq!(
+            disk,
+            standard.as_bytes(),
+            "{path} on disk is the standard text"
+        );
+        expected.insert(path, disk);
+    }
     assert_eq!(
         files.keys().collect::<Vec<_>>(),
         expected.keys().collect::<Vec<_>>(),
@@ -163,7 +180,7 @@ fn export_holds_the_owners_bytes_and_nothing_else() {
     for (path, bytes) in &expected {
         assert!(files[path] == *bytes, "{path} unpacks to the bytes written");
     }
-    for dir in ["", "notes/", "notes/deep/"] {
+    for dir in ["", "notes/", "notes/deep/", "profile/"] {
         let want = format!("{root}/{dir}");
         assert!(
             dirs.iter()
@@ -199,6 +216,7 @@ fn export_holds_the_owners_bytes_and_nothing_else() {
         a.pod(".acl"),
         a.pod("notes.acl"),
         a.pod("notes/a.txt.acl"),
+        a.pod("profile/card.acl"),
     ] {
         assert!(acls.contains(&acl.as_str()), "{acl} recorded in {acls:?}");
     }
@@ -220,6 +238,13 @@ fn export_holds_the_owners_bytes_and_nothing_else() {
     );
     assert_eq!(root_entry["content_type"], "application/ld+json");
     assert!(raw.body.starts_with(b"@prefix acl:"), "Turtle bytes");
+    // The card is recorded as the Turtle the client stored it as, the one
+    // content type the gate serves unsigned.
+    let card_entry = entries
+        .iter()
+        .find(|entry| entry["path"] == a.pod("profile/card").as_str())
+        .unwrap_or_else(|| panic!("profile card entry in {manifest}"));
+    assert_eq!(card_entry["content_type"], "text/turtle", "{card_entry}");
 
     // Nothing of B's: no path, no byte.
     let manifest_text = String::from_utf8(std::fs::read(&manifest_path).expect("manifest"))

@@ -6,20 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::support::stack::{Dirs, Run};
-use crate::support::{random_bytes, tree, write_file, Stack, Tenant};
+use crate::support::offline::{only_backup, pq_identity, restore};
+use crate::support::stack::Run;
+use crate::support::{random_bytes, tree, Stack, Tenant};
 
 /// Exit status of `gate_unavailable`.
 const GATE_UNAVAILABLE: i32 = 26;
-
-/// A post-quantum `age` identity and its recipient.
-fn pq_identity() -> (String, String) {
-    use age::secrecy::ExposeSecret as _;
-    let identity = age::pq::Identity::generate();
-    let secret = identity.to_string().expose_secret().to_owned();
-    let recipient = identity.to_public().to_string();
-    (secret, recipient)
-}
 
 /// What one request of the traffic loop got.
 #[derive(Debug, Clone)]
@@ -56,67 +48,6 @@ fn traffic(stack: &Stack, tenant: &Tenant, stop: &AtomicBool, log: &Mutex<Vec<Ou
             at: Instant::now(),
         });
     }
-}
-
-/// Restores `backup` into fresh directories with `stratumd restore` and
-/// checks it with `verify-restore`.
-fn restore(backup: &std::path::Path, identity: &str, node: &str) -> Dirs {
-    let dirs = Dirs::new();
-    let identity_file = dirs.work.join("identity.txt");
-    write_file(&identity_file, identity.as_bytes());
-    let mut perms = std::fs::metadata(&identity_file)
-        .expect("meta")
-        .permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o600);
-    std::fs::set_permissions(&identity_file, perms).expect("chmod");
-    let stratumd = &crate::support::binaries::binaries().stratumd;
-    let output = std::process::Command::new(stratumd)
-        .arg("restore")
-        .arg("--from")
-        .arg(backup)
-        .arg("--state-dir")
-        .arg(&dirs.state)
-        .arg("--identity-file")
-        .arg(&identity_file)
-        .args(["--expect-node-did", node])
-        .arg("--pod-data-dir")
-        .arg(&dirs.pods)
-        .output()
-        .expect("run stratumd restore");
-    assert!(
-        output.status.success(),
-        "restore: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let output = std::process::Command::new(stratumd)
-        .arg("verify-restore")
-        .arg("--state-dir")
-        .arg(&dirs.state)
-        .args(["--expect-node-did", node])
-        .arg("--backup")
-        .arg(backup)
-        .arg("--pod-data-dir")
-        .arg(&dirs.pods)
-        .output()
-        .expect("run stratumd verify-restore");
-    assert!(
-        output.status.success(),
-        "verify-restore: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    dirs
-}
-
-/// The one backup directory in `dir`.
-fn only_backup(dir: &std::path::Path) -> std::path::PathBuf {
-    let entries: Vec<_> = std::fs::read_dir(dir)
-        .expect("backups")
-        .map(|entry| entry.expect("entry").path())
-        .collect();
-    assert_eq!(entries.len(), 1, "one backup: {entries:?}");
-    entries.into_iter().next().expect("one")
 }
 
 /// A backup taken while a tenant's write loop runs pauses writes (503 with
@@ -219,7 +150,7 @@ fn backup_under_traffic_and_restore_with_pods() {
     // Restore into fresh directories with everything stopped.
     let node = stack.node_did.clone();
     stack.stop_all();
-    let dirs = restore(&backup_dir, &identity, &node);
+    let dirs = restore(&backup_dir, &identity, &node).dirs;
     let restored_tree = tree(&dirs.pods);
     assert!(
         restored_tree.contains_key(&format!("pods/{}.acl", a.pk))
