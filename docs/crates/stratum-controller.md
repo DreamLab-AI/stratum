@@ -35,7 +35,7 @@ The state directory must be a real directory owned by the running user and close
 | File | Content |
 |---|---|
 | `<run-dir>/tenant.sock` | Mode `0600`. Only the four admission routes. |
-| `<run-dir>/gate.sock` | Mode `0600`. Only `GET /internal/v1/directory`. |
+| `<run-dir>/gate.sock` | Mode `0600`. Only `GET /internal/v1/directory`; `HEAD` on it is 405, every other request 404. |
 | `<control-dir>/admin-key` | The pod admin key: 32 random bytes as hex, mode `0600`, created only if absent, never rewritten, logged, served or backed up. |
 | `<control-dir>/canonical-origin` | The canonical origin and a newline, rewritten atomically at start and after each commit that sets one. |
 
@@ -46,8 +46,8 @@ A control directory inside the pod data or backup directory refuses the start. A
 | Command | Flags | What it does |
 |---|---|---|
 | `stratumd serve` | `--state-dir <dir>` (required); `--listen <addr>` (optional override); `--bind-private-network` (requires `--listen`); `--run-dir`, `--control-dir`, `--pod-upstream <host:port>`, `--pod-data-dir` (all four or none, to run with pods) | Boots the state directory and serves the API. Prints `listening on http://<addr> node <did>` once bound, so the operator can pin the node DID with `stratum setup --expect-node`. Stops cleanly on Ctrl-C or SIGTERM. |
-| `stratumd restore` | `--from <backup dir>`, `--state-dir <dir>` (absent or empty), `--identity-file <file>` (a `0600` file holding the post-quantum `age` identity), `--expect-node-did <did>`, `--pod-data-dir <dir>` (empty; required for a backup with pods) | Run with the node, gate and pod server stopped. Validates the store, the keystore and the pod archive completely in staging and installs them only if every check passes. A backup without a pod archive restores only if its store holds no members. Prints the restored node DID, the backup checkpoint and the new checkpoint. |
-| `stratumd verify-restore` | `--state-dir <dir>`, `--expect-node-did <did>`, `--backup <backup dir>`, `--pod-data-dir <dir>` (optional) | Proves the restored key signs a fresh challenge for the expected DID and that the restored audit chain extends the backup's checkpoint; with pods, that every `provisioned` or `active` member has its pod directory and root ACL. |
+| `stratumd restore` | `--from <backup dir>`, `--state-dir <dir>` (absent or empty), `--identity-file <file>` (a `0600` file holding the post-quantum `age` identity), `--expect-node-did <did>`, `--pod-data-dir <dir>` (empty; required for a backup with pods) | Run with the node, gate and pod server stopped. Validates the store, the keystore and the pod archive completely in staging and installs them only if every check passes; a failure after the first pod entry is installed removes the installed entries again. A pod data destination that is a symbolic link is refused before anything is listed or removed through it. A backup without a pod archive restores only if its store holds no members. Prints the restored node DID, the backup checkpoint and the new checkpoint. |
+| `stratumd verify-restore` | `--state-dir <dir>`, `--expect-node-did <did>`, `--backup <backup dir>`, `--pod-data-dir <dir>` (optional) | Proves the restored key signs a fresh challenge for the expected DID and that the restored audit chain extends the backup's checkpoint; with pods, that every `provisioned` or `active` member has its pod directory and root ACL. Without `--pod-data-dir` it refuses when the backup has a pod archive or the store has such a member. |
 | `stratumd audit verify` | `--state-dir <dir>`, `--checkpoint <seq>:<hex>` (optional) | Verifies the audit chain, and that it extends a checkpoint the operator kept. Prints the current checkpoint. |
 
 Exit status: 0 on success; 1 when a command refuses or fails (for `restore`, the destination is then untouched); 2 for a usage error; 3 from `restore` only, when the restored directory was installed but the final directory sync failed ("installed, durability not confirmed"; run `sync`, then `verify-restore`).
@@ -98,8 +98,9 @@ Mutating routes are checked in this order: signature, administrator, stored resp
 - A configuration change takes effect at once only when every field that differs from the running configuration is live-class; otherwise the response says `restart_required` and the change takes effect at the next start.
 - `/readyz` reports `restored: true` from a restore until the next applied configuration, derived from the audit log, so it survives restarts.
 - The pod admin key is never served, logged or backed up, and an existing one is never rewritten.
-- A backup of a node with pods takes the writer lock, pauses pod writes in the directory and proceeds only when the gate that was paused reports itself drained and untainted within 90 s; otherwise it fails with 503 `gate_unavailable`, writes nothing and resumes writes. Writes resume on every path.
-- A redemption is decided in one store transaction; the reconciler provisions every `reserved` member at start and after each redemption, checks the returned pod URL, and retries with backoff capped at 60 s.
+- A backup of a node with pods takes the writer lock, pauses pod writes in the directory and proceeds only when the gate that was paused reports itself drained and untainted within 90 s; otherwise it fails with 503 `gate_unavailable`, writes nothing and resumes writes. Once the archive is built and before the backup is published, the same gate must still be reporting itself drained and untainted, or the backup fails the same way and nothing is published. Writes resume on every path.
+- A redemption is decided in one store transaction; the reconciler provisions every `reserved` member at start and after each redemption, checks the returned pod URL, and retries with backoff capped at 60 s. The reconciler and repair read the member again once they hold the writer lock, so neither calls the pod server for a member cancelled while it waited.
+- An operation ID used for a revoke, cancel or repair is bound to the invitation or member it names: reusing it against another is 409 `conflict`.
 - The bootstrap token and key bytes never appear in responses, errors, `Debug` output or logs.
 
 ## What it deliberately does not do
@@ -119,6 +120,8 @@ Mutating routes are checked in this order: signature, administrator, stored resp
 - A failed activation keeps `/readyz` at `degraded` until restart, even if a later activation succeeds.
 - Requests are handled one at a time under one lock. On a node without pods a backup holds that lock while it builds the snapshot, encrypts the key and signs the manifest, so every other request, `/readyz` included, waits for it. With pods the lock is held only for the snapshot and the record, but pod writes stay paused for the whole backup.
 - A gate that started within the last 60 s reports itself tainted, so a backup in that window fails.
+- The check before a backup is published sees only gate reports that have already arrived: a gate that drained and then died, replaced by one that has not yet polled, still looks drained.
+- A backup runs to its end if the administrator disconnects, and pod writes stay paused until then. A pod server that stalls past the 10 s provisioning timeout may finish that work after the controller has released its writer lock.
 - `stratumd restore` does not itself check that the node, gate and pod server are stopped.
 - A crash after a backup directory is published but before the operation is recorded leaves a complete, valid backup that the node has no record of.
 - Start-up removes leftover backup staging directories without coordinating with a backup running in another process on the same state.

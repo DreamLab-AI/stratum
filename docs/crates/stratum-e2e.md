@@ -47,6 +47,6 @@ The `launcher` scenario reads process details from `/proc`, so the suite assumes
 | `backup` | Backup under write traffic, then restore into fresh directories, and a backup with no gate failing cleanly |
 | `export` | An owner's export holds their bytes and ACLs and nothing of another tenant's |
 | `repair` | A removed root ACL repaired, and a member that cannot be provisioned cancelled so the slot is reused |
-| `nonce` | An experiment: whether every verifier accepts a signed request carrying an extra nonce tag |
+| `nonce` | The experiment behind the client's nonce: whether every verifier accepts a signed request carrying an extra nonce tag, and whether two requests that differ only in the nonce are distinct events |
 
 Shared helpers live under `tests/e2e/support/`: locating the binaries (`binaries.rs`), starting and stopping a whole node (`stack.rs`), a small HTTP client (`http.rs`) and child-process handling (`process.rs`).

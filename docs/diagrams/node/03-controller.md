@@ -30,7 +30,7 @@ sources:
   - docs/expectations/step-1.md
   - docs/expectations/step-2.md
   - docs/design/ADR.md
-verified_commit: 91370983711a2f299d7aaa5bf51dbfde85fde99d
+verified_commit: ac0750dff26258985cff322e888502238b845356
 ---
 ## For developers
 
@@ -38,7 +38,7 @@ verified_commit: 91370983711a2f299d7aaa5bf51dbfde85fde99d
 
 Read this topic to learn: the order `stratumd serve` boots in and why each step sits where it does; what every request passes before a handler sees it; which routes need the administrator; the order a mutating request is checked in, compared with the contract; how an applied revision becomes active; what `/readyz` reports and when; how `stratum.toml` is kept a projection rather than a source of truth; and, on a node with pods, what start-up adds, which administrator routes manage invitations and members, and how the directory answers the gate.
 
-Every handler runs on a blocking thread (`crates/stratum-controller/src/api/mod.rs:39`) and takes one mutex that guards the store and the in-memory runtime together (`crates/stratum-controller/src/server.rs:267`, `crates/stratum-controller/src/server.rs:322`). Most handlers hold it for their whole run; a backup on a node with pods and the directory's long poll release it while they wait (NODE-03.13).
+Every handler runs on a blocking thread (`crates/stratum-controller/src/api/mod.rs:39`) and takes one mutex that guards the store and the in-memory runtime together (`crates/stratum-controller/src/server.rs:305`, `crates/stratum-controller/src/server.rs:360`). Most handlers hold it for their whole run; a backup on a node with pods and the directory's long poll release it while they wait (NODE-03.13).
 
 Not covered here: the bootstrap claim end to end, including the token file and the client's local checks (FLOW-01); backup building, restore and `verify-restore` (FLOW-02); the container wiring, the `--bind-private-network` flag as deployed and `/readyz` image digests (DEP-01). The store's transaction semantics and the signer's keystore are NODE-01 and NODE-02. The gate is NODE-04 and the pod server's entrypoint NODE-05. Admission end to end, the reconciler, the quiesced backup with pods and the offline restore of pod data are FLOW-03.
 
@@ -68,11 +68,11 @@ flowchart TB
     J["restored flag derived from the audit log<br/>crates/stratum-controller/src/boot.rs:186"]
     K["configured listen.address must be loopback<br/>crates/stratum-controller/src/boot.rs:196"]
     L["exact-name backup staging removed<br/>crates/stratum-controller/src/boot.rs:199"]
-    M["listener bound only after boot succeeds<br/>crates/stratum-controller/src/server.rs:476"]
+    M["listener bound only after boot succeeds<br/>crates/stratum-controller/src/server.rs:514"]
     A --> B --> C --> D --> E --> F --> G --> H --> I --> J --> K --> L --> M
 ```
 
-**What it shows.** The fixed order of `boot`, run on a blocking thread before any socket is bound, so a refused start binds nothing (`crates/stratum-controller/src/server.rs:440`). Fatal steps return a `BootError`; the audit check and projection reconcile only degrade readiness.
+**What it shows.** The fixed order of `boot`, run on a blocking thread before any socket is bound, so a refused start binds nothing (`crates/stratum-controller/src/server.rs:478`). Fatal steps return a `BootError`; the audit check and projection reconcile only degrade readiness.
 
 **Why it is this way.** The override is checked before anything is touched so that a non-loopback bind creates no state directory (E1.1, `docs/expectations/step-1.md:43`). The key is settled against the DID the store records, so a missing or different keystore refuses the start and generates nothing (E1.11, `crates/stratum-controller/src/boot.rs:215`). The state directory comes from `--state-dir` because the configuration lives in the store inside it (`docs/expectations/step-1.md:117`).
 
@@ -120,7 +120,7 @@ flowchart TB
 
 **What it shows.** The listener bounds connections and head time below hyper (`crates/stratum-controller/src/listener.rs:39`, `crates/stratum-controller/src/listener.rs:44`); the policy middleware is the outermost router layer, so refusals and unknown routes carry the same `Content-Security-Policy`, `nosniff`, `no-store` and `no-referrer` headers (`crates/stratum-controller/src/api/mod.rs:137`, `crates/stratum-controller/src/api/policy.rs:150`). `Forwarded` headers are never read.
 
-**Why it is this way.** The loopback policy is the contract's defence against DNS rebinding and hostile web pages (`docs/expectations/step-1.md:34`); the 64-connection, 10 s head and 10 s body bounds were added after the round 3 review because a slow client could hold a connection before authentication (`docs/expectations/step-1.md:109`). The body cap is the running configuration's `limits.max_body_bytes`, read once at start (`crates/stratum-controller/src/server.rs:474`), which is why that field is restart-class (`crates/stratum-node-config/src/schema.rs:555`).
+**Why it is this way.** The loopback policy is the contract's defence against DNS rebinding and hostile web pages (`docs/expectations/step-1.md:34`); the 64-connection, 10 s head and 10 s body bounds were added after the round 3 review because a slow client could hold a connection before authentication (`docs/expectations/step-1.md:109`). The body cap is the running configuration's `limits.max_body_bytes`, read once at start (`crates/stratum-controller/src/server.rs:512`), which is why that field is restart-class (`crates/stratum-node-config/src/schema.rs:555`).
 
 **Invariant:** a duplicated `Host`, `Origin`, `Authorization` or bootstrap-token header is refused rather than resolved by picking one (`crates/stratum-controller/src/api/policy.rs:55`).
 
@@ -188,7 +188,7 @@ sequenceDiagram
 
 **Open:** a `base_revision` that does not exist yet is answered 409 "base revision does not exist" before any preview (`crates/stratum-controller/src/api/admin.rs:90`), although the contract says a request that is both stale and invalid gets 422 (`docs/expectations/step-1.md:149`); is a future revision "stale" in the contract's sense?
 
-**Debt:** a backup is built and published before the store admits its operation ID, so a crash between the rename and `record_operation` leaves a complete but unrecorded backup directory, and a retry with a fresh signature builds another and discards it (`crates/stratum-controller/src/api/admin.rs:165`, `crates/stratum-controller/src/api/admin.rs:292`). Detail is in FLOW-02.
+**Debt:** a backup is built and published before the store admits its operation ID, so a crash between the rename and `record_operation` leaves a complete but unrecorded backup directory, and a retry with a fresh signature builds another and discards it (`crates/stratum-controller/src/api/admin.rs:165`, `crates/stratum-controller/src/api/admin.rs:337`). Detail is in FLOW-02.
 
 ## NODE-03.5 How an applied revision becomes active
 
@@ -304,7 +304,7 @@ classDiagram
     note for AppInner "every handler locks core on a blocking thread<br/>crates/stratum-controller/src/server.rs:154"
 ```
 
-**What it shows.** The store and the runtime (running document, degraded reasons, restored flag) sit behind one mutex, so every request sees one consistent view; the signer and node DID sit outside it. A poisoned lock is taken over because every write is one SQLite transaction (`crates/stratum-controller/src/server.rs:319`).
+**What it shows.** The store and the runtime (running document, degraded reasons, restored flag) sit behind one mutex, so every request sees one consistent view; the signer and node DID sit outside it. A poisoned lock is taken over because every write is one SQLite transaction (`crates/stratum-controller/src/server.rs:357`).
 
 **Why it is this way.** One operator on loopback makes a single serialised writer cheap, and ADR D06 already constrains the controller to one writer (`docs/design/ADR.md:12`).
 
@@ -314,24 +314,24 @@ classDiagram
 
 ```mermaid
 flowchart TB
-    BT["boot runs first, unchanged<br/>crates/stratum-controller/src/server.rs:451"]
-    CD["control directory created<br/>and canonicalised<br/>crates/stratum-controller/src/server.rs:604"]
-    EX{"control directory inside the pod data<br/>or backup directory?<br/>crates/stratum-controller/src/server.rs:609"}
-    RF["start refused, ControlDirExposed<br/>crates/stratum-controller/src/server.rs:610"]
+    BT["boot runs first, unchanged<br/>crates/stratum-controller/src/server.rs:489"]
+    CD["control directory created<br/>and canonicalised<br/>crates/stratum-controller/src/server.rs:642"]
+    EX{"control directory inside the pod data<br/>or backup directory?<br/>crates/stratum-controller/src/server.rs:647"}
+    RF["start refused, ControlDirExposed<br/>crates/stratum-controller/src/server.rs:648"]
     AK["admin key created exclusively, mode 0600,<br/>only when absent<br/>crates/stratum-controller/src/control.rs:80"]
     MK["existing key read, malformed refuses<br/>the start and is never replaced<br/>crates/stratum-controller/src/control.rs:111"]
-    CO["canonical-origin written when configured<br/>crates/stratum-controller/src/server.rs:613"]
-    SK["tenant.sock and gate.sock bound<br/>crates/stratum-controller/src/server.rs:616"]
-    TL["loopback listener bound<br/>crates/stratum-controller/src/server.rs:476"]
-    TS["tenant socket served, 64 connections<br/>crates/stratum-controller/src/server.rs:558"]
-    GS["gate socket served, 64 connections<br/>crates/stratum-controller/src/server.rs:567"]
-    RC["reconciler and free-space monitor started<br/>crates/stratum-controller/src/server.rs:576"]
+    CO["canonical-origin written when configured<br/>crates/stratum-controller/src/server.rs:651"]
+    SK["tenant.sock and gate.sock bound<br/>crates/stratum-controller/src/server.rs:654"]
+    TL["loopback listener bound<br/>crates/stratum-controller/src/server.rs:514"]
+    TS["tenant socket served, 64 connections<br/>crates/stratum-controller/src/server.rs:596"]
+    GS["gate socket served, 64 connections<br/>crates/stratum-controller/src/server.rs:605"]
+    RC["reconciler and free-space monitor started<br/>crates/stratum-controller/src/server.rs:614"]
     BT --> CD --> EX
     EX -- "yes" --> RF
     EX -- "no" --> AK --> MK --> CO --> SK --> TL --> TS --> GS --> RC
 ```
 
-**What it shows.** With pods, `start` runs `prepare_pods` on a blocking thread after the Step 1 boot and before any listener is bound (`crates/stratum-controller/src/server.rs:599`): a refused control directory, an unreadable or malformed admin key, or a socket that cannot be bound stops the start with a `BootError` naming the step (`crates/stratum-controller/src/boot.rs:86`, `crates/stratum-controller/src/boot.rs:89`, `crates/stratum-controller/src/boot.rs:93`). Both sockets get their own connection limit and the same head deadline as the loopback API (`crates/stratum-controller/src/server.rs:28`).
+**What it shows.** With pods, `start` runs `prepare_pods` on a blocking thread after the Step 1 boot and before any listener is bound (`crates/stratum-controller/src/server.rs:637`): a refused control directory, an unreadable or malformed admin key, or a socket that cannot be bound stops the start with a `BootError` naming the step (`crates/stratum-controller/src/boot.rs:86`, `crates/stratum-controller/src/boot.rs:89`, `crates/stratum-controller/src/boot.rs:93`). Both sockets get their own connection limit and the same head deadline as the loopback API (`crates/stratum-controller/src/server.rs:28`).
 
 **Why it is this way.** E2.18 requires the admin key to be created in the control directory only when absent and never to reach a backup (`docs/expectations/step-2.md:83`); refusing a control directory inside the pod data or backup directory keeps the key out of both archives. The control directory is shared read-only with the pod container (`docs/expectations/step-2.md:174`), and the canonical origin it holds is rewritten after every commit that sets one (`crates/stratum-controller/src/api/bootstrap.rs:215`).
 
@@ -359,19 +359,23 @@ flowchart TB
     end
     subgraph MEM["signed by the administrator, under the writer lock"]
         CN["POST /api/v1/members/pk/cancel<br/>crates/stratum-controller/src/api/members.rs:390"]
-        RP["POST /api/v1/members/pk/repair<br/>crates/stratum-controller/src/api/members.rs:429"]
-        PV["pod admin route called again<br/>crates/stratum-controller/src/api/members.rs:430"]
-        PF["failure recorded as last error,<br/>503 pod_unavailable, nothing audited<br/>crates/stratum-controller/src/api/members.rs:436"]
+        RP["POST /api/v1/members/pk/repair<br/>crates/stratum-controller/src/api/members.rs:408"]
+        RR{"member read again under the writer lock:<br/>cancelled meanwhile?<br/>crates/stratum-controller/src/api/members.rs:438"}
+        RX["409, no pod call<br/>crates/stratum-controller/src/api/members.rs:428"]
+        PV["pod admin route called again<br/>crates/stratum-controller/src/api/members.rs:439"]
+        PF["failure recorded as last error,<br/>503 pod_unavailable, nothing audited<br/>crates/stratum-controller/src/api/members.rs:445"]
     end
     IS --> DIS
     DIS -- "no" --> RFD
     DIS -- "yes" --> TTL --> ISS
-    RP --> PV
+    RP --> RR
+    RR -- "yes" --> RX
+    RR -- "no" --> PV
     PV -- "error" --> PF
     READS --> INV --> MEM
 ```
 
-**What it shows.** The six administrator routes Step 2 adds to the loopback API (`crates/stratum-controller/src/api/mod.rs:125`, `crates/stratum-controller/src/api/mod.rs:132`). Every mutation follows the Step 1 order, signature, administrator, stored response, `node`, then the store (`crates/stratum-controller/src/api/members.rs:2`). Cancel and repair take the writer lock after authenticating, so they wait for a provisioning call in flight and for a backup (`crates/stratum-controller/src/api/members.rs:7`). A repair of a `reserved` member moves it to `provisioned` and announces the change to the gate (`crates/stratum-controller/src/api/members.rs:447`).
+**What it shows.** The six administrator routes Step 2 adds to the loopback API (`crates/stratum-controller/src/api/mod.rs:125`, `crates/stratum-controller/src/api/mod.rs:132`). Every mutation follows the Step 1 order, signature, administrator, stored response, `node`, then the store (`crates/stratum-controller/src/api/members.rs:2`). Cancel and repair take the writer lock after authenticating, so they wait for a provisioning call in flight and for a backup (`crates/stratum-controller/src/api/members.rs:7`). A repair refuses a cancelled member before it waits, and reads the member again once it holds the lock, so a cancel that committed while it waited is refused with no pod call (`crates/stratum-controller/src/api/members.rs:405`, `crates/stratum-controller/src/api/members.rs:436`, `crates/stratum-controller/src/api/members.rs:438`). A repair of a `reserved` member moves it to `provisioned` and announces the change to the gate (`crates/stratum-controller/src/api/members.rs:456`).
 
 **Why it is this way.** E2.1 fixes the invitation routes, the expiry bounds and the refusal while invitations are disabled (`docs/expectations/step-2.md:66`); E2.6 adds cancel and E2.25 repair (`docs/expectations/step-2.md:71`, `docs/expectations/step-2.md:90`). A disabled-invitations refusal is stored as the operation's result, the Step 1 pattern for refused backups, so a retry gets the same answer.
 
@@ -384,8 +388,8 @@ sequenceDiagram
     autonumber
     participant GT as stratum-gate
     participant DH as directory<br/>crates/stratum-controller/src/api/gate.rs:168
-    participant DS as Directory<br/>crates/stratum-controller/src/directory.rs:109
-    GT->>DH: GET /internal/v1/directory, gate, epoch, after, drained, tainted, wait (crates/stratum-controller/src/api/gate.rs:229)
+    participant DS as Directory<br/>crates/stratum-controller/src/directory.rs:112
+    GT->>DH: GET /internal/v1/directory, gate, epoch, after, drained, tainted, wait (crates/stratum-controller/src/api/gate.rs:243)
     DH->>DH: unknown, repeated or malformed parameter, 400 (crates/stratum-controller/src/api/gate.rs:82)
     DH->>DS: report recorded before the answer is decided (crates/stratum-controller/src/api/gate.rs:183)
     alt epoch absent or not this start's, or rev already beyond after
@@ -395,12 +399,12 @@ sequenceDiagram
     end
     DH->>DH: members read after the revision, provisioned and active only (crates/stratum-controller/src/api/gate.rs:145)
     DH-->>GT: epoch, rev, lease_secs 300, canonical origin, pod_writes, members, limits (crates/stratum-controller/src/api/gate.rs:153)
-    Note over DS: a random 16-byte epoch per start, rev from 1,<br/>bumped after each committed change,<br/>crates/stratum-controller/src/directory.rs:120
+    Note over DS: a random 16-byte epoch per start, rev from 1,<br/>bumped after each committed change,<br/>crates/stratum-controller/src/directory.rs:123
 ```
 
-**What it shows.** The controller's side of the long poll. The revision is held in memory and counts every change the gate must see: a member entering or leaving `provisioned` or `active`, a pause or resume, a low-space change and any applied configuration (`crates/stratum-controller/src/directory.rs:5`, `crates/stratum-controller/src/directory.rs:148`). `pod_writes` reports a pause in preference to low space (`crates/stratum-controller/src/directory.rs:77`). A node without pods answers 404 (`crates/stratum-controller/src/api/gate.rs:173`), and every other path on the socket is 404 (`crates/stratum-controller/src/api/gate.rs:230`). The gate's side is NODE-04; how a backup reads the reports is FLOW-03.
+**What it shows.** The controller's side of the long poll. The revision is held in memory and counts every change the gate must see: a member entering or leaving `provisioned` or `active`, a pause or resume, a low-space change and any applied configuration (`crates/stratum-controller/src/directory.rs:5`, `crates/stratum-controller/src/directory.rs:151`). `pod_writes` reports a pause in preference to low space (`crates/stratum-controller/src/directory.rs:77`). A node without pods answers 404 (`crates/stratum-controller/src/api/gate.rs:173`), and every other path on the socket is 404 (`crates/stratum-controller/src/api/gate.rs:244`). The route answers `GET` only: `HEAD`, which axum would otherwise route to the `GET` handler and so record a gate report, is 405 with `Allow: GET` (`crates/stratum-controller/src/api/gate.rs:220`, `crates/stratum-controller/src/api/gate.rs:243`); other methods on the path fall through to 404 (`crates/stratum-controller/src/api/gate.rs:245`). The gate's side is NODE-04; how a backup reads the reports is FLOW-03.
 
-**Why it is this way.** The epoch and lease answer the design review's finding that a restarted or restored controller could never make a gate drop a stale directory (`docs/expectations/step-2.md:52`, `docs/expectations/step-2.md:205`). A gate that names another epoch has its `after` ignored, so it is answered at once with the whole directory even when the new revision is lower (`crates/stratum-controller/src/api/gate.rs:181`). The head deadline is disarmed while a request is handled, so a 30 s poll is not cut off by the 10 s head limit (`crates/stratum-controller/src/api/gate.rs:239`).
+**Why it is this way.** The epoch and lease answer the design review's finding that a restarted or restored controller could never make a gate drop a stale directory (`docs/expectations/step-2.md:52`, `docs/expectations/step-2.md:205`). A gate that names another epoch has its `after` ignored, so it is answered at once with the whole directory even when the new revision is lower (`crates/stratum-controller/src/api/gate.rs:181`). The head deadline is disarmed while a request is handled, so a 30 s poll is not cut off by the 10 s head limit (`crates/stratum-controller/src/api/gate.rs:253`).
 
 **Invariant:** members are never older than the revision they are sent with: the state is read before `answer` takes the core lock and reads the members (`crates/stratum-controller/src/api/gate.rs:190`, `crates/stratum-controller/src/api/gate.rs:138`).
 
@@ -445,12 +449,12 @@ classDiagram
         max_body usize
         pods Option of Pods
         shutdown watch Sender
-        server.rs:296
+        server.rs:334
     }
     class Core {
         store Store
         runtime Runtime
-        server.rs:267
+        server.rs:305
     }
     class Runtime {
         running ConfigDocument
@@ -464,16 +468,16 @@ classDiagram
         writer async Mutex
         backup_running AtomicBool
         reconcile Notify
-        server.rs:274
+        server.rs:312
     }
     AppInner *-- Core
     Core *-- Runtime
     AppInner *-- Pods
-    note for Pods "writer lock taken before the core lock,<br/>never while holding it<br/>crates/stratum-controller/src/server.rs:280"
+    note for Pods "writer lock taken before the core lock,<br/>never while holding it<br/>crates/stratum-controller/src/server.rs:318"
 ```
 
-**What it shows.** The store and the runtime sit behind one mutex, so every request sees one consistent view; the signer, node DID and, on a node with pods, the pod client, directory and writer lock sit outside it. A poisoned lock is taken over because every write is one SQLite transaction (`crates/stratum-controller/src/server.rs:319`). The writer lock serialises the reconciler's provisioning calls, repair, cancel and a backup (`crates/stratum-controller/src/server.rs:277`).
+**What it shows.** The store and the runtime sit behind one mutex, so every request sees one consistent view; the signer, node DID and, on a node with pods, the pod client, directory and writer lock sit outside it. A poisoned lock is taken over because every write is one SQLite transaction (`crates/stratum-controller/src/server.rs:357`). The writer lock serialises the reconciler's provisioning calls, repair, cancel and a backup (`crates/stratum-controller/src/server.rs:315`).
 
-**Why it is this way.** One operator on loopback makes a single serialised writer cheap, and ADR D06 already constrains the controller to one writer (`docs/design/ADR.md:12`). On a node with pods a backup takes the writer lock and releases the core lock while it waits for the gate and builds the archive, taking the core lock again only for the snapshot and the record (`crates/stratum-controller/src/api/admin.rs:228`, `crates/stratum-controller/src/api/admin.rs:232`, `crates/stratum-controller/src/api/admin.rs:250`, `crates/stratum-controller/src/api/admin.rs:258`), so the directory keeps answering the gate meanwhile (`crates/stratum-controller/src/api/admin.rs:184`).
+**Why it is this way.** One operator on loopback makes a single serialised writer cheap, and ADR D06 already constrains the controller to one writer (`docs/design/ADR.md:12`). On a node with pods a backup takes the writer lock and releases the core lock while it waits for the gate and builds the archive, taking the core lock again only for the snapshot and the record (`crates/stratum-controller/src/api/admin.rs:236`, `crates/stratum-controller/src/api/admin.rs:255`, `crates/stratum-controller/src/api/admin.rs:276`, `crates/stratum-controller/src/api/admin.rs:303`), so the directory keeps answering the gate meanwhile (`crates/stratum-controller/src/api/admin.rs:184`).
 
-**Debt:** on a node without pods the backup handler still builds the snapshot, encrypts the key and signs the manifest while holding the core lock (`crates/stratum-controller/src/api/admin.rs:187`, `crates/stratum-controller/src/api/admin.rs:224`), so reads, `/readyz` and the setup page wait for the whole backup.
+**Debt:** on a node without pods the backup handler still builds the snapshot, encrypts the key and signs the manifest while holding the core lock (`crates/stratum-controller/src/api/admin.rs:187`, `crates/stratum-controller/src/api/admin.rs:226`), so reads, `/readyz` and the setup page wait for the whole backup.

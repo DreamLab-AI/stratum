@@ -16,7 +16,7 @@ sources:
   - crates/stratum-controller/src/fsutil.rs
   - docs/expectations/step-2.md
   - docs/design/ADR.md
-verified_commit: 91370983711a2f299d7aaa5bf51dbfde85fde99d
+verified_commit: ac0750dff26258985cff322e888502238b845356
 ---
 ## For developers
 

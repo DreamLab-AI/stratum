@@ -15,7 +15,7 @@ This corpus catalogues. It proposes no fixes and no roadmap. For each crate's pu
 | What the operator's `stratum` client checks | [PUB-03 the CLI](published/03-node-cli.md) |
 | How state, replay and audit are stored | [NODE-01 the store](node/01-store.md) |
 | How the node key is held and used | [NODE-02 the signer](node/02-signer.md) |
-| How the node runs in a container | [DEP-01 the container deployment](deploy/01-container-deployment.md) (Step 1; the Step 2 networks and volumes are in [FLOW-03.10](flows/03-step2-system.md)) |
+| How the node runs in a container | [DEP-01 the container deployment](deploy/01-container-deployment.md) (Step 1; the Step 2 networks and volumes are in [FLOW-03.11](flows/03-step2-system.md)) |
 | What the gate checks on every remote request, in order | [NODE-04 the gate](node/04-gate.md) |
 | How the pod server is started with registration closed | [NODE-05 the pod server's entrypoint](node/05-pod-launch.md) |
 | How an invited person becomes a member with a pod, and how a node with pods is backed up and restored | [FLOW-03 Step 2 end to end](flows/03-step2-system.md) |
@@ -42,7 +42,7 @@ node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams          # regenera
 ## Index
 
 <!-- BEGIN GENERATED DIAGRAM INDEX -->
-_12 topic files, 109 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
+_12 topic files, 112 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
 
 ### published
 
@@ -50,7 +50,7 @@ _12 topic files, 109 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 |----|-------|----------|-------|-----------|------|
 | PUB-01 | [stratum-node-core, identity, signed requests and the claim body](published/01-node-core.md) | 11 | classDiagram, flowchart, sequenceDiagram, stateDiagram-v2 | [step-1.md](../../docs/expectations/step-1.md), [step-2.md](../../docs/expectations/step-2.md), [ADR.md](../../docs/design/ADR.md) | D02, D10, D14 |
 | PUB-02 | [stratum-node-config, the schema, preview and public hash](published/02-node-config.md) | 7 | classDiagram, flowchart | [step-1.md](../../docs/expectations/step-1.md), [ADR.md](../../docs/design/ADR.md) | D02, D08, D14 |
-| PUB-03 | [The stratum operator client](published/03-node-cli.md) | 13 | flowchart, sequenceDiagram, stateDiagram-v2, classDiagram | [step-1.md](../../docs/expectations/step-1.md), [step-2.md](../../docs/expectations/step-2.md), [ADR.md](../../docs/design/ADR.md), [README.md](../../crates/stratum-node-cli/README.md) | D02, D03, D04, D08, D12, D14 |
+| PUB-03 | [The stratum operator client](published/03-node-cli.md) | 14 | flowchart, sequenceDiagram, stateDiagram-v2, classDiagram | [step-1.md](../../docs/expectations/step-1.md), [step-2.md](../../docs/expectations/step-2.md), [ADR.md](../../docs/design/ADR.md), [README.md](../../crates/stratum-node-cli/README.md) | D02, D03, D04, D08, D12, D14 |
 
 ### node
 
@@ -59,7 +59,7 @@ _12 topic files, 109 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 | NODE-01 | [The store, one SQLite file holding every durable fact](node/01-store.md) | 12 | flowchart, sequenceDiagram, stateDiagram-v2 | [step-1.md](../../docs/expectations/step-1.md), [step-2.md](../../docs/expectations/step-2.md), [ADR.md](../../docs/design/ADR.md), [DDD.md](../../docs/design/DDD.md) | D03, D06, D08, D13 |
 | NODE-02 | [The signer, custody of the node key](node/02-signer.md) | 6 | classDiagram, flowchart, stateDiagram-v2 | [step-1.md](../../docs/expectations/step-1.md), [ADR.md](../../docs/design/ADR.md) | D04, D08, D10, D12, D14 |
 | NODE-03 | [The stratumd controller](node/03-controller.md) | 13 | flowchart, sequenceDiagram, stateDiagram-v2, classDiagram | [step-1.md](../../docs/expectations/step-1.md), [step-2.md](../../docs/expectations/step-2.md), [ADR.md](../../docs/design/ADR.md) | D02, D03, D04, D06, D08, D12 |
-| NODE-04 | [The stratum-gate request filter](node/04-gate.md) | 10 | flowchart, sequenceDiagram, stateDiagram-v2 | [step-2.md](../../docs/expectations/step-2.md), [ADR.md](../../docs/design/ADR.md) | D03, D04, D08 |
+| NODE-04 | [The stratum-gate request filter](node/04-gate.md) | 11 | flowchart, sequenceDiagram, stateDiagram-v2 | [step-2.md](../../docs/expectations/step-2.md), [ADR.md](../../docs/design/ADR.md) | D03, D04, D08 |
 | NODE-05 | [stratum-pod-launch, the pod server's entrypoint](node/05-pod-launch.md) | 6 | sequenceDiagram, flowchart | [step-2.md](../../docs/expectations/step-2.md), [ADR.md](../../docs/design/ADR.md) | D01, D03, D04 |
 
 ### flows
@@ -68,7 +68,7 @@ _12 topic files, 109 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 |----|-------|----------|-------|-----------|------|
 | FLOW-01 | [The bootstrap claim end to end](flows/01-bootstrap-claim.md) | 8 | flowchart, sequenceDiagram | [step-1.md](../../docs/expectations/step-1.md), [ADR.md](../../docs/design/ADR.md) | D02, D10, D12 |
 | FLOW-02 | [Backup and restore end to end](flows/02-backup-restore.md) | 8 | flowchart, sequenceDiagram, stateDiagram-v2 | [step-1.md](../../docs/expectations/step-1.md), [ADR.md](../../docs/design/ADR.md) | D06, D08, D12, D13, D14 |
-| FLOW-03 | [Step 2 end to end, admission, quiesced backup, offline restore, deployment](flows/03-step2-system.md) | 10 | stateDiagram-v2, sequenceDiagram, flowchart | [step-2.md](../../docs/expectations/step-2.md), [ADR.md](../../docs/design/ADR.md) | D03, D04, D06, D08, D14 |
+| FLOW-03 | [Step 2 end to end, admission, quiesced backup, offline restore, deployment](flows/03-step2-system.md) | 11 | stateDiagram-v2, sequenceDiagram, flowchart | [step-2.md](../../docs/expectations/step-2.md), [ADR.md](../../docs/design/ADR.md) | D03, D04, D06, D08, D14 |
 
 ### deploy
 
@@ -82,9 +82,11 @@ Frozen panels keep their heading and body as a record. The successor describes t
 
 | Frozen panel | Current successor | Declared successor | At | Frozen at |
 |--------------|-------------------|--------------------|----|-----------|
+| [FLOW-03.10](flows/03-step2-system.md#flow-0310-the-deployment-the-contract-specifies) | [FLOW-03.11](flows/03-step2-system.md#flow-0311-the-deployment-as-shipped) |  | `ac0750d` | `9137098` |
 | [NODE-01.1](node/01-store.md#node-011-what-the-file-holds) | [NODE-01.9](node/01-store.md#node-019-what-the-file-holds) |  | `9137098` | `d93cefc` |
 | [NODE-01.2](node/01-store.md#node-012-the-fixed-order-inside-one-claim-transaction) | [NODE-01.10](node/01-store.md#node-0110-the-fixed-order-inside-one-claim-transaction) |  | `9137098` | `d93cefc` |
 | [NODE-03.5](node/03-controller.md#node-035-how-an-applied-revision-becomes-active) | [NODE-03.12](node/03-controller.md#node-0312-how-an-applied-revision-becomes-active) |  | `9137098` | `d93cefc` |
 | [NODE-03.8](node/03-controller.md#node-038-what-the-server-holds-in-memory) | [NODE-03.13](node/03-controller.md#node-0313-what-the-server-holds-in-memory) |  | `9137098` | `d93cefc` |
+| [NODE-04.1](node/04-gate.md#node-041-the-order-a-pod-request-is-decided-in) | [NODE-04.11](node/04-gate.md#node-0411-the-order-a-pod-request-is-decided-in) |  | `ac0750d` | `9137098` |
 | [PUB-03.2](published/03-node-cli.md#pub-032-commands-and-how-each-ends) | [PUB-03.10](published/03-node-cli.md#pub-0310-commands-and-how-each-ends) |  | `9137098` | `d93cefc` |
 <!-- END GENERATED DIAGRAM INDEX -->

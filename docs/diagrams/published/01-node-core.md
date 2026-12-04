@@ -19,13 +19,13 @@ sources:
   - docs/expectations/step-1.md
   - docs/expectations/step-2.md
   - docs/design/ADR.md
-verified_commit: 91370983711a2f299d7aaa5bf51dbfde85fde99d
+verified_commit: ac0750dff26258985cff322e888502238b845356
 ---
 ## For developers
 
-`stratum-node-core` is the zero-I/O vocabulary every other Stratum crate speaks: the `did:nostr` principal, the typed identifiers, NIP-01 events, the signed-request profile (a stricter NIP-98) and the bootstrap claim body. The controller verifies with it and the CLI signs with it, so both sides agree byte for byte (`crates/stratum-node-core/src/lib.rs:6`). It is published to crates.io, and the contract fixes its scope as "no I/O, no clock" (`docs/expectations/step-1.md:19`): time, the expected method and URL, the body bytes, the policy and even BIP-340 auxiliary randomness are parameters (`crates/stratum-node-core/src/lib.rs:38`).
+`stratum-node-core` is the zero-I/O vocabulary every other Stratum crate speaks: the `did:nostr` principal, the typed identifiers, NIP-01 events, the signed-request profile (a stricter NIP-98) and the bootstrap claim body. The controller verifies with it and the CLI signs with it, so both sides agree byte for byte (`crates/stratum-node-core/src/lib.rs:6`). It is published to crates.io, and the contract fixes its scope as "no I/O, no clock" (`docs/expectations/step-1.md:19`): time, the expected method and URL, the body bytes, the policy and even BIP-340 auxiliary randomness are parameters (`crates/stratum-node-core/src/lib.rs:40`).
 
-Step 2 adds three things here: verification in two halves, so a proxy can look up a request's claimed author before it spends a signature check and can verify a request whose body it never sees (`crates/stratum-node-core/src/lib.rs:23`, `crates/stratum-node-core/src/lib.rs:25`); `PodPath`, the gate's path rules as a type (`crates/stratum-node-core/src/lib.rs:29`); and the admission notice, claim and member states (`crates/stratum-node-core/src/lib.rs:33`).
+Step 2 adds three things here: verification in two halves, so a proxy can look up a request's claimed author before it spends a signature check and can verify a request whose body it never sees (`crates/stratum-node-core/src/lib.rs:25`, `crates/stratum-node-core/src/lib.rs:27`); `PodPath`, the gate's path rules as a type (`crates/stratum-node-core/src/lib.rs:31`); and the admission notice, claim and member states (`crates/stratum-node-core/src/lib.rs:35`).
 
 Read this topic to know what the verifier checks and in what order, what a caller still has to do for itself (replay protection, the full claim procedure), how signing refuses to proceed if the curve library ever stops using the caller's randomness, and which contract rules live here as opposed to in the controller.
 
@@ -55,7 +55,8 @@ classDiagram
         +public()
         +sign_event()
         +sign_request()
-        defined in secret.rs
+        +sign_request_with_nonce()
+        secret.rs:52
         no Clone, no Serialize, redacted Debug
     }
     class UnsignedEvent {
@@ -97,11 +98,11 @@ classDiagram
     ClaimBody --> DidNostr : node and claimant
 ```
 
-**What it shows.** The crate's public surface (`crates/stratum-node-core/src/lib.rs:90`): one principal type, one secret-key type that can only sign, events in an unsigned and a verified form, the request-verification trio, and the claim body.
+**What it shows.** The crate's public surface (`crates/stratum-node-core/src/lib.rs:92`): one principal type, one secret-key type that can only sign, events in an unsigned and a verified form, the request-verification trio, and the claim body.
 
 **Why it is this way.** The contract asks the published crates to keep invariant-carrying fields private behind validated constructors with matching `Deserialize` and to expose no dependency-specific crypto type (`docs/expectations/step-1.md:59`). `DidNostr` can only be built from a valid curve point (`crates/stratum-node-core/src/did.rs:48`), and a `SignedEvent` can only be obtained by parsing JSON that verifies (`crates/stratum-node-core/src/event.rs:198`), so holding either is proof of validity.
 
-**Invariant:** the secret key cannot be cloned, serialised or displayed, and its `Debug` shows only the public principal (`NostrSecretKey` in `crates/stratum-node-core/src/secret.rs`, re-exported at `crates/stratum-node-core/src/lib.rs:103`), which is what E1.12's "secret bytes never appear in Debug output" rests on for the operator's key.
+**Invariant:** the secret key cannot be cloned, serialised or displayed, and its `Debug` shows only the public principal (`crates/stratum-node-core/src/secret.rs:21`, `crates/stratum-node-core/src/secret.rs:276`, re-exported at `crates/stratum-node-core/src/lib.rs:105`), which is what E1.12's "secret bytes never appear in Debug output" rests on for the operator's key.
 
 **Open (ADR D14 vs core):** ADR D14 says to record a `key_suite` on every principal so a later signature migration can run two suites side by side (`docs/design/ADR.md:48`); `DidNostr` is a bare 32-byte x-only key with no suite field (`crates/stratum-node-core/src/did.rs:38`). Is the suite meant to live in the store beside each DID rather than in this type?
 
@@ -144,7 +145,7 @@ flowchart TB
 
 **Invariant:** the URL the verifier compares against is the caller's, never one copied from the token (`crates/stratum-node-core/src/request.rs:20`); a server that passed the token's own `u` back in would defeat the URL binding, and nothing in this crate can detect that.
 
-**Invariant:** a verified request is not single-use: the same header verifies again until it leaves the time window, and durable replay protection keyed by `event_id` belongs to the caller (`crates/stratum-node-core/src/request.rs:210`, `crates/stratum-node-core/src/lib.rs:49`).
+**Invariant:** a verified request is not single-use: the same header verifies again until it leaves the time window, and durable replay protection keyed by `event_id` belongs to the caller (`crates/stratum-node-core/src/request.rs:210`, `crates/stratum-node-core/src/lib.rs:51`).
 
 ## PUB-01.3 The clock-skew window can narrow but never widen
 
@@ -205,27 +206,28 @@ flowchart TB
 sequenceDiagram
     autonumber
     participant CL as caller
-    participant SR as sign_request in secret.rs
-    participant SE as sign_event in secret.rs
+    participant SR as sign_request, sign_request_with_nonce<br/>crates/stratum-node-core/src/secret.rs:254
+    participant SE as sign_event<br/>crates/stratum-node-core/src/secret.rs:130
     participant SN as schnorr sign<br/>crates/stratum-node-core/src/schnorr.rs:52
-    CL->>SR: request, created_at, 32 bytes aux randomness
-    SR->>SR: kind 27235 with u then method tag
-    SR->>SR: payload tag only when a body is present, even empty
-    SR->>SE: the unsigned event
+    CL->>SR: request, created_at, a 16-byte nonce or none, 32 bytes aux randomness (crates/stratum-node-core/src/secret.rs:242)
+    SR->>SR: kind 27235 with u then method tag (:261)
+    SR->>SR: payload tag only when a body is present, even empty (:264)
+    SR->>SR: nonce tag last, only when a nonce is given (:267)
+    SR->>SE: the unsigned event (:270)
     SE->>SE: refuse empty tag or unsupported character (crates/stratum-node-core/src/event.rs:108)
     SE->>SE: compute the event id for this key (crates/stratum-node-core/src/event.rs:114)
     SE->>SN: sign the id with the caller's aux bytes (crates/stratum-node-core/src/schnorr.rs:52)
     SN->>SN: one-shot aux source handed to k256 (:57)
     SN-->>SE: signature only if exactly one 32-byte draw happened (:69)
     SE-->>SR: SignedEvent
-    SR-->>CL: Nostr then base64 of event JSON
+    SR-->>CL: Nostr then base64 of event JSON (crates/stratum-node-core/src/secret.rs:272)
 ```
 
-**What it shows.** The header a client sends is built in one direction: profile tags, then the event ID, then a BIP-340 signature over the ID with randomness the caller supplied.
+**What it shows.** The header a client sends is built in one direction: profile tags, then the event ID, then a BIP-340 signature over the ID with randomness the caller supplied. `sign_request` and `sign_request_with_nonce` share one body and differ only in the last tag (`crates/stratum-node-core/src/secret.rs:194`, `crates/stratum-node-core/src/secret.rs:249`).
 
-**Why it is this way.** The crate reads no random source (`crates/stratum-node-core/src/lib.rs:38`), so signing takes the auxiliary bytes as a parameter. `sign_request` produces exactly what `verify_request` accepts for the same request inside the window (the documentation of `sign_request` in `crates/stratum-node-core/src/secret.rs`), which is why the contract names it as the producer of the wire header (`docs/expectations/step-1.md:125`).
+**Why it is this way.** The crate reads no random source (`crates/stratum-node-core/src/lib.rs:40`), so signing takes the auxiliary bytes as a parameter. `sign_request` produces exactly what `verify_request` accepts for the same request inside the window (`crates/stratum-node-core/src/secret.rs:157`), which is why the contract names it as the producer of the wire header (`docs/expectations/step-1.md:125`). The event ID covers the whole-second time and the tags but not the signature, so without a nonce two identical requests signed in one second are one event and a server that keeps event IDs refuses the second; a distinct nonce makes each signing a distinct event, and the nonce is a parameter for the same reason the auxiliary bytes are (`crates/stratum-node-core/src/secret.rs:201`, `crates/stratum-node-core/src/secret.rs:209`). The verifiers ignore tags outside the profile, so a nonce changes nothing they check (`crates/stratum-node-core/src/secret.rs:212`, `crates/stratum-node-core/src/lib.rs:109`, `docs/expectations/step-2.md:221`).
 
-**Invariant:** the method is signed exactly as given, with no case folding, matching the verifier's byte comparison (`sign_request` in `crates/stratum-node-core/src/secret.rs`; the verifier at `crates/stratum-node-core/src/request.rs:551`).
+**Invariant:** the method is signed exactly as given, with no case folding, matching the verifier's byte comparison (`crates/stratum-node-core/src/secret.rs:154`, `crates/stratum-node-core/src/secret.rs:263`; the verifier at `crates/stratum-node-core/src/request.rs:551`).
 
 ## PUB-01.6 The one-shot auxiliary randomness adapter
 
@@ -250,7 +252,7 @@ stateDiagram-v2
 
 **Why it is this way.** A future `k256` that drew randomness differently would otherwise sign with substitute data without anyone noticing (`crates/stratum-node-core/src/schnorr.rs:47`). The adapter zeroises its copy of the bytes on drop (`crates/stratum-node-core/src/schnorr.rs:114`). Signing and verification are pinned to the published BIP-340 vectors, as E1.7 requires (`crates/stratum-node-core/src/schnorr.rs:154`, `docs/expectations/step-1.md:49`).
 
-**Debt:** zeroising the secret key is best effort: temporary copies made while parsing are not all reachable, and memory dumps and swap are out of reach (the module documentation of `crates/stratum-node-core/src/secret.rs`), consistent with the trust boundary's carve-out (`docs/expectations/step-1.md:13`).
+**Debt:** zeroising the secret key is best effort: temporary copies made while parsing are not all reachable, and memory dumps and swap are out of reach (`crates/stratum-node-core/src/secret.rs:23`), consistent with the trust boundary's carve-out (`docs/expectations/step-1.md:13`).
 
 ## PUB-01.7 Accepting a claim: what the crate checks and what the caller must
 

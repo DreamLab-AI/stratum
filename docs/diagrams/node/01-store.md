@@ -20,7 +20,7 @@ sources:
   - docs/expectations/step-1.md
   - docs/expectations/step-2.md
   - docs/design/ADR.md
-verified_commit: 91370983711a2f299d7aaa5bf51dbfde85fde99d
+verified_commit: ac0750dff26258985cff322e888502238b845356
 ---
 ## For developers
 
@@ -114,15 +114,15 @@ sequenceDiagram
 
 ```mermaid
 flowchart TB
-    S["mutation arrives inside the write transaction<br/>crates/stratum-store/src/mutation.rs:222"]
-    E{"event ID already in request?<br/>crates/stratum-store/src/mutation.rs:227"}
-    O{"operation ID present?<br/>crates/stratum-store/src/mutation.rs:230"}
-    P{"operation ID already in request?<br/>crates/stratum-store/src/mutation.rs:248"}
-    M{"same signer, same body digest,<br/>same action?<br/>crates/stratum-store/src/mutation.rs:257"}
-    R1["Replayed, stored response<br/>crates/stratum-store/src/mutation.rs:228"]
-    R2["record the retry's event ID against<br/>the same response, then Replayed<br/>crates/stratum-store/src/mutation.rs:261"]
-    C["Conflict, the caller answers 409<br/>crates/stratum-store/src/mutation.rs:258"]
-    F["Fresh, run the operation's own checks<br/>crates/stratum-store/src/mutation.rs:249"]
+    S["mutation arrives inside the write transaction<br/>crates/stratum-store/src/mutation.rs:258"]
+    E{"event ID already in request?<br/>crates/stratum-store/src/mutation.rs:263"}
+    O{"operation ID present?<br/>crates/stratum-store/src/mutation.rs:266"}
+    P{"operation ID already in request?<br/>crates/stratum-store/src/mutation.rs:284"}
+    M{"same signer, same fingerprint,<br/>same action?<br/>crates/stratum-store/src/mutation.rs:293"}
+    R1["Replayed, stored response<br/>crates/stratum-store/src/mutation.rs:264"]
+    R2["record the retry's event ID against<br/>the same response, then Replayed<br/>crates/stratum-store/src/mutation.rs:297"]
+    C["Conflict, the caller answers 409<br/>crates/stratum-store/src/mutation.rs:294"]
+    F["Fresh, run the operation's own checks<br/>crates/stratum-store/src/mutation.rs:285"]
     S --> E
     E -- "yes" --> R1
     E -- "no" --> O
@@ -134,9 +134,9 @@ flowchart TB
     M -- "no" --> C
 ```
 
-**What it shows.** An event ID seen before always replays. An operation ID seen before replays only for a re-signed retry of the same request by the same signer to the same action; any other reuse is a conflict. A missing body digest on either side never counts as a match (`crates/stratum-store/src/mutation.rs:252`).
+**What it shows.** An event ID seen before always replays. An operation ID seen before replays only for a re-signed retry of the same request by the same signer to the same action; any other reuse is a conflict. A missing body digest on either side never counts as a match (`crates/stratum-store/src/mutation.rs:288`, `crates/stratum-store/src/mutation.rs:290`). The fingerprint compared is the body digest, except for a revoke, a cancel or a repair, whose target is in the path rather than the body: there it is a digest over a domain tag, the target and the body digest, so one operation ID reused against another invitation or member is a conflict (`crates/stratum-store/src/mutation.rs:252`, `crates/stratum-store/src/mutation.rs:130`, `crates/stratum-store/src/membership.rs:412`, `crates/stratum-store/src/membership.rs:771`, `crates/stratum-store/src/membership.rs:841`).
 
-**Why it is this way.** The round 2 contract change made an operation ID belong to one action, so reusing it for a different outcome is a 409 (`docs/expectations/step-1.md:121`). Refused requests are not stored (`docs/expectations/step-1.md:103`, `crates/stratum-store/src/lib.rs:55`): only a commit writes a `request` row.
+**Why it is this way.** The round 2 contract change made an operation ID belong to one action, so reusing it for a different outcome is a 409 (`docs/expectations/step-1.md:121`); Step 2 extends that to an operation ID reused against a different invitation or member (`docs/expectations/step-2.md:222`). Refused requests are not stored (`docs/expectations/step-1.md:103`, `crates/stratum-store/src/lib.rs:55`): only a commit writes a `request` row.
 
 **Invariant:** the replay check cannot be separated from the write it guards, because every mutating method takes the `Mutation` and runs the check in its own transaction (`crates/stratum-store/src/mutation.rs:12`, `crates/stratum-store/src/store.rs:938`).
 
@@ -278,7 +278,7 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     autonumber
-    participant AH as record_backup<br/>crates/stratum-controller/src/api/admin.rs:264
+    participant AH as record_backup<br/>crates/stratum-controller/src/api/admin.rs:309
     participant ST as Store record_operation<br/>crates/stratum-store/src/store.rs:926
     participant AU as audit append<br/>crates/stratum-store/src/audit.rs:425
     Note over AH: the external effect is done first,<br/>synced and published
@@ -298,7 +298,7 @@ sequenceDiagram
 
 **Debt:** the crash window between an external effect and its record is accepted by design: effect first means a retry repeats the effect, record first means a retry replays a success that never happened (`crates/stratum-store/src/store.rs:905`, `crates/stratum-store/src/store.rs:908`); artefacts left between the two must be reconciled at restart (`crates/stratum-store/src/store.rs:918`).
 
-**Debt:** restore expires challenges and appends its own `node.restored` record in two separate store transactions, both as `operator` (`crates/stratum-controller/src/restore.rs:767`, `crates/stratum-controller/src/restore.rs:776`).
+**Debt:** restore expires challenges and appends its own `node.restored` record in two separate store transactions, both as `operator` (`crates/stratum-controller/src/restore.rs:790`, `crates/stratum-controller/src/restore.rs:799`).
 
 ## NODE-01.9 What the file holds
 
@@ -346,7 +346,7 @@ sequenceDiagram
     autonumber
     participant CT as controller claim handler<br/>crates/stratum-controller/src/api/bootstrap.rs:150
     participant ST as Store claim<br/>crates/stratum-store/src/store.rs:613
-    participant MU as replay check<br/>crates/stratum-store/src/mutation.rs:222
+    participant MU as replay check<br/>crates/stratum-store/src/mutation.rs:258
     participant AU as audit append<br/>crates/stratum-store/src/audit.rs:425
     CT->>ST: verified mutation, claim body bytes, token
     ST->>ST: BEGIN IMMEDIATE (crates/stratum-store/src/store.rs:623)
@@ -375,19 +375,19 @@ sequenceDiagram
 
 ```mermaid
 flowchart TB
-    TX["BEGIN IMMEDIATE<br/>crates/stratum-store/src/membership.rs:520"]
-    RE{"event ID seen?<br/>crates/stratum-store/src/membership.rs:521"}
+    TX["BEGIN IMMEDIATE<br/>crates/stratum-store/src/membership.rs:523"]
+    RE{"event ID seen?<br/>crates/stratum-store/src/membership.rs:524"}
     RP["Replayed, the stored response,<br/>whatever has changed since"]
-    AM{"signer already a member,<br/>in any state?<br/>crates/stratum-store/src/membership.rs:525"}
+    AM{"signer already a member,<br/>in any state?<br/>crates/stratum-store/src/membership.rs:528"}
     AL["AlreadyMember, nothing consumed<br/>or stored"]
-    IC{"intake closed?<br/>crates/stratum-store/src/membership.rs:528"}
-    IV{"invitation exists, names the signer<br/>and is issued at the request time?<br/>crates/stratum-store/src/membership.rs:533"}
-    CP{"fewer slot holders than max_tenants?<br/>crates/stratum-store/src/membership.rs:543"}
+    IC{"intake closed?<br/>crates/stratum-store/src/membership.rs:531"}
+    IV{"invitation exists, names the signer<br/>and is issued at the request time?<br/>crates/stratum-store/src/membership.rs:536"}
+    CP{"fewer slot holders than max_tenants?<br/>crates/stratum-store/src/membership.rs:546"}
     RF["refusal, everything rolled back,<br/>the invitation stays issued"]
-    WR["invitation redeemed, member reserved<br/>with operation ID and pod URL<br/>crates/stratum-store/src/membership.rs:549"]
-    AU["member.reserved audit record<br/>crates/stratum-store/src/membership.rs:573"]
-    SR["response stored under the event ID<br/>crates/stratum-store/src/membership.rs:588"]
-    CM["COMMIT<br/>crates/stratum-store/src/membership.rs:589"]
+    WR["invitation redeemed, member reserved<br/>with operation ID and pod URL<br/>crates/stratum-store/src/membership.rs:552"]
+    AU["member.reserved audit record<br/>crates/stratum-store/src/membership.rs:576"]
+    SR["response stored under the event ID<br/>crates/stratum-store/src/membership.rs:591"]
+    CM["COMMIT<br/>crates/stratum-store/src/membership.rs:592"]
     TX --> RE
     RE -- "yes" --> RP
     RE -- "no" --> AM
@@ -401,13 +401,13 @@ flowchart TB
     CP -- "yes" --> WR --> AU --> SR --> CM
 ```
 
-**What it shows.** `redeem` receives a request the controller has already verified, with the admission claim checked, and decides everything else in one immediate transaction (`crates/stratum-store/src/membership.rs:486`). The replay check comes first, so a resent redemption gets its stored answer even after its invitation is used; a second, different redemption by an existing member returns that membership and consumes nothing. Slot holders are members in `reserved`, `provisioned` or `active` (`crates/stratum-store/src/membership.rs:976`).
+**What it shows.** `redeem` receives a request the controller has already verified, with the admission claim checked, and decides everything else in one immediate transaction (`crates/stratum-store/src/membership.rs:489`). The replay check comes first, so a resent redemption gets its stored answer even after its invitation is used; a second, different redemption by an existing member returns that membership and consumes nothing. Slot holders are members in `reserved`, `provisioned` or `active` (`crates/stratum-store/src/membership.rs:984`).
 
-**Why it is this way.** E2.2 lists the effects of one redemption and requires none after a failure (`docs/expectations/step-2.md:67`); E2.5 fixes the order, stored response before freshness, invitation and capacity (`docs/expectations/step-2.md:70`). The immediate transaction serialises racing redemptions, so the capacity count cannot be overtaken and the loser's invitation stays issued (E2.4, `docs/expectations/step-2.md:69`, `crates/stratum-store/src/membership.rs:505`).
+**Why it is this way.** E2.2 lists the effects of one redemption and requires none after a failure (`docs/expectations/step-2.md:67`); E2.5 fixes the order, stored response before freshness, invitation and capacity (`docs/expectations/step-2.md:70`). The immediate transaction serialises racing redemptions, so the capacity count cannot be overtaken and the loser's invitation stays issued (E2.4, `docs/expectations/step-2.md:69`, `crates/stratum-store/src/membership.rs:508`).
 
-**Drift (contract vs code):** E2.2 lists "records the provisioning operation" among the transaction's effects (`docs/expectations/step-2.md:67`); the store records it as the member row's `operation_id` and stores the response under the event ID only, outside the operation-ID column the administrator's operations use (`crates/stratum-store/src/membership.rs:581`, `crates/stratum-store/src/membership.rs:583`).
+**Drift (contract vs code):** E2.2 lists "records the provisioning operation" among the transaction's effects (`docs/expectations/step-2.md:67`); the store records it as the member row's `operation_id` and stores the response under the event ID only, outside the operation-ID column the administrator's operations use (`crates/stratum-store/src/membership.rs:584`, `crates/stratum-store/src/membership.rs:586`).
 
-**Invariant:** a capacity race yields one membership: the slot count and the insert run inside the same immediate transaction (`crates/stratum-store/src/store.rs:324`, `crates/stratum-store/src/membership.rs:542`).
+**Invariant:** a capacity race yields one membership: the slot count and the insert run inside the same immediate transaction (`crates/stratum-store/src/store.rs:324`, `crates/stratum-store/src/membership.rs:545`).
 
 ## NODE-01.12 The member transitions the store allows
 
@@ -421,25 +421,25 @@ stateDiagram-v2
     active --> active : confirm_member or repair_member
     note right of reserved
         holds a slot, refused by the gate
-        crates/stratum-store/src/membership.rs:511
+        crates/stratum-store/src/membership.rs:514
     end note
     note right of provisioned
         a repeat after a crash records nothing
-        crates/stratum-store/src/membership.rs:627
+        crates/stratum-store/src/membership.rs:630
     end note
     note right of active
         a second confirm is harmless, confirm from
         reserved or cancelled is refused
-        crates/stratum-store/src/membership.rs:711
+        crates/stratum-store/src/membership.rs:714
     end note
     note right of cancelled
         holds no slot, never left
-        crates/stratum-store/src/membership.rs:757
+        crates/stratum-store/src/membership.rs:762
     end note
 ```
 
-**What it shows.** The four member states and the only transitions between them (`crates/stratum-store/src/membership.rs:5`). `mark_provisioned` checks the provisioning operation ID, so a late result for one membership cannot land on another (`crates/stratum-store/src/membership.rs:622`), and leaves a member already `provisioned` or `active` alone with no audit record (`crates/stratum-store/src/membership.rs:628`). Cancel and repair are administrator operations with the Step 1 replay check (`crates/stratum-store/src/membership.rs:767`, `crates/stratum-store/src/membership.rs:835`). A provisioning failure is kept as the member's last error and is not audited (`crates/stratum-store/src/membership.rs:643`).
+**What it shows.** The four member states and the only transitions between them (`crates/stratum-store/src/membership.rs:5`). `mark_provisioned` checks the provisioning operation ID, so a late result for one membership cannot land on another (`crates/stratum-store/src/membership.rs:625`), and leaves a member already `provisioned` or `active` alone with no audit record (`crates/stratum-store/src/membership.rs:631`). Cancel and repair are administrator operations with the Step 1 replay check (`crates/stratum-store/src/membership.rs:773`, `crates/stratum-store/src/membership.rs:843`). A provisioning failure is kept as the member's last error and is not audited (`crates/stratum-store/src/membership.rs:646`).
 
 **Why it is this way.** The contract's membership states (`docs/expectations/step-2.md:96`) and E2.7: a controller killed after the pod server created the pod reaches `provisioned` once after restart, with one audit record (`docs/expectations/step-2.md:72`). Not auditing failures keeps a retrying reconciler from growing the log without bound.
 
-**Invariant:** no transition leaves `cancelled`: `mark_provisioned` and `repair_member` refuse a cancelled member (`crates/stratum-store/src/membership.rs:630`, `crates/stratum-store/src/membership.rs:844`).
+**Invariant:** no transition leaves `cancelled`: `mark_provisioned` and `repair_member` refuse a cancelled member (`crates/stratum-store/src/membership.rs:633`, `crates/stratum-store/src/membership.rs:852`).
