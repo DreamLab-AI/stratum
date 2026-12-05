@@ -6,15 +6,20 @@
 //! and restore support (E1.16). Step 2 adds the migration (E2.26) and
 //! invitations, redemption and member transitions (E2.1 to E2.7). Step 3a
 //! adds the schema 3 migration (E3a.23) and the membership lifecycle:
-//! suspension, removal, purge, re-admission and the quota flag.
+//! suspension, removal, purge, re-admission and the quota flag. Step 3b-1
+//! adds the schema 4 migration and application keys; Step 3b-2 adds the
+//! catalogue, installations and the grant record (`catalogue`), and jobs
+//! and leases (`jobs`).
 
 mod app_keys;
 mod apply;
 mod audit;
+mod catalogue;
 mod challenge;
 mod claim;
 mod common;
 mod identity;
+mod jobs;
 mod lifecycle;
 mod membership;
 mod migration;

@@ -764,7 +764,16 @@ fn the_new_error_codes_map_to_their_exit_codes_with_a_hint() {
 
 #[test]
 fn no_step_3a_error_code_is_unknown_to_the_client() {
-    for code in ErrorCode::ALL {
+    // Step 3b-2's codes reach the client with its `app` commands; until
+    // then the client reports them as an unknown server error (exit 21).
+    let mapped = [
+        ErrorCode::SUSPENDED,
+        ErrorCode::ARCHIVE_REQUIRED,
+        ErrorCode::POD_DATA_PRESENT,
+        ErrorCode::APP_FORBIDDEN,
+        ErrorCode::RATE_LIMITED,
+    ];
+    for code in mapped {
         assert_ne!(
             exit::for_server_code(code.as_str()),
             exit::UNKNOWN_SERVER_ERROR,

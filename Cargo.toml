@@ -19,6 +19,9 @@ stratum-node-core = { version = "=0.1.0-alpha.3", path = "crates/stratum-node-co
 stratum-node-config = { version = "=0.1.0-alpha.3", path = "crates/stratum-node-config" }
 stratum-store = { version = "=0.1.0-alpha.3", path = "crates/stratum-store" }
 stratum-signer = { version = "=0.1.0-alpha.3", path = "crates/stratum-signer" }
+stratum-gate = { version = "=0.1.0-alpha.3", path = "crates/stratum-gate" }
+stratum-work-wire = { version = "=0.1.0-alpha.3", path = "crates/stratum-work-wire" }
+stratum-node-sdk = { version = "=0.1.0-alpha.3", path = "crates/stratum-node-sdk" }
 
 # `age` 0.13 is the first release with post-quantum hybrid recipients
 # (`age::pq`); the X25519 and SSH APIs sit behind `legacy` and are left off.
@@ -26,9 +29,15 @@ age = { version = "0.13", default-features = false }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.23"
+# The Docker API client of `stratum-runner` alone (E3b.34). `pipe` is the
+# Unix-socket transport (hyperlocal; its named-pipe half is Windows-only);
+# the default `http` TCP transport and every TLS feature are left off.
+# `time` gives typed RFC 3339 times for `State.StartedAt`.
+bollard = { version = "0.22", default-features = false, features = ["pipe", "time"] }
 clap = { version = "4.6", features = ["derive"] }
 getrandom = "0.3"
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+# `time` adds `clock_gettime(Monotonic)` for the lease `not_after` reading.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "time"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 tempfile = "3"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
@@ -44,6 +53,8 @@ similar = "3"
 subtle = "2"
 tar = { version = "0.4", default-features = false }
 thiserror = "2"
+# RFC 3339 times written by the fake container engine (test support only).
+time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing"] }
 toml = "1"
 toml_edit = "0.25"
 ureq = { version = "3.5", default-features = false }

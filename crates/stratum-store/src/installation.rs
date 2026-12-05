@@ -1,0 +1,1444 @@
+//! Installations and the node's grant record (Step 3b-2).
+//!
+//! | From | To | By | Audit |
+//! |---|---|---|---|
+//! | — | `pending_consent` (no key) | [`Store::create_installation`] | `installation.created` |
+//! | `pending_consent` (no key) | `pending_consent` with key, grant `offered` | [`Store::attach_installation_key`] | `key.created` |
+//! | `pending_consent` | `active`, grant `consented` | [`Store::consent_installation`] | `consent.recorded`, `key.enabled` |
+//! | `pending_consent`, `active` | `withdrawn`, grant `withdrawn` | [`Store::withdraw_installation`] | `installation.withdrawn`, `key.disabled`, `lease.revoked`, `job.cancelled` |
+//! | grant `withdrawn` | grant `cleanup_reported` | [`Store::report_cleanup`] | `grant.cleanup_reported` |
+//! | `active` (key with `restore`) | `active` | [`Store::resume_installation_after_restore`] | `installation.resumed`, `key.enabled` when the reason set empties |
+//! | `pending_consent`, `active` | `removed` | [`Store::remove_member`] | `installation.removed` |
+//!
+//! `withdrawn` and `removed` are terminal; a `withdrawn` installation stays
+//! `withdrawn` when its member is removed. Intent comes first (D06): the
+//! installation row is committed with no key, the controller has the
+//! signer create the key, and [`Store::attach_installation_key`] records
+//! the public key, the `app_key` row and the offered grant rows (whose
+//! Turtle names the key's `did:nostr`) in one transaction. A restart
+//! finishes the rows [`Store::installations_without_key`] lists.
+//!
+//! The grant rows are what the member's client said, signed, at a point in
+//! time; the node never reads an ACL. They are kept in the manifest's
+//! container order (insertion order), which is the order the combined
+//! offered hash is computed over (plan Q11).
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use stratum_node_core::{DidNostr, MemberState, UnixTime};
+
+use crate::app_key::{self, fetch_app_key, AppKey, KeyDisableReason, NewAppKey};
+use crate::application::{fetch_application, is_record_id, ApplicationState};
+use crate::audit::{self, action, Actor, AuditDetail};
+use crate::db::{
+    bytes32_from_sql, did_from_sql, from_sql_int, time_from_sql, time_to_sql, to_sql_int,
+    DatabaseError,
+};
+use crate::error::InstallationError;
+use crate::job::{job_counts, operation_text, JobCounts, JobRef};
+use crate::lease::{revoke_and_cancel, LeaseRef, Scope};
+use crate::membership::{member, Member};
+use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
+use crate::schema::DB_SCHEMA_VERSION;
+use crate::store::{mutation_detail, Store};
+
+/// The most containers one grant names (contract "The manifest").
+pub const MAX_GRANT_CONTAINERS: usize = 8;
+
+/// The shortest non-zero schedule interval, in seconds.
+pub const MIN_SCHEDULE_SECS: u64 = 300;
+
+/// The longest schedule interval, in seconds.
+pub const MAX_SCHEDULE_SECS: u64 = 604_800;
+
+/// The state of an installation, as the schema's `CHECK` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum InstallationState {
+    /// Created; the member has not consented yet.
+    PendingConsent,
+    /// Consented; jobs may run.
+    Active,
+    /// Withdrawn by the member; terminal.
+    Withdrawn,
+    /// Removed with the member; terminal.
+    Removed,
+}
+
+impl InstallationState {
+    /// Returns the stored and wire name of this state.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingConsent => "pending_consent",
+            Self::Active => "active",
+            Self::Withdrawn => "withdrawn",
+            Self::Removed => "removed",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Result<Self, DatabaseError> {
+        match text {
+            "pending_consent" => Ok(Self::PendingConsent),
+            "active" => Ok(Self::Active),
+            "withdrawn" => Ok(Self::Withdrawn),
+            "removed" => Ok(Self::Removed),
+            _ => Err(DatabaseError::corrupt("installation state")),
+        }
+    }
+}
+
+impl fmt::Display for InstallationState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The workspace mode of an installation, as the schema's `CHECK` names
+/// it. 3b-2 refuses any mode but `none` before it reaches the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WorkspaceMode {
+    /// No workspace.
+    None,
+    /// The workspace mounted read-only.
+    Read,
+    /// The workspace mounted read-write.
+    Write,
+}
+
+impl WorkspaceMode {
+    /// Returns the stored and wire name of this mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, DatabaseError> {
+        match text {
+            "none" => Ok(Self::None),
+            "read" => Ok(Self::Read),
+            "write" => Ok(Self::Write),
+            _ => Err(DatabaseError::corrupt("workspace mode")),
+        }
+    }
+}
+
+impl fmt::Display for WorkspaceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The state of one granted container in the node's grant record, as the
+/// schema's `CHECK` names it. Ordered by progress: `offered` <
+/// `consented` < `withdrawn` < `cleanup_reported`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum GrantState {
+    /// The node offered the authorisation.
+    Offered,
+    /// The member's consent says it is written and read back.
+    Consented,
+    /// The installation was withdrawn; the member's cleanup is pending.
+    Withdrawn,
+    /// The member's client reported the authorisation removed.
+    CleanupReported,
+}
+
+impl GrantState {
+    /// Returns the stored and wire name of this state.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Offered => "offered",
+            Self::Consented => "consented",
+            Self::Withdrawn => "withdrawn",
+            Self::CleanupReported => "cleanup_reported",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, DatabaseError> {
+        match text {
+            "offered" => Ok(Self::Offered),
+            "consented" => Ok(Self::Consented),
+            "withdrawn" => Ok(Self::Withdrawn),
+            "cleanup_reported" => Ok(Self::CleanupReported),
+            _ => Err(DatabaseError::corrupt("grant state")),
+        }
+    }
+}
+
+impl fmt::Display for GrantState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What [`Store::create_installation`] records. The owner and generation
+/// are the signer's current membership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInstallation {
+    /// The installation's identifier: 32 lower-case hexadecimal characters
+    /// from the operating system's generator.
+    pub id: String,
+    /// The application.
+    pub application: String,
+    /// 0 (manual only) or 300 to 604800 seconds.
+    pub schedule_secs: u64,
+    /// The workspace mode.
+    pub workspace_mode: WorkspaceMode,
+}
+
+/// One container's offered authorisation, as `stratum-node-core` renders
+/// it for the installation's key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferedContainer {
+    /// The manifest's container path.
+    pub path: String,
+    /// The authorisation, as Turtle.
+    pub turtle: String,
+    /// The SHA-256 of `turtle`.
+    pub sha256: [u8; 32],
+}
+
+/// The key [`Store::attach_installation_key`] records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationKey {
+    /// The public key the signer returned.
+    pub pk: DidNostr,
+    /// The canonical origin the key may sign for.
+    pub origin: String,
+}
+
+/// One stored installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installation {
+    id: String,
+    application_id: String,
+    owner: DidNostr,
+    generation: u64,
+    schedule_secs: u64,
+    workspace_mode: WorkspaceMode,
+    state: InstallationState,
+    app_pk: Option<DidNostr>,
+    created_at: UnixTime,
+    activated_at: Option<UnixTime>,
+    withdrawn_at: Option<UnixTime>,
+    removed_at: Option<UnixTime>,
+}
+
+impl Installation {
+    /// Returns the installation's identifier.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the application.
+    pub fn application_id(&self) -> &str {
+        &self.application_id
+    }
+
+    /// Returns the owner.
+    pub fn owner(&self) -> DidNostr {
+        self.owner
+    }
+
+    /// Returns the owner's generation the installation was made in.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the schedule interval in seconds (0: manual only).
+    pub fn schedule_secs(&self) -> u64 {
+        self.schedule_secs
+    }
+
+    /// Returns the workspace mode.
+    pub fn workspace_mode(&self) -> WorkspaceMode {
+        self.workspace_mode
+    }
+
+    /// Returns the installation's state.
+    pub fn state(&self) -> InstallationState {
+        self.state
+    }
+
+    /// Returns the application key, once attached.
+    pub fn app_pk(&self) -> Option<DidNostr> {
+        self.app_pk
+    }
+
+    /// Returns when the installation was created.
+    pub fn created_at(&self) -> UnixTime {
+        self.created_at
+    }
+
+    /// Returns when consent made it `active`: the schedule's activation
+    /// time.
+    pub fn activated_at(&self) -> Option<UnixTime> {
+        self.activated_at
+    }
+
+    /// Returns when it was withdrawn, if it was.
+    pub fn withdrawn_at(&self) -> Option<UnixTime> {
+        self.withdrawn_at
+    }
+
+    /// Returns when it was removed, if it was.
+    pub fn removed_at(&self) -> Option<UnixTime> {
+        self.removed_at
+    }
+}
+
+/// One granted container's record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRecord {
+    /// The container path.
+    pub container_path: String,
+    /// The offered authorisation, as Turtle.
+    pub offered_turtle: String,
+    /// The SHA-256 of `offered_turtle`.
+    pub offered_sha256: [u8; 32],
+    /// The record's state.
+    pub state: GrantState,
+    /// When consent covered it.
+    pub consented_at: Option<UnixTime>,
+    /// When withdrawal put its cleanup pending.
+    pub withdrawn_at: Option<UnixTime>,
+    /// When the member's client reported it cleaned.
+    pub cleanup_reported_at: Option<UnixTime>,
+}
+
+/// What [`Store::attach_installation_key`] recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyAttached {
+    /// The installation, with its key.
+    pub installation: Installation,
+    /// The new key, disabled at revision 1.
+    pub key: AppKey,
+    /// The offered grant rows, in manifest order.
+    pub grants: Vec<GrantRecord>,
+}
+
+/// The member's signed consent, as [`Store::consent_installation`] takes
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consent {
+    /// The `grant_sha256` the body names.
+    pub grant_sha256: [u8; 32],
+    /// The consent request body, verbatim.
+    pub request: Vec<u8>,
+    /// The NIP-98 `Authorization` event, verbatim.
+    pub event: Vec<u8>,
+}
+
+/// A consent as stored: the request body and its signature event,
+/// verbatim ([`Store::consent_record`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentRecord {
+    /// The consent request body.
+    pub request: Vec<u8>,
+    /// The NIP-98 `Authorization` event.
+    pub event: Vec<u8>,
+}
+
+/// What [`Store::consent_installation`] changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consented {
+    /// The installation, now `active`.
+    pub installation: Installation,
+    /// The key: enabled at its next revision when its reason set was
+    /// empty. The controller has the signer enable it and confirms before
+    /// answering.
+    pub key: AppKey,
+}
+
+/// What [`Store::withdraw_installation`] changed, in its one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Withdrawn {
+    /// The installation, now `withdrawn`.
+    pub installation: Installation,
+    /// The key with the `withdrawal` reason, if one is attached and was not
+    /// destroyed.
+    pub key: Option<AppKey>,
+    /// The containers whose cleanup is pending, in manifest order.
+    pub cleanup_pending: Vec<String>,
+    /// The leases revoked.
+    pub revoked: Vec<LeaseRef>,
+    /// The jobs cancelled.
+    pub cancelled: Vec<JobRef>,
+}
+
+/// The member's cleanup report, as [`Store::report_cleanup`] takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupReport {
+    /// The containers now cleaned.
+    pub containers: Vec<String>,
+    /// The signed report (the NIP-98 event), verbatim.
+    pub event: Vec<u8>,
+}
+
+/// What [`Store::report_cleanup`] changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupRecorded {
+    /// The containers that moved to `cleanup_reported` now.
+    pub reported: Vec<String>,
+    /// The containers still pending, in manifest order; empty when every
+    /// grant is reported.
+    pub cleanup_pending: Vec<String>,
+}
+
+/// What [`Store::resume_installation_after_restore`] changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resumed {
+    /// The installation.
+    pub installation: Installation,
+    /// The key without the `restore` reason; enabled at its next revision
+    /// when no other reason remains.
+    pub key: AppKey,
+}
+
+/// One installation with what the administrator's list and
+/// `verify-restore` print: its application, key (and so its reasons), its
+/// grant rows and its job counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationSummary {
+    /// The installation.
+    pub installation: Installation,
+    /// The application's name.
+    pub application_name: String,
+    /// The application's version.
+    pub application_version: String,
+    /// The key, once attached.
+    pub key: Option<AppKey>,
+    /// The grant rows, in manifest order.
+    pub grants: Vec<GrantRecord>,
+    /// Job counts by state.
+    pub jobs: JobCounts,
+}
+
+impl InstallationSummary {
+    /// The installation's grant state: the least advanced state among its
+    /// containers, or `None` before the grant is offered.
+    pub fn grant_state(&self) -> Option<GrantState> {
+        self.grants.iter().map(|grant| grant.state).min()
+    }
+
+    /// The containers whose cleanup is pending.
+    pub fn cleanup_pending(&self) -> Vec<String> {
+        pending_paths(&self.grants)
+    }
+}
+
+/// Which installation operation [`Store::installation_operation_response`]
+/// looks up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InstallationTarget<'a> {
+    /// A create, bound to the signer's membership.
+    Create,
+    /// A transition of this installation (consent, withdraw, cleanup,
+    /// resume, run).
+    Installation(&'a str),
+}
+
+const INSTALLATION_SELECT: &str = "
+SELECT id, application_id, owner, generation, schedule_secs, workspace_mode, state, app_pk,
+       created_at, activated_at, withdrawn_at, removed_at
+FROM installation
+";
+
+fn read_installation(row: &Row<'_>) -> Result<Installation, DatabaseError> {
+    let mode: String = row.get(5)?;
+    let state: String = row.get(6)?;
+    let pk: Option<String> = row.get(7)?;
+    Ok(Installation {
+        id: row.get(0)?,
+        application_id: row.get(1)?,
+        owner: did_from_sql(&row.get::<_, String>(2)?)?,
+        generation: from_sql_int(row.get(3)?, "generation")?,
+        schedule_secs: from_sql_int(row.get(4)?, "schedule_secs")?,
+        workspace_mode: WorkspaceMode::parse(&mode)?,
+        state: InstallationState::parse(&state)?,
+        app_pk: pk.as_deref().map(did_from_sql).transpose()?,
+        created_at: time_from_sql(row.get(8)?)?,
+        activated_at: row
+            .get::<_, Option<i64>>(9)?
+            .map(time_from_sql)
+            .transpose()?,
+        withdrawn_at: row
+            .get::<_, Option<i64>>(10)?
+            .map(time_from_sql)
+            .transpose()?,
+        removed_at: row
+            .get::<_, Option<i64>>(11)?
+            .map(time_from_sql)
+            .transpose()?,
+    })
+}
+
+pub(crate) fn fetch_installation(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<Installation>, DatabaseError> {
+    let sql = format!("{INSTALLATION_SELECT} WHERE id = ?1");
+    conn.query_row(&sql, [id], |row| Ok(read_installation(row)))
+        .optional()?
+        .transpose()
+}
+
+fn query_installations(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Installation>, DatabaseError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params, |row| Ok(read_installation(row)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter().collect()
+}
+
+fn grant_records(conn: &Connection, id: &str) -> Result<Vec<GrantRecord>, DatabaseError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT container_path, offered_turtle, offered_sha256, state, consented_at, \
+         withdrawn_at, cleanup_reported_at FROM grant_record WHERE installation_id = ?1 \
+         ORDER BY rowid",
+    )?;
+    let rows = stmt
+        .query_map([id], |row| {
+            Ok((|| {
+                let sha: Vec<u8> = row.get(2)?;
+                let state: String = row.get(3)?;
+                let opt_time = |index: usize| -> Result<Option<UnixTime>, DatabaseError> {
+                    row.get::<_, Option<i64>>(index)?
+                        .map(time_from_sql)
+                        .transpose()
+                };
+                Ok(GrantRecord {
+                    container_path: row.get(0)?,
+                    offered_turtle: row.get(1)?,
+                    offered_sha256: bytes32_from_sql(&sha, "offered_sha256")?,
+                    state: GrantState::parse(&state)?,
+                    consented_at: opt_time(4)?,
+                    withdrawn_at: opt_time(5)?,
+                    cleanup_reported_at: opt_time(6)?,
+                })
+            })())
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter().collect()
+}
+
+fn pending_paths(grants: &[GrantRecord]) -> Vec<String> {
+    grants
+        .iter()
+        .filter(|grant| grant.state == GrantState::Withdrawn)
+        .map(|grant| grant.container_path.clone())
+        .collect()
+}
+
+fn installation_detail(base: &AuditDetail, installation: &Installation) -> AuditDetail {
+    let mut detail = base.clone();
+    detail.insert("target".to_owned(), installation.id.clone());
+    detail.insert(
+        "application".to_owned(),
+        installation.application_id.clone(),
+    );
+    detail.insert("owner".to_owned(), installation.owner.to_string());
+    detail.insert("generation".to_owned(), installation.generation.to_string());
+    detail
+}
+
+fn bound_installation(mutation: &Mutation, id: &str) -> Mutation {
+    mutation.bound_to(format!("installation:{id}"))
+}
+
+/// Checks that the signer owns `installation` and is `active` in its
+/// generation.
+fn require_owner(
+    tx: &Connection,
+    mutation: &Mutation,
+    installation: &Installation,
+) -> Result<Member, InstallationError> {
+    if installation.owner != mutation.actor() {
+        return Err(InstallationError::NotOwner);
+    }
+    let owner = member(tx, installation.owner)?.ok_or(InstallationError::MemberNotActive)?;
+    if owner.state() != MemberState::Active || owner.generation() != installation.generation {
+        return Err(InstallationError::MemberNotActive);
+    }
+    Ok(owner)
+}
+
+/// Marks every `pending_consent` or `active` installation of `(owner,
+/// generation)` `removed`, appending `installation.removed` for each,
+/// inside the caller's `remove_member` transaction. `withdrawn`
+/// installations are terminal and stay. Grant rows are left as they are:
+/// nothing is inferred about an ACL from removal.
+pub(crate) fn remove_member_installations(
+    tx: &Connection,
+    owner: DidNostr,
+    generation: u64,
+    actor: Actor,
+    base: &AuditDetail,
+    now: UnixTime,
+) -> Result<Vec<Installation>, DatabaseError> {
+    let sql = format!(
+        "{INSTALLATION_SELECT} WHERE owner = ?1 AND generation = ?2 \
+         AND state IN ('pending_consent', 'active') ORDER BY id"
+    );
+    let found = query_installations(
+        tx,
+        &sql,
+        params![owner.to_string(), to_sql_int(generation)?],
+    )?;
+    let mut removed = Vec::with_capacity(found.len());
+    for installation in found {
+        let changed = tx.execute(
+            "UPDATE installation SET state = 'removed', removed_at = ?2 \
+             WHERE id = ?1 AND state IN ('pending_consent', 'active')",
+            params![installation.id, time_to_sql(now)?],
+        )?;
+        if changed == 1 {
+            let updated = fetch_installation(tx, &installation.id)?
+                .ok_or(DatabaseError::corrupt("installation"))?;
+            let mut detail = installation_detail(base, &updated);
+            detail.insert("from".to_owned(), installation.state.as_str().to_owned());
+            if let Some(pk) = updated.app_pk {
+                detail.insert("key".to_owned(), pk.to_string());
+            }
+            audit::append(tx, now, actor, action::INSTALLATION_REMOVED, &detail)?;
+            removed.push(updated);
+        }
+    }
+    Ok(removed)
+}
+
+impl Store {
+    /// Creates an installation: `— → pending_consent`, with no key yet
+    /// (the member, `active`, signed; intent first).
+    ///
+    /// In one immediate transaction: the replay check (the operation ID
+    /// bound to `installation.created` and the signer's membership and
+    /// generation, so a resend carrying a freshly drawn identifier still
+    /// replays), then the signer must be an `active` member; the
+    /// identifier well formed and unused; the schedule 0 or 300 to 604800;
+    /// the application `approved`. The row is inserted in the signer's
+    /// generation, `installation.created` (target, application, owner,
+    /// generation, schedule, workspace mode) is appended and `respond`'s
+    /// response stored.
+    ///
+    /// The route's full answer names the key and the grant, which exist
+    /// only after [`attach_installation_key`](Self::attach_installation_key);
+    /// so `respond` should store what lets a replay rebuild the answer
+    /// from the rows (at least the installation identifier). The workspace
+    /// mode is stored as given: 3b-2's controller refuses any mode but
+    /// `none` with `workspace_unavailable` before calling.
+    ///
+    /// # Errors
+    ///
+    /// [`InstallationError::MemberNotActive`],
+    /// [`InstallationError::InvalidId`], [`InstallationError::AlreadyExists`],
+    /// [`InstallationError::InvalidSchedule`],
+    /// [`InstallationError::UnknownApplication`],
+    /// [`InstallationError::ApplicationUnavailable`],
+    /// [`InstallationError::OperationConflict`] and
+    /// [`InstallationError::Database`].
+    pub fn create_installation<F>(
+        &mut self,
+        mutation: &Mutation,
+        new: &NewInstallation,
+        respond: F,
+    ) -> Result<Outcome<Installation>, InstallationError>
+    where
+        F: FnOnce(&Installation) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let owner = member(&tx, mutation.actor())?;
+        let bound =
+            mutation.bound_to_member(mutation.actor(), owner.as_ref().map(Member::generation));
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::INSTALLATION_CREATED)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let owner = owner.ok_or(InstallationError::MemberNotActive)?;
+        if owner.state() != MemberState::Active {
+            return Err(InstallationError::MemberNotActive);
+        }
+        if !is_record_id(&new.id) {
+            return Err(InstallationError::InvalidId);
+        }
+        if fetch_installation(&tx, &new.id)?.is_some() {
+            return Err(InstallationError::AlreadyExists);
+        }
+        if new.schedule_secs != 0
+            && !(MIN_SCHEDULE_SECS..=MAX_SCHEDULE_SECS).contains(&new.schedule_secs)
+        {
+            return Err(InstallationError::InvalidSchedule);
+        }
+        let application = fetch_application(&tx, &new.application)?
+            .ok_or(InstallationError::UnknownApplication)?;
+        if application.state() != ApplicationState::Approved {
+            return Err(InstallationError::ApplicationUnavailable {
+                state: application.state(),
+            });
+        }
+        tx.execute(
+            "INSERT INTO installation (id, application_id, owner, generation, schedule_secs, \
+             workspace_mode, state, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending_consent', ?7)",
+            params![
+                new.id,
+                new.application,
+                owner.did().to_string(),
+                to_sql_int(owner.generation())?,
+                to_sql_int(new.schedule_secs)?,
+                new.workspace_mode.as_str(),
+                time_to_sql(bound.now())?
+            ],
+        )?;
+        let created =
+            fetch_installation(&tx, &new.id)?.ok_or(DatabaseError::corrupt("installation"))?;
+        let mut detail = installation_detail(&mutation_detail(&bound), &created);
+        detail.insert("schedule_secs".to_owned(), new.schedule_secs.to_string());
+        detail.insert(
+            "workspace".to_owned(),
+            new.workspace_mode.as_str().to_owned(),
+        );
+        detail.insert("version".to_owned(), application.version().to_owned());
+        detail.insert("outcome".to_owned(), "pending_consent".to_owned());
+        audit::append(
+            &tx,
+            bound.now(),
+            Actor::Principal(owner.did()),
+            action::INSTALLATION_CREATED,
+            &detail,
+        )?;
+        let response = respond(&created);
+        mutation::record(&tx, &bound, action::INSTALLATION_CREATED, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh {
+            value: created,
+            response,
+        })
+    }
+
+    /// Records the key the signer created for an installation, and the
+    /// grant the node offers it, in one immediate transaction (controller,
+    /// under the writer lock): sets `installation.app_pk`, inserts the
+    /// `app_key` row disabled at revision 1 (`key.created`, actor `system`,
+    /// with the offered container paths), and inserts one `offered` grant
+    /// row per container in the order given (the manifest's).
+    ///
+    /// Guards: the installation is `pending_consent` with no key; neither
+    /// the public key nor the installation has an `app_key` row; the owner
+    /// exists in the installation's generation; the grant names one to
+    /// eight distinct containers. If the owner is suspended in that
+    /// generation the new key also gets the `suspension` reason, as
+    /// suspension gave every key the owner had.
+    ///
+    /// # Errors
+    ///
+    /// [`InstallationError::UnknownInstallation`],
+    /// [`InstallationError::InvalidTransition`] (not `pending_consent`),
+    /// [`InstallationError::KeyAlreadyAttached`],
+    /// [`InstallationError::KeyExists`], [`InstallationError::MemberNotActive`]
+    /// (owner gone or in another generation),
+    /// [`InstallationError::InvalidGrant`] and
+    /// [`InstallationError::Database`].
+    pub fn attach_installation_key(
+        &mut self,
+        id: &str,
+        key: &InstallationKey,
+        offered: &[OfferedContainer],
+        now: UnixTime,
+    ) -> Result<KeyAttached, InstallationError> {
+        let tx = self.write()?;
+        let found = fetch_installation(&tx, id)?.ok_or(InstallationError::UnknownInstallation)?;
+        if found.state != InstallationState::PendingConsent {
+            return Err(InstallationError::InvalidTransition { from: found.state });
+        }
+        if found.app_pk.is_some() {
+            return Err(InstallationError::KeyAlreadyAttached);
+        }
+        let key_taken: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM app_key WHERE pk = ?1) \
+             OR EXISTS (SELECT 1 FROM installation WHERE app_pk = ?1)",
+            [key.pk.to_string()],
+            |row| row.get(0),
+        )?;
+        if key_taken {
+            return Err(InstallationError::KeyExists);
+        }
+        let installation_keyed: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM app_key WHERE installation_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if installation_keyed {
+            return Err(InstallationError::KeyAlreadyAttached);
+        }
+        let owner = member(&tx, found.owner)?.ok_or(InstallationError::MemberNotActive)?;
+        if owner.generation() != found.generation {
+            return Err(InstallationError::MemberNotActive);
+        }
+        let paths: BTreeSet<&str> = offered.iter().map(|grant| grant.path.as_str()).collect();
+        if offered.is_empty()
+            || offered.len() > MAX_GRANT_CONTAINERS
+            || paths.len() != offered.len()
+        {
+            return Err(InstallationError::InvalidGrant);
+        }
+        let changed = tx.execute(
+            "UPDATE installation SET app_pk = ?2 \
+             WHERE id = ?1 AND state = 'pending_consent' AND app_pk IS NULL",
+            params![id, key.pk.to_string()],
+        )?;
+        if changed != 1 {
+            return Err(InstallationError::KeyAlreadyAttached);
+        }
+        for grant in offered {
+            tx.execute(
+                "INSERT INTO grant_record (installation_id, container_path, offered_turtle, \
+                 offered_sha256, state) VALUES (?1, ?2, ?3, ?4, 'offered')",
+                params![id, grant.path, grant.turtle, &grant.sha256[..]],
+            )?;
+        }
+        let new_key = NewAppKey {
+            pk: key.pk,
+            installation_id: id.to_owned(),
+            owner: found.owner,
+            generation: found.generation,
+            origin: key.origin.clone(),
+        };
+        let mut extra = AuditDetail::new();
+        extra.insert(
+            "grant_offered".to_owned(),
+            offered
+                .iter()
+                .map(|grant| grant.path.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        let mut created = app_key::insert_key_in(&tx, Actor::System, &new_key, &extra, None, now)?;
+        if owner.state() == MemberState::Suspended {
+            if let Some(disabled) = app_key::add_reason_in(
+                &tx,
+                Actor::System,
+                key.pk,
+                KeyDisableReason::Suspension,
+                None,
+                now,
+            )? {
+                created = disabled;
+            }
+        }
+        let installation =
+            fetch_installation(&tx, id)?.ok_or(DatabaseError::corrupt("installation"))?;
+        let grants = grant_records(&tx, id)?;
+        tx.commit()?;
+        Ok(KeyAttached {
+            installation,
+            key: created,
+            grants,
+        })
+    }
+
+    /// Records a member's consent: `pending_consent → active`, every grant
+    /// row `offered → consented`, and the key enabled at its next revision
+    /// when its reason set is empty, in one immediate transaction.
+    ///
+    /// The replay check binds the operation ID to `consent.recorded` and
+    /// the installation. Then: the signer is the owner and `active` in the
+    /// installation's generation; the installation is `pending_consent`
+    /// with its key and grant rows; and `combine` applied to the grant rows
+    /// (in manifest order) equals `consent.grant_sha256`. `combine` is the
+    /// one definition of the combined offered hash in `stratum-node-core`
+    /// (plan Q11), passed in so the store keeps no second copy. The request
+    /// and its event are stored verbatim; `consent.recorded` (with the
+    /// grant hash) and `key.enabled` are appended, and `respond`'s response
+    /// stored.
+    ///
+    /// # Errors
+    ///
+    /// [`InstallationError::UnknownInstallation`],
+    /// [`InstallationError::NotOwner`], [`InstallationError::MemberNotActive`],
+    /// [`InstallationError::InvalidTransition`],
+    /// [`InstallationError::KeyMissing`], [`InstallationError::GrantMismatch`],
+    /// [`InstallationError::OperationConflict`] and
+    /// [`InstallationError::Database`].
+    pub fn consent_installation<C, F>(
+        &mut self,
+        mutation: &Mutation,
+        id: &str,
+        consent: &Consent,
+        combine: C,
+        respond: F,
+    ) -> Result<Outcome<Consented>, InstallationError>
+    where
+        C: FnOnce(&[GrantRecord]) -> [u8; 32],
+        F: FnOnce(&Consented) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let bound = bound_installation(mutation, id);
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::CONSENT_RECORDED)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let found = fetch_installation(&tx, id)?.ok_or(InstallationError::UnknownInstallation)?;
+        let owner = require_owner(&tx, &bound, &found)?;
+        if found.state != InstallationState::PendingConsent {
+            return Err(InstallationError::InvalidTransition { from: found.state });
+        }
+        let pk = found.app_pk.ok_or(InstallationError::KeyMissing)?;
+        let grants = grant_records(&tx, id)?;
+        if grants.is_empty() {
+            return Err(InstallationError::KeyMissing);
+        }
+        let expected = combine(&grants);
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(
+            &expected[..],
+            &consent.grant_sha256[..],
+        )) {
+            return Err(InstallationError::GrantMismatch);
+        }
+        let at = time_to_sql(bound.now())?;
+        let changed = tx.execute(
+            "UPDATE installation SET state = 'active', activated_at = ?2, consent_request = ?3, \
+             consent_event = ?4 WHERE id = ?1 AND state = 'pending_consent'",
+            params![id, at, consent.request, consent.event],
+        )?;
+        if changed != 1 {
+            return Err(InstallationError::InvalidTransition { from: found.state });
+        }
+        tx.execute(
+            "UPDATE grant_record SET state = 'consented', consented_at = ?2 \
+             WHERE installation_id = ?1 AND state = 'offered'",
+            params![id, at],
+        )?;
+        let actor = Actor::Principal(owner.did());
+        let installation =
+            fetch_installation(&tx, id)?.ok_or(DatabaseError::corrupt("installation"))?;
+        let mut detail = installation_detail(&mutation_detail(&bound), &installation);
+        detail.insert("grant_sha256".to_owned(), hex_lower(&consent.grant_sha256));
+        detail.insert("key".to_owned(), pk.to_string());
+        detail.insert("outcome".to_owned(), "active".to_owned());
+        audit::append(&tx, bound.now(), actor, action::CONSENT_RECORDED, &detail)?;
+        let key = app_key::enable_if_clear_in(
+            &tx,
+            actor,
+            pk,
+            operation_text(&bound).as_deref(),
+            bound.now(),
+        )?;
+        let value = Consented { installation, key };
+        let response = respond(&value);
+        mutation::record(&tx, &bound, action::CONSENT_RECORDED, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh { value, response })
+    }
+
+    /// Withdraws an installation: `pending_consent` or `active` →
+    /// `withdrawn` (the member, signed), with everything "Withdrawal, step
+    /// by step" step 1 lists, in one immediate transaction.
+    ///
+    /// The replay check binds the operation ID to `installation.withdrawn`
+    /// and the installation. Then: the signer is the owner and `active` in
+    /// the installation's generation; the installation is
+    /// `pending_consent` or `active`. Effects: the installation becomes
+    /// `withdrawn`; its key (if attached and not destroyed) gains the
+    /// `withdrawal` reason (`key.disabled`); every current lease is revoked
+    /// and every `pending` or `running` job cancelled; every `offered` or
+    /// `consented` grant row becomes `withdrawn` (the cleanup list);
+    /// `installation.withdrawn` (with the cleanup list) is appended and
+    /// `respond`'s response stored. The caller then publishes a directory
+    /// revision.
+    ///
+    /// # Errors
+    ///
+    /// [`InstallationError::UnknownInstallation`],
+    /// [`InstallationError::NotOwner`], [`InstallationError::MemberNotActive`],
+    /// [`InstallationError::InvalidTransition`],
+    /// [`InstallationError::OperationConflict`] and
+    /// [`InstallationError::Database`].
+    pub fn withdraw_installation<F>(
+        &mut self,
+        mutation: &Mutation,
+        id: &str,
+        respond: F,
+    ) -> Result<Outcome<Withdrawn>, InstallationError>
+    where
+        F: FnOnce(&Withdrawn) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let bound = bound_installation(mutation, id);
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::INSTALLATION_WITHDRAWN)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let found = fetch_installation(&tx, id)?.ok_or(InstallationError::UnknownInstallation)?;
+        let owner = require_owner(&tx, &bound, &found)?;
+        if !matches!(
+            found.state,
+            InstallationState::PendingConsent | InstallationState::Active
+        ) {
+            return Err(InstallationError::InvalidTransition { from: found.state });
+        }
+        let at = time_to_sql(bound.now())?;
+        let changed = tx.execute(
+            "UPDATE installation SET state = 'withdrawn', withdrawn_at = ?2 \
+             WHERE id = ?1 AND state IN ('pending_consent', 'active')",
+            params![id, at],
+        )?;
+        if changed != 1 {
+            return Err(InstallationError::InvalidTransition { from: found.state });
+        }
+        let actor = Actor::Principal(owner.did());
+        let operation_id = operation_text(&bound);
+        let key = match found.app_pk {
+            Some(pk) => match app_key::add_reason_in(
+                &tx,
+                actor,
+                pk,
+                KeyDisableReason::Withdrawal,
+                operation_id.as_deref(),
+                bound.now(),
+            )? {
+                Some(key) => Some(key),
+                None => fetch_app_key(&tx, pk)?.filter(|key| !key.is_destroyed()),
+            },
+            None => None,
+        };
+        let mut base = mutation_detail(&bound);
+        base.insert("cause".to_owned(), "withdrawal".to_owned());
+        let (revoked, cancelled) =
+            revoke_and_cancel(&tx, Scope::Installation(id), actor, &base, bound.now())?;
+        tx.execute(
+            "UPDATE grant_record SET state = 'withdrawn', withdrawn_at = ?2 \
+             WHERE installation_id = ?1 AND state IN ('offered', 'consented')",
+            params![id, at],
+        )?;
+        let cleanup_pending = pending_paths(&grant_records(&tx, id)?);
+        let installation =
+            fetch_installation(&tx, id)?.ok_or(DatabaseError::corrupt("installation"))?;
+        let mut detail = installation_detail(&mutation_detail(&bound), &installation);
+        detail.insert("from".to_owned(), found.state.as_str().to_owned());
+        detail.insert("cleanup_pending".to_owned(), cleanup_pending.join(","));
+        detail.insert("leases_revoked".to_owned(), revoked.len().to_string());
+        detail.insert("jobs_cancelled".to_owned(), cancelled.len().to_string());
+        detail.insert("outcome".to_owned(), "withdrawn".to_owned());
+        audit::append(
+            &tx,
+            bound.now(),
+            actor,
+            action::INSTALLATION_WITHDRAWN,
+            &detail,
+        )?;
+        let value = Withdrawn {
+            installation,
+            key,
+            cleanup_pending,
+            revoked,
+            cancelled,
+        };
+        let response = respond(&value);
+        mutation::record(&tx, &bound, action::INSTALLATION_WITHDRAWN, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh { value, response })
+    }
+
+    /// Records the member's cleanup report: each named grant row
+    /// `withdrawn → cleanup_reported`, with the signed report verbatim, in
+    /// one immediate transaction.
+    ///
+    /// The replay check binds the operation ID to `grant.cleanup_reported`
+    /// and the installation. Then: the signer is the owner and `active` in
+    /// the installation's generation (a suspended owner cannot clean up);
+    /// the installation is `withdrawn`; every named container is one of its
+    /// grant rows; at least one named row is `withdrawn` (rows already
+    /// reported are left as they are). `grant.cleanup_reported` (the
+    /// containers reported and those still pending) is appended and
+    /// `respond`'s response stored.
+    ///
+    /// # Errors
+    ///
+    /// [`InstallationError::UnknownInstallation`],
+    /// [`InstallationError::NotOwner`], [`InstallationError::MemberNotActive`],
+    /// [`InstallationError::InvalidTransition`],
+    /// [`InstallationError::UnknownContainer`],
+    /// [`InstallationError::NothingToReport`],
+    /// [`InstallationError::OperationConflict`] and
+    /// [`InstallationError::Database`].
+    pub fn report_cleanup<F>(
+        &mut self,
+        mutation: &Mutation,
+        id: &str,
+        report: &CleanupReport,
+        respond: F,
+    ) -> Result<Outcome<CleanupRecorded>, InstallationError>
+    where
+        F: FnOnce(&CleanupRecorded) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let bound = bound_installation(mutation, id);
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::GRANT_CLEANUP_REPORTED)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let found = fetch_installation(&tx, id)?.ok_or(InstallationError::UnknownInstallation)?;
+        let owner = require_owner(&tx, &bound, &found)?;
+        if found.state != InstallationState::Withdrawn {
+            return Err(InstallationError::InvalidTransition { from: found.state });
+        }
+        let grants = grant_records(&tx, id)?;
+        for path in &report.containers {
+            if !grants.iter().any(|grant| &grant.container_path == path) {
+                return Err(InstallationError::UnknownContainer { path: path.clone() });
+            }
+        }
+        let at = time_to_sql(bound.now())?;
+        let mut reported = Vec::new();
+        for grant in &grants {
+            if grant.state == GrantState::Withdrawn
+                && report.containers.contains(&grant.container_path)
+            {
+                let changed = tx.execute(
+                    "UPDATE grant_record SET state = 'cleanup_reported', cleanup_reported_at = ?3, \
+                     cleanup_event = ?4 WHERE installation_id = ?1 AND container_path = ?2 \
+                     AND state = 'withdrawn'",
+                    params![id, grant.container_path, at, report.event],
+                )?;
+                if changed == 1 {
+                    reported.push(grant.container_path.clone());
+                }
+            }
+        }
+        if reported.is_empty() {
+            return Err(InstallationError::NothingToReport);
+        }
+        let cleanup_pending = pending_paths(&grant_records(&tx, id)?);
+        let mut detail = installation_detail(&mutation_detail(&bound), &found);
+        detail.insert("reported".to_owned(), reported.join(","));
+        detail.insert("cleanup_pending".to_owned(), cleanup_pending.join(","));
+        audit::append(
+            &tx,
+            bound.now(),
+            Actor::Principal(owner.did()),
+            action::GRANT_CLEANUP_REPORTED,
+            &detail,
+        )?;
+        let value = CleanupRecorded {
+            reported,
+            cleanup_pending,
+        };
+        let response = respond(&value);
+        mutation::record(&tx, &bound, action::GRANT_CLEANUP_REPORTED, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh { value, response })
+    }
+
+    /// The owner's resume after a restore: removes the `restore` reason
+    /// only from the installation's key, enabling it at its next revision
+    /// when no other reason remains (contract "Restore").
+    ///
+    /// The replay check binds the operation ID to `installation.resumed`
+    /// and the installation. Then: the signer is the owner and `active` in
+    /// the installation's generation; the installation is `active` (a
+    /// `withdrawn` or `removed` one cannot be resumed); its key holds
+    /// `restore`. `installation.resumed` is appended, then `key.enabled`
+    /// if the key's reason set became empty, and `respond`'s response
+    /// stored.
+    ///
+    /// # Errors
+    ///
+    /// [`InstallationError::UnknownInstallation`],
+    /// [`InstallationError::NotOwner`], [`InstallationError::MemberNotActive`],
+    /// [`InstallationError::InvalidTransition`],
+    /// [`InstallationError::KeyMissing`], [`InstallationError::NotRestored`],
+    /// [`InstallationError::OperationConflict`] and
+    /// [`InstallationError::Database`].
+    pub fn resume_installation_after_restore<F>(
+        &mut self,
+        mutation: &Mutation,
+        id: &str,
+        respond: F,
+    ) -> Result<Outcome<Resumed>, InstallationError>
+    where
+        F: FnOnce(&Resumed) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let bound = bound_installation(mutation, id);
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::INSTALLATION_RESUMED)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let found = fetch_installation(&tx, id)?.ok_or(InstallationError::UnknownInstallation)?;
+        let owner = require_owner(&tx, &bound, &found)?;
+        if found.state != InstallationState::Active {
+            return Err(InstallationError::InvalidTransition { from: found.state });
+        }
+        let pk = found.app_pk.ok_or(InstallationError::KeyMissing)?;
+        let current = fetch_app_key(&tx, pk)?.ok_or(InstallationError::KeyMissing)?;
+        if current.is_destroyed() || !current.has_reason(KeyDisableReason::Restore) {
+            return Err(InstallationError::NotRestored);
+        }
+        let actor = Actor::Principal(owner.did());
+        let mut detail = installation_detail(&mutation_detail(&bound), &found);
+        detail.insert("key".to_owned(), pk.to_string());
+        detail.insert("removed_reason".to_owned(), "restore".to_owned());
+        audit::append(
+            &tx,
+            bound.now(),
+            actor,
+            action::INSTALLATION_RESUMED,
+            &detail,
+        )?;
+        let key = app_key::clear_restore_in(
+            &tx,
+            actor,
+            pk,
+            operation_text(&bound).as_deref(),
+            bound.now(),
+        )?
+        .ok_or(InstallationError::NotRestored)?;
+        let value = Resumed {
+            installation: found,
+            key,
+        };
+        let response = respond(&value);
+        mutation::record(&tx, &bound, action::INSTALLATION_RESUMED, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh { value, response })
+    }
+
+    /// Returns the response stored for an installation operation that was
+    /// already committed, writing nothing: the read-only form of the replay
+    /// check, bound exactly as the operation binds it. `action` is the
+    /// operation's audit action ([`action::INSTALLATION_CREATED`],
+    /// [`action::CONSENT_RECORDED`], [`action::INSTALLATION_WITHDRAWN`],
+    /// [`action::GRANT_CLEANUP_REPORTED`], [`action::INSTALLATION_RESUMED`],
+    /// or [`action::JOB_CREATED`] for `run`).
+    ///
+    /// # Errors
+    ///
+    /// [`InstallationError::OperationConflict`] when the operation ID was
+    /// used by a different request, and [`InstallationError::Database`].
+    pub fn installation_operation_response(
+        &self,
+        mutation: &Mutation,
+        target: InstallationTarget<'_>,
+        action: &str,
+    ) -> Result<Option<StoredResponse>, InstallationError> {
+        let bound = match target {
+            InstallationTarget::Create => {
+                let owner = member(&self.conn, mutation.actor())?;
+                mutation.bound_to_member(mutation.actor(), owner.as_ref().map(Member::generation))
+            }
+            InstallationTarget::Installation(id) => bound_installation(mutation, id),
+        };
+        Ok(mutation::peek(&self.conn, &bound, action)?)
+    }
+
+    /// Reads one installation.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn installation(&self, id: &str) -> Result<Option<Installation>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        fetch_installation(&self.conn, id)
+    }
+
+    /// Lists an owner's installations in one generation, oldest first: the
+    /// owner's `GET /api/v1/installations` passes the member's current
+    /// generation, so a later generation starts with none.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn installations_of(
+        &self,
+        owner: DidNostr,
+        generation: u64,
+    ) -> Result<Vec<Installation>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "{INSTALLATION_SELECT} WHERE owner = ?1 AND generation = ?2 ORDER BY created_at, id"
+        );
+        query_installations(
+            &self.conn,
+            &sql,
+            params![owner.to_string(), to_sql_int(generation)?],
+        )
+    }
+
+    /// Lists every installation, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn installations(&self) -> Result<Vec<Installation>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let sql = format!("{INSTALLATION_SELECT} ORDER BY created_at, id");
+        query_installations(&self.conn, &sql, [])
+    }
+
+    /// Lists the `pending_consent` installations with no key yet, oldest
+    /// first: the rows a restart finishes by having the signer create the
+    /// key and calling [`attach_installation_key`](Self::attach_installation_key).
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn installations_without_key(&self) -> Result<Vec<Installation>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "{INSTALLATION_SELECT} WHERE state = 'pending_consent' AND app_pk IS NULL \
+             ORDER BY created_at, id"
+        );
+        query_installations(&self.conn, &sql, [])
+    }
+
+    /// Lists the installations the scheduler runs: `active`, with a
+    /// non-zero schedule, whose owner is `active` in their generation and
+    /// whose application is not `disabled`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn scheduled_installations(&self) -> Result<Vec<Installation>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let sql = "SELECT i.id, i.application_id, i.owner, i.generation, i.schedule_secs, \
+                   i.workspace_mode, i.state, i.app_pk, i.created_at, i.activated_at, \
+                   i.withdrawn_at, i.removed_at \
+                   FROM installation i \
+                   JOIN member m ON m.did = i.owner \
+                   JOIN application a ON a.id = i.application_id \
+                   WHERE i.state = 'active' AND i.schedule_secs > 0 \
+                     AND m.state = 'active' AND m.generation = i.generation \
+                     AND a.state <> 'disabled' \
+                   ORDER BY i.created_at, i.id";
+        query_installations(&self.conn, sql, [])
+    }
+
+    /// Lists an installation's grant rows, in manifest order.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn grant_records(&self, id: &str) -> Result<Vec<GrantRecord>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        grant_records(&self.conn, id)
+    }
+
+    /// Returns the consent request body and its event, verbatim, once an
+    /// installation is consented: the node's only record of the grant.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn consent_record(&self, id: &str) -> Result<Option<ConsentRecord>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        let row = self
+            .conn
+            .query_row(
+                "SELECT consent_request, consent_event FROM installation WHERE id = ?1",
+                [id],
+                |row| {
+                    let request: Option<Vec<u8>> = row.get(0)?;
+                    let event: Option<Vec<u8>> = row.get(1)?;
+                    Ok(request.zip(event))
+                },
+            )
+            .optional()?
+            .flatten();
+        Ok(row.map(|(request, event)| ConsentRecord { request, event }))
+    }
+
+    /// Summarises one installation (see [`InstallationSummary`]).
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn installation_summary(
+        &self,
+        id: &str,
+    ) -> Result<Option<InstallationSummary>, DatabaseError> {
+        match self.installation(id)? {
+            Some(installation) => self.summarise(installation).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Summarises every installation, oldest first: the administrator's
+    /// `GET /api/v1/installations` and what `verify-restore` prints (each
+    /// installation with its owner, state and key reasons).
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn installation_summaries(&self) -> Result<Vec<InstallationSummary>, DatabaseError> {
+        self.installations()?
+            .into_iter()
+            .map(|installation| self.summarise(installation))
+            .collect()
+    }
+
+    fn summarise(&self, installation: Installation) -> Result<InstallationSummary, DatabaseError> {
+        let application = fetch_application(&self.conn, &installation.application_id)?
+            .ok_or(DatabaseError::corrupt("application"))?;
+        let key = match installation.app_pk {
+            Some(pk) => fetch_app_key(&self.conn, pk)?,
+            None => None,
+        };
+        let grants = grant_records(&self.conn, &installation.id)?;
+        let jobs = job_counts(&self.conn, &installation.id)?;
+        Ok(InstallationSummary {
+            application_name: application.name().to_owned(),
+            application_version: application.version().to_owned(),
+            installation,
+            key,
+            grants,
+            jobs,
+        })
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}

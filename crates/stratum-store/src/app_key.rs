@@ -329,7 +329,10 @@ fn read_app_key(row: &Row<'_>) -> Result<AppKey, DatabaseError> {
     })
 }
 
-fn fetch_app_key(conn: &Connection, pk: DidNostr) -> Result<Option<AppKey>, DatabaseError> {
+pub(crate) fn fetch_app_key(
+    conn: &Connection,
+    pk: DidNostr,
+) -> Result<Option<AppKey>, DatabaseError> {
     let sql = format!("{APP_KEY_SELECT} WHERE pk = ?1");
     conn.query_row(&sql, [pk.to_string()], |row| Ok(read_app_key(row)))
         .optional()?
@@ -427,7 +430,13 @@ pub(crate) fn resume_member_keys(
     drop(stmt);
 
     for key in rows {
+        // A key whose installation is not `active` (never consented, or
+        // withdrawn or removed) was not enabled before the suspension, so
+        // the resume leaves it disabled (E3b.26). A key with no
+        // installation row (the 3b-1 fixture) keeps the 3b-1 rule.
+        let installation_active = installation_allows_enable(tx, &key.installation_id)?;
         let becomes_enabled = !key.destroy_pending
+            && installation_active
             && !key.has_reason(KeyDisableReason::Application)
             && !key.has_reason(KeyDisableReason::Withdrawal)
             && !key.has_reason(KeyDisableReason::Restore);
@@ -470,6 +479,188 @@ pub(crate) fn mark_member_keys_destroy_pending(
         params![owner.to_string(), to_sql_int(generation)?],
     )?;
     Ok(())
+}
+
+/// Whether a key's installation lets the key be enabled: `true` when the
+/// installation is `active`, or when no installation row names the key.
+fn installation_allows_enable(
+    tx: &Connection,
+    installation_id: &str,
+) -> Result<bool, DatabaseError> {
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM installation WHERE id = ?1",
+            [installation_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(state.is_none_or(|state| state == "active"))
+}
+
+/// Inserts a newly minted key, disabled at revision 1, and appends
+/// `key.created` with `extra` merged into its detail, inside the caller's
+/// transaction. The caller has checked that neither the public key nor the
+/// installation has a key.
+pub(crate) fn insert_key_in(
+    tx: &Connection,
+    actor: Actor,
+    new_key: &NewAppKey,
+    extra: &AuditDetail,
+    operation_id: Option<&str>,
+    now: UnixTime,
+) -> Result<AppKey, DatabaseError> {
+    tx.execute(
+        "INSERT INTO app_key (pk, installation_id, owner, generation, origin, key_rev, \
+         enabled, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, 0, ?6)",
+        params![
+            new_key.pk.to_string(),
+            new_key.installation_id,
+            new_key.owner.to_string(),
+            to_sql_int(new_key.generation)?,
+            new_key.origin,
+            time_to_sql(now)?,
+        ],
+    )?;
+    let created = fetch_app_key(tx, new_key.pk)?.ok_or(DatabaseError::corrupt("app_key"))?;
+    let mut detail = key_detail(&created, operation_id);
+    detail.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    audit::append(tx, now, actor, action::KEY_CREATED, &detail)?;
+    Ok(created)
+}
+
+/// Adds `reason` to an undestroyed key that lacks it, disabling the key at
+/// the next revision and appending `key.disabled` with the reason, inside
+/// the caller's transaction. Returns `None`, writing nothing, when the key
+/// is unknown, destroyed or already holds the reason.
+///
+/// Used by the `application` (application disable) and `withdrawal`
+/// (installation withdrawal) paths.
+pub(crate) fn add_reason_in(
+    tx: &Connection,
+    actor: Actor,
+    pk: DidNostr,
+    reason: KeyDisableReason,
+    operation_id: Option<&str>,
+    now: UnixTime,
+) -> Result<Option<AppKey>, DatabaseError> {
+    let Some(current) = fetch_app_key(tx, pk)? else {
+        return Ok(None);
+    };
+    if current.destroyed || current.has_reason(reason) {
+        return Ok(None);
+    }
+    let next_rev = current
+        .key_rev
+        .checked_add(1)
+        .ok_or_else(DatabaseError::out_of_range)?;
+    let col = reason.column();
+    let sql = format!(
+        "UPDATE app_key SET {col} = 1, enabled = 0, key_rev = ?2 \
+         WHERE pk = ?1 AND generation = ?3 AND destroyed = 0 AND {col} = 0"
+    );
+    let changed = tx.execute(
+        &sql,
+        params![
+            pk.to_string(),
+            to_sql_int(next_rev)?,
+            to_sql_int(current.generation)?
+        ],
+    )?;
+    if changed != 1 {
+        return Ok(None);
+    }
+    let updated = fetch_app_key(tx, pk)?.ok_or(DatabaseError::corrupt("app_key"))?;
+    let mut detail = key_detail(&updated, operation_id);
+    detail.insert("reason".to_owned(), reason.as_str().to_owned());
+    audit::append(tx, now, actor, action::KEY_DISABLED, &detail)?;
+    Ok(Some(updated))
+}
+
+/// Enables a key whose reason set is empty and which is neither enabled,
+/// destroyed nor pending destruction, at the next revision, appending
+/// `key.enabled`, inside the caller's transaction (consent). Returns the
+/// key as it stands; it is unchanged when any guard fails.
+pub(crate) fn enable_if_clear_in(
+    tx: &Connection,
+    actor: Actor,
+    pk: DidNostr,
+    operation_id: Option<&str>,
+    now: UnixTime,
+) -> Result<AppKey, DatabaseError> {
+    let current = fetch_app_key(tx, pk)?.ok_or(DatabaseError::corrupt("app_key"))?;
+    if current.destroyed
+        || current.destroy_pending
+        || current.enabled
+        || !current.reasons.is_empty()
+    {
+        return Ok(current);
+    }
+    let next_rev = current
+        .key_rev
+        .checked_add(1)
+        .ok_or_else(DatabaseError::out_of_range)?;
+    let changed = tx.execute(
+        "UPDATE app_key SET enabled = 1, key_rev = ?2 \
+         WHERE pk = ?1 AND destroyed = 0 AND destroy_pending = 0 AND enabled = 0 \
+           AND reason_suspension = 0 AND reason_application = 0 \
+           AND reason_withdrawal = 0 AND reason_restore = 0",
+        params![pk.to_string(), to_sql_int(next_rev)?],
+    )?;
+    let updated = fetch_app_key(tx, pk)?.ok_or(DatabaseError::corrupt("app_key"))?;
+    if changed == 1 {
+        let detail = key_detail(&updated, operation_id);
+        audit::append(tx, now, actor, action::KEY_ENABLED, &detail)?;
+    }
+    Ok(updated)
+}
+
+/// Removes the `restore` reason from an undestroyed key that holds it,
+/// enabling the key at the next revision (with `key.enabled`) when its
+/// reason set becomes empty and it is not pending destruction, inside the
+/// caller's transaction (the owner's resume after a restore). Returns
+/// `None`, writing nothing, when the key does not hold the reason.
+pub(crate) fn clear_restore_in(
+    tx: &Connection,
+    actor: Actor,
+    pk: DidNostr,
+    operation_id: Option<&str>,
+    now: UnixTime,
+) -> Result<Option<AppKey>, DatabaseError> {
+    let reason = KeyDisableReason::Restore;
+    let Some(current) = fetch_app_key(tx, pk)? else {
+        return Ok(None);
+    };
+    if current.destroyed || !current.has_reason(reason) {
+        return Ok(None);
+    }
+    let becomes_enabled =
+        !current.destroy_pending && current.reasons.iter().all(|&existing| existing == reason);
+    let next_rev = if becomes_enabled {
+        current
+            .key_rev
+            .checked_add(1)
+            .ok_or_else(DatabaseError::out_of_range)?
+    } else {
+        current.key_rev
+    };
+    let changed = tx.execute(
+        "UPDATE app_key SET reason_restore = 0, enabled = ?2, key_rev = ?3 \
+         WHERE pk = ?1 AND destroyed = 0 AND reason_restore = 1",
+        params![
+            pk.to_string(),
+            i64::from(becomes_enabled),
+            to_sql_int(next_rev)?
+        ],
+    )?;
+    if changed != 1 {
+        return Ok(None);
+    }
+    let updated = fetch_app_key(tx, pk)?.ok_or(DatabaseError::corrupt("app_key"))?;
+    if becomes_enabled {
+        let detail = key_detail(&updated, operation_id);
+        audit::append(tx, now, actor, action::KEY_ENABLED, &detail)?;
+    }
+    Ok(Some(updated))
 }
 
 impl Store {

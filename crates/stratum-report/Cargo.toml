@@ -1,0 +1,30 @@
+[package]
+name = "stratum-report"
+description = "The Stratum report application and test probe, built into job images"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+# Binaries are discovered by cargo: src/main.rs is `stratum-report` and
+# src/bin/stratum-probe.rs is `stratum-probe`.
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stratum-node-sdk.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

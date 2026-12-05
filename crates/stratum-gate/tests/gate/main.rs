@@ -13,6 +13,7 @@ mod forwarding;
 mod grammar;
 mod limits;
 mod log;
+mod member_listener;
 mod profile;
 mod proxy_listener;
 mod suspension;

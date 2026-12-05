@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::admission::MemberState;
 use crate::did::DidNostr;
 use crate::id::{EventId, OperationId, UnixTime};
+use crate::installations::{KeysPart, WorkPart, WorkspaceView};
 
 /// Whether the gate is known to enforce one suspension.
 ///
@@ -362,12 +363,14 @@ pub struct RemoveResponse {
 ///
 /// This route takes no operation ID and its answer is never stored, so
 /// `enforcement` is current. Times are Unix seconds; a time is `null` when
-/// the event has not happened in the current generation.
+/// the event has not happened in the current generation. Step 3b adds the
+/// suspension's three enforcement parts and the workspace; a client reading
+/// an older node sees them `null`.
 ///
 /// # Examples
 ///
 /// ```
-/// use stratum_node_core::{DidNostr, Enforcement, MemberState, MemberView, UnixTime};
+/// use stratum_node_core::{DidNostr, Enforcement, KeysPart, MemberState, MemberView, UnixTime, WorkPart};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let did = DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?;
@@ -389,13 +392,17 @@ pub struct RemoveResponse {
 ///     measurement_ms: Some(12),
 ///     purge_not_before: None,
 ///     archive: None,
+///     authorisation: Some(Enforcement::Enforced),
+///     keys: Some(KeysPart::Disabled),
+///     work: Some(WorkPart::Stopping),
+///     workspace: None,
 /// };
 /// let text = serde_json::to_string(&view)?;
 /// assert_eq!(serde_json::from_str::<MemberView>(&text)?, view);
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MemberView {
     /// The member's identity.
     pub did: DidNostr,
@@ -435,4 +442,16 @@ pub struct MemberView {
     /// The reference of the archive taken in the current suspension, if
     /// any.
     pub archive: Option<EventId>,
+    /// The current suspension's authorisation part: `enforced` once the
+    /// gate and the proxy apply it, or their fallback has run out; `null`
+    /// unless `suspended`.
+    pub authorisation: Option<Enforcement>,
+    /// The current suspension's keys part (the signer); `null` unless
+    /// `suspended`.
+    pub keys: Option<KeysPart>,
+    /// The current suspension's work part (the runner); `null` unless
+    /// `suspended`.
+    pub work: Option<WorkPart>,
+    /// The member's workspace slot; always `null` in Step 3b-2.
+    pub workspace: Option<WorkspaceView>,
 }

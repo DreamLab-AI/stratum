@@ -37,39 +37,63 @@ const MAX_LINGER_BYTES: usize = 1024 * 1024;
 const READ_CHUNK: usize = 16 * 1024;
 
 /// Why a request head broke the grammar. The text is fixed, never taken from
-/// the request, so it is safe to return and to log.
+/// the request, so it is safe to return and to log. The gate answers every
+/// one of these with 400 before any other decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum GrammarError {
+#[non_exhaustive]
+pub enum GrammarError {
+    /// The head is larger than [`MAX_HEAD_BYTES`].
     #[error("request head is larger than 16 KiB")]
     HeadTooLarge,
+    /// A carriage return or line feed outside a CRLF pair.
     #[error("line endings must be CRLF")]
     BareLineFeed,
+    /// The request line is not `METHOD SP target SP version`, the method is
+    /// not a token of at most 16 bytes, or the target holds a byte outside
+    /// visible ASCII.
     #[error("malformed request line")]
     RequestLine,
+    /// The version is not exactly `HTTP/1.1`.
     #[error("only HTTP/1.1 is served")]
     Version,
+    /// The target does not start with `/` (absolute form, authority form
+    /// or `*`).
     #[error("request target must be in origin form")]
     TargetForm,
+    /// A field line without a token name and a colon, or a value holding a
+    /// control character.
     #[error("malformed header field")]
     HeaderField,
+    /// A field line starting with a space or tab (obsolete line folding).
     #[error("folded header lines are not accepted")]
     Folded,
+    /// `Host`, `Authorization`, `Content-Length`, `Content-Type` or
+    /// `Origin` given more than once.
     #[error("duplicate header field")]
     Duplicate,
+    /// Any `Transfer-Encoding` field.
     #[error("transfer-encoding is not accepted")]
     TransferEncoding,
+    /// A `Connection` token other than `keep-alive` or `close`.
     #[error("connection may name only keep-alive or close")]
     Connection,
+    /// Any `Upgrade` or `Expect` field.
     #[error("upgrade and expect are not accepted")]
     UpgradeOrExpect,
+    /// No `Host` field.
     #[error("host is required")]
     MissingHost,
+    /// A `Content-Length` that is not 1 to 19 decimal digits.
     #[error("malformed content-length")]
     ContentLength,
+    /// A `PUT` without `Content-Length`.
     #[error("put requires content-length")]
     PutWithoutLength,
+    /// A `GET`, `HEAD` or `DELETE` with a non-zero `Content-Length`.
     #[error("this method takes no body")]
     UnexpectedBody,
+    /// A query string with a character the pod query grammar
+    /// (`stratum_node_core::is_valid_pod_query`) does not accept.
     #[error("query string holds a character that is not accepted")]
     Query,
 }
@@ -77,20 +101,28 @@ pub(crate) enum GrammarError {
 /// A parsed request head. Field names are kept lowercased; values are
 /// trimmed of surrounding whitespace and hold only visible ASCII, space and
 /// tab.
+///
+/// Only [`parse_request_head`] makes one, so a value of this type has
+/// passed the whole grammar.
 #[derive(Debug, Clone)]
-pub(crate) struct RequestHead {
-    pub(crate) method: String,
+#[non_exhaustive]
+pub struct RequestHead {
+    /// The method as received (a token of at most 16 bytes; case kept).
+    pub method: String,
     /// The request target exactly as received, path and query.
-    pub(crate) target: String,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) content_length: Option<u64>,
+    pub target: String,
+    /// Every field in the order received: name lowercased, value trimmed.
+    pub headers: Vec<(String, String)>,
+    /// The `Content-Length`, if one was given. Always present on `PUT`;
+    /// never above zero on `GET`, `HEAD` or `DELETE`.
+    pub content_length: Option<u64>,
     /// The caller asked for the connection to close after this response.
-    pub(crate) close: bool,
+    pub close: bool,
 }
 
 impl RequestHead {
     /// The first value of field `name` (lowercase).
-    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+    pub fn get(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(n, _)| n == name)
@@ -98,7 +130,7 @@ impl RequestHead {
     }
 
     /// Every value of field `name` (lowercase), in the order received.
-    pub(crate) fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         self.headers
             .iter()
             .filter(move |(n, _)| n == name)
@@ -106,14 +138,14 @@ impl RequestHead {
     }
 
     /// The path part of the target.
-    pub(crate) fn path(&self) -> &str {
+    pub fn path(&self) -> &str {
         self.target
             .split_once('?')
             .map_or(self.target.as_str(), |(p, _)| p)
     }
 
     /// The query part of the target, without its `?`, if a `?` is present.
-    pub(crate) fn query(&self) -> Option<&str> {
+    pub fn query(&self) -> Option<&str> {
         self.target.split_once('?').map(|(_, q)| q)
     }
 }
@@ -166,7 +198,15 @@ fn split_field(line: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Parses a request head (the bytes before the blank line that ends it,
 /// without that blank line) under the gate grammar.
-pub(crate) fn parse_request_head(head: &[u8]) -> Result<RequestHead, GrammarError> {
+///
+/// Read the bytes with [`Conn::read_head`] and [`MAX_HEAD_BYTES`]; that
+/// read already refuses an oversized head or a bare line feed as soon as
+/// it sees one.
+///
+/// # Errors
+///
+/// [`GrammarError`] naming the first rule the head breaks.
+pub fn parse_request_head(head: &[u8]) -> Result<RequestHead, GrammarError> {
     if head.len() > MAX_HEAD_BYTES {
         return Err(GrammarError::HeadTooLarge);
     }
@@ -304,7 +344,8 @@ pub(crate) enum Chunk {
 
 /// Why reading a head failed.
 #[derive(Debug)]
-pub(crate) enum HeadError {
+#[non_exhaustive]
+pub enum HeadError {
     /// The peer closed before sending anything.
     Closed,
     /// The head broke the grammar (too large or a bare line feed seen while
@@ -318,14 +359,19 @@ pub(crate) enum HeadError {
 
 /// A connection with its read buffer: bytes read past the end of one message
 /// stay here for the next read.
+///
+/// Every read and write takes a deadline or a stall bound, so a peer that
+/// stops sending or stops reading cannot hold the task. Works over any
+/// stream: a TCP connection, or a Unix socket such as a lease socket.
 #[derive(Debug)]
-pub(crate) struct Conn<S> {
+pub struct Conn<S> {
     pub(crate) stream: S,
     buf: Vec<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
-    pub(crate) fn new(stream: S) -> Self {
+    /// Wraps `stream` with an empty read buffer.
+    pub fn new(stream: S) -> Self {
         Self {
             stream,
             buf: Vec::new(),
@@ -355,9 +401,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     }
 
     /// Reads one head, up to and excluding its terminating blank line, which
-    /// is consumed. `strict` refuses a bare line feed as soon as it is seen
-    /// (the listener); upstream heads are read with the same framing rule.
-    pub(crate) async fn read_head(
+    /// is consumed. A bare line feed, or a carriage return not followed by
+    /// a line feed, is refused as soon as it is seen; so is a head longer
+    /// than `limit` ([`MAX_HEAD_BYTES`] for a request). The whole head must
+    /// arrive by `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadError::Closed`] when the peer closed before sending a byte,
+    /// [`HeadError::Grammar`] for a head too large or a bare line feed,
+    /// [`HeadError::TimedOut`] past `deadline`, [`HeadError::Io`] for a
+    /// head cut short or a failed socket.
+    pub async fn read_head(
         &mut self,
         limit: usize,
         deadline: Instant,
@@ -473,20 +528,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         Ok(Chunk::Data(data))
     }
 
+    /// Reads exactly `n` body bytes under a stall bound and a whole-body
+    /// deadline: each read must make progress within `stall`, and the whole
+    /// body must arrive within `total`. This is how the gate reads a pod
+    /// request body (it answers either timeout with 408); see
+    /// [`read_body_exact`](Self::read_body_exact) for how the body is held.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::TimedOut`] when a read stalls or `total` passes;
+    /// [`io::ErrorKind::UnexpectedEof`] when the peer closes first (nobody
+    /// is left to read an answer); [`io::ErrorKind::OutOfMemory`] when `n`
+    /// bytes cannot be allocated; any other socket error as it came.
+    pub async fn read_body_within(
+        &mut self,
+        n: usize,
+        stall: Duration,
+        total: Duration,
+    ) -> io::Result<Vec<u8>> {
+        match tokio::time::timeout(total, self.read_body_exact(n, stall)).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "body missed its deadline",
+            )),
+        }
+    }
+
     /// Reads exactly `n` body bytes into one allocation of `n` bytes; each
     /// read must make progress within `stall`.
     ///
     /// Used for a pod request body, whose length the body budget has
-    /// reserved. Unlike [`read_body`](Self::read_body), the buffer is
+    /// reserved. Unlike the reader for small bodies, the buffer is
     /// allocated once and each read asks only for what is still missing, so
     /// the body never sits in a buffer that grew by doubling (which could
     /// hold up to twice the length, and briefly two copies while it grew),
     /// and bytes the caller sent after the body stay unread on the socket.
-    pub(crate) async fn read_body_exact(
-        &mut self,
-        n: usize,
-        stall: Duration,
-    ) -> io::Result<Vec<u8>> {
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::TimedOut`] when a read stalls,
+    /// [`io::ErrorKind::UnexpectedEof`] when the peer closes first,
+    /// [`io::ErrorKind::OutOfMemory`] when `n` bytes cannot be allocated,
+    /// or the socket's own error.
+    pub async fn read_body_exact(&mut self, n: usize, stall: Duration) -> io::Result<Vec<u8>> {
         if self.buf.len() >= n {
             let rest = self.buf.split_off(n);
             return Ok(std::mem::replace(&mut self.buf, rest));
@@ -521,11 +606,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// This is the only way the gate writes to a connection, so a peer that
     /// stops reading (a caller, or an upstream) cannot hold a task, and the
     /// connection slot it owns, for longer than `stall` per write.
-    pub(crate) async fn write_all_within(
-        &mut self,
-        data: &[u8],
-        stall: Duration,
-    ) -> io::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::TimedOut`] when a write stalls,
+    /// [`io::ErrorKind::WriteZero`] when the peer accepts nothing more, or
+    /// the socket's own error.
+    pub async fn write_all_within(&mut self, data: &[u8], stall: Duration) -> io::Result<()> {
         let mut rest = data;
         while !rest.is_empty() {
             match tokio::time::timeout(stall, self.stream.write(rest)).await {
@@ -544,11 +631,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     }
 
     /// Flushes and shuts down the write side, then reads and discards what
-    /// the peer still sends, for at most `linger` and [`MAX_LINGER_BYTES`].
+    /// the peer still sends, for at most `linger` and at most 1 MiB.
     /// Closing a socket with unread input makes the kernel send a reset,
     /// which can destroy a response the peer has not read yet (for example
-    /// a 413 or 400 sent before the body it refers to was read).
-    pub(crate) async fn shutdown(&mut self, linger: Duration) {
+    /// a 413 or 400 sent before the body it refers to was read). The gate
+    /// lingers 500 ms.
+    pub async fn shutdown(&mut self, linger: Duration) {
         let _ = self.stream.flush().await;
         let _ = self.stream.shutdown().await;
         let drain = async {
@@ -593,16 +681,23 @@ fn find_head_end(buf: &[u8], scanned: &mut usize) -> Result<Option<usize>, HeadE
 }
 
 /// A response head received from the pod server or the controller.
+///
+/// Only [`parse_response_head`] makes one. A caller may remove fields from
+/// [`headers`](Self::headers) before relaying it (see
+/// [`relay`](crate::wire::relay)).
 #[derive(Debug, Clone)]
-pub(crate) struct ResponseHead {
-    pub(crate) status: u16,
-    /// Field names as written by the sender, with their values.
-    pub(crate) headers: Vec<(String, Vec<u8>)>,
+#[non_exhaustive]
+pub struct ResponseHead {
+    /// The status code, 100 to 599.
+    pub status: u16,
+    /// Field names as written by the sender, with their values (no control
+    /// character but tab).
+    pub headers: Vec<(String, Vec<u8>)>,
 }
 
 impl ResponseHead {
     /// Every value of field `name`, compared ASCII case-insensitively.
-    pub(crate) fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
+    pub fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
         self.headers
             .iter()
             .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
@@ -612,14 +707,18 @@ impl ResponseHead {
 
 /// Whether a connection stays open after the current response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConnectionEnd {
+#[non_exhaustive]
+pub enum ConnectionEnd {
+    /// The connection serves another request.
     KeepAlive,
+    /// The response carries `Connection: close` and the connection ends.
     Close,
 }
 
 /// How an upstream response body is delimited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Framing {
+#[non_exhaustive]
+pub enum Framing {
     /// No body (`HEAD`, 1xx, 204, 304).
     Empty,
     /// Exactly this many bytes.
@@ -632,8 +731,10 @@ pub(crate) enum Framing {
 
 /// Parses a response head from upstream. Upstream is more trusted than a
 /// caller, but its head is still parsed strictly enough that its framing
-/// cannot be read two ways.
-pub(crate) fn parse_response_head(head: &[u8]) -> Option<ResponseHead> {
+/// cannot be read two ways: `None` for anything but an `HTTP/1.1` or
+/// `HTTP/1.0` status line with a three-digit code from 100 to 599, a folded
+/// line, a malformed field, or a value holding a control character.
+pub fn parse_response_head(head: &[u8]) -> Option<ResponseHead> {
     let lines = split_crlf(head)?;
     let (status_line, fields) = lines.split_first()?;
     let rest = status_line
@@ -662,8 +763,11 @@ pub(crate) fn parse_response_head(head: &[u8]) -> Option<ResponseHead> {
 }
 
 /// Decides how the body of `head` is framed, for a request with method
-/// `method`. `None` when the framing is ambiguous or unsupported.
-pub(crate) fn response_framing(head: &ResponseHead, method: &str) -> Option<Framing> {
+/// `method`. `None` when the framing is ambiguous or unsupported: both
+/// `Content-Length` and `Transfer-Encoding`, more than one
+/// `Content-Length`, a malformed length, or a coding other than exactly
+/// `chunked`.
+pub fn response_framing(head: &ResponseHead, method: &str) -> Option<Framing> {
     let lengths: Vec<&[u8]> = head.values("content-length").collect();
     let codings: Vec<&[u8]> = head.values("transfer-encoding").collect();
     if !codings.is_empty() && !lengths.is_empty() {
@@ -692,8 +796,8 @@ pub(crate) fn response_framing(head: &ResponseHead, method: &str) -> Option<Fram
 
 /// Header fields never passed from an upstream response to the caller: the
 /// hop-by-hop and framing fields (the gate sets its own framing), cookies,
-/// and every CORS field.
-pub(crate) fn is_dropped_response_field(name: &str) -> bool {
+/// and every CORS field. Names are compared ASCII case-insensitively.
+pub fn is_dropped_response_field(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -710,8 +814,10 @@ pub(crate) fn is_dropped_response_field(name: &str) -> bool {
         || lower.starts_with("access-control-")
 }
 
-/// The reason phrase written for a status the gate sends.
-pub(crate) fn reason(status: u16) -> &'static str {
+/// The reason phrase written for a status the gate sends; empty for a
+/// status it has no phrase for (the status line is then `HTTP/1.1 <code> `,
+/// which is still valid).
+pub fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",

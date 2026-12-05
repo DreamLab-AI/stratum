@@ -630,6 +630,80 @@ static FIELDS: &[FieldDescriptor] = &[
         apply_class: ApplyClass::Live,
         rule: None,
     },
+    FieldDescriptor {
+        path: "limits.job_max_cpus",
+        value_type: ValueType::Integer { min: 1, max: 64 },
+        default: StaticDefault::Int(4),
+        description: "Ceiling on the CPUs an application's job may ask for, in whole CPUs. \
+            Approving a manifest whose cpus is above it is refused, and so is launching a job \
+            if the ceiling was lowered since. At least 1 and at most 64.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.job_max_memory_bytes",
+        value_type: ValueType::Integer {
+            min: 1_048_576,
+            max: 1_099_511_627_776,
+        },
+        default: StaticDefault::Int(4_294_967_296),
+        description: "Ceiling on a job's memory, in bytes: 4294967296 is 4 GiB. Swap is \
+            set equal to it, so a job never swaps. Approval and launch refuse a manifest \
+            above it. At least 1048576 (1 MiB) and at most 1099511627776 (1 TiB).",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.job_max_pids",
+        value_type: ValueType::Integer {
+            min: 1,
+            max: 65_536,
+        },
+        default: StaticDefault::Int(512),
+        description: "Ceiling on the number of processes a job may run at once. Approval \
+            and launch refuse a manifest above it. At least 1 and at most 65536.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.job_max_tmp_bytes",
+        value_type: ValueType::Integer {
+            min: 1_048_576,
+            max: 1_099_511_627_776,
+        },
+        default: StaticDefault::Int(1_073_741_824),
+        description: "Ceiling on the size of a job's /tmp scratch space, in bytes: \
+            1073741824 is 1 GiB. Scratch pages are charged to the job's memory, so a \
+            manifest's tmp_bytes must also be below its memory_bytes. At least 1048576 \
+            (1 MiB) and at most 1099511627776 (1 TiB).",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.job_max_timeout_secs",
+        value_type: ValueType::Integer {
+            min: 240,
+            max: 43_200,
+        },
+        default: StaticDefault::Int(3_600),
+        description: "Ceiling on a job attempt's timeout, in seconds. The attempt's \
+            deadline is its claim time plus the timeout, and the signer opens a signing \
+            window until that deadline. At least 240, the shortest timeout a manifest may \
+            ask for, and at most 43200 (12 hours), well inside the one day the signer \
+            allows a window.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "runner.max_concurrent_jobs",
+        value_type: ValueType::Integer { min: 1, max: 256 },
+        default: StaticDefault::Int(4),
+        description: "Largest number of job containers the node runs at once, across \
+            every member. A job beyond it stays pending until a running one ends. Lowering \
+            it stops no running job. At least 1 and at most 256.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
 ];
 
 #[cfg(test)]
@@ -678,7 +752,8 @@ mod tests {
                 "secrets",
                 "federation",
                 "membership",
-                "limits"
+                "limits",
+                "runner"
             ],
             "section order"
         );

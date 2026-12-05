@@ -144,6 +144,19 @@
 //! of them sharing the one connection limit, and a name that resolves to
 //! nothing is refused ([`StartError::ProxyUnresolved`]).
 //!
+//! The member listener takes a host name the same way
+//! ([`GateOptions::with_listen_at`]): resolved once at start, every address
+//! it names bound, all of them sharing the gate-wide [`MAX_CONNECTIONS`],
+//! and a name that resolves to nothing refused
+//! ([`StartError::ListenUnresolved`]). In a container, a network alias that
+//! exists on one network only binds the listener to that network's address
+//! alone.
+//!
+//! # Reuse
+//!
+//! The request grammar, the upstream exchange and the token buckets are
+//! public in [`wire`], for the pod proxy.
+//!
 //! # Request log
 //!
 //! One JSON line per request goes to standard output (or the writer given to
@@ -174,6 +187,7 @@ mod poller;
 mod ratelimit;
 mod replay;
 mod upstream;
+pub mod wire;
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -220,15 +234,19 @@ pub const MAX_PROXY_CONNECTIONS: usize = 16;
 /// higher figure.
 pub const DEFAULT_PROXY_BODY_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Where the proxy listener binds: one socket address, or a host name and
-/// port resolved once when the gate starts.
+/// Where a listener binds: one socket address, or a host name and port
+/// resolved once when the gate starts. Used for both the proxy listener and
+/// the member listener (the name is historical: the proxy listener had it
+/// first).
 ///
-/// A host name lets a container bind the proxy listener to its address on
-/// one named network without fixing that address in advance: give the
+/// A host name lets a container bind a listener to its address on one
+/// named network without fixing that address in advance: give the
 /// container a network alias that exists on that network only, and pass
-/// the alias. Every address the name resolves to is bound; all of them
-/// share the one [`MAX_PROXY_CONNECTIONS`] limit and body budget. A name
-/// that resolves to no address is refused at start.
+/// the alias. Every address the name resolves to is bound; on the proxy
+/// listener all of them share the one [`MAX_PROXY_CONNECTIONS`] limit and
+/// body budget, and on the member listener the gate-wide
+/// [`MAX_CONNECTIONS`]. A name that resolves to no address is refused at
+/// start.
 ///
 /// # Examples
 ///
@@ -279,7 +297,7 @@ impl std::fmt::Display for ProxyListen {
     }
 }
 
-/// Why a proxy listen value could not be parsed.
+/// Why a listen value could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("expected IP:PORT, [IPv6]:PORT or HOST:PORT with a DNS host name")]
 pub struct ProxyListenParseError;
@@ -400,7 +418,7 @@ enum ListenScope {
 
 /// Options for [`start`].
 pub struct GateOptions {
-    listen: SocketAddr,
+    listen: ProxyListen,
     proxy_listen: Option<ProxyListen>,
     scope: ListenScope,
     upstream: String,
@@ -443,7 +461,7 @@ impl GateOptions {
     /// default bounds.
     pub fn new(upstream: impl Into<String>, run_dir: impl Into<PathBuf>) -> Self {
         Self {
-            listen: DEFAULT_LISTEN,
+            listen: ProxyListen::Addr(DEFAULT_LISTEN),
             proxy_listen: None,
             scope: ListenScope::LoopbackOnly,
             upstream: upstream.into(),
@@ -471,7 +489,18 @@ impl GateOptions {
     /// [`with_bind_private_network`](Self::with_bind_private_network) is set.
     #[must_use]
     pub fn with_listen(mut self, addr: SocketAddr) -> Self {
-        self.listen = addr;
+        self.listen = ProxyListen::Addr(addr);
+        self
+    }
+
+    /// Sets the member listener to an address or to a host name resolved
+    /// when the gate starts ([`ProxyListen`]). Every address the name
+    /// resolves to is bound, all sharing [`MAX_CONNECTIONS`]; each must be
+    /// loopback unless
+    /// [`with_bind_private_network`](Self::with_bind_private_network) is set.
+    #[must_use]
+    pub fn with_listen_at(mut self, listen: ProxyListen) -> Self {
+        self.listen = listen;
         self
     }
 
@@ -663,17 +692,27 @@ pub enum StartError {
         #[source]
         source: std::io::Error,
     },
+    /// The member listener's host name (`--listen`) could not be resolved,
+    /// or resolved to no address.
+    #[error("the member listener's host name {host:?} resolved to no address")]
+    ListenUnresolved {
+        /// The host name given.
+        host: String,
+        /// The resolver's error, or a not-found error for an empty answer.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// A running gate.
 #[derive(Debug)]
 pub struct GateHandle {
-    addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     proxy_addrs: Vec<SocketAddr>,
     boot_id: String,
-    shutdown: Option<oneshot::Sender<()>>,
+    shutdown: Vec<oneshot::Sender<()>>,
     proxy_shutdown: Vec<oneshot::Sender<()>>,
-    accept: JoinHandle<()>,
+    accept: Vec<JoinHandle<()>>,
     proxy_accept: Vec<JoinHandle<()>>,
     poller: JoinHandle<()>,
     body_budget: Arc<BodyBudget>,
@@ -684,9 +723,18 @@ pub struct GateHandle {
 }
 
 impl GateHandle {
-    /// Returns the address the member listener is bound to.
+    /// Returns the address the member listener is bound to. When a host
+    /// name resolved to several addresses, this is the first;
+    /// [`local_addrs`](Self::local_addrs) lists them all.
     pub fn local_addr(&self) -> SocketAddr {
-        self.addr
+        // `start` binds at least one member address or fails.
+        self.addrs[0]
+    }
+
+    /// Returns every address the member listener is bound to, in
+    /// resolution order (never empty). They share [`MAX_CONNECTIONS`].
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.addrs
     }
 
     /// Returns the address the proxy listener is bound to, if enabled. When
@@ -743,13 +791,15 @@ impl GateHandle {
     /// Requests already accepted run to completion on their own tasks, so an
     /// upstream write in flight is not abandoned.
     pub async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown.take() {
+        for tx in self.shutdown.drain(..) {
             let _ = tx.send(());
         }
         for tx in self.proxy_shutdown.drain(..) {
             let _ = tx.send(());
         }
-        let _ = (&mut self.accept).await;
+        for handle in self.accept.drain(..) {
+            let _ = handle.await;
+        }
         for handle in self.proxy_accept.drain(..) {
             let _ = handle.await;
         }
@@ -764,46 +814,52 @@ impl GateHandle {
 /// # Errors
 ///
 /// [`StartError`] when a listen address is refused, a proxy listener limit
-/// is above its ceiling, the proxy listener's host name resolves to
-/// nothing, the boot identifier cannot be drawn, or a listener cannot be
-/// bound.
+/// is above its ceiling, a listener's host name resolves to nothing, the
+/// boot identifier cannot be drawn, or a listener cannot be bound.
 pub async fn start(options: GateOptions) -> Result<GateHandle, StartError> {
-    if !options.listen.ip().is_loopback() && options.scope != ListenScope::PrivateNetwork {
-        return Err(StartError::NotLoopback(options.listen));
+    if let ProxyListen::Addr(addr) = options.listen {
+        if !addr.ip().is_loopback() && options.scope != ListenScope::PrivateNetwork {
+            return Err(StartError::NotLoopback(addr));
+        }
     }
     check_proxy_limits(&options)?;
+    let member_targets = resolve_listen(&options.listen, |host, source| {
+        StartError::ListenUnresolved { host, source }
+    })
+    .await?;
     let proxy_targets = match &options.proxy_listen {
-        Some(listen) => resolve_proxy_listen(listen).await?,
+        Some(listen) => {
+            resolve_listen(listen, |host, source| StartError::ProxyUnresolved {
+                host,
+                source,
+            })
+            .await?
+        }
         None => Vec::new(),
     };
-    start_resolved(options, proxy_targets).await
+    start_resolved(options, member_targets, proxy_targets).await
 }
 
-/// [`start`] after the proxy listener's addresses are resolved.
+/// [`start`] after the member and proxy listeners' addresses are resolved.
+/// `member_targets` is never empty.
 async fn start_resolved(
     options: GateOptions,
+    member_targets: Vec<SocketAddr>,
     proxy_targets: Vec<SocketAddr>,
 ) -> Result<GateHandle, StartError> {
-    for proxy_addr in &proxy_targets {
-        if !proxy_addr.ip().is_loopback() && options.scope != ListenScope::PrivateNetwork {
-            return Err(StartError::NotLoopback(*proxy_addr));
+    for target in member_targets.iter().chain(&proxy_targets) {
+        if !target.ip().is_loopback() && options.scope != ListenScope::PrivateNetwork {
+            return Err(StartError::NotLoopback(*target));
         }
     }
     let mut boot = [0u8; 16];
     getrandom::fill(&mut boot).map_err(|_| StartError::Random)?;
-    let listener = TcpListener::bind(options.listen)
-        .await
-        .map_err(StartError::Bind)?;
-    let addr = listener.local_addr().map_err(StartError::Bind)?;
-    let mut proxy_listeners = Vec::with_capacity(proxy_targets.len());
-    for proxy_addr in proxy_targets {
-        let bound = TcpListener::bind(proxy_addr)
-            .await
-            .map_err(StartError::Bind)?;
-        let local = bound.local_addr().map_err(StartError::Bind)?;
-        proxy_listeners.push((bound, local));
-    }
-    if !addr.ip().is_loopback() {
+    let member_listeners = bind_all(member_targets).await?;
+    let proxy_listeners = bind_all(proxy_targets).await?;
+    for (_, addr) in member_listeners
+        .iter()
+        .filter(|(_, a)| !a.ip().is_loopback())
+    {
         tracing::warn!(
             %addr,
             "listening on a non-loopback address; the caller has asserted that the network is private and the port is published only on the host's loopback address"
@@ -839,15 +895,26 @@ async fn start_resolved(
     let proxy_body_budget = Arc::clone(&shared.proxy_body_budget);
     let poller = tokio::spawn(poller::run(Arc::clone(&shared)));
     let global_permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let (tx, rx) = oneshot::channel();
-    let accept = tokio::spawn(accept_loop(
-        listener,
-        Arc::clone(&shared),
-        ListenerKind::Member,
-        Arc::clone(&global_permits),
-        None,
-        rx,
-    ));
+    // Every member address is served under the gate-wide permits alone, so
+    // a host name that resolves to several addresses still gets
+    // MAX_CONNECTIONS in all (less what the proxy listener holds).
+    let mut addrs = Vec::with_capacity(member_listeners.len());
+    let mut shutdown = Vec::with_capacity(member_listeners.len());
+    let mut accept = Vec::with_capacity(member_listeners.len());
+    for (bound, local) in member_listeners {
+        let (tx, rx) = oneshot::channel();
+        accept.push(tokio::spawn(accept_loop(
+            bound,
+            Arc::clone(&shared),
+            ListenerKind::Member,
+            Arc::clone(&global_permits),
+            None,
+            rx,
+        )));
+        tracing::info!(addr = %local, boot = %boot_id, "stratum-gate listening");
+        addrs.push(local);
+        shutdown.push(tx);
+    }
     // One semaphore for every proxy address, so a host name that resolves
     // to several addresses still gets MAX_PROXY_CONNECTIONS in all.
     let proxy_permits = Arc::new(Semaphore::new(options.proxy_max_connections));
@@ -868,12 +935,11 @@ async fn start_resolved(
         proxy_addrs.push(local);
         proxy_shutdown.push(ptx);
     }
-    tracing::info!(%addr, boot = %boot_id, "stratum-gate listening");
     Ok(GateHandle {
-        addr,
+        addrs,
         proxy_addrs,
         boot_id,
-        shutdown: Some(tx),
+        shutdown,
         proxy_shutdown,
         accept,
         proxy_accept,
@@ -882,6 +948,18 @@ async fn start_resolved(
         proxy_body_budget,
         proxy_permits,
     })
+}
+
+/// Binds every target in order, returning each listener with the address
+/// it is bound to.
+async fn bind_all(targets: Vec<SocketAddr>) -> Result<Vec<(TcpListener, SocketAddr)>, StartError> {
+    let mut listeners = Vec::with_capacity(targets.len());
+    for target in targets {
+        let bound = TcpListener::bind(target).await.map_err(StartError::Bind)?;
+        let local = bound.local_addr().map_err(StartError::Bind)?;
+        listeners.push((bound, local));
+    }
+    Ok(listeners)
 }
 
 /// Refuses proxy listener limits above the contract's ceilings: the
@@ -905,18 +983,20 @@ fn check_proxy_limits(options: &GateOptions) -> Result<(), StartError> {
     Ok(())
 }
 
-/// The addresses to bind the proxy listener on: the address given, or every
+/// The addresses to bind a listener on: the address given, or every
 /// distinct address the host name resolves to now, in resolution order.
-async fn resolve_proxy_listen(listen: &ProxyListen) -> Result<Vec<SocketAddr>, StartError> {
+/// `unresolved` names the listener in the refusal when the name resolves to
+/// nothing.
+async fn resolve_listen(
+    listen: &ProxyListen,
+    unresolved: fn(String, std::io::Error) -> StartError,
+) -> Result<Vec<SocketAddr>, StartError> {
     match listen {
         ProxyListen::Addr(addr) => Ok(vec![*addr]),
         ProxyListen::Host { host, port } => {
             let resolved = tokio::net::lookup_host((host.as_str(), *port))
                 .await
-                .map_err(|source| StartError::ProxyUnresolved {
-                    host: host.clone(),
-                    source,
-                })?;
+                .map_err(|source| unresolved(host.clone(), source))?;
             let mut addrs: Vec<SocketAddr> = Vec::new();
             for addr in resolved {
                 if !addrs.contains(&addr) {
@@ -924,13 +1004,13 @@ async fn resolve_proxy_listen(listen: &ProxyListen) -> Result<Vec<SocketAddr>, S
                 }
             }
             if addrs.is_empty() {
-                return Err(StartError::ProxyUnresolved {
-                    host: host.clone(),
-                    source: std::io::Error::new(
+                return Err(unresolved(
+                    host.clone(),
+                    std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         "the name resolved to no address",
                     ),
-                });
+                ));
             }
             Ok(addrs)
         }
@@ -1022,7 +1102,9 @@ mod tests {
             "127.0.0.1:0".parse().expect("addr"),
             "127.0.0.2:0".parse().expect("addr"),
         ];
-        let gate = start_resolved(options, targets).await.expect("starts");
+        let gate = start_resolved(options, vec!["127.0.0.1:0".parse().expect("addr")], targets)
+            .await
+            .expect("starts");
         let addrs = gate.proxy_addrs().to_vec();
         assert_eq!(addrs.len(), 2, "both addresses bound");
         assert_eq!(gate.proxy_addr(), Some(addrs[0]), "first address");

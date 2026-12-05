@@ -888,10 +888,12 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
         }
     }
 
-    // The proxy listener is bound on proxy-gate only (contract: "a second
-    // listener of its own" on proxy-gate): --proxy-listen names a host that
-    // is the gate's alias on proxy-gate and on no other network, the one
-    // alias in the project.
+    // Each gate listener is bound on one network only, through an alias the
+    // gate has on that network and on no other: the member listener on
+    // gate-edge (contract revision 2: bound to the gate's gate-edge address
+    // alone, not on proxy-gate or gate-pod), and the proxy listener on
+    // proxy-gate (contract: "a second listener of its own" on proxy-gate).
+    // These are the only two aliases in the project.
     let all_aliases: Vec<(&str, &str, &str)> = project
         .services
         .iter()
@@ -902,20 +904,30 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
             })
         })
         .collect();
-    if all_aliases != [("gate", "proxy-gate", "gate-proxy-listener")] {
+    if all_aliases
+        != [
+            ("gate", "gate-edge", "gate-member-listener"),
+            ("gate", "proxy-gate", "gate-proxy-listener"),
+        ]
+    {
         problems.push(format!("network aliases {all_aliases:?}"));
     }
     if let Some(gate) = project.services.get("gate") {
-        let value = gate
-            .command
-            .iter()
-            .position(|arg| arg == "--proxy-listen")
-            .and_then(|i| gate.command.get(i + 1));
-        let host = value.and_then(|v| v.rsplit_once(':')).map(|(host, _)| host);
-        if host != Some("gate-proxy-listener") {
-            problems.push(format!(
-                "gate: --proxy-listen {value:?} is not bound through its proxy-gate alias"
-            ));
+        for (flag, alias, network) in [
+            ("--listen", "gate-member-listener", "gate-edge"),
+            ("--proxy-listen", "gate-proxy-listener", "proxy-gate"),
+        ] {
+            let value = gate
+                .command
+                .iter()
+                .position(|arg| arg == flag)
+                .and_then(|i| gate.command.get(i + 1));
+            let host = value.and_then(|v| v.rsplit_once(':')).map(|(host, _)| host);
+            if host != Some(alias) {
+                problems.push(format!(
+                    "gate: {flag} {value:?} is not bound through its {network} alias"
+                ));
+            }
         }
     }
     problems
@@ -1006,8 +1018,8 @@ fn e3b_33_check_refuses_signer_on_node_image() {
 #[test]
 fn e3b_33_check_reads_mapping_form_networks() {
     let problems = violations_after(
-        "      gate-pod: {}\n      gate-edge: {}\n",
-        "      gate-pod: {}\n      gate-edge: {}\n      node-pod: {}\n",
+        "      gate-pod: {}\n      gate-edge:\n",
+        "      gate-pod: {}\n      node-pod: {}\n      gate-edge:\n",
     );
     assert_refused(&problems, "gate: network_mode None networks");
 }
@@ -1017,7 +1029,7 @@ fn e3b_33_check_reads_mapping_form_networks() {
 #[test]
 fn e3b_33_check_reads_list_form_networks() {
     let problems = violations_after(
-        "      gate-pod: {}\n      gate-edge: {}\n      proxy-gate:\n        aliases:\n          - gate-proxy-listener\n",
+        "      gate-pod: {}\n      gate-edge:\n        aliases:\n          - gate-member-listener\n      proxy-gate:\n        aliases:\n          - gate-proxy-listener\n",
         "      - gate-pod\n      - gate-edge\n      - proxy-gate\n",
     );
     assert_refused(&problems, "network aliases []");
@@ -1042,8 +1054,44 @@ fn e3b_33_check_refuses_proxy_listener_on_every_interface() {
 #[test]
 fn e3b_33_check_refuses_proxy_alias_on_another_network() {
     let problems = violations_after(
+        "      gate-pod: {}\n",
+        "      gate-pod:\n        aliases:\n          - gate-proxy-listener\n",
+    );
+    assert_refused(&problems, "network aliases");
+}
+
+/// A member listener bound on every interface (`0.0.0.0`, as in 3b-1,
+/// which put it on proxy-gate and gate-pod too) is refused.
+#[test]
+fn e3b_33_check_refuses_member_listener_on_every_interface() {
+    let problems = violations_after(
+        "      - gate-member-listener:7461\n",
+        "      - 0.0.0.0:7461\n",
+    );
+    assert_refused(
+        &problems,
+        "gate: --listen Some(\"0.0.0.0:7461\") is not bound through its gate-edge alias",
+    );
+}
+
+/// The member listener's alias also on proxy-gate (so a proxy could reach
+/// the member listener) is refused.
+#[test]
+fn e3b_33_check_refuses_member_alias_on_another_network() {
+    let problems = violations_after(
+        "          - gate-proxy-listener\n",
+        "          - gate-proxy-listener\n          - gate-member-listener\n",
+    );
+    assert_refused(&problems, "network aliases");
+}
+
+/// The member listener's alias missing from gate-edge (the name would not
+/// resolve, and the gate would refuse to start) is refused.
+#[test]
+fn e3b_33_check_refuses_member_listener_without_its_alias() {
+    let problems = violations_after(
+        "      gate-edge:\n        aliases:\n          - gate-member-listener\n",
         "      gate-edge: {}\n",
-        "      gate-edge:\n        aliases:\n          - gate-proxy-listener\n",
     );
     assert_refused(&problems, "network aliases");
 }

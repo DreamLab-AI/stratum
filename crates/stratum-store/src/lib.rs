@@ -22,6 +22,7 @@
 //! | `audit` | The hash-chained audit log, one row per record. |
 //! | `invitation` | Since schema 2. Invitations: identifier, the one subject DID that may redeem it, issuer, stored state (`issued`, `redeemed`, `revoked`; `expired` is derived), issue and expiry times, and (since schema 3) the generation it admits. |
 //! | `member` | Since schema 2, rebuilt in schema 3. One row per member DID: state (`reserved`, `provisioned`, `active`, `cancelled`, `suspended`, `removed`), the invitation consumed, the provisioning operation ID, the promised pod URL, the transition times and the last provisioning failure; since schema 3 the generation, the suspension number and remembered state, the earliest purge time, the removal's archive or waiver, the current archive claim, the purge progress, the `over_quota` flag and the last measurement. |
+//! | `application`, `installation`, `grant_record`, `app_key`, `job`, `lease`, `workspace_slot` | Since schema 4 (Step 3b). The catalogue, installations with their grant record and application keys, jobs and their leases. `workspace_slot` has no methods before 3b-3. See [Step 3b-2](#step-3b-2-applications-installations-jobs-and-leases). |
 //!
 //! # Schema versions
 //!
@@ -48,6 +49,33 @@
 //! and cancellation fix `purge_not_before` and revoke the key's unredeemed
 //! invitations. The store never reads the filesystem or a clock: pod data
 //! presence, the time, the grace and the quota decision are parameters.
+//!
+//! # Step 3b-2: applications, installations, jobs and leases
+//!
+//! The administrator approves, withdraws, approves again and disables
+//! applications ([`Store::approve_application`] and its siblings). A
+//! member creates an installation ([`Store::create_installation`]); the
+//! controller records the key the signer made and the offered grant
+//! ([`Store::attach_installation_key`]); the member consents, withdraws,
+//! reports cleanup and resumes after a restore. The scheduler and the
+//! member create jobs ([`Store::create_job`], [`Store::run_installation`]);
+//! the controller claims, starts, ends and expires leases and records
+//! results ([`Store::claim_lease`], [`Store::start_lease`],
+//! [`Store::record_result`], [`Store::end_lease_without_result`],
+//! [`Store::expire_lease`]). Suspension, removal, withdrawal and
+//! application disable revoke current leases and cancel jobs in their own
+//! transactions.
+//!
+//! Every transition is one immediate transaction guarded by the row's
+//! current state, its identifier and the generation it was made in, and
+//! appends its audit record in the same transaction; a failed guard
+//! changes nothing and writes no record (E3b.30). Administrator and member
+//! transitions take a [`Mutation`] and a `respond` closure and return
+//! [`Outcome`], with the operation ID bound to the action and the object;
+//! the controller's own transitions return a plain `Result` and act as
+//! [`Actor::System`]. Identifiers are 32 lower-case hexadecimal characters
+//! drawn by the caller: the store has no random source. The lease secret
+//! never reaches the store; a lease holds its SHA-256.
 //!
 //! # Transactions
 //!
@@ -173,9 +201,13 @@
 //! ```
 
 mod app_key;
+mod application;
 mod audit;
 mod db;
 mod error;
+mod installation;
+mod job;
+mod lease;
 mod lifecycle;
 mod membership;
 mod mutation;
@@ -187,6 +219,22 @@ pub use app_key::{
     AppKey, AppKeyError, ConfirmedKeyState, DirectoryAppKey, KeyConfirmation, KeyDisableReason,
     NewAppKey,
 };
+pub use application::{
+    Application, ApplicationDisabled, ApplicationListing, ApplicationState, NewApplication,
+};
+pub use installation::{
+    CleanupRecorded, CleanupReport, Consent, Consented, GrantRecord, GrantState, Installation,
+    InstallationKey, InstallationState, InstallationSummary, InstallationTarget, KeyAttached,
+    NewInstallation, OfferedContainer, Resumed, Withdrawn, WorkspaceMode, MAX_GRANT_CONTAINERS,
+    MAX_SCHEDULE_SECS, MIN_SCHEDULE_SECS,
+};
+pub use job::{
+    Job, JobCounts, JobCreate, JobRef, JobState, NewJob, ResultKind, FIRST_RETRY_DELAY,
+    MAX_ATTEMPTS, SECOND_RETRY_DELAY,
+};
+pub use lease::{
+    ClaimArgs, ExpiryCause, JobResult, Lease, LeaseRef, LeaseState, LeaseViewEntry, ResultOutcome,
+};
 
 pub use audit::{
     action, Actor, AppendAuditError, AuditDetail, AuditEntry, AuditError, AuditRecord, Checkpoint,
@@ -195,8 +243,9 @@ pub use audit::{
 };
 pub use db::DatabaseError;
 pub use error::{
-    ActivateError, ApplyError, ChallengeError, ClaimError, InvitationError, MemberError, OpenError,
-    OperationError, PurgeError, RedeemError, SnapshotError, TokenError,
+    ActivateError, ApplicationError, ApplyError, ChallengeError, ClaimError, InstallationError,
+    InvitationError, JobError, MemberError, OpenError, OperationError, PurgeError, RedeemError,
+    SnapshotError, TokenError,
 };
 pub use lifecycle::{
     ArchiveClaim, ArchivePolicy, Measurement, NewArchive, PodData, PurgeBasis, PurgeProgress,

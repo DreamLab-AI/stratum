@@ -1,0 +1,8 @@
+# Plan Q22 (Step 3b-2): the workspace uses resolver 2, which ignores
+# `rust-version` when it picks versions. With "fallback", `cargo update` and
+# new lock entries prefer versions whose declared `rust-version` is at or
+# below the workspace MSRV (1.89), and fall back to newer ones only when no
+# compatible version exists. It changes how the lockfile moves, not what an
+# existing lock builds.
+[resolver]
+incompatible-rust-versions = "fallback"

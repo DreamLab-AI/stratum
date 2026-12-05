@@ -28,6 +28,7 @@ stratum-node-config.workspace = true
 stratum-node-core.workspace = true
 stratum-signer.workspace = true
 stratum-store.workspace = true
+stratum-work-wire.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -44,6 +45,7 @@ base64.workspace = true
 bech32.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
+stratum-work-wire = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 
 [lints]

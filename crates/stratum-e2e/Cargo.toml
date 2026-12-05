@@ -22,12 +22,14 @@ base64.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 rustix.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-stratum-gate = { path = "../stratum-gate" }
+stratum-gate.workspace = true
 stratum-node-core.workspace = true
 stratum-signer.workspace = true
 stratum-store.workspace = true
+stratum-work-wire.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

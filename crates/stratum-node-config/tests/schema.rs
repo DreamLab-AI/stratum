@@ -65,6 +65,12 @@ fn step_one_field_set_and_classes() {
             ("limits.admission_requests_per_minute", ApplyClass::Live),
             ("limits.min_pod_free_bytes", ApplyClass::Live),
             ("limits.pod_bytes_per_tenant", ApplyClass::Live),
+            ("limits.job_max_cpus", ApplyClass::Live),
+            ("limits.job_max_memory_bytes", ApplyClass::Live),
+            ("limits.job_max_pids", ApplyClass::Live),
+            ("limits.job_max_tmp_bytes", ApplyClass::Live),
+            ("limits.job_max_timeout_secs", ApplyClass::Live),
+            ("runner.max_concurrent_jobs", ApplyClass::Live),
         ],
         "field set"
     );

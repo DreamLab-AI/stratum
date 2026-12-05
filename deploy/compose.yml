@@ -132,12 +132,15 @@ services:
     image: stratum-gate:0.1.0-alpha.3
     restart: unless-stopped
     command:
+      # Each listener binds only the gate's address on one network, through
+      # an alias that exists on that network alone; the gate resolves it
+      # once at start and binds what it names (0.0.0.0 would bind every
+      # network the gate joins). The member listener is on gate-edge, the
+      # network that carries the published port; nothing on gate-pod or
+      # proxy-gate reaches it.
       - --listen
-      - 0.0.0.0:7461
-      # The proxy listener binds only the gate's address on proxy-gate: the
-      # alias below exists on that network alone, and the gate resolves it
-      # once at start and binds what it names (0.0.0.0 would also bind the
-      # listener on gate-pod and gate-edge).
+      - gate-member-listener:7461
+      # The proxy listener is on proxy-gate only.
       - --proxy-listen
       - gate-proxy-listener:7462
       - --bind-private-network
@@ -154,7 +157,9 @@ services:
       - run:/var/lib/stratum-run:ro
     networks:
       gate-pod: {}
-      gate-edge: {}
+      gate-edge:
+        aliases:
+          - gate-member-listener
       proxy-gate:
         aliases:
           - gate-proxy-listener
@@ -325,7 +330,9 @@ volumes:
 
 # Who can reach whom over the network:
 #
-#   host loopback -> gate:7461      gate-edge   (tenants)
+#   host loopback -> gate-member-listener:7461
+#                                   gate-edge   (tenants; the member
+#                                   listener is bound on this network only)
 #   host loopback -> node:7460      node-edge   (the administrator)
 #   gate          -> pod:3000       gate-pod    (tenant requests)
 #   node          -> pod:3000       node-pod    (provisioning, health)

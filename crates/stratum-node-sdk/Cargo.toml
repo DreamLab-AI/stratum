@@ -1,0 +1,27 @@
+[package]
+name = "stratum-node-sdk"
+description = "The job side of a Stratum lease: environment, blocking lease socket client, retry table and result report"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stratum-node-core.workspace = true
+stratum-work-wire.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

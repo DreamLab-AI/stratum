@@ -45,8 +45,20 @@
 //!   administrator's suspend, resume, archive, remove and member-view
 //!   routes; [`Enforcement`] reports whether the gate applies a suspension,
 //!   and [`RemovalArchive`] is an archive reference or a waiver.
-//!   [`ErrorCode`] defines the codes `suspended`, `archive_required` and
-//!   `pod_data_present`.
+//!   [`ErrorCode`] defines the codes Steps 3a and 3b add, from
+//!   `suspended` to `lease_expired`.
+//! - **Applications and installations (Step 3b).** [`ValidManifest`]
+//!   validates an application [`Manifest`] against the node's
+//!   [`JobCeilings`], naming the member and [`ManifestRule`] of a refusal;
+//!   [`ImageId`], [`ContainerPath`], [`MilliCpus`] and [`JobLimits`] are its
+//!   parts. [`render_offered`] renders the [`OfferedGrant`], the WAC
+//!   authorisations a member consents to, byte for byte as the controller
+//!   stores them. [`Schedule`] does the period arithmetic. The tenant and
+//!   administrator route bodies, the identifiers ([`ApplicationId`],
+//!   [`InstallationId`], [`JobId`]), the states and the
+//!   [`EnforcementParts`] of a withdrawal or suspension are in the same
+//!   group, and [`DirectoryAppKey`] is the gate directory's `app_keys`
+//!   entry.
 //! - **Profile document.** [`profile_card_path`] and [`profile_owner`] give
 //!   the one public path per pod and the gate's byte-exact matcher for it;
 //!   [`profile_card`] and [`profile_acl`] are the document and ACL a client
@@ -93,14 +105,19 @@
 mod admission;
 mod claim;
 mod did;
+mod directory;
 mod encoding;
 mod error_code;
 mod event;
+mod grant;
 mod id;
+mod installations;
+mod manifest;
 mod members;
 mod pod_path;
 mod profile;
 mod request;
+mod schedule;
 mod schnorr;
 mod secret;
 
@@ -111,11 +128,29 @@ pub use admission::{
 };
 pub use claim::{CheckClaimError, ClaimBody, ClaimFields, ParseClaimError, CLAIM_BODY_VERSION};
 pub use did::{DidNostr, ParseDidError};
+pub use directory::DirectoryAppKey;
 pub use error_code::ErrorCode;
 pub use event::{ParseEventError, SignedEvent, UnsignedEvent};
+pub use grant::{render_container, render_offered, OfferedContainer, OfferedGrant};
 pub use id::{
     ChallengeId, EventId, InvitationId, OperationId, ParseIdError, Revision, Sha256Digest,
     UnixTime, OPERATION_ID_MAX_LEN,
+};
+pub use installations::{
+    ApplicationActionRequest, ApplicationId, ApplicationList, ApplicationState,
+    ApplicationStateResponse, ApplicationView, ApproveApplicationRequest,
+    ApproveApplicationResponse, Catalogue, CatalogueEntry, CleanupRequest, CleanupResponse,
+    ConsentRequest, ConsentResponse, CreateInstallationRequest, CreateInstallationResponse,
+    EnforcementParts, GrantState, InstallationActionRequest, InstallationId, InstallationList,
+    InstallationState, InstallationView, JobCounts, JobId, JobList, JobOutcome, JobState, JobView,
+    KeyReason, KeyStatus, KeysPart, LeaseState, ResumeInstallationResponse, RunRequest,
+    RunResponse, WithdrawResponse, WorkPart, WorkspaceGrant, WorkspaceSlotState, WorkspaceView,
+};
+pub use manifest::{
+    AclMode, ContainerGrant, ContainerPath, ContainerPathError, ImageId, JobCeilings, JobLimits,
+    Manifest, ManifestError, ManifestLimits, ManifestProfile, ManifestRule, MilliCpus,
+    ParseImageIdError, ParseNameError, PodMethod, ValidManifest, WorkspaceMode, MAX_CONTAINERS,
+    MAX_LABEL_CHARS, MIN_TIMEOUT_SECS,
 };
 pub use members::{
     ArchiveResponse, Enforcement, MemberActionRequest, MemberView, ParseRemovalArchiveError,
@@ -130,6 +165,10 @@ pub use request::{
     verify_request, verify_request_without_body, BodyUncheckedRequest, ExpectedRequest,
     RequestPolicy, RequestPolicyError, RequestTarget, UnverifiedRequest, VerifiedRequest,
     VerifyRequestError, HTTP_AUTH_KIND,
+};
+pub use schedule::{
+    check_schedule_secs, EndedPeriods, Schedule, ScheduleError, MAX_SCHEDULE_SECS,
+    MIN_SCHEDULE_SECS,
 };
 pub use secret::{NostrSecretKey, ParseKeyError, SignError};
 

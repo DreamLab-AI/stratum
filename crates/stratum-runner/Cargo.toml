@@ -1,0 +1,45 @@
+[package]
+name = "stratum-runner"
+description = "The Stratum runner: runner.sock in front of the tenant container daemon, with a fixed job profile and cgroup limit verification"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+# The binary is src/main.rs, discovered by cargo as `stratum-runner`.
+
+[features]
+# The in-process `FakeBackend` and `FakeCgroup`, for tests outside this
+# crate. Never enabled in a shipped binary.
+fake = []
+
+[dependencies]
+anyhow.workspace = true
+# `query` for `GET /v1/containers?owner=`.
+axum = { workspace = true, features = ["query"] }
+# The only crate in the workspace that links bollard (E3b.34).
+bollard.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stratum-node-core.workspace = true
+stratum-work-wire.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -301,6 +301,12 @@ fn member_view(app: &App, member: &Member) -> MemberView {
         cancelled_at: member.cancelled_at(),
         removed_at: member.removed_at(),
         enforcement: enforcement_of(app, member),
+        // The Step 3b-2 parts and the Step 3b-3 workspace: reported once the
+        // enforcement worker computes them.
+        authorisation: None,
+        keys: None,
+        work: None,
+        workspace: None,
         over_quota: member.over_quota(),
         pod_bytes: measurement.map(|m| m.pod_bytes()),
         measured_at: measurement.map(|m| m.measured_at()),

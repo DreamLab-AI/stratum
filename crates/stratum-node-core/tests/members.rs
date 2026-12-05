@@ -20,6 +20,22 @@ fn error_codes_have_the_contract_statuses() {
         ("pod_data_present", 409),
         ("app_forbidden", 403),
         ("rate_limited", 429),
+        ("lease_revoked", 403),
+        ("outside_grant", 403),
+        ("lease_starting", 503),
+        ("lease_expired", 503),
+        ("busy", 503),
+        ("pod_auth_refused", 503),
+        ("key_disabled", 403),
+        ("no_window", 403),
+        ("outside_pod", 403),
+        ("payload_rule", 400),
+        ("application_unavailable", 409),
+        ("image_has_volumes", 409),
+        ("image_absent", 409),
+        ("workspace_unavailable", 409),
+        ("container_identity_conflict", 409),
+        ("create_expired", 409),
     ];
     assert_eq!(ErrorCode::ALL.len(), expected.len(), "defined error codes");
     for (code, status) in expected {
@@ -171,8 +187,12 @@ fn archive_and_member_view_round_trip() {
         measurement_ms: None,
         purge_not_before: Some(UnixTime::from_secs(129)),
         archive: None,
+        authorisation: None,
+        keys: None,
+        work: None,
+        workspace: None,
     };
-    let value = serde_json::to_value(view).expect("serialise");
+    let value = serde_json::to_value(&view).expect("serialise");
     assert_eq!(value["state"], "removed", "state");
     assert_eq!(value["over_quota"], true, "over_quota");
     assert_eq!(

@@ -16,6 +16,19 @@
 //! [`Store::record_measurement`] stores a pod's size and its `over_quota`
 //! flag.
 //!
+//! # Step 3b
+//!
+//! [`Store::suspend_member`] also adds the `suspension` reason to every key
+//! of the member, revokes every current lease of theirs and cancels every
+//! `pending` or `running` job (`key.disabled`, `lease.revoked`,
+//! `job.cancelled`), in its one transaction. [`Store::resume_member`]
+//! removes the `suspension` reason only, enabling a key whose installation
+//! is `active` and which holds no other reason; cancelled jobs stay
+//! cancelled. [`Store::remove_member`] also marks every key for
+//! destruction, revokes anything still current and moves every
+//! `pending_consent` or `active` installation to `removed`
+//! (`installation.removed`); `withdrawn` installations stay `withdrawn`.
+//!
 //! # The directory revision
 //!
 //! The directory revision lives in the controller's memory, not in the
@@ -494,6 +507,18 @@ impl Store {
                 .map(stratum_node_core::OperationId::as_str),
             bound.now(),
         )?;
+        // Step 3b: every live lease of the member revoked and every
+        // pending job cancelled, in this transaction ("Suspension, the
+        // steps it gains").
+        let mut cause = mutation_detail(&bound);
+        cause.insert("cause".to_owned(), "suspension".to_owned());
+        crate::lease::revoke_and_cancel(
+            &tx,
+            crate::lease::Scope::Owner(did),
+            Actor::Principal(admin),
+            &cause,
+            bound.now(),
+        )?;
         let response = respond(&updated);
         mutation::record(&tx, &bound, action::MEMBER_SUSPENDED, &response)?;
         tx.commit()?;
@@ -741,6 +766,26 @@ impl Store {
         )?;
         let revoked = revoke_unredeemed(&tx, did, bound.now())?;
         crate::app_key::mark_member_keys_destroy_pending(&tx, did, current.generation())?;
+        // Step 3b: any lease still current is revoked and its job
+        // cancelled (suspension already did this), and every
+        // `pending_consent` or `active` installation becomes `removed`.
+        let mut cause = mutation_detail(&bound);
+        cause.insert("cause".to_owned(), "removal".to_owned());
+        crate::lease::revoke_and_cancel(
+            &tx,
+            crate::lease::Scope::Owner(did),
+            Actor::Principal(admin),
+            &cause,
+            bound.now(),
+        )?;
+        crate::installation::remove_member_installations(
+            &tx,
+            did,
+            current.generation(),
+            Actor::Principal(admin),
+            &cause,
+            bound.now(),
+        )?;
         let updated = member(&tx, did)?.ok_or(DatabaseError::corrupt("member"))?;
         let mut detail = member_detail(&bound, &updated);
         match basis {

@@ -24,6 +24,11 @@ fn canonical_text_of_the_defaults_is_pinned() {
 backup.age_recipients = []
 federation.egress_enabled = false
 limits.admission_requests_per_minute = 30
+limits.job_max_cpus = 4
+limits.job_max_memory_bytes = 4294967296
+limits.job_max_pids = 512
+limits.job_max_timeout_secs = 3600
+limits.job_max_tmp_bytes = 1073741824
 limits.max_body_bytes = 262144
 limits.max_outstanding_challenges = 16
 limits.max_pod_body_bytes = 16777216
@@ -36,6 +41,7 @@ membership.max_tenants = 8
 membership.removal_grace_days = 30
 node.canonical_origin = \"\"
 node.name = \"stratum\"
+runner.max_concurrent_jobs = 4
 storage.backup_dir = \"/var/lib/stratum/backups\"
 storage.state_dir = \"/var/lib/stratum/state\"
 ",
@@ -83,7 +89,7 @@ fn public_hash_of_the_defaults_is_pinned() {
 }
 
 const PINNED_DEFAULT_HASH: &str =
-    "33c6b7acd29d112dc03edcb005d3cae7bb851f295bc20cc29973c56d1a4e2772";
+    "8a7d1871694d8b2d96a0e114b0816302340400b1b4d98dbeb06f009b34be0018";
 
 #[test]
 fn secret_reference_is_excluded_from_view_and_hash() {
@@ -132,6 +138,12 @@ fn changing_any_public_field_changes_the_hash() {
         Change::new("limits.min_pod_free_bytes", 0),
         Change::new("membership.removal_grace_days", 0),
         Change::new("limits.pod_bytes_per_tenant", 0),
+        Change::new("limits.job_max_cpus", 2),
+        Change::new("limits.job_max_memory_bytes", 1_073_741_824),
+        Change::new("limits.job_max_pids", 256),
+        Change::new("limits.job_max_tmp_bytes", 268_435_456),
+        Change::new("limits.job_max_timeout_secs", 1800),
+        Change::new("runner.max_concurrent_jobs", 1),
     ];
     let public_fields = schema().fields().filter(|f| !f.is_secret_ref()).count();
     assert_eq!(changes.len(), public_fields, "one change per public field");

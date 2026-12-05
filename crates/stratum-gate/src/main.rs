@@ -3,7 +3,6 @@
 //! gate and waits for a signal.
 
 use std::io::Write as _;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -17,10 +16,14 @@ use stratum_gate::{
 #[derive(Debug, Parser)]
 #[command(name = "stratum-gate", version, about = "Stratum gate")]
 struct Cli {
-    /// Listen address; must be a loopback address unless
-    /// --bind-private-network is given.
-    #[arg(long, default_value_t = DEFAULT_LISTEN)]
-    listen: SocketAddr,
+    /// Member listener: IP:PORT, [IPv6]:PORT, or HOST:PORT with a host name
+    /// resolved once at start. A host name binds every address it resolves
+    /// to (all sharing the gate's 256 connections) and is refused if it
+    /// resolves to none; in Compose, give the gate a network alias on
+    /// `gate-edge` alone and pass that alias. Every address must be loopback
+    /// unless --bind-private-network is given.
+    #[arg(long, value_name = "ADDR_OR_HOST:PORT", default_value_t = ProxyListen::Addr(DEFAULT_LISTEN))]
+    listen: ProxyListen,
     /// Optional second listener on `proxy-gate`, for application keys only:
     /// IP:PORT, [IPv6]:PORT, or HOST:PORT with a host name resolved once at
     /// start. A host name binds every address it resolves to (all sharing
@@ -30,8 +33,8 @@ struct Cli {
     /// loopback unless --bind-private-network is given.
     #[arg(long, value_name = "ADDR_OR_HOST:PORT")]
     proxy_listen: Option<ProxyListen>,
-    /// Allow --listen (and --proxy-listen) to be a non-loopback address such
-    /// as 0.0.0.0:7461.
+    /// Allow --listen (and --proxy-listen) to be, or to resolve to, a
+    /// non-loopback address.
     ///
     /// For containers, where a published port reaches the container's own
     /// interface and never its loopback. Giving this flag states that the
@@ -70,7 +73,7 @@ async fn shutdown_signal() -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
     let mut options = GateOptions::new(cli.upstream, cli.run_dir)
-        .with_listen(cli.listen)
+        .with_listen_at(cli.listen)
         .with_body_budget_bytes(cli.body_budget_bytes)
         .with_proxy_body_budget_bytes(cli.proxy_body_budget_bytes);
     if let Some(proxy_listen) = cli.proxy_listen {
@@ -106,6 +109,48 @@ fn main() -> ExitCode {
         Err(err) => {
             let _ = writeln!(std::io::stderr().lock(), "stratum-gate: error: {err:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Parser as _, ProxyListen, DEFAULT_LISTEN};
+
+    fn listen_of(extra: &[&str]) -> Result<ProxyListen, clap::Error> {
+        let mut command_line = vec![
+            "stratum-gate",
+            "--upstream",
+            "pod:3000",
+            "--run-dir",
+            "/run",
+        ];
+        command_line.extend_from_slice(extra);
+        Cli::try_parse_from(command_line).map(|cli| cli.listen)
+    }
+
+    /// E3b.33 (member listener): `--listen` takes the deployment's alias as
+    /// HOST:PORT, a literal address as before, and the loopback default;
+    /// a value that is neither does not parse.
+    #[test]
+    fn e3b_33_listen_flag_takes_a_host_name_or_an_address() {
+        assert_eq!(
+            listen_of(&["--listen", "gate-member-listener:7461"]).expect("host form"),
+            ProxyListen::Host {
+                host: "gate-member-listener".to_owned(),
+                port: 7461
+            }
+        );
+        assert_eq!(
+            listen_of(&["--listen", "0.0.0.0:7461"]).expect("address"),
+            ProxyListen::Addr("0.0.0.0:7461".parse().expect("addr"))
+        );
+        assert_eq!(
+            listen_of(&[]).expect("default"),
+            ProxyListen::Addr(DEFAULT_LISTEN)
+        );
+        for bad in ["gate-member-listener", "under_score:7461", "gate:99999"] {
+            assert!(listen_of(&["--listen", bad]).is_err(), "{bad:?} refused");
         }
     }
 }

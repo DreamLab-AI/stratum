@@ -1,5 +1,5 @@
-//! The error codes Step 3a adds to the JSON error shape, with their HTTP
-//! statuses.
+//! The error codes Steps 3a and 3b add to the JSON error shape, with their
+//! HTTP statuses.
 
 use std::fmt;
 
@@ -7,8 +7,11 @@ use std::fmt;
 ///
 /// Every Stratum error response is `{"error":{"code","message"}}`. The codes
 /// defined before Step 3a are written by the crate that sends them. This
-/// type gives the codes Step 3a adds one definition, shared by the
-/// controller and the gate that send them and the client that reads them.
+/// type gives the codes Steps 3a and 3b add one definition, shared by the
+/// controller, the gate, the proxy, the signer and the runner that send
+/// them and the client and the job library that read them. Signer-internal
+/// codes (`stale_revision`, `no_recipients`) and outcomes that are never an
+/// HTTP answer (`limits_not_applied`, `keys_inconsistent`) are not here.
 ///
 /// # Examples
 ///
@@ -88,6 +91,102 @@ impl ErrorCode {
         status: 429,
     };
 
+    /// `lease_revoked`, 403: the lease was revoked by withdrawal, suspension, application disable or removal. A job exits at once.
+    pub const LEASE_REVOKED: Self = Self {
+        code: "lease_revoked",
+        status: 403,
+    };
+
+    /// `outside_grant`, 403: the request's method or path is outside the installation's grant, or the path is an ACL.
+    pub const OUTSIDE_GRANT: Self = Self {
+        code: "outside_grant",
+        status: 403,
+    };
+
+    /// `lease_starting`, 503: the lease is claimed but not yet started: the runner has not verified the container's limits or the signing window is not open. A job retries.
+    pub const LEASE_STARTING: Self = Self {
+        code: "lease_starting",
+        status: 503,
+    };
+
+    /// `lease_expired`, 503: the proxy holds no live lease view: the controller has not answered its poll for 310 s, or the lease's deadline has passed. A job retries until its cut-off.
+    pub const LEASE_EXPIRED: Self = Self {
+        code: "lease_expired",
+        status: 503,
+    };
+
+    /// `busy`, 503: the proxy (or a signer socket) is at its concurrency limit. A job retries.
+    pub const BUSY: Self = Self {
+        code: "busy",
+        status: 503,
+    };
+
+    /// `pod_auth_refused`, 503: the pod server answered 401, which the proxy relays as retryable: its replay cache is full. A job retries.
+    pub const POD_AUTH_REFUSED: Self = Self {
+        code: "pod_auth_refused",
+        status: 503,
+    };
+
+    /// `key_disabled`, 403: the signer refuses the key: it is disabled, destroyed, unknown or the node key.
+    pub const KEY_DISABLED: Self = Self {
+        code: "key_disabled",
+        status: 403,
+    };
+
+    /// `no_window`, 403: the signer has no signing window open for this key and lease.
+    pub const NO_WINDOW: Self = Self {
+        code: "no_window",
+        status: 403,
+    };
+
+    /// `outside_pod`, 403: the signer refuses a URL that is not the key's origin followed by a non-ACL path in its owner's pod.
+    pub const OUTSIDE_POD: Self = Self {
+        code: "outside_pod",
+        status: 403,
+    };
+
+    /// `payload_rule`, 400: the signer refuses a `payload_sha256` that is malformed, present without a body or absent with one.
+    pub const PAYLOAD_RULE: Self = Self {
+        code: "payload_rule",
+        status: 400,
+    };
+
+    /// `application_unavailable`, 409: an installation names an application that is not `approved`.
+    pub const APPLICATION_UNAVAILABLE: Self = Self {
+        code: "application_unavailable",
+        status: 409,
+    };
+
+    /// `image_has_volumes`, 409: the image's configuration declares a volume, refused at approval and again at create.
+    pub const IMAGE_HAS_VOLUMES: Self = Self {
+        code: "image_has_volumes",
+        status: 409,
+    };
+
+    /// `image_absent`, 409: the runner reports the image ID absent from the tenant daemon.
+    pub const IMAGE_ABSENT: Self = Self {
+        code: "image_absent",
+        status: 409,
+    };
+
+    /// `workspace_unavailable`, 409: an installation asks for a workspace and no slot is available; always the answer to a workspace mode other than `none` in Step 3b-2.
+    pub const WORKSPACE_UNAVAILABLE: Self = Self {
+        code: "workspace_unavailable",
+        status: 409,
+    };
+
+    /// `container_identity_conflict`, 409: the runner found a container with the lease's name whose labels or effective profile differ from the request; it neither starts, stops nor removes it.
+    pub const CONTAINER_IDENTITY_CONFLICT: Self = Self {
+        code: "container_identity_conflict",
+        status: 409,
+    };
+
+    /// `create_expired`, 409: the runner received a create after the controller's monotonic `not_after` and did not begin it.
+    pub const CREATE_EXPIRED: Self = Self {
+        code: "create_expired",
+        status: 409,
+    };
+
     /// Every code this type defines.
     ///
     /// # Examples
@@ -97,12 +196,28 @@ impl ErrorCode {
     ///
     /// assert!(ErrorCode::ALL.iter().all(|c| ErrorCode::from_code(c.as_str()) == Some(*c)));
     /// ```
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 21] = [
         Self::SUSPENDED,
         Self::ARCHIVE_REQUIRED,
         Self::POD_DATA_PRESENT,
         Self::APP_FORBIDDEN,
         Self::RATE_LIMITED,
+        Self::LEASE_REVOKED,
+        Self::OUTSIDE_GRANT,
+        Self::LEASE_STARTING,
+        Self::LEASE_EXPIRED,
+        Self::BUSY,
+        Self::POD_AUTH_REFUSED,
+        Self::KEY_DISABLED,
+        Self::NO_WINDOW,
+        Self::OUTSIDE_POD,
+        Self::PAYLOAD_RULE,
+        Self::APPLICATION_UNAVAILABLE,
+        Self::IMAGE_HAS_VOLUMES,
+        Self::IMAGE_ABSENT,
+        Self::WORKSPACE_UNAVAILABLE,
+        Self::CONTAINER_IDENTITY_CONFLICT,
+        Self::CREATE_EXPIRED,
     ];
 
     /// Returns the code as it appears in `error.code`.

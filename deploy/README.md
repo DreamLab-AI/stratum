@@ -10,7 +10,7 @@ All commands run from the repository root. `stratum` is the client: install it w
 |---|---|---|---|
 | `node` | `stratum-node` (`stratumd`, `stratum-signer` for `keymove`, `stratum`) | The state volume (store, bootstrap token, backups — no private keys). The control directory (pod admin key). Read-only access to `signer-admin` and `pods`. | `127.0.0.1:7460` on the host: the administrator API and setup page. Two Unix sockets in `run`, for the gate. |
 | `signer` | `stratum-signer` (`stratum-signer` alone) | The `keys` volume (version 2 keystore: node key, application keys, export recipients). Creates `signer-admin.sock` and `signer-app.sock`. | No network (`network_mode: none`); Unix sockets only. |
-| `gate` | `stratum-gate` | Nothing durable: no key, no database, no state. Mounts only `run` read-only. | `127.0.0.1:7461` on the host (members) and port 7462 on internal `proxy-gate` only (applications; not published), bound to the gate's address on that network through the alias `gate-proxy-listener`. |
+| `gate` | `stratum-gate` | Nothing durable: no key, no database, no state. Mounts only `run` read-only. | `127.0.0.1:7461` on the host (members), the listener bound to the gate's `gate-edge` address alone through the alias `gate-member-listener`; and port 7462 on internal `proxy-gate` only (applications; not published), bound to the gate's address on that network through the alias `gate-proxy-listener`. |
 | `pod` | `stratum-pod` (`stratum-pod-launch`, `solid-pod-rs-server` 0.5.0-alpha.26) | The pod data volume. Read-only access to the control directory. | Port 3000 on `gate-pod` and `node-pod` only. Nothing is published, and neither network has a route out. |
 | `restore` | `stratum-node` | Runs `stratumd restore` once, with no network, installing `state`, `keys` and `pods`. Behind the `restore` profile. | — |
 | `purge` | `stratum-node` | Runs `stratumd purge` once, with no network, to delete one removed member's pod data. Behind the `purge` profile. | — |
@@ -65,7 +65,7 @@ Five networks, each joining only the ends that need it:
 | `gate-pod` (internal) | gate, pod | Requests the gate has admitted |
 | `node-pod` (internal) | node, pod | Provisioning and health checks |
 | `proxy-gate` (internal) | gate (and proxy in Step 3b-2) | Application-key pod requests on the gate's second listener (`gate-proxy-listener:7462`; the alias exists on this network only, so the listener is bound nowhere else) |
-| `gate-edge` | gate | The gate's member port on the host's loopback address |
+| `gate-edge` | gate | The gate's member port on the host's loopback address (`gate-member-listener:7461`; the alias exists on this network only, so the member listener is bound nowhere else, and Docker forwards the published port to the gate's address on this network, the only non-internal one it joins) |
 | `node-edge` | node | The administrator port on the host's loopback address |
 
 `signer`, `restore`, `purge`, `signer-recipients` and `keymove` have `network_mode: none`. The gate and the node share no network: they talk only over the Unix sockets in the `run` volume, which the gate mounts read-only, so a compromised gate cannot reach the administrator API or remove the sockets. The pod server has no published port and no route out of the host. Address masquerading is off on the two edge networks, so the gate and the node cannot open connections to the outside either.

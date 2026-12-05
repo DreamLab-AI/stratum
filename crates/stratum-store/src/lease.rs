@@ -1,0 +1,1240 @@
+//! Leases: the node's record that one attempt may act now (Step 3b-2).
+//!
+//! | From | To | By | Audit |
+//! |---|---|---|---|
+//! | — (job `pending`) | `claimed` (job `running`) | [`Store::claim_lease`] | `lease.claimed` |
+//! | `claimed` | `started` | [`Store::start_lease`] (counts the attempt) | `lease.started` |
+//! | `started` | `ended` (job `succeeded`, `conflict` or `failed`) | [`Store::record_result`] | `job.succeeded`, `job.conflict`, or `lease.ended` + `job.failed` |
+//! | `started` | `ended` (job `pending` or `failed`) | [`Store::end_lease_without_result`] | `lease.ended`, `job.failed` when final |
+//! | `claimed`, `started` | `expired` (job `pending` or `failed`) | [`Store::expire_lease`], [`Store::expire_leases_after_restore`] | `lease.expired`, `job.failed` when final |
+//! | `claimed`, `started` | `revoked` (job `cancelled`) | withdrawal, suspension, application disable, removal | `lease.revoked`, `job.cancelled` |
+//!
+//! A lease is **current** in `claimed` or `started` only. The store holds
+//! the SHA-256 of the lease secret and never the secret; no audit record
+//! holds either. A transition whose guard fails changes nothing and writes
+//! no record, so a start acknowledgement, an exit or a deadline that
+//! arrives for a lease that is not current, or for a terminal job, is
+//! refused with nothing written (E3b.19, E3b.30).
+
+use std::fmt;
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use stratum_node_core::{DidNostr, MemberState, UnixTime};
+
+use crate::app_key::fetch_app_key;
+use crate::application::{fetch_application, is_record_id, ApplicationState};
+use crate::audit::{self, action, Actor, AuditDetail};
+use crate::db::{
+    bytes32_from_sql, did_from_sql, from_sql_int, time_from_sql, time_to_sql, to_sql_int,
+    DatabaseError,
+};
+use crate::error::JobError;
+use crate::installation::{fetch_installation, InstallationState};
+use crate::job::{
+    fetch_job, job_detail, next_eligible, read_job, Job, JobRef, JobState, ResultKind, MAX_ATTEMPTS,
+};
+use crate::membership::member;
+use crate::schema::DB_SCHEMA_VERSION;
+use crate::store::Store;
+
+/// The state of a lease, as the schema's `CHECK` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LeaseState {
+    /// Claimed; the container is not yet recorded started.
+    Claimed,
+    /// The container started with its limits verified, and the window is
+    /// open.
+    Started,
+    /// Ended by a result or an exit.
+    Ended,
+    /// Revoked by withdrawal, suspension, application disable or removal.
+    Revoked,
+    /// Expired at its deadline, after a lost claim, or at a restore.
+    Expired,
+}
+
+impl LeaseState {
+    /// Every state, in the schema's order.
+    pub const ALL: [Self; 5] = [
+        Self::Claimed,
+        Self::Started,
+        Self::Ended,
+        Self::Revoked,
+        Self::Expired,
+    ];
+
+    /// Returns the stored and wire name of this state.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claimed => "claimed",
+            Self::Started => "started",
+            Self::Ended => "ended",
+            Self::Revoked => "revoked",
+            Self::Expired => "expired",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, DatabaseError> {
+        Self::ALL
+            .into_iter()
+            .find(|state| state.as_str() == text)
+            .ok_or_else(|| DatabaseError::corrupt("lease state"))
+    }
+
+    /// Returns `true` for `claimed` and `started`.
+    pub const fn is_current(self) -> bool {
+        matches!(self, Self::Claimed | Self::Started)
+    }
+}
+
+impl fmt::Display for LeaseState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One stored lease. It holds the SHA-256 of the lease secret, never the
+/// secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    id: String,
+    job_id: String,
+    installation_id: String,
+    owner: DidNostr,
+    generation: u64,
+    attempt: u64,
+    state: LeaseState,
+    secret_sha256: [u8; 32],
+    deadline: UnixTime,
+    container_name: Option<String>,
+    result_body_sha256: Option<[u8; 32]>,
+    claimed_at: UnixTime,
+    started_at: Option<UnixTime>,
+    ended_at: Option<UnixTime>,
+}
+
+impl Lease {
+    /// Returns the lease ID (32 lower-case hex, the signer's `LeaseId`).
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the job.
+    pub fn job_id(&self) -> &str {
+        &self.job_id
+    }
+
+    /// Returns the installation.
+    pub fn installation_id(&self) -> &str {
+        &self.installation_id
+    }
+
+    /// Returns the installation's owner.
+    pub fn owner(&self) -> DidNostr {
+        self.owner
+    }
+
+    /// Returns the generation the lease was claimed in.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the attempt number, from 1: the job's counted attempts plus
+    /// one at the claim.
+    pub fn attempt(&self) -> u64 {
+        self.attempt
+    }
+
+    /// Returns the lease's state.
+    pub fn state(&self) -> LeaseState {
+        self.state
+    }
+
+    /// Returns the SHA-256 of the lease secret.
+    pub fn secret_sha256(&self) -> [u8; 32] {
+        self.secret_sha256
+    }
+
+    /// Returns the deadline (claim time plus the timeout, plan Q20).
+    pub fn deadline(&self) -> UnixTime {
+        self.deadline
+    }
+
+    /// Returns the container name the runner answered, once started.
+    pub fn container_name(&self) -> Option<&str> {
+        self.container_name.as_deref()
+    }
+
+    /// Returns the SHA-256 of the canonical result body, once a result is
+    /// recorded.
+    pub fn result_body_sha256(&self) -> Option<[u8; 32]> {
+        self.result_body_sha256
+    }
+
+    /// Returns when the lease was claimed.
+    pub fn claimed_at(&self) -> UnixTime {
+        self.claimed_at
+    }
+
+    /// Returns when the lease was recorded started.
+    pub fn started_at(&self) -> Option<UnixTime> {
+        self.started_at
+    }
+
+    /// Returns when the lease stopped being current.
+    pub fn ended_at(&self) -> Option<UnixTime> {
+        self.ended_at
+    }
+
+    fn to_ref(&self) -> LeaseRef {
+        LeaseRef {
+            lease: self.id.clone(),
+            job: self.job_id.clone(),
+            installation: self.installation_id.clone(),
+            owner: self.owner,
+            generation: self.generation,
+        }
+    }
+}
+
+/// A lease a transaction revoked or expired: what the controller needs to
+/// close its window, drop it from the proxy view and stop its container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseRef {
+    /// The lease ID.
+    pub lease: String,
+    /// The job.
+    pub job: String,
+    /// The installation.
+    pub installation: String,
+    /// The owner.
+    pub owner: DidNostr,
+    /// The generation the lease was claimed in.
+    pub generation: u64,
+}
+
+/// The arguments of [`Store::claim_lease`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimArgs {
+    /// The new lease ID: 32 lower-case hex.
+    pub lease: String,
+    /// The SHA-256 of the lease secret the controller generated. The secret
+    /// itself never reaches the store.
+    pub secret_sha256: [u8; 32],
+    /// The deadline: the claim time plus the manifest's `timeout_secs`.
+    pub deadline: UnixTime,
+    /// The claim time.
+    pub now: UnixTime,
+    /// `runner.max_concurrent_jobs`: the claim is refused when this many
+    /// leases are already current, counted in the same transaction.
+    pub max_current: u64,
+}
+
+/// A job's result as the proxy relays it, without the lease ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobResult {
+    /// The reported outcome.
+    pub outcome: ResultKind,
+    /// The result resource's path, for an outcome that names one.
+    pub resource: Option<String>,
+    /// The result resource's SHA-256, for an outcome that names one.
+    pub sha256: Option<[u8; 32]>,
+    /// The result resource's length, for an outcome that names one.
+    pub length: Option<u64>,
+}
+
+impl JobResult {
+    fn is_consistent(&self) -> bool {
+        let named = self.resource.is_some() && self.sha256.is_some() && self.length.is_some();
+        let none = self.resource.is_none() && self.sha256.is_none() && self.length.is_none();
+        if self.outcome.names_resource() {
+            named
+        } else {
+            none
+        }
+    }
+}
+
+/// What [`Store::record_result`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResultOutcome {
+    /// The result was recorded now; the job is in its final state. The
+    /// stored acknowledgement is the bytes `respond` returned.
+    Recorded {
+        /// The job after the result.
+        job: Job,
+        /// The acknowledgement bytes, as stored.
+        ack: Vec<u8>,
+    },
+    /// The lease already holds a result with this body hash: the stored
+    /// acknowledgement, byte for byte. Nothing was written.
+    Identical(Vec<u8>),
+    /// A different body for a lease with a recorded result, or a result for
+    /// a lease that is not `started` (or whose job is not `running`) and
+    /// has none: 409. Nothing was written.
+    Conflict,
+}
+
+/// Why [`Store::expire_lease`] expires a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExpiryCause {
+    /// The deadline passed: a `claimed` or `started` lease, refused before
+    /// its deadline.
+    Deadline,
+    /// The claiming controller process is gone, so the secret is lost and
+    /// the claim cannot be resumed: a `claimed` lease only. When the
+    /// runner lists the lease's container with a start time the attempt
+    /// counts, in the same transaction; otherwise it does not.
+    ClaimLost {
+        /// The runner lists the container with a start time.
+        container_started: bool,
+    },
+}
+
+/// One entry of the proxy's lease view ([`Store::lease_view`]): the lease
+/// with the installation's key and the application's manifest joined in.
+/// The controller reads `containers` and `max_body_bytes` from the
+/// manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseViewEntry {
+    /// The lease.
+    pub lease: Lease,
+    /// The installation's application key.
+    pub app_pk: DidNostr,
+    /// The application.
+    pub application: String,
+    /// The application's manifest, as stored at approval.
+    pub manifest_json: String,
+}
+
+/// What a revocation covers.
+#[derive(Clone, Copy)]
+pub(crate) enum Scope<'a> {
+    /// One installation (withdrawal).
+    Installation(&'a str),
+    /// Every installation of an owner (suspension, removal).
+    Owner(DidNostr),
+    /// Every installation of an application (application disable).
+    Application(&'a str),
+}
+
+impl Scope<'_> {
+    fn clause(&self) -> (&'static str, String) {
+        match self {
+            Self::Installation(id) => ("i.id = ?1", (*id).to_owned()),
+            Self::Owner(did) => ("i.owner = ?1", did.to_string()),
+            Self::Application(id) => ("i.application_id = ?1", (*id).to_owned()),
+        }
+    }
+}
+
+const LEASE_COLUMNS: &str = "l.id, l.job_id, l.installation_id, l.owner, l.generation, l.attempt, \
+     l.state, l.secret_sha256, l.deadline, l.container_name, l.result_body_sha256, l.claimed_at, \
+     l.started_at, l.ended_at";
+
+fn read_lease(row: &Row<'_>) -> Result<Lease, DatabaseError> {
+    let state: String = row.get(6)?;
+    let secret: Vec<u8> = row.get(7)?;
+    let body: Option<Vec<u8>> = row.get(10)?;
+    Ok(Lease {
+        id: row.get(0)?,
+        job_id: row.get(1)?,
+        installation_id: row.get(2)?,
+        owner: did_from_sql(&row.get::<_, String>(3)?)?,
+        generation: from_sql_int(row.get(4)?, "generation")?,
+        attempt: from_sql_int(row.get(5)?, "attempt")?,
+        state: LeaseState::parse(&state)?,
+        secret_sha256: bytes32_from_sql(&secret, "secret_sha256")?,
+        deadline: time_from_sql(row.get(8)?)?,
+        container_name: row.get(9)?,
+        result_body_sha256: body
+            .as_deref()
+            .map(|bytes| bytes32_from_sql(bytes, "result_body_sha256"))
+            .transpose()?,
+        claimed_at: time_from_sql(row.get(11)?)?,
+        started_at: row
+            .get::<_, Option<i64>>(12)?
+            .map(time_from_sql)
+            .transpose()?,
+        ended_at: row
+            .get::<_, Option<i64>>(13)?
+            .map(time_from_sql)
+            .transpose()?,
+    })
+}
+
+fn query_leases(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Lease>, DatabaseError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params, |row| Ok(read_lease(row)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter().collect()
+}
+
+fn fetch_lease(conn: &Connection, id: &str) -> Result<Option<Lease>, DatabaseError> {
+    let sql = format!("SELECT {LEASE_COLUMNS} FROM lease l WHERE l.id = ?1");
+    conn.query_row(&sql, [id], |row| Ok(read_lease(row)))
+        .optional()?
+        .transpose()
+}
+
+fn lease_detail(base: &AuditDetail, lease: &Lease) -> AuditDetail {
+    let mut detail = base.clone();
+    detail.insert("target".to_owned(), lease.id.clone());
+    detail.insert("job".to_owned(), lease.job_id.clone());
+    detail.insert("installation".to_owned(), lease.installation_id.clone());
+    detail.insert("owner".to_owned(), lease.owner.to_string());
+    detail.insert("generation".to_owned(), lease.generation.to_string());
+    detail.insert("attempt".to_owned(), lease.attempt.to_string());
+    detail
+}
+
+fn current_lease_count(conn: &Connection) -> Result<u64, DatabaseError> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM lease WHERE state IN ('claimed', 'started')",
+        [],
+        |row| row.get(0),
+    )?;
+    from_sql_int(count, "lease count")
+}
+
+/// Revokes every current lease and cancels every `pending` or `running`
+/// job in `scope`, inside the caller's transaction, appending
+/// `lease.revoked` and `job.cancelled` (each with `base` merged in).
+pub(crate) fn revoke_and_cancel(
+    tx: &Connection,
+    scope: Scope<'_>,
+    actor: Actor,
+    base: &AuditDetail,
+    now: UnixTime,
+) -> Result<(Vec<LeaseRef>, Vec<JobRef>), DatabaseError> {
+    let (clause, key) = scope.clause();
+    let at = time_to_sql(now)?;
+    let sql = format!(
+        "SELECT {LEASE_COLUMNS} FROM lease l JOIN installation i ON i.id = l.installation_id \
+         WHERE {clause} AND l.state IN ('claimed', 'started') ORDER BY l.id"
+    );
+    let leases = query_leases(tx, &sql, [&key])?;
+    let mut revoked = Vec::with_capacity(leases.len());
+    for lease in leases {
+        let changed = tx.execute(
+            "UPDATE lease SET state = 'revoked', ended_at = ?2 \
+             WHERE id = ?1 AND state IN ('claimed', 'started')",
+            params![lease.id, at],
+        )?;
+        if changed == 1 {
+            let mut detail = lease_detail(base, &lease);
+            detail.insert("from".to_owned(), lease.state.as_str().to_owned());
+            audit::append(tx, now, actor, action::LEASE_REVOKED, &detail)?;
+            revoked.push(lease.to_ref());
+        }
+    }
+    let sql = format!(
+        "SELECT j.id, j.installation_id, j.period, j.generation, j.state, j.attempts, \
+         j.next_eligible_at, j.outcome, j.result_resource, j.result_sha256, j.result_length, \
+         j.exit_code, j.created_at, j.updated_at, i.owner \
+         FROM job j JOIN installation i ON i.id = j.installation_id \
+         WHERE {clause} AND j.state IN ('pending', 'running') ORDER BY j.id"
+    );
+    let jobs: Vec<(Job, DidNostr)> = {
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt
+            .query_map([&key], |row| {
+                Ok(read_job(row).and_then(|job| {
+                    let owner: String = row.get(14)?;
+                    Ok((job, did_from_sql(&owner)?))
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().collect::<Result<Vec<_>, _>>()?
+    };
+    let mut cancelled = Vec::with_capacity(jobs.len());
+    for (job, owner) in jobs {
+        let changed = tx.execute(
+            "UPDATE job SET state = 'cancelled', updated_at = ?2 \
+             WHERE id = ?1 AND state IN ('pending', 'running')",
+            params![job.id(), at],
+        )?;
+        if changed == 1 {
+            let mut detail = job_detail(base, &job, owner);
+            detail.insert("from".to_owned(), job.state().as_str().to_owned());
+            audit::append(tx, now, actor, action::JOB_CANCELLED, &detail)?;
+            cancelled.push(JobRef {
+                job: job.id().to_owned(),
+                installation: job.installation_id().to_owned(),
+                owner,
+            });
+        }
+    }
+    Ok((revoked, cancelled))
+}
+
+/// What [`requeue_or_fail`] needs about the lease that stopped.
+#[derive(Clone, Copy)]
+struct AfterLease {
+    /// The job's counted attempts after this lease.
+    attempts: u64,
+    /// The exit code the runner read, if any.
+    exit_code: Option<i64>,
+    actor: Actor,
+    owner: DidNostr,
+    now: UnixTime,
+}
+
+/// After a lease stops being current without success: the job returns to
+/// `pending` (eligible after the retry delay) while it has attempts left,
+/// and is `failed` (with `job.failed`) otherwise. `attempts` is the job's
+/// counted attempts after this lease.
+fn requeue_or_fail(
+    tx: &Connection,
+    job: &Job,
+    after: &AfterLease,
+    base: &AuditDetail,
+) -> Result<Job, DatabaseError> {
+    let AfterLease {
+        attempts,
+        exit_code,
+        actor,
+        owner,
+        now,
+    } = *after;
+    let at = time_to_sql(now)?;
+    if attempts >= MAX_ATTEMPTS {
+        tx.execute(
+            "UPDATE job SET state = 'failed', attempts = ?2, exit_code = coalesce(?3, exit_code), \
+             next_eligible_at = NULL, updated_at = ?4 WHERE id = ?1 AND state = 'running'",
+            params![job.id(), to_sql_int(attempts)?, exit_code, at],
+        )?;
+        let updated = fetch_job(tx, job.id())?.ok_or(DatabaseError::corrupt("job"))?;
+        let mut detail = job_detail(base, &updated, owner);
+        detail.insert("attempts".to_owned(), attempts.to_string());
+        detail.insert("reason".to_owned(), "attempts_exhausted".to_owned());
+        audit::append(tx, now, actor, action::JOB_FAILED, &detail)?;
+        Ok(updated)
+    } else {
+        let eligible = next_eligible(now, attempts)?;
+        tx.execute(
+            "UPDATE job SET state = 'pending', attempts = ?2, exit_code = coalesce(?3, exit_code), \
+             next_eligible_at = ?4, updated_at = ?5 WHERE id = ?1 AND state = 'running'",
+            params![
+                job.id(),
+                to_sql_int(attempts)?,
+                exit_code,
+                time_to_sql(eligible)?,
+                at
+            ],
+        )?;
+        Ok(fetch_job(tx, job.id())?.ok_or(DatabaseError::corrupt("job"))?)
+    }
+}
+
+/// Reads a lease and its `running` job, refusing a lease that is not in one
+/// of `from` or whose job is not `running`.
+fn current_with_job(
+    tx: &Connection,
+    lease: &str,
+    from: &[LeaseState],
+) -> Result<(Lease, Job), JobError> {
+    let found = fetch_lease(tx, lease)?.ok_or(JobError::UnknownLease)?;
+    if !from.contains(&found.state) {
+        return Err(JobError::LeaseNotCurrent { state: found.state });
+    }
+    let job = fetch_job(tx, &found.job_id)?.ok_or(DatabaseError::corrupt("job"))?;
+    if job.state() != JobState::Running {
+        return Err(JobError::JobNotRunning { state: job.state() });
+    }
+    Ok((found, job))
+}
+
+impl Store {
+    /// Claims a lease for a job's next attempt: lease `claimed`, job
+    /// `pending → running` (controller, under the owner's lock).
+    ///
+    /// In one immediate transaction, all read together: the lease ID is
+    /// well formed and unused; the job is `pending`, eligible at
+    /// `args.now`, with attempts left; its installation is `active` in the
+    /// job's generation; the owner is `active` in that generation; the
+    /// installation's key is attached, enabled, not destroyed and not
+    /// pending destruction; the application is not `disabled`; the deadline
+    /// is after `args.now`; and fewer than `args.max_current` leases are
+    /// current. The lease is inserted with attempt = counted attempts + 1,
+    /// the job becomes `running`, and `lease.claimed` (actor `system`) is
+    /// appended.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::InvalidId`], [`JobError::UnknownJob`],
+    /// [`JobError::JobNotPending`], [`JobError::AttemptsExhausted`],
+    /// [`JobError::NotYetEligible`], [`JobError::InstallationNotActive`],
+    /// [`JobError::GenerationMismatch`], [`JobError::MemberNotActive`],
+    /// [`JobError::ApplicationDisabled`], [`JobError::KeyNotEnabled`],
+    /// [`JobError::InvalidDeadline`], [`JobError::AtCapacity`],
+    /// [`JobError::LeaseExists`] and [`JobError::Database`].
+    pub fn claim_lease(&mut self, job: &str, args: &ClaimArgs) -> Result<Lease, JobError> {
+        let tx = self.write()?;
+        if !is_record_id(&args.lease) {
+            return Err(JobError::InvalidId);
+        }
+        let found = fetch_job(&tx, job)?.ok_or(JobError::UnknownJob)?;
+        if found.state() != JobState::Pending {
+            return Err(JobError::JobNotPending {
+                state: found.state(),
+            });
+        }
+        if found.attempts() >= MAX_ATTEMPTS {
+            return Err(JobError::AttemptsExhausted);
+        }
+        if let Some(at) = found.next_eligible_at() {
+            if at > args.now {
+                return Err(JobError::NotYetEligible { at });
+            }
+        }
+        let installation = fetch_installation(&tx, found.installation_id())?
+            .ok_or(DatabaseError::corrupt("installation"))?;
+        if installation.state() != InstallationState::Active {
+            return Err(JobError::InstallationNotActive {
+                state: installation.state(),
+            });
+        }
+        if installation.generation() != found.generation() {
+            return Err(JobError::GenerationMismatch);
+        }
+        let owner = member(&tx, installation.owner())?.ok_or(JobError::MemberNotActive)?;
+        if owner.state() != MemberState::Active || owner.generation() != found.generation() {
+            return Err(JobError::MemberNotActive);
+        }
+        let application = fetch_application(&tx, installation.application_id())?
+            .ok_or(DatabaseError::corrupt("application"))?;
+        if application.state() == ApplicationState::Disabled {
+            return Err(JobError::ApplicationDisabled);
+        }
+        let key = match installation.app_pk() {
+            Some(pk) => fetch_app_key(&tx, pk)?,
+            None => None,
+        };
+        let key_ok = key.is_some_and(|key| {
+            key.is_enabled()
+                && !key.is_destroyed()
+                && !key.is_destroy_pending()
+                && key.generation() == found.generation()
+        });
+        if !key_ok {
+            return Err(JobError::KeyNotEnabled);
+        }
+        if args.deadline <= args.now {
+            return Err(JobError::InvalidDeadline);
+        }
+        let current = current_lease_count(&tx)?;
+        if current >= args.max_current {
+            return Err(JobError::AtCapacity { current });
+        }
+        if fetch_lease(&tx, &args.lease)?.is_some() {
+            return Err(JobError::LeaseExists);
+        }
+        let attempt = found
+            .attempts()
+            .checked_add(1)
+            .ok_or_else(DatabaseError::out_of_range)?;
+        let at = time_to_sql(args.now)?;
+        tx.execute(
+            "INSERT INTO lease (id, job_id, installation_id, owner, generation, attempt, state, \
+             secret_sha256, deadline, claimed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'claimed', ?7, ?8, ?9)",
+            params![
+                args.lease,
+                found.id(),
+                found.installation_id(),
+                installation.owner().to_string(),
+                to_sql_int(found.generation())?,
+                to_sql_int(attempt)?,
+                &args.secret_sha256[..],
+                time_to_sql(args.deadline)?,
+                at
+            ],
+        )?;
+        let changed = tx.execute(
+            "UPDATE job SET state = 'running', updated_at = ?2 WHERE id = ?1 AND state = 'pending'",
+            params![found.id(), at],
+        )?;
+        if changed != 1 {
+            return Err(JobError::JobNotPending {
+                state: found.state(),
+            });
+        }
+        let lease = fetch_lease(&tx, &args.lease)?.ok_or(DatabaseError::corrupt("lease"))?;
+        let mut detail = lease_detail(&AuditDetail::new(), &lease);
+        detail.insert("deadline".to_owned(), args.deadline.as_secs().to_string());
+        detail.insert("period".to_owned(), found.period().to_string());
+        audit::append(&tx, args.now, Actor::System, action::LEASE_CLAIMED, &detail)?;
+        tx.commit()?;
+        Ok(lease)
+    }
+
+    /// Records a lease `claimed → started` and counts the attempt
+    /// (controller, once the proxy holds the lease, the runner reports the
+    /// container running with its limits verified and the window is open).
+    ///
+    /// In one immediate transaction: the lease must be `claimed`, its job
+    /// `running`, and the owner `active` in the lease's generation. The
+    /// container name and start time are stored, the job's counted attempts
+    /// rise by one, and `lease.started` (actor `system`, with the container
+    /// name) is appended.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::UnknownLease`], [`JobError::LeaseNotCurrent`],
+    /// [`JobError::JobNotRunning`], [`JobError::MemberNotActive`] and
+    /// [`JobError::Database`].
+    pub fn start_lease(
+        &mut self,
+        lease: &str,
+        container_name: &str,
+        now: UnixTime,
+    ) -> Result<Lease, JobError> {
+        let tx = self.write()?;
+        let (found, job) = current_with_job(&tx, lease, &[LeaseState::Claimed])?;
+        let owner = member(&tx, found.owner)?.ok_or(JobError::MemberNotActive)?;
+        if owner.state() != MemberState::Active || owner.generation() != found.generation {
+            return Err(JobError::MemberNotActive);
+        }
+        let at = time_to_sql(now)?;
+        let changed = tx.execute(
+            "UPDATE lease SET state = 'started', container_name = ?2, started_at = ?3 \
+             WHERE id = ?1 AND state = 'claimed'",
+            params![found.id, container_name, at],
+        )?;
+        if changed != 1 {
+            return Err(JobError::LeaseNotCurrent { state: found.state });
+        }
+        tx.execute(
+            "UPDATE job SET attempts = attempts + 1, updated_at = ?2 \
+             WHERE id = ?1 AND state = 'running'",
+            params![job.id(), at],
+        )?;
+        let updated = fetch_lease(&tx, lease)?.ok_or(DatabaseError::corrupt("lease"))?;
+        let mut detail = lease_detail(&AuditDetail::new(), &updated);
+        detail.insert("container".to_owned(), container_name.to_owned());
+        audit::append(&tx, now, Actor::System, action::LEASE_STARTED, &detail)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Records the result a job reported through the proxy: the
+    /// acknowledgement (`POST /internal/v1/results`, E3b.18).
+    ///
+    /// In one immediate transaction:
+    ///
+    /// - a lease that already holds a result returns
+    ///   [`ResultOutcome::Identical`] with the stored acknowledgement when
+    ///   `body_sha256` matches, and [`ResultOutcome::Conflict`] when it does
+    ///   not; neither writes anything, so one lease gets exactly one
+    ///   `job.succeeded`;
+    /// - a lease that is not `started`, or whose job is not `running`, or
+    ///   whose generation is not the owner's current one, is
+    ///   [`ResultOutcome::Conflict`] and writes nothing;
+    /// - otherwise the lease becomes `ended` with the body hash and the
+    ///   acknowledgement `respond` returns, and the job takes the state of
+    ///   [`ResultKind::job_state`] with the outcome, resource, SHA-256,
+    ///   length and body hash; the record is `job.succeeded`, `job.conflict`,
+    ///   or `lease.ended` then `job.failed` (actor `system`, never the
+    ///   body).
+    ///
+    /// `body_sha256` is the SHA-256 of the canonical result body the
+    /// controller and the proxy agree on; the store does not compute it.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::UnknownLease`], [`JobError::InvalidResult`] (checked
+    /// before anything is written) and [`JobError::Database`].
+    pub fn record_result<F>(
+        &mut self,
+        lease: &str,
+        result: &JobResult,
+        body_sha256: [u8; 32],
+        now: UnixTime,
+        respond: F,
+    ) -> Result<ResultOutcome, JobError>
+    where
+        F: FnOnce(&Job) -> Vec<u8>,
+    {
+        let tx = self.write()?;
+        let found = fetch_lease(&tx, lease)?.ok_or(JobError::UnknownLease)?;
+        if let Some(stored) = found.result_body_sha256 {
+            if stored != body_sha256 {
+                return Ok(ResultOutcome::Conflict);
+            }
+            let ack: Option<Vec<u8>> = tx.query_row(
+                "SELECT result_response FROM lease WHERE id = ?1",
+                [lease],
+                |row| row.get(0),
+            )?;
+            return Ok(ResultOutcome::Identical(
+                ack.ok_or(DatabaseError::corrupt("result_response"))?,
+            ));
+        }
+        if !result.is_consistent() {
+            return Err(JobError::InvalidResult);
+        }
+        if found.state != LeaseState::Started {
+            return Ok(ResultOutcome::Conflict);
+        }
+        let job = fetch_job(&tx, &found.job_id)?.ok_or(DatabaseError::corrupt("job"))?;
+        if job.state() != JobState::Running {
+            return Ok(ResultOutcome::Conflict);
+        }
+        let owner_generation = member(&tx, found.owner)?.map(|owner| owner.generation());
+        if owner_generation != Some(found.generation) {
+            return Ok(ResultOutcome::Conflict);
+        }
+        let state = result.outcome.job_state();
+        let at = time_to_sql(now)?;
+        let length = result.length.map(to_sql_int).transpose()?;
+        let changed = tx.execute(
+            "UPDATE job SET state = ?2, outcome = ?3, result_resource = ?4, result_sha256 = ?5, \
+             result_length = ?6, result_body_sha256 = ?7, next_eligible_at = NULL, updated_at = ?8 \
+             WHERE id = ?1 AND state = 'running'",
+            params![
+                job.id(),
+                state.as_str(),
+                result.outcome.as_str(),
+                result.resource,
+                result.sha256.as_ref().map(|sha| &sha[..]),
+                length,
+                &body_sha256[..],
+                at
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(ResultOutcome::Conflict);
+        }
+        let updated_job = fetch_job(&tx, job.id())?.ok_or(DatabaseError::corrupt("job"))?;
+        let ack = respond(&updated_job);
+        let changed = tx.execute(
+            "UPDATE lease SET state = 'ended', ended_at = ?2, result_body_sha256 = ?3, \
+             result_response = ?4 WHERE id = ?1 AND state = 'started'",
+            params![found.id, at, &body_sha256[..], ack],
+        )?;
+        if changed != 1 {
+            return Ok(ResultOutcome::Conflict);
+        }
+        let mut detail = job_detail(&AuditDetail::new(), &updated_job, found.owner);
+        detail.insert("lease".to_owned(), found.id.clone());
+        detail.insert("attempt".to_owned(), found.attempt.to_string());
+        detail.insert("outcome".to_owned(), result.outcome.as_str().to_owned());
+        if let Some(resource) = &result.resource {
+            detail.insert("resource".to_owned(), resource.clone());
+        }
+        if let Some(sha) = &result.sha256 {
+            detail.insert("sha256".to_owned(), hex_lower(sha));
+        }
+        if let Some(length) = result.length {
+            detail.insert("length".to_owned(), length.to_string());
+        }
+        match state {
+            JobState::Succeeded => {
+                audit::append(&tx, now, Actor::System, action::JOB_SUCCEEDED, &detail)?;
+            }
+            JobState::Conflict => {
+                audit::append(&tx, now, Actor::System, action::JOB_CONFLICT, &detail)?;
+            }
+            _ => {
+                let ended = fetch_lease(&tx, lease)?.ok_or(DatabaseError::corrupt("lease"))?;
+                let mut lease_record = lease_detail(&AuditDetail::new(), &ended);
+                lease_record.insert("outcome".to_owned(), result.outcome.as_str().to_owned());
+                audit::append(&tx, now, Actor::System, action::LEASE_ENDED, &lease_record)?;
+                detail.insert("reason".to_owned(), result.outcome.as_str().to_owned());
+                audit::append(&tx, now, Actor::System, action::JOB_FAILED, &detail)?;
+            }
+        }
+        tx.commit()?;
+        Ok(ResultOutcome::Recorded {
+            job: updated_job,
+            ack,
+        })
+    }
+
+    /// Ends a `started` lease whose container exited without a result:
+    /// lease `ended`, job `pending` (attempts left; eligible 30 s, then
+    /// 120 s, after `now`) or `failed`.
+    ///
+    /// In one immediate transaction: the lease must be `started` and its
+    /// job `running`. The exit code (if the runner read one) is stored on
+    /// the job; `lease.ended` is appended, and `job.failed` when the job
+    /// has used all its attempts (actor `system`). The controller still
+    /// waits for the container to be shown stopped and the window closed
+    /// before it claims again (facts it holds in memory, plan Q16).
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::UnknownLease`], [`JobError::LeaseNotCurrent`],
+    /// [`JobError::JobNotRunning`] and [`JobError::Database`].
+    pub fn end_lease_without_result(
+        &mut self,
+        lease: &str,
+        exit_code: Option<i64>,
+        now: UnixTime,
+    ) -> Result<Job, JobError> {
+        let tx = self.write()?;
+        let (found, job) = current_with_job(&tx, lease, &[LeaseState::Started])?;
+        let changed = tx.execute(
+            "UPDATE lease SET state = 'ended', ended_at = ?2 WHERE id = ?1 AND state = 'started'",
+            params![found.id, time_to_sql(now)?],
+        )?;
+        if changed != 1 {
+            return Err(JobError::LeaseNotCurrent { state: found.state });
+        }
+        let mut detail = lease_detail(&AuditDetail::new(), &found);
+        if let Some(code) = exit_code {
+            detail.insert("exit_code".to_owned(), code.to_string());
+        }
+        audit::append(&tx, now, Actor::System, action::LEASE_ENDED, &detail)?;
+        let updated = requeue_or_fail(
+            &tx,
+            &job,
+            &AfterLease {
+                attempts: job.attempts(),
+                exit_code,
+                actor: Actor::System,
+                owner: found.owner,
+                now,
+            },
+            &AuditDetail::new(),
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Expires a current lease: lease `expired`, job `pending` (attempts
+    /// left) or `failed`, in one transaction.
+    ///
+    /// [`ExpiryCause::Deadline`] takes a `claimed` or `started` lease at or
+    /// after its deadline. [`ExpiryCause::ClaimLost`] takes a `claimed`
+    /// lease whose claiming process is gone, at any time, and counts the
+    /// attempt in the same transaction when the runner lists its container
+    /// with a start time (so a recovery can never count twice). The job
+    /// must be `running`. `lease.expired` (with the cause and whether the
+    /// attempt counted) is appended, and `job.failed` when the job has used
+    /// all its attempts (actor `system`).
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::UnknownLease`], [`JobError::LeaseNotCurrent`],
+    /// [`JobError::JobNotRunning`], [`JobError::DeadlineNotReached`] and
+    /// [`JobError::Database`].
+    pub fn expire_lease(
+        &mut self,
+        lease: &str,
+        cause: ExpiryCause,
+        now: UnixTime,
+    ) -> Result<Job, JobError> {
+        let tx = self.write()?;
+        let from: &[LeaseState] = match cause {
+            ExpiryCause::Deadline => &[LeaseState::Claimed, LeaseState::Started],
+            ExpiryCause::ClaimLost { .. } => &[LeaseState::Claimed],
+        };
+        let (found, job) = current_with_job(&tx, lease, from)?;
+        if cause == ExpiryCause::Deadline && now < found.deadline {
+            return Err(JobError::DeadlineNotReached {
+                deadline: found.deadline,
+            });
+        }
+        let counts = matches!(
+            cause,
+            ExpiryCause::ClaimLost {
+                container_started: true
+            }
+        );
+        let changed = tx.execute(
+            "UPDATE lease SET state = 'expired', ended_at = ?2 \
+             WHERE id = ?1 AND state IN ('claimed', 'started')",
+            params![found.id, time_to_sql(now)?],
+        )?;
+        if changed != 1 {
+            return Err(JobError::LeaseNotCurrent { state: found.state });
+        }
+        let attempts = if counts {
+            job.attempts()
+                .checked_add(1)
+                .ok_or_else(DatabaseError::out_of_range)?
+        } else {
+            job.attempts()
+        };
+        let mut detail = lease_detail(&AuditDetail::new(), &found);
+        detail.insert("from".to_owned(), found.state.as_str().to_owned());
+        detail.insert(
+            "cause".to_owned(),
+            match cause {
+                ExpiryCause::Deadline => "deadline",
+                ExpiryCause::ClaimLost { .. } => "claim_lost",
+            }
+            .to_owned(),
+        );
+        detail.insert("counted".to_owned(), counts.to_string());
+        audit::append(&tx, now, Actor::System, action::LEASE_EXPIRED, &detail)?;
+        let updated = requeue_or_fail(
+            &tx,
+            &job,
+            &AfterLease {
+                attempts,
+                exit_code: None,
+                actor: Actor::System,
+                owner: found.owner,
+                now,
+            },
+            &AuditDetail::new(),
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Expires every current lease of a restored store, in one
+    /// transaction: each `claimed` or `started` lease becomes `expired`
+    /// and its `running` job returns to `pending` (eligible after the retry
+    /// delay) or `failed` by its counted attempts (contract "Restore":
+    /// leases do not survive a restore).
+    ///
+    /// Called by the offline restore in the staged store, beside
+    /// [`mark_all_app_keys_restored_with_operation`](Self::mark_all_app_keys_restored_with_operation),
+    /// so the store the controller first starts on holds no current lease.
+    /// Every `lease.expired` (cause `restore`) and `job.failed` record has
+    /// actor `operator` and names `operation_id` (the restore's own
+    /// identifier). A second call finds no current lease and writes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn expire_leases_after_restore(
+        &mut self,
+        now: UnixTime,
+        operation_id: &str,
+    ) -> Result<Vec<LeaseRef>, DatabaseError> {
+        let tx = self.write()?;
+        let sql = format!(
+            "SELECT {LEASE_COLUMNS} FROM lease l WHERE l.state IN ('claimed', 'started') \
+             ORDER BY l.id"
+        );
+        let leases = query_leases(&tx, &sql, [])?;
+        let mut base = AuditDetail::new();
+        base.insert("operation_id".to_owned(), operation_id.to_owned());
+        let mut expired = Vec::with_capacity(leases.len());
+        for lease in leases {
+            let changed = tx.execute(
+                "UPDATE lease SET state = 'expired', ended_at = ?2 \
+                 WHERE id = ?1 AND state IN ('claimed', 'started')",
+                params![lease.id, time_to_sql(now)?],
+            )?;
+            if changed != 1 {
+                continue;
+            }
+            let mut detail = lease_detail(&base, &lease);
+            detail.insert("from".to_owned(), lease.state.as_str().to_owned());
+            detail.insert("cause".to_owned(), "restore".to_owned());
+            audit::append(&tx, now, Actor::Operator, action::LEASE_EXPIRED, &detail)?;
+            if let Some(job) = fetch_job(&tx, &lease.job_id)? {
+                if job.state() == JobState::Running {
+                    requeue_or_fail(
+                        &tx,
+                        &job,
+                        &AfterLease {
+                            attempts: job.attempts(),
+                            exit_code: None,
+                            actor: Actor::Operator,
+                            owner: lease.owner,
+                            now,
+                        },
+                        &base,
+                    )?;
+                }
+            }
+            expired.push(lease.to_ref());
+        }
+        tx.commit()?;
+        Ok(expired)
+    }
+
+    /// Reads one lease.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn lease(&self, id: &str) -> Result<Option<Lease>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        fetch_lease(&self.conn, id)
+    }
+
+    /// Lists a job's leases, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn leases_of_job(&self, job: &str) -> Result<Vec<Lease>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {LEASE_COLUMNS} FROM lease l WHERE l.job_id = ?1 ORDER BY l.claimed_at, l.id"
+        );
+        query_leases(&self.conn, &sql, [job])
+    }
+
+    /// Lists every current (`claimed` or `started`) lease, by lease ID.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn current_leases(&self) -> Result<Vec<Lease>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {LEASE_COLUMNS} FROM lease l WHERE l.state IN ('claimed', 'started') \
+             ORDER BY l.id"
+        );
+        query_leases(&self.conn, &sql, [])
+    }
+
+    /// Lists an owner's current leases, by lease ID.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn current_leases_of(&self, owner: DidNostr) -> Result<Vec<Lease>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {LEASE_COLUMNS} FROM lease l \
+             WHERE l.owner = ?1 AND l.state IN ('claimed', 'started') ORDER BY l.id"
+        );
+        query_leases(&self.conn, &sql, [owner.to_string()])
+    }
+
+    /// Returns the number of current leases: what
+    /// `runner.max_concurrent_jobs` bounds. [`claim_lease`](Self::claim_lease)
+    /// counts again in its own transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn current_lease_count(&self) -> Result<u64, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(0);
+        }
+        current_lease_count(&self.conn)
+    }
+
+    /// Lists the current leases whose deadline is at or before `now`, by
+    /// deadline: what [`expire_lease`](Self::expire_lease) with
+    /// [`ExpiryCause::Deadline`] takes.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn leases_past_deadline(&self, now: UnixTime) -> Result<Vec<Lease>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {LEASE_COLUMNS} FROM lease l \
+             WHERE l.state IN ('claimed', 'started') AND l.deadline <= ?1 \
+             ORDER BY l.deadline, l.id"
+        );
+        query_leases(&self.conn, &sql, [time_to_sql(now)?])
+    }
+
+    /// The proxy's lease view (plan Q13): every current lease, and every
+    /// lease that `ended` (by a result or an exit) at or after
+    /// `ended_since`, with the installation's key and the application's
+    /// manifest joined in, by lease ID. The controller passes
+    /// `now − 300 s`; the proxy serves only the result route on an `ended`
+    /// lease, so a resubmitted result after a proxy restart reaches
+    /// [`record_result`](Self::record_result). Revoked and expired leases
+    /// leave the view at once.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn lease_view(&self, ended_since: UnixTime) -> Result<Vec<LeaseViewEntry>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {LEASE_COLUMNS}, i.app_pk, a.id, a.manifest_json \
+             FROM lease l \
+             JOIN installation i ON i.id = l.installation_id \
+             JOIN application a ON a.id = i.application_id \
+             WHERE l.state IN ('claimed', 'started') \
+                OR (l.state = 'ended' AND l.ended_at >= ?1) \
+             ORDER BY l.id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([time_to_sql(ended_since)?], |row| {
+                Ok(read_lease(row).and_then(|lease| {
+                    let pk: Option<String> = row.get(14)?;
+                    let pk = pk.ok_or(DatabaseError::corrupt("installation app_pk"))?;
+                    Ok(LeaseViewEntry {
+                        lease,
+                        app_pk: did_from_sql(&pk)?,
+                        application: row.get(15)?,
+                        manifest_json: row.get(16)?,
+                    })
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().collect()
+    }
+
+    /// Returns `true` when a lease may still be launched: it is `claimed`,
+    /// its job `running`, its installation `active` in the lease's
+    /// generation, its owner `active` in it, its key enabled and not
+    /// destroyed or pending destruction, and its application not
+    /// `disabled`. The controller asks this under the owner's lock
+    /// immediately before it opens a signing window and before it records
+    /// `started`.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn lease_launchable(&self, lease: &str) -> Result<bool, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(false);
+        }
+        let ok: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM lease l \
+             JOIN job j ON j.id = l.job_id \
+             JOIN installation i ON i.id = l.installation_id \
+             JOIN member m ON m.did = i.owner \
+             JOIN application a ON a.id = i.application_id \
+             JOIN app_key k ON k.pk = i.app_pk \
+             WHERE l.id = ?1 AND l.state = 'claimed' AND j.state = 'running' \
+               AND i.state = 'active' AND i.generation = l.generation \
+               AND m.state = 'active' AND m.generation = l.generation \
+               AND a.state <> 'disabled' \
+               AND k.enabled = 1 AND k.destroyed = 0 AND k.destroy_pending = 0)",
+            [lease],
+            |row| row.get(0),
+        )?;
+        Ok(ok)
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}

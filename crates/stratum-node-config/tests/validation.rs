@@ -798,3 +798,67 @@ fn step_three_a_fields_default_range_and_zero() {
         Kind::WrongType,
     );
 }
+
+#[test]
+fn e3b_32_job_limit_ceilings_and_concurrency_have_the_contract_defaults_and_ranges() {
+    let doc =
+        ConfigDocument::parse(&stratum_node_config::schema().seed_text()).expect("seed validates");
+    let c = doc.config();
+    assert_eq!(c.max_concurrent_jobs(), 4, "runner.max_concurrent_jobs");
+    assert_eq!(c.job_max_cpus(), 4, "4 CPUs");
+    assert_eq!(c.job_max_memory_bytes(), 4 * 1024 * 1024 * 1024, "4 GiB");
+    assert_eq!(c.job_max_pids(), 512, "512 processes");
+    assert_eq!(c.job_max_tmp_bytes(), 1024 * 1024 * 1024, "1 GiB scratch");
+    assert_eq!(c.job_max_timeout_secs(), 3600, "3600 s");
+    let set = ConfigDocument::parse(
+        "schema_version = 1\n[limits]\njob_max_cpus = 2\njob_max_timeout_secs = 240\n[runner]\nmax_concurrent_jobs = 1\n",
+    )
+    .expect("valid");
+    assert_eq!(set.config().job_max_cpus(), 2, "set cpus");
+    assert_eq!(set.config().job_max_timeout_secs(), 240, "set timeout");
+    assert_eq!(set.config().max_concurrent_jobs(), 1, "set concurrency");
+    for (text, path) in [
+        ("[limits]\njob_max_cpus = 0\n", "limits.job_max_cpus"),
+        ("[limits]\njob_max_cpus = 65\n", "limits.job_max_cpus"),
+        (
+            "[limits]\njob_max_timeout_secs = 239\n",
+            "limits.job_max_timeout_secs",
+        ),
+        (
+            "[limits]\njob_max_timeout_secs = 86400\n",
+            "limits.job_max_timeout_secs",
+        ),
+        (
+            "[limits]\njob_max_memory_bytes = 1048575\n",
+            "limits.job_max_memory_bytes",
+        ),
+        ("[limits]\njob_max_pids = 0\n", "limits.job_max_pids"),
+        (
+            "[limits]\njob_max_tmp_bytes = -1\n",
+            "limits.job_max_tmp_bytes",
+        ),
+        (
+            "[runner]\nmax_concurrent_jobs = 0\n",
+            "runner.max_concurrent_jobs",
+        ),
+        (
+            "[runner]\nmax_concurrent_jobs = \"four\"\n",
+            "runner.max_concurrent_jobs",
+        ),
+        ("[runner]\nmax_containers = 4\n", "runner.max_containers"),
+    ] {
+        let errors = errors_for(text);
+        assert!(
+            errors.iter().any(|e| e.path() == Some(path)),
+            "{text}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn e3b_32_max_pod_body_bytes_stays_capped_at_50_mib() {
+    accepts("[limits]\nmax_pod_body_bytes = 52428800\n");
+    let errors = errors_for("[limits]\nmax_pod_body_bytes = 52428801\n");
+    assert_eq!(errors.len(), 1, "above 50 MiB refused: {errors:?}");
+    assert_eq!(errors[0].kind(), Kind::OutOfRange, "out of range");
+}

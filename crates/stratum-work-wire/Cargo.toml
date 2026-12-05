@@ -1,0 +1,38 @@
+[package]
+name = "stratum-work-wire"
+description = "Internal wire types and blocking clients for a Stratum node's runner.sock and proxy.sock, the lease secret type and the monotonic not_after reading"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[features]
+# Test doubles for the controller's tests: `ScriptedRunner` (a runner.sock
+# server) and `ScriptedProxy` (a proxy.sock poller). Never enabled in a
+# shipped binary.
+testing = []
+
+[dependencies]
+hex.workspace = true
+getrandom.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stratum-node-core.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The crate's own tests and doctests exercise the doubles, so a plain
+# `cargo test -p stratum-work-wire` covers them.
+stratum-work-wire = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

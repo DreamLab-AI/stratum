@@ -3,8 +3,12 @@
 
 use stratum_node_core::{MemberState, Revision, UnixTime};
 
+use crate::application::ApplicationState;
 use crate::audit::InvalidActionError;
 use crate::db::DatabaseError;
+use crate::installation::InstallationState;
+use crate::job::JobState;
+use crate::lease::LeaseState;
 use crate::membership::InvitationState;
 use crate::mutation::{OperationConflictError, ReplayCheckError};
 
@@ -513,7 +517,225 @@ pub enum PurgeError {
     Database(#[from] DatabaseError),
 }
 
+/// The reasons an application transition can be refused. Every refusal
+/// leaves the store unchanged and writes no audit record.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ApplicationError {
+    /// No administrator is bound yet.
+    #[error("no administrator is bound")]
+    NotBound,
+    /// The request signer is not the bound administrator.
+    #[error("request signer is not the administrator")]
+    NotAdministrator,
+    /// An identifier is not 32 lower-case hexadecimal characters.
+    #[error("identifier is not 32 lower-case hexadecimal characters")]
+    InvalidId,
+    /// An application with this identifier already exists.
+    #[error("application already exists")]
+    AlreadyExists,
+    /// No application has this identifier.
+    #[error("application is unknown")]
+    UnknownApplication,
+    /// The contract allows no such transition from the application's state.
+    #[error("application is {from}; the transition is not allowed")]
+    InvalidTransition {
+        /// The state the application is in.
+        from: ApplicationState,
+    },
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+/// The reasons an installation or grant transition can be refused. Every
+/// refusal leaves the store unchanged and writes no audit record.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InstallationError {
+    /// An identifier is not 32 lower-case hexadecimal characters.
+    #[error("identifier is not 32 lower-case hexadecimal characters")]
+    InvalidId,
+    /// An installation with this identifier already exists.
+    #[error("installation already exists")]
+    AlreadyExists,
+    /// No installation has this identifier.
+    #[error("installation is unknown")]
+    UnknownInstallation,
+    /// No application has the identifier the request names.
+    #[error("application is unknown")]
+    UnknownApplication,
+    /// The application is not `approved` (`application_unavailable`, 409).
+    #[error("application is {state}, not approved")]
+    ApplicationUnavailable {
+        /// The state the application is in.
+        state: ApplicationState,
+    },
+    /// The signer is not an `active` member, or not in the installation's
+    /// generation.
+    #[error("signer is not an active member in the installation's generation")]
+    MemberNotActive,
+    /// The signer is not the installation's owner (the administrator
+    /// included).
+    #[error("signer is not the installation's owner")]
+    NotOwner,
+    /// `schedule_secs` is neither 0 nor between 300 and 604800.
+    #[error("schedule is neither 0 nor between 300 and 604800 seconds")]
+    InvalidSchedule,
+    /// The offered grant has no container, more than eight, or one path
+    /// twice.
+    #[error("offered grant must name one to eight distinct containers")]
+    InvalidGrant,
+    /// The contract allows no such transition from the installation's
+    /// state.
+    #[error("installation is {from}; the transition is not allowed")]
+    InvalidTransition {
+        /// The state the installation is in.
+        from: InstallationState,
+    },
+    /// The installation has no application key yet.
+    #[error("installation has no application key yet")]
+    KeyMissing,
+    /// The installation already has an application key.
+    #[error("installation already has an application key")]
+    KeyAlreadyAttached,
+    /// An application key with this public key already exists.
+    #[error("application key already exists")]
+    KeyExists,
+    /// The consent names another grant than the one the node offered.
+    #[error("consent does not name the offered grant")]
+    GrantMismatch,
+    /// A cleanup report names a container the installation does not grant.
+    #[error("installation grants no container {path}")]
+    UnknownContainer {
+        /// The path the report named.
+        path: String,
+    },
+    /// A cleanup report names no container whose cleanup is pending.
+    #[error("no named container has a pending cleanup")]
+    NothingToReport,
+    /// A resume after restore was asked for a key without the `restore`
+    /// reason.
+    #[error("installation's key carries no restore reason")]
+    NotRestored,
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
+/// The reasons a job or lease transition can be refused. Every refusal
+/// leaves the store unchanged and writes no audit record, so a late start
+/// acknowledgement, exit or deadline for a lease that is not current
+/// changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum JobError {
+    /// An identifier is not 32 lower-case hexadecimal characters.
+    #[error("identifier is not 32 lower-case hexadecimal characters")]
+    InvalidId,
+    /// No installation has this identifier.
+    #[error("installation is unknown")]
+    UnknownInstallation,
+    /// No job has this identifier.
+    #[error("job is unknown")]
+    UnknownJob,
+    /// No lease has this identifier.
+    #[error("lease is unknown")]
+    UnknownLease,
+    /// The signer is not the installation's owner.
+    #[error("signer is not the installation's owner")]
+    NotOwner,
+    /// The installation's owner is not `active` in its generation.
+    #[error("owner is not an active member in the installation's generation")]
+    MemberNotActive,
+    /// The installation is not `active`.
+    #[error("installation is {state}, not active")]
+    InstallationNotActive {
+        /// The state the installation is in.
+        state: InstallationState,
+    },
+    /// The generation given is not the installation's, or the lease's
+    /// generation is not its owner's current one.
+    #[error("generation does not match")]
+    GenerationMismatch,
+    /// A job with this identifier exists for another installation or
+    /// period.
+    #[error("job identifier is already used")]
+    JobExists,
+    /// The job is not `pending`.
+    #[error("job is {state}, not pending")]
+    JobNotPending {
+        /// The state the job is in.
+        state: JobState,
+    },
+    /// The job's next attempt is not eligible yet.
+    #[error("job is not eligible before {at}")]
+    NotYetEligible {
+        /// The earliest time of the next attempt.
+        at: UnixTime,
+    },
+    /// The job has used all its attempts.
+    #[error("job has no attempts left")]
+    AttemptsExhausted,
+    /// The installation's application key is missing, destroyed, pending
+    /// destruction or not enabled.
+    #[error("application key is not enabled")]
+    KeyNotEnabled,
+    /// The installation's application is `disabled`.
+    #[error("application is disabled")]
+    ApplicationDisabled,
+    /// `runner.max_concurrent_jobs` leases are already current.
+    #[error("{current} leases are already current")]
+    AtCapacity {
+        /// The number of current leases.
+        current: u64,
+    },
+    /// A lease with this identifier already exists.
+    #[error("lease already exists")]
+    LeaseExists,
+    /// The deadline is not after the claim time.
+    #[error("lease deadline is not after the claim time")]
+    InvalidDeadline,
+    /// The lease is not in a state the transition starts from.
+    #[error("lease is {state}; the transition is not allowed")]
+    LeaseNotCurrent {
+        /// The state the lease is in.
+        state: LeaseState,
+    },
+    /// The lease's job is not `running`.
+    #[error("lease's job is {state}, not running")]
+    JobNotRunning {
+        /// The state the job is in.
+        state: JobState,
+    },
+    /// An expiry at the deadline was asked for before the deadline.
+    #[error("lease deadline {deadline} has not passed")]
+    DeadlineNotReached {
+        /// The lease's deadline.
+        deadline: UnixTime,
+    },
+    /// A result's resource, SHA-256 and length are not all present for
+    /// `created`, `existing` or `conflict`, or not all absent otherwise.
+    #[error("result fields do not match its outcome")]
+    InvalidResult,
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
 database_from!(
+    ApplicationError,
+    InstallationError,
+    JobError,
     PurgeError,
     InvitationError,
     RedeemError,
@@ -528,6 +750,9 @@ database_from!(
 );
 
 replay_from!(
+    ApplicationError,
+    InstallationError,
+    JobError,
     ClaimError,
     ApplyError,
     OperationError,

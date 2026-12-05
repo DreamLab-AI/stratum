@@ -41,11 +41,13 @@ thiserror.workspace = true
 ureq.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
+# Parses the governing ACLs the client must evaluate before it writes a
+# grant, so it can refuse a statement it does not evaluate (E3b.7, plan
+# Q10: rust-version 1.87, at or below the MSRV). The tests also use it to
+# compare RDF statements rather than bytes (E3a.11).
+oxttl = { version = "0.2.4", default-features = false }
 
 [dev-dependencies]
-# Parses the profile card and ACL the client writes, so tests compare RDF
-# statements rather than bytes (E3a.11). Test-only; not shipped.
-oxttl = { version = "0.2.4", default-features = false }
 tempfile.workspace = true
 
 [lints]

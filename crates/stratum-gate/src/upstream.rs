@@ -22,7 +22,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// Where a request goes.
 #[derive(Debug, Clone)]
-pub(crate) enum Target {
+#[non_exhaustive]
+pub enum Target {
     /// `host:port` over plain TCP.
     Tcp(String),
     /// A Unix socket path.
@@ -31,7 +32,8 @@ pub(crate) enum Target {
 
 /// Why an exchange failed. Nothing is retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UpstreamError {
+#[non_exhaustive]
+pub enum UpstreamError {
     /// The connection could not be made.
     Connect,
     /// No complete response head arrived in time.
@@ -42,17 +44,30 @@ pub(crate) enum UpstreamError {
     Io,
 }
 
-/// A request built from parsed parts.
+/// A request built from parsed parts: nothing in it is copied from the
+/// bytes a caller sent, only from what the caller's request was parsed
+/// into.
+///
+/// It is written as the request line `<method> <target> HTTP/1.1`, then
+/// `Host: <host>`, then `headers` in order, then `Connection: close`, then
+/// the body. Every value must already be free of CR and LF; the parsers in
+/// [`wire`](crate::wire) only yield such values.
 #[derive(Debug)]
-pub(crate) struct Outgoing {
-    pub(crate) method: String,
+pub struct Outgoing {
+    /// The method, such as `GET` or `PUT`.
+    pub method: String,
     /// Path and optional `?query`.
-    pub(crate) target: String,
-    /// Header fields, already filtered to the forwarded set. `Host` and
-    /// `Connection` are added by [`Outgoing::encode_head`].
-    pub(crate) headers: Vec<(&'static str, String)>,
-    pub(crate) host: String,
-    pub(crate) body: Vec<u8>,
+    pub target: String,
+    /// Header fields, already filtered to the forwarded set, `Content-Length`
+    /// included when there is a body. `Host` and `Connection` are added
+    /// when the request is written.
+    pub headers: Vec<(&'static str, String)>,
+    /// The `Host` value: the canonical origin's authority, or the
+    /// upstream's own name.
+    pub host: String,
+    /// The body, held whole; written straight after the head without being
+    /// copied.
+    pub body: Vec<u8>,
 }
 
 impl Outgoing {
@@ -80,9 +95,15 @@ impl Outgoing {
 }
 
 /// A response head received, with the connection to read its body from.
-pub(crate) struct Answer {
-    pub(crate) head: ResponseHead,
-    pub(crate) framing: Framing,
+///
+/// Only [`exchange`] makes one. Pass it to [`relay`] to write it to a
+/// caller, or to [`read_limited`] to read its body into memory.
+pub struct Answer {
+    /// The final (non-1xx) response head. Fields may be removed from it
+    /// before [`relay`]; its framing was fixed when it was read.
+    pub head: ResponseHead,
+    /// How the body is delimited, from the head and the request's method.
+    pub framing: Framing,
     conn: Conn<Box<dyn Io>>,
 }
 
@@ -107,8 +128,16 @@ async fn connect(target: &Target) -> io::Result<Box<dyn Io>> {
 }
 
 /// Sends `request` once and reads the response head, all within `timeout`.
-/// Informational (1xx) heads other than 101 are skipped.
-pub(crate) async fn exchange(
+/// Informational (1xx) heads are skipped; a 101 is refused. One new
+/// connection per request, never reused and never retried.
+///
+/// # Errors
+///
+/// [`UpstreamError::Connect`] when the connection cannot be made,
+/// [`UpstreamError::Timeout`] when `timeout` passes before a complete head,
+/// [`UpstreamError::Protocol`] for a malformed head, a 101 or ambiguous
+/// framing, [`UpstreamError::Io`] when the connection fails.
+pub async fn exchange(
     target: &Target,
     request: &Outgoing,
     timeout: Duration,
@@ -158,7 +187,8 @@ pub(crate) async fn exchange(
 /// Why relaying a response body stopped early. Either way the caller's
 /// connection is closed, since its framing is broken.
 #[derive(Debug)]
-pub(crate) enum RelayError {
+#[non_exhaustive]
+pub enum RelayError {
     /// Reading the response from upstream failed or stalled.
     Upstream,
     /// Writing to the caller failed, or made no progress within the
@@ -216,13 +246,27 @@ async fn next_piece(answer: &mut Answer, stall: Duration) -> io::Result<Option<V
     }
 }
 
-/// Writes `answer` to the caller: the head from [`caller_head`], then the
-/// body, re-framed. Returns the bytes written, also on failure.
+/// Writes `answer` to the caller: a head, then the body, re-framed. Returns
+/// the bytes written, also on failure.
+///
+/// The head is the status with the gate's reason phrase, then every field
+/// of `answer.head` that [`is_dropped_response_field`] does not drop, in
+/// order, then framing the gate generates itself (`Content-Length` for a
+/// body of known length, chunked otherwise; for a body-less answer the
+/// upstream's `Content-Length` is kept unless the status is 204), then
+/// `Connection: close` when `end` is [`ConnectionEnd::Close`]. A relay that
+/// must pass fewer fields removes the others from `answer.head.headers`
+/// first.
 ///
 /// `stall` bounds each read from upstream; `caller_stall` bounds each write
 /// to the caller, so a caller that stops reading ends the relay (as
 /// [`RelayError::Caller`]) instead of holding its connection slot.
-pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
+///
+/// # Errors
+///
+/// [`RelayError`] with the bytes written so far, when upstream or the
+/// caller fails or stalls; the caller's connection must then be closed.
+pub async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     mut answer: Answer,
     caller: &mut Conn<S>,
     end: ConnectionEnd,
@@ -301,7 +345,12 @@ pub(crate) async fn read_whole(
 /// refused before anything is read, and a chunked or close-delimited body
 /// is read no further than one piece past it. A body cut short or stalled
 /// is [`UpstreamError::Io`].
-pub(crate) async fn read_limited(
+///
+/// # Errors
+///
+/// [`UpstreamError::Io`] when the body is cut short, stalls for `stall`, or
+/// its chunked framing is malformed.
+pub async fn read_limited(
     mut answer: Answer,
     limit: usize,
     stall: Duration,

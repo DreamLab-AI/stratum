@@ -33,8 +33,19 @@ nodes, shared by the node controller and the `stratum` command-line client:
   `ResumeResponse`, `ArchiveResponse`, `RemoveResponse`, `MemberView`,
   `Enforcement` and `RemovalArchive`: the bodies of the administrator's
   suspend, resume, archive, remove and member-view routes. `ErrorCode`
-  defines `suspended` (403), `archive_required` (409) and
-  `pod_data_present` (409).
+  defines the codes Steps 3a and 3b add, such as `suspended` (403),
+  `archive_required` (409), `lease_revoked` (403) and `lease_expired` (503).
+- `ValidManifest`, `Manifest`, `ManifestRule`, `JobCeilings` and
+  `JobLimits`: an application manifest, validated member by member against
+  the node's ceilings, with each refusal naming its member and rule.
+  `render_offered` renders the WAC authorisations (`OfferedGrant`) a member
+  consents to, byte for byte as the node stores them, and `Schedule` does a
+  scheduled installation's period arithmetic.
+- The bodies of the administrator's application routes and the member's
+  installation routes, their identifiers (`ApplicationId`,
+  `InstallationId`, `JobId`) and states, the `EnforcementParts` of a
+  withdrawal or suspension, and `DirectoryAppKey`, the gate directory's
+  `app_keys` entry.
 - `profile_card_path`, `profile_owner`, `profile_card`, `profile_acl` and
   `card_names_owner`: the one public profile document per pod, the gate's
   byte-exact matcher for its path, the Turtle document and ACL a client

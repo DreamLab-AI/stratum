@@ -83,6 +83,50 @@ pub mod action {
     pub const KEY_DISABLED: &str = "key.disabled";
     /// An application key was destroyed at the signer.
     pub const KEY_DESTROYED: &str = "key.destroyed";
+    /// The administrator approved an application, or approved a withdrawn
+    /// one again.
+    pub const APPLICATION_APPROVED: &str = "application.approved";
+    /// The administrator withdrew an approved application.
+    pub const APPLICATION_WITHDRAWN: &str = "application.withdrawn";
+    /// The administrator disabled an application (terminal).
+    pub const APPLICATION_DISABLED: &str = "application.disabled";
+    /// A member created an installation (`pending_consent`, no key yet).
+    pub const INSTALLATION_CREATED: &str = "installation.created";
+    /// A member withdrew an installation.
+    pub const INSTALLATION_WITHDRAWN: &str = "installation.withdrawn";
+    /// An installation was removed with its member.
+    pub const INSTALLATION_REMOVED: &str = "installation.removed";
+    /// A member resumed an installation after a restore, removing the
+    /// `restore` reason from its key.
+    pub const INSTALLATION_RESUMED: &str = "installation.resumed";
+    /// A member's consent to an installation's offered grant was recorded.
+    pub const CONSENT_RECORDED: &str = "consent.recorded";
+    /// A member's client reported grant cleanup for withdrawn containers.
+    pub const GRANT_CLEANUP_REPORTED: &str = "grant.cleanup_reported";
+    /// A job was created for one installation and period.
+    pub const JOB_CREATED: &str = "job.created";
+    /// The scheduler recorded a period as skipped.
+    pub const JOB_SKIPPED: &str = "job.skipped";
+    /// A job's result was recorded as `created` or `existing`.
+    pub const JOB_SUCCEEDED: &str = "job.succeeded";
+    /// A job's result was recorded as `conflict`.
+    pub const JOB_CONFLICT: &str = "job.conflict";
+    /// A job failed: out of attempts, or a result that ends it at once.
+    pub const JOB_FAILED: &str = "job.failed";
+    /// A job was cancelled by withdrawal, suspension, application disable
+    /// or removal.
+    pub const JOB_CANCELLED: &str = "job.cancelled";
+    /// A lease was claimed for a job's next attempt.
+    pub const LEASE_CLAIMED: &str = "lease.claimed";
+    /// A lease's container started with its limits verified.
+    pub const LEASE_STARTED: &str = "lease.started";
+    /// A lease ended without a result that succeeded the job.
+    pub const LEASE_ENDED: &str = "lease.ended";
+    /// A lease expired at its deadline, after a lost claim, or at restore.
+    pub const LEASE_EXPIRED: &str = "lease.expired";
+    /// A lease was revoked by withdrawal, suspension, application disable
+    /// or removal.
+    pub const LEASE_REVOKED: &str = "lease.revoked";
 
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
@@ -104,7 +148,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 26] = [
+    pub(crate) const RESERVED: [&str; 46] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -131,6 +175,26 @@ pub mod action {
         KEY_ENABLED,
         KEY_DISABLED,
         KEY_DESTROYED,
+        APPLICATION_APPROVED,
+        APPLICATION_WITHDRAWN,
+        APPLICATION_DISABLED,
+        INSTALLATION_CREATED,
+        INSTALLATION_WITHDRAWN,
+        INSTALLATION_REMOVED,
+        INSTALLATION_RESUMED,
+        CONSENT_RECORDED,
+        GRANT_CLEANUP_REPORTED,
+        JOB_CREATED,
+        JOB_SKIPPED,
+        JOB_SUCCEEDED,
+        JOB_CONFLICT,
+        JOB_FAILED,
+        JOB_CANCELLED,
+        LEASE_CLAIMED,
+        LEASE_STARTED,
+        LEASE_ENDED,
+        LEASE_EXPIRED,
+        LEASE_REVOKED,
     ];
 }
 

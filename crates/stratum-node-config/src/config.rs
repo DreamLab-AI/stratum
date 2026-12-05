@@ -73,6 +73,12 @@ pub struct Config {
     admission_requests_per_minute: u32,
     min_pod_free_bytes: u64,
     pod_bytes_per_tenant: u64,
+    job_max_cpus: u32,
+    job_max_memory_bytes: u64,
+    job_max_pids: u64,
+    job_max_tmp_bytes: u64,
+    job_max_timeout_secs: u64,
+    max_concurrent_jobs: u32,
 }
 
 impl Config {
@@ -109,6 +115,12 @@ impl Config {
             admission_requests_per_minute: v.u32("limits.admission_requests_per_minute")?,
             min_pod_free_bytes: v.u64("limits.min_pod_free_bytes")?,
             pod_bytes_per_tenant: v.u64("limits.pod_bytes_per_tenant")?,
+            job_max_cpus: v.u32("limits.job_max_cpus")?,
+            job_max_memory_bytes: v.u64("limits.job_max_memory_bytes")?,
+            job_max_pids: v.u64("limits.job_max_pids")?,
+            job_max_tmp_bytes: v.u64("limits.job_max_tmp_bytes")?,
+            job_max_timeout_secs: v.u64("limits.job_max_timeout_secs")?,
+            max_concurrent_jobs: v.u32("runner.max_concurrent_jobs")?,
         })
     }
 
@@ -256,6 +268,57 @@ impl Config {
     /// ```
     pub fn pod_bytes_per_tenant(&self) -> u64 {
         self.pod_bytes_per_tenant
+    }
+
+    /// Returns `limits.job_max_cpus`, in whole CPUs, `1..=64`. A manifest's
+    /// `cpus` is held as millicpus, so the ceiling in millicpus is this
+    /// times 1000.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_config::{schema, ConfigDocument};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let config = ConfigDocument::parse(&schema().seed_text())?.config().clone();
+    /// assert_eq!(config.job_max_cpus(), 4);
+    /// assert_eq!(config.job_max_memory_bytes(), 4 * 1024 * 1024 * 1024);
+    /// assert_eq!(config.job_max_pids(), 512);
+    /// assert_eq!(config.job_max_tmp_bytes(), 1024 * 1024 * 1024);
+    /// assert_eq!(config.job_max_timeout_secs(), 3600);
+    /// assert_eq!(config.max_concurrent_jobs(), 4);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn job_max_cpus(&self) -> u32 {
+        self.job_max_cpus
+    }
+
+    /// Returns `limits.job_max_memory_bytes`, in bytes.
+    pub fn job_max_memory_bytes(&self) -> u64 {
+        self.job_max_memory_bytes
+    }
+
+    /// Returns `limits.job_max_pids`, `1..=65536`.
+    pub fn job_max_pids(&self) -> u64 {
+        self.job_max_pids
+    }
+
+    /// Returns `limits.job_max_tmp_bytes`, in bytes.
+    pub fn job_max_tmp_bytes(&self) -> u64 {
+        self.job_max_tmp_bytes
+    }
+
+    /// Returns `limits.job_max_timeout_secs`, `240..=43200`.
+    pub fn job_max_timeout_secs(&self) -> u64 {
+        self.job_max_timeout_secs
+    }
+
+    /// Returns `runner.max_concurrent_jobs`, `1..=256`: the most job
+    /// containers the controller lets run at once, counted as current
+    /// leases at claim.
+    pub fn max_concurrent_jobs(&self) -> u32 {
+        self.max_concurrent_jobs
     }
 
     /// Returns `true` when a pod of `pod_bytes` bytes is over quota: the

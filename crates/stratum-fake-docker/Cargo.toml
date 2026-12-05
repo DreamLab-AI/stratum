@@ -1,0 +1,32 @@
+[package]
+name = "stratum-fake-docker"
+description = "Test support: a fake of the Docker Engine API subset the Stratum runner uses, on a Unix socket"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+# The binary is src/main.rs, discovered by cargo as `stratum-fake-docker`.
+
+[dependencies]
+anyhow.workspace = true
+# `query` for the label `filters` of the container list.
+axum = { workspace = true, features = ["query"] }
+clap.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
