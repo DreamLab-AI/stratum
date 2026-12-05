@@ -1,0 +1,60 @@
+# stratum-runner
+
+The process that creates, verifies, stops and removes job containers on the tenant daemon, and its binary, `stratum-runner`. Unpublished (`publish = false`): it is built from this repository into the `runner` image and run by the tenant Compose project, never installed from crates.io. It is the only crate in the workspace that links `bollard`.
+
+Step 3b-2 is built on main and not yet proven end to end or on the host. The runner has been exercised against `stratum-fake-docker` and its own in-process fake backend, not against a real rootless daemon.
+
+Diagrams: [NODE-06, the runner and the fake engine](../diagrams/node/06-runner.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md) · [the Step 3b-2 deployment](../diagrams/deploy/02-step3b2-deployment.md)
+
+## What it is for
+
+The tenant daemon is a second, rootless Docker daemon run by a Unix user that owns nothing of the node's. The runner is the only process that talks to it. It serves one Unix socket, `runner.sock`, to the controller, and on it a fixed set of calls. The controller supplies the facts of a job (lease, owner, generation, installation, image ID, limits, environment, `not_after`); the runner builds every container itself from a profile fixed in its code, so nothing in a request can change how a container is confined.
+
+Before a job's signing window is opened, the runner reads the limits the kernel applied to the started container's cgroup and kills the container if any differs from the request.
+
+## Command
+
+| Command | Flags | What it does |
+|---|---|---|
+| `stratum-runner serve` | `--socket <path>` (default `/run/runner/runner.sock`); `--docker-socket <path>` (default `/var/run/docker.sock`); `--node <did:nostr>` (required); `--lease-bridge <host path>` (required, named to the daemon for each job's mount, not mounted by the runner); `--cgroup-root <dir>` (default `/sys/fs/cgroup-tenant`); `--max-cpus <n>` (whole CPUs, default 4); `--max-memory-bytes <n>` (default 4 GiB); `--max-pids <n>` (default 512); `--max-tmp-bytes <n>` (default 1 GiB) | Refuses to start on a zero ceiling, a missing cgroup root, or a daemon with `live-restore` on, a cgroup version other than 2, a driver other than `systemd` or no seccomp. Then draws a boot identifier, binds the socket (a stale socket is replaced, any other file refused), sets it to mode 0660 and serves until SIGTERM or SIGINT. |
+| `stratum-runner normalise-profile` | none | Reads a `docker inspect` document on standard input and prints the normalised profile the runner compares containers by. A test and evidence aid. |
+
+## Routes on `runner.sock`
+
+| Route | Answer | Refusals |
+|---|---|---|
+| `GET /v1/info` | boot, node, daemon facts, image IDs, `slots` (always empty) | 503 `daemon_unavailable`, 502 `daemon_error` |
+| `GET /v1/images/{image_id}` | `image_id`, `volumes` | 400 on a malformed ID; 404 `image_absent` |
+| `POST /v1/containers` | name, ID, state, `limits_verified` | 400 naming the member; 409 `create_expired`, `image_absent`, `image_has_volumes`, `container_identity_conflict`; 503, 502 |
+| `GET /v1/containers[?owner=<hex>]` | every container carrying this node's label, or one owner's | 400 on any other query |
+| `POST /v1/containers/{lease}/stop` | state and exit code | 404 for an unknown lease; 503, 502 |
+| `DELETE /v1/containers/{lease}` | `{}` (also when already gone) | 409 for a running container |
+| `POST /v1/owners/{pk}/stop` | the owner's containers left afterwards | any failed stop fails the call |
+
+Any other path is 404; a wrong method on a known path is 405 with the code `bad_request`. Every refusal is the Step 1 error shape built from static strings.
+
+The library exposes the pieces the binary is made of: `RuntimeBackend` (the only way the runner reaches a daemon) with `DockerBackend` and, behind the `fake` feature, `FakeBackend`; `build_spec`, `expected` and `normalise` for the fixed profile; `CgroupReader` and `FsCgroupReader`; `parse_create`, `validate` and `Ceilings`; `Runner`, `RunnerConfig`, `check_daemon`; `router`, `bind_socket`, `serve`; constants `SOCKET_MODE`, `JOB_USER`, `LEASE_DIR_TARGET`, `TMP_TARGET`, `STOP_GRACE`, `MAX_CREATE_BYTES`. The wire types and the controller's client are in `stratum-work-wire`.
+
+## Invariants it holds
+
+- **The profile is fixed.** User `65532:65532`; read-only root; every capability dropped; `no-new-privileges`; network `none`; private IPC, PID and cgroup namespaces; one read-only bind of the lease's own directory at `/run/stratum`; a `noexec,nosuid,nodev` tmpfs at `/tmp` sized `tmp_bytes`; memory with swap equal to memory; `NanoCpus` from millicpus; a pids limit; logging `none`; restart `no`. Mounts are sent as `HostConfig.Mounts`, never `Binds`, and `StorageOpt` is never set.
+- **Only this node's containers.** The runner acts only on a container whose `org.stratum.node` label is its node DID, and lists only by that label. A container is named `stratum-<first 16 hex of the node key>-<lease>`.
+- **A create is checked before anything is begun.** The body is at most 64 KiB, parsed strictly with unknown members refused, and zeroised before the create runs; an environment name outside the fixed list, a zero limit, a limit above a ceiling, `tmp_bytes` at or above `memory_bytes`, or any workspace is 400. A create received past its `not_after` (`CLOCK_MONOTONIC`) is 409 `create_expired` with nothing begun.
+- **Calls for one owner run in arrival order.** Create, stop, stop-owner, delete and a list for that owner take one first-in-first-out lock; a create is registered before it waits, so a list never misses a container being made; a list of the whole node waits for every owner.
+- **Limits are verified, or the container is killed.** After start the runner reads `cpu.max`, `memory.max`, `memory.swap.max` (expected `0`) and `pids.max` from the container's own scope; any mismatch or unreadable file kills the container before the answer, so `limits_verified: false` means it is already stopped. A failed kill is returned as an error, never as a stopped container.
+- **Daemon trouble is an unknown outcome.** An unreachable daemon is 503 `daemon_unavailable`; a refusal or an unreadable answer is 502 `daemon_error`. The controller never takes either as evidence that a container is stopped.
+- **The lease secret leaves only in the container's environment.** It is never logged; the environment's debug form prints names only.
+
+## What it deliberately does not do
+
+- No network, no published port and no signing. It holds no key.
+- It does not decide concurrency or check the node's configured ceilings; it refuses only what exceeds its own flags. The controller counts concurrent jobs.
+- It does not restart itself with its daemon; the tenant Compose project's `restart: unless-stopped` does.
+- It does not make or wipe workspace slots: those routes are Step 3b-3, and any create naming a slot is refused.
+
+## Known limits
+
+- Resuming an existing `created` container returns a start failure without removing it; an existing container that has already exited is answered `limits_verified: false` with no cgroup read.
+- Stop-owner leaves exited containers in its `remaining` list and does not remove them; one failed stop does not cancel the others.
+- The time between start and the limit check is the unverified interval the contract accepts.
+- Its ceilings are its own flags, set from environment defaults in the tenant Compose file, not read from the node's `limits.job_max_*`; the two can drift.

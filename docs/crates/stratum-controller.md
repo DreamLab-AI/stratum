@@ -2,7 +2,7 @@
 
 The node controller and its binary, `stratumd`. Unpublished (`publish = false`): it depends on the internal store and signer crates, so it is built from this repository, never installed from crates.io.
 
-Diagrams: [the controller](../diagrams/node/03-controller.md) · [bootstrap claim end to end](../diagrams/flows/01-bootstrap-claim.md) · [backup and restore end to end](../diagrams/flows/02-backup-restore.md) · [container deployment](../diagrams/deploy/01-container-deployment.md) · [Step 2 end to end](../diagrams/flows/03-step2-system.md) · [member lifecycle](../diagrams/flows/04-member-lifecycle.md) · [key custody](../diagrams/flows/05-key-custody.md) · [Step 3 system](../diagrams/flows/06-step3-system.md)
+Diagrams: [the controller](../diagrams/node/03-controller.md) · [the work engine, proxy view and enforcement](../diagrams/node/09-work-engine.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md) · [bootstrap claim end to end](../diagrams/flows/01-bootstrap-claim.md) · [backup and restore end to end](../diagrams/flows/02-backup-restore.md) · [container deployment](../diagrams/deploy/01-container-deployment.md) · [Step 2 end to end](../diagrams/flows/03-step2-system.md) · [member lifecycle](../diagrams/flows/04-member-lifecycle.md) · [key custody](../diagrams/flows/05-key-custody.md) · [Step 3 system](../diagrams/flows/06-step3-system.md)
 
 ## What it is for
 
@@ -144,3 +144,25 @@ Mutating routes are checked in this order: signature, administrator, stored resp
 - The stored `over_quota` flag stands after a start until the first measurement of that pod.
 - A crash after a backup directory is published but before the operation is recorded leaves a complete, valid backup that the node has no record of.
 - Start-up removes leftover backup and archive staging directories; a second server on the same state is excluded by the lock, so nothing else can be mid-backup.
+
+## Step 3b-2 additions
+
+Step 3b-2 is built on main and not yet proven end to end or on the host.
+
+**Flags.** `stratumd serve` gains `--runner-socket <path>` and `--proxy-socket-dir <dir>`, which require each other and the pod flags. Without them the node behaves as in Step 3b-1. An unreachable runner never refuses the start. `proxy.sock` (mode 0600) is bound alone in its own directory, which must be apart from the run, control and state directories.
+
+**Administrator routes** (loopback, signed by the administrator, replayable by operation ID): `POST` and `GET /api/v1/applications` (approve, list), `POST /api/v1/applications/{id}/withdraw`, `/approve` (re-approve a withdrawn one; touches no key), `/disable` (final; keys gain the reason `application`, leases revoked, jobs cancelled), and `GET /api/v1/installations` (every installation with its enforcement parts). Approval checks the manifest against the node's job ceilings (400 `invalid` naming the field) and asks the runner for the image (`GET /v1/images/{id}`): absent is 409 `image_absent`, volumes 409 `image_has_volumes`, no runner or a runner error 503 `runner_unavailable`. Nothing is stored on a refusal.
+
+**Tenant routes** (on `tenant.sock`, through the gate, signature over `<canonical origin><path>`, signer an `active` member): `GET /api/v1/catalogue`; `GET` and `POST /api/v1/installations`; `GET /api/v1/installations/{id}`; and `/{id}/jobs`, `/consent`, `/run`, `/withdraw`, `/cleanup`, `/resume`. Install commits the installation with no key, has the signer create the key, then records the key and one offered grant row per container. Consent needs `read_back: true` and the combined grant hash, compared in the store in constant time; the answer waits for the signer to confirm the key enabled, and is 503 `signer_unavailable` with the consent kept when it cannot. Withdraw reserves the directory revision that becomes the authorisation floor and commits everything in one transaction; it stops nothing itself. Resume after a restore removes the `restore` reason only. Any workspace mode but `none` is 409 `workspace_unavailable` (Step 3b-3).
+
+**The proxy socket.** `GET /internal/v1/leases` is the lease view long poll: newest proxy boot wins, a replaced boot is 409, a poll is parked only when it names this epoch's current revision, the answer lists current leases and those ended in the last 300 s with secret hashes and each lease's body limit reduced to the node's pod body limit. `POST /internal/v1/results` records a job's result once, by lease and body hash, and returns the stored acknowledgement on a resend.
+
+**The work engine.** Three workers: the scheduler (a job for the latest ended period of each scheduled installation, earlier ones skipped; claims up to `runner.max_concurrent_jobs`, deadline = claim time + timeout; launches in order: wait for the proxy to hold the lease, runner create with `not_after`, limits verified, signing window opened until the deadline, `started`), reconcile (every 2 s while a lease is current, at least every 30 s: deadline expiry, windows reopened after a start, exits read, lost claims judged, stray containers stopped) and enforcement (for a suspension, withdrawal or application disable: key sync, windows closed, containers stopped and proven stopped, and for a withdrawal the key destroyed once confirmed disabled with no open window). An empty runner list proves stopped only when it began 30 s after the process start and after every create of unknown outcome has passed its `not_after`.
+
+**Enforcement.** A suspension or withdrawal reports three parts: `authorisation` (the gate and, on a node with work, the proxy have the revision, or 310 s have passed), `keys` (confirmed not enabled by the signer) and `work` (a stopped proof). `enforced` is all three; archive and remove wait on `authorisation` only. On a node with work a fresh suspension answers `enforcing`.
+
+**Readiness.** On a node with work `/readyz` adds `runner` (reachable, boot, node match, cgroup version, live-restore) and `proxy` (reachable when a poll is parked or answered within 35 s, and the last reported `pod_auth_refused`), and is 503 `degraded` when either fails.
+
+**Restore** adds the reason `restore` to every undestroyed key and expires every current lease; `verify-restore` lists installations and checks the signer's keys against the store's.
+
+Known limits: nothing calls the step that finishes a keyless installation at start, so it is finished when its owner next reads it; approval asks about the image only at approval, not again at create (the runner checks at create); consent and resume talk to the signer while holding the store lock; a known 4xx create refusal counts as an attempt; enforcement retries every 5 s with no backoff; windows are closed only for leases whose deadline is within the last day; the worker destroys only withdrawn installations' keys.

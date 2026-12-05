@@ -2486,26 +2486,19 @@ dependencies = [
 name = "stratum-pod-proxy"
 version = "0.1.0-alpha.3"
 dependencies = [
- "anyhow",
- "base64",
  "clap",
- "getrandom 0.3.4",
- "hex",
  "rustix",
  "serde",
  "serde_json",
- "sha2",
  "stratum-gate",
  "stratum-node-core",
  "stratum-signer",
  "stratum-work-wire",
- "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]

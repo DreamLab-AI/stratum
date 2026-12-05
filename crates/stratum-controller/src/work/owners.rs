@@ -15,11 +15,6 @@
 //! outlive every guard (an unknown create stays recorded until rule 3
 //! clears it).
 
-#![allow(
-    dead_code,
-    reason = "wave-1 engineers D, E and F take these locks; remove once they do (Step 3b-2 wave 1)"
-)]
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -80,11 +75,6 @@ impl OwnerLocks {
     pub(crate) fn blocking_lock(&self, owner: DidNostr) -> OwnerGuard {
         self.entry(owner).blocking_lock_owned()
     }
-
-    /// Takes `owner`'s lock if no one holds it.
-    pub(crate) fn try_lock(&self, owner: DidNostr) -> Option<OwnerGuard> {
-        self.entry(owner).try_lock_owned().ok()
-    }
 }
 
 /// A create sent to the runner whose outcome the controller does not know:
@@ -104,7 +94,6 @@ pub(crate) struct UnknownCreate {
 #[derive(Debug, Default)]
 pub(crate) struct OwnerWork {
     unknown_creates: Vec<UnknownCreate>,
-    last_create_finished: Option<MonoNanos>,
 }
 
 impl OwnerWork {
@@ -118,16 +107,6 @@ impl OwnerWork {
             self.unknown_creates
                 .push(UnknownCreate { lease, not_after });
         }
-    }
-
-    /// Records that a create call finished with an answer at `at`.
-    pub(crate) fn create_finished(&mut self, at: MonoNanos) {
-        self.last_create_finished = Some(self.last_create_finished.map_or(at, |t| t.max(at)));
-    }
-
-    /// When the last create call for this owner finished with an answer.
-    pub(crate) fn last_create_finished(&self) -> Option<MonoNanos> {
-        self.last_create_finished
     }
 
     /// Forgets the unknown create of `lease` because its outcome is now
@@ -207,7 +186,7 @@ mod tests {
             .await
             .expect("another owner's lock is independent");
         assert!(
-            locks.try_lock(owner(1)).is_none(),
+            locks.entry(owner(1)).try_lock_owned().is_err(),
             "the same owner's lock is not taken twice"
         );
         let waiting = tokio::time::timeout(Duration::from_millis(50), locks.lock(owner(1))).await;
@@ -238,10 +217,13 @@ mod tests {
         let locks = std::sync::Arc::new(OwnerLocks::new(MonoNanos::new(0)));
         let held = locks.blocking_lock(owner(5));
         let other = std::sync::Arc::clone(&locks);
-        let probe = std::thread::spawn(move || other.try_lock(owner(5)).is_none());
+        let probe = std::thread::spawn(move || other.entry(owner(5)).try_lock_owned().is_err());
         assert!(probe.join().expect("probe"), "held across threads");
         drop(held);
-        assert!(locks.try_lock(owner(5)).is_some(), "released on drop");
+        assert!(
+            locks.entry(owner(5)).try_lock_owned().is_ok(),
+            "released on drop"
+        );
     }
 
     #[test]
@@ -284,8 +266,5 @@ mod tests {
         assert!(work.resolve_create(&lease(1)), "was recorded");
         assert!(!work.resolve_create(&lease(1)), "only once");
         assert!(work.empty_list_proves_stopped(MonoNanos::new(60 * SEC), started));
-        work.create_finished(MonoNanos::new(70 * SEC));
-        work.create_finished(MonoNanos::new(65 * SEC));
-        assert_eq!(work.last_create_finished(), Some(MonoNanos::new(70 * SEC)));
     }
 }

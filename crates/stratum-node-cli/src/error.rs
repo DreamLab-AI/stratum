@@ -312,6 +312,17 @@ impl CliError {
                 "the image declares a VOLUME, which would give each job an unlimited anonymous \
                  volume: rebuild the image without VOLUME and approve the new image ID"
             }
+            "runner_unavailable" => {
+                "the node's runner could not be reached or refused, so the image could not be \
+                 checked and nothing was stored; approve again shortly, and if it persists the \
+                 operator should check the stratum-runner service"
+            }
+            "signer_unavailable" => {
+                "the node recorded the request, but its signer has not yet made or enabled the \
+                 application key. After an install, run `stratum app install` again with the \
+                 same --operation-id (or `stratum app list`) to finish it; after a consent the \
+                 node keeps trying, and `stratum app show` reports when it is active"
+            }
             _ => return None,
         };
         Some(hint)

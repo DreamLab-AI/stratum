@@ -2,7 +2,7 @@
 
 The request filter in front of the pod server, and its binary, `stratum-gate`. Unpublished (`publish = false`): it is built from this repository and shipped in the node's container image, never installed from crates.io.
 
-Diagrams: [the gate request filter](../diagrams/node/04-gate.md) · [the member lifecycle](../diagrams/flows/04-member-lifecycle.md) · [the step 2 system](../diagrams/flows/03-step2-system.md) · [the step 3 system](../diagrams/flows/06-step3-system.md)
+Diagrams: [the gate request filter](../diagrams/node/04-gate.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md) · [the member lifecycle](../diagrams/flows/04-member-lifecycle.md) · [the step 2 system](../diagrams/flows/03-step2-system.md) · [the step 3 system](../diagrams/flows/06-step3-system.md)
 
 ## What it is for
 
@@ -10,7 +10,7 @@ The gate is the only listener a remote caller reaches on a node that has members
 
 It is trusted for three things only: the membership check, confining callers to pod and admission routes, and filtering headers. The pod server verifies every signature and access rule again. It is a separate binary so that a controller restart does not interrupt pod traffic.
 
-It has two listeners. The member listener serves members, admission and the one unsigned request, the read of a member's public profile card. The optional proxy listener (`--proxy-listen`) is for the pod proxy of Step 3b-2, not yet built, and admits only application keys listed in the directory, each on its owner's pod. At this step its only client is a test harness.
+It has two listeners. The member listener serves members, admission and the one unsigned request, the read of a member's public profile card. The optional proxy listener (`--proxy-listen`) is for the pod proxy of Step 3b-2 and admits only application keys listed in the directory, each on its owner's pod. Step 3b-2 is built on main and not yet proven end to end or on the host.
 
 It speaks to two upstreams. Pod requests go over plain HTTP to the pod server's `host:port`. Admission requests go over a Unix socket (`tenant.sock`) to the controller, which authenticates them itself. A third socket (`gate.sock`) carries the member directory from the controller to the gate.
 
@@ -18,7 +18,7 @@ It speaks to two upstreams. Pod requests go over plain HTTP to the pod server's 
 
 | Command | Flags | What it does |
 |---|---|---|
-| `stratum-gate` | `--upstream <host:port>` (required); `--run-dir <dir>` (required); `--listen <addr or host:port>` (default port 7461 on the host's loopback address); `--proxy-listen <addr or host:port>` (optional second listener for application keys); `--bind-private-network`; `--body-budget-bytes <n>` (default 512 MiB); `--proxy-body-budget-bytes <n>` (default and ceiling 128 MiB, counted within the whole budget; a higher figure refuses the start) | Binds the listener, starts the directory client and serves until Ctrl-C or SIGTERM. Requests already accepted run to completion, so an upstream write in flight is not abandoned. |
+| `stratum-gate` | `--upstream <host:port>` (required); `--run-dir <dir>` (required); `--listen <IP:PORT or HOST:PORT>` (default port 7461 on the host's loopback address; a host name is resolved once at start and every address it names is bound, all sharing the gate-wide connection limit); `--proxy-listen <addr or host:port>` (optional second listener for application keys); `--bind-private-network`; `--body-budget-bytes <n>` (default 512 MiB); `--proxy-body-budget-bytes <n>` (default and ceiling 128 MiB, counted within the whole budget; a higher figure refuses the start) | Binds the listener, starts the directory client and serves until Ctrl-C or SIGTERM. Requests already accepted run to completion, so an upstream write in flight is not abandoned. |
 
 `--listen` and `--proxy-listen` must be loopback addresses unless `--bind-private-network` is given. That flag exists for containers, where a published port reaches the container's own interface; it states that the network namespace is private and the port is published on the host's loopback address only. It relaxes nothing else: `Host` must still be the canonical authority. `--run-dir` holds the controller's `gate.sock` and `tenant.sock`.
 
@@ -73,7 +73,7 @@ Admission routes are served on the member listener only. They pass the grammar, 
 - No membership changes: the directory is the controller's, and the gate only reads it.
 - No unsigned read other than the profile card, whatever a member's ACLs make public.
 - No measuring of pods: the controller measures and marks an owner `over_quota` in the directory; the gate only refuses `PUT` to that owner.
-- No signing for applications and no pod proxy: those are Step 3b-2.
+- No signing for applications: the pod proxy signs, through the signer, and the gate only checks.
 
 ## Known limits
 
@@ -86,3 +86,10 @@ Admission routes are served on the member listener only. They pass the grammar, 
 - A requester in a state the gate does not know is 403 `forbidden` before the body but 403 `suspended` when the same state is met after it.
 - Binding the proxy listener to the `proxy-gate` address alone rests on the Compose network alias; the gate binds whatever the name resolves to and does not itself check which network an address belongs to.
 - The replay cache and the body budget are in memory. After a restart the replay cache is empty, and the first 60 seconds are covered by refusing events dated before the start.
+
+## Step 3b-2 additions
+
+- **Tenant routes forwarded.** The tenant routes now reach the controller's `tenant.sock` for an `active` member, in the order given above, with the controller verifying the signature (diagram NODE-04.18).
+- **The member listener by name.** `--listen` takes a host name as well as an address (`GateOptions::with_listen_at`, `GateHandle::local_addrs`, `StartError::ListenUnresolved`). The Compose file passes `gate-member-listener`, an alias that exists on `gate-edge` alone, so the member listener is no longer reachable from `gate-pod` or `proxy-gate`.
+- **`stratum_gate::wire`.** The strict HTTP/1.1 reader and writer, the upstream exchange, the token buckets, the clocks, the four timeouts and `PodPath` are public in one documented module, which the pod proxy uses so that it parses a job exactly as the gate parses a remote caller. Nothing in it is a second copy.
+- The request log's documentation of the `tenant` route class still says Step 3b-1 forwards no tenant route.

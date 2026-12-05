@@ -468,7 +468,7 @@ shown again after you are resumed.
 | 14 | `conflict` (stale revision, already bound, operation conflict) |
 | 15 | `payload_too_large` |
 | 16 | `unsupported_media_type` |
-| 17 | `invalid`, or a preview with validation errors |
+| 17 | `invalid` (HTTP 422 on configuration, 400 with a `field` for an application's manifest), or a preview with validation errors |
 | 18 | `too_many_challenges` |
 | 19 | `backup_refused` |
 | 20 | `internal` |
@@ -495,11 +495,13 @@ shown again after you are resumed.
 | 42 | `app install`: an ACL did not read back as written, or consent was refused (by the node, or because the installation stopped being `pending_consent`); what was written was removed |
 | 43 | `app withdraw` or `app cleanup`: the ACL cleanup is still pending for at least one container |
 | 44 | An ACL the client would have to rewrite holds a statement it does not evaluate; nothing was written to it |
+| 45 | `runner_unavailable` (approval could not read the image: the node's runner is down or refused; nothing was stored) |
+| 46 | `signer_unavailable` (an installation's create or consent was recorded, but the signer has not yet made or enabled its key. After an install, `app install` again with the same `--operation-id`, or `app list`, finishes it; after a consent the node keeps trying and `app show` reports when it is active) |
 | 64 | Invalid command line |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
 in Step 2, 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
-38 was given to it), and 39 to 44 in Step 3b. Code 37 is unassigned: an
+38 was given to it), and 39 to 46 in Step 3b. Code 37 is unassigned: an
 earlier pre-release gave it to `lease_expired` when that was only the gate's
 log name for a decision. `lease_expired` is now the pod proxy's answer to a
 job; it and the other codes only a job or the controller meets
@@ -511,7 +513,8 @@ code and fall to 21. Server errors are printed as
 `suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`,
 `pod_unavailable`, `insufficient_storage`, `app_forbidden`,
 `rate_limited`, `workspace_unavailable`, `application_unavailable`,
-`image_absent` and `image_has_volumes`, a `hint:` line (the `hint`
+`image_absent`, `image_has_volumes`, `runner_unavailable` and
+`signer_unavailable`, a `hint:` line (the `hint`
 member under `--json`); exits 42, 43 and 44 carry a hint too. Text from the node has control characters escaped. On a
 pod route the pod server's own error bodies are not in the error envelope;
 they are named after their HTTP status (`not_found: HTTP 404 from the pod

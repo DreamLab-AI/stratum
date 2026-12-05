@@ -394,8 +394,9 @@ pub use purge::{PurgeError, PurgeReport, PurgeRestsOn, PurgeRun, PurgeStage};
 pub use quota::{MEASURE_INTERVAL, SLOW_MEASUREMENT};
 pub use restore::{
     audit_verify, restore, restore_with_pods, verify_restore, verify_restore_with_pods,
-    AuditVerifyError, FileRefusal, MemberSummary, RestoreError, RestoreReport, RestoredKeySummary,
-    VerifyRestoreError, VerifyRestoreReport, RESTORED_ACTION,
+    AuditVerifyError, FileRefusal, MemberSummary, RestoreError, RestoreReport,
+    RestoredInstallation, RestoredKeySummary, VerifyRestoreError, VerifyRestoreReport,
+    RESTORED_ACTION,
 };
 pub use runner_client::RunnerError;
 pub use server::{

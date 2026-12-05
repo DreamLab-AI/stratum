@@ -30,7 +30,7 @@ sources:
   - docs/expectations/step-3b.md
   - docs/design/ADR.md
   - docs/reviews/step-1-code-review-round-3b.md
-verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
+verified_commit: 7b9c652
 ---
 ## For developers
 
@@ -40,7 +40,7 @@ Read this topic to know which fields exist in schema version 1 (eighteen, ten fr
 
 The crate is used on both sides of the wire. The controller validates and previews against stored revisions; the CLI recomputes the preview locally during `stratum setup` and refuses unless the node's text matches byte for byte (`docs/expectations/step-1.md:108`). That makes preview's determinism part of the security design, not a convenience.
 
-The two Step 3a fields are both live: `membership.removal_grace_days` and `limits.pod_bytes_per_tenant`, with `Config::removal_grace` and `Config::is_over_quota` as the one definition of each derived value (`docs/expectations/step-3a.md:137`, `crates/stratum-node-config/src/config.rs:240`, `crates/stratum-node-config/src/config.rs:286`). Step 3b-1 adds no field: its configuration items belong to the isolated-work half (`docs/expectations/step-3b.md:559`).
+The two Step 3a fields are both live: `membership.removal_grace_days` and `limits.pod_bytes_per_tenant`, with `Config::removal_grace` and `Config::is_over_quota` as the one definition of each derived value (`docs/expectations/step-3a.md:137`, `crates/stratum-node-config/src/config.rs:252`, `crates/stratum-node-config/src/config.rs:349`). Step 3b-1 adds no field: its configuration items belong to the isolated-work half (`docs/expectations/step-3b.md:560`).
 
 Not covered: how the controller stores revisions, decides activation from apply classes, or projects the file to disk (NODE-01, NODE-03); the CLI's change parsing (PUB-03); how the controller measures pods and the store fixes the removal grace (FLOW-04).
 
@@ -154,7 +154,7 @@ flowchart TB
 
 **Drift (schema description vs contract):** the field description says `storage.state_dir` is the "directory holding the node's store, keystore and bootstrap token" (`crates/stratum-node-config/src/schema.rs:461`), but the contract records that the field has no effect in Step 1 and `--state-dir` is authoritative (`docs/expectations/step-1.md:117`); the description, which the setup page and `stratum config schema` both show, does not say so.
 
-**Open:** `node.canonical_origin`, `secrets.pod_admin_key_ref` and `federation.egress_enabled` are validated and carry apply classes (`crates/stratum-node-config/src/schema.rs:444`, `crates/stratum-node-config/src/schema.rs:499`, `crates/stratum-node-config/src/schema.rs:508`), but the public origin, pods and federation are out of scope for Step 1 (`docs/expectations/step-1.md:26`) and no Step 1 binary reads their getters (`crates/stratum-node-config/src/config.rs:121`, `crates/stratum-node-config/src/config.rs:151`, `crates/stratum-node-config/src/config.rs:156`). Should an apply that changes them report a class that promises an effect?
+**Open:** `node.canonical_origin`, `secrets.pod_admin_key_ref` and `federation.egress_enabled` are validated and carry apply classes (`crates/stratum-node-config/src/schema.rs:444`, `crates/stratum-node-config/src/schema.rs:499`, `crates/stratum-node-config/src/schema.rs:508`), but the public origin, pods and federation are out of scope for Step 1 (`docs/expectations/step-1.md:26`) and no Step 1 binary reads their getters (`crates/stratum-node-config/src/config.rs:133`, `crates/stratum-node-config/src/config.rs:163`, `crates/stratum-node-config/src/config.rs:168`). Should an apply that changes them report a class that promises an effect?
 
 ## PUB-02.3 Validating a document
 
@@ -327,42 +327,71 @@ flowchart TB
         L1["max_body_bytes, restart<br/>crates/stratum-node-config/src/schema.rs:561"]
         L2["max_outstanding_challenges, live<br/>crates/stratum-node-config/src/schema.rs:573"]
         L3["max_pod_body_bytes, live<br/>crates/stratum-node-config/src/schema.rs:582"]
-        L4["admission_requests_per_minute, live<br/>crates/stratum-node-config/src/schema.rs:595"]
-        L5["min_pod_free_bytes, live, 0 is off<br/>crates/stratum-node-config/src/schema.rs:605"]
-        L6["pod_bytes_per_tenant, live, 0 is no limit<br/>crates/stratum-node-config/src/schema.rs:618"]
+        L4["admission_requests_per_minute, live<br/>crates/stratum-node-config/src/schema.rs:596"]
+        L5["min_pod_free_bytes, live, 0 is off<br/>crates/stratum-node-config/src/schema.rs:606"]
+        L6["pod_bytes_per_tenant, live, 0 is no limit<br/>crates/stratum-node-config/src/schema.rs:619"]
     end
     N1 --> S1 --> B1 --> M1 --> L1
 ```
 
 **What it shows.** All eighteen fields of schema version 1, by section: ten from Step 1, six added by Step 2 (`membership.max_tenants`, `membership.invitations_enabled`, `membership.invitation_ttl_secs`, `limits.max_pod_body_bytes`, `limits.admission_requests_per_minute`, `limits.min_pod_free_bytes`) and two by Step 3a (`membership.removal_grace_days`, `limits.pod_bytes_per_tenant`). Every added field is live (`crates/stratum-node-config/src/schema.rs:16`, `crates/stratum-node-config/src/schema.rs:548`). `storage.state_dir`'s description now says the running state directory comes from the daemon's command line (`crates/stratum-node-config/src/schema.rs:464`), and `secrets.pod_admin_key_ref` says it is reserved and not read (`crates/stratum-node-config/src/schema.rs:495`).
 
-**Why it is this way.** Step 2 lists its six fields and states that the pod administration key reference is kept and not read (`docs/expectations/step-2.md:176`); Step 3a adds two, with the defaults 30 days and 10 GiB, and says both change the public configuration hash on upgrade (`docs/expectations/step-3a.md:137`). The schema version stays 1 (`crates/stratum-node-config/src/schema.rs:16`), and a document that omits an added field takes its default. Step 3b-1 adds no field (`docs/expectations/step-3b.md:559`).
+**Why it is this way.** Step 2 lists its six fields and states that the pod administration key reference is kept and not read (`docs/expectations/step-2.md:176`); Step 3a adds two, with the defaults 30 days and 10 GiB, and says both change the public configuration hash on upgrade (`docs/expectations/step-3a.md:137`). The schema version stays 1 (`crates/stratum-node-config/src/schema.rs:16`), and a document that omits an added field takes its default. Step 3b-1 adds no field (`docs/expectations/step-3b.md:560`).
 
 **Invariant:** a field added after Step 1 changes every node's public hash on upgrade, because the hash covers effective values with defaults filled in (`crates/stratum-node-config/src/document.rs:130`, `docs/expectations/step-3a.md:137`).
 
-**Open:** the contract left `storage.state_dir` to be dropped or checked against the running directory at start (`docs/expectations/step-1.md:117`); at this revision it is neither: the field is validated and kept, and the controller starts from its own `--state-dir` option (`crates/stratum-node-config/src/config.rs:131`, `crates/stratum-controller/src/server.rs:723`).
+**Open:** the contract left `storage.state_dir` to be dropped or checked against the running directory at start (`docs/expectations/step-1.md:117`); at this revision it is neither: the field is validated and kept, and the controller starts from its own `--state-dir` option (`crates/stratum-node-config/src/config.rs:143`, `crates/stratum-controller/src/server.rs:821`).
 
-**Open:** `federation.egress_enabled` is validated, carries the class `live`, and is read by no binary (`crates/stratum-node-config/src/schema.rs:503`, `crates/stratum-node-config/src/config.rs:156`). Should an apply that changes it report a class that promises an effect?
+**Open:** `federation.egress_enabled` is validated, carries the class `live`, and is read by no binary (`crates/stratum-node-config/src/schema.rs:503`, `crates/stratum-node-config/src/config.rs:168`). Should an apply that changes it report a class that promises an effect?
 
 ## PUB-02.9 Two derived values with one definition each
 
 ```mermaid
 flowchart TB
     G["membership.removal_grace_days<br/>crates/stratum-node-config/src/schema.rs:548"]
-    RG["removal_grace: days times 86400 seconds,<br/>no floor in this crate<br/>crates/stratum-node-config/src/config.rs:240"]
-    FL["the store raises it to at least 120 seconds<br/>and fixes purge_not_before at removal<br/>crates/stratum-store/src/lifecycle.rs:55"]
+    RG["removal_grace: days times 86400 seconds,<br/>no floor in this crate<br/>crates/stratum-node-config/src/config.rs:252"]
+    FL["the store raises it to at least 120 seconds<br/>and fixes purge_not_before at removal<br/>crates/stratum-store/src/lifecycle.rs:68"]
     CA["member cancel passes the grace to the store<br/>crates/stratum-controller/src/api/members.rs:418"]
-    Q["limits.pod_bytes_per_tenant<br/>crates/stratum-node-config/src/schema.rs:618"]
-    OQ["is_over_quota: limit above zero and size<br/>strictly above it<br/>crates/stratum-node-config/src/config.rs:286"]
+    Q["limits.pod_bytes_per_tenant<br/>crates/stratum-node-config/src/schema.rs:619"]
+    OQ["is_over_quota: limit above zero and size<br/>strictly above it<br/>crates/stratum-node-config/src/config.rs:349"]
     QR["the controller's measurement sets the flag<br/>crates/stratum-controller/src/quota.rs:194"]
     G --> RG --> CA --> FL
     Q --> OQ --> QR
 ```
 
-**What it shows.** The two Step 3a settings each have a getter that turns the stored number into the value the node uses, and the node's code calls that getter rather than redoing the arithmetic (`crates/stratum-node-config/src/config.rs:240`, `crates/stratum-node-config/src/config.rs:286`). A grace of zero days gives a zero duration here, and the store lifts it to 120 seconds when it fixes the time before which purge is refused (`crates/stratum-store/src/lifecycle.rs:44`, `crates/stratum-store/src/lifecycle.rs:55`).
+**What it shows.** The two Step 3a settings each have a getter that turns the stored number into the value the node uses, and the node's code calls that getter rather than redoing the arithmetic (`crates/stratum-node-config/src/config.rs:252`, `crates/stratum-node-config/src/config.rs:349`). A grace of zero days gives a zero duration here, and the store lifts it to 120 seconds when it fixes the time before which purge is refused (`crates/stratum-store/src/lifecycle.rs:57`, `crates/stratum-store/src/lifecycle.rs:68`).
 
 **Why it is this way.** The grace is fixed when a row becomes `removed` or `cancelled`, never less than 120 seconds, so a later change of the setting never shortens a grace already given (`docs/expectations/step-3a.md:96`). The quota is soft and sampled: a member is over quota only when the limit is above zero and the measured size is strictly above it (`docs/expectations/step-3a.md:108`).
 
-**Invariant:** `is_over_quota` is the one definition of over quota, so the controller's flag and the setting's documented meaning cannot differ: a limit of zero never sets it (`crates/stratum-node-config/src/config.rs:287`, `crates/stratum-controller/src/quota.rs:194`).
+**Invariant:** `is_over_quota` is the one definition of over quota, so the controller's flag and the setting's documented meaning cannot differ: a limit of zero never sets it (`crates/stratum-node-config/src/config.rs:350`, `crates/stratum-controller/src/quota.rs:194`).
 
-**Debt:** the 120-second floor is not visible in this crate: the schema description states it (`crates/stratum-node-config/src/schema.rs:555`) but `removal_grace` returns the raw product and validation accepts `0` (`crates/stratum-node-config/src/config.rs:241`), so the number a reader gets from the config crate alone can be shorter than the grace the node gives.
+**Debt:** the 120-second floor is not visible in this crate: the schema description states it (`crates/stratum-node-config/src/schema.rs:555`) but `removal_grace` returns the raw product and validation accepts `0` (`crates/stratum-node-config/src/config.rs:253`), so the number a reader gets from the config crate alone can be shorter than the grace the node gives.
+
+## PUB-02.10 The job ceilings and the runner section, Step 3b-2
+
+```mermaid
+flowchart TB
+    subgraph lim["limits, the ceilings approval and launch check"]
+        C1["job_max_cpus, whole CPUs 1 to 64, default 4<br/>crates/stratum-node-config/src/schema.rs:634"]
+        C2["job_max_memory_bytes, default 4 GiB<br/>crates/stratum-node-config/src/schema.rs:644"]
+        C3["job_max_pids, 1 to 65536<br/>crates/stratum-node-config/src/schema.rs:657"]
+        C4["job_max_tmp_bytes, default 1 GiB<br/>crates/stratum-node-config/src/schema.rs:669"]
+        C5["job_max_timeout_secs, 240 to 43200, default 3600<br/>crates/stratum-node-config/src/schema.rs:683"]
+    end
+    subgraph run["runner"]
+        R1["max_concurrent_jobs, 1 to 256, default 4<br/>crates/stratum-node-config/src/schema.rs:698"]
+    end
+    LV["all six apply live<br/>crates/stratum-node-config/src/schema.rs:704"]
+    AC["typed accessors, CPUs as whole numbers<br/>crates/stratum-node-config/src/config.rs:293"]
+    lim --> LV
+    run --> LV
+    LV --> AC
+```
+
+**What it shows.** Six fields, five ceilings under `limits` and one new `runner` section, each applied without a restart (`crates/stratum-node-config/src/schema.rs:704`, `crates/stratum-node-config/src/config.rs:320`). The CPU ceiling is whole CPUs here and millicpus in the manifest check, multiplied by 1000 (`crates/stratum-node-config/src/config.rs:293`).
+
+**Why it is this way.** The contract has approval refuse a manifest limit above the node's ceiling, and launch refuse it again (`docs/expectations/step-3b.md:417`). The build plan put concurrency in the controller, which counts current leases at claim (`crates/stratum-node-config/src/config.rs:320`).
+
+**Open:** the schema bounds the ceilings, 1 to 64 CPUs and 240 to 43,200 s of run time, where the contract states no bound (`crates/stratum-node-config/src/schema.rs:635`, `crates/stratum-node-config/src/schema.rs:683`).
+
+**Debt:** the schema version stays 1 although six fields were added; the public configuration hash changes through its field list instead (`crates/stratum-node-config/src/schema.rs:16`).

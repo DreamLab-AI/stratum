@@ -37,6 +37,8 @@ pub use tenant::{ADMISSION_OPERATION_PREFIX, TENANT_MAX_BODY};
 
 pub use policy::{BOOTSTRAP_TOKEN_HEADER, CONTENT_SECURITY_POLICY};
 
+pub(crate) use installations::finish_unkeyed;
+
 use context::RequestCtx;
 use error::ApiError;
 

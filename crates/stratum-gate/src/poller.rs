@@ -33,8 +33,11 @@ pub const POLL_WAIT_SECS: u64 = 30;
 /// the controller as away.
 const POLL_GRACE: Duration = Duration::from_secs(15);
 
-/// The one deadline for a whole poll, head and body: `wait` plus 15 s.
-pub(crate) const POLL_DEADLINE: Duration = Duration::from_secs(POLL_WAIT_SECS + 15);
+/// The one deadline for a whole long poll, head and body: the 30 s `wait`
+/// plus 15 s. The gate's directory poll uses it, and so does the pod
+/// proxy's lease-view poll (re-exported as
+/// [`wire::POLL_DEADLINE`](crate::wire::POLL_DEADLINE)).
+pub const POLL_DEADLINE: Duration = Duration::from_secs(POLL_WAIT_SECS + 15);
 
 // The two definitions agree.
 const _: () = assert!(

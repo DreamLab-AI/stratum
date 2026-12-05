@@ -132,7 +132,8 @@ struct WorkReadiness {
 /// Without work it answers `ready` as it is. With work it probes the
 /// runner, reads the proxy facts, adds `runner` and `proxy`, and answers
 /// `degraded` with 503 when either is unreachable (or the runner is
-/// another node's).
+/// another node's). An unreachable proxy does not degrade an
+/// `unconfigured` node, whose controller refuses every poll.
 ///
 /// # Errors
 ///
@@ -153,7 +154,13 @@ pub(crate) fn respond<T: Serialize>(
     };
     let mut body = serde_json::to_value(ready)?;
     let mut status = status;
-    if work.runner.degrades() || !work.proxy.reachable {
+    // Before the claim the controller itself refuses the proxy's polls (no
+    // canonical origin to sign for), so an unreachable proxy cannot degrade
+    // an `unconfigured` node: `stratum setup` claims only an unconfigured
+    // one, and a node deployed with the work flags would never be claimed.
+    let unconfigured =
+        body.get("status").and_then(serde_json::Value::as_str) == Some("unconfigured");
+    if work.runner.degrades() || (!work.proxy.reachable && !unconfigured) {
         status = StatusCode::SERVICE_UNAVAILABLE;
         if let Some(object) = body.as_object_mut() {
             object.insert("status".to_owned(), "degraded".into());

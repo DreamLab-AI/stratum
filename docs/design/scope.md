@@ -135,7 +135,7 @@ A read-only SSH check on 3 December reached the HP. It reported Linux x86_64, Do
 | Step 4a-live · Agentbox exchange (deferred) | After Agentbox gains a peer relay, `client` mesh mode and a runtime-reloadable allowlist, repeat the R08–R09 fixture against the live Agentbox. Gates nothing in Steps 4b–5. |
 | Step 4b · Sessions, instructions & skills | Deliver the per-tenant tmux session plane in the **workspace** worker profile (`stratum-sessions`, `stratum attach` over the controller's authenticated PTY stream, `Activity`, `System`, `Notes`/`Rune`, multi-LLM `opencode --standalone`, decline recording), instruction projection and Tier 0–2 skills on `mcp_local` routing (R11–R12). |
 | Step 4c · Memory & model routing | Add one `stratum-memory` sidecar per tenant and `stratum-model-gateway`, with budgets on gateway routes and an egress allowlist for direct subscription routes (R13–R14). |
-| Step 4d · Optional sidecars | Opt-in, fail-open System One skill picker and Headroom/System One compactors, each accepted on its own (the optional clauses of R12–R13). |
+| Step 4d · Optional sidecars | Opt-in, fail-open System One skill picker and Headroom/System One compactors, each accepted on its own (the optional clauses of R12–R13). Also the cost-aware route selector: MetaHarness's router fed by Retort's measurements, choosing among routes the tenant has already authorised ([agent runtime](agent-runtime.md#cost-aware-route-selection)). Needs 4c. |
 | Step 4f · Scheduled jobs with egress and secrets | Extend the Step 3 job system, for every member: calendar schedules beside intervals; named secrets held by `stratum-signer` and released to a job per lease; network egress through the allow-listing proxy, to destinations the node administrator has approved for that application (LAN and external are separate classes, both off by default); a distinct, separately consented class for a job that actuates something outside the node. A job with no approved egress still has no network. Acceptance case: the operator's own scheduled estate (heating control, backups, watchers) migrated from cron. Needs Steps 4b and 4c (the egress proxy and secret custody). |
 | Step 5 · Knowledge & full restore | Deliver Obsidian sync, paired VisionClaw isolation (R17) and forum-mediated formal ontology apply with pinned `patch_digest`/`base_revision` in kind `31402` fields (R18), plus full-stack quiesced restore verification (R10) and user history: pod Git marks, Blocktrails verification and owner rollback (R16). |
 
@@ -156,6 +156,8 @@ Two owner decisions extend the scope above. Neither changes Steps 3 to 4e.
 - It never sees the bootstrap token, a key or a secret value; it proposes field values, and the operator's own command applies them.
 - Everything it can do, a person can do with the documented commands. A node set up without it is identical.
 
-Because the guide is client-side, it does not wait for the node's own model routing (Step 4c). It can ship as soon as the dry run and plan file exist.
+The guide ships as a skill: a prompt pack and the commands above, for a harness the operator already has. The client does not launch a harness. It covers the operator's node setup; helping a member install applications is not in it.
+
+Because the guide is client-side, it does not wait for the node's own model routing (Step 4c). It can ship as soon as the dry run and plan file exist. It is scheduled for the release after Step 3b-2.
 
 [Agent runtime](agent-runtime.md) · [DID, history and governed graphs](knowledge-and-history.md) · [Diagram review](diagram-review.md)

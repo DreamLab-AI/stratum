@@ -15,11 +15,6 @@
 //! Import the store's types under the `store` path (`use stratum_store as
 //! store;`) beside node-core's of the same name.
 
-#![allow(
-    dead_code,
-    reason = "wave-1 engineers D, E and F call these; remove once they do (Step 3b-2 wave 1)"
-)]
-
 use std::str::FromStr;
 
 use stratum_node_core::{
@@ -116,7 +111,7 @@ pub(crate) fn store_workspace_mode(mode: WorkspaceMode) -> Result<store::Workspa
 /// [`Unmapped`] when the store has no kind of that name.
 pub(crate) fn store_result_kind(outcome: Outcome) -> Result<store::ResultKind, Unmapped> {
     let name = JobOutcome::from(outcome).as_str();
-    store::ResultKind::ALL
+    store::ResultKind::REPORTED
         .into_iter()
         .find(|kind| kind.as_str() == name)
         .ok_or_else(|| Unmapped::new("result outcome", name))
@@ -560,15 +555,22 @@ mod tests {
             Outcome::InsufficientStorage,
             Outcome::NotGranted,
         ];
-        assert_eq!(outcomes.len(), store::ResultKind::ALL.len());
+        assert_eq!(outcomes.len(), store::ResultKind::REPORTED.len());
         for outcome in outcomes {
             let kind = store_result_kind(outcome).expect("every reported outcome is stored");
+            assert!(kind.is_reported());
             assert_eq!(kind.to_wire().expect("back"), JobOutcome::from(outcome));
         }
-        assert!(
-            JobOutcome::ALL.contains(&JobOutcome::LimitsNotApplied),
-            "limits_not_applied is node-only: a job never reports it"
-        );
+        for kind in store::ResultKind::ALL {
+            let wire = kind
+                .to_wire()
+                .expect("every stored outcome has a wire name");
+            assert_eq!(
+                wire.is_reportable(),
+                kind.is_reported(),
+                "{kind}: the controller's own outcomes are never reported by a job"
+            );
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ The definition of a Stratum node's configuration file, `stratum.toml`. One stati
 
 It is published on crates.io because both the node and the `stratum` client use it: during setup the client recomputes the preview itself and refuses to sign unless it matches the node's byte for byte. It does no filesystem, network, clock or environment access and never resolves a secret reference.
 
-Diagrams and the register of known limits: [PUB-02](../diagrams/published/02-node-config.md). Where the removal grace and the quota are applied: [FLOW-04](../diagrams/flows/04-member-lifecycle.md).
+Diagrams and the register of known limits: [PUB-02](../diagrams/published/02-node-config.md) (PUB-02.10 for the Step 3b-2 fields). Where the removal grace and the quota are applied: [FLOW-04](../diagrams/flows/04-member-lifecycle.md).
 
 ## What it provides
 
@@ -61,3 +61,18 @@ The six membership and pod settings above were added in Step 2, and `membership.
 - **It does not version its editing behaviour separately.** The client and the node must ship the same version of this crate for setup's byte-for-byte preview check to pass; the schema version alone does not guarantee that.
 - **A document with mixed line endings** has its unedited lines rewritten with the ending of its first line break when an edit takes effect.
 - **The public types are output-only.** `PublicConfig` and `PublicHash` can be serialised but not deserialised.
+
+## Step 3b-2 additions
+
+Step 3b-2 is built on main and not yet proven end to end or on the host. Six fields, each applied live, in schema version 1 (the public configuration hash changes through its field list):
+
+| Setting | Range | Default | Meaning |
+|---|---|---|---|
+| `limits.job_max_cpus` | 1 to 64 whole CPUs | 4 | The CPU ceiling a manifest's `cpus` is checked against at approval and at launch (as millicpus, times 1000) |
+| `limits.job_max_memory_bytes` | 1 MiB to 1 TiB | 4 GiB | The memory ceiling |
+| `limits.job_max_pids` | 1 to 65,536 | 512 | The process-count ceiling |
+| `limits.job_max_tmp_bytes` | 1 MiB to 1 TiB | 1 GiB | The scratch-space ceiling |
+| `limits.job_max_timeout_secs` | 240 to 43,200 | 3600 | The run-time ceiling |
+| `runner.max_concurrent_jobs` | 1 to 256 | 4 | How many leases may be current at once, counted by the controller at claim |
+
+The runner's own ceilings are its flags, set separately in the tenant Compose file; nothing keeps the two in step. `limits.workspace_bytes_per_tenant` is Step 3b-3 and not in the schema.

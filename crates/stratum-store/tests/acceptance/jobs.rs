@@ -925,3 +925,172 @@ fn e3b_20_scheduled_installations() {
         1
     );
 }
+
+/// E3b.15 (store half): limits not applied fail the attempt
+/// `limits_not_applied`. The attempt counts, the job's outcome and the
+/// `lease.expired` record name it, the next attempt clears it, and the
+/// last attempt leaves the job `failed` with it. A job can never report it.
+#[test]
+fn e3b_15_limits_not_applied_fails_the_attempt_with_its_own_outcome() {
+    let mut world = world();
+    created(&mut world, 10, 1, at(200));
+    let lease = world
+        .store
+        .claim_lease(&hex_id(10), &claim(hex_id(50), at(210)))
+        .expect("claim");
+    let job = world
+        .store
+        .expire_lease(lease.id(), ExpiryCause::LimitsNotApplied, at(215))
+        .expect("expire");
+    assert_eq!(job.state(), JobState::Pending);
+    assert_eq!(job.attempts(), 1, "the attempt counts");
+    assert_eq!(job.outcome(), Some(ResultKind::LimitsNotApplied));
+    assert_eq!(job.next_eligible_at(), Some(at(245)));
+    let expired = records(&world.store, action::LEASE_EXPIRED).remove(0);
+    assert_eq!(expired.detail()["cause"], "limits_not_applied");
+    assert_eq!(expired.detail()["counted"], "true");
+
+    // A started lease is past the limits check: refused, nothing written.
+    let started = launch(&mut world, 10, 51, at(250));
+    let before = snapshot(world.store.path());
+    assert_eq!(
+        world
+            .store
+            .expire_lease(&started, ExpiryCause::LimitsNotApplied, at(251)),
+        Err(JobError::LeaseNotCurrent {
+            state: LeaseState::Started
+        })
+    );
+    assert_unchanged(&world, &before, "a limits expiry of a started lease");
+
+    // A job cannot report the controller's outcome.
+    let mut reported = created_result();
+    reported.outcome = ResultKind::LimitsNotApplied;
+    reported.resource = None;
+    reported.sha256 = None;
+    reported.length = None;
+    assert_eq!(
+        world
+            .store
+            .record_result(&started, &reported, [7; 32], at(252), ack),
+        Err(JobError::InvalidResult)
+    );
+    assert_unchanged(&world, &before, "a reported limits_not_applied");
+
+    // The next attempt's exit names no outcome: the earlier one is cleared.
+    let job = world
+        .store
+        .end_lease_without_result(&started, Some(1), at(260))
+        .expect("end");
+    assert_eq!(job.attempts(), 2);
+    assert_eq!(job.outcome(), None, "the outcome names the last attempt");
+
+    // The last attempt fails the job with the outcome.
+    let lease = world
+        .store
+        .claim_lease(&hex_id(10), &claim(hex_id(52), at(400)))
+        .expect("claim");
+    let job = world
+        .store
+        .expire_lease(lease.id(), ExpiryCause::LimitsNotApplied, at(401))
+        .expect("expire");
+    assert_eq!(job.state(), JobState::Failed);
+    assert_eq!(job.attempts(), MAX_ATTEMPTS);
+    assert_eq!(job.outcome(), Some(ResultKind::LimitsNotApplied));
+    assert_eq!(records(&world.store, action::JOB_FAILED).len(), 1);
+    let reread = world.store.job(&hex_id(10)).expect("read").expect("job");
+    assert_eq!(reread.outcome(), Some(ResultKind::LimitsNotApplied));
+
+    // A job revoked while running names no outcome: its last attempt was
+    // cancelled, not refused for its limits. A pending job keeps the
+    // outcome of its last attempt.
+    created(&mut world, 11, 2, at(500));
+    created(&mut world, 12, 3, at(500));
+    let lease = world
+        .store
+        .claim_lease(&hex_id(11), &claim(hex_id(53), at(501)))
+        .expect("claim");
+    world
+        .store
+        .expire_lease(lease.id(), ExpiryCause::LimitsNotApplied, at(502))
+        .expect("expire");
+    let _running = world
+        .store
+        .claim_lease(&hex_id(11), &claim(hex_id(54), at(600)))
+        .expect("claim");
+    let lease = world
+        .store
+        .claim_lease(&hex_id(12), &claim(hex_id(55), at(601)))
+        .expect("claim");
+    world
+        .store
+        .expire_lease(lease.id(), ExpiryCause::LimitsNotApplied, at(602))
+        .expect("expire");
+    suspend(&mut world, did(OWNER), "suspend-limits", at(610));
+    let revoked = world.store.job(&hex_id(11)).expect("read").expect("job");
+    assert_eq!(revoked.state(), JobState::Cancelled);
+    assert_eq!(revoked.outcome(), None, "the running attempt was cancelled");
+    let pending = world.store.job(&hex_id(12)).expect("read").expect("job");
+    assert_eq!(pending.state(), JobState::Cancelled);
+    assert_eq!(
+        pending.outcome(),
+        Some(ResultKind::LimitsNotApplied),
+        "a pending job's last attempt stands"
+    );
+}
+
+/// Contract "Containers and limits": a pending job whose manifest asks
+/// for a limit above a lowered ceiling is failed at launch with outcome
+/// `limit_above_ceiling` and `job.failed`; any other job state is refused
+/// and nothing is written.
+#[test]
+fn a_pending_job_above_a_lowered_ceiling_fails_with_its_cause() {
+    let mut world = world();
+    created(&mut world, 10, 1, at(200));
+    let job = world
+        .store
+        .fail_job_above_ceiling(&hex_id(10), at(210))
+        .expect("fail");
+    assert_eq!(job.state(), JobState::Failed);
+    assert_eq!(job.outcome(), Some(ResultKind::LimitAboveCeiling));
+    assert_eq!(job.next_eligible_at(), None);
+    assert_eq!(job.attempts(), 0);
+    let failed = records(&world.store, action::JOB_FAILED);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].detail()["reason"], "limit_above_ceiling");
+    assert_eq!(failed[0].detail()["target"], hex_id(10));
+    assert!(
+        world
+            .store
+            .eligible_jobs(at(10_000), 10)
+            .expect("eligible")
+            .is_empty(),
+        "a failed job is never claimed"
+    );
+
+    let before = snapshot(world.store.path());
+    assert_eq!(
+        world.store.fail_job_above_ceiling(&hex_id(10), at(211)),
+        Err(JobError::JobNotPending {
+            state: JobState::Failed
+        })
+    );
+    assert_unchanged(&world, &before, "a failed job is not failed again");
+    created(&mut world, 11, 2, at(300));
+    let _running = world
+        .store
+        .claim_lease(&hex_id(11), &claim(hex_id(51), at(301)))
+        .expect("claim");
+    let before_running = snapshot(world.store.path());
+    assert_eq!(
+        world.store.fail_job_above_ceiling(&hex_id(11), at(302)),
+        Err(JobError::JobNotPending {
+            state: JobState::Running
+        })
+    );
+    assert_unchanged(&world, &before_running, "a running job is not failed");
+    assert_eq!(
+        world.store.fail_job_above_ceiling(&hex_id(99), at(303)),
+        Err(JobError::UnknownJob)
+    );
+}

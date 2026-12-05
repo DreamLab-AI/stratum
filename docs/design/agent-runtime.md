@@ -39,6 +39,26 @@ Run each interactive session inside a tenant-scoped worker in the runner's **wor
 
 The model gateway authorises tenant, agent, provider, model, data class and budget together. Keep tenant-owned provider credentials behind the gateway; constrain direct worker egress. A local-only session stops if its local model is unavailable. Remote fallback needs an already authorised route covering the same data and spending limit. Reserve budget across concurrent work, settle observed usage, release unused reservations and expose an attributable failure when usage is uncertain. Never include another tenant's prompt cache or conversation ID in a provider request. An admin tenant follows these rules as well. Raw local-model APIs and host shell access are separate infrastructure privileges.
 
+### Cost-aware route selection
+
+Within the routes a tenant is already authorised for, the gateway may choose the cheapest one predicted to be good enough for the task. This reuses two existing pieces of work and adds no model of its own:
+
+- **The selector** is the `@metaharness/router` package (ruvnet's MetaHarness), which Agentbox already ships pinned (Agentbox ADR-2080). It is a nearest-neighbour and kernel-ridge selector over labelled examples, with no network calls.
+- **The evidence** is [Retort](https://github.com/adrianco/retort) (Adrian Cockcroft): measured pass rates and cost per run for whole stacks (model, reasoning level, agent harness, serving layer) on unattended tasks. Its `retort-route` tool writes the selector's training format. The [published result](https://dev.to/adrianco_54/metaharness-routing-with-retort-84-cheaper-than-opus-52o3) routed two task sets across 13 languages for $0.72 against $6.26 and $4.83 against $29.66 for the cheapest single model that passed everything.
+
+Rules, which keep it inside the contract above:
+
+- **Selection never widens authorisation.** The candidates are the routes R14 already permits for this tenant, agent, data class and budget. A route the tenant has not authorised is not a candidate, however cheap. A local-only profile has only local candidates.
+- **The selector sees the task class, not the tenant's content, unless it runs inside the tenant.** The default input is a declared class (language, task kind, routine or hard). Embedding the prompt itself is allowed only inside the tenant's own worker, with a local embedder.
+- **The routing table is reviewed data.** It is a pinned, digest-addressed file approved by the administrator, like a package. A tenant may supply their own for their own routes. Nothing learns from one tenant's outcomes into another's table (question T9).
+- **The route record says what was chosen and why:** the candidates, the pick, the predicted and the settled cost, and the reasoning level actually applied (question T14). A pick that fails is retried on the next candidate only within the same reservation.
+- **It is optional and fails open to the tenant's configured default route.** Missing or stale data means no selection, not a refusal.
+- **Subscription harnesses are candidates for selection but not for metering.** The selector can pick which harness and model a session starts with; the spend stays unmetered, as above.
+
+Limits to state honestly: Retort's figures are single runs for many cells, cover coding tasks only, and realised cost ran 15 to 47 per cent above prediction. The selector minimises money, not time: the routed runs took about three times as long. No local model passed the hard task set. Stratum's own acceptance must therefore measure, not assume: on a fixed task set, the routed cost and pass rate against the tenant's default route.
+
+The selector is JavaScript. It runs as a sidecar package under the D05 manifest contract, not inside the Rust gateway; the gateway asks it for a ranking and enforces the result itself.
+
 ## Skills
 
 Avoid Agentbox's drifting filesystem roots (`~/.claude/skills`, workspace overlays, `project-skill-roots.mjs`), per-harness registration lists and cloud-judged prompt routing. Use a **3-tier, capability-coupled skill architecture** driven from one manifest and unified across Claude Code, Codex, multi-LLM OpenCode and Antigravity:

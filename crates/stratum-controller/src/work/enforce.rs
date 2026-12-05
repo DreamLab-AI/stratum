@@ -36,13 +36,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use stratum_node_core::{DidNostr, MemberState, UnixTime};
-use stratum_signer::client::AdminClient;
-use stratum_signer::client::ClientError as SignerClientError;
-use stratum_signer::wire::{self as signer_wire, KeyState};
+use stratum_signer::wire::KeyState;
 use stratum_store as store;
 use stratum_store::{
-    Actor, ApplicationState, ConfirmedKeyState, InstallationState, KeyConfirmation,
-    KeyDisableReason, LeaseState,
+    ApplicationState, ConfirmedKeyState, InstallationState, KeyDisableReason, LeaseState,
 };
 use stratum_work_wire::lease::{LeaseId, MonoNanos};
 use stratum_work_wire::runner::{ClientError, ContainerList, RunnerClient};
@@ -59,9 +56,6 @@ pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// more than a day ahead. A lease whose deadline passed longer ago than
 /// this has no window to close.
 const WINDOW_HORIZON_SECS: u64 = 86_400;
-
-/// The signer timeout for a destroy, as the bridge's own calls use.
-const SIGNER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One piece of queued work.
 #[derive(Debug, Clone)]
@@ -213,7 +207,6 @@ pub(crate) async fn run(app: App) {
             _ = shutdown.wait_for(|stopping| *stopping) => break,
         }
     }
-    parts::forget(&app);
     tracing::debug!(worker = "enforce", "work worker stopped");
 }
 
@@ -735,117 +728,92 @@ enum Destroy {
 /// Why a destroy attempt failed.
 #[derive(Debug, thiserror::Error)]
 enum DestroyError {
-    #[error("signer call failed: {0}")]
-    Signer(#[from] SignerClientError),
     #[error("signer bridge call failed: {0}")]
     Bridge(#[from] crate::signer_client::SignerBridgeError),
     #[error("store failed: {0}")]
     Store(String),
-    #[error("signer answered {state} at revision {rev} to a destroy")]
-    Unexpected { state: &'static str, rev: u64 },
 }
 
-/// The blocking part of [`Worker::destroy_withdrawn_key`]: writer lock (if
-/// free), the signer's key list, the destroy, then `Core` for the record.
+/// The blocking part of [`Worker::destroy_withdrawn_key`].
+///
+/// The worker decides and records the intent; the signer bridge destroys.
+/// Once the store holds the withdrawal's disable confirmed at the key's
+/// revision and the signer lists the key disabled with no open window,
+/// the key is marked destroy-pending in the store. The key reconcile
+/// (`keysync::reconcile_now`, taking the writer lock only if it is free,
+/// because the owner lock is held and a backup can run long) then destroys
+/// it through the bridge's checked destroy, which tracks the signer's boot
+/// and treats a key the signer already destroyed as gone, and records it
+/// destroyed. If the writer lock is busy, or the signer does not answer,
+/// the intent stays and the key sync worker finishes it: a destroy-pending
+/// key is always unsettled.
 fn destroy_key(app: &App, pk: DidNostr, generation: u64) -> Result<Destroy, DestroyError> {
-    let key = {
-        let core = app.core();
-        core.store
-            .app_key(pk)
-            .map_err(|e| DestroyError::Store(e.to_string()))?
-    };
-    let Some(key) = key else {
+    let Some(key) = read_key(app, pk)? else {
         return Ok(Destroy::Done);
     };
     if key.is_destroyed() {
         return Ok(Destroy::Done);
     }
-    if !key.has_reason(KeyDisableReason::Withdrawal) {
-        return Ok(Destroy::NotYet(
-            "the key does not carry the withdrawal reason",
-        ));
-    }
-    let confirmed_disabled = key
-        .confirmed()
-        .is_some_and(|c| c.state == ConfirmedKeyState::Disabled && c.rev >= key.key_rev());
-    if !confirmed_disabled {
-        app.signer.request_sync();
-        return Ok(Destroy::NotYet("the disable is not confirmed yet"));
-    }
-    // Keys are created and destroyed only under the writer lock. Take it
-    // only if free: the owner lock is held, and a backup can run long.
-    let _writer = match app.pods.as_ref() {
-        Some(pods) => match pods.writer.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(_) => return Ok(Destroy::NotYet("the writer lock is busy")),
-        },
-        None => None,
-    };
-    let list = app.signer.list_keys()?;
-    let Some(entry) = list.keys.iter().find(|entry| entry.pk == pk) else {
-        // The signer no longer holds it: a destroy whose record a crash
-        // interrupted. Record what the signer reports.
-        mark_destroyed(app, pk, generation)?;
-        return Ok(Destroy::Done);
-    };
-    if entry.state != KeyState::Disabled {
-        app.signer.request_sync();
-        return Ok(Destroy::NotYet(
-            "the signer does not report the key disabled",
-        ));
-    }
-    if entry.windows != 0 {
-        return Ok(Destroy::NotYet("the signer reports an open window"));
-    }
-    let rev = key.key_rev().max(entry.rev).saturating_add(1);
-    let client = AdminClient::new(app.signer.socket()).with_timeout(SIGNER_TIMEOUT);
-    match client.destroy(&pk, rev) {
-        Ok(answer) => {
-            if answer.pk != pk || answer.state != KeyState::Destroyed {
-                return Err(DestroyError::Unexpected {
-                    state: answer.state.as_str(),
-                    rev: answer.rev,
-                });
-            }
-            let mut core = app.core();
-            core.store
-                .record_app_key_confirmation(
-                    pk,
-                    &KeyConfirmation {
-                        state: ConfirmedKeyState::Destroyed,
-                        rev: answer.rev,
-                        boot: answer.boot.to_hex(),
-                    },
-                )
-                .map_err(|e| DestroyError::Store(e.to_string()))?;
-            drop(core);
+    if !key.is_destroy_pending() {
+        if !key.has_reason(KeyDisableReason::Withdrawal) {
+            return Ok(Destroy::NotYet(
+                "the key does not carry the withdrawal reason",
+            ));
         }
-        Err(SignerClientError::Refused {
-            status,
-            code,
-            current,
-            ..
-        }) if (code == signer_wire::codes::STALE_REVISION
-            && current.is_some_and(|cur| cur.state == KeyState::Destroyed))
-            || (status == 404 && code == signer_wire::codes::UNKNOWN_KEY) => {}
-        Err(err) => return Err(err.into()),
+        let confirmed_disabled = key
+            .confirmed()
+            .is_some_and(|c| c.state == ConfirmedKeyState::Disabled && c.rev >= key.key_rev());
+        if !confirmed_disabled {
+            app.signer.request_sync();
+            return Ok(Destroy::NotYet("the disable is not confirmed yet"));
+        }
+        let list = app.signer.list_keys()?;
+        // A key the signer no longer lists was destroyed by a process that
+        // crashed before recording it: the reconcile records it.
+        if let Some(entry) = list.keys.iter().find(|entry| entry.pk == pk) {
+            if entry.state != KeyState::Disabled {
+                app.signer.request_sync();
+                return Ok(Destroy::NotYet(
+                    "the signer does not report the key disabled",
+                ));
+            }
+            if entry.windows != 0 {
+                return Ok(Destroy::NotYet("the signer reports an open window"));
+            }
+        }
+        let mut core = app.core();
+        match core.store.mark_app_key_destroy_pending(pk, generation) {
+            Ok(_) => {}
+            Err(store::AppKeyError::InvalidTransition) => {
+                return Ok(Destroy::NotYet("the key changed before its destroy"));
+            }
+            Err(err) => return Err(DestroyError::Store(err.to_string())),
+        }
     }
-    mark_destroyed(app, pk, generation)?;
-    tracing::info!(pk = %pk.to_hex(), "withdrawn installation's key destroyed");
-    Ok(Destroy::Done)
+    let now = app.clock.now();
+    if crate::keysync::reconcile_now(app, now, crate::keysync::WriterLock::TryOnly)?.is_none() {
+        return Ok(Destroy::NotYet("the writer lock is busy"));
+    }
+    match read_key(app, pk)? {
+        Some(key) if !key.is_destroyed() => {
+            app.signer.request_sync();
+            Ok(Destroy::NotYet(
+                "the key reconcile has not destroyed it yet",
+            ))
+        }
+        _ => {
+            tracing::info!(pk = %pk.to_hex(), "withdrawn installation's key destroyed");
+            Ok(Destroy::Done)
+        }
+    }
 }
 
-/// Records the key destroyed in the store.
-fn mark_destroyed(app: &App, pk: DidNostr, generation: u64) -> Result<(), DestroyError> {
-    let now = app.clock.now();
-    let mut core = app.core();
-    match core
+/// Reads `pk`'s row under `Core`.
+fn read_key(app: &App, pk: DidNostr) -> Result<Option<store::AppKey>, DestroyError> {
+    app.core()
         .store
-        .mark_app_key_destroyed(Actor::System, pk, generation, None, now)
-    {
-        Ok(_) | Err(store::AppKeyError::InvalidTransition) => Ok(()),
-        Err(err) => Err(DestroyError::Store(err.to_string())),
-    }
+        .app_key(pk)
+        .map_err(|e| DestroyError::Store(e.to_string()))
 }
 
 #[cfg(test)]

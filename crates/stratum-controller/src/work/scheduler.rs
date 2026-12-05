@@ -29,7 +29,8 @@
 use std::time::Duration;
 
 use stratum_node_core::{
-    DidNostr, ImageId, InstallationId, JobCeilings, JobLimits, Schedule, UnixTime, ValidManifest,
+    DidNostr, ImageId, InstallationId, JobCeilings, JobLimits, ManifestRule, Schedule, UnixTime,
+    ValidManifest,
 };
 use stratum_store::{
     Actor, ClaimArgs, JobError, LeaseState, NewJob, Store, WorkspaceMode as StoreWorkspaceMode,
@@ -71,7 +72,6 @@ pub(crate) async fn run(app: App) {
         }
     }
     launches.shutdown().await;
-    work_runner::forget(&app);
 }
 
 /// One pass: periods, then claims.
@@ -149,10 +149,29 @@ struct Candidate {
     unsettled: Vec<LeaseId>,
 }
 
+/// Why an eligible job cannot be launched.
+#[derive(Debug)]
+enum Refused {
+    /// Its application's manifest asks for a limit above the current
+    /// ceiling (named by the manifest field): the job is failed.
+    AboveCeiling(String),
+    /// Anything else (a workspace, a store or conversion failure): the job
+    /// stays pending and the refusal is logged.
+    Other(String),
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
 /// Reads the eligible jobs and what their launches need, with room for
-/// at most `max_current` current leases. Jobs whose installation or
-/// application cannot be launched (no key, a workspace, a manifest above
-/// the current `ceilings`) are left pending and logged.
+/// at most `max_current` current leases. A job whose application's
+/// manifest asks for a limit above the current `ceilings` (lowered since
+/// the approval) is failed `limit_above_ceiling`, as the contract has
+/// launch refuse it; a job that cannot be launched for another reason (a
+/// workspace, a conversion failure) is left pending and logged.
 fn candidates(
     store: &mut Store,
     now: UnixTime,
@@ -183,7 +202,24 @@ fn candidates(
         match candidate(store, &job, ceilings, settled) {
             Ok(Some(candidate)) => out.push(candidate),
             Ok(None) => {}
-            Err(err) => tracing::warn!(job = job.id(), error = %err, "a job cannot be launched"),
+            Err(Refused::AboveCeiling(field)) => {
+                let failed = store.fail_job_above_ceiling(job.id(), now);
+                match failed {
+                    Ok(_) => {
+                        tracing::warn!(
+                            job = job.id(),
+                            field,
+                            "a limit is above the ceiling; job failed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(job = job.id(), error = %err, "a job above the ceiling could not be failed");
+                    }
+                }
+            }
+            Err(Refused::Other(err)) => {
+                tracing::warn!(job = job.id(), error = %err, "a job cannot be launched");
+            }
         }
     }
     out
@@ -195,7 +231,7 @@ fn candidate(
     job: &stratum_store::Job,
     ceilings: &JobCeilings,
     settled: &work_runner::WorkState,
-) -> Result<Option<Candidate>, String> {
+) -> Result<Option<Candidate>, Refused> {
     let Some(installation) = store
         .installation(job.installation_id())
         .map_err(|e| e.to_string())?
@@ -203,7 +239,9 @@ fn candidate(
         return Ok(None);
     };
     if installation.workspace_mode() != StoreWorkspaceMode::None {
-        return Err("a workspace is not offered by this node".to_owned());
+        return Err(Refused::Other(
+            "a workspace is not offered by this node".to_owned(),
+        ));
     }
     let Some(app_pk) = installation.app_pk() else {
         return Ok(None);
@@ -214,8 +252,14 @@ fn candidate(
     else {
         return Ok(None);
     };
-    let manifest = ValidManifest::parse(application.manifest_json().as_bytes(), ceilings)
-        .map_err(|e| format!("manifest refused at launch: {}", e.rule().as_str()))?;
+    let manifest =
+        ValidManifest::parse(application.manifest_json().as_bytes(), ceilings).map_err(|e| {
+            if e.rule() == ManifestRule::LimitAboveCeiling {
+                Refused::AboveCeiling(e.field().to_owned())
+            } else {
+                Refused::Other(format!("manifest refused at launch: {}", e.rule().as_str()))
+            }
+        })?;
     let image = crate::convert::image_id(application.image_id()).map_err(|u| u.what.to_owned())?;
     let installation_id =
         crate::convert::installation_id(installation.id()).map_err(|u| u.what.to_owned())?;

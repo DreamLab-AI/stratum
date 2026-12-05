@@ -22,7 +22,7 @@ sources:
   - docs/expectations/step-1.md
   - docs/expectations/step-3b.md
   - docs/design/ADR.md
-verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
+verified_commit: 7b9c652
 ---
 ## For developers
 
@@ -335,7 +335,7 @@ flowchart TB
 
 **Invariant:** a failed activation never undoes the claim: the handler records `activation` as degraded and keeps the running configuration that matches the store's active marker (`crates/stratum-controller/src/api/bootstrap.rs:177`, `crates/stratum-controller/src/api/bootstrap.rs:183`), and the next start activates the head (`crates/stratum-controller/src/boot.rs:223`).
 
-**Drift (contract vs code):** the contract's file-layout paragraph still says the node key is `<state_dir>/node-key` (`docs/expectations/step-1.md:157`), but the controller now refuses to start while any version 1 key file remains in the state directory (`crates/stratum-controller/src/boot.rs:165`, `crates/stratum-controller/src/boot.rs:178`) and takes the node key from the signer (`crates/stratum-controller/src/boot.rs:270`), as Step 3b-1 requires (`docs/expectations/step-3b.md:585`).
+**Drift (contract vs code):** the contract's file-layout paragraph still says the node key is `<state_dir>/node-key` (`docs/expectations/step-1.md:157`), but the controller now refuses to start while any version 1 key file remains in the state directory (`crates/stratum-controller/src/boot.rs:165`, `crates/stratum-controller/src/boot.rs:178`) and takes the node key from the signer (`crates/stratum-controller/src/boot.rs:270`), as Step 3b-1 requires (`docs/expectations/step-3b.md:586`).
 
 
 ## FLOW-01.10 The store transaction and what each refusal becomes, as shipped

@@ -1,0 +1,34 @@
+# stratum-work-wire
+
+The wire types and blocking clients for the node's two internal Step 3b-2 sockets, `runner.sock` and `proxy.sock`, and the lease secret. Unpublished (`publish = false`): a library shared by the controller, the proxy, the runner and the job library, never installed from crates.io.
+
+Step 3b-2 is built on main and not yet proven end to end or on the host.
+
+Diagrams: [NODE-06, the runner](../diagrams/node/06-runner.md) · [NODE-07, the pod proxy](../diagrams/node/07-pod-proxy.md) · [NODE-09, the work engine](../diagrams/node/09-work-engine.md)
+
+## What it is for
+
+The runner links `bollard`; the controller must not. The proxy and the job library need the lease-view and result shapes; they must not depend on the controller. And an internal protocol must not be published in `stratum-node-core`. So the types both ends of each socket speak live here, with a small blocking HTTP client for the controller's side of `runner.sock` and test doubles for both sockets.
+
+## Public surface
+
+- **Identifiers.** `BootId` and `Epoch` (16 random bytes written as 32 lower-case hex), `LeaseId` (the same form), `ParseHexIdError`, `RandomUnavailable`. Owner keys are written as 64 lower-case hex, never as `did:nostr:` text.
+- **`lease`.** `LeaseSecret` (32 bytes from the operating system's generator; `sha256`, `from_hex`, `expose_hex`, `verify_presented`, which refuses anything but 64 lower-case hex and compares hashes in constant time; redacted in `Debug` and `Display`), `MalformedSecret`, `LEASE_SECRET_ENV` (`STRATUM_LEASE_SECRET`), `MonoNanos` (`CLOCK_MONOTONIC`), `NOT_AFTER_MARGIN` (30 s).
+- **`runner`.** `RUNNER_SOCKET_PATH`, the `org.stratum.*` label names, the profile version `job/1`, `container_name`, `CreateRequest` (unknown members refused), `RunLimits` (millicpus as `u32`), `JobEnv` (the fixed `STRATUM_*` names, two of them optional), `Created`, `Stopped`, `OwnerStopped`, `ContainerEntry`, `ContainerList`, `ContainerState` (`created`, `running`, `exited`, `absent`), `ImageFacts`, `Info`, `WireError` and the runner-only codes (`bad_request`, `not_found`, `conflict`, `daemon_unavailable`, `daemon_error`), and `RunnerClient`: one connection per call, 10 s default timeout, the create body zeroised after sending.
+- **`proxy`.** `PROXY_SOCKET_PATH`, `LEASES_PATH`, `RESULTS_PATH`, `LEASE_RESULT_PATH`, `LEASE_SOCKET_NAME`, `JOB_LEASE_SOCKET_PATH`; `LEASE_SECS` (300), `MAX_WAIT_SECS` (30), `FALLBACK_SECS` (310), `ENDED_RETENTION_SECS` (300), `MAX_RESULT_BYTES` (64 KiB); `LeaseViewQuery` (`proxy`, `epoch` and `after` together or neither, `wait`, `pod_auth_refused`; unknown or repeated parameters refused), `AppliedRevision`, `LeaseView`, `ViewLease`, `ViewLeaseState` (`claimed`, `started`, `ended`), `Outcome`, `JobResult`, `ResultReport`, `ResultAck`, `canonical_body_sha256`.
+- **`testing`** (feature-gated). `ScriptedRunner` serves `runner.sock` from an in-memory model; `ScriptedProxy` polls `proxy.sock` and posts results as the proxy does; `ProxyLoop` keeps polling in the background. All on plain threads, no Tokio.
+
+## Invariants it holds
+
+- **One definition per shape.** Every request and answer on the two sockets is one type here, with unknown members refused where the contract fixes the shape.
+- **Secrets stay out of logs.** `LeaseSecret` never prints its value; `RunnerClient` zeroises the serialised create body.
+- **The view carries hashes.** `ViewLease` holds `secret_sha256`, never the secret.
+
+## What it deliberately does not do
+
+- It does not serve either socket: the runner and the controller do.
+- It is not published, and nothing in it is a stable public protocol.
+
+## Known limits
+
+- The test proxy applies a revision as soon as it is answered, unlike the real proxy, which reports it only after binding every listed socket; a test of that ordering needs the real proxy.

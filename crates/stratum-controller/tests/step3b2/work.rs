@@ -33,8 +33,8 @@ use stratum_signer::client::AdminClient;
 use stratum_signer::wire::CreateKeyRequest;
 use stratum_store::{
     action, Actor, ClaimArgs, Consent, GrantRecord, InstallationKey, JobState, KeyDisableReason,
-    LeaseState, Mutation, NewApplication, NewInstallation, NewJob, OfferedContainer, Store,
-    StoredResponse,
+    LeaseState, Mutation, NewApplication, NewInstallation, NewJob, OfferedContainer, ResultKind,
+    Store, StoredResponse,
 };
 use stratum_work_wire::lease::LeaseId;
 use stratum_work_wire::proxy::{Outcome, ResultReport, MAX_RESULT_BYTES, RESULTS_PATH};
@@ -724,6 +724,98 @@ fn e3b_15_limits_not_applied_fail_the_attempt() {
     assert_eq!(after.attempts(), 1, "counted");
     assert_eq!(audit_count(&work.node, action::LEASE_STARTED), 0);
     assert_eq!(windows(&signer_admin, seeded.pk), 0);
+    // The attempt, its record and the member's view name the outcome.
+    assert_eq!(after.outcome(), Some(ResultKind::LimitsNotApplied));
+    let causes = audit_details(&work.node, action::LEASE_EXPIRED, "cause");
+    assert_eq!(causes, vec!["limits_not_applied".to_owned()]);
+    let jobs = member_jobs(&work.node, &seeded);
+    assert_eq!(jobs["jobs"][0]["job"], job.as_str());
+    assert_eq!(jobs["jobs"][0]["outcome"], "limits_not_applied");
+    assert_eq!(jobs["jobs"][0]["attempts"], 1);
+}
+
+/// The values of `key` in every audit record named `name`, oldest first.
+fn audit_details(node: &Node, name: &str, key: &str) -> Vec<String> {
+    node.store()
+        .audit_entries(0, 1_000_000)
+        .expect("audit")
+        .iter()
+        .filter(|e| e.record().action() == name)
+        .map(|e| e.record().detail().get(key).cloned().unwrap_or_default())
+        .collect()
+}
+
+/// The member's `GET /api/v1/installations/{id}/jobs`.
+fn member_jobs(node: &Node, seeded: &Seeded) -> serde_json::Value {
+    let path = format!("/api/v1/installations/{}/jobs", seeded.installation);
+    let r = node.tenant(&node.tenant_req(&tenant_a(), "GET", &path, None));
+    assert_eq!(r.status, 200, "jobs: {}", r.text());
+    r.json()
+}
+
+/// Applies configuration `changes` on the head revision.
+fn apply_config(node: &Node, changes: &serde_json::Value) {
+    let head = node.admin_get(&admin(), "/api/v1/config").json()["head_revision"]
+        .as_u64()
+        .expect("head");
+    let body = json!({
+        "node": node.did.to_string(),
+        "operation_id": crate::common::op("apply"),
+        "base_revision": head,
+        "changes": changes,
+    });
+    let applied = node.admin_post(
+        &admin(),
+        "/api/v1/config/apply",
+        body.to_string().as_bytes(),
+    );
+    assert_eq!(applied.status, 200, "apply: {}", applied.text());
+}
+
+/// Contract "Containers and limits": launch refuses a manifest above a
+/// ceiling lowered since the approval. The pending job is failed
+/// `limit_above_ceiling` at once, never claimed or created, and the
+/// member's view names the cause; once the ceiling is raised again a new
+/// job launches.
+#[test]
+fn a_job_above_a_lowered_ceiling_fails_limit_above_ceiling_and_never_launches() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xaa, 0xba, 0);
+    // The manifest asks for 256 MiB; the ceiling drops to 128 MiB.
+    apply_config(
+        &work.node,
+        &json!([{"path": "limits.job_max_memory_bytes", "value": 134_217_728}]),
+    );
+    let mut proxy = work.scripted_proxy(1);
+    let refused = job(&work.node, &seeded, 1);
+    wait_for("the job failed", ACT, || {
+        let _ = proxy.poll(0);
+        job_state(&work.node, &refused).state() == JobState::Failed
+    });
+    let after = job_state(&work.node, &refused);
+    assert_eq!(after.outcome(), Some(ResultKind::LimitAboveCeiling));
+    assert_eq!(after.attempts(), 0);
+    assert!(the_lease(&work.node, &refused).is_none(), "never claimed");
+    assert!(creates(&work.runner).is_empty(), "never created");
+    assert_eq!(
+        audit_details(&work.node, action::JOB_FAILED, "reason"),
+        vec!["limit_above_ceiling".to_owned()]
+    );
+    let jobs = member_jobs(&work.node, &seeded);
+    assert_eq!(jobs["jobs"][0]["state"], "failed");
+    assert_eq!(jobs["jobs"][0]["outcome"], "limit_above_ceiling");
+
+    apply_config(
+        &work.node,
+        &json!([{"path": "limits.job_max_memory_bytes", "value": 4_294_967_296_u64}]),
+    );
+    let launched = job(&work.node, &seeded, 2);
+    wait_for("the next job claimed", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &launched).is_some()
+    });
+    assert_eq!(job_state(&work.node, &refused).state(), JobState::Failed);
 }
 
 /// Restarts `work`'s node on the same volume, runner and pod; the new
@@ -777,7 +869,7 @@ fn claim_directly(node: &Node, job: &str, lease: u8) -> String {
 fn e3b_18_controller_killed_after_the_claim_expires_it_uncounted_after_30_s() {
     let work = work_node();
     let signer_admin = work.volume.signer_admin.clone();
-    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xaa, 0xba, 0);
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xc3, 0xd3, 0);
     // A runner that answers for another node keeps this process from
     // launching; the claim is written as the killed process left it.
     work.runner.set_node(tenant_b().public());

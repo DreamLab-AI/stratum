@@ -6,11 +6,6 @@
 //! owner locks, the wake-ups, the lease view tracker, the runner handle and
 //! the live job configuration.
 
-#![allow(
-    dead_code,
-    reason = "wave-1 engineers D, E and F use these handles; remove once they do (Step 3b-2 wave 1)"
-)]
-
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
@@ -185,14 +180,6 @@ impl App {
     /// Takes `Core` briefly, as [`job_ceilings`](Self::job_ceilings).
     pub(crate) fn max_concurrent_jobs(&self) -> u32 {
         self.core().runtime.running.config().max_concurrent_jobs()
-    }
-
-    /// The running configuration's `limits.max_pod_body_bytes` (live): the
-    /// lease view's `max_body_bytes` is the smaller of this and the
-    /// manifest's. Takes `Core` briefly, as
-    /// [`job_ceilings`](Self::job_ceilings).
-    pub(crate) fn max_pod_body_bytes(&self) -> u64 {
-        u64::from(self.core().runtime.running.config().max_pod_body_bytes())
     }
 }
 

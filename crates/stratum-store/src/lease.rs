@@ -246,6 +246,9 @@ pub struct JobResult {
 
 impl JobResult {
     fn is_consistent(&self) -> bool {
+        if !self.outcome.is_reported() {
+            return false;
+        }
         let named = self.resource.is_some() && self.sha256.is_some() && self.length.is_some();
         let none = self.resource.is_none() && self.sha256.is_none() && self.length.is_none();
         if self.outcome.names_resource() {
@@ -292,6 +295,22 @@ pub enum ExpiryCause {
         /// The runner lists the container with a start time.
         container_started: bool,
     },
+    /// The runner started the container, could not verify its cgroup
+    /// limits and killed it (contract E3b.15): a `claimed` lease only. The
+    /// attempt counts and fails with outcome
+    /// [`ResultKind::LimitsNotApplied`], in the same transaction.
+    LimitsNotApplied,
+}
+
+impl ExpiryCause {
+    /// The cause as the `lease.expired` record names it.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deadline => "deadline",
+            Self::ClaimLost { .. } => "claim_lost",
+            Self::LimitsNotApplied => "limits_not_applied",
+        }
+    }
 }
 
 /// One entry of the proxy's lease view ([`Store::lease_view`]): the lease
@@ -458,7 +477,8 @@ pub(crate) fn revoke_and_cancel(
     let mut cancelled = Vec::with_capacity(jobs.len());
     for (job, owner) in jobs {
         let changed = tx.execute(
-            "UPDATE job SET state = 'cancelled', updated_at = ?2 \
+            "UPDATE job SET state = 'cancelled', updated_at = ?2, \
+             outcome = CASE WHEN state = 'running' THEN NULL ELSE outcome END \
              WHERE id = ?1 AND state IN ('pending', 'running')",
             params![job.id(), at],
         )?;
@@ -483,6 +503,9 @@ struct AfterLease {
     attempts: u64,
     /// The exit code the runner read, if any.
     exit_code: Option<i64>,
+    /// What the attempt came to, when the controller names it; `None`
+    /// clears an earlier attempt's outcome.
+    outcome: Option<ResultKind>,
     actor: Actor,
     owner: DidNostr,
     now: UnixTime,
@@ -501,6 +524,7 @@ fn requeue_or_fail(
     let AfterLease {
         attempts,
         exit_code,
+        outcome,
         actor,
         owner,
         now,
@@ -509,8 +533,15 @@ fn requeue_or_fail(
     if attempts >= MAX_ATTEMPTS {
         tx.execute(
             "UPDATE job SET state = 'failed', attempts = ?2, exit_code = coalesce(?3, exit_code), \
-             next_eligible_at = NULL, updated_at = ?4 WHERE id = ?1 AND state = 'running'",
-            params![job.id(), to_sql_int(attempts)?, exit_code, at],
+             outcome = ?5, next_eligible_at = NULL, updated_at = ?4 \
+             WHERE id = ?1 AND state = 'running'",
+            params![
+                job.id(),
+                to_sql_int(attempts)?,
+                exit_code,
+                at,
+                outcome.map(ResultKind::as_str)
+            ],
         )?;
         let updated = fetch_job(tx, job.id())?.ok_or(DatabaseError::corrupt("job"))?;
         let mut detail = job_detail(base, &updated, owner);
@@ -522,13 +553,15 @@ fn requeue_or_fail(
         let eligible = next_eligible(now, attempts)?;
         tx.execute(
             "UPDATE job SET state = 'pending', attempts = ?2, exit_code = coalesce(?3, exit_code), \
-             next_eligible_at = ?4, updated_at = ?5 WHERE id = ?1 AND state = 'running'",
+             outcome = ?6, next_eligible_at = ?4, updated_at = ?5 \
+             WHERE id = ?1 AND state = 'running'",
             params![
                 job.id(),
                 to_sql_int(attempts)?,
                 exit_code,
                 time_to_sql(eligible)?,
-                at
+                at,
+                outcome.map(ResultKind::as_str)
             ],
         )?;
         Ok(fetch_job(tx, job.id())?.ok_or(DatabaseError::corrupt("job"))?)
@@ -901,6 +934,7 @@ impl Store {
             &AfterLease {
                 attempts: job.attempts(),
                 exit_code,
+                outcome: None,
                 actor: Actor::System,
                 owner: found.owner,
                 now,
@@ -918,7 +952,12 @@ impl Store {
     /// after its deadline. [`ExpiryCause::ClaimLost`] takes a `claimed`
     /// lease whose claiming process is gone, at any time, and counts the
     /// attempt in the same transaction when the runner lists its container
-    /// with a start time (so a recovery can never count twice). The job
+    /// with a start time (so a recovery can never count twice).
+    /// [`ExpiryCause::LimitsNotApplied`] takes a `claimed` lease whose
+    /// container the runner killed because its limits were not applied: the
+    /// attempt counts and the job's outcome becomes
+    /// [`ResultKind::LimitsNotApplied`]. Every other cause clears the job's
+    /// outcome, so it always names the last attempt. The job
     /// must be `running`. `lease.expired` (with the cause and whether the
     /// attempt counted) is appended, and `job.failed` when the job has used
     /// all its attempts (actor `system`).
@@ -937,7 +976,7 @@ impl Store {
         let tx = self.write()?;
         let from: &[LeaseState] = match cause {
             ExpiryCause::Deadline => &[LeaseState::Claimed, LeaseState::Started],
-            ExpiryCause::ClaimLost { .. } => &[LeaseState::Claimed],
+            ExpiryCause::ClaimLost { .. } | ExpiryCause::LimitsNotApplied => &[LeaseState::Claimed],
         };
         let (found, job) = current_with_job(&tx, lease, from)?;
         if cause == ExpiryCause::Deadline && now < found.deadline {
@@ -949,8 +988,10 @@ impl Store {
             cause,
             ExpiryCause::ClaimLost {
                 container_started: true
-            }
+            } | ExpiryCause::LimitsNotApplied
         );
+        let outcome =
+            (cause == ExpiryCause::LimitsNotApplied).then_some(ResultKind::LimitsNotApplied);
         let changed = tx.execute(
             "UPDATE lease SET state = 'expired', ended_at = ?2 \
              WHERE id = ?1 AND state IN ('claimed', 'started')",
@@ -968,14 +1009,7 @@ impl Store {
         };
         let mut detail = lease_detail(&AuditDetail::new(), &found);
         detail.insert("from".to_owned(), found.state.as_str().to_owned());
-        detail.insert(
-            "cause".to_owned(),
-            match cause {
-                ExpiryCause::Deadline => "deadline",
-                ExpiryCause::ClaimLost { .. } => "claim_lost",
-            }
-            .to_owned(),
-        );
+        detail.insert("cause".to_owned(), cause.as_str().to_owned());
         detail.insert("counted".to_owned(), counts.to_string());
         audit::append(&tx, now, Actor::System, action::LEASE_EXPIRED, &detail)?;
         let updated = requeue_or_fail(
@@ -984,6 +1018,7 @@ impl Store {
             &AfterLease {
                 attempts,
                 exit_code: None,
+                outcome,
                 actor: Actor::System,
                 owner: found.owner,
                 now,
@@ -1046,6 +1081,7 @@ impl Store {
                         &AfterLease {
                             attempts: job.attempts(),
                             exit_code: None,
+                            outcome: None,
                             actor: Actor::Operator,
                             owner: lease.owner,
                             now,

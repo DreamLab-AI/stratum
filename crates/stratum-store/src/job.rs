@@ -7,6 +7,7 @@
 //! | `pending` | `running` | [`Store::claim_lease`] | `lease.claimed` |
 //! | `running` | `succeeded`, `conflict`, `failed` | [`Store::record_result`] | `job.succeeded`, `job.conflict`, `lease.ended` + `job.failed` |
 //! | `running` | `pending`, `failed` | [`Store::end_lease_without_result`], [`Store::expire_lease`], [`Store::expire_leases_after_restore`] | `lease.ended` / `lease.expired`, `job.failed` when final |
+//! | `pending` | `failed` | [`Store::fail_job_above_ceiling`] (launch: the manifest asks for a limit above a lowered ceiling) | `job.failed` |
 //! | `pending`, `running` | `cancelled` | withdrawal, suspension, application disable, removal | `job.cancelled` |
 //!
 //! One job exists per (installation, period): the schema's `UNIQUE`
@@ -108,8 +109,12 @@ impl fmt::Display for JobState {
     }
 }
 
-/// The outcome a job reports through the proxy (`outcome` in the result
-/// body).
+/// What a job's last attempt came to (`job.outcome`): one of the five
+/// outcomes a job reports through the proxy (`outcome` in the result body,
+/// [`ResultKind::REPORTED`]), or one of the two the controller records
+/// itself ([`LimitsNotApplied`](Self::LimitsNotApplied),
+/// [`LimitAboveCeiling`](Self::LimitAboveCeiling)), which
+/// [`Store::record_result`] refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResultKind {
@@ -123,11 +128,31 @@ pub enum ResultKind {
     InsufficientStorage,
     /// The pod refused the write because the grant does not cover it.
     NotGranted,
+    /// The runner killed the container because its cgroup limits were
+    /// missing or different; the attempt failed
+    /// ([`ExpiryCause::LimitsNotApplied`](crate::ExpiryCause::LimitsNotApplied)).
+    /// Never reported by a job.
+    LimitsNotApplied,
+    /// The job was failed without a launch: its application's manifest
+    /// asks for a limit above the node's current ceiling
+    /// ([`Store::fail_job_above_ceiling`]). Never reported by a job.
+    LimitAboveCeiling,
 }
 
 impl ResultKind {
-    /// Every outcome.
-    pub const ALL: [Self; 5] = [
+    /// Every outcome, reported or recorded by the controller.
+    pub const ALL: [Self; 7] = [
+        Self::Created,
+        Self::Existing,
+        Self::Conflict,
+        Self::InsufficientStorage,
+        Self::NotGranted,
+        Self::LimitsNotApplied,
+        Self::LimitAboveCeiling,
+    ];
+
+    /// The outcomes a job may report through the proxy.
+    pub const REPORTED: [Self; 5] = [
         Self::Created,
         Self::Existing,
         Self::Conflict,
@@ -143,7 +168,15 @@ impl ResultKind {
             Self::Conflict => "conflict",
             Self::InsufficientStorage => "insufficient_storage",
             Self::NotGranted => "not_granted",
+            Self::LimitsNotApplied => "limits_not_applied",
+            Self::LimitAboveCeiling => "limit_above_ceiling",
         }
+    }
+
+    /// Returns `true` for an outcome a job may report through the proxy
+    /// ([`REPORTED`](Self::REPORTED)).
+    pub const fn is_reported(self) -> bool {
+        !matches!(self, Self::LimitsNotApplied | Self::LimitAboveCeiling)
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self, DatabaseError> {
@@ -159,14 +192,18 @@ impl ResultKind {
         matches!(self, Self::Created | Self::Existing | Self::Conflict)
     }
 
-    /// The job state this outcome leads to: `succeeded` for `created` and
-    /// `existing`, `conflict` for `conflict`, and `failed` at once for
-    /// `insufficient_storage` and `not_granted`.
+    /// The job state a reported outcome leads to: `succeeded` for
+    /// `created` and `existing`, `conflict` for `conflict`, and `failed` at
+    /// once for `insufficient_storage` and `not_granted`. The two outcomes
+    /// the controller records are `failed` attempts.
     pub const fn job_state(self) -> JobState {
         match self {
             Self::Created | Self::Existing => JobState::Succeeded,
             Self::Conflict => JobState::Conflict,
-            Self::InsufficientStorage | Self::NotGranted => JobState::Failed,
+            Self::InsufficientStorage
+            | Self::NotGranted
+            | Self::LimitsNotApplied
+            | Self::LimitAboveCeiling => JobState::Failed,
         }
     }
 }
@@ -791,6 +828,53 @@ impl Store {
             "{JOB_SELECT} WHERE installation_id = ?1 AND state = 'pending' ORDER BY created_at, id"
         );
         query_jobs(&self.conn, &sql, [installation])
+    }
+
+    /// Fails a `pending` job that cannot be launched because its
+    /// application's manifest asks for a limit above the node's current
+    /// ceiling (contract "Containers and limits": launch refuses such a
+    /// manifest, in case the ceiling was lowered since the approval).
+    /// `pending → failed` with outcome
+    /// [`ResultKind::LimitAboveCeiling`], no next attempt, and `job.failed`
+    /// (actor `system`, `reason = limit_above_ceiling`, the attempts
+    /// counted so far), in one immediate transaction. The caller checks the
+    /// manifest; the store only guards the state.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::UnknownJob`], [`JobError::JobNotPending`] (nothing is
+    /// written) and [`JobError::Database`].
+    pub fn fail_job_above_ceiling(&mut self, job: &str, now: UnixTime) -> Result<Job, JobError> {
+        let tx = self.write()?;
+        let found = fetch_job(&tx, job)?.ok_or(JobError::UnknownJob)?;
+        if found.state != JobState::Pending {
+            return Err(JobError::JobNotPending { state: found.state });
+        }
+        let changed = tx.execute(
+            "UPDATE job SET state = 'failed', outcome = ?2, next_eligible_at = NULL, \
+             updated_at = ?3 WHERE id = ?1 AND state = 'pending'",
+            params![
+                found.id,
+                ResultKind::LimitAboveCeiling.as_str(),
+                time_to_sql(now)?
+            ],
+        )?;
+        if changed != 1 {
+            return Err(JobError::JobNotPending { state: found.state });
+        }
+        let updated = fetch_job(&tx, job)?.ok_or(DatabaseError::corrupt("job"))?;
+        let owner = fetch_installation(&tx, &updated.installation_id)?
+            .ok_or(DatabaseError::corrupt("installation"))?
+            .owner();
+        let mut detail = job_detail(&AuditDetail::new(), &updated, owner);
+        detail.insert("attempts".to_owned(), updated.attempts.to_string());
+        detail.insert(
+            "reason".to_owned(),
+            ResultKind::LimitAboveCeiling.as_str().to_owned(),
+        );
+        audit::append(&tx, now, Actor::System, action::JOB_FAILED, &detail)?;
+        tx.commit()?;
+        Ok(updated)
     }
 }
 

@@ -15,6 +15,12 @@
     "crates/stratum-gate/src",
     "crates/stratum-pod-launch/src",
     "crates/stratum-e2e/src",
+    "crates/stratum-work-wire/src",
+    "crates/stratum-pod-proxy/src",
+    "crates/stratum-runner/src",
+    "crates/stratum-node-sdk/src",
+    "crates/stratum-report/src",
+    "crates/stratum-fake-docker/src",
     "deploy"
   ]
 }

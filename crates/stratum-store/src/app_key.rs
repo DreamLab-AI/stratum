@@ -904,6 +904,50 @@ impl Store {
         Ok(updated)
     }
 
+    /// Marks one undestroyed application key for destruction: the intent,
+    /// recorded before the signer is asked (a withdrawn installation's key,
+    /// once its disable is confirmed). The key reconcile then destroys it
+    /// on the signer and records it with
+    /// [`mark_app_key_destroyed`](Self::mark_app_key_destroyed); a crash in
+    /// between leaves the intent for the next reconcile. The key stays
+    /// disabled and its revision is unchanged, so a confirmed disable still
+    /// counts. Marking a key already pending writes nothing. No audit record
+    /// is written here: `key.destroyed` records the destruction.
+    ///
+    /// # Errors
+    ///
+    /// [`AppKeyError::UnknownKey`], [`AppKeyError::GenerationMismatch`],
+    /// [`AppKeyError::InvalidTransition`] (destroyed, or still enabled) and
+    /// [`AppKeyError::Database`].
+    pub fn mark_app_key_destroy_pending(
+        &mut self,
+        pk: DidNostr,
+        generation: u64,
+    ) -> Result<AppKey, AppKeyError> {
+        let tx = self.write()?;
+        let current = fetch_app_key(&tx, pk)?.ok_or(AppKeyError::UnknownKey)?;
+        if current.generation != generation {
+            return Err(AppKeyError::GenerationMismatch);
+        }
+        if current.destroyed || current.enabled {
+            return Err(AppKeyError::InvalidTransition);
+        }
+        if current.destroy_pending {
+            return Ok(current);
+        }
+        let changed = tx.execute(
+            "UPDATE app_key SET destroy_pending = 1 \
+             WHERE pk = ?1 AND generation = ?2 AND destroyed = 0 AND enabled = 0",
+            params![pk.to_string(), to_sql_int(generation)?],
+        )?;
+        if changed != 1 {
+            return Err(AppKeyError::InvalidTransition);
+        }
+        let updated = fetch_app_key(&tx, pk)?.ok_or(DatabaseError::corrupt("app_key"))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Marks an undestroyed application key as destroyed (after the signer has
     /// destroyed it), raising `key_rev` by 1 and appending `key.destroyed`.
     ///

@@ -2,7 +2,7 @@
 
 The end-to-end test crate for Steps 2, 3a and 3b-1. Unpublished (`publish = false`) and holding no library code: its one test target, `e2e`, runs the real programs together.
 
-Diagrams: none of its own; see [the Step 2 system](../diagrams/flows/03-step2-system.md) and [the Step 3 system](../diagrams/flows/06-step3-system.md), and, for what the compose-file scenario checks, [the container deployment](../diagrams/deploy/01-container-deployment.md).
+Diagrams: none of its own; see [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md), [the Step 2 system](../diagrams/flows/03-step2-system.md) and [the Step 3 system](../diagrams/flows/06-step3-system.md), and, for what the compose-file scenario checks, [the container deployment](../diagrams/deploy/01-container-deployment.md).
 
 ## What it is for
 
@@ -79,5 +79,13 @@ Shared helpers live under `tests/e2e/support/`: locating the binaries (`binaries
 ## What it deliberately does not do
 
 - It does not run Docker, so the networks, the read-only mounts and the isolation of the signer are checked only as text in the compose file.
-- It does not exercise Step 3b-2 or 3b-3: there is no application proxy, runner, job or workspace slot in the suite.
+- It runs no Step 3b-2 scenario at this revision: the work stack harness below is in place, but no test module drives a job through it yet. It does not exercise Step 3b-3 (workspaces).
 - It does not build the pod server; a run without `STRATUM_TEST_POD_SERVER` fails.
+
+## Step 3b-2 additions
+
+Step 3b-2 is built on main and not yet proven end to end or on the host.
+
+- **The work stack** (`tests/e2e/support/work.rs`): the node stack plus `stratum-pod-proxy`, `stratum-runner` and `stratum-fake-docker`, with `stratum-report` and `stratum-probe` as job images the fake engine runs as host processes. Every process can be started, killed and restarted by name, optionally once a named point in a job's life is reached, and every log any of them wrote, killed instances included, can be read back for the secret searches. It proves routing, authorisation, recovery and enforcement with real binaries; it does not prove isolation, because jobs run as host processes of the test user.
+- **The binaries** are built once with the work crates added, and the fake engine can be used alone.
+- **The Compose-file scenario** gains checks of `deploy/tenant-compose.yml` against the contract (E3b.33), that every Dockerfile stage builds a binary that exists, and that the member listener is no longer bound on every interface.

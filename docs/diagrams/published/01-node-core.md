@@ -18,6 +18,9 @@ sources:
   - crates/stratum-node-core/src/members.rs
   - crates/stratum-node-core/src/profile.rs
   - crates/stratum-node-core/src/error_code.rs
+  - crates/stratum-pod-proxy/src/respond.rs
+  - crates/stratum-runner/src/refusal.rs
+  - crates/stratum-node-sdk/src/client.rs
   - crates/stratum-node-core/Cargo.toml
   - crates/stratum-gate/src/handler.rs
   - crates/stratum-controller/src/api/error.rs
@@ -26,15 +29,15 @@ sources:
   - docs/expectations/step-3a.md
   - docs/expectations/step-3b.md
   - docs/design/ADR.md
-verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
+verified_commit: 7b9c652
 ---
 ## For developers
 
-`stratum-node-core` is the zero-I/O vocabulary every other Stratum crate speaks: the `did:nostr` principal, the typed identifiers, NIP-01 events, the signed-request profile (a stricter NIP-98) and the bootstrap claim body. The controller verifies with it and the CLI signs with it, so both sides agree byte for byte (`crates/stratum-node-core/src/lib.rs:6`). It is published to crates.io, and the contract fixes its scope as "no I/O, no clock" (`docs/expectations/step-1.md:19`): time, the expected method and URL, the body bytes, the policy and even BIP-340 auxiliary randomness are parameters (`crates/stratum-node-core/src/lib.rs:56`).
+`stratum-node-core` is the zero-I/O vocabulary every other Stratum crate speaks: the `did:nostr` principal, the typed identifiers, NIP-01 events, the signed-request profile (a stricter NIP-98) and the bootstrap claim body. The controller verifies with it and the CLI signs with it, so both sides agree byte for byte (`crates/stratum-node-core/src/lib.rs:6`). It is published to crates.io, and the contract fixes its scope as "no I/O, no clock" (`docs/expectations/step-1.md:19`): time, the expected method and URL, the body bytes, the policy and even BIP-340 auxiliary randomness are parameters (`crates/stratum-node-core/src/lib.rs:68`).
 
 Step 2 adds three things here: verification in two halves, so a proxy can look up a request's claimed author before it spends a signature check and can verify a request whose body it never sees (`crates/stratum-node-core/src/lib.rs:25`, `crates/stratum-node-core/src/lib.rs:27`); `PodPath`, the gate's path rules as a type (`crates/stratum-node-core/src/lib.rs:31`); and the admission notice, claim and member states (`crates/stratum-node-core/src/lib.rs:35`).
 
-Step 3a adds the member-administration vocabulary on the same terms: two more member states with one predicate each for capacity, provisioning and the gate's directory, and a tolerant reading of a directory entry for the gate (`crates/stratum-node-core/src/lib.rs:35`); the request and response bodies of the administrator's suspend, resume, archive, remove and member-view routes (`crates/stratum-node-core/src/lib.rs:42`); the public profile document, its fixed path, the gate's byte-exact matcher and the card and ACL a client writes (`crates/stratum-node-core/src/lib.rs:50`); and one definition of the error codes that Step 3a and Step 3b-1 add (`crates/stratum-node-core/src/lib.rs:48`). The ACL test that the gate, signer, proxy and manifest validation share is now one function here (`crates/stratum-node-core/src/pod_path.rs:214`).
+Step 3a adds the member-administration vocabulary on the same terms: two more member states with one predicate each for capacity, provisioning and the gate's directory, and a tolerant reading of a directory entry for the gate (`crates/stratum-node-core/src/lib.rs:35`); the request and response bodies of the administrator's suspend, resume, archive, remove and member-view routes (`crates/stratum-node-core/src/lib.rs:42`); the public profile document, its fixed path, the gate's byte-exact matcher and the card and ACL a client writes (`crates/stratum-node-core/src/lib.rs:62`); and one definition of the error codes that Steps 3a and 3b add (`crates/stratum-node-core/src/lib.rs:48`). The ACL test that the gate, signer, proxy and manifest validation share is now one function here (`crates/stratum-node-core/src/pod_path.rs:214`).
 
 Read this topic to know what the verifier checks and in what order, what a caller still has to do for itself (replay protection, the full claim procedure), how signing refuses to proceed if the curve library ever stops using the caller's randomness, and which contract rules live here as opposed to in the controller, and what the new member types promise.
 
@@ -109,11 +112,11 @@ classDiagram
     ClaimBody --> DidNostr : node and claimant
 ```
 
-**What it shows.** The crate's public surface (`crates/stratum-node-core/src/lib.rs:107`): one principal type, one secret-key type that can only sign, events in an unsigned and a verified form, the request-verification trio, and the claim body.
+**What it shows.** The crate's public surface (`crates/stratum-node-core/src/lib.rs:124`): one principal type, one secret-key type that can only sign, events in an unsigned and a verified form, the request-verification trio, and the claim body.
 
 **Why it is this way.** The contract asks the published crates to keep invariant-carrying fields private behind validated constructors with matching `Deserialize` and to expose no dependency-specific crypto type (`docs/expectations/step-1.md:59`). `DidNostr` can only be built from a valid curve point (`crates/stratum-node-core/src/did.rs:48`), and a `SignedEvent` can only be obtained by parsing JSON that verifies (`crates/stratum-node-core/src/event.rs:198`), so holding either is proof of validity.
 
-**Invariant:** the secret key cannot be cloned, serialised or displayed, and its `Debug` shows only the public principal (`crates/stratum-node-core/src/secret.rs:21`, `crates/stratum-node-core/src/secret.rs:276`, re-exported at `crates/stratum-node-core/src/lib.rs:134`), which is what E1.12's "secret bytes never appear in Debug output" rests on for the operator's key.
+**Invariant:** the secret key cannot be cloned, serialised or displayed, and its `Debug` shows only the public principal (`crates/stratum-node-core/src/secret.rs:21`, `crates/stratum-node-core/src/secret.rs:276`, re-exported at `crates/stratum-node-core/src/lib.rs:173`), which is what E1.12's "secret bytes never appear in Debug output" rests on for the operator's key.
 
 **Open (ADR D14 vs core):** ADR D14 says to record a `key_suite` on every principal so a later signature migration can run two suites side by side (`docs/design/ADR.md:48`); `DidNostr` is a bare 32-byte x-only key with no suite field (`crates/stratum-node-core/src/did.rs:38`). Is the suite meant to live in the store beside each DID rather than in this type?
 
@@ -156,7 +159,7 @@ flowchart TB
 
 **Invariant:** the URL the verifier compares against is the caller's, never one copied from the token (`crates/stratum-node-core/src/request.rs:20`); a server that passed the token's own `u` back in would defeat the URL binding, and nothing in this crate can detect that.
 
-**Invariant:** a verified request is not single-use: the same header verifies again until it leaves the time window, and durable replay protection keyed by `event_id` belongs to the caller (`crates/stratum-node-core/src/request.rs:210`, `crates/stratum-node-core/src/lib.rs:67`).
+**Invariant:** a verified request is not single-use: the same header verifies again until it leaves the time window, and durable replay protection keyed by `event_id` belongs to the caller (`crates/stratum-node-core/src/request.rs:210`, `crates/stratum-node-core/src/lib.rs:79`).
 
 ## PUB-01.3 The clock-skew window can narrow but never widen
 
@@ -236,7 +239,7 @@ sequenceDiagram
 
 **What it shows.** The header a client sends is built in one direction: profile tags, then the event ID, then a BIP-340 signature over the ID with randomness the caller supplied. `sign_request` and `sign_request_with_nonce` share one body and differ only in the last tag (`crates/stratum-node-core/src/secret.rs:194`, `crates/stratum-node-core/src/secret.rs:249`).
 
-**Why it is this way.** The crate reads no random source (`crates/stratum-node-core/src/lib.rs:56`), so signing takes the auxiliary bytes as a parameter. `sign_request` produces exactly what `verify_request` accepts for the same request inside the window (`crates/stratum-node-core/src/secret.rs:157`), which is why the contract names it as the producer of the wire header (`docs/expectations/step-1.md:125`). The event ID covers the whole-second time and the tags but not the signature, so without a nonce two identical requests signed in one second are one event and a server that keeps event IDs refuses the second; a distinct nonce makes each signing a distinct event, and the nonce is a parameter for the same reason the auxiliary bytes are (`crates/stratum-node-core/src/secret.rs:201`, `crates/stratum-node-core/src/secret.rs:209`). The verifiers ignore tags outside the profile, so a nonce changes nothing they check (`crates/stratum-node-core/src/secret.rs:212`, `crates/stratum-node-core/src/lib.rs:138`, `docs/expectations/step-2.md:221`).
+**Why it is this way.** The crate reads no random source (`crates/stratum-node-core/src/lib.rs:68`), so signing takes the auxiliary bytes as a parameter. `sign_request` produces exactly what `verify_request` accepts for the same request inside the window (`crates/stratum-node-core/src/secret.rs:157`), which is why the contract names it as the producer of the wire header (`docs/expectations/step-1.md:125`). The event ID covers the whole-second time and the tags but not the signature, so without a nonce two identical requests signed in one second are one event and a server that keeps event IDs refuses the second; a distinct nonce makes each signing a distinct event, and the nonce is a parameter for the same reason the auxiliary bytes are (`crates/stratum-node-core/src/secret.rs:201`, `crates/stratum-node-core/src/secret.rs:209`). The verifiers ignore tags outside the profile, so a nonce changes nothing they check (`crates/stratum-node-core/src/secret.rs:212`, `crates/stratum-node-core/src/lib.rs:177`, `docs/expectations/step-2.md:221`).
 
 **Invariant:** the method is signed exactly as given, with no case folding, matching the verifier's byte comparison (`crates/stratum-node-core/src/secret.rs:154`, `crates/stratum-node-core/src/secret.rs:263`; the verifier at `crates/stratum-node-core/src/request.rs:551`).
 
@@ -542,17 +545,17 @@ classDiagram
     ArchiveResponse ..> RemovalArchive : manifest is the reference
 ```
 
-**What it shows.** The wire bodies of the five administrator routes. A request carries the node and an operation ID, and `remove` adds `require_archive` (`crates/stratum-node-core/src/members.rs:101`, `crates/stratum-node-core/src/members.rs:137`). The three answers that change state return the new state and what the action produced, and `MemberView` is the one read that is never stored (`crates/stratum-node-core/src/members.rs:177`, `crates/stratum-node-core/src/members.rs:352`, `crates/stratum-node-core/src/members.rs:361`).
+**What it shows.** The wire bodies of the five administrator routes. A request carries the node and an operation ID, and `remove` adds `require_archive` (`crates/stratum-node-core/src/members.rs:102`, `crates/stratum-node-core/src/members.rs:138`). The three answers that change state return the new state and what the action produced, and `MemberView` is the one read that is never stored (`crates/stratum-node-core/src/members.rs:178`, `crates/stratum-node-core/src/members.rs:353`, `crates/stratum-node-core/src/members.rs:362`).
 
-**Why it is this way.** The routes and their answers are the contract's table (`docs/expectations/step-3a.md:123`). Request types refuse unknown members and write their members in declaration order, so a client signs exactly the bytes it sends, while response types ignore members they do not name so that a newer node stays readable by an older client (`crates/stratum-node-core/src/members.rs:4`, `crates/stratum-node-core/src/members.rs:100`, `crates/stratum-node-core/src/members.rs:136`). The operation ID is bound by the node to the action, the member, its generation and the body, and a resend returns the stored response (`crates/stratum-node-core/src/members.rs:78`, `docs/expectations/step-3a.md:121`).
+**Why it is this way.** The routes and their answers are the contract's table (`docs/expectations/step-3a.md:123`). Request types refuse unknown members and write their members in declaration order, so a client signs exactly the bytes it sends, while response types ignore members they do not name so that a newer node stays readable by an older client (`crates/stratum-node-core/src/members.rs:4`, `crates/stratum-node-core/src/members.rs:101`, `crates/stratum-node-core/src/members.rs:137`). The operation ID is bound by the node to the action, the member, its generation and the body, and a resend returns the stored response (`crates/stratum-node-core/src/members.rs:79`, `docs/expectations/step-3a.md:121`).
 
-**Invariant:** removing without an archive is the administrator's signed decision: `require_archive` is true when the member is absent, false only when written, and the client always writes it, so the signed bytes say which was chosen (`crates/stratum-node-core/src/members.rs:110`, `crates/stratum-node-core/src/members.rs:143`, `crates/stratum-node-core/src/members.rs:147`, `docs/expectations/step-3a.md:95`).
+**Invariant:** removing without an archive is the administrator's signed decision: `require_archive` is true when the member is absent, false only when written, and the client always writes it, so the signed bytes say which was chosen (`crates/stratum-node-core/src/members.rs:111`, `crates/stratum-node-core/src/members.rs:144`, `crates/stratum-node-core/src/members.rs:148`, `docs/expectations/step-3a.md:95`).
 
-**Invariant:** enforcement belongs to one suspension and is never stored: a suspend answer reports what was true when it committed, so a resend shows a historical value, and only `MemberView` carries the current one (`crates/stratum-node-core/src/members.rs:21`, `crates/stratum-node-core/src/members.rs:153`, `crates/stratum-node-core/src/members.rs:363`, `docs/expectations/step-3a.md:69`).
+**Invariant:** enforcement belongs to one suspension and is never stored: a suspend answer reports what was true when it committed, so a resend shows a historical value, and only `MemberView` carries the current one (`crates/stratum-node-core/src/members.rs:22`, `crates/stratum-node-core/src/members.rs:154`, `crates/stratum-node-core/src/members.rs:364`, `docs/expectations/step-3a.md:69`).
 
-**Invariant:** a removal records either an archive reference or the waiver, and the two cannot be mistaken: an event ID is 64 lowercase hex digits and never the text `waived` (`crates/stratum-node-core/src/members.rs:248`, `crates/stratum-node-core/src/members.rs:296`).
+**Invariant:** a removal records either an archive reference or the waiver, and the two cannot be mistaken: an event ID is 64 lowercase hex digits and never the text `waived` (`crates/stratum-node-core/src/members.rs:249`, `crates/stratum-node-core/src/members.rs:297`).
 
-**Debt:** `ArchiveResponse::directory` is a free `String` taken from the node's unsigned answer and is not validated as a name here (`crates/stratum-node-core/src/members.rs:235`); a client has to treat it as untrusted text (PUB-03.15).
+**Debt:** `ArchiveResponse::directory` is a free `String` taken from the node's unsigned answer and is not validated as a name here (`crates/stratum-node-core/src/members.rs:236`); a client has to treat it as untrusted text (PUB-03.15).
 
 ## PUB-01.15 The public profile path and the gate's exact matcher
 
@@ -617,6 +620,8 @@ flowchart TB
 
 ## PUB-01.17 The error codes the steps add, and who sends them
 
+> **Superseded** by PUB-01.18 at 7b9c652 (frozen at aff3114).
+
 ```mermaid
 flowchart TB
     subgraph CODES["ErrorCode constants, each a code string and a status"]
@@ -638,10 +643,45 @@ flowchart TB
     ALL --> CT
 ```
 
-**What it shows.** Five codes carry one definition each, shared by the two senders and the client that reads them (`crates/stratum-node-core/src/error_code.rs:8`). The gate takes the status and the string from the constant (`crates/stratum-gate/src/handler.rs:173`, `crates/stratum-gate/src/handler.rs:190`), and so does the controller (`crates/stratum-controller/src/api/error.rs:49`, `crates/stratum-controller/src/api/error.rs:57`).
+**What it shows.** Five codes carry one definition each, shared by the two senders and the client that reads them (`crates/stratum-node-core/src/error_code.rs:8`). The gate takes the status and the string from the constant (`crates/stratum-gate/src/handler.rs:174`, `crates/stratum-gate/src/handler.rs:191`), and so does the controller (`crates/stratum-controller/src/api/error.rs:49`, `crates/stratum-controller/src/api/error.rs:57`).
 
-**Why it is this way.** The contract names `suspended` 403, `archive_required` 409 and `pod_data_present` 409 as Step 3a's new codes (`docs/expectations/step-3a.md:135`). `app_forbidden` and `rate_limited` are Step 3b-1's gate refusals: a key on the wrong listener, and a signed pod request over its bucket (`docs/expectations/step-3b.md:356`, `docs/expectations/step-3b.md:571`).
+**Why it is this way.** The contract names `suspended` 403, `archive_required` 409 and `pod_data_present` 409 as Step 3a's new codes (`docs/expectations/step-3a.md:135`). `app_forbidden` and `rate_limited` are Step 3b-1's gate refusals: a key on the wrong listener, and a signed pod request over its bucket (`docs/expectations/step-3b.md:356`, `docs/expectations/step-3b.md:572`).
 
-**Drift (doc vs code):** the module and type documentation call this the set of codes Step 3a adds (`crates/stratum-node-core/src/error_code.rs:1`, `crates/stratum-node-core/src/error_code.rs:10`), but two of the five belong to Step 3b-1 (`crates/stratum-node-core/src/error_code.rs:79`, `crates/stratum-node-core/src/error_code.rs:86`).
+**Drift (doc vs code):** the module and type documentation call this the set of codes Step 3a adds (`crates/stratum-node-core/src/error_code.rs` at aff3114, `crates/stratum-node-core/src/error_code.rs` at aff3114), but two of the five belong to Step 3b-1 (`crates/stratum-node-core/src/error_code.rs:82`, `crates/stratum-node-core/src/error_code.rs:89`).
 
-**Invariant:** `from_code` returns a constant only for an exact, case-sensitive match, and every constant in `ALL` round-trips through it (`crates/stratum-node-core/src/error_code.rs:145`, `crates/stratum-node-core/src/error_code.rs:146`).
+**Invariant:** `from_code` returns a constant only for an exact, case-sensitive match, and every constant in `ALL` round-trips through it (`crates/stratum-node-core/src/error_code.rs:260`, `crates/stratum-node-core/src/error_code.rs:261`).
+
+## PUB-01.18 The error codes Steps 3a and 3b add, and who sends them
+
+```mermaid
+flowchart TB
+    subgraph s3a["Step 3a and 3b-1"]
+        A1["suspended 403, archive_required 409,<br/>pod_data_present 409<br/>crates/stratum-node-core/src/error_code.rs:45"]
+        A2["app_forbidden 403, rate_limited 429<br/>crates/stratum-node-core/src/error_code.rs:83"]
+    end
+    subgraph job["proxy and signer, what a job sees"]
+        J1["lease_revoked, outside_grant, key_disabled,<br/>no_window, outside_pod 403<br/>crates/stratum-node-core/src/error_code.rs:96"]
+        J2["lease_starting, lease_expired, busy,<br/>pod_auth_refused 503<br/>crates/stratum-node-core/src/error_code.rs:108"]
+        J3["payload_rule 400<br/>crates/stratum-node-core/src/error_code.rs:150"]
+    end
+    subgraph cat["controller and runner"]
+        C1["application_unavailable, image_has_volumes,<br/>image_absent, workspace_unavailable 409<br/>crates/stratum-node-core/src/error_code.rs:156"]
+        C2["container_identity_conflict, create_expired 409<br/>crates/stratum-node-core/src/error_code.rs:180"]
+    end
+    ALL["ALL holds 21, from_code exact<br/>crates/stratum-node-core/src/error_code.rs:199"]
+    SEND["senders take status and string from the constant:<br/>gate, controller, proxy, runner<br/>crates/stratum-runner/src/refusal.rs:63"]
+    READ["readers: the client's exit codes, the job library's retry table<br/>crates/stratum-node-sdk/src/client.rs:35"]
+    s3a --> ALL
+    job --> ALL
+    cat --> ALL
+    ALL --> SEND
+    ALL --> READ
+```
+
+**What it shows.** Twenty-one codes with one definition each, from `suspended` to `create_expired` (`crates/stratum-node-core/src/error_code.rs:186`, `crates/stratum-node-core/src/lib.rs:48`). Signer-internal codes and outcomes that are never an HTTP answer are left out of the type (`crates/stratum-node-core/src/error_code.rs:12`). The proxy and the runner build their refusals from it (`crates/stratum-pod-proxy/src/respond.rs:98`, `crates/stratum-runner/src/refusal.rs:63`), and the job library's retried 503 codes are four of its constants plus two older codes (`crates/stratum-node-sdk/src/client.rs:35`). The status and the exact match are the same functions as before (`crates/stratum-node-core/src/error_code.rs:245`, `crates/stratum-node-core/src/error_code.rs:260`).
+
+**Why it is this way.** The contract's list of new codes for Step 3b (`docs/expectations/step-3b.md:558`), with revision 2 adding `lease_expired` and the runner's `create_expired` (`docs/expectations/step-3b.md:812`, `docs/expectations/step-3b.md:809`).
+
+**Tension (contract vs code):** `workspace_present` and `workspace_in_use` are in the contract's list (`docs/expectations/step-3b.md:558`) and not in the type; they belong to workspaces, Step 3b-3 (`crates/stratum-node-core/src/error_code.rs:199`).
+
+**Drift (doc vs code):** `lease_expired`'s documentation says it also answers a lease whose deadline has passed (`crates/stratum-node-core/src/error_code.rs:112`); the proxy answers that with `lease_revoked` (NODE-07.4).

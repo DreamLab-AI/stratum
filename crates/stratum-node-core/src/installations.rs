@@ -496,9 +496,11 @@ impl EnforcementParts {
 }
 
 named_enum!(
-    /// What a job's last attempt came to: the five results a job reports,
-    /// and `limits_not_applied` when the runner could not verify the
-    /// container's limits and killed it.
+    /// What a job's last attempt came to: the five results a job reports;
+    /// `limits_not_applied` when the runner could not verify the
+    /// container's limits and killed it; and `limit_above_ceiling` when the
+    /// job was never launched because its application's manifest asks for
+    /// a limit above a ceiling lowered since the approval.
     ///
     /// # Examples
     ///
@@ -507,6 +509,7 @@ named_enum!(
     ///
     /// assert_eq!(JobOutcome::InsufficientStorage.as_str(), "insufficient_storage");
     /// assert!(!JobOutcome::LimitsNotApplied.is_reportable());
+    /// assert!(!JobOutcome::LimitAboveCeiling.is_reportable());
     /// ```
     JobOutcome {
         /// The job created its result.
@@ -524,14 +527,19 @@ named_enum!(
         /// The runner killed the container because its cgroup limits were
         /// missing or different.
         LimitsNotApplied => "limits_not_applied",
+        /// The controller failed the job without launching it: its
+        /// application's manifest asks for a limit above the node's
+        /// current ceiling (the ceiling was lowered after the approval).
+        LimitAboveCeiling => "limit_above_ceiling",
     }
 );
 
 impl JobOutcome {
     /// Returns `true` for the outcomes a job may report itself, every one
-    /// but `limits_not_applied`.
+    /// but `limits_not_applied` and `limit_above_ceiling`, which only the
+    /// controller records.
     pub fn is_reportable(self) -> bool {
-        !matches!(self, Self::LimitsNotApplied)
+        !matches!(self, Self::LimitsNotApplied | Self::LimitAboveCeiling)
     }
 }
 

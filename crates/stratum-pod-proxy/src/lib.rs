@@ -103,9 +103,12 @@ pub const DEFAULT_LEASE_DIR: &str = "/run/leases";
 /// The `wait` each lease-view poll asks for, in seconds.
 pub const POLL_WAIT_SECS: u64 = 30;
 
-/// The one deadline for a whole lease-view poll, head and body: the wait
-/// plus 15 s, the same as the gate's directory poll.
-pub const POLL_DEADLINE: Duration = Duration::from_secs(POLL_WAIT_SECS + 15);
+// The whole-poll deadline is the gate's (`stratum_gate::wire::POLL_DEADLINE`):
+// the same 30 s wait plus 15 s.
+const _: () = assert!(
+    stratum_gate::wire::POLL_DEADLINE.as_secs() == POLL_WAIT_SECS + 15,
+    "the lease-view poll asks for the gate's wait"
+);
 
 /// The longest a view answer is honoured for, from the sending of its
 /// poll, whatever `lease_secs` it states.
@@ -158,7 +161,7 @@ impl Default for ProxyTimeouts {
             upstream: stratum_gate::wire::UPSTREAM_TIMEOUT,
             signer: stratum_signer::client::DEFAULT_TIMEOUT,
             poll_wait_secs: POLL_WAIT_SECS,
-            poll_deadline: POLL_DEADLINE,
+            poll_deadline: stratum_gate::wire::POLL_DEADLINE,
             backoff_max: RECONNECT_BACKOFF_MAX,
             linger: Duration::from_millis(500),
         }

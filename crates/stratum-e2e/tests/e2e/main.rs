@@ -31,4 +31,7 @@ mod repair;
 mod restart;
 mod restore3a;
 mod step3b1;
+mod step3b2_enforce;
+mod step3b2_restore;
+mod step3b2_work;
 mod suspension;

@@ -403,3 +403,99 @@ fn suspend_resume_remove_and_restore_update_app_keys() {
     let key = store.app_key(app_pk).expect("read").expect("key");
     assert!(key.is_destroy_pending(), "marked for destruction");
 }
+
+/// The withdrawn-key destroy is intent-first: a disabled key is marked
+/// destroy-pending (revision and confirmation unchanged, nothing audited,
+/// a second mark writes nothing), an enabled, destroyed or other
+/// generation's key is refused, and the destroy itself is recorded later.
+#[test]
+fn a_disabled_key_is_marked_destroy_pending_before_its_destroy() {
+    let fx = fixture();
+    let (mut store, _) = bound(&fx.path);
+    let alice = did(10);
+    admit_active_member(&mut store, alice, 10);
+    let app_pk = did(51);
+    let created = store
+        .record_app_key(
+            Actor::System,
+            &NewAppKey {
+                pk: app_pk,
+                installation_id: "inst-2".to_owned(),
+                owner: alice,
+                generation: 1,
+                origin: "https://stratum.test".to_owned(),
+            },
+            None,
+            at(40),
+        )
+        .expect("create");
+    assert!(!created.is_enabled(), "starts disabled");
+
+    let seq = store.verify_audit().expect("chain").sequence();
+    assert_eq!(
+        store.mark_app_key_destroy_pending(app_pk, 2),
+        Err(AppKeyError::GenerationMismatch)
+    );
+    assert_eq!(
+        store.mark_app_key_destroy_pending(did(52), 1),
+        Err(AppKeyError::UnknownKey)
+    );
+    let pending = store
+        .mark_app_key_destroy_pending(app_pk, 1)
+        .expect("pending");
+    assert!(pending.is_destroy_pending());
+    assert!(!pending.is_destroyed());
+    assert_eq!(pending.key_rev(), created.key_rev(), "revision unchanged");
+    let again = store
+        .mark_app_key_destroy_pending(app_pk, 1)
+        .expect("again");
+    assert_eq!(again, pending, "a second mark changes nothing");
+    assert_eq!(
+        store.verify_audit().expect("chain").sequence(),
+        seq,
+        "no audit record for the intent"
+    );
+    // An enabled key is refused: only a disabled key may be destroyed.
+    let enabled_pk = did(53);
+    store
+        .record_app_key(
+            Actor::System,
+            &NewAppKey {
+                pk: enabled_pk,
+                installation_id: "inst-3".to_owned(),
+                owner: alice,
+                generation: 1,
+                origin: "https://stratum.test".to_owned(),
+            },
+            None,
+            at(41),
+        )
+        .expect("create");
+    let enabled = store
+        .enable_app_key(Actor::System, enabled_pk, 1, None, at(42))
+        .expect("enable");
+    assert!(enabled.is_enabled());
+    assert_eq!(
+        store.mark_app_key_destroy_pending(enabled_pk, 1),
+        Err(AppKeyError::InvalidTransition),
+        "an enabled key"
+    );
+    assert!(
+        !store
+            .app_key(enabled_pk)
+            .expect("read")
+            .expect("key")
+            .is_destroy_pending(),
+        "nothing written for an enabled key"
+    );
+
+    let destroyed = store
+        .mark_app_key_destroyed(Actor::System, app_pk, 1, None, at(60))
+        .expect("destroyed");
+    assert!(destroyed.is_destroyed() && !destroyed.is_destroy_pending());
+    assert_eq!(
+        store.mark_app_key_destroy_pending(app_pk, 1),
+        Err(AppKeyError::InvalidTransition),
+        "a destroyed key"
+    );
+}

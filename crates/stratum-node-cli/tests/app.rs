@@ -1112,6 +1112,8 @@ fn the_help_lists_the_new_exit_codes() {
         "42  app install",
         "43  app withdraw",
         "44  an ACL",
+        "45  runner_unavailable",
+        "46  signer_unavailable",
     ] {
         assert!(help.stdout.contains(code), "{code}: {}", help.stdout);
     }

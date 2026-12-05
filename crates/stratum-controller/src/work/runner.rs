@@ -15,9 +15,8 @@
 //!   closed. E3b.19 makes a job's next attempt wait for both, on top of the
 //!   store's backoff.
 //!
-//! `App` has no field for it (`server.rs` is wave 0's), so it lives in a
-//! process-wide map keyed by the proxy view's epoch, which is random per
-//! start, as `work::parts` does for the enforcement facts.
+//! It is a field of the server's state (`AppInner::work_state`), made at
+//! each start, so a restart never inherits it.
 //!
 //! # Runner answers
 //!
@@ -26,8 +25,8 @@
 //! outcome **unknown** ([`outcome_unknown`]); it is never evidence that a
 //! container is stopped or was not created.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use stratum_node_core::{DidNostr, UnixTime};
 use stratum_store::{ExpiryCause, Store};
@@ -84,24 +83,9 @@ impl WorkState {
     }
 }
 
-type Registry = Mutex<HashMap<[u8; 16], Arc<WorkState>>>;
-
-static REGISTRY: LazyLock<Registry> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The work state of `app`'s server start, created on first use.
+/// The work state of `app`'s server start.
 pub(crate) fn state(app: &App) -> Arc<WorkState> {
-    let key = *app.proxy_view().epoch().as_bytes();
-    let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(registry.entry(key).or_default())
-}
-
-/// Drops `app`'s work state; the scheduler calls it when it ends.
-pub(crate) fn forget(app: &App) {
-    let key = *app.proxy_view().epoch().as_bytes();
-    REGISTRY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&key);
+    Arc::clone(&app.work_state)
 }
 
 /// Whether a failed runner call leaves its outcome unknown: unreachable,

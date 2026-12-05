@@ -139,24 +139,14 @@ impl Refusal {
     /// 503 `runner_unavailable`: the node runs no work, or its runner did
     /// not answer, or refused. The runner's own code is never passed on.
     pub(super) fn runner_unavailable(message: &'static str) -> Self {
-        Self::Own {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "runner_unavailable",
-            message: Cow::Borrowed(message),
-            field: None,
-        }
+        Self::Api(ApiError::coded(ErrorCode::RUNNER_UNAVAILABLE, message))
     }
 
     /// 503 `signer_unavailable`: the signer did not make or confirm a key
     /// change. What was committed stays; a resend (or the key sync worker)
     /// finishes it.
     pub(super) fn signer_unavailable(message: &'static str) -> Self {
-        Self::Own {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "signer_unavailable",
-            message: Cow::Borrowed(message),
-            field: None,
-        }
+        Self::Api(ApiError::coded(ErrorCode::SIGNER_UNAVAILABLE, message))
     }
 
     /// The response.

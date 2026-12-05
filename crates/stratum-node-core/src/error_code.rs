@@ -187,6 +187,44 @@ impl ErrorCode {
         status: 409,
     };
 
+    /// `runner_unavailable`, 503: the controller could not complete a step
+    /// that needs the runner (an application's approval queries the image
+    /// on the tenant daemon): no runner is configured, the runner did not
+    /// answer, or it refused. Nothing was stored; the request can be sent
+    /// again once the runner answers.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::RUNNER_UNAVAILABLE.as_str(), "runner_unavailable");
+    /// assert_eq!(ErrorCode::RUNNER_UNAVAILABLE.status(), 503);
+    /// ```
+    pub const RUNNER_UNAVAILABLE: Self = Self {
+        code: "runner_unavailable",
+        status: 503,
+    };
+
+    /// `signer_unavailable`, 503: an installation's create or consent was
+    /// committed but the signer did not finish its step (making the
+    /// application key, or confirming it enabled). The commit stays;
+    /// sending the same request again, with the same operation ID, finishes
+    /// it and answers once the signer has.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::SIGNER_UNAVAILABLE.as_str(), "signer_unavailable");
+    /// assert_eq!(ErrorCode::SIGNER_UNAVAILABLE.status(), 503);
+    /// ```
+    pub const SIGNER_UNAVAILABLE: Self = Self {
+        code: "signer_unavailable",
+        status: 503,
+    };
+
     /// Every code this type defines.
     ///
     /// # Examples
@@ -196,7 +234,7 @@ impl ErrorCode {
     ///
     /// assert!(ErrorCode::ALL.iter().all(|c| ErrorCode::from_code(c.as_str()) == Some(*c)));
     /// ```
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::SUSPENDED,
         Self::ARCHIVE_REQUIRED,
         Self::POD_DATA_PRESENT,
@@ -218,6 +256,8 @@ impl ErrorCode {
         Self::WORKSPACE_UNAVAILABLE,
         Self::CONTAINER_IDENTITY_CONFLICT,
         Self::CREATE_EXPIRED,
+        Self::RUNNER_UNAVAILABLE,
+        Self::SIGNER_UNAVAILABLE,
     ];
 
     /// Returns the code as it appears in `error.code`.

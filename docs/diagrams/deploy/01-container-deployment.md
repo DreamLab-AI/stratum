@@ -34,7 +34,7 @@ sources:
   - crates/stratum-e2e/tests/e2e/support/stack.rs
   - crates/stratum-e2e/tests/e2e/step3b1.rs
   - crates/stratum-e2e/tests/e2e/compose.rs
-verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
+verified_commit: 7b9c652
 ---
 ## For developers
 
@@ -45,6 +45,8 @@ Read this topic to learn where each binary's code comes from, which service moun
 The Dockerfile has a shared tools stage with `cargo-auditable` (DEP-01.6), a workspace stage that builds four binaries against the deployment lock file, a client stage and a pod-server stage, and four runtime targets, `signer` among them (DEP-01.11). The earlier build-stage and runtime-stage panels are frozen (DEP-01.1, DEP-01.2, DEP-01.7) and superseded by DEP-01.6 and DEP-01.11; the loopback panel DEP-01.3 is superseded by DEP-01.12 now that both port mappings are under test. DEP-01.8 draws the volume and socket mounts, DEP-01.9 the networks, and DEP-01.10 the one-off services and the upgrade order.
 
 What this topic does not cover: the daemon's boot sequence and HTTP surface (NODE-03), the signer's keystore (NODE-02, FLOW-05), the gate's checks (NODE-04), the pod launcher's start (NODE-05), the restore mechanics (FLOW-02), the member lifecycle that `purge` ends (FLOW-04), the Step 3 system as a whole (FLOW-06), or the CLI's setup flow (PUB-03, FLOW-01).
+
+Step 3b-2 adds the `proxy` service, the tenant Compose project, two host binds and the host installer, and changes the upgrade order so that the installer runs before the node restarts; those are DEP-02, with the start and upgrade order in DEP-02.7. The panels here on images, code sources, mounts and networks are frozen at the Step 3b-1 deployment and succeeded there.
 
 ## For the business
 
@@ -87,9 +89,9 @@ flowchart TB
 
 **Why it is this way.** E1.18 (`docs/expectations/step-1.md:60`) requires the published crates to come from crates.io with a committed lock file, and the contract change that moved `restore`, `verify-restore` and `audit verify` into `stratumd` (`docs/expectations/step-1.md:98`) made the CLI depend only on the two published libraries, so it can be installed from the registry on its own. The script and the lock share one generator so the lock always describes what the image compiles (`deploy/registry-workspace.sh:6`).
 
-**Tension (E1.18 check vs deploy):** the check for E1.18 says the deployment lock file names the registry source "with checksums for the three crates" (`docs/expectations/step-1.md:60`), but `deploy/Cargo.lock` carries entries only for `stratum-node-config` and `stratum-node-core` (`deploy/Cargo.lock:1844`, `deploy/Cargo.lock:1858`); `stratum-node-cli` is pinned by a separate archive digest (`deploy/stratum-node-cli.sha256:1`, checked at `deploy/Dockerfile:38`).
+**Tension (E1.18 check vs deploy):** the check for E1.18 says the deployment lock file names the registry source "with checksums for the three crates" (`docs/expectations/step-1.md:60`), but `deploy/Cargo.lock` carries entries only for `stratum-node-config` and `stratum-node-core` (`deploy/Cargo.lock:1844`, `deploy/Cargo.lock:1858`); `stratum-node-cli` is pinned by a separate archive digest (`deploy/stratum-node-cli.sha256` at aff3114, checked at `deploy/Dockerfile:49`).
 
-**Invariant:** the deployment manifest can never silently fall back to a path dependency on a published crate: the script fails if any `crates/stratum-node-` path survives the rewrite (`deploy/registry-workspace.sh:30`).
+**Invariant:** the deployment manifest can never silently fall back to a path dependency on a published crate: the script fails if any `crates/stratum-node-` path survives the rewrite (`deploy/registry-workspace.sh:31`).
 
 ## DEP-01.2 The two image stages and what reaches the runtime
 
@@ -116,13 +118,13 @@ flowchart TB
 
 **What it shows.** Only the two binaries and an empty, private volume root cross from the build stage to a distroless runtime with no shell. The daemon runs unprivileged and its default command serves with an explicit state directory inside the volume.
 
-**Why it is this way.** ADR D01 asks for digest-pinned builder and distroless runtime bases with no floating `apt-get` (`docs/design/ADR.md:7`); both `FROM` lines carry a digest and neither stage installs packages. A named volume copies ownership and mode from the image path it is mounted on, so creating `/var/lib/stratum` as `0700` for UID 65532 gives a fresh volume the right owner (`deploy/Dockerfile:40`). The state directory itself is created by the daemon at boot (`crates/stratum-controller/src/boot.rs:162`).
+**Why it is this way.** ADR D01 asks for digest-pinned builder and distroless runtime bases with no floating `apt-get` (`docs/design/ADR.md:7`); both `FROM` lines carry a digest and neither stage installs packages. A named volume copies ownership and mode from the image path it is mounted on, so creating `/var/lib/stratum` as `0700` for UID 65532 gives a fresh volume the right owner (`deploy/Dockerfile:51`). The state directory itself is created by the daemon at boot (`crates/stratum-controller/src/boot.rs:162`).
 
-**Drift (ADR D01 vs deploy):** ADR D01 names `cargo-deny`, `cargo-audit` and `cargo-auditable` as supply-chain gates "from Step 1" (`docs/design/ADR.md:7`). Repository CI runs `cargo-deny` (`.github/workflows/ci.yml:41`), but nothing runs `cargo-audit`, and the image build embeds no `cargo-auditable` SBOM (`deploy/Dockerfile:95`, `deploy/Dockerfile:121`).
+**Drift (ADR D01 vs deploy):** ADR D01 names `cargo-deny`, `cargo-audit` and `cargo-auditable` as supply-chain gates "from Step 1" (`docs/design/ADR.md:7`). Repository CI runs `cargo-deny` (`.github/workflows/ci.yml:41`), but nothing runs `cargo-audit`, and the image build embeds no `cargo-auditable` SBOM (`deploy/Dockerfile:113`, `deploy/Dockerfile:147`).
 
-**Invariant:** the default backup directory lies inside the same volume as the state directory: `storage.backup_dir` defaults to `/var/lib/stratum/backups` (`crates/stratum-node-config/src/schema.rs:471`) while the image serves `/var/lib/stratum/state` from the one volume (`deploy/Dockerfile:52`).
+**Invariant:** the default backup directory lies inside the same volume as the state directory: `storage.backup_dir` defaults to `/var/lib/stratum/backups` (`crates/stratum-node-config/src/schema.rs:471`) while the image serves `/var/lib/stratum/state` from the one volume (`deploy/Dockerfile:63`).
 
-**Debt:** the compose file and the guide both tell the operator to copy backups off the volume (`deploy/compose.yml:20`, `deploy/README.md:55`), but nothing in the deployment does so, so a lost volume loses state and backups together.
+**Debt:** the compose file and the guide both tell the operator to copy backups off the volume (`deploy/compose.yml:31`, `deploy/README.md:72`), but nothing in the deployment does so, so a lost volume loses state and backups together.
 
 ## DEP-01.3 Why a non-loopback bind is still loopback-only
 
@@ -147,43 +149,43 @@ flowchart TB
     G -.-> L
 ```
 
-**What it shows.** Inside the container the daemon binds every interface, because a published port arrives on the container's own interface and never on its loopback. The flag that allows it is accepted only together with `--listen` (`crates/stratum-controller/src/main.rs:88`) and relaxes nothing but the bind check: request `Host` must still be a loopback name or literal. The gate takes the same flag for its member listener and its proxy listener (`crates/stratum-gate/src/main.rs:40`), and the compose file gives it both addresses (`deploy/compose.yml:135`, `deploy/compose.yml:141`).
+**What it shows.** Inside the container the daemon binds every interface, because a published port arrives on the container's own interface and never on its loopback. The flag that allows it is accepted only together with `--listen` (`crates/stratum-controller/src/main.rs:88`) and relaxes nothing but the bind check: request `Host` must still be a loopback name or literal. The gate takes the same flag for its member listener and its proxy listener (`crates/stratum-gate/src/main.rs:43`), and the compose file gives it both addresses (`deploy/compose.yml:168`, `deploy/compose.yml:171`).
 
-**Why it is this way.** Added by the contract change for `--bind-private-network` (`docs/expectations/step-1.md:114`): the flag is the operator's statement that the namespace is private and the port is published on the host's loopback address only. The compose file carries that statement as port mappings prefixed with the host's loopback address (`deploy/compose.yml:78`, `deploy/compose.yml:149`), and its header tells the operator not to change the prefix (`deploy/compose.yml:6`). The refusal is also made before the state lock is taken (`crates/stratum-controller/src/server.rs:829`).
+**Why it is this way.** Added by the contract change for `--bind-private-network` (`docs/expectations/step-1.md:114`): the flag is the operator's statement that the namespace is private and the port is published on the host's loopback address only. The compose file carries that statement as port mappings prefixed with the host's loopback address (`deploy/compose.yml:93`, `deploy/compose.yml:179`), and its header tells the operator not to change the prefix (`deploy/compose.yml:7`). The refusal is also made before the state lock is taken (`crates/stratum-controller/src/server.rs:925`).
 
 **Invariant:** a configured `listen.address` can never open a non-loopback socket, with or without the flag; only an explicit `--listen` override can (`crates/stratum-controller/src/boot.rs:246`, `crates/stratum-controller/src/boot.rs:247`).
 
-**Open:** the guarantee that the host ports are loopback-only lives in two lines of `deploy/compose.yml` (`deploy/compose.yml:78`, `deploy/compose.yml:149`). The daemon cannot see how its port was published, so a mapping changed to all host interfaces would start without complaint apart from the start-up warning (`crates/stratum-controller/src/server.rs:761`). The guide gives the operator a manual check (`deploy/README.md:145`), and an end-to-end test asserts the gate's mapping starts with the loopback address (the E3b.33 Compose test in `crates/stratum-e2e/tests/e2e/step3b1.rs` at ba06669), but nothing automated asserts the node's mapping. Who owns that check before a later step brings TLS?
+**Open:** the guarantee that the host ports are loopback-only lives in two lines of `deploy/compose.yml` (`deploy/compose.yml:93`, `deploy/compose.yml:179`). The daemon cannot see how its port was published, so a mapping changed to all host interfaces would start without complaint apart from the start-up warning (`crates/stratum-controller/src/server.rs:860`). The guide gives the operator a manual check (`deploy/README.md:233`), and an end-to-end test asserts the gate's mapping starts with the loopback address (the E3b.33 Compose test in `crates/stratum-e2e/tests/e2e/step3b1.rs` at ba06669), but nothing automated asserts the node's mapping. Who owns that check before a later step brings TLS?
 
 ## DEP-01.4 Compose hardening and what `/readyz` reports from it
 
 ```mermaid
 flowchart TB
     subgraph SVC["every service, shared hardening block"]
-        U["runs as UID and GID 65532<br/>deploy/compose.yml:42"]
-        RO["read-only root filesystem<br/>tmpfs on /tmp<br/>deploy/compose.yml:43"]
-        CAP["cap_drop ALL<br/>deploy/compose.yml:44"]
-        NNP["no-new-privileges<br/>deploy/compose.yml:47"]
-        ENV["no environment section on any service, so<br/>STRATUM_IMAGE_DIGESTS is unset<br/>deploy/compose.yml:52"]
+        U["runs as UID and GID 65532<br/>deploy/compose.yml:53"]
+        RO["read-only root filesystem<br/>tmpfs on /tmp<br/>deploy/compose.yml:54"]
+        CAP["cap_drop ALL<br/>deploy/compose.yml:55"]
+        NNP["no-new-privileges<br/>deploy/compose.yml:58"]
+        ENV["no environment section on any service, so<br/>STRATUM_IMAGE_DIGESTS is unset<br/>deploy/compose.yml:63"]
     end
     subgraph D["stratumd"]
-        E["read STRATUM_IMAGE_DIGESTS,<br/>absent gives None<br/>crates/stratum-controller/src/main.rs:236"]
-        R["/readyz image_digests field<br/>crates/stratum-controller/src/api/public.rs:133"]
-        B["/readyz build field, lock file hash<br/>crates/stratum-controller/src/api/public.rs:142"]
+        E["read STRATUM_IMAGE_DIGESTS,<br/>absent gives None<br/>crates/stratum-controller/src/main.rs:247"]
+        R["/readyz image_digests field<br/>crates/stratum-controller/src/api/public.rs:134"]
+        B["/readyz build field, lock file hash<br/>crates/stratum-controller/src/api/public.rs:143"]
     end
-    LK["image build exports the lock file hash<br/>deploy/Dockerfile:92"]
+    LK["image build exports the lock file hash<br/>deploy/Dockerfile:110"]
     ENV --> E --> R
     R --> N["image_digests is null"]
     LK --> B
 ```
 
-**What it shows.** The shared hardening block gives every service a non-root user, a read-only root filesystem with a tmpfs for `/tmp`, no capabilities and no privilege escalation; the node, gate and pod services merge it with the same anchor (`deploy/compose.yml:53`, `deploy/compose.yml:127`, `deploy/compose.yml:163`), and so do the signer and the one-offs. The daemon reports image digests only when the environment supplies them as a JSON object, and the compose project supplies none. It also reports the version and the lock file's SHA-256 under `build`, which the image build supplies at compile time (`deploy/Dockerfile:92`, `crates/stratum-controller/src/api/public.rs:23`).
+**What it shows.** The shared hardening block gives every service a non-root user, a read-only root filesystem with a tmpfs for `/tmp`, no capabilities and no privilege escalation; the node, gate and pod services merge it with the same anchor (`deploy/compose.yml:64`, `deploy/compose.yml:154`, `deploy/compose.yml:229`), and so do the signer and the one-offs. The daemon reports image digests only when the environment supplies them as a JSON object, and the compose project supplies none. It also reports the version and the lock file's SHA-256 under `build`, which the image build supplies at compile time (`deploy/Dockerfile:110`, `crates/stratum-controller/src/api/public.rs:23`).
 
 **Why it is this way.** E1.13 allows `null` "when the environment supplies none" (`docs/expectations/step-1.md:55`). ADR D08 wants readiness to report deployed digests (`docs/design/ADR.md:14`); the image cannot know its own digest at build time, so the value has to come from whoever starts the container. The lock file hash is the part of the image's identity the build can know, so the build supplies it.
 
-**Tension (ADR D08 vs compose):** ADR D08 has readiness "reporting deployed digests and config hash" (`docs/design/ADR.md:14`), while the shipped compose project leaves `STRATUM_IMAGE_DIGESTS` unset (`deploy/compose.yml:52`), so `/readyz` always reports `image_digests: null` in this deployment (`crates/stratum-controller/src/main.rs:241`). The `build` field narrows the gap but is not a digest.
+**Tension (ADR D08 vs compose):** ADR D08 has readiness "reporting deployed digests and config hash" (`docs/design/ADR.md:14`), while the shipped compose project leaves `STRATUM_IMAGE_DIGESTS` unset (`deploy/compose.yml:63`), so `/readyz` always reports `image_digests: null` in this deployment (`crates/stratum-controller/src/main.rs:252`). The `build` field narrows the gap but is not a digest.
 
-**Invariant:** a malformed `STRATUM_IMAGE_DIGESTS` refuses the start rather than reporting a wrong value (`crates/stratum-controller/src/main.rs:238`, `crates/stratum-controller/src/main.rs:263`).
+**Invariant:** a malformed `STRATUM_IMAGE_DIGESTS` refuses the start rather than reporting a wrong value (`crates/stratum-controller/src/main.rs:249`, `crates/stratum-controller/src/main.rs:274`).
 
 ## DEP-01.5 The operator path through the containers
 
@@ -191,31 +193,33 @@ flowchart TB
 sequenceDiagram
     autonumber
     participant OP as operator on the host
-    participant CMP as compose<br/>deploy/compose.yml:51
-    participant SG as signer<br/>deploy/compose.yml:100
-    participant ND as stratumd serve<br/>crates/stratum-controller/src/main.rs:255
-    participant VOL as state volume<br/>deploy/compose.yml:84
-    OP->>CMP: up with build, then read the node log (deploy/README.md:76)
+    participant CMP as compose<br/>deploy/compose.yml:62
+    participant SG as signer<br/>deploy/compose.yml:127
+    participant ND as stratumd serve<br/>crates/stratum-controller/src/main.rs:266
+    participant VOL as state volume<br/>deploy/compose.yml:99
+    OP->>CMP: up with build and the node env file, then read the node log (deploy/README.md:99)
     CMP->>SG: start the signer, which makes the node key in keys (crates/stratum-signer/src/main.rs:43)
-    CMP->>ND: start serve with the signer socket (deploy/compose.yml:60)
+    CMP->>ND: start serve with the signer socket (deploy/compose.yml:71)
     ND->>VOL: boot, write the bootstrap token file (crates/stratum-controller/src/boot.rs:215)
-    ND-->>OP: listening on the address, node DID (crates/stratum-controller/src/main.rs:283)
-    OP->>VOL: copy the token file out under umask 077 (deploy/README.md:87)
-    OP->>ND: stratum setup with the token file and expect-node (deploy/README.md:89)
-    OP->>ND: config apply node.canonical_origin, restart node, pod starts (deploy/README.md:99)
-    OP->>SG: signer-recipients one-off sets the age recipient (deploy/README.md:198)
-    OP->>ND: config apply backup.age_recipients, then backup (deploy/README.md:200)
+    ND-->>OP: listening on the address, node DID (crates/stratum-controller/src/main.rs:294)
+    OP->>VOL: copy the token file out under umask 077 (deploy/README.md:112)
+    OP->>ND: stratum setup with the token file and expect-node (deploy/README.md:114)
+    OP->>ND: config apply node.canonical_origin, restart node, pod starts (deploy/README.md:124)
+    OP->>SG: signer-recipients one-off sets the age recipient (deploy/README.md:286)
+    OP->>ND: config apply backup.age_recipients, then backup (deploy/README.md:288)
     ND->>VOL: backup directory inside the volume (crates/stratum-node-config/src/schema.rs:472)
-    OP->>VOL: stop everything, restore offline from a host directory (deploy/README.md:249)
+    OP->>VOL: stop everything, restore offline from a host directory (deploy/README.md:337)
 ```
 
 **What it shows.** The documented run book: start four services, read the node DID from the log, copy the bootstrap token out of the volume, claim with the DID pinned, set the canonical origin and restart so the pod server can start, set both sets of backup recipients, back up with all four services up, and restore offline in a separate container with no network. FLOW-01 draws the claim itself and FLOW-02 the backup and restore.
 
 **Why it is this way.** ADR D02 requires every HP deployment to be set up through the setup page or `stratum`, never a hand-edited `stratum.toml` (`docs/design/ADR.md:8`), and E1.18 repeats it (`docs/expectations/step-1.md:60`). The log line exists so the operator can pin the node (`docs/expectations/step-1.md:110`). The signer is a separate process that creates its own keys on an empty keys directory (`crates/stratum-signer/src/main.rs:43`), so the node cannot start until the signer answers (`crates/stratum-controller/src/boot.rs:270`).
 
-**Tension (contract vs deploy):** `--expect-node` is the deployment's only defence against an impostor on the port, but the contract records that Step 1 has no TLS and the pin trusts an unsigned `/readyz` (`docs/expectations/step-1.md:107`); the guide presents the pinned `setup` without that limit (`deploy/README.md:89`).
+**Tension (contract vs deploy):** `--expect-node` is the deployment's only defence against an impostor on the port, but the contract records that Step 1 has no TLS and the pin trusts an unsigned `/readyz` (`docs/expectations/step-1.md:107`); the guide presents the pinned `setup` without that limit (`deploy/README.md:114`).
 
 ## DEP-01.6 Where each binary's code comes from, and what pins it
+
+> **Superseded** by DEP-02.2 at 7b9c652 (frozen at aff3114).
 
 ```mermaid
 flowchart TB
@@ -248,15 +252,15 @@ flowchart TB
     B3 --> P["solid-pod-rs-server"]
 ```
 
-**What it shows.** Four binaries are compiled from the repository's internal crates against the two published libraries, whose versions and checksums are fixed by `deploy/Cargo.lock`. The client is not compiled against that lock file at all: it is installed from crates.io with its own shipped lock and pinned by an archive checksum. The pod server is downloaded from crates.io at an exact version, checked against a committed checksum before anything in it runs, and built with the lock file it carries (`deploy/Dockerfile:136`). The deployment workspace is built by one script that both the image build and `deploy/refresh-lock.sh` call, so the lock always describes what the image compiles (`deploy/registry-workspace.sh:7`, `deploy/refresh-lock.sh:52`).
+**What it shows.** Four binaries are compiled from the repository's internal crates against the two published libraries, whose versions and checksums are fixed by `deploy/Cargo.lock`. The client is not compiled against that lock file at all: it is installed from crates.io with its own shipped lock and pinned by an archive checksum. The pod server is downloaded from crates.io at an exact version, checked against a committed checksum before anything in it runs, and built with the lock file it carries (`deploy/Dockerfile:162`). The deployment workspace is built by one script that both the image build and `deploy/refresh-lock.sh` call, so the lock always describes what the image compiles (`deploy/registry-workspace.sh:7`, `deploy/refresh-lock.sh:52`).
 
 **Why it is this way.** E1.18 (`docs/expectations/step-1.md:60`) requires the published crates to come from crates.io with a committed lock file, and E2.28 requires the pod server to be built from crates.io at the pinned version with a recorded archive hash and dependency information embedded in every binary (`docs/expectations/step-2.md:93`). The contract change that moved `restore`, `verify-restore` and `audit verify` into `stratumd` (`docs/expectations/step-1.md:98`) made the client depend only on the two published libraries, so it can be installed from the registry on its own. The refresh script checks the client's archive hash against the crates.io index before writing it (`deploy/refresh-lock.sh:78`) and refuses when a compose image tag or the guide's install line names another version (`deploy/refresh-lock.sh:42`).
 
-**Invariant:** the deployment manifest can never silently fall back to a path dependency on a published crate: the script fails if any `crates/stratum-node-` path survives the rewrite (`deploy/registry-workspace.sh:37`).
+**Invariant:** the deployment manifest can never silently fall back to a path dependency on a published crate: the script fails if any `crates/stratum-node-` path survives the rewrite (`deploy/registry-workspace.sh` at aff3114).
 
-**Invariant:** the build fails if any shipped binary lacks the embedded dependency list: `assert-auditable` reads the `.dep-v0` section of each (`deploy/Dockerfile:58`, `deploy/Dockerfile:100`, `deploy/Dockerfile:125`, `deploy/Dockerfile:142`).
+**Invariant:** the build fails if any shipped binary lacks the embedded dependency list: `assert-auditable` reads the `.dep-v0` section of each (`deploy/Dockerfile:69`, `deploy/Dockerfile:121`, `deploy/Dockerfile:151`, `deploy/Dockerfile:168`).
 
-**Drift (ADR D01 vs deploy):** ADR D01 asks for builder and runtime bases pinned by digest with "zero floating `apt-get`" and names `cargo-deny`, `cargo-audit` and `cargo-auditable` as gates (`docs/design/ADR.md:7`). The shared tools stage runs an unpinned `apt-get install` of `binutils` in the digest-pinned builder (`deploy/Dockerfile:44`), and repository CI runs `cargo-deny` (`.github/workflows/ci.yml:51`) but nothing in it runs `cargo-audit`. The embedded dependency list is in place, so `cargo audit bin` can be run by hand against a shipped binary (`deploy/README.md:56`).
+**Drift (ADR D01 vs deploy):** ADR D01 asks for builder and runtime bases pinned by digest with "zero floating `apt-get`" and names `cargo-deny`, `cargo-audit` and `cargo-auditable` as gates (`docs/design/ADR.md:7`). The shared tools stage runs an unpinned `apt-get install` of `binutils` in the digest-pinned builder (`deploy/Dockerfile:55`), and repository CI runs `cargo-deny` (`.github/workflows/ci.yml:51`) but nothing in it runs `cargo-audit`. The embedded dependency list is in place, so `cargo audit bin` can be run by hand against a shipped binary (`deploy/README.md:73`).
 
 **Open:** the pod server's source is the upstream crate and its recorded checksum (`deploy/solid-pod-rs-server.sha256:1`), but nothing in the build records which upstream revision of the pod server the pinned pre-release corresponds to, and ADR D01 notes it has no stable release (`docs/design/ADR.md:7`).
 
@@ -296,19 +300,21 @@ flowchart TB
     NB --> NM --> NE
 ```
 
-**What it shows.** The gate image holds one binary and one empty mount point. The pod image holds the launcher and the unmodified pod server. The node image holds the daemon, the signer and the client, and carries every mount point any node-image service needs. All three run as UID 65532 (`deploy/Dockerfile:151`, `deploy/Dockerfile:168`, `deploy/Dockerfile:207`), on the same digest-pinned distroless base (`deploy/Dockerfile:146`).
+**What it shows.** The gate image holds one binary and one empty mount point. The pod image holds the launcher and the unmodified pod server. The node image holds the daemon, the signer and the client, and carries every mount point any node-image service needs. All three run as UID 65532 (`deploy/Dockerfile:177`, `deploy/Dockerfile:194`, `deploy/Dockerfile:286`), on the same digest-pinned distroless base (`deploy/Dockerfile:172`).
 
-**Why it is this way.** A named volume copies ownership and mode from the image path it is first mounted on, so each image carries its mount points empty, `0700` and owned by 65532 (`deploy/Dockerfile:106`); restore needs an empty pod data directory and an empty keys directory, so nothing may be created inside them. The compose file picks the target per service (`deploy/compose.yml:57`, `deploy/compose.yml:131`, `deploy/compose.yml:167`) and starts the signer from the node image with a different entrypoint (the `signer` service in `deploy/compose.yml` at ba06669).
+**Why it is this way.** A named volume copies ownership and mode from the image path it is first mounted on, so each image carries its mount points empty, `0700` and owned by 65532 (`deploy/Dockerfile:131`); restore needs an empty pod data directory and an empty keys directory, so nothing may be created inside them. The compose file picks the target per service (`deploy/compose.yml:68`, `deploy/compose.yml:158`, `deploy/compose.yml:233`) and starts the signer from the node image with a different entrypoint (the `signer` service in `deploy/compose.yml` at ba06669).
 
-**Invariant:** the default backup directory lies inside the same volume as the state directory: `storage.backup_dir` defaults to `/var/lib/stratum/backups` (`crates/stratum-node-config/src/schema.rs:472`) while the node serves `/var/lib/stratum/state` from the one volume (`deploy/compose.yml:63`, `deploy/compose.yml:84`).
+**Invariant:** the default backup directory lies inside the same volume as the state directory: `storage.backup_dir` defaults to `/var/lib/stratum/backups` (`crates/stratum-node-config/src/schema.rs:472`) while the node serves `/var/lib/stratum/state` from the one volume (`deploy/compose.yml:74`, `deploy/compose.yml:99`).
 
-**Debt:** the compose file and the guide both tell the operator to copy backups off the volume (`deploy/compose.yml:83`, `deploy/README.md:207`), but nothing in the deployment does so, so a lost volume loses state and backups together.
+**Debt:** the compose file and the guide both tell the operator to copy backups off the volume (`deploy/compose.yml:98`, `deploy/README.md:295`), but nothing in the deployment does so, so a lost volume loses state and backups together.
 
-**Debt:** the signer and the one-off services run from the node image, so each carries `stratumd` and the client that it never runs (`deploy/Dockerfile:196`, `deploy/Dockerfile:198`, and the `signer` service's build target in `deploy/compose.yml` at ba06669); the signer container's isolation rests on its mounts and on having no network, not on a smaller image.
+**Debt:** the signer and the one-off services run from the node image, so each carries `stratumd` and the client that it never runs (`deploy/Dockerfile:274`, `deploy/Dockerfile:276`, and the `signer` service's build target in `deploy/compose.yml` at ba06669); the signer container's isolation rests on its mounts and on having no network, not on a smaller image.
 
-**Drift (comment vs code):** the Dockerfile says the default command runs the node without pods "as in Step 1" (`deploy/Dockerfile:214`), but boot now asks the signer for the node key before anything else (`crates/stratum-controller/src/boot.rs:270`), so the default command cannot start without a signer socket at the default path (`crates/stratum-controller/src/main.rs:74`).
+**Drift (comment vs code):** the Dockerfile says the default command runs the node without pods "as in Step 1" (`deploy/Dockerfile:293`), but boot now asks the signer for the node key before anything else (`crates/stratum-controller/src/boot.rs:270`), so the default command cannot start without a signer socket at the default path (`crates/stratum-controller/src/main.rs:74`).
 
 ## DEP-01.8 Who mounts which volume and which socket
+
+> **Superseded** by DEP-02.3 at 7b9c652 (frozen at aff3114).
 
 ```mermaid
 flowchart TB
@@ -341,15 +347,17 @@ flowchart TB
 
 **What it shows.** Each volume's mounters, and for each socket volume the side that may create and the side that may only connect. Only the signer among the long-running services mounts `keys`; the node mounts `signer-admin` read-only and so can connect to the signer's administration socket but never replace it; the gate mounts only `run`, read-only, so it can connect to the controller's two sockets and cannot remove or replace them; the pod server reads `control` and owns `pods`; the node reads `pods` and writes nothing there. `signer-app` has one mounter, the signer, because its client, the proxy, is a later step.
 
-**Why it is this way.** Step 3b-1's contract requires that no service but the signer mounts `keys` and that no service but the controller mounts `signer-admin` (`docs/expectations/step-3b.md:620`), because whoever mounts `signer-admin` can create, enable, disable and destroy keys (`docs/expectations/step-3b.md:91`). The gate has no mount that holds the pod admin key, state, keys or pod data (`deploy/compose.yml:151`). The node's pod mount is read-only because only `restore` and `purge` delete pod data (`deploy/compose.yml:90`, `docs/expectations/step-3a.md:100`). An end-to-end test parses `deploy/compose.yml` with a YAML parser, holds every service's mounts to a table, and then states the keys, `signer-admin` and `signer-app` rules over the long-running services directly (`crates/stratum-e2e/tests/e2e/compose.rs:489`, `crates/stratum-e2e/tests/e2e/compose.rs:792`, `crates/stratum-e2e/tests/e2e/compose.rs:849`, `crates/stratum-e2e/tests/e2e/compose.rs:852`, `crates/stratum-e2e/tests/e2e/compose.rs:858`).
+**Why it is this way.** Step 3b-1's contract requires that no service but the signer mounts `keys` and that no service but the controller mounts `signer-admin` (`docs/expectations/step-3b.md:621`), because whoever mounts `signer-admin` can create, enable, disable and destroy keys (`docs/expectations/step-3b.md:91`). The gate has no mount that holds the pod admin key, state, keys or pod data (`deploy/compose.yml:181`). The node's pod mount is read-only because only `restore` and `purge` delete pod data (`deploy/compose.yml:105`, `docs/expectations/step-3a.md:100`). An end-to-end test parses `deploy/compose.yml` with a YAML parser, holds every service's mounts to a table, and then states the keys, `signer-admin` and `signer-app` rules over the long-running services directly (`crates/stratum-e2e/tests/e2e/compose.rs:550`, `crates/stratum-e2e/tests/e2e/compose.rs:862`, `crates/stratum-e2e/tests/e2e/compose.rs:922`, `crates/stratum-e2e/tests/e2e/compose.rs` at aff3114, `crates/stratum-e2e/tests/e2e/compose.rs:931`).
 
-**Invariant:** the keys volume is mounted by exactly one always-on service, the signer; the other three mounters are profile-gated one-offs (`crates/stratum-e2e/tests/e2e/compose.rs:849`, `deploy/compose.yml:122`).
+**Invariant:** the keys volume is mounted by exactly one always-on service, the signer; the other three mounters are profile-gated one-offs (`crates/stratum-e2e/tests/e2e/compose.rs:922`, `deploy/compose.yml:149`).
 
-**Invariant:** the controller's two sockets live in a volume the gate can read but not write (`crates/stratum-controller/src/server.rs:937`, `crates/stratum-controller/src/server.rs:938`, `deploy/compose.yml:154`).
+**Invariant:** the controller's two sockets live in a volume the gate can read but not write (`crates/stratum-controller/src/server.rs:1129`, `crates/stratum-controller/src/server.rs:1130`, `deploy/compose.yml:184`).
 
-**Open:** the contract's mount table has the node mount `proxy-run` and a runner bridge, and the proxy mount `signer-app` and `proxy-run` (`docs/expectations/step-3b.md:102`, `docs/expectations/step-3b.md:106`); those belong to Step 3b-2 and are absent from the compose file, which therefore has a volume with a single mounter (`deploy/compose.yml:124`).
+**Open:** the contract's mount table has the node mount `proxy-run` and a runner bridge, and the proxy mount `signer-app` and `proxy-run` (`docs/expectations/step-3b.md:102`, `docs/expectations/step-3b.md:106`); those belong to Step 3b-2 and are absent from the compose file, which therefore has a volume with a single mounter (`deploy/compose.yml:151`).
 
 ## DEP-01.9 Networks, and which services have none
+
+> **Superseded** by DEP-02.4 at 7b9c652 (frozen at aff3114).
 
 ```mermaid
 flowchart TB
@@ -374,15 +382,15 @@ flowchart TB
     GT --> PG
 ```
 
-**What it shows.** The administrator port reaches the node over `node-edge`, the member port reaches the gate over `gate-edge`, and both reach the pod server over their own internal network. The gate and the node share no network, so a compromised gate cannot reach the administrator API; they talk only over the Unix sockets in `run`. The signer and the four offline one-offs have no network. `proxy-gate` is internal and the gate is the only service on it, with a second listener at port 7462 bound through an alias that exists on `proxy-gate` alone (`deploy/compose.yml:142`, `deploy/compose.yml:158`).
+**What it shows.** The administrator port reaches the node over `node-edge`, the member port reaches the gate over `gate-edge`, and both reach the pod server over their own internal network. The gate and the node share no network, so a compromised gate cannot reach the administrator API; they talk only over the Unix sockets in `run`. The signer and the four offline one-offs have no network. `proxy-gate` is internal and the gate is the only service on it, with a second listener at port 7462 bound through an alias that exists on `proxy-gate` alone (`deploy/compose.yml:172`, `deploy/compose.yml:190`).
 
-**Why it is this way.** The compose file's own table says who can reach whom and "nothing else" (`deploy/compose.yml:326`), and E3b.33 requires the signer to have no network and the gate to join `proxy-gate` (`docs/expectations/step-3b.md:620`). The two edge networks exist only to carry a published port, with address masquerading off so the gate and the node cannot open connections to the outside either (`deploy/compose.yml:340`, `deploy/compose.yml:352`). The end-to-end test asserts that the three internal networks are internal and the edges are not, that the signer and the four one-offs have `network_mode: none` and no network list, that only the node and the gate publish a port, that the gate's networks are exactly its three, that `proxy-gate` joins the gate alone, and that the proxy listener is bound through the gate's one alias (`crates/stratum-e2e/tests/e2e/compose.rs:667`, `crates/stratum-e2e/tests/e2e/compose.rs:755`, `crates/stratum-e2e/tests/e2e/compose.rs:818`, `crates/stratum-e2e/tests/e2e/compose.rs:520`, `crates/stratum-e2e/tests/e2e/compose.rs:870`, `crates/stratum-e2e/tests/e2e/compose.rs:905`).
+**Why it is this way.** The compose file's own table says who can reach whom and "nothing else" (`deploy/compose.yml:393`), and E3b.33 requires the signer to have no network and the gate to join `proxy-gate` (`docs/expectations/step-3b.md:621`). The two edge networks exist only to carry a published port, with address masquerading off so the gate and the node cannot open connections to the outside either (`deploy/compose.yml:410`, `deploy/compose.yml:422`). The end-to-end test asserts that the three internal networks are internal and the edges are not, that the signer and the four one-offs have `network_mode: none` and no network list, that only the node and the gate publish a port, that the gate's networks are exactly its three, that `proxy-gate` joins the gate alone, and that the proxy listener is bound through the gate's one alias (`crates/stratum-e2e/tests/e2e/compose.rs:737`, `crates/stratum-e2e/tests/e2e/compose.rs:825`, `crates/stratum-e2e/tests/e2e/compose.rs:888`, `crates/stratum-e2e/tests/e2e/compose.rs:593`, `crates/stratum-e2e/tests/e2e/compose.rs` at aff3114, `crates/stratum-e2e/tests/e2e/compose.rs` at aff3114).
 
-**Invariant:** the pod server publishes nothing and sits only on internal networks (`deploy/compose.yml:184`, `deploy/compose.yml:345`, `deploy/compose.yml:347`); the guide gives a check that no address of the pod container answers from the host (`deploy/README.md:133`).
+**Invariant:** the pod server publishes nothing and sits only on internal networks (`deploy/compose.yml:250`, `deploy/compose.yml:415`, `deploy/compose.yml:417`); the guide gives a check that no address of the pod container answers from the host (`deploy/README.md:221`).
 
-**Open:** `proxy-gate` has no member besides the gate until the application proxy of Step 3b-2, so the gate's proxy listener on port 7462 has no peer in the deployment (`deploy/compose.yml:332`, `deploy/compose.yml:142`). The listener is exercised only by the gate's and the end-to-end tests (`crates/stratum-gate/tests/gate/app_keys.rs:84`, `crates/stratum-e2e/tests/e2e/support/stack.rs:580`).
+**Open:** `proxy-gate` has no member besides the gate until the application proxy of Step 3b-2, so the gate's proxy listener on port 7462 has no peer in the deployment (`deploy/compose.yml` at aff3114, `deploy/compose.yml:172`). The listener is exercised only by the gate's and the end-to-end tests (`crates/stratum-gate/tests/gate/app_keys.rs:84`, `crates/stratum-e2e/tests/e2e/support/stack.rs` at aff3114).
 
-**Debt:** that the edge networks cannot reach the outside rests on one Docker bridge driver option set in two places (`deploy/compose.yml:352`, `deploy/compose.yml:355`); the guide asks the operator to verify isolation by hand because it depends on the Docker version (`deploy/README.md:143`).
+**Debt:** that the edge networks cannot reach the outside rests on one Docker bridge driver option set in two places (`deploy/compose.yml:422`, `deploy/compose.yml:425`); the guide asks the operator to verify isolation by hand because it depends on the Docker version (`deploy/README.md:231`).
 
 ## DEP-01.10 The one-off services and the upgrade order
 
@@ -390,33 +398,35 @@ flowchart TB
 sequenceDiagram
     autonumber
     participant OP as operator
-    participant GT as gate service<br/>deploy/compose.yml:126
-    participant ND as node service<br/>deploy/compose.yml:52
-    participant KM as keymove one-off<br/>deploy/compose.yml:261
-    participant SR as signer-recipients one-off<br/>deploy/compose.yml:238
-    participant SG as signer service<br/>deploy/compose.yml:100
-    OP->>OP: take a backup and copy it off the volume (deploy/README.md:291)
-    OP->>GT: upgrade the gate first, it accepts both directories (deploy/README.md:295)
-    OP->>ND: stop the node (deploy/README.md:301)
-    OP->>KM: keymove, state to keys as version 2, no network (deploy/README.md:302)
-    OP->>SR: set the export recipients on keys (deploy/README.md:303)
-    OP->>SG: start the signer, then the upgraded node and pod (deploy/README.md:311)
+    participant GT as gate service<br/>deploy/compose.yml:153
+    participant ND as node service<br/>deploy/compose.yml:63
+    participant KM as keymove one-off<br/>deploy/compose.yml:327
+    participant SR as signer-recipients one-off<br/>deploy/compose.yml:304
+    participant SG as signer service<br/>deploy/compose.yml:127
+    OP->>OP: take a backup and copy it off the volume (deploy/README.md:399)
+    OP->>GT: upgrade the gate first, it accepts both directories (deploy/README.md:403)
+    OP->>ND: stop the node (deploy/README.md:409)
+    OP->>KM: keymove, state to keys as version 2, no network (deploy/README.md:410)
+    OP->>SR: set the export recipients on keys (deploy/README.md:411)
+    OP->>SG: start the signer, then the upgraded node and pod (deploy/README.md:419)
     ND->>ND: refuse to start while any version 1 key file remains in state (crates/stratum-controller/src/boot.rs:165)
 ```
 
-**What it shows.** Four profile-gated one-off services have no network; `restore`, `keymove` and `purge` run from the node image and `signer-recipients` from the signer image (`deploy/compose.yml:205`, `deploy/compose.yml:245`, `deploy/compose.yml:268`, `deploy/compose.yml:297`): `restore` writes `state`, `keys` and `pods`; `signer-recipients` mounts only `keys`; `keymove` mounts `state` and `keys`; `purge` mounts `state` and `pods`. The upgrade from a Step 3a deployment upgrades the gate first, stops the node, moves the keystore with `keymove`, sets the signer's recipients, then starts the signer and the upgraded node. `purge` and `restore` need the whole project stopped because `serve`, `restore` and `purge` take one lock file beside the state directory.
+**What it shows.** Four profile-gated one-off services have no network; `restore`, `keymove` and `purge` run from the node image and `signer-recipients` from the signer image (`deploy/compose.yml:271`, `deploy/compose.yml:311`, `deploy/compose.yml:334`, `deploy/compose.yml:363`): `restore` writes `state`, `keys` and `pods`; `signer-recipients` mounts only `keys`; `keymove` mounts `state` and `keys`; `purge` mounts `state` and `pods`. The upgrade from a Step 3a deployment upgrades the gate first, stops the node, moves the keystore with `keymove`, sets the signer's recipients, then starts the signer and the upgraded node. `purge` and `restore` need the whole project stopped because `serve`, `restore` and `purge` take one lock file beside the state directory.
 
-**Why it is this way.** The signer entrypoint serves, shows or sets recipients, and moves a keystore as three subcommands of one binary (`crates/stratum-signer/src/main.rs:46`, `crates/stratum-signer/src/main.rs:60`, `crates/stratum-signer/src/main.rs:70`); the one-offs run it with `network_mode: none` and only the volumes each needs (`deploy/compose.yml:248`, `deploy/compose.yml:255`, `deploy/compose.yml:271`, `deploy/compose.yml:280`). The lock is an exclusive `flock` on a file beside the state directory (`crates/stratum-controller/src/statelock.rs:5`), taken by `serve` (`crates/stratum-controller/src/server.rs:728`), which is why `restore` and `purge` mount the parent of the state directory rather than the directory itself (`deploy/compose.yml:310`). `purge` is the one service besides `restore` that mounts the pod data volume read-write (`deploy/compose.yml:313`), and E3a.18 makes it refuse before the grace has passed (`docs/expectations/step-3a.md:172`). FLOW-04 draws the member lifecycle that ends in `purge`, and FLOW-05 the custody the keymove step changes.
+**Why it is this way.** The signer entrypoint serves, shows or sets recipients, and moves a keystore as three subcommands of one binary (`crates/stratum-signer/src/main.rs:46`, `crates/stratum-signer/src/main.rs:60`, `crates/stratum-signer/src/main.rs:70`); the one-offs run it with `network_mode: none` and only the volumes each needs (`deploy/compose.yml:314`, `deploy/compose.yml:321`, `deploy/compose.yml:337`, `deploy/compose.yml:346`). The lock is an exclusive `flock` on a file beside the state directory (`crates/stratum-controller/src/statelock.rs:5`), taken by `serve` (`crates/stratum-controller/src/server.rs:826`), which is why `restore` and `purge` mount the parent of the state directory rather than the directory itself (`deploy/compose.yml:376`). `purge` is the one service besides `restore` that mounts the pod data volume read-write (`deploy/compose.yml:379`), and E3a.18 makes it refuse before the grace has passed (`docs/expectations/step-3a.md:172`). FLOW-04 draws the member lifecycle that ends in `purge`, and FLOW-05 the custody the keymove step changes.
 
 **Invariant:** the node refuses to start while any version 1 key file or temporary secret remains in the state directory (`crates/stratum-controller/src/boot.rs:165`, `crates/stratum-controller/src/boot.rs:176`, `crates/stratum-controller/src/boot.rs:178`).
 
-**Invariant:** `serve`, `restore` and `purge` cannot run beside each other: each takes the same state lock and refuses when it is held (`crates/stratum-controller/src/statelock.rs:38`, `crates/stratum-controller/src/server.rs:835`).
+**Invariant:** `serve`, `restore` and `purge` cannot run beside each other: each takes the same state lock and refuses when it is held (`crates/stratum-controller/src/statelock.rs:38`, `crates/stratum-controller/src/server.rs:931`).
 
-**Debt:** the offline procedures are written as compose commands in the guide, with no check that the services that must be stopped are stopped other than the lock itself (`deploy/README.md:178`, `deploy/README.md:181`); `keymove` is the exception: it takes no state lock (`crates/stratum-signer/src/keymove.rs:116`), so that the node is stopped rests on the operator following the guide (`deploy/compose.yml:259`) and, afterwards, on the controller's refusal to start while a version 1 key remains (`crates/stratum-controller/src/boot.rs:176`).
+**Debt:** the offline procedures are written as compose commands in the guide, with no check that the services that must be stopped are stopped other than the lock itself (`deploy/README.md:266`, `deploy/README.md:269`); `keymove` is the exception: it takes no state lock (`crates/stratum-signer/src/keymove.rs:116`), so that the node is stopped rests on the operator following the guide (`deploy/compose.yml:325`) and, afterwards, on the controller's refusal to start while a version 1 key remains (`crates/stratum-controller/src/boot.rs:176`).
 
-**Open:** the upgrade path has no downgrade: the guide says a Step 3a `stratumd` refuses schema version 4 and leaves it unchanged (`deploy/README.md:314`); the only way back is the backup taken first.
+**Open:** the upgrade path has no downgrade: the guide says a Step 3a `stratumd` refuses schema version 4 and leaves it unchanged (`deploy/README.md:422`); the only way back is the backup taken first.
 
 ## DEP-01.11 Four runtime images from one Dockerfile
+
+> **Superseded** by DEP-02.1 at 7b9c652 (frozen at aff3114).
 
 ```mermaid
 flowchart TB
@@ -452,34 +462,34 @@ flowchart TB
     NE --> SV
 ```
 
-**What it shows.** A fourth runtime image, `signer`, holds `stratum-signer` alone and the empty mount points of its three volumes, and declares no `VOLUME` (`deploy/Dockerfile:179`, `deploy/Dockerfile:181`, `deploy/Dockerfile:182`, `deploy/Dockerfile:184`, `deploy/Dockerfile:175`). The `signer` and `signer-recipients` services build it; `node`, `restore`, `keymove` and `purge` stay on the node image, which still declares a `VOLUME` at the state path that each of them mounts the `state` volume over (`deploy/compose.yml:105`, `deploy/compose.yml:245`, `deploy/compose.yml:57`, `deploy/compose.yml:205`, `deploy/compose.yml:268`, `deploy/compose.yml:297`, `deploy/Dockerfile:208`). All four images run as UID 65532 on the same digest-pinned distroless base (`deploy/Dockerfile:151`, `deploy/Dockerfile:168`, `deploy/Dockerfile:186`, `deploy/Dockerfile:207`, `deploy/Dockerfile:146`).
+**What it shows.** A fourth runtime image, `signer`, holds `stratum-signer` alone and the empty mount points of its three volumes, and declares no `VOLUME` (`deploy/Dockerfile:205`, `deploy/Dockerfile:207`, `deploy/Dockerfile:208`, `deploy/Dockerfile:210`, `deploy/Dockerfile:201`). The `signer` and `signer-recipients` services build it; `node`, `restore`, `keymove` and `purge` stay on the node image, which still declares a `VOLUME` at the state path that each of them mounts the `state` volume over (`deploy/compose.yml:132`, `deploy/compose.yml:311`, `deploy/compose.yml:68`, `deploy/compose.yml:271`, `deploy/compose.yml:334`, `deploy/compose.yml:363`, `deploy/Dockerfile:287`). All four images run as UID 65532 on the same digest-pinned distroless base (`deploy/Dockerfile:177`, `deploy/Dockerfile:194`, `deploy/Dockerfile:212`, `deploy/Dockerfile:286`, `deploy/Dockerfile:172`).
 
-**Why it is this way.** On the node image Docker would add an anonymous writable volume at the state path to the signer, beyond its three mounts, and Compose cannot remove a `VOLUME` an image declares (`deploy/Dockerfile:176`, `deploy/compose.yml:97`). A named volume copies ownership and mode from the image path it is first mounted on, so each image carries its mount points empty, `0700` and owned by 65532 (`deploy/Dockerfile:106`). Recorded as review finding S26 in the Step 3b-1 review fixes, deploy part.
+**Why it is this way.** On the node image Docker would add an anonymous writable volume at the state path to the signer, beyond its three mounts, and Compose cannot remove a `VOLUME` an image declares (`deploy/Dockerfile:202`, `deploy/compose.yml:124`). A named volume copies ownership and mode from the image path it is first mounted on, so each image carries its mount points empty, `0700` and owned by 65532 (`deploy/Dockerfile:131`). Recorded as review finding S26 in the Step 3b-1 review fixes, deploy part.
 
-**Invariant:** no service gets an anonymous volume: E3b.33's Compose test reads each stage's `VOLUME` lines and refuses one the service built from it does not mount, and holds every service to its image target and tag (`crates/stratum-e2e/tests/e2e/compose.rs:804`, `crates/stratum-e2e/tests/e2e/compose.rs:706`, `crates/stratum-e2e/tests/e2e/compose.rs:712`).
+**Invariant:** no service gets an anonymous volume: E3b.33's Compose test reads each stage's `VOLUME` lines and refuses one the service built from it does not mount, and holds every service to its image target and tag (`crates/stratum-e2e/tests/e2e/compose.rs:874`, `crates/stratum-e2e/tests/e2e/compose.rs:776`, `crates/stratum-e2e/tests/e2e/compose.rs:782`).
 
-**Invariant:** the default backup directory lies inside the same volume as the state directory: `storage.backup_dir` defaults to `/var/lib/stratum/backups` (`crates/stratum-node-config/src/schema.rs:472`) while the node serves `/var/lib/stratum/state` from the one volume (`deploy/compose.yml:63`, `deploy/compose.yml:84`).
+**Invariant:** the default backup directory lies inside the same volume as the state directory: `storage.backup_dir` defaults to `/var/lib/stratum/backups` (`crates/stratum-node-config/src/schema.rs:472`) while the node serves `/var/lib/stratum/state` from the one volume (`deploy/compose.yml:74`, `deploy/compose.yml:99`).
 
-**Debt:** the compose file and the guide both tell the operator to copy backups off the volume (`deploy/compose.yml:83`, `deploy/README.md:207`), but nothing in the deployment does so, so a lost volume loses state and backups together.
+**Debt:** the compose file and the guide both tell the operator to copy backups off the volume (`deploy/compose.yml:98`, `deploy/README.md:295`), but nothing in the deployment does so, so a lost volume loses state and backups together.
 
-**Debt:** `keymove` runs `stratum-signer` from the node image, so it carries `stratumd` and the client it never runs (`deploy/compose.yml:268`, `deploy/compose.yml:273`, `deploy/Dockerfile:196`, `deploy/Dockerfile:198`).
+**Debt:** `keymove` runs `stratum-signer` from the node image, so it carries `stratumd` and the client it never runs (`deploy/compose.yml:334`, `deploy/compose.yml:339`, `deploy/Dockerfile:274`, `deploy/Dockerfile:276`).
 
-**Drift (comment vs code):** the Dockerfile says the default command runs the node without pods "as in Step 1" (`deploy/Dockerfile:214`), but boot asks the signer for the node key before anything else (`crates/stratum-controller/src/boot.rs:270`), so the default command cannot make a first start without a signer socket at the default path (`crates/stratum-controller/src/main.rs:74`); only a store that already names the node lets it start degraded without one (`crates/stratum-controller/src/boot.rs:193`).
+**Drift (comment vs code):** the Dockerfile says the default command runs the node without pods "as in Step 1" (`deploy/Dockerfile:293`), but boot asks the signer for the node key before anything else (`crates/stratum-controller/src/boot.rs:270`), so the default command cannot make a first start without a signer socket at the default path (`crates/stratum-controller/src/main.rs:74`); only a store that already names the node lets it start degraded without one (`crates/stratum-controller/src/boot.rs:193`).
 
 ## DEP-01.12 Why a non-loopback bind is still loopback-only, with both mappings under test
 
 ```mermaid
 flowchart TB
-    H["host loopback, port 7460<br/>published by compose<br/>deploy/compose.yml:78"]
+    H["host loopback, port 7460<br/>published by compose<br/>deploy/compose.yml:93"]
     subgraph NS["container network namespace"]
-        L["listener on all container interfaces<br/>--listen with --bind-private-network<br/>deploy/compose.yml:66"]
+        L["listener on all container interfaces<br/>--listen with --bind-private-network<br/>deploy/compose.yml:77"]
         CK{"override given and<br/>scope LoopbackOnly?<br/>crates/stratum-controller/src/boot.rs:158"}
         RF["refuse start, non-loopback listen<br/>crates/stratum-controller/src/boot.rs:159"]
         CF["configured listen.address<br/>always required loopback<br/>crates/stratum-controller/src/boot.rs:247"]
-        W["warn at start, caller asserted<br/>a private network<br/>crates/stratum-controller/src/server.rs:761"]
-        HP["Host and Origin rules unchanged<br/>crates/stratum-controller/src/server.rs:295"]
+        W["warn at start, caller asserted<br/>a private network<br/>crates/stratum-controller/src/server.rs:860"]
+        HP["Host and Origin rules unchanged<br/>crates/stratum-controller/src/server.rs:351"]
     end
-    G["gate takes the same flag for<br/>--listen and --proxy-listen<br/>crates/stratum-gate/src/main.rs:40"]
+    G["gate takes the same flag for<br/>--listen and --proxy-listen<br/>crates/stratum-gate/src/main.rs:43"]
     H --> L --> CK
     CK -- "yes" --> RF
     CK -- "no, PrivateNetwork" --> W --> HP
@@ -487,12 +497,12 @@ flowchart TB
     G -.-> L
 ```
 
-**What it shows.** Inside the container the daemon binds every interface, because a published port arrives on the container's own interface and never on its loopback. The flag that allows it is accepted only together with `--listen` (`crates/stratum-controller/src/main.rs:88`) and relaxes nothing but the bind check: request `Host` must still be a loopback name or literal. The gate takes the same flag for its member listener and its proxy listener (`crates/stratum-gate/src/main.rs:40`), and the compose file gives it the member address and the proxy listener's host name, each resolved address of which must pass the same rule (`deploy/compose.yml:135`, `deploy/compose.yml:141`, `crates/stratum-gate/src/lib.rs:787`).
+**What it shows.** Inside the container the daemon binds every interface, because a published port arrives on the container's own interface and never on its loopback. The flag that allows it is accepted only together with `--listen` (`crates/stratum-controller/src/main.rs:88`) and relaxes nothing but the bind check: request `Host` must still be a loopback name or literal. The gate takes the same flag for its member listener and its proxy listener (`crates/stratum-gate/src/main.rs:43`), and the compose file gives it the member listener's host name and the proxy listener's host name, each resolved address of which must pass the same rule (`deploy/compose.yml:168`, `deploy/compose.yml:171`, `crates/stratum-gate/src/lib.rs:855`).
 
-**Why it is this way.** Added by the contract change for `--bind-private-network` (`docs/expectations/step-1.md:114`): the flag is the operator's statement that the namespace is private and the port is published on the host's loopback address only. The compose file carries that statement as port mappings prefixed with the host's loopback address (`deploy/compose.yml:78`, `deploy/compose.yml:149`), and its header tells the operator not to change the prefix (`deploy/compose.yml:6`). The refusal is also made before the state lock is taken (`crates/stratum-controller/src/server.rs:829`).
+**Why it is this way.** Added by the contract change for `--bind-private-network` (`docs/expectations/step-1.md:114`): the flag is the operator's statement that the namespace is private and the port is published on the host's loopback address only. The compose file carries that statement as port mappings prefixed with the host's loopback address (`deploy/compose.yml:93`, `deploy/compose.yml:179`), and its header tells the operator not to change the prefix (`deploy/compose.yml:7`). The refusal is also made before the state lock is taken (`crates/stratum-controller/src/server.rs:925`).
 
 **Invariant:** a configured `listen.address` can never open a non-loopback socket, with or without the flag; only an explicit `--listen` override can (`crates/stratum-controller/src/boot.rs:246`, `crates/stratum-controller/src/boot.rs:247`).
 
-**Invariant:** the test suite fails if either published mapping is anything but one port on the host's loopback address: E3b.33's Compose test holds the node to `127.0.0.1` port 7460 and the gate to `127.0.0.1` port 7461, and every other service to none (`crates/stratum-e2e/tests/e2e/compose.rs:814`, `crates/stratum-e2e/tests/e2e/compose.rs:815`, `crates/stratum-e2e/tests/e2e/compose.rs:818`).
+**Invariant:** the test suite fails if either published mapping is anything but one port on the host's loopback address: E3b.33's Compose test holds the node to `127.0.0.1` port 7460 and the gate to `127.0.0.1` port 7461, and every other service to none (`crates/stratum-e2e/tests/e2e/compose.rs:884`, `crates/stratum-e2e/tests/e2e/compose.rs:885`, `crates/stratum-e2e/tests/e2e/compose.rs:888`).
 
-**Open:** the daemon still cannot see how its port was published, so a deployment whose mapping is edited outside the repository starts with nothing but the start-up warning (`crates/stratum-controller/src/server.rs:761`); the guide's manual check is the only guard there (`deploy/README.md:145`). Who owns that check before a later step brings TLS?
+**Open:** the daemon still cannot see how its port was published, so a deployment whose mapping is edited outside the repository starts with nothing but the start-up warning (`crates/stratum-controller/src/server.rs:860`); the guide's manual check is the only guard there (`deploy/README.md:233`). Who owns that check before a later step brings TLS?

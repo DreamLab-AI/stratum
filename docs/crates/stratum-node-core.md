@@ -4,7 +4,7 @@ The shared vocabulary of a Stratum node: who a principal is, what a signed reque
 
 The crate does no I/O at all. It never reads a clock, a random source, the environment, the filesystem or the network. The current time, the request the server received, the body bytes, the policy and the signing randomness are all passed in. That keeps every check deterministic and makes the crate usable anywhere, including in a browser.
 
-Diagrams and the register of known limits: [PUB-01](../diagrams/published/01-node-core.md). The member lifecycle these types serve is drawn in [FLOW-04](../diagrams/flows/04-member-lifecycle.md).
+Diagrams and the register of known limits: [PUB-01](../diagrams/published/01-node-core.md). The Step 3b-2 types are used end to end in [FLOW-07](../diagrams/flows/07-step3b2-system.md). The member lifecycle these types serve is drawn in [FLOW-04](../diagrams/flows/04-member-lifecycle.md).
 
 ## What it provides
 
@@ -62,3 +62,16 @@ The verifier is stricter than NIP-98:
 - **It does not enforce body fields.** Rules such as "every mutating body names this node and an operation ID" belong to the server.
 - **It does not record a key suite.** A principal is a secp256k1 key with no suite label; any future migration to another signature scheme is not prepared for in this type.
 - **Zeroising is best effort.** Temporary copies made while parsing a key are not all reachable, and memory dumps and swap are outside what it can promise.
+
+## Step 3b-2 additions
+
+Step 3b-2 is built on main and not yet proven end to end or on the host.
+
+- **`manifest`.** `Manifest` and `ValidManifest` (validated against the node's `JobCeilings`, naming the member and the `ManifestRule` of a refusal), `JobLimits`, `MilliCpus` (a `cpus` decimal with at most three places), `ContainerGrant`, `ContainerPath`. Rules include: `max_body_bytes` required and at least 1; `memory_bytes` at least 6 MiB and a multiple of 4096; `tmp_bytes` below `memory_bytes`; every limit above zero and within its ceiling; one to eight distinct containers, each a container path under the pod and never an ACL (tested with a stand-in owner).
+- **`grant`.** `OfferedGrant`: one Turtle authorisation per container (`acl:agent` the application key, `acl:default` the container, its modes), each hashed, joined by one blank line into the combined grant whose SHA-256 consent presents; `render_offered` builds it in manifest order.
+- **`schedule`.** `Schedule`: an interval of 0 (manual) or 300 to 604,800 s, anchored at the activation time rounded down to the interval; `ended_periods` gives the period to run and the earlier ones to skip.
+- **`installations`.** The wire bodies of the catalogue, installation, consent, run, withdraw, cleanup and resume routes, and the application routes.
+- **`directory`.** `DirectoryAppKey` carries the key and its owner as hex.
+- **`ErrorCode`** grows to 21 codes: `lease_revoked`, `outside_grant`, `key_disabled`, `no_window`, `outside_pod` (403), `lease_starting`, `lease_expired`, `busy`, `pod_auth_refused` (503), `payload_rule` (400), `application_unavailable`, `image_has_volumes`, `image_absent`, `workspace_unavailable`, `container_identity_conflict`, `create_expired` (409). Signer-internal codes and outcomes that are never an HTTP answer are not in the type.
+
+Known limits: the schedule bounds and the container limit are defined here and again in the store; `lease_expired`'s documentation also claims a passed lease deadline, which the proxy answers with `lease_revoked`; `workspace_present` and `workspace_in_use` from the contract's list are Step 3b-3 and not in the type.

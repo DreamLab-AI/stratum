@@ -28,6 +28,8 @@ use crate::runner_client::{RunnerError, RunnerHandle};
 use crate::signer_client::{SignerBridge, SignerBridgeError};
 use crate::sockets::{self, GATE_SOCKET_NAME, PROXY_SOCKET_NAME, TENANT_SOCKET_NAME};
 use crate::statelock::StateLock;
+use crate::work::parts::EnforceState;
+use crate::work::runner::WorkState;
 use crate::work::{OwnerLocks, WorkHandles};
 
 /// Most connections served at once on each controller socket: 64.
@@ -479,6 +481,13 @@ pub(crate) struct AppInner {
     pub(crate) proxy_view: ProxyView,
     /// The three work workers' wake-ups.
     pub(crate) work: WorkHandles,
+    /// The work engine's in-memory facts for this start: leases launching
+    /// in this process and earlier leases shown settled
+    /// (`work::runner::state`).
+    pub(crate) work_state: Arc<WorkState>,
+    /// The enforcement worker's in-memory facts for this start: proofs of
+    /// `stopped` and revision floors (`work::parts::state`).
+    pub(crate) enforce_state: Arc<EnforceState>,
     /// Becomes `true` once shutdown starts; background tasks, long polls
     /// and drain waits watch it.
     pub(crate) shutdown: watch::Sender<bool>,
@@ -891,6 +900,8 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         owners: OwnerLocks::new(stratum_work_wire::lease::MonoNanos::now()),
         proxy_view,
         work: WorkHandles::default(),
+        work_state: Arc::default(),
+        enforce_state: Arc::default(),
         shutdown,
         state_lock: Mutex::new(Some(state_lock)),
     }));
@@ -964,8 +975,29 @@ fn spawn_background(
         crate::keysync::run(key_sync).await;
         Ok(())
     }));
+    background.push(spawn_finish_unkeyed(app));
     background.extend(spawn_work_workers(app));
     background
+}
+
+/// Finishes, once at start, every installation the previous process left
+/// without a key (contract "Installation": a restart finishes a row that
+/// has no key). Boot reconciled the keys with the signer before the server
+/// state existed, so a key the crashed process made but never recorded is
+/// already destroyed. Runs on a blocking thread, taking each owner's lock
+/// and then the writer lock as the routes do; a row the signer still
+/// cannot finish is left for its member's next create resend, list or
+/// show. Nothing happens on a node without pods or without a canonical
+/// origin. The handle joins the other background tasks, so the state lock
+/// is held until it ends.
+fn spawn_finish_unkeyed(app: &App) -> JoinHandle<std::io::Result<()>> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(origin) = app.canonical_origin() {
+            crate::api::finish_unkeyed(&app, None, &origin, app.clock.now());
+        }
+        Ok(())
+    })
 }
 
 /// Starts the three work workers (Step 3b-2). Each returns at once on a

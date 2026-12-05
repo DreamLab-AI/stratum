@@ -719,6 +719,8 @@ fn the_new_error_codes_map_to_their_exit_codes_with_a_hint() {
         ("pod_data_present", 409, exit::POD_DATA_PRESENT),
         ("gate_unavailable", 503, exit::GATE_UNAVAILABLE),
         ("pod_unavailable", 503, exit::POD_UNAVAILABLE),
+        ("runner_unavailable", 503, exit::RUNNER_UNAVAILABLE),
+        ("signer_unavailable", 503, exit::SIGNER_UNAVAILABLE),
     ] {
         node.force(
             "/api/v1/invitations",
@@ -811,7 +813,7 @@ fn no_step_3a_error_code_is_unknown_to_the_client() {
         ErrorCode::ALL.len(),
         "the two lists together cover every code"
     );
-    assert_eq!(person_facing, 9, "suspended, archive_required, pod_data_present, app_forbidden, rate_limited, application_unavailable, image_has_volumes, image_absent, workspace_unavailable");
+    assert_eq!(person_facing, 11, "suspended, archive_required, pod_data_present, app_forbidden, rate_limited, application_unavailable, image_has_volumes, image_absent, workspace_unavailable, runner_unavailable, signer_unavailable");
 }
 
 /// Runs with `--json`.

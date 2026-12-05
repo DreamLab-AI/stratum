@@ -46,6 +46,8 @@
 //! | 42 | `app install`: a container's ACL did not read back as written, or consent was refused (by the node, or because the installation stopped being `pending_consent`); consent was not sent or not recorded, and what was written was removed |
 //! | 43 | `app withdraw` or `app cleanup`: the grant's ACL cleanup is still pending for at least one container |
 //! | 44 | An ACL the client would have to rewrite holds a statement it does not evaluate; nothing was written to that ACL |
+//! | 45 | Server error `runner_unavailable` (the node's runner could not be reached or refused; an application's approval stored nothing) |
+//! | 46 | Server error `signer_unavailable` (the node committed an installation's create or consent, but the signer has not yet made or enabled its key; a rerun of the install, or `app list`, finishes a create, and the node itself finishes a consent) |
 //! | 64 | Invalid command line |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
@@ -95,7 +97,10 @@ pub const CONFLICT: u8 = 14;
 pub const PAYLOAD_TOO_LARGE: u8 = 15;
 /// Server error `unsupported_media_type` (HTTP 415).
 pub const UNSUPPORTED_MEDIA_TYPE: u8 = 16;
-/// Server error `invalid` (HTTP 422), or a preview with validation errors.
+/// Server error `invalid`, or a preview with validation errors. The node
+/// sends it with HTTP 422 on the configuration routes and with HTTP 400 for
+/// an application's manifest (with `error.field` naming the member); the
+/// exit code follows the code, not the status.
 pub const INVALID: u8 = 17;
 /// Server error `too_many_challenges` (HTTP 429).
 pub const TOO_MANY_CHALLENGES: u8 = 18;
@@ -188,6 +193,19 @@ pub const CLEANUP_PENDING: u8 = 43;
 /// `foaf:Agent`, an unknown predicate or type, an ACL that is not Turtle);
 /// nothing was written to that ACL.
 pub const ACL_NOT_EVALUATED: u8 = 44;
+/// Server error `runner_unavailable` (HTTP 503): an application's approval
+/// needs the node's runner to read the image, and the runner is not
+/// configured, did not answer, or refused. Nothing was stored; approve
+/// again once the runner answers.
+pub const RUNNER_UNAVAILABLE: u8 = 45;
+/// Server error `signer_unavailable` (HTTP 503): the node committed an
+/// installation's create or consent, but the signer did not finish its step
+/// (making the application key, or confirming it enabled). The commit
+/// stays. After a create, `app install` again with the same
+/// `--operation-id`, or `app list`, finishes it (and so does the node's
+/// next start); after a consent the node's key sync keeps trying, and
+/// `app show` reports when the installation is `active`.
+pub const SIGNER_UNAVAILABLE: u8 = 46;
 /// The command line could not be parsed.
 pub const USAGE: u8 = 64;
 
@@ -241,6 +259,8 @@ pub const JOB_ONLY_CODES: [&str; 12] = [
 /// assert_eq!(exit::for_server_code("suspended"), exit::SUSPENDED);
 /// assert_eq!(exit::for_server_code("pod_unavailable"), exit::POD_UNAVAILABLE);
 /// assert_eq!(exit::for_server_code("image_has_volumes"), exit::IMAGE_REFUSED);
+/// assert_eq!(exit::for_server_code("runner_unavailable"), exit::RUNNER_UNAVAILABLE);
+/// assert_eq!(exit::for_server_code("signer_unavailable"), exit::SIGNER_UNAVAILABLE);
 /// assert_eq!(exit::for_server_code("something_new"), exit::UNKNOWN_SERVER_ERROR);
 /// // `lease_expired` is the pod proxy's answer to a job; no person meets it.
 /// assert_eq!(exit::for_server_code("lease_expired"), exit::UNKNOWN_SERVER_ERROR);
@@ -277,6 +297,8 @@ pub fn for_server_code(code: &str) -> u8 {
         "workspace_unavailable" => WORKSPACE_UNAVAILABLE,
         "application_unavailable" => APPLICATION_UNAVAILABLE,
         "image_absent" | "image_has_volumes" => IMAGE_REFUSED,
+        "runner_unavailable" => RUNNER_UNAVAILABLE,
+        "signer_unavailable" => SIGNER_UNAVAILABLE,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

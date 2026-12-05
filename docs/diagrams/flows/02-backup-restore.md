@@ -28,13 +28,13 @@ sources:
   - docs/expectations/step-3a.md
   - docs/expectations/step-3b.md
   - docs/design/ADR.md
-verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
+verified_commit: 7b9c652
 ---
 ## For developers
 
 A backup is one directory holding a `VACUUM INTO` snapshot of the store and the head configuration text, both encrypted to the backup recipients since format 3, the keystore export encrypted to the signer's post-quantum `age` recipients, a manifest signed by the node key and, on a node with pods, the pod archive (`crates/stratum-controller/src/backup.rs:72`, `crates/stratum-controller/src/backup.rs:88`). The controller holds no private key. It asks the signer process, over the signer's administration socket, for the encrypted keystore export and for the manifest signature (`crates/stratum-controller/src/signer_client.rs:385`, `crates/stratum-controller/src/signer_client.rs:365`), and it compares the keys the export names with the application keys the snapshot records before anything is published (`crates/stratum-controller/src/backup.rs:440`). Because the configuration and the administrator binding live in the store, the snapshot is the whole state boundary (`docs/expectations/step-1.md:36`). Restore is offline, run by `stratumd` against an empty state directory and an empty keys directory, and `verify-restore` is a separate proof, made against a running signer, that the restored keystore holds the node key and every application key and that the restored audit chain extends the backup's checkpoint.
 
-This topic follows one backup from the signed request to the renamed directory (`crates/stratum-controller/src/api/admin.rs:186`), the client's checks on what comes back (`crates/stratum-node-cli/src/session.rs:429`), then restore (`crates/stratum-controller/src/restore.rs:630`), verify-restore (`crates/stratum-controller/src/restore.rs:1256`), the `restored` readiness flag, and the start-up clean-up of interrupted backups. The contract rows are E1.15 and E1.16 (`docs/expectations/step-1.md:57`, `docs/expectations/step-1.md:58`) and the 3b-1 custody and restore rules (`docs/expectations/step-3b.md:586`, `docs/expectations/step-3b.md:469`); ADR D08 owns the operational decision and D14 the post-quantum recipient rule (`docs/design/ADR.md:14`, `docs/design/ADR.md:46`).
+This topic follows one backup from the signed request to the renamed directory (`crates/stratum-controller/src/api/admin.rs:186`), the client's checks on what comes back (`crates/stratum-node-cli/src/session.rs:429`), then restore (`crates/stratum-controller/src/restore.rs:709`), verify-restore (`crates/stratum-controller/src/restore.rs:1343`), the `restored` readiness flag, and the start-up clean-up of interrupted backups. The contract rows are E1.15 and E1.16 (`docs/expectations/step-1.md:57`, `docs/expectations/step-1.md:58`) and the 3b-1 custody and restore rules (`docs/expectations/step-3b.md:587`, `docs/expectations/step-3b.md:470`); ADR D08 owns the operational decision and D14 the post-quantum recipient rule (`docs/design/ADR.md:14`, `docs/design/ADR.md:46`).
 
 Not covered: the store's snapshot publication internals beyond the boundary used here (NODE-01), the signer's key records and custody rules (FLOW-05), the quiesced path, pod archive and pod restore (FLOW-03), the member states a restore reinstates (FLOW-04), the whole Step 3 process layout (FLOW-06) and the container run book for restore (DEP-01).
 
@@ -90,7 +90,7 @@ flowchart TB
 
 **What it shows.** Authentication and the replay lookup come first; a missing configured recipient is recorded as the operation's stored result, so a retry returns the same refusal and grows nothing. A node without pods then makes sure the controller's key reconciliation with the signer has completed, builds the directory, and only afterwards asks the store to admit the operation ID. The signer's own refusal for want of an export recipient is recorded the same way as the configured-recipient refusal.
 
-**Why it is this way.** E1.15 requires the refusal to be recorded once (`docs/expectations/step-1.md:57`), made a recorded operation rather than a bare audit append by a contract change (`docs/expectations/step-1.md:101`). The 3b-1 contract adds that a backup does not start before the key reconcile has run and aborts with `keys_inconsistent` when the signer's keys and the store disagree (`docs/expectations/step-3b.md:586`); the status is 409 (`crates/stratum-controller/src/api/error.rs:150`). The recipient list is read from the running configuration, and the field is `live` class so an applied recipient takes effect at once (`crates/stratum-node-config/src/schema.rs:488`).
+**Why it is this way.** E1.15 requires the refusal to be recorded once (`docs/expectations/step-1.md:57`), made a recorded operation rather than a bare audit append by a contract change (`docs/expectations/step-1.md:101`). The 3b-1 contract adds that a backup does not start before the key reconcile has run and aborts with `keys_inconsistent` when the signer's keys and the store disagree (`docs/expectations/step-3b.md:587`); the status is 409 (`crates/stratum-controller/src/api/error.rs:150`). The recipient list is read from the running configuration, and the field is `live` class so an applied recipient takes effect at once (`crates/stratum-node-config/src/schema.rs:488`).
 
 **Debt:** the backup directory is built and published before `record_operation` decides replay or conflict (`crates/stratum-controller/src/api/admin.rs:243`, `crates/stratum-controller/src/api/admin.rs:402`); a retry under a fresh signature wastes a full build, and a crash between publishing and recording leaves one complete, valid but unrecorded backup directory. The handler's own documentation names this as accepted (`crates/stratum-controller/src/api/admin.rs:165`); it is the store-wide limit that external effects are not atomic with the replay record.
 
@@ -130,7 +130,7 @@ sequenceDiagram
 
 **What it shows.** Every file is written inside a staging directory guarded for removal on any error, and one rename publishes the finished backup. The manifest's facts (node, head revision, audit checkpoint) are read back from the snapshot, not from the live store. The two signer calls are the only places a key is touched: an export that arrives already encrypted, and a signature over a manifest the controller built. A node with pods adds the pod archive between the key file and the hashing (FLOW-03.6).
 
-**Why it is this way.** The contract wants the audit tail hash "taken from the snapshot itself" and no partial directory after an interrupted run (`docs/expectations/step-1.md:57`). The keystore reaches a backup only as the signer's export, so a key file left by a crash is never copied (`docs/expectations/step-1.md:99`, `docs/expectations/step-3b.md:586`). The export takes no recipients from the caller: the signer reads its own list from its keys directory (`docs/expectations/step-3b.md:329`).
+**Why it is this way.** The contract wants the audit tail hash "taken from the snapshot itself" and no partial directory after an interrupted run (`docs/expectations/step-1.md:57`). The keystore reaches a backup only as the signer's export, so a key file left by a crash is never copied (`docs/expectations/step-1.md:99`, `docs/expectations/step-3b.md:587`). The export takes no recipients from the caller: the signer reads its own list from its keys directory (`docs/expectations/step-3b.md:329`).
 
 **Invariant:** the manifest checkpoint is the snapshot's own verified audit tail (`crates/stratum-controller/src/backup.rs:267`, `crates/stratum-controller/src/backup.rs:483`), so the signed manifest commits to exactly the history inside the snapshot.
 
@@ -140,7 +140,7 @@ sequenceDiagram
 
 **Invariant:** two lists of recipients exist and both must be set: the configuration's `backup.age_recipients` protects the pod archive (`crates/stratum-controller/src/backup.rs:459`), and the signer's own `recipients` file protects the keystore export (`crates/stratum-signer/src/custody.rs:931`); a node with only one of them refuses to back up (`crates/stratum-controller/src/api/admin.rs:199`, `crates/stratum-signer/src/custody.rs:935`).
 
-**Drift (contract vs code):** the contract says the store and the configuration go to the backup recipients (`docs/expectations/step-3b.md:474`); the code wrote the database snapshot and the configuration text as plain files and encrypted only the pod archive to those recipients (`create` in `crates/stratum-controller/src/backup.rs` at ba06669).
+**Drift (contract vs code):** the contract says the store and the configuration go to the backup recipients (`docs/expectations/step-3b.md:475`); the code wrote the database snapshot and the configuration text as plain files and encrypted only the pod archive to those recipients (`create` in `crates/stratum-controller/src/backup.rs` at ba06669).
 
 **Drift (schema text vs code):** the field description says the keystore is encrypted to `backup.age_recipients` in each backup (`crates/stratum-node-config/src/schema.rs:483`); the keystore is encrypted to the signer's own list, and a node without pods does not use the configured list for any encryption at all (`crates/stratum-signer/src/custody.rs:931`, `crates/stratum-controller/src/backup.rs:380`), though an empty list still refuses the backup (`crates/stratum-controller/src/api/admin.rs:199`).
 
@@ -191,20 +191,20 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    S["stratumd restore<br/>crates/stratum-controller/src/restore.rs:630"]
-    LK{"state directory lock free?<br/>crates/stratum-controller/src/restore.rs:648"}
-    D{"destination absent or empty,<br/>parent exists?<br/>crates/stratum-controller/src/restore.rs:367"}
-    I{"both identity files 0600, regular,<br/>a PQ age identity?<br/>crates/stratum-controller/src/restore.rs:345"}
-    L{"backup is a directory of exactly the four regular<br/>files of one format, 3 or older, and at most the pod archive?<br/>crates/stratum-controller/src/restore.rs:417"}
-    CP{"each copied into staging without<br/>following links, size-bounded?<br/>crates/stratum-controller/src/restore.rs:810"}
-    MS{"manifest signed by the expected DID,<br/>purpose tag, format, node?<br/>crates/stratum-controller/src/restore.rs:546"}
-    MF{"manifest lists the data files once,<br/>sizes and hashes match the copies?<br/>crates/stratum-controller/src/restore.rs:843"}
-    KD{"keystore export decrypts with the signer identity<br/>and the node key is the expected DID?<br/>crates/stratum-controller/src/restore.rs:675"}
-    US{"format 3: store and configuration decrypt<br/>with the backup identity, size-bounded?<br/>crates/stratum-controller/src/restore.rs:685"}
-    SC{"snapshot node, audit tail equals checkpoint,<br/>head equals revision, toml equals head text?<br/>crates/stratum-controller/src/restore.rs:1039"}
-    KS{"keys in the keystore equal the<br/>snapshot's undestroyed keys?<br/>crates/stratum-controller/src/restore.rs:703"}
+    S["stratumd restore<br/>crates/stratum-controller/src/restore.rs:709"]
+    LK{"state directory lock free?<br/>crates/stratum-controller/src/restore.rs:727"}
+    D{"destination absent or empty,<br/>parent exists?<br/>crates/stratum-controller/src/restore.rs:446"}
+    I{"both identity files 0600, regular,<br/>a PQ age identity?<br/>crates/stratum-controller/src/restore.rs:424"}
+    L{"backup is a directory of exactly the four regular<br/>files of one format, 3 or older, and at most the pod archive?<br/>crates/stratum-controller/src/restore.rs:496"}
+    CP{"each copied into staging without<br/>following links, size-bounded?<br/>crates/stratum-controller/src/restore.rs:889"}
+    MS{"manifest signed by the expected DID,<br/>purpose tag, format, node?<br/>crates/stratum-controller/src/restore.rs:625"}
+    MF{"manifest lists the data files once,<br/>sizes and hashes match the copies?<br/>crates/stratum-controller/src/restore.rs:922"}
+    KD{"keystore export decrypts with the signer identity<br/>and the node key is the expected DID?<br/>crates/stratum-controller/src/restore.rs:754"}
+    US{"format 3: store and configuration decrypt<br/>with the backup identity, size-bounded?<br/>crates/stratum-controller/src/restore.rs:764"}
+    SC{"snapshot node, audit tail equals checkpoint,<br/>head equals revision, toml equals head text?<br/>crates/stratum-controller/src/restore.rs:1118"}
+    KS{"keys in the keystore equal the<br/>snapshot's undestroyed keys?<br/>crates/stratum-controller/src/restore.rs:782"}
     OK["install, see FLOW-02.5 and FLOW-03.7"]
-    R["refused, exit 1, destination untouched,<br/>staging removed<br/>crates/stratum-controller/src/main.rs:456"]
+    R["refused, exit 1, destination untouched,<br/>staging removed<br/>crates/stratum-controller/src/main.rs:504"]
     S --> LK
     LK -- "no" --> R
     LK -- "yes" --> D
@@ -230,9 +230,9 @@ flowchart TB
     KS -- "yes" --> OK
 ```
 
-**What it shows.** Every check runs on copies inside a private staging directory next to the destination, so the source can change during the copy without bypassing the hash check. The expected node DID comes from the operator's command line and is compared with the manifest signer, the manifest content, the decrypted node key and the snapshot. Restore takes two identity files and both are required, even when they are the same file: the backup identity decrypts the store, the configuration and the pod archive, and the signer identity decrypts the keystore export (`crates/stratum-controller/src/main.rs:127`, `crates/stratum-controller/src/main.rs:132`, `crates/stratum-controller/src/restore.rs:654`, `crates/stratum-controller/src/restore.rs:655`). Formats 1 and 2, with a plain store and configuration, are still read (`crates/stratum-controller/src/restore.rs:832`). The pod destination checks, the pod archive and the member count rule are FLOW-03.7.
+**What it shows.** Every check runs on copies inside a private staging directory next to the destination, so the source can change during the copy without bypassing the hash check. The expected node DID comes from the operator's command line and is compared with the manifest signer, the manifest content, the decrypted node key and the snapshot. Restore takes two identity files and both are required, even when they are the same file: the backup identity decrypts the store, the configuration and the pod archive, and the signer identity decrypts the keystore export (`crates/stratum-controller/src/main.rs:138`, `crates/stratum-controller/src/main.rs:143`, `crates/stratum-controller/src/restore.rs:733`, `crates/stratum-controller/src/restore.rs:734`). Formats 1 and 2, with a plain store and configuration, are still read (`crates/stratum-controller/src/restore.rs:911`). The pod destination checks, the pod archive and the member count rule are FLOW-03.7.
 
-**Why it is this way.** E1.16 lists the rejections and requires the destination untouched on failure (`docs/expectations/step-1.md:58`); the contract fixes that a DID read only from the backup proves nothing (`docs/expectations/step-1.md:36`). A restored snapshot's tail must equal the manifest checkpoint because the backup is exactly that state (`docs/expectations/step-1.md:118`). The 3b-1 contract takes the store and the keystore together: the keys the export names must be the keys the snapshot records, and restore takes an identity for each set of recipients (`docs/expectations/step-3b.md:473`, `docs/expectations/step-3b.md:474`). The state lock is the one `serve` and `purge` take, so none runs beside another (`docs/expectations/step-3a.md:172`).
+**Why it is this way.** E1.16 lists the rejections and requires the destination untouched on failure (`docs/expectations/step-1.md:58`); the contract fixes that a DID read only from the backup proves nothing (`docs/expectations/step-1.md:36`). A restored snapshot's tail must equal the manifest checkpoint because the backup is exactly that state (`docs/expectations/step-1.md:118`). The 3b-1 contract takes the store and the keystore together: the keys the export names must be the keys the snapshot records, and restore takes an identity for each set of recipients (`docs/expectations/step-3b.md:474`, `docs/expectations/step-3b.md:475`). The state lock is the one `serve` and `purge` take, so none runs beside another (`docs/expectations/step-3a.md:172`).
 
 **Invariant:** a symbolic link or a FIFO swapped into the backup cannot redirect or stall the copy: the source is opened with `O_NOFOLLOW` and `O_NONBLOCK` and checked on the descriptor (`crates/stratum-controller/src/fsutil.rs:164`, `crates/stratum-controller/src/fsutil.rs:175`).
 
@@ -243,35 +243,35 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     autonumber
-    participant RS as restore with pods<br/>crates/stratum-controller/src/restore.rs:630
+    participant RS as restore with pods<br/>crates/stratum-controller/src/restore.rs:709
     participant KY as StagedKeystore install_into<br/>crates/stratum-signer/src/export.rs:152
-    participant SS as finish_staged_store<br/>crates/stratum-controller/src/restore.rs:1087
-    participant IN as install<br/>crates/stratum-controller/src/restore.rs:1021
-    participant MN as stratumd main<br/>crates/stratum-controller/src/main.rs:423
-    RS->>RS: move the snapshot into staging state as stratum.db (crates/stratum-controller/src/restore.rs:732)
-    RS->>SS: open the staged store (crates/stratum-controller/src/restore.rs:737)
+    participant SS as finish_staged_store<br/>crates/stratum-controller/src/restore.rs:1166
+    participant IN as install<br/>crates/stratum-controller/src/restore.rs:1100
+    participant MN as stratumd main<br/>crates/stratum-controller/src/main.rs:471
+    RS->>RS: move the snapshot into staging state as stratum.db (crates/stratum-controller/src/restore.rs:811)
+    RS->>SS: open the staged store (crates/stratum-controller/src/restore.rs:816)
     SS->>SS: delete every challenge, audit the count (crates/stratum-store/src/store.rs:600)
-    SS->>SS: disable every undestroyed application key with reason restore, revision plus one, each record naming the manifest event as its operation (crates/stratum-controller/src/restore.rs:1102)
-    SS->>SS: append node.restored with manifest event and checkpoint (crates/stratum-controller/src/restore.rs:1111)
-    RS->>RS: project stratum.toml, sync state, staging and parent (crates/stratum-controller/src/restore.rs:738)
-    RS->>KY: install into the empty keys directory, keys disabled, node key, then marker (crates/stratum-controller/src/restore.rs:750)
-    RS->>IN: rename staged state onto the destination, the commit point (crates/stratum-controller/src/restore.rs:763)
-    IN->>IN: sync the parent directory (crates/stratum-controller/src/restore.rs:1029)
-    IN-->>RS: Durable, or Unconfirmed if that sync failed (crates/stratum-controller/src/restore.rs:1031)
-    RS-->>MN: report, or InstalledUnconfirmed (crates/stratum-controller/src/restore.rs:774)
-    RS->>RS: on any other error remove the installed key files again (crates/stratum-controller/src/restore.rs:778)
-    MN->>MN: exit 0, or exit 3 installed durability not confirmed (crates/stratum-controller/src/main.rs:454)
+    SS->>SS: disable every undestroyed application key with reason restore, revision plus one, each record naming the manifest event as its operation (crates/stratum-controller/src/restore.rs:1181)
+    SS->>SS: append node.restored with manifest event and checkpoint (crates/stratum-controller/src/restore.rs:1195)
+    RS->>RS: project stratum.toml, sync state, staging and parent (crates/stratum-controller/src/restore.rs:817)
+    RS->>KY: install into the empty keys directory, keys disabled, node key, then marker (crates/stratum-controller/src/restore.rs:829)
+    RS->>IN: rename staged state onto the destination, the commit point (crates/stratum-controller/src/restore.rs:842)
+    IN->>IN: sync the parent directory (crates/stratum-controller/src/restore.rs:1108)
+    IN-->>RS: Durable, or Unconfirmed if that sync failed (crates/stratum-controller/src/restore.rs:1110)
+    RS-->>MN: report, or InstalledUnconfirmed (crates/stratum-controller/src/restore.rs:853)
+    RS->>RS: on any other error remove the installed key files again (crates/stratum-controller/src/restore.rs:857)
+    MN->>MN: exit 0, or exit 3 installed durability not confirmed (crates/stratum-controller/src/main.rs:502)
 ```
 
 **What it shows.** The staged state is completed (challenges expired, application keys disabled in the store, restore record appended, projection written) before the keystore is written and before a single rename installs the state. The keystore install writes the application keys first, then the node key, then the version marker, so an interrupted install leaves no marker and the signer refuses to serve it (`crates/stratum-signer/src/export.rs:159`, `crates/stratum-signer/src/export.rs:176`). Only a failure of the sync after the rename produces the one exception to "destination untouched": exit status 3. If the commit fails before the rename, the key files just written are removed again.
 
-**Why it is this way.** E1.16 requires challenges expired and the replay table kept (`docs/expectations/step-1.md:58`); expiring outstanding challenges closes any bootstrap state carried in the snapshot, and keeping the replay table means a request recorded before the backup still returns its stored response and executes nothing (`crates/stratum-store/src/store.rs:587`). Every restored application key carries the reason `restore` and stays disabled until its owner resumes it (`docs/expectations/step-3b.md:472`). The store method that does it now takes the restore's own identifier, the hex ID of the manifest event that `node.restored` also names, and writes it into every `key.disabled` record; the form without an operation is gone (`crates/stratum-controller/src/restore.rs:1100`, `crates/stratum-store/src/app_key.rs:832`, `crates/stratum-store/src/app_key.rs:868`); the store and the keystore apply the same revision step so they stay equal (`crates/stratum-signer/src/export.rs:161`). The round-3 review (A21) found the post-rename sync failure was reported as a refusal although the destination had changed; it is now its own outcome (`crates/stratum-controller/src/restore.rs:224`).
+**Why it is this way.** E1.16 requires challenges expired and the replay table kept (`docs/expectations/step-1.md:58`); expiring outstanding challenges closes any bootstrap state carried in the snapshot, and keeping the replay table means a request recorded before the backup still returns its stored response and executes nothing (`crates/stratum-store/src/store.rs:587`). Every restored application key carries the reason `restore` and stays disabled until its owner resumes it (`docs/expectations/step-3b.md:473`). The store method that does it now takes the restore's own identifier, the hex ID of the manifest event that `node.restored` also names, and writes it into every `key.disabled` record; the form without an operation is gone (`crates/stratum-controller/src/restore.rs:1179`, `crates/stratum-store/src/app_key.rs:1023`, `crates/stratum-store/src/app_key.rs:1059`); the store and the keystore apply the same revision step so they stay equal (`crates/stratum-signer/src/export.rs:161`). The round-3 review (A21) found the post-rename sync failure was reported as a refusal although the destination had changed; it is now its own outcome (`crates/stratum-controller/src/restore.rs:224`).
 
 **Invariant:** the replay table survives restore: only the challenge table is cleared (`crates/stratum-store/src/store.rs:600`).
 
 **Invariant:** the restored keystore can never be merged into an existing one: installation refuses any keys directory that holds a key, a marker or another entry besides a recipients file, and writes nothing then (`crates/stratum-signer/src/export.rs:154`, `crates/stratum-signer/src/export.rs:155`).
 
-**Invariant:** no restored application key is enabled on arrival: the keystore writes each one `Disabled` (`crates/stratum-signer/src/export.rs:160`) and the store clears `enabled` for each (`crates/stratum-store/src/app_key.rs:862`).
+**Invariant:** no restored application key is enabled on arrival: the keystore writes each one `Disabled` (`crates/stratum-signer/src/export.rs:160`) and the store clears `enabled` for each (`crates/stratum-store/src/app_key.rs:1053`).
 
 ## FLOW-02.6 verify-restore
 
@@ -279,28 +279,28 @@ sequenceDiagram
 sequenceDiagram
     autonumber
     participant OP as operator
-    participant VR as verify restore with pods<br/>crates/stratum-controller/src/restore.rs:1256
+    participant VR as verify restore with pods<br/>crates/stratum-controller/src/restore.rs:1343
     participant SG as custody answer_challenge<br/>crates/stratum-signer/src/custody.rs:894
     participant ST as Store<br/>crates/stratum-store/src/store.rs:1069
-    OP->>VR: state dir, signer socket, expected node DID, backup, pod data dir (crates/stratum-controller/src/main.rs:327)
-    VR->>SG: list keys, the node must be the expected DID, no damaged record (crates/stratum-controller/src/restore.rs:1264)
-    VR->>VR: read and verify the backup manifest, take its checkpoint (crates/stratum-controller/src/restore.rs:1285)
-    VR->>ST: store must record the expected node (crates/stratum-controller/src/restore.rs:1293)
-    VR->>ST: audit chain must extend the checkpoint (crates/stratum-controller/src/restore.rs:1297)
-    VR->>VR: store's undestroyed keys must equal the signer's list (crates/stratum-controller/src/restore.rs:1303)
-    VR->>SG: challenge the node key, then every application key, with a fresh 32-byte value (crates/stratum-controller/src/restore.rs:1307)
+    OP->>VR: state dir, signer socket, expected node DID, backup, pod data dir (crates/stratum-controller/src/main.rs:338)
+    VR->>SG: list keys, the node must be the expected DID, no damaged record (crates/stratum-controller/src/restore.rs:1351)
+    VR->>VR: read and verify the backup manifest, take its checkpoint (crates/stratum-controller/src/restore.rs:1372)
+    VR->>ST: store must record the expected node (crates/stratum-controller/src/restore.rs:1380)
+    VR->>ST: audit chain must extend the checkpoint (crates/stratum-controller/src/restore.rs:1384)
+    VR->>VR: store's undestroyed keys must equal the signer's list (crates/stratum-controller/src/restore.rs:1390)
+    VR->>SG: challenge the node key, then every application key, with a fresh 32-byte value (crates/stratum-controller/src/restore.rs:1394)
     SG-->>VR: kind 30078 event with the restore-proof d tag (crates/stratum-signer/src/custody.rs:994)
-    VR->>VR: reparse and verify each proof for its own DID (crates/stratum-controller/src/restore.rs:1217)
-    VR-->>OP: verified, members, installations with state and reasons (crates/stratum-controller/src/main.rs:335)
+    VR->>VR: reparse and verify each proof for its own DID (crates/stratum-controller/src/restore.rs:1304)
+    VR-->>OP: verified, members, installations with state and reasons (crates/stratum-controller/src/main.rs:346)
 ```
 
-**What it shows.** The running signer answers a random challenge with the node key and with each application key, under a purpose tag no manifest can carry, and the restored chain is checked to extend, not equal, the manifest checkpoint. The report lists every member with state and generation and every restored installation with its owner, state and reasons, so the administrator can see what the backup held (`crates/stratum-controller/src/main.rs:341`, `crates/stratum-controller/src/main.rs:342`). The pod directory checks that follow are FLOW-03.9.
+**What it shows.** The running signer answers a random challenge with the node key and with each application key, under a purpose tag no manifest can carry, and the restored chain is checked to extend, not equal, the manifest checkpoint. The report lists every member with state and generation and every restored installation with its owner, state and reasons, so the administrator can see what the backup held (`crates/stratum-controller/src/main.rs:352`, `crates/stratum-controller/src/main.rs:353`). The pod directory checks that follow are FLOW-03.9.
 
-**Why it is this way.** E1.16 asks for a fresh domain-separated challenge and an extends check, because restore itself appends records and equality would fail every valid restore (`docs/expectations/step-1.md:58`, `docs/expectations/step-1.md:100`). The 3b-1 contract extends the challenge to every application key and lets a disabled key still answer, so a restored keystore can prove it is present (`docs/expectations/step-3b.md:475`, `crates/stratum-signer/src/custody.rs:881`). Distinct `d` tags for manifests and proofs mean neither can be passed off as the other (`crates/stratum-signer/src/signer.rs:16`, `crates/stratum-signer/src/signer.rs:22`).
+**Why it is this way.** E1.16 asks for a fresh domain-separated challenge and an extends check, because restore itself appends records and equality would fail every valid restore (`docs/expectations/step-1.md:58`, `docs/expectations/step-1.md:100`). The 3b-1 contract extends the challenge to every application key and lets a disabled key still answer, so a restored keystore can prove it is present (`docs/expectations/step-3b.md:476`, `crates/stratum-signer/src/custody.rs:881`). Distinct `d` tags for manifests and proofs mean neither can be passed off as the other (`crates/stratum-signer/src/signer.rs:16`, `crates/stratum-signer/src/signer.rs:22`).
 
-**Invariant:** the proof is made by the signer process and checked in the verify process, so it shows that the keystore the signer serves holds each expected key, not that any remote party holds it (`crates/stratum-signer/src/custody.rs:894`, `crates/stratum-controller/src/restore.rs:1217`).
+**Invariant:** the proof is made by the signer process and checked in the verify process, so it shows that the keystore the signer serves holds each expected key, not that any remote party holds it (`crates/stratum-signer/src/custody.rs:894`, `crates/stratum-controller/src/restore.rs:1304`).
 
-**Invariant:** a destroyed key is never challenged and never compared with the signer's list: the store side takes only undestroyed keys and the signer answers an unknown key for a destroyed one (`crates/stratum-controller/src/restore.rs:1300`, `crates/stratum-signer/src/custody.rs:908`). Since the 3b-1 review (S08) the report still lists a destroyed key's installation, marked destroyed and never enabled, so the count of installations includes it (`crates/stratum-controller/src/restore.rs:1322`, `crates/stratum-controller/src/restore.rs:1333`).
+**Invariant:** a destroyed key is never challenged and never compared with the signer's list: the store side takes only undestroyed keys and the signer answers an unknown key for a destroyed one (`crates/stratum-controller/src/restore.rs:1387`, `crates/stratum-signer/src/custody.rs:908`). Since the 3b-1 review (S08) the report still lists a destroyed key's installation, marked destroyed and never enabled, so the count of installations includes it (`crates/stratum-controller/src/restore.rs:1409`, `crates/stratum-controller/src/restore.rs:1420`).
 
 **Open:** nothing in `stratumd serve` requires that `verify-restore` has passed before a restored state directory is served (`crates/stratum-controller/src/boot.rs:150`); ADR D08 makes passing it the condition for re-enabling federation egress (`docs/design/ADR.md:14`), which Step 1 does not have. Is running it before serving an operator duty only?
 
@@ -315,7 +315,7 @@ stateDiagram-v2
     NotRestored --> NotRestored: restart recomputes from the audit log
     note right of Restored
         derived at boot, crates/stratum-controller/src/boot.rs:484
-        reported, crates/stratum-controller/src/api/public.rs:139
+        reported, crates/stratum-controller/src/api/public.rs:140
         cleared on apply, crates/stratum-controller/src/api/admin.rs:118
     end note
 ```
@@ -355,13 +355,13 @@ flowchart TB
 
 **Open:** there is still no lock between a running backup's staging directory (`crates/stratum-controller/src/backup.rs:400`) and the start-up clean-up (`crates/stratum-controller/src/boot.rs:438`); a second controller started on the same state while the first is mid-backup would delete the live staging directory and the first backup would fail. Is a second controller on one state directory a case Step 1 must survive, given E1.11 already tests concurrent starts?
 
-**Drift (ADR D08 vs contract):** ADR D08 describes the backup as `stratum backup` with a brief write pause, the pod volume, public bindings and a `backup-manifest.json`, restored by `stratum restore` and checked by `stratum verify-restore` (`docs/design/ADR.md:14`); the contract and code have a `manifest.json` in a four-file directory (`docs/expectations/step-1.md:157`, `crates/stratum-controller/src/backup.rs:59`) and moved restore and verify-restore into `stratumd` (`docs/expectations/step-1.md:98`, `crates/stratum-controller/src/main.rs:113`).
+**Drift (ADR D08 vs contract):** ADR D08 describes the backup as `stratum backup` with a brief write pause, the pod volume, public bindings and a `backup-manifest.json`, restored by `stratum restore` and checked by `stratum verify-restore` (`docs/design/ADR.md:14`); the contract and code have a `manifest.json` in a four-file directory (`docs/expectations/step-1.md:157`, `crates/stratum-controller/src/backup.rs:59`) and moved restore and verify-restore into `stratumd` (`docs/expectations/step-1.md:98`, `crates/stratum-controller/src/main.rs:124`).
 
 ## FLOW-02.9 Start-up clean-up of interrupted backups
 
 ```mermaid
 flowchart TB
-    LK["state directory lock taken before boot<br/>crates/stratum-controller/src/server.rs:728"]
+    LK["state directory lock taken before boot<br/>crates/stratum-controller/src/server.rs:826"]
     B["boot, after the store and signer<br/>crates/stratum-controller/src/boot.rs:250"]
     O{"backup dir owned by this user<br/>and not group or other writable?<br/>crates/stratum-controller/src/boot.rs:449"}
     W["warn, remove nothing<br/>crates/stratum-controller/src/boot.rs:450"]
@@ -384,7 +384,7 @@ flowchart TB
 
 **Why it is this way.** The round-3 review (A22) found boot deleted every `.staging-` entry, including unrelated ones and, in a shared writable directory, an operator backup renamed by another user (`crates/stratum-controller/src/boot.rs:432`). The fix narrowed the match; the match now also covers the administrator's member archive, which stages in the same directory (`crates/stratum-controller/src/boot.rs:416`, `crates/stratum-controller/src/boot.rs:417`).
 
-**Invariant:** a running backup's staging directory is never removed by a second controller on the same state: `serve`, `restore` and `purge` take one exclusive lock on the state directory, and the lock is taken before boot touches anything (`crates/stratum-controller/src/server.rs:824`, `crates/stratum-controller/src/server.rs:835`, `docs/expectations/step-3a.md:172`). The clean-up itself runs once, before the listeners start, so it cannot meet a backup of its own process (`crates/stratum-controller/src/server.rs:729`).
+**Invariant:** a running backup's staging directory is never removed by a second controller on the same state: `serve`, `restore` and `purge` take one exclusive lock on the state directory, and the lock is taken before boot touches anything (`crates/stratum-controller/src/server.rs:920`, `crates/stratum-controller/src/server.rs:931`, `docs/expectations/step-3a.md:172`). The clean-up itself runs once, before the listeners start, so it cannot meet a backup of its own process (`crates/stratum-controller/src/server.rs:827`).
 
 **Open:** the lock is per state directory, and the backup directory is a configured path (`crates/stratum-node-config/src/schema.rs:470`); two nodes whose configurations name one backup directory would each clean the other's staging at start, and nothing refuses that configuration. Is a shared backup directory a case to support?
 
@@ -424,7 +424,7 @@ sequenceDiagram
 
 **What it shows.** A new backup is format 3. It holds `stratum.db.age`, `stratum.toml.age`, `node-key.age` and `manifest.json`, with `pods.tar.zst.age` added on a node with pods, and the manifest lists them in that order (`crates/stratum-controller/src/backup.rs:47`, `crates/stratum-controller/src/backup.rs:72`, `crates/stratum-controller/src/backup.rs:449`). The store snapshot is taken in the state directory, not the backup directory, read back there, encrypted into staging and removed. The backup volume therefore never holds the store unencrypted, at the cost of a second store copy on the state volume while a backup runs (`crates/stratum-controller/src/backup.rs:347`). The configuration text is encrypted the same way. Both use the signer crate's `age` stream writer, the one the pod archive already uses (`crates/stratum-controller/src/backup.rs:306`). The manifest now records the public values of the recipients the keystore export was sealed to (`crates/stratum-controller/src/backup.rs:489`, `crates/stratum-signer/src/custody.rs:973`).
 
-**Why it is this way.** The contract sends the store, the configuration and the pod data to the backup recipients and the keystore to the signer's (`docs/expectations/step-3b.md:474`); the 3b-1 review found the store and configuration written in plain text and the code now follows the contract. The export still takes no recipients from the caller (`docs/expectations/step-3b.md:329`). A snapshot left by a crash between the snapshot and its removal is deleted at the next start (`crates/stratum-controller/src/boot.rs:167`, `crates/stratum-controller/src/backup.rs:316`).
+**Why it is this way.** The contract sends the store, the configuration and the pod data to the backup recipients and the keystore to the signer's (`docs/expectations/step-3b.md:475`); the 3b-1 review found the store and configuration written in plain text and the code now follows the contract. The export still takes no recipients from the caller (`docs/expectations/step-3b.md:329`). A snapshot left by a crash between the snapshot and its removal is deleted at the next start (`crates/stratum-controller/src/boot.rs:167`, `crates/stratum-controller/src/backup.rs:316`).
 
 **Invariant:** the manifest checkpoint is the snapshot's own verified audit tail (`crates/stratum-controller/src/backup.rs:267`, `crates/stratum-controller/src/backup.rs:483`), so the signed manifest commits to exactly the history inside the snapshot.
 

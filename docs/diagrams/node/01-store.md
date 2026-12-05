@@ -15,6 +15,10 @@ sources:
   - crates/stratum-store/src/membership.rs
   - crates/stratum-store/src/lifecycle.rs
   - crates/stratum-store/src/app_key.rs
+  - crates/stratum-store/src/application.rs
+  - crates/stratum-store/src/installation.rs
+  - crates/stratum-store/src/job.rs
+  - crates/stratum-store/src/lease.rs
   - crates/stratum-store/src/error.rs
   - crates/stratum-node-core/src/admission.rs
   - crates/stratum-controller/src/api/bootstrap.rs
@@ -27,13 +31,13 @@ sources:
   - docs/expectations/step-3b.md
   - docs/evidence/step-3/review-fixes-store.md
   - docs/design/ADR.md
-verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
+verified_commit: 7b9c652
 ---
 ## For developers
 
-`stratum-store` is the node's authority. The contract fixes that SQLite is authoritative and `stratum.toml` on disk is only a projection (`docs/expectations/step-1.md:30`), so everything the node must remember across a restart lives in one file: the node DID, the hash of the bootstrap token, outstanding challenges, the administrator binding, every config revision as exact text, the active-revision marker, the replay table and the hash-chained audit log (`crates/stratum-store/src/lib.rs:12`). Invitations and members arrived with schema 2, and schema 3 gave them generations, suspension, removal, purge progress and the quota flag (`crates/stratum-store/src/lib.rs:23`, `crates/stratum-store/src/lib.rs:24`). Schema 4 adds the tables Step 3b needs, of which only the application key has store operations so far (`crates/stratum-store/src/schema.rs:38`, `crates/stratum-store/src/app_key.rs:487`).
+`stratum-store` is the node's authority. The contract fixes that SQLite is authoritative and `stratum.toml` on disk is only a projection (`docs/expectations/step-1.md:30`), so everything the node must remember across a restart lives in one file: the node DID, the hash of the bootstrap token, outstanding challenges, the administrator binding, every config revision as exact text, the active-revision marker, the replay table and the hash-chained audit log (`crates/stratum-store/src/lib.rs:12`). Invitations and members arrived with schema 2, and schema 3 gave them generations, suspension, removal, purge progress and the quota flag (`crates/stratum-store/src/lib.rs:23`, `crates/stratum-store/src/lib.rs:24`). Schema 4 adds the tables Step 3b needs (`crates/stratum-store/src/schema.rs:38`). Step 3b-1 gave the application key its operations; Step 3b-2, built on main and not yet proven end to end or on the host, adds applications, installations with their grant rows, jobs and leases, with no schema change (`crates/stratum-store/src/application.rs:279`, `crates/stratum-store/src/installation.rs:652`, `crates/stratum-store/src/job.rs:559`, `crates/stratum-store/src/lease.rs:580`); NODE-01.21 and NODE-01.22 draw them. The workspace slot table still has no operation (`crates/stratum-store/src/lib.rs:25`).
 
-The crate is deliberately dumb about the outside world. It has no clock, no network, no key and no signature verification; the controller verifies a signed request with `stratum-node-core` and hands the verified facts in as a `Mutation` (`crates/stratum-store/src/lib.rs:3`, `crates/stratum-store/src/mutation.rs:34`). Config text is opaque here: the caller validates it first (`crates/stratum-store/src/lib.rs:8`). The same holds for the member lifecycle: whether pod data is on disk, the time, the grace and the quota decision are parameters, never read by the store (`crates/stratum-store/src/lib.rs:49`).
+The crate is deliberately dumb about the outside world. It has no clock, no network, no key and no signature verification; the controller verifies a signed request with `stratum-node-core` and hands the verified facts in as a `Mutation` (`crates/stratum-store/src/lib.rs:3`, `crates/stratum-store/src/mutation.rs:34`). Config text is opaque here: the caller validates it first (`crates/stratum-store/src/lib.rs:8`). The same holds for the member lifecycle: whether pod data is on disk, the time, the grace and the quota decision are parameters, never read by the store (`crates/stratum-store/src/lib.rs:50`).
 
 Read this topic to learn what each table holds and why most of the early ones are single-row, the fixed order inside every request-driven transaction, how the replay table tells a retry from a conflict and what an operation ID is bound to, how the audit chain is built and what it can and cannot detect, how a snapshot is published, what an open refuses and how a file at schema 1, 2 or 3 is migrated to schema 4, how a redemption commits in one transaction, which member transitions the store allows, how suspend, resume, archive and remove each commit, how purge and the quota measurement are bracketed, and how an application key record changes state and when it is listed. It does not cover how the controller maps store errors to HTTP (NODE-03), how backup and restore use snapshots end to end (FLOW-02, and FLOW-03 for nodes with pods), admission across the client, gate and controller (FLOW-03), the member lifecycle from request to enforcement (FLOW-04), key custody behind the signer (FLOW-05) or the Step 3 system as a whole (FLOW-06).
 
@@ -143,15 +147,15 @@ flowchart TB
     M -- "no" --> C
 ```
 
-**What it shows.** An event ID seen before always replays. An operation ID seen before replays only for a re-signed retry of the same request by the same signer to the same action; any other reuse is a conflict. A missing body digest on either side never counts as a match (`crates/stratum-store/src/mutation.rs:350`, `crates/stratum-store/src/mutation.rs:352`). The fingerprint compared is the body digest, except where the target is named in the path rather than the body (`crates/stratum-store/src/mutation.rs:285`, `crates/stratum-store/src/mutation.rs:163`). An invitation revoke binds the invitation under one domain tag (`crates/stratum-store/src/membership.rs:578`, `crates/stratum-store/src/mutation.rs:55`). An invitation issue and every member operation (cancel, repair, suspend, resume, archive, remove) bind the member DID and its generation under a second tag, so one operation ID reused against another member, or against a later membership of the same key, is a conflict (`crates/stratum-store/src/mutation.rs:150`, `crates/stratum-store/src/membership.rs:497`, `crates/stratum-store/src/lifecycle.rs:374`). `peek` is the same lookup without the write, so a route can answer a resend before it repeats disruptive work (`crates/stratum-store/src/mutation.rs:310`, `crates/stratum-store/src/lifecycle.rs:406`).
+**What it shows.** An event ID seen before always replays. An operation ID seen before replays only for a re-signed retry of the same request by the same signer to the same action; any other reuse is a conflict. A missing body digest on either side never counts as a match (`crates/stratum-store/src/mutation.rs:350`, `crates/stratum-store/src/mutation.rs:352`). The fingerprint compared is the body digest, except where the target is named in the path rather than the body (`crates/stratum-store/src/mutation.rs:285`, `crates/stratum-store/src/mutation.rs:163`). An invitation revoke binds the invitation under one domain tag (`crates/stratum-store/src/membership.rs:578`, `crates/stratum-store/src/mutation.rs:55`). An invitation issue and every member operation (cancel, repair, suspend, resume, archive, remove) bind the member DID and its generation under a second tag, so one operation ID reused against another member, or against a later membership of the same key, is a conflict (`crates/stratum-store/src/mutation.rs:150`, `crates/stratum-store/src/membership.rs:497`, `crates/stratum-store/src/lifecycle.rs:387`). `peek` is the same lookup without the write, so a route can answer a resend before it repeats disruptive work (`crates/stratum-store/src/mutation.rs:310`, `crates/stratum-store/src/lifecycle.rs:419`).
 
-**Why it is this way.** The round 2 contract change made an operation ID belong to one action, so reusing it for a different outcome is a 409 (`docs/expectations/step-1.md:121`); Step 2 extends that to an operation ID reused against a different invitation or member (`docs/expectations/step-2.md:222`), and Step 3a to the action, the generation and the body (`docs/expectations/step-3a.md:203`). Refused requests are not stored (`docs/expectations/step-1.md:103`, `crates/stratum-store/src/lib.rs:71`): only a commit writes a `request` row.
+**Why it is this way.** The round 2 contract change made an operation ID belong to one action, so reusing it for a different outcome is a 409 (`docs/expectations/step-1.md:121`); Step 2 extends that to an operation ID reused against a different invitation or member (`docs/expectations/step-2.md:222`), and Step 3a to the action, the generation and the body (`docs/expectations/step-3a.md:203`). Refused requests are not stored (`docs/expectations/step-1.md:103`, `crates/stratum-store/src/lib.rs:99`): only a commit writes a `request` row.
 
 **Invariant:** the replay check cannot be separated from the write it guards, because every mutating method takes the `Mutation` and runs the check in its own transaction (`crates/stratum-store/src/mutation.rs:12`, `crates/stratum-store/src/store.rs:968`).
 
 **Invariant:** an operation recorded under the version 1 target tag, before generations existed, never matches one fingerprinted under the member tag, so retrying it after the upgrade is a conflict and not a replay (`crates/stratum-store/src/mutation.rs:62`, `crates/stratum-store/src/mutation.rs:355`).
 
-**Debt:** inside the store, `record_operation` and `apply_config` look up the stored response before they check the administrator (`crates/stratum-store/src/store.rs:968`, `crates/stratum-store/src/store.rs:972`, `crates/stratum-store/src/store.rs:794`, `crates/stratum-store/src/store.rs:800`), and so does every administrator operation on a member (`crates/stratum-store/src/lifecycle.rs:446`, `crates/stratum-store/src/lifecycle.rs:453`). That is the reverse of the contract's order (`docs/expectations/step-1.md:149`). The route order still holds, because the controller authorises before its own lookup and before it calls the store (`crates/stratum-controller/src/api/context.rs:112`, `crates/stratum-controller/src/api/context.rs:113`). The store's inner order therefore only matters to a caller that skips the controller. An event ID commits to its signer, so even then no other key can reach a stored response.
+**Debt:** inside the store, `record_operation` and `apply_config` look up the stored response before they check the administrator (`crates/stratum-store/src/store.rs:968`, `crates/stratum-store/src/store.rs:972`, `crates/stratum-store/src/store.rs:794`, `crates/stratum-store/src/store.rs:800`), and so does every administrator operation on a member (`crates/stratum-store/src/lifecycle.rs:459`, `crates/stratum-store/src/lifecycle.rs:466`). That is the reverse of the contract's order (`docs/expectations/step-1.md:149`). The route order still holds, because the controller authorises before its own lookup and before it calls the store (`crates/stratum-controller/src/api/context.rs:112`, `crates/stratum-controller/src/api/context.rs:113`). The store's inner order therefore only matters to a caller that skips the controller. An event ID commits to its signer, so even then no other key can reach a stored response.
 
 **Invariant:** the replay table is never pruned, including on restore, so a request recorded before a backup still replays after it (`crates/stratum-store/src/lib.rs:21`, `crates/stratum-store/src/store.rs:587`).
 
@@ -160,35 +164,35 @@ flowchart TB
 ```mermaid
 flowchart TB
     subgraph APPEND["append, inside the caller's transaction"]
-        T["read the tail, next sequence and prev hash<br/>genesis gets 32 zero bytes<br/>crates/stratum-store/src/audit.rs:520"]
-        N["node DID from node_identity,<br/>null for genesis<br/>crates/stratum-store/src/audit.rs:531"]
-        B["compact JSON in fixed field order<br/>v, seq, time, node, actor, action, detail<br/>crates/stratum-store/src/audit.rs:536"]
-        H["hash = SHA-256 of domain, prev, record bytes<br/>crates/stratum-store/src/audit.rs:503"]
-        I["store exact bytes, prev hash, hash<br/>crates/stratum-store/src/audit.rs:547"]
+        T["read the tail, next sequence and prev hash<br/>genesis gets 32 zero bytes<br/>crates/stratum-store/src/audit.rs:584"]
+        N["node DID from node_identity,<br/>null for genesis<br/>crates/stratum-store/src/audit.rs:595"]
+        B["compact JSON in fixed field order<br/>v, seq, time, node, actor, action, detail<br/>crates/stratum-store/src/audit.rs:600"]
+        H["hash = SHA-256 of domain, prev, record bytes<br/>crates/stratum-store/src/audit.rs:567"]
+        I["store exact bytes, prev hash, hash<br/>crates/stratum-store/src/audit.rs:611"]
     end
     subgraph VERIFY["verify, walk from sequence 0"]
-        V1["contiguous sequence<br/>crates/stratum-store/src/audit.rs:668"]
-        V2["stored prev equals running prev<br/>crates/stratum-store/src/audit.rs:674"]
-        V3["recomputed hash equals stored hash<br/>crates/stratum-store/src/audit.rs:678"]
-        V4["record decodes with its own seq,<br/>chain rules hold<br/>crates/stratum-store/src/audit.rs:682"]
-        V5["against a checkpoint: the record at that<br/>sequence must carry that hash<br/>crates/stratum-store/src/audit.rs:599"]
+        V1["contiguous sequence<br/>crates/stratum-store/src/audit.rs:732"]
+        V2["stored prev equals running prev<br/>crates/stratum-store/src/audit.rs:738"]
+        V3["recomputed hash equals stored hash<br/>crates/stratum-store/src/audit.rs:742"]
+        V4["record decodes with its own seq,<br/>chain rules hold<br/>crates/stratum-store/src/audit.rs:746"]
+        V5["against a checkpoint: the record at that<br/>sequence must carry that hash<br/>crates/stratum-store/src/audit.rs:663"]
     end
     T --> N --> B --> H --> I
     V1 --> V2 --> V3 --> V4 --> V5
     I -. "re-read and re-hashed" .-> V1
 ```
 
-**What it shows.** Each record is stored as the exact bytes that were hashed, so verification recomputes rather than re-encodes. Verification detects an edited, removed, inserted or reordered record; checking against a kept checkpoint adds detection of truncation and of a divergent rewrite of the prefix. A membership record the store wrote names its generation in its detail; `AuditRecord::generation` returns that value, returns 1 for a membership record written before schema 3 that carries none, and `None` for any other record (`crates/stratum-store/src/audit.rs:342`, `crates/stratum-store/src/audit.rs:346`, `crates/stratum-store/src/audit.rs:348`).
+**What it shows.** Each record is stored as the exact bytes that were hashed, so verification recomputes rather than re-encodes. Verification detects an edited, removed, inserted or reordered record; checking against a kept checkpoint adds detection of truncation and of a divergent rewrite of the prefix. A membership record the store wrote names its generation in its detail; `AuditRecord::generation` returns that value, returns 1 for a membership record written before schema 3 that carries none, and `None` for any other record (`crates/stratum-store/src/audit.rs:406`, `crates/stratum-store/src/audit.rs:410`, `crates/stratum-store/src/audit.rs:412`).
 
 **Why it is this way.** The contract fixes the construction `SHA-256("stratum.audit.v1" ‖ prev_hash ‖ record_bytes)`, the genesis record and the checkpoint defence (`docs/expectations/step-1.md:35`); the domain constant is `crates/stratum-store/src/audit.rs:21`. ADR D13 adopts Agentbox's hash-chained audit log here (`docs/design/ADR.md:30`). Step 3a keeps earlier records byte for byte and reads them as generation 1 (`docs/expectations/step-3a.md:102`).
 
-**Invariant:** the node DID enters the chain only through a single well-formed `node.did_recorded` record by `system` whose detail holds exactly that DID, and every later record must carry the same DID (`crates/stratum-store/src/audit.rs:633`, `crates/stratum-store/src/audit.rs:640`).
+**Invariant:** the node DID enters the chain only through a single well-formed `node.did_recorded` record by `system` whose detail holds exactly that DID, and every later record must carry the same DID (`crates/stratum-store/src/audit.rs:697`, `crates/stratum-store/src/audit.rs:704`).
 
-**Invariant:** sequence 0 is genesis by `system` with no node and time 0, and no other record may be genesis (`crates/stratum-store/src/audit.rs:624`, `crates/stratum-store/src/audit.rs:630`).
+**Invariant:** sequence 0 is genesis by `system` with no node and time 0, and no other record may be genesis (`crates/stratum-store/src/audit.rs:688`, `crates/stratum-store/src/audit.rs:694`).
 
-**Invariant:** callers cannot forge the store's own records: an action name the store reserves is refused from `append_audit` and `record_operation` (`crates/stratum-store/src/audit.rs:443`, `crates/stratum-store/src/store.rs:966`). The reserved list holds 26 names: the Step 1 names, `store.migrated`, `invitation.*` and `member.*`, the Step 3a `purge.*` and quota names, and the Step 3b `key.*` names (`crates/stratum-store/src/audit.rs:107`, `crates/stratum-store/src/audit.rs:79`).
+**Invariant:** callers cannot forge the store's own records: an action name the store reserves is refused from `append_audit` and `record_operation` (`crates/stratum-store/src/audit.rs:507`, `crates/stratum-store/src/store.rs:966`). The reserved list holds 46 names: the Step 1 names, `store.migrated`, `invitation.*` and `member.*`, the Step 3a `purge.*` and quota names, the Step 3b `key.*` names, and the Step 3b-2 application, installation, consent, grant clean-up, job and lease names (`crates/stratum-store/src/audit.rs:151`, `crates/stratum-store/src/audit.rs:79`).
 
-**Open:** the chain is unkeyed (`crates/stratum-store/src/lib.rs:97`); between the operator's last kept checkpoint and the present, someone able to rewrite the file can replace the tail undetected. How often an operator is expected to take a checkpoint is not stated anywhere in the contract (`docs/expectations/step-1.md:35`).
+**Open:** the chain is unkeyed (`crates/stratum-store/src/lib.rs:125`); between the operator's last kept checkpoint and the present, someone able to rewrite the file can replace the tail undetected. How often an operator is expected to take a checkpoint is not stated anywhere in the contract (`docs/expectations/step-1.md:35`).
 
 ## NODE-01.5 A bootstrap challenge's life
 
@@ -282,7 +286,7 @@ flowchart TB
 
 **What it shows.** Permissions, foreign files and version mismatches are refused before the journal-mode switch, which would rewrite the header (`crates/stratum-store/src/schema.rs:435`). A fresh file gets its schema and the genesis record exactly once even when two processes open it together, because creation re-probes inside an immediate transaction (`crates/stratum-store/src/schema.rs:609`). A fresh file gets the version 1 schema and genesis record and then every migration in that one transaction, so a new file and a migrated Step 1 file hold the same schema (`crates/stratum-store/src/schema.rs:634`, `crates/stratum-store/src/schema.rs:636`). A read-only open accepts the same four versions and migrates none of them (`crates/stratum-store/src/schema.rs:464`). The migration steps themselves are NODE-01.18.
 
-**Why it is this way.** Every format carries its own version constant and an on-disk version the binary does not support refuses to start (`docs/expectations/step-1.md:37`); the store accepts its own version 4 and versions 3, 2 and 1, which it migrates, and refuses any other, newer or older (`crates/stratum-store/src/schema.rs:792`, `crates/stratum-store/src/schema.rs:801`). E2.26 requires the Step 1 migration in one transaction and a newer database still to refuse (`docs/expectations/step-2.md:91`); E3a.23 and E3b.31 repeat that for the upgrades to schema 3 and schema 4 (`docs/expectations/step-3a.md:177`, `docs/expectations/step-3b.md:618`). The round 2 contract change requires the database and its sidecars closed to group and others (`docs/expectations/step-1.md:120`).
+**Why it is this way.** Every format carries its own version constant and an on-disk version the binary does not support refuses to start (`docs/expectations/step-1.md:37`); the store accepts its own version 4 and versions 3, 2 and 1, which it migrates, and refuses any other, newer or older (`crates/stratum-store/src/schema.rs:792`, `crates/stratum-store/src/schema.rs:801`). E2.26 requires the Step 1 migration in one transaction and a newer database still to refuse (`docs/expectations/step-2.md:91`); E3a.23 and E3b.31 repeat that for the upgrades to schema 3 and schema 4 (`docs/expectations/step-3a.md:177`, `docs/expectations/step-3b.md:619`). The round 2 contract change requires the database and its sidecars closed to group and others (`docs/expectations/step-1.md:120`).
 
 **Invariant:** a failed migration leaves the file as it was: every schema change, the version update and the `store.migrated` record share one immediate transaction, a dangling foreign key stops the commit, and each version update must change exactly one row (`crates/stratum-store/src/schema.rs:606`, `crates/stratum-store/src/schema.rs:655`, `crates/stratum-store/src/schema.rs:703`).
 
@@ -295,7 +299,7 @@ sequenceDiagram
     autonumber
     participant AH as record_backup<br/>crates/stratum-controller/src/api/admin.rs:383
     participant ST as Store record_operation<br/>crates/stratum-store/src/store.rs:956
-    participant AU as audit append<br/>crates/stratum-store/src/audit.rs:513
+    participant AU as audit append<br/>crates/stratum-store/src/audit.rs:577
     Note over AH: the external effect is done first,<br/>synced and published
     AH->>ST: mutation, action backup.created, detail
     ST->>ST: reserved action names refused (crates/stratum-store/src/store.rs:966)
@@ -313,7 +317,7 @@ sequenceDiagram
 
 **Debt:** the crash window between an external effect and its record is accepted by design: effect first means a retry repeats the effect, record first means a retry replays a success that never happened (`crates/stratum-store/src/store.rs:935`, `crates/stratum-store/src/store.rs:938`); artefacts left between the two must be reconciled at restart (`crates/stratum-store/src/store.rs:948`).
 
-**Debt:** restore expires challenges, marks every application key restored and appends its own `node.restored` record in three separate store transactions, all as `operator` (`crates/stratum-controller/src/restore.rs:1096`, `crates/stratum-controller/src/restore.rs:1102`, `crates/stratum-controller/src/restore.rs:1111`). Since the 3b-1 review the key records carry the restore's own identifier, the manifest event ID that `node.restored` also names, as their operation (`crates/stratum-controller/src/restore.rs:1100`).
+**Debt:** restore expires challenges, marks every application key restored and appends its own `node.restored` record in three separate store transactions, all as `operator` (`crates/stratum-controller/src/restore.rs:1175`, `crates/stratum-controller/src/restore.rs:1181`, `crates/stratum-controller/src/restore.rs:1195`). Since the 3b-1 review the key records carry the restore's own identifier, the manifest event ID that `node.restored` also names, as their operation (`crates/stratum-controller/src/restore.rs:1179`).
 
 ## NODE-01.9 What the file holds
 
@@ -364,7 +368,7 @@ sequenceDiagram
     participant CT as controller claim handler<br/>crates/stratum-controller/src/api/bootstrap.rs:126
     participant ST as Store claim<br/>crates/stratum-store/src/store.rs:643
     participant MU as replay check<br/>crates/stratum-store/src/mutation.rs:291
-    participant AU as audit append<br/>crates/stratum-store/src/audit.rs:513
+    participant AU as audit append<br/>crates/stratum-store/src/audit.rs:577
     CT->>ST: verified mutation, claim body bytes, token
     ST->>ST: BEGIN IMMEDIATE (crates/stratum-store/src/store.rs:653)
     ST->>MU: seen event ID or retried operation ID?
@@ -427,7 +431,7 @@ flowchart TB
     CP -- "yes" --> WR --> AU --> SR --> CM
 ```
 
-**What it shows.** `redeem` receives a request the controller has already verified, with the admission claim checked, and decides everything else in one immediate transaction (`crates/stratum-store/src/membership.rs:657`). A suspended signer is refused before any stored response is read (`crates/stratum-store/src/error.rs:404`); after that the replay check comes first, so a resent redemption gets its stored answer even after its invitation is used, and a second, different redemption by a member holding a slot returns that membership and consumes nothing. A `removed` or `cancelled` signer is a returning key: the invitation must admit exactly the previous generation plus one, and the old row is reset to `reserved` under it with every per-generation field cleared (`crates/stratum-store/src/membership.rs:733`, `crates/stratum-store/src/membership.rs:1305`). Slot holders are members in `reserved`, `provisioned`, `active` or `suspended` (`crates/stratum-store/src/membership.rs:1349`, `crates/stratum-node-core/src/admission.rs:430`).
+**What it shows.** `redeem` receives a request the controller has already verified, with the admission claim checked, and decides everything else in one immediate transaction (`crates/stratum-store/src/membership.rs:657`). A suspended signer is refused before any stored response is read (`crates/stratum-store/src/error.rs:408`); after that the replay check comes first, so a resent redemption gets its stored answer even after its invitation is used, and a second, different redemption by a member holding a slot returns that membership and consumes nothing. A `removed` or `cancelled` signer is a returning key: the invitation must admit exactly the previous generation plus one, and the old row is reset to `reserved` under it with every per-generation field cleared (`crates/stratum-store/src/membership.rs:733`, `crates/stratum-store/src/membership.rs:1305`). Slot holders are members in `reserved`, `provisioned`, `active` or `suspended` (`crates/stratum-store/src/membership.rs:1349`, `crates/stratum-node-core/src/admission.rs:430`).
 
 **Why it is this way.** E2.2 lists the effects of one redemption and requires none after a failure (`docs/expectations/step-2.md:67`); E2.5 fixes the order, stored response before freshness, invitation and capacity (`docs/expectations/step-2.md:70`); Step 3a puts the suspended refusal first, counts `suspended` toward capacity and admits a departed key under a new generation (`docs/expectations/step-3a.md:74`, `docs/expectations/step-3a.md:200`, `docs/expectations/step-3a.md:199`). The immediate transaction serialises racing redemptions, so the capacity count cannot be overtaken and the loser's invitation stays issued (E2.4, `docs/expectations/step-2.md:69`, `crates/stratum-store/src/membership.rs:686`).
 
@@ -437,7 +441,7 @@ flowchart TB
 
 **Invariant:** a returning key is admitted only when its old pod data is absent, tested at issue and again at redemption (`crates/stratum-store/src/membership.rs:512`, `crates/stratum-store/src/membership.rs:746`; `docs/expectations/step-3a.md:174`).
 
-**Open:** the presence of pod data is a parameter the controller computes before the transaction, so a late write by the pod server that lands after the commit is invisible to the store, and no store change closes it; the review left the choice of remedy to the build lead (`crates/stratum-store/src/lib.rs:49`, `docs/evidence/step-3/review-fixes-store.md:67`).
+**Open:** the presence of pod data is a parameter the controller computes before the transaction, so a late write by the pod server that lands after the commit is invisible to the store, and no store change closes it; the review left the choice of remedy to the build lead (`crates/stratum-store/src/lib.rs:50`, `docs/evidence/step-3/review-fixes-store.md:67`).
 
 ## NODE-01.12 The member transitions the store allows
 
@@ -477,6 +481,8 @@ stateDiagram-v2
 **Invariant:** no transition leaves `cancelled`: `mark_provisioned` and `repair_member` refuse a cancelled member (`crates/stratum-store/src/membership.rs:838`, `crates/stratum-store/src/membership.rs:1101`).
 
 ## NODE-01.13 What the file holds at schema 4
+
+> **Superseded** by NODE-01.21 at 7b9c652 (frozen at aff3114).
 
 ```mermaid
 flowchart TB
@@ -524,7 +530,7 @@ flowchart TB
 
 **What it shows.** Eighteen strict tables: the nine of schema 1, `invitation` and `member` from schema 2 (the member table rebuilt, and the invitation given a generation, in schema 3), and seven from schema 4 (`crates/stratum-store/src/schema.rs:139`, `crates/stratum-store/src/schema.rs:194`, `crates/stratum-store/src/schema.rs:265`). Four of the early tables are constrained to a single row with `CHECK (id = 1)`, which turns "at most one node DID, one token, one administrator, one active marker" into schema facts rather than code paths. The head revision is not stored: it is the highest `config_revision` row (`crates/stratum-store/src/store.rs:1160`). An invitation's `expired` state is not stored either; it is derived from `expires_at` when read (`crates/stratum-store/src/schema.rs:141`). Table-level checks on `member` fix what its columns mean together: the remembered state exists exactly while `suspended`, `purge_not_before` exactly while `removed` or `cancelled`, a removal records an archive or a waiver and never both, and purge progress cannot exist outside those two states (`crates/stratum-store/src/schema.rs:230`, `crates/stratum-store/src/schema.rs:232`, `crates/stratum-store/src/schema.rs:235`, `crates/stratum-store/src/schema.rs:244`). No table holds the enforcement state of a suspension: the contract keeps it out of storage, and the row carries only the suspension number and the remembered state (`docs/expectations/step-3a.md:69`, `crates/stratum-store/src/schema.rs:212`, `crates/stratum-store/src/schema.rs:213`).
 
-**Why it is this way.** The contract makes the store authoritative for config revisions, the administrator binding, challenges, one request table for replay and operations, and audit (`docs/expectations/step-1.md:22`, `docs/expectations/step-1.md:30`). ADR D06 puts every transactional fact, memberships and application keys included, in one local SQLite database (`docs/design/ADR.md:12`). Schema 4 creates all seven Step 3b tables in 3b-1 so that the later parts need no migration of their own (`docs/expectations/step-3b.md:565`, `docs/expectations/step-3b.md:618`).
+**Why it is this way.** The contract makes the store authoritative for config revisions, the administrator binding, challenges, one request table for replay and operations, and audit (`docs/expectations/step-1.md:22`, `docs/expectations/step-1.md:30`). ADR D06 puts every transactional fact, memberships and application keys included, in one local SQLite database (`docs/design/ADR.md:12`). Schema 4 creates all seven Step 3b tables in 3b-1 so that the later parts need no migration of their own (`docs/expectations/step-3b.md:566`, `docs/expectations/step-3b.md:619`).
 
 **Invariant:** a second administrator binding is impossible at the schema level: the `administrator` table admits only the row with `id = 1` (`crates/stratum-store/src/schema.rs:105`).
 
@@ -532,9 +538,9 @@ flowchart TB
 
 **Invariant:** an application key row cannot say that a destroyed key is enabled, that a key with a disable reason is enabled, or that it holds a half-recorded signer confirmation (`crates/stratum-store/src/schema.rs:331`, `crates/stratum-store/src/schema.rs:332`, `crates/stratum-store/src/schema.rs:335`).
 
-**Debt:** the crate documentation names schema 3 as current and its table list stops at the member table, while the schema constant is 4; the handle's version documentation likewise says a read-only handle may report 1 or 2 (`crates/stratum-store/src/lib.rs:29`, `crates/stratum-store/src/lib.rs:24`, `crates/stratum-store/src/schema.rs:38`, `crates/stratum-store/src/store.rs:73`, `crates/stratum-store/src/store.rs:74`).
+**Debt:** the crate documentation names schema 3 as current and its table list stops at the member table, while the schema constant is 4; the handle's version documentation likewise says a read-only handle may report 1 or 2 (`crates/stratum-store/src/lib.rs:30`, `crates/stratum-store/src/lib.rs:24`, `crates/stratum-store/src/schema.rs:38`, `crates/stratum-store/src/store.rs:73`, `crates/stratum-store/src/store.rs:74`).
 
-**Open:** nothing in the store writes or reads `application`, `installation`, `grant_record`, `job`, `lease` or `workspace_slot`, apart from the two joins that list application keys, so their constraints are exercised by no operation; their operations belong to 3b-2 and 3b-3 (`crates/stratum-store/src/app_key.rs:945`, `crates/stratum-store/src/app_key.rs:946`, `docs/expectations/step-3b.md:778`). `app_key.installation_id` carries no foreign key to `installation`, which lets the 3b-1 test fixture write keys without the installation flow (`crates/stratum-store/src/schema.rs:314`, `docs/expectations/step-3b.md:778`); whether 3b-2 adds the reference is not stated.
+**Open:** nothing in the store writes or reads `application`, `installation`, `grant_record`, `job`, `lease` or `workspace_slot`, apart from the two joins that list application keys, so their constraints are exercised by no operation; their operations belong to 3b-2 and 3b-3 (`crates/stratum-store/src/app_key.rs:1136`, `crates/stratum-store/src/app_key.rs:1137`, `docs/expectations/step-3b.md:779`). `app_key.installation_id` carries no foreign key to `installation`, which lets the 3b-1 test fixture write keys without the installation flow (`crates/stratum-store/src/schema.rs:314`, `docs/expectations/step-3b.md:779`); whether 3b-2 adds the reference is not stated.
 
 ## NODE-01.14 The member states and their transitions
 
@@ -568,12 +574,12 @@ stateDiagram-v2
     note left of suspended
         holds a slot, remembers provisioned or active,
         the suspension number rises, no provisioning call
-        crates/stratum-store/src/lifecycle.rs:463
+        crates/stratum-store/src/lifecycle.rs:476
         crates/stratum-node-core/src/admission.rs:430
     end note
     note left of removed
         frees the slot, purge_not_before fixed here
-        crates/stratum-store/src/lifecycle.rs:724
+        crates/stratum-store/src/lifecycle.rs:749
     end note
     note left of cancelled
         frees the slot, purge_not_before fixed here
@@ -581,17 +587,19 @@ stateDiagram-v2
     end note
 ```
 
-**What it shows.** The six member states and the only transitions between them (`crates/stratum-store/src/membership.rs:6`, `crates/stratum-store/src/lifecycle.rs:6`). `mark_provisioned` checks the provisioning operation ID, so a late result for one membership cannot land on another (`crates/stratum-store/src/membership.rs:830`), and leaves a member already `provisioned` or `active` alone with no audit record (`crates/stratum-store/src/membership.rs:836`). Cancel and repair are administrator operations with the replay check (`crates/stratum-store/src/membership.rs:996`, `crates/stratum-store/src/membership.rs:1090`). A provisioning failure is kept as the member's last error and is not audited, and only states provisioning may act on accept it (`crates/stratum-store/src/membership.rs:863`, `crates/stratum-store/src/membership.rs:870`). Suspension remembers the state it left and raises the suspension number; resume returns to the remembered state and keeps the number, so the next suspension gets the next one (`crates/stratum-store/src/lifecycle.rs:467`, `crates/stratum-store/src/lifecycle.rs:546`). The generation rises by one on each re-admission (`crates/stratum-store/src/membership.rs:733`).
+**What it shows.** The six member states and the only transitions between them (`crates/stratum-store/src/membership.rs:6`, `crates/stratum-store/src/lifecycle.rs:6`). `mark_provisioned` checks the provisioning operation ID, so a late result for one membership cannot land on another (`crates/stratum-store/src/membership.rs:830`), and leaves a member already `provisioned` or `active` alone with no audit record (`crates/stratum-store/src/membership.rs:836`). Cancel and repair are administrator operations with the replay check (`crates/stratum-store/src/membership.rs:996`, `crates/stratum-store/src/membership.rs:1090`). A provisioning failure is kept as the member's last error and is not audited, and only states provisioning may act on accept it (`crates/stratum-store/src/membership.rs:863`, `crates/stratum-store/src/membership.rs:870`). Suspension remembers the state it left and raises the suspension number; resume returns to the remembered state and keeps the number, so the next suspension gets the next one (`crates/stratum-store/src/lifecycle.rs:480`, `crates/stratum-store/src/lifecycle.rs:571`). The generation rises by one on each re-admission (`crates/stratum-store/src/membership.rs:733`).
 
 **Why it is this way.** The contract's membership states (`docs/expectations/step-2.md:96`) and the transitions Step 3a adds (`docs/expectations/step-3a.md:50`, `docs/expectations/step-3a.md:54`), and E2.7: a controller killed after the pod server created the pod reaches `provisioned` once after restart, with one audit record (`docs/expectations/step-2.md:72`). Not auditing failures keeps a retrying reconciler from growing the log without bound. A suspended member keeps its slot, so suspending does not let another join and removing does (`docs/expectations/step-3a.md:164`).
 
-**Invariant:** `removed` is reachable only from `suspended`, and `suspended` only from `provisioned` or `active`: suspend, resume and remove each guard the state they act on, and `mark_provisioned` and `repair_member` refuse `suspended`, `removed` and `cancelled` members (`crates/stratum-store/src/lifecycle.rs:455`, `crates/stratum-store/src/lifecycle.rs:541`, `crates/stratum-store/src/lifecycle.rs:707`, `crates/stratum-store/src/membership.rs:838`, `crates/stratum-store/src/membership.rs:1101`).
+**Invariant:** `removed` is reachable only from `suspended`, and `suspended` only from `provisioned` or `active`: suspend, resume and remove each guard the state they act on, and `mark_provisioned` and `repair_member` refuse `suspended`, `removed` and `cancelled` members (`crates/stratum-store/src/lifecycle.rs:468`, `crates/stratum-store/src/lifecycle.rs:566`, `crates/stratum-store/src/lifecycle.rs:732`, `crates/stratum-store/src/membership.rs:838`, `crates/stratum-store/src/membership.rs:1101`).
 
 **Invariant:** a `removed` or `cancelled` row leaves its state only by redemption of an invitation for the next generation, and the reset is conditional on the state and on the previous generation (`crates/stratum-store/src/membership.rs:740`, `crates/stratum-store/src/membership.rs:1323`).
 
 **Invariant:** the capacity count and the code's rule for which states hold a slot are one definition: the SQL list is built from `MemberState::holds_slot` over every state (`crates/stratum-store/src/membership.rs:407`, `crates/stratum-store/src/membership.rs:1349`, `crates/stratum-node-core/src/admission.rs:430`).
 
 ## NODE-01.15 One member operation as a transaction
+
+> **Superseded** by NODE-01.21 at 7b9c652 (frozen at aff3114).
 
 ```mermaid
 flowchart TB
@@ -621,17 +629,17 @@ flowchart TB
     RM -.-> AU
 ```
 
-**What it shows.** Suspend, resume, archive and remove share one shape inside one immediate transaction: bind and replay-check, administrator check, a guard on the member's state, the row update, the audit record, and the stored response (`crates/stratum-store/src/lifecycle.rs:367`, `crates/stratum-store/src/lifecycle.rs:435`, `crates/stratum-store/src/lifecycle.rs:521`, `crates/stratum-store/src/lifecycle.rs:602`, `crates/stratum-store/src/lifecycle.rs:686`). Suspend, resume and remove also change the member's application keys inside the same transaction, after the member's own audit record (`crates/stratum-store/src/app_key.rs:354`, `crates/stratum-store/src/app_key.rs:407`, `crates/stratum-store/src/app_key.rs:462`). The archive operation only records an archive the controller has already taken; it does not read or write pod data (`crates/stratum-store/src/lifecycle.rs:586`). The directory revision the gate must see is not stored: the caller reserves it while the transaction is open and announces it after the commit (`crates/stratum-store/src/lifecycle.rs:19`).
+**What it shows.** Suspend, resume, archive and remove share one shape inside one immediate transaction: bind and replay-check, administrator check, a guard on the member's state, the row update, the audit record, and the stored response (`crates/stratum-store/src/lifecycle.rs:380`, `crates/stratum-store/src/lifecycle.rs:448`, `crates/stratum-store/src/lifecycle.rs:546`, `crates/stratum-store/src/lifecycle.rs:627`, `crates/stratum-store/src/lifecycle.rs:711`). Suspend, resume and remove also change the member's application keys inside the same transaction, after the member's own audit record (`crates/stratum-store/src/app_key.rs:357`, `crates/stratum-store/src/app_key.rs:410`, `crates/stratum-store/src/app_key.rs:471`). The archive operation only records an archive the controller has already taken; it does not read or write pod data (`crates/stratum-store/src/lifecycle.rs:611`). The directory revision the gate must see is not stored: the caller reserves it while the transaction is open and announces it after the commit (`crates/stratum-store/src/lifecycle.rs:32`).
 
 **Why it is this way.** E3a.1, E3a.7, E3a.16 and E3a.17 define the four operations; the archive counts only for the suspension it was taken in and resuming discards it (`docs/expectations/step-3a.md:155`, `docs/expectations/step-3a.md:161`, `docs/expectations/step-3a.md:170`, `docs/expectations/step-3a.md:171`). Removal and cancellation revoke every unredeemed invitation of the key so that nothing issued for one generation acts on another (`docs/expectations/step-3a.md:102`, `crates/stratum-store/src/membership.rs:1217`). The key effects follow the application key table of Step 3b, where suspension adds a disable reason, resume removes only that reason and removal marks the key for destruction (`docs/expectations/step-3b.md:175`, `docs/expectations/step-3b.md:176`, `docs/expectations/step-3b.md:149`).
 
-**Invariant:** a refused guard writes nothing: each operation returns its error before the row update and the audit record, and the dropped transaction rolls back (`crates/stratum-store/src/lifecycle.rs:459`, `crates/stratum-store/src/lifecycle.rs:542`, `crates/stratum-store/src/lifecycle.rs:624`, `crates/stratum-store/src/lifecycle.rs:708`).
+**Invariant:** a refused guard writes nothing: each operation returns its error before the row update and the audit record, and the dropped transaction rolls back (`crates/stratum-store/src/lifecycle.rs:472`, `crates/stratum-store/src/lifecycle.rs:567`, `crates/stratum-store/src/lifecycle.rs:649`, `crates/stratum-store/src/lifecycle.rs:733`).
 
-**Invariant:** an archive counts for `remove` only when its generation and suspension number are the member's current ones, and a resume clears the claim (`crates/stratum-store/src/lifecycle.rs:628`, `crates/stratum-store/src/lifecycle.rs:713`, `crates/stratum-store/src/lifecycle.rs:548`).
+**Invariant:** an archive counts for `remove` only when its generation and suspension number are the member's current ones, and a resume clears the claim (`crates/stratum-store/src/lifecycle.rs:653`, `crates/stratum-store/src/lifecycle.rs:738`, `crates/stratum-store/src/lifecycle.rs:573`).
 
-**Invariant:** the member and its keys change together: no committed state has a member newly suspended or removed whose undestroyed keys, at that generation, did not take the matching change in the same transaction (`crates/stratum-store/src/lifecycle.rs:487`, `crates/stratum-store/src/lifecycle.rs:743`).
+**Invariant:** the member and its keys change together: no committed state has a member newly suspended or removed whose undestroyed keys, at that generation, did not take the matching change in the same transaction (`crates/stratum-store/src/lifecycle.rs:500`, `crates/stratum-store/src/lifecycle.rs:768`).
 
-**Open:** marking a key for destruction writes no `key.*` audit record and does not raise the key revision, unlike every other key transition. The contract names `installation.removed` for that step, which no 3b-1 code writes, so whether the removal record is enough is left to 3b-2 (`crates/stratum-store/src/app_key.rs:462`, `crates/stratum-store/src/app_key.rs:468`, `docs/expectations/step-3b.md:149`).
+**Open:** marking a key for destruction writes no `key.*` audit record and does not raise the key revision, unlike every other key transition. The contract names `installation.removed` for that step, which no 3b-1 code writes, so whether the removal record is enough is left to 3b-2 (`crates/stratum-store/src/app_key.rs:471`, `crates/stratum-store/src/app_key.rs:477`, `docs/expectations/step-3b.md:149`).
 
 ## NODE-01.16 Purge, bracketed by two audit records
 
@@ -647,44 +655,44 @@ stateDiagram-v2
         begin_purge refuses unless the row is removed or cancelled,
         now has reached purge_not_before and now is not
         before the last audit record
-        crates/stratum-store/src/lifecycle.rs:976
-        crates/stratum-store/src/lifecycle.rs:987
-        crates/stratum-store/src/lifecycle.rs:990
+        crates/stratum-store/src/lifecycle.rs:1021
+        crates/stratum-store/src/lifecycle.rs:1032
+        crates/stratum-store/src/lifecycle.rs:1035
     end note
     note right of Begun
         the pod data is deleted offline by the caller
         between the two records, the store reads no
         filesystem
-        crates/stratum-store/src/lifecycle.rs:808
+        crates/stratum-store/src/lifecycle.rs:853
     end note
     note right of Done
         finish_purge needs the generation the ticket carried
-        crates/stratum-store/src/lifecycle.rs:845
+        crates/stratum-store/src/lifecycle.rs:890
     end note
 ```
 
-**What it shows.** The store brackets the deletion of a removed or cancelled key's pod data with `purge.begun` before and `purge.done` after, and holds the progress in two nullable columns of the member row (`crates/stratum-store/src/lifecycle.rs:795`, `crates/stratum-store/src/lifecycle.rs:836`, `crates/stratum-store/src/schema.rs:223`). A run that finds a begun purge returns `Resumed` and appends nothing, so an interrupted deletion finishes on the next run (`crates/stratum-store/src/lifecycle.rs:808`). The ticket carries the basis the purge rests on: the archive taken, the administrator's waiver, or a cancellation (`crates/stratum-store/src/lifecycle.rs:999`). Re-admission clears the progress, so the next generation starts at `NotStarted` (`crates/stratum-store/src/membership.rs:1320`).
+**What it shows.** The store brackets the deletion of a removed or cancelled key's pod data with `purge.begun` before and `purge.done` after, and holds the progress in two nullable columns of the member row (`crates/stratum-store/src/lifecycle.rs:840`, `crates/stratum-store/src/lifecycle.rs:881`, `crates/stratum-store/src/schema.rs:223`). A run that finds a begun purge returns `Resumed` and appends nothing, so an interrupted deletion finishes on the next run (`crates/stratum-store/src/lifecycle.rs:853`). The ticket carries the basis the purge rests on: the archive taken, the administrator's waiver, or a cancellation (`crates/stratum-store/src/lifecycle.rs:1044`). Re-admission clears the progress, so the next generation starts at `NotStarted` (`crates/stratum-store/src/membership.rs:1320`).
 
 **Why it is this way.** E3a.18 requires the two records, the refusals before the grace and with a clock behind the chain, and resumption after a kill; the contract makes the deletion a one-off offline command, never a background process (`docs/expectations/step-3a.md:172`, `docs/expectations/step-3a.md:97`, `docs/expectations/step-3a.md:98`).
 
 **Invariant:** purge progress exists only on a `removed` or `cancelled` row, and a finished purge implies a begun one (`crates/stratum-store/src/schema.rs:243`, `crates/stratum-store/src/schema.rs:244`).
 
-**Invariant:** the store appends a purge record only when the grace has elapsed and the supplied time is not earlier than the last audit record, so audit times never decrease (`crates/stratum-store/src/lifecycle.rs:987`, `crates/stratum-store/src/lifecycle.rs:990`).
+**Invariant:** the store appends a purge record only when the grace has elapsed and the supplied time is not earlier than the last audit record, so audit times never decrease (`crates/stratum-store/src/lifecycle.rs:1032`, `crates/stratum-store/src/lifecycle.rs:1035`).
 
-**Open:** the store trusts the caller's actor and clock for both purge records; the offline command is the only contracted caller, and nothing in the store checks that it is (`crates/stratum-store/src/lifecycle.rs:795`, `docs/expectations/step-3a.md:97`).
+**Open:** the store trusts the caller's actor and clock for both purge records; the offline command is the only contracted caller, and nothing in the store checks that it is (`crates/stratum-store/src/lifecycle.rs:840`, `docs/expectations/step-3a.md:97`).
 
 ## NODE-01.17 A pod measurement and the quota flag
 
 ```mermaid
 flowchart TB
-    M0["completed measurement arrives: generation, bytes,<br/>time, duration, and the caller's quota decision<br/>crates/stratum-store/src/lifecycle.rs:886"]
-    ST{"member exists, measurement is for its<br/>generation and not older than the stored one?<br/>crates/stratum-store/src/lifecycle.rs:897"}
-    SL["Stale, nothing written<br/>crates/stratum-store/src/lifecycle.rs:899"]
-    UP["store size, time, duration and generation,<br/>set over_quota, only for that generation<br/>crates/stratum-store/src/lifecycle.rs:907"]
-    CH{"flag changed?<br/>crates/stratum-store/src/lifecycle.rs:920"}
-    UC["Unchanged, no audit record<br/>crates/stratum-store/src/lifecycle.rs:922"]
-    AQ["member.quota_changed by system, stamped no<br/>earlier than the last audit record<br/>crates/stratum-store/src/lifecycle.rs:932"]
-    RV["Changed, the caller announces a directory revision<br/>crates/stratum-store/src/lifecycle.rs:940"]
+    M0["completed measurement arrives: generation, bytes,<br/>time, duration, and the caller's quota decision<br/>crates/stratum-store/src/lifecycle.rs:931"]
+    ST{"member exists, measurement is for its<br/>generation and not older than the stored one?<br/>crates/stratum-store/src/lifecycle.rs:942"}
+    SL["Stale, nothing written<br/>crates/stratum-store/src/lifecycle.rs:944"]
+    UP["store size, time, duration and generation,<br/>set over_quota, only for that generation<br/>crates/stratum-store/src/lifecycle.rs:952"]
+    CH{"flag changed?<br/>crates/stratum-store/src/lifecycle.rs:965"}
+    UC["Unchanged, no audit record<br/>crates/stratum-store/src/lifecycle.rs:967"]
+    AQ["member.quota_changed by system, stamped no<br/>earlier than the last audit record<br/>crates/stratum-store/src/lifecycle.rs:977"]
+    RV["Changed, the caller announces a directory revision<br/>crates/stratum-store/src/lifecycle.rs:985"]
     M0 --> ST
     ST -- "no" --> SL
     ST -- "yes" --> UP --> CH
@@ -692,13 +700,13 @@ flowchart TB
     CH -- "yes" --> AQ --> RV
 ```
 
-**What it shows.** `record_measurement` stores a completed walk and the flag the caller derived from it, and appends a record only when the flag flips, so periodic measuring does not grow the log (`crates/stratum-store/src/lifecycle.rs:869`, `crates/stratum-store/src/lifecycle.rs:920`). A walk that failed part way is not recorded at all (`crates/stratum-store/src/lifecycle.rs:276`). A size beyond the column's range is stored as the largest value so the flag still lands, and the audit record keeps the measured size (`crates/stratum-store/src/lifecycle.rs:906`, `crates/stratum-store/src/lifecycle.rs:927`).
+**What it shows.** `record_measurement` stores a completed walk and the flag the caller derived from it, and appends a record only when the flag flips, so periodic measuring does not grow the log (`crates/stratum-store/src/lifecycle.rs:914`, `crates/stratum-store/src/lifecycle.rs:965`). A walk that failed part way is not recorded at all (`crates/stratum-store/src/lifecycle.rs:289`). A size beyond the column's range is stored as the largest value so the flag still lands, and the audit record keeps the measured size (`crates/stratum-store/src/lifecycle.rs:951`, `crates/stratum-store/src/lifecycle.rs:972`).
 
 **Why it is this way.** The quota is soft and sampled, and a stale or earlier-generation result cannot clear the flag (`docs/expectations/step-3a.md:108`, `docs/expectations/step-3a.md:110`); E3a.21 requires the flag to be stored and audited when it changes (`docs/expectations/step-3a.md:175`).
 
-**Invariant:** a measurement for another generation, or completed earlier than the stored one, changes nothing, and the update itself is conditional on the generation (`crates/stratum-store/src/lifecycle.rs:897`, `crates/stratum-store/src/lifecycle.rs:909`).
+**Invariant:** a measurement for another generation, or completed earlier than the stored one, changes nothing, and the update itself is conditional on the generation (`crates/stratum-store/src/lifecycle.rs:942`, `crates/stratum-store/src/lifecycle.rs:954`).
 
-**Open:** the store applies a measurement to a member in any state, including `removed` and `cancelled`; only the generation and age guard it (`crates/stratum-store/src/lifecycle.rs:893`).
+**Open:** the store applies a measurement to a member in any state, including `removed` and `cancelled`; only the generation and age guard it (`crates/stratum-store/src/lifecycle.rs:938`).
 
 ## NODE-01.18 The migration chain from schema 1 to schema 4
 
@@ -725,11 +733,11 @@ flowchart TB
 
 **What it shows.** Every migration runs inside the one immediate transaction of the open, in order, and an upgraded file gets exactly one `store.migrated` record naming the version it started from and the grace used (`crates/stratum-store/src/schema.rs:605`, `crates/stratum-store/src/schema.rs:661`). The version 3 step renames `member` to `member_v2`, creates the final table under its own name, copies each row with generation 1, suspension number 0 and the quota flag off, then drops the old table, because the state check is a table constraint that cannot be altered in place (`crates/stratum-store/src/schema.rs:196`, `crates/stratum-store/src/schema.rs:250`, `crates/stratum-store/src/schema.rs:261`). A row already `cancelled` gets `purge_not_before` from its cancellation time plus the grace given to the open, floored at the minimum grace (`crates/stratum-store/src/schema.rs:256`, `crates/stratum-store/src/store.rs:294`). The `store.migrated` record is stamped with the latest time already in the chain, so the chain's times stay non-decreasing (`crates/stratum-store/src/schema.rs:750`).
 
-**Why it is this way.** E3a.23 and E3b.31 require an in-place upgrade to the schema a fresh file has, with the audit chain verifying from a checkpoint taken before it, rollback on failure and a second open changing nothing; Step 3a and Step 3b both require each step to write its own literal version (`docs/expectations/step-3a.md:177`, `docs/expectations/step-3a.md:139`, `docs/expectations/step-3b.md:565`, `docs/expectations/step-3b.md:618`).
+**Why it is this way.** E3a.23 and E3b.31 require an in-place upgrade to the schema a fresh file has, with the audit chain verifying from a checkpoint taken before it, rollback on failure and a second open changing nothing; Step 3a and Step 3b both require each step to write its own literal version (`docs/expectations/step-3a.md:177`, `docs/expectations/step-3a.md:139`, `docs/expectations/step-3b.md:566`, `docs/expectations/step-3b.md:619`).
 
 **Invariant:** the chain cannot skip or repeat a step: each step moves `schema_version` from its own literal source to its own literal target, and the update must change exactly one row (`crates/stratum-store/src/schema.rs:716`, `crates/stratum-store/src/schema.rs:734`, `crates/stratum-store/src/schema.rs:744`, `crates/stratum-store/src/schema.rs:703`).
 
-**Drift (contract vs code):** the contract gives a row already `cancelled` the grace configured at migration (`docs/expectations/step-3a.md:139`); the controller opens the store with `Store::open`, which uses the 30-day default and not `membership.removal_grace_days`, and `open_with_grace` has no caller there (`crates/stratum-store/src/store.rs:276`, `crates/stratum-store/src/store.rs:277`, `crates/stratum-store/src/lifecycle.rs:50`, `crates/stratum-controller/src/boot.rs:186`, `crates/stratum-controller/src/restore.rs:1093`).
+**Drift (contract vs code):** the contract gives a row already `cancelled` the grace configured at migration (`docs/expectations/step-3a.md:139`); the controller opens the store with `Store::open`, which uses the 30-day default and not `membership.removal_grace_days`, and `open_with_grace` has no caller there (`crates/stratum-store/src/store.rs:276`, `crates/stratum-store/src/store.rs:277`, `crates/stratum-store/src/lifecycle.rs:63`, `crates/stratum-controller/src/boot.rs:186`, `crates/stratum-controller/src/restore.rs:1172`).
 
 ## NODE-01.19 An application key record and its transitions
 
@@ -752,53 +760,108 @@ stateDiagram-v2
     note right of Created
         disabled at key revision 1, key.created,
         refused unless the owner holds that generation
-        crates/stratum-store/src/app_key.rs:495
-        crates/stratum-store/src/app_key.rs:513
+        crates/stratum-store/src/app_key.rs:686
+        crates/stratum-store/src/app_key.rs:704
     end note
     note right of Held
         reason set drawn from suspension, application,
         withdrawal and restore, each change raises the revision
-        crates/stratum-store/src/app_key.rs:618
-        crates/stratum-store/src/app_key.rs:692
+        crates/stratum-store/src/app_key.rs:809
+        crates/stratum-store/src/app_key.rs:883
     end note
     note right of PendingDestroy
         disabled and never re-enabled
-        crates/stratum-store/src/app_key.rs:553
-        crates/stratum-store/src/app_key.rs:468
+        crates/stratum-store/src/app_key.rs:744
+        crates/stratum-store/src/app_key.rs:477
     end note
     note right of Destroyed
         enabled cleared, revision raised, key.destroyed
-        crates/stratum-store/src/app_key.rs:744
-        crates/stratum-store/src/app_key.rs:759
+        crates/stratum-store/src/app_key.rs:935
+        crates/stratum-store/src/app_key.rs:950
     end note
 ```
 
-**What it shows.** The store keeps the desired state of each application key and the signer's last confirmation of it; the signer itself knows only enabled or disabled at a revision (`crates/stratum-store/src/app_key.rs:1`). Every transition is one conditional update guarded by the key's state and generation, followed by its audit record in the same transaction; a failed guard returns an error before any write and appends nothing (`crates/stratum-store/src/app_key.rs:553`, `crates/stratum-store/src/app_key.rs:575`, `crates/stratum-store/src/app_key.rs:580`). Adding a reason disables the key and raises the key revision; clearing the last reason, with no destruction pending, enables it at the next revision and writes `key.enabled` (`crates/stratum-store/src/app_key.rs:612`, `crates/stratum-store/src/app_key.rs:680`, `crates/stratum-store/src/app_key.rs:708`). Only `suspension` and `restore` can be cleared: `withdrawal` ends in destruction and `application` is never lifted, so clearing either is `InvalidTransition` and writes nothing (`crates/stratum-store/src/app_key.rs:673`, `crates/stratum-store/src/app_key.rs:677`). Suspension and resume reach the same columns from inside the member transaction (`crates/stratum-store/src/app_key.rs:354`, `crates/stratum-store/src/app_key.rs:407`, NODE-01.15). A restore marks every undestroyed key with the reason `restore`, clears the cached confirmations and audits each as `operator`, naming the operation the caller passes; `mark_all_app_keys_restored_with_operation` is the only form, the one without an operation having been removed (`crates/stratum-store/src/app_key.rs:832`, `crates/stratum-store/src/app_key.rs:862`, `crates/stratum-store/src/app_key.rs:873`). A confirmation is not overwritten by a lower revision from the same signer boot (`crates/stratum-store/src/app_key.rs:778`). The remote half, where the signer holds the key, is FLOW-05.
+**What it shows.** The store keeps the desired state of each application key and the signer's last confirmation of it; the signer itself knows only enabled or disabled at a revision (`crates/stratum-store/src/app_key.rs:1`). Every transition is one conditional update guarded by the key's state and generation, followed by its audit record in the same transaction; a failed guard returns an error before any write and appends nothing (`crates/stratum-store/src/app_key.rs:744`, `crates/stratum-store/src/app_key.rs:766`, `crates/stratum-store/src/app_key.rs:771`). Adding a reason disables the key and raises the key revision; clearing the last reason, with no destruction pending, enables it at the next revision and writes `key.enabled` (`crates/stratum-store/src/app_key.rs:803`, `crates/stratum-store/src/app_key.rs:871`, `crates/stratum-store/src/app_key.rs:899`). Only `suspension` and `restore` can be cleared: `withdrawal` ends in destruction and `application` is never lifted, so clearing either is `InvalidTransition` and writes nothing (`crates/stratum-store/src/app_key.rs:864`, `crates/stratum-store/src/app_key.rs:868`). Suspension and resume reach the same columns from inside the member transaction (`crates/stratum-store/src/app_key.rs:357`, `crates/stratum-store/src/app_key.rs:410`, NODE-01.15). A restore marks every undestroyed key with the reason `restore`, clears the cached confirmations and audits each as `operator`, naming the operation the caller passes; `mark_all_app_keys_restored_with_operation` is the only form, the one without an operation having been removed (`crates/stratum-store/src/app_key.rs:1023`, `crates/stratum-store/src/app_key.rs:1053`, `crates/stratum-store/src/app_key.rs:1064`). A confirmation is not overwritten by a lower revision from the same signer boot (`crates/stratum-store/src/app_key.rs:969`). The remote half, where the signer holds the key, is FLOW-05.
 
-**Why it is this way.** The contract lists the key's stored fields and its four transitions, orders every change by revision and requires every transition to be audited and conditional (`docs/expectations/step-3b.md:168`, `docs/expectations/step-3b.md:174`, `docs/expectations/step-3b.md:617`). E3b.4 requires keys restored disabled with the reason `restore` (`docs/expectations/step-3b.md:586`).
+**Why it is this way.** The contract lists the key's stored fields and its four transitions, orders every change by revision and requires every transition to be audited and conditional (`docs/expectations/step-3b.md:168`, `docs/expectations/step-3b.md:174`, `docs/expectations/step-3b.md:618`). E3b.4 requires keys restored disabled with the reason `restore` (`docs/expectations/step-3b.md:587`).
 
-**Invariant:** a transition whose guard fails changes nothing and writes no audit record: `enable_app_key`, `disable_app_key`, `clear_app_key_disable_reason` and `mark_app_key_destroyed` return `InvalidTransition` before the audit append, and each update repeats the guard in its `WHERE` clause (`crates/stratum-store/src/app_key.rs:558`, `crates/stratum-store/src/app_key.rs:566`, `crates/stratum-store/src/app_key.rs:630`, `crates/stratum-store/src/app_key.rs:705`, `crates/stratum-store/src/app_key.rs:755`).
+**Invariant:** a transition whose guard fails changes nothing and writes no audit record: `enable_app_key`, `disable_app_key`, `clear_app_key_disable_reason` and `mark_app_key_destroyed` return `InvalidTransition` before the audit append, and each update repeats the guard in its `WHERE` clause (`crates/stratum-store/src/app_key.rs:749`, `crates/stratum-store/src/app_key.rs:757`, `crates/stratum-store/src/app_key.rs:821`, `crates/stratum-store/src/app_key.rs:896`, `crates/stratum-store/src/app_key.rs:946`).
 
-**Invariant:** a key that is destroyed, or that carries any disable reason, is stored disabled, and a destroyed key is never re-enabled: the table check refuses the combination and `enable_app_key` refuses a destroyed or pending key (`crates/stratum-store/src/schema.rs:332`, `crates/stratum-store/src/schema.rs:333`, `crates/stratum-store/src/app_key.rs:553`).
+**Invariant:** a key that is destroyed, or that carries any disable reason, is stored disabled, and a destroyed key is never re-enabled: the table check refuses the combination and `enable_app_key` refuses a destroyed or pending key (`crates/stratum-store/src/schema.rs:332`, `crates/stratum-store/src/schema.rs:333`, `crates/stratum-store/src/app_key.rs:744`).
 
-**Open:** `record_app_key` and `enable_app_key` check the owner's generation or the key's own state but not the owner's member state, so a key created for a suspended owner has no `suspension` reason and could be enabled; only the directory's join on the owner being `active` keeps it from being listed (`crates/stratum-store/src/app_key.rs:495`, `crates/stratum-store/src/app_key.rs:553`, `crates/stratum-store/src/app_key.rs:956`).
+**Open:** `record_app_key` and `enable_app_key` check the owner's generation or the key's own state but not the owner's member state, so a key created for a suspended owner has no `suspension` reason and could be enabled; only the directory's join on the owner being `active` keeps it from being listed (`crates/stratum-store/src/app_key.rs:686`, `crates/stratum-store/src/app_key.rs:744`, `crates/stratum-store/src/app_key.rs:1147`).
 
 ## NODE-01.20 Which application keys the directory lists
 
 ```mermaid
 flowchart TB
-    G0["handle holds schema 4, else no keys<br/>crates/stratum-store/src/app_key.rs:938"]
-    K1["undestroyed, not pending destruction, enabled<br/>crates/stratum-store/src/app_key.rs:947"]
-    K2["no disable reason of any of the four kinds<br/>crates/stratum-store/src/app_key.rs:950"]
-    K3["signer confirmed enabled at exactly the current key revision<br/>crates/stratum-store/src/app_key.rs:954"]
-    K4["owner is active, in the key's generation<br/>crates/stratum-store/src/app_key.rs:956"]
-    K5["its application, if a row exists, is not disabled<br/>crates/stratum-store/src/app_key.rs:958"]
-    LI["listed with its owner, ordered by public key<br/>crates/stratum-store/src/app_key.rs:959"]
+    G0["handle holds schema 4, else no keys<br/>crates/stratum-store/src/app_key.rs:1129"]
+    K1["undestroyed, not pending destruction, enabled<br/>crates/stratum-store/src/app_key.rs:1138"]
+    K2["no disable reason of any of the four kinds<br/>crates/stratum-store/src/app_key.rs:1141"]
+    K3["signer confirmed enabled at exactly the current key revision<br/>crates/stratum-store/src/app_key.rs:1145"]
+    K4["owner is active, in the key's generation<br/>crates/stratum-store/src/app_key.rs:1147"]
+    K5["its application, if a row exists, is not disabled<br/>crates/stratum-store/src/app_key.rs:1149"]
+    LI["listed with its owner, ordered by public key<br/>crates/stratum-store/src/app_key.rs:1150"]
     G0 --> K1 --> K2 --> K3 --> K4 --> K5 --> LI
 ```
 
-**What it shows.** `directory_app_keys` is one query: a key is listed only when every step above holds, so a key the signer has not yet confirmed at the current revision is not published even though the store holds it enabled (`crates/stratum-store/src/app_key.rs:937`). The joins to `installation` and `application` are left joins, so a key whose installation row does not exist is judged on the other conditions (`crates/stratum-store/src/app_key.rs:945`, `crates/stratum-store/src/app_key.rs:946`). A read-only handle on an older file lists nothing, because the tables do not exist there (`crates/stratum-store/src/app_key.rs:938`).
+**What it shows.** `directory_app_keys` is one query: a key is listed only when every step above holds, so a key the signer has not yet confirmed at the current revision is not published even though the store holds it enabled (`crates/stratum-store/src/app_key.rs:1128`). The joins to `installation` and `application` are left joins, so a key whose installation row does not exist is judged on the other conditions (`crates/stratum-store/src/app_key.rs:1136`, `crates/stratum-store/src/app_key.rs:1137`). A read-only handle on an older file lists nothing, because the tables do not exist there (`crates/stratum-store/src/app_key.rs:1129`).
 
-**Why it is this way.** The directory carries `app_keys` for enabled keys only, and a key is listed after the signer has enabled it and the enable is confirmed, never before (`docs/expectations/step-3b.md:484`, `docs/expectations/step-3b.md:176`). The gate side of the list is NODE-04 and the custody side is FLOW-05.
+**Why it is this way.** The directory carries `app_keys` for enabled keys only, and a key is listed after the signer has enabled it and the enable is confirmed, never before (`docs/expectations/step-3b.md:485`, `docs/expectations/step-3b.md:176`). The gate side of the list is NODE-04 and the custody side is FLOW-05.
 
-**Invariant:** the listing cannot include a key whose confirmation is for an older revision: the comparison is to the key's own `key_rev` in the same row (`crates/stratum-store/src/app_key.rs:955`).
+**Invariant:** the listing cannot include a key whose confirmation is for an older revision: the comparison is to the key's own `key_rev` in the same row (`crates/stratum-store/src/app_key.rs:1146`).
+
+## NODE-01.21 The Step 3b tables and the operations that now write them
+
+```mermaid
+flowchart TB
+    subgraph app["application.rs"]
+        AP["approve, insert approved<br/>crates/stratum-store/src/application.rs:306"]
+        AW["withdraw and re-approve, guarded by state<br/>crates/stratum-store/src/application.rs:431"]
+        AD["disable, final: reason application on keys,<br/>leases revoked, jobs cancelled<br/>crates/stratum-store/src/application.rs:547"]
+    end
+    subgraph inst["installation.rs"]
+        IC["create with no key, pending_consent<br/>crates/stratum-store/src/installation.rs:696"]
+        IA["attach key and one offered grant row per container<br/>crates/stratum-store/src/installation.rs:810"]
+        IK["consent, combined hash in constant time<br/>crates/stratum-store/src/installation.rs:908"]
+        IW["withdraw, cleanup, resume after restore<br/>crates/stratum-store/src/installation.rs:1026"]
+    end
+    subgraph jl["job.rs and lease.rs"]
+        JC["create_job, skip_periods, eligible_jobs<br/>crates/stratum-store/src/job.rs:559"]
+        LC["claim, start, record_result, end, expire<br/>crates/stratum-store/src/lease.rs:580"]
+        RC["revoke_and_cancel, one function for every scope<br/>crates/stratum-store/src/lease.rs:411"]
+    end
+    LF["suspend and remove call revoke_and_cancel<br/>in the member transaction<br/>crates/stratum-store/src/lifecycle.rs:517"]
+    AD --> RC
+    IW --> RC
+    LF --> RC
+```
+
+**What it shows.** Every transition is guarded by its source state in SQL, and a concurrent change is refused as an invalid transition (`crates/stratum-store/src/application.rs:439`). An installation is committed before its key exists, and the key and grant rows are attached by a separate system transaction (`crates/stratum-store/src/installation.rs:15`, `crates/stratum-store/src/installation.rs:756`). Revocation is one function over three scopes, installation, owner and application, revoking current leases and cancelling pending and running jobs with an audit record each (`crates/stratum-store/src/lease.rs:315`, `crates/stratum-store/src/lease.rs:435`, `crates/stratum-store/src/lease.rs:468`). The store parses no manifest and checks no image (`crates/stratum-store/src/application.rs:15`). Twenty new audit names are reserved (`crates/stratum-store/src/audit.rs:88`, `crates/stratum-store/src/audit.rs:129`). A member's removal now writes `installation.removed` for each of its open installations in the same transaction (`crates/stratum-store/src/lifecycle.rs:781`, `crates/stratum-store/src/installation.rs:615`).
+
+**Why it is this way.** Revision 1 guards every lifecycle transition by its source state and generation (`docs/expectations/step-3b.md:803`); revision 2 adds no schema (`docs/expectations/step-3b.md:814`). ADR D06 has the intent committed before the external effect, here the signer's key (`docs/design/ADR.md:12`).
+
+**Debt:** the schedule bounds and the eight-container limit are defined in the store and again in `stratum-node-core` (`crates/stratum-store/src/installation.rs:48`, `crates/stratum-store/src/installation.rs:51`).
+
+**Drift (doc vs code):** the crate documentation still names schema version 3 as the current version (`crates/stratum-store/src/lib.rs:30`); it is 4 (`crates/stratum-store/src/schema.rs:38`).
+
+## NODE-01.22 An installation's states
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending_consent: create, owner active, application approved, crates/stratum-store/src/installation.rs:696
+    pending_consent --> pending_consent: key attached, grant offered, crates/stratum-store/src/installation.rs:800
+    pending_consent --> active: consent with the combined hash, crates/stratum-store/src/installation.rs:916
+    pending_consent --> withdrawn: withdraw, crates/stratum-store/src/installation.rs:1000
+    active --> withdrawn: withdraw, crates/stratum-store/src/installation.rs:1000
+    pending_consent --> removed: member removed, crates/stratum-store/src/installation.rs:603
+    active --> removed: member removed, crates/stratum-store/src/installation.rs:603
+    withdrawn --> [*]
+    removed --> [*]
+```
+
+**What it shows.** `withdrawn` and `removed` are final, and a withdrawn installation stays withdrawn when its member is removed (`crates/stratum-store/src/installation.rs:13`). Consent needs a key and grant rows and the owner active in the installation's generation (`crates/stratum-store/src/installation.rs:898`, `crates/stratum-store/src/installation.rs:902`). Each grant row moves on its own, `offered`, `consented`, `withdrawn`, `cleanup_reported` (`crates/stratum-store/src/installation.rs:142`, `crates/stratum-store/src/installation.rs:1119`). Resume after a restore keeps the installation `active` and removes only the key's `restore` reason (`crates/stratum-store/src/installation.rs:1211`).
+
+**Why it is this way.** The contract's installation table (`docs/expectations/step-3b.md:146`).
+
+**Open:** the store accepts any workspace mode at create; refusing all but `none` is the controller's, until Step 3b-3 reserves slots (`crates/stratum-store/src/installation.rs:703`).

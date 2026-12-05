@@ -11,19 +11,13 @@
 //! An unreachable runner is never evidence that work stopped: a caller that
 //! gets [`RunnerError::is_unreachable`] keeps the part at `stopping`.
 
-#![allow(
-    dead_code,
-    reason = "wave-1 engineers E and F call these; remove once they do (Step 3b-2 wave 1)"
-)]
-
 use std::path::Path;
 use std::sync::Arc;
 
-use stratum_node_core::{DidNostr, ImageId};
+use stratum_node_core::DidNostr;
 use stratum_work_wire::lease::LeaseId;
 use stratum_work_wire::runner::{
-    ClientError, ContainerList, CreateRequest, Created, ImageFacts, Info, OwnerStopped,
-    RunnerClient, Stopped,
+    ClientError, ContainerList, CreateRequest, Created, Info, RunnerClient,
 };
 
 /// Why a call to the runner failed (see [`ServerHandle::runner_info`](crate::ServerHandle::runner_info)).
@@ -111,15 +105,6 @@ impl RunnerHandle {
         self.call(RunnerClient::info).await
     }
 
-    /// `GET /v1/images/{image_id}`; `Ok(None)` when the image is absent.
-    ///
-    /// # Errors
-    ///
-    /// [`RunnerError`] when the call fails.
-    pub(crate) async fn image(&self, image: ImageId) -> Result<Option<ImageFacts>, RunnerError> {
-        self.call(move |client| client.image(&image)).await
-    }
-
     /// `POST /v1/containers`. The request (and its lease secret) moves to
     /// the blocking thread and is dropped there after sending.
     ///
@@ -129,24 +114,6 @@ impl RunnerHandle {
     /// interrupted call leaves the create's outcome unknown.
     pub(crate) async fn create(&self, request: CreateRequest) -> Result<Created, RunnerError> {
         self.call(move |client| client.create(&request)).await
-    }
-
-    /// `POST /v1/containers/{lease}/stop`.
-    ///
-    /// # Errors
-    ///
-    /// [`RunnerError`] when the call fails.
-    pub(crate) async fn stop(&self, lease: LeaseId) -> Result<Stopped, RunnerError> {
-        self.call(move |client| client.stop(&lease)).await
-    }
-
-    /// `POST /v1/owners/{pk}/stop`.
-    ///
-    /// # Errors
-    ///
-    /// [`RunnerError`] when the call fails.
-    pub(crate) async fn stop_owner(&self, owner: DidNostr) -> Result<OwnerStopped, RunnerError> {
-        self.call(move |client| client.stop_owner(&owner)).await
     }
 
     /// `GET /v1/containers[?owner=<hex>]`.

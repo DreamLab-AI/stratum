@@ -50,6 +50,7 @@ Exit codes:
       (what was written is removed)
   43  app withdraw/cleanup: the ACL cleanup is still pending
   44  an ACL holds a statement the client does not evaluate (nothing written)
+  45  runner_unavailable     46  signer_unavailable
   64  invalid command line
 
 Server errors are printed as `code: message`.";

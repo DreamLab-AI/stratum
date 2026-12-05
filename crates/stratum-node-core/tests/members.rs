@@ -36,6 +36,8 @@ fn error_codes_have_the_contract_statuses() {
         ("workspace_unavailable", 409),
         ("container_identity_conflict", 409),
         ("create_expired", 409),
+        ("runner_unavailable", 503),
+        ("signer_unavailable", 503),
     ];
     assert_eq!(ErrorCode::ALL.len(), expected.len(), "defined error codes");
     for (code, status) in expected {

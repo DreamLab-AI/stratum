@@ -69,6 +69,12 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 21 | A server error code the client does not know |
 | 22–33 | `request_timeout`, `capacity_exhausted`, `invitation_refused`, `invitations_disabled`, `gate_unavailable`, `too_many_requests` (also `rate_limited`), `misdirected_request`, `method_not_allowed`, `insufficient_storage`, `precondition_failed`, `bad_gateway`, `gateway_timeout` |
 | 34–36, 38 | `suspended`, `archive_required`, `pod_data_present`, `pod_unavailable`. Code 37 is unassigned: an earlier pre-release gave it to `lease_expired`, which is the gate's log name for a decision, never a wire code, and now exits 21 like any unknown server code. 38 was not renumbered. |
+| 39 | `workspace_unavailable` |
+| 40 | `application_unavailable` |
+| 41 | `image_absent` or `image_has_volumes` |
+| 42 | The grant was not confirmed: consent refused (the ACLs written are removed), or an ACL read back differs from what was written |
+| 43 | A withdrawn grant's ACL clean-up is still pending |
+| 44 | A governing ACL holds a statement the client does not evaluate |
 | 64 | Invalid command line, or a command that needs `--key-file` without one |
 
 `app_forbidden` exits with the status of `forbidden` (12). For `suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`, `pod_unavailable`, `insufficient_storage`, `app_forbidden` and `rate_limited` a `hint:` line says what to do (the `hint` member under `--json`).
@@ -98,3 +104,17 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 - **It does not talk to anything but loopback**, and it does not run on non-Unix systems. There is no TLS transport until the public origin step.
 - **An export is not a snapshot.** Entries that change or vanish during the walk are reported, not prevented.
 - **An export's two files are not placed atomically.** The archive is placed first and the manifest last, so a manifest always describes the archive beside it, but a failure between the two leaves an archive with no manifest. Concurrent forced exports to one name are not coordinated.
+
+## Step 3b-2 additions
+
+Step 3b-2 is built on main and not yet proven end to end or on the host. The node image installs the published client at a pinned version (`STRATUM_VERSION`, checked against a committed checksum), so these commands are in the image only if that version carries them.
+
+**Administrator commands** (loopback API): `stratum application add <manifest>` (at most 256 KiB, checked locally against the widest ceilings the schema allows, then approved by the node, which checks it against its own; an answer naming another image is refused), `application list`, `application withdraw <id>`, `application approve <id>` (re-approve a withdrawn one), `application disable <id>` (asks for confirmation; final), and `stratum installations` (every installation).
+
+**Member commands** (through the gate, `--origin` and `--connect`): `stratum app catalogue`, `app install <application> [--schedule <secs>] [--workspace none] [--operation-id <id>]`, `app list`, `app show <id>`, `app jobs <id>`, `app run <id> --period <n>`, `app withdraw <id>`, `app cleanup <id>`, `app resume <id>`.
+
+`app install` re-renders the offered grant from the manifest and compares it with the node's byte for byte, refuses an offered key equal to the member's own, plans each container's ACL in manifest order and prints a preview (installation, owner, application, image, key, schedule, workspace, grant hash, the ACL diffs). After confirmation it writes each ACL conditionally on the ETag it read (retrying a lost race up to five times), reads it back and compares statements, then sends consent with the grant hash and `read_back: true`. A refused consent removes what was written and exits 42; a lost answer leaves the ACLs and says how to check. `app withdraw` withdraws, then removes this installation's rule from each container and reports each clean-up; anything left pending exits 43.
+
+**Restricted WAC.** The client evaluates only `acl:Authorization` statements with `acl:agent` (an IRI), `acl:agentClass foaf:Agent`, `acl:accessTo` and `acl:default` within the same pod and origin, and the modes Read, Write, Append and Control; anything else is refused with exit 44 rather than guessed at. It copies every inherited rule whose `acl:default` covers the container, never gives the application `Control`, and never gives everyone `Control`. `oxttl` is now a normal dependency, used for this parsing only.
+
+Known limits: the exit-code documentation gives `invalid` as HTTP 422, while an invalid manifest is 400; twelve job-only codes have no exit of their own and exit 21; the `workspace_unavailable` hint says no slot exists in this release.

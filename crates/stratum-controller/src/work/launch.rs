@@ -19,7 +19,7 @@
 //!    [`OwnerWork`](super::owners::OwnerWork) before the lock is released,
 //!    and the launch gives up: the secret is gone with the request, and the
 //!    reconcile judges the lease as a lost claim once the runner's list can
-//!    show what happened. An answer records `create_finished`.
+//!    show what happened.
 //!    - 409 `create_expired`: the runner never began it; the lease expires
 //!      without counting.
 //!    - another 4xx (`image_absent`, `image_has_volumes`,
@@ -28,7 +28,8 @@
 //!      the lease expires **counting** the attempt, so the job fails after
 //!      three.
 //!    - `limits_verified: false`: the runner has already killed it; the
-//!      attempt fails (`limits_not_applied`), counted.
+//!      attempt fails, counted, with outcome `limits_not_applied`
+//!      (`ExpiryCause::LimitsNotApplied`).
 //! 4. **Re-check** under the lock; stale → wake the workers (the
 //!    enforcement worker stops the container) and stop.
 //! 5. **Open the signing window** with `until` = the lease deadline (claim
@@ -139,17 +140,13 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
     let limit = not_after();
     let request = create_request(launch, limit);
     let created = match runner.create(request).await {
-        Ok(created) => {
-            guard.create_finished(MonoNanos::now());
-            created
-        }
+        Ok(created) => created,
         Err(err) if outcome_unknown(&err) => {
             guard.record_unknown_create(lease, limit);
             tracing::warn!(lease = %lease, error = %err, "a create's outcome is unknown");
             return Ended::Unknown;
         }
         Err(err) => {
-            guard.create_finished(MonoNanos::now());
             let counted = refusal_counts(&err);
             tracing::warn!(lease = %lease, error = %err, counted, "the runner refused a create");
             expire(
@@ -166,15 +163,7 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
     };
     if !created.limits_verified {
         tracing::warn!(lease = %lease, "limits not applied: the attempt fails");
-        expire(
-            app,
-            lease,
-            owner,
-            ExpiryCause::ClaimLost {
-                container_started: true,
-            },
-        )
-        .await;
+        expire(app, lease, owner, ExpiryCause::LimitsNotApplied).await;
         return Ended::Refused;
     }
     if !launchable(app, lease).await {

@@ -12,6 +12,7 @@
 //! and enforcement with real binaries. Not isolation: jobs run as host
 //! processes of the test user, with no namespaces (plan §5.3).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
@@ -24,12 +25,13 @@ use std::time::{Duration, Instant};
 use rustix::process::{kill_process_group, Pid, Signal};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
+use stratum_store::Store;
 use stratum_work_wire::runner::RunnerClient;
 use tempfile::TempDir;
 
 use super::binaries::work_binaries;
 use super::process::{Proc, Stream};
-use super::stack::Stack;
+use super::stack::{Run, Stack, Tenant};
 use super::{eventually, path_str, random_hex16, write_file};
 
 /// How long a process may take to start and answer.
@@ -555,10 +557,15 @@ pub(crate) struct WorkDirs {
     pub(crate) docker: PathBuf,
     /// The proxy's and runner's logs.
     pub(crate) logs: PathBuf,
-    _root: TempDir,
+    root: TempDir,
 }
 
 impl WorkDirs {
+    /// The temporary root holding every directory of the work stack.
+    pub(crate) fn root(&self) -> &Path {
+        self.root.path()
+    }
+
     /// Fresh, empty directories.
     pub(crate) fn new() -> Self {
         let root = tempfile::Builder::new()
@@ -577,7 +584,7 @@ impl WorkDirs {
             cgroup: at("cgroup"),
             docker: at("docker"),
             logs: at("logs"),
-            _root: root,
+            root,
         };
         let lease_socket = dirs.leases.join("0".repeat(32)).join("pod.sock");
         for socket in [
@@ -677,6 +684,10 @@ pub(crate) struct WorkStack {
     proxy: Service,
     /// The gate proxy-listener address the running proxy was given.
     proxy_gate: Option<SocketAddr>,
+    /// Every client run the scenario helpers made, as printed (status,
+    /// standard output and error): the error bodies the secret search
+    /// covers.
+    transcript: std::cell::RefCell<Vec<String>>,
     /// The node: signer, controller, pod server and gate.
     pub(crate) node: Stack,
     // Last, so every process above is gone before the directories.
@@ -697,14 +708,25 @@ impl WorkStack {
     /// As [`WorkStack::fresh`], with the fake engine holding `images`. The
     /// controller is started with [`WorkDirs::controller_args`].
     pub(crate) fn fresh_with(images: Vec<JobImage>, sets: &[&str]) -> Self {
+        let mut stack = Self::unclaimed_with(images);
+        stack.node.claim_fresh(sets);
+        stack
+    }
+
+    /// Every part started, the controller with [`WorkDirs::controller_args`]
+    /// and the fake engine holding `images`, the node not yet claimed. The
+    /// runner and the proxy start before the claim: `stratum setup` claims
+    /// only an `unconfigured` node, and an unreachable runner degrades one.
+    pub(crate) fn unclaimed_with(images: Vec<JobImage>) -> Self {
         let dirs = WorkDirs::new();
         let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, images);
-        let node = Stack::fresh_with_controller_args(dirs.controller_args(), sets);
+        let node = Stack::start_unclaimed_with_controller_args(dirs.controller_args());
         let mut stack = Self {
             fake,
             runner: Service::new("runner", &dirs.logs),
             proxy: Service::new("proxy", &dirs.logs),
             proxy_gate: None,
+            transcript: std::cell::RefCell::default(),
             node,
             dirs,
         };
@@ -863,7 +885,7 @@ impl WorkStack {
             .node
             .admin(&["--json", "application", "add", path_str(&file), "--yes"])
             .ok();
-        let json = run.json();
+        let json = result_of(&run.json());
         assert_eq!(json["state"], "approved", "{run}");
         json["application"]
             .as_str()
@@ -913,6 +935,498 @@ impl WorkStack {
         .collect::<Vec<_>>()
         .join("\n")
     }
+}
+
+/// The member-facing and job-facing steps of a scenario, through the real
+/// client (`stratum app …`) and the store. Every client run is kept for the
+/// secret search ([`WorkStack::assert_no_secret_anywhere`]).
+impl WorkStack {
+    /// Runs `stratum` as `tenant` through the gate, keeping its output.
+    pub(crate) fn as_member(&self, tenant: &Tenant, args: &[&str]) -> Run {
+        let run = self.node.tenant(tenant, args);
+        self.transcript.borrow_mut().push(run.to_string());
+        run
+    }
+
+    /// Runs `stratum` signed with the administrator's key through the
+    /// gate, as a member would (`--origin`, `--connect`), keeping its
+    /// output: the administrator's key on a tenant route (E3b.6).
+    pub(crate) fn as_admin_member(&self, args: &[&str]) -> Run {
+        let connect = self.node.gate().to_string();
+        let mut all = vec!["--key-file", path_str(&self.node.admin_key)];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--origin", super::ORIGIN, "--connect", &connect]);
+        let run = super::stack::stratum(&all);
+        self.transcript.borrow_mut().push(run.to_string());
+        run
+    }
+
+    /// Runs `stratum` as the administrator, keeping its output.
+    pub(crate) fn as_admin(&self, args: &[&str]) -> Run {
+        let run = self.node.admin(args);
+        self.transcript.borrow_mut().push(run.to_string());
+        run
+    }
+
+    /// A new member named `name`, admitted (`active`), with
+    /// `reports-input/` holding one file, `input`: the listing the report
+    /// application reads.
+    pub(crate) fn member(&self, name: &str, input: &[u8]) -> Tenant {
+        let tenant = self.node.new_tenant(name);
+        self.node.admit(&tenant);
+        self.node.put(&tenant, "reports-input/in.txt", input).ok();
+        tenant
+    }
+
+    /// `stratum app install <application> --yes` as `tenant` with `extra`
+    /// flags: the client previews, writes and reads back each granted
+    /// container's ACL, then consents. Returns the client's report; the
+    /// installation is `active`.
+    pub(crate) fn install(&self, tenant: &Tenant, application: &str, extra: &[&str]) -> Value {
+        let mut args = vec!["--json", "app", "install", application, "--yes"];
+        args.extend_from_slice(extra);
+        let run = self.as_member(tenant, &args).ok();
+        let report = run.json();
+        assert_eq!(report["consented"], true, "{run}");
+        let installation = report["installation"]
+            .as_str()
+            .unwrap_or_else(|| panic!("an installation ID: {run}"));
+        let shown = self.show_installation(tenant, installation);
+        assert_eq!(shown["state"], "active", "{shown}");
+        report
+    }
+
+    /// `stratum app show <installation>` as `tenant`.
+    pub(crate) fn show_installation(&self, tenant: &Tenant, installation: &str) -> Value {
+        self.as_member(tenant, &["--json", "app", "show", installation])
+            .ok()
+            .json()
+    }
+
+    /// `stratum app run <installation> --period <period> --yes` as
+    /// `tenant`; the node's answer (`job`, `state`).
+    pub(crate) fn run_period(&self, tenant: &Tenant, installation: &str, period: u64) -> Value {
+        let period = period.to_string();
+        let run = self
+            .as_member(
+                tenant,
+                &[
+                    "--json",
+                    "app",
+                    "run",
+                    installation,
+                    "--period",
+                    &period,
+                    "--yes",
+                ],
+            )
+            .ok();
+        result_of(&run.json())
+    }
+
+    /// The jobs of `installation` as `stratum app jobs` shows them to
+    /// `tenant`.
+    pub(crate) fn jobs(&self, tenant: &Tenant, installation: &str) -> Vec<Value> {
+        let run = self
+            .as_member(tenant, &["--json", "app", "jobs", installation])
+            .ok();
+        run.json()["jobs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| panic!("a job list: {run}"))
+    }
+
+    /// Waits up to `timeout` until the job of `installation` for `period`
+    /// satisfies `done`, and returns it; panics with every log otherwise.
+    pub(crate) fn wait_job(
+        &self,
+        tenant: &Tenant,
+        installation: &str,
+        period: u64,
+        timeout: Duration,
+        done: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let job = self
+                .jobs(tenant, installation)
+                .into_iter()
+                .find(|job| job["period"] == period);
+            if let Some(job) = job.filter(|job| done(job)) {
+                return job;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the job of {installation} for period {period} did not settle within \
+                 {timeout:?}: {:?}\n{}",
+                self.jobs(tenant, installation),
+                self.all_logs()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Every audit record so far, as (action, detail), read from the live
+    /// store.
+    pub(crate) fn audit(&self) -> Vec<(String, BTreeMap<String, String>)> {
+        let store = Store::open_read_only(self.node.dirs.state.join("stratum.db"))
+            .expect("open the store read-only");
+        store
+            .audit_entries(0, 100_000)
+            .expect("audit entries")
+            .iter()
+            .map(|entry| {
+                let record = entry.record();
+                (
+                    record.action().to_owned(),
+                    record
+                        .detail()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// The audit records of `action` whose details mention `needle` (an
+    /// installation, job or lease ID).
+    pub(crate) fn audited(&self, action: &str, needle: &str) -> usize {
+        self.audit()
+            .iter()
+            .filter(|(name, detail)| name == action && detail.values().any(|v| v.contains(needle)))
+            .count()
+    }
+
+    /// Makes the next container start wait at the fake's `start_after`
+    /// hold, so its lease secret can be read ([`WorkStack::held_secret`]).
+    pub(crate) fn hold_starts(&self) {
+        self.fake.behaviour(&json!({ "holds": ["start_after"] }));
+    }
+
+    /// Waits for a start held by [`WorkStack::hold_starts`], reads the held
+    /// container's lease secret from the engine's inspect answer (the
+    /// daemon shows `Config.Env`, as the contract's trust boundary says),
+    /// lifts the hold and lets the start go on. Returns the secret's hex.
+    pub(crate) fn held_secret(&self) -> String {
+        self.wait_for(Point::Held("start_after"), START);
+        let held = self.fake.held();
+        let name = held
+            .iter()
+            .find(|h| h["point"] == "start_after")
+            .and_then(|h| h["name"].as_str())
+            .unwrap_or_else(|| panic!("a held start names its container: {held:?}"))
+            .to_owned();
+        let secret = self.secret_of(&name);
+        self.fake.behaviour(&json!({}));
+        self.fake.release(None);
+        secret
+    }
+
+    /// As [`WorkStack::held_secret`], without a hold: waits until exactly
+    /// `n` containers are running at once and every one of them has written
+    /// `marker` to its standard error (a report paused by its pause file
+    /// writes `"paused"`), then reads each one's lease secret from the
+    /// engine's inspect answer. The jobs are still running when it returns.
+    ///
+    /// Holding several starts at once across owners is not possible: the
+    /// controller's unscoped container list takes the runner's all-owners
+    /// lock, which queues behind a held create and holds every later create
+    /// back (see the wave-2 report).
+    pub(crate) fn running_secrets(&self, n: usize, marker: &str) -> Vec<String> {
+        let deadline = Instant::now() + START;
+        let names = loop {
+            let running: Vec<Value> = self
+                .fake
+                .containers()
+                .into_iter()
+                .filter(|c| c["state"] == "running")
+                .collect();
+            let all_marked = running.iter().all(|c| {
+                c["stderr"]
+                    .as_str()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .is_some_and(|text| text.contains(marker))
+            });
+            if running.len() == n && all_marked {
+                break running
+                    .iter()
+                    .filter_map(|c| c["name"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{n} containers were not running together with {marker:?} within {START:?}: \
+                 {running:?}\n{}",
+                self.all_logs()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        names.iter().map(|name| self.secret_of(name)).collect()
+    }
+
+    /// The lease secret of container `name`, from the engine's inspect
+    /// answer.
+    fn secret_of(&self, name: &str) -> String {
+        let (status, inspect) = self
+            .fake
+            .call("GET", &format!("/v1.47/containers/{name}/json"), None)
+            .expect("the engine answers inspect");
+        assert_eq!(status, 200, "inspect {name}: {inspect}");
+        let secret = inspect["Config"]["Env"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(|var| var.strip_prefix("STRATUM_LEASE_SECRET="))
+            .unwrap_or_else(|| panic!("container {name} carries its lease secret"))
+            .to_owned();
+        assert_eq!(secret.len(), 64, "a lease secret is 64 hex characters");
+        secret
+    }
+
+    /// E3b.30: no report body outside the pods. Searches every log, job
+    /// output aside, the fake engine's record, every client run of the
+    /// helpers and every audit record for each of `bodies` (the result
+    /// resources the jobs wrote, which live in the pod data alone), and
+    /// panics naming each hit.
+    pub(crate) fn assert_no_report_body_outside_pods(&self, bodies: &[&[u8]]) {
+        let logs = [
+            Part::Signer,
+            Part::Controller,
+            Part::Pod,
+            Part::Gate,
+            Part::Proxy,
+            Part::Runner,
+            Part::Fake,
+        ]
+        .into_iter()
+        .map(|part| self.log(part))
+        .collect::<Vec<_>>()
+        .join("\n");
+        let mut haystacks: Vec<(String, Vec<u8>)> = vec![
+            ("logs".to_owned(), logs.into_bytes()),
+            (
+                "fake engine record".to_owned(),
+                serde_json::to_vec(&self.fake.requests()).expect("json"),
+            ),
+            (
+                "client runs".to_owned(),
+                self.transcript.borrow().join("\n").into_bytes(),
+            ),
+        ];
+        for (action, detail) in self.audit() {
+            haystacks.push((
+                format!("audit {action}"),
+                format!("{action} {detail:?}").into_bytes(),
+            ));
+        }
+        let mut hits = Vec::new();
+        for (n, body) in bodies.iter().enumerate() {
+            assert!(!body.is_empty(), "a report body to search for");
+            for (what, haystack) in &haystacks {
+                if contains_bytes(haystack, body) {
+                    hits.push(format!("report body #{n} in {what}"));
+                }
+            }
+        }
+        assert!(hits.is_empty(), "report bodies found: {hits:#?}");
+    }
+
+    /// E3b.30: searches everything this stack has written for each lease
+    /// secret in `secrets`, for every signing key the signer holds (the
+    /// node key and every application key, read from its keystore), for the
+    /// controller's pod admin key, and for every client key the tests made
+    /// (members' and the administrator's), in every encoding a log could
+    /// carry them, and panics naming each hit.
+    ///
+    /// Searched: every log of every part and instance; every job's output;
+    /// the fake engine's request record; every client run of the scenario
+    /// helpers (their answers and error bodies); every file under the
+    /// node's directories (store and its WAL, run, control, pod data,
+    /// backups, logs; the signer's keystore alone excepted, which must
+    /// hold the keys) and under the work stack's (lease bridge, fake
+    /// engine state, cgroup files, logs); and every audit record. The
+    /// files that legitimately hold a key are skipped: the keystore, the
+    /// pod admin key file and the clients' own key files (`*.nsec`).
+    pub(crate) fn assert_no_secret_anywhere(&self, secrets: &[&str]) {
+        let mut needles: Vec<(String, Vec<u8>)> = Vec::new();
+        for (n, secret) in secrets.iter().enumerate() {
+            let raw = hex::decode(secret).expect("a lease secret is hex");
+            for (i, needle) in secret_encodings(&raw).into_iter().enumerate() {
+                needles.push((format!("lease secret #{n} encoding {i}"), needle));
+            }
+        }
+        for (name, raw) in signer_keys(&self.node.dirs.keys) {
+            for (i, needle) in secret_encodings(&raw).into_iter().enumerate() {
+                needles.push((format!("signer key {name} encoding {i}"), needle));
+            }
+        }
+        let pod_admin_key = self.node.dirs.control.join("admin-key");
+        if let Some(raw) = std::fs::read_to_string(&pod_admin_key)
+            .ok()
+            .and_then(|text| hex::decode(text.trim()).ok())
+        {
+            for (i, needle) in secret_encodings(&raw).into_iter().enumerate() {
+                needles.push((format!("pod admin key encoding {i}"), needle));
+            }
+        }
+        for (name, nsec, raw) in client_keys(&self.node.dirs.work) {
+            needles.push((format!("client key {name} as nsec"), nsec.into_bytes()));
+            for (i, needle) in secret_encodings(&raw).into_iter().enumerate() {
+                needles.push((format!("client key {name} encoding {i}"), needle));
+            }
+        }
+        assert!(
+            needles.len() > 6,
+            "the signer holds at least the node key, so there is something to search for"
+        );
+
+        let mut haystacks: Vec<(String, Vec<u8>)> = vec![
+            ("logs".to_owned(), self.all_logs().into_bytes()),
+            (
+                "fake engine record".to_owned(),
+                serde_json::to_vec(&self.fake.requests()).expect("json"),
+            ),
+            (
+                "client runs".to_owned(),
+                self.transcript.borrow().join("\n").into_bytes(),
+            ),
+        ];
+        for (action, detail) in self.audit() {
+            haystacks.push((
+                format!("audit {action}"),
+                format!("{action} {detail:?}").into_bytes(),
+            ));
+        }
+        let skip = [self.node.dirs.keys.clone(), pod_admin_key];
+        for root in [self.node.dirs.root(), self.dirs.root()] {
+            collect_files(root, &skip, &mut haystacks);
+        }
+
+        let mut hits = Vec::new();
+        for (what, haystack) in &haystacks {
+            for (name, needle) in &needles {
+                if contains_bytes(haystack, needle) {
+                    hits.push(format!("{name} in {what}"));
+                }
+            }
+        }
+        assert!(hits.is_empty(), "secrets found: {hits:#?}");
+    }
+}
+
+/// Every encoding of 32 secret bytes a log or a file could carry.
+fn secret_encodings(raw: &[u8]) -> Vec<Vec<u8>> {
+    use base64::Engine as _;
+    let hex_lower = hex::encode(raw);
+    vec![
+        raw.to_vec(),
+        hex_lower.clone().into_bytes(),
+        hex_lower.to_uppercase().into_bytes(),
+        base64::engine::general_purpose::STANDARD
+            .encode(raw)
+            .into_bytes(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(raw)
+            .into_bytes(),
+        base64::engine::general_purpose::STANDARD
+            .encode(&hex_lower)
+            .into_bytes(),
+    ]
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The secret bytes of every key in the signer's keystore (version 2: one
+/// file per key, its second line the secret's hex), by file name.
+fn signer_keys(keys: &Path) -> Vec<(String, Vec<u8>)> {
+    std::fs::read_dir(keys)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let text = std::fs::read_to_string(entry.path()).ok()?;
+            let line = text.lines().nth(1)?.trim();
+            let raw = hex::decode(line).ok().filter(|raw| raw.len() == 32)?;
+            Some((entry.file_name().to_string_lossy().into_owned(), raw))
+        })
+        .collect()
+}
+
+/// Every client key file (`*.nsec`) in `dir`: its name, its `nsec` text
+/// and the 32 secret bytes that text encodes.
+fn client_keys(dir: &Path) -> Vec<(String, String, Vec<u8>)> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "nsec"))
+        .filter_map(|entry| {
+            let nsec = std::fs::read_to_string(entry.path())
+                .ok()?
+                .trim()
+                .to_owned();
+            let raw = nsec_bytes(&nsec)?;
+            Some((entry.file_name().to_string_lossy().into_owned(), nsec, raw))
+        })
+        .collect()
+}
+
+/// The 32 bytes a bech32 `nsec1…` string carries (NIP-19). Only the data
+/// is read; the checksum is not verified, because the client wrote the
+/// file and the search only needs the bytes to look for.
+fn nsec_bytes(nsec: &str) -> Option<Vec<u8>> {
+    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    let data = nsec.strip_prefix("nsec1")?;
+    let data = data.get(..data.len().checked_sub(6)?)?;
+    let mut out = Vec::with_capacity(32);
+    let (mut acc, mut bits) = (0_u32, 0_u32);
+    for c in data.bytes() {
+        let value = CHARSET.iter().position(|&x| x == c)?;
+        acc = (acc << 5) | u32::try_from(value).ok()?;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
+        }
+    }
+    (out.len() == 32).then_some(out)
+}
+
+/// Every regular file under `dir`, except under any of `skip` and client
+/// key files (`*.nsec`), with its bytes. Sockets and unreadable files are
+/// passed over.
+fn collect_files(dir: &Path, skip: &[PathBuf], out: &mut Vec<(String, Vec<u8>)>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if skip.contains(&path) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_files(&path, skip, out);
+        } else if kind.is_file() && path.extension().is_none_or(|ext| ext != "nsec") {
+            if let Ok(bytes) = std::fs::read(&path) {
+                out.push((path.display().to_string(), bytes));
+            }
+        }
+    }
+}
+
+/// The node's answer inside a client `--json` report: a mutation prints
+/// `{"operation_id", "result"}`, a read prints the answer itself.
+pub(crate) fn result_of(json: &Value) -> Value {
+    if json.get("operation_id").is_some() {
+        if let Some(result) = json.get("result") {
+            return result.clone();
+        }
+    }
+    json.clone()
 }
 
 /// `stratum-runner serve` for node `node` against the fake engine on
@@ -1324,11 +1838,71 @@ mod tests {
         );
     }
 
-    /// The whole stack with the real proxy, runner and report. Needs the
-    /// proxy, runner and report binaries (wave 1) and Stack passing the
-    /// controller's work flags (see the wave-1 report).
+    /// The secret search can fail: a lease secret planted in the lease
+    /// bridge, then a signer key planted in a log, are each found and
+    /// named; the clean stack passes.
     #[test]
-    #[ignore = "wave 2: needs stratum-runner, stratum-pod-proxy, stratum-report and Stack's controller flags"]
+    fn e3b_30_the_secret_search_finds_a_planted_lease_secret_and_a_signer_key() {
+        let stack = WorkStack::fresh_with(vec![JobImage::report()], &[]);
+        let secret = hex::encode([0x5a_u8; 32]);
+        stack.assert_no_secret_anywhere(&[&secret]);
+
+        write_file(&stack.dirs.leases.join("planted"), secret.as_bytes());
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stack.assert_no_secret_anywhere(&[&secret]);
+        }));
+        assert!(found.is_err(), "a planted lease secret is found");
+        std::fs::remove_file(stack.dirs.leases.join("planted")).expect("unplant");
+
+        let (name, raw) = signer_keys(&stack.node.dirs.keys)
+            .into_iter()
+            .next()
+            .expect("the signer holds the node key");
+        let encoded = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&raw)
+        };
+        write_file(
+            &stack.dirs.logs.join("runner-planted.err"),
+            format!("leaked {encoded}").as_bytes(),
+        );
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stack.assert_no_secret_anywhere(&[]);
+        }));
+        assert!(
+            found.is_err(),
+            "signer key {name} planted in a log is found"
+        );
+        std::fs::remove_file(stack.dirs.logs.join("runner-planted.err")).expect("unplant");
+
+        let clients = client_keys(&stack.node.dirs.work);
+        let (_, _, admin) = clients
+            .iter()
+            .find(|(name, _, _)| name == "admin.nsec")
+            .expect("the administrator's key is read");
+        let bytes: [u8; 32] = admin.as_slice().try_into().expect("32 bytes");
+        assert_eq!(
+            stratum_node_core::NostrSecretKey::from_bytes(&bytes)
+                .expect("a key")
+                .public()
+                .to_string(),
+            stack.node.admin_did(),
+            "the nsec is decoded to the administrator's own key"
+        );
+        write_file(
+            &stack.node.dirs.state.join("planted"),
+            hex::encode(admin).as_bytes(),
+        );
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stack.assert_no_secret_anywhere(&[]);
+        }));
+        assert!(found.is_err(), "a client key planted in the state is found");
+    }
+
+    /// The whole stack with the real proxy, runner and report: every part
+    /// starts, two applications are approved through the real client, and
+    /// each part is restarted at a named point.
+    #[test]
     fn work_stack_starts_every_part_and_restarts_each_at_a_named_point() {
         let mut stack = WorkStack::fresh(&[]);
         let info = stack.runner_client().info().expect("runner info");

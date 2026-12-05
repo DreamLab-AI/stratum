@@ -13,6 +13,7 @@
 //! | `api` | engineer D |
 //! | `work` | engineer E |
 //! | `enforce` | engineer F |
+//! | `integration` | the integration engineer |
 
 #[path = "../step2/common.rs"]
 #[expect(
@@ -23,6 +24,7 @@ mod common;
 
 mod api;
 mod enforce;
+mod integration;
 mod support;
 mod wiring;
 mod work;

@@ -44,6 +44,9 @@
 //!   readings to the bucket directly.
 //! - **Paths.** [`PodPath`] is the parse the gate applies to
 //!   `/pods/<owner>/…` (with [`PodPath::is_acl`] for the ACL test).
+//! - **Long polls.** [`POLL_DEADLINE`] bounds a whole poll that asks the
+//!   controller to wait 30 s: the gate's directory poll and the proxy's
+//!   lease-view poll.
 //!
 //! # Example: one request on a stream
 //!
@@ -121,6 +124,7 @@ pub use crate::http::{
     Conn, ConnectionEnd, Framing, GrammarError, HeadError, RequestHead, ResponseHead,
     MAX_HEAD_BYTES,
 };
+pub use crate::poller::POLL_DEADLINE;
 pub use crate::ratelimit::{
     TokenBucket, DEFAULT_APP_KEYS_BURST, DEFAULT_APP_KEYS_RATE, DEFAULT_NODE_BURST,
     DEFAULT_NODE_RATE, DEFAULT_PRINCIPAL_BURST, DEFAULT_PRINCIPAL_RATE,

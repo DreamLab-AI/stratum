@@ -20,12 +20,13 @@
 //! # State
 //!
 //! The worker's proofs and the revision floors live in an [`EnforceState`]
-//! per server start, reached through [`state`]. It is keyed by the proxy
-//! view's epoch, which is drawn at random at every start, so two nodes in
-//! one test process never share it and a restart never inherits it.
+//! per server start, reached through [`state`]. It is a field of the
+//! server's state (`AppInner::enforce_state`), made at each start, so two
+//! nodes in one test process never share it and a restart never inherits
+//! it.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use stratum_node_core::{DidNostr, Enforcement, EnforcementParts, KeysPart, MemberState, WorkPart};
@@ -155,25 +156,9 @@ impl EnforceState {
     }
 }
 
-type Registry = Mutex<HashMap<[u8; 16], Arc<EnforceState>>>;
-
-static REGISTRY: LazyLock<Registry> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The enforcement state of `app`'s server start, created on first use.
+/// The enforcement state of `app`'s server start.
 pub(crate) fn state(app: &App) -> Arc<EnforceState> {
-    let key = *app.proxy_view().epoch().as_bytes();
-    let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(registry.entry(key).or_default())
-}
-
-/// Drops `app`'s enforcement state; called when the worker ends at
-/// shutdown.
-pub(crate) fn forget(app: &App) {
-    let key = *app.proxy_view().epoch().as_bytes();
-    REGISTRY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&key);
+    Arc::clone(&app.enforce_state)
 }
 
 /// Judges one runner list for rule 3 of "What stopped means", under the

@@ -40,10 +40,15 @@ pub(crate) struct Dirs {
     pub(crate) work: PathBuf,
     pub(crate) logs: PathBuf,
     /// Held so the directories live as long as the stack.
-    _root: TempDir,
+    root: TempDir,
 }
 
 impl Dirs {
+    /// The temporary root holding every directory of this node.
+    pub(crate) fn root(&self) -> &Path {
+        self.root.path()
+    }
+
     /// Fresh, empty directories. The state directory is left for
     /// `stratumd` (or `stratumd restore`) to create. `keys` is created with
     /// mode `0700` for `stratum-signer`.
@@ -75,7 +80,7 @@ impl Dirs {
             backups: at("backups"),
             work: at("work"),
             logs: at("logs"),
-            _root: root,
+            root,
         };
         for dir in [
             &dirs.signer_admin,
@@ -139,6 +144,17 @@ impl Run {
     #[track_caller]
     pub(crate) fn json(&self) -> serde_json::Value {
         serde_json::from_str(&self.stdout).unwrap_or_else(|err| panic!("JSON from {self}: {err}"))
+    }
+
+    /// The `error.code` of a `--json` refusal, which the client prints on
+    /// standard error as one JSON line.
+    #[track_caller]
+    pub(crate) fn error_code(&self) -> String {
+        self.stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|value| value["error"]["code"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("a JSON error from {self}"))
     }
 
     /// Both outputs, for searching.
@@ -337,14 +353,25 @@ impl Stack {
         Self::fresh_inner(upstream, Vec::new(), sets)
     }
 
-    /// As [`Stack::fresh`], with `args` appended to every `stratumd serve`
-    /// from the first one on (the work stack's runner and proxy sockets).
-    pub(crate) fn fresh_with_controller_args(args: Vec<OsString>, sets: &[&str]) -> Self {
-        Self::fresh_inner(Upstream::Direct, args, sets)
-    }
-
     fn fresh_inner(upstream: Upstream, controller_args: Vec<OsString>, sets: &[&str]) -> Self {
         let mut stack = Self::start_unclaimed_inner(upstream, controller_args);
+        stack.claim_fresh(sets);
+        stack
+    }
+
+    /// As [`Stack::start_unclaimed`], with `args` appended to every
+    /// `stratumd serve`. The work stack starts its runner and proxy between
+    /// this and [`Stack::claim_fresh`]: a controller with work flags
+    /// reports `degraded` while either is unreachable, and `setup` claims
+    /// only an `unconfigured` node.
+    pub(crate) fn start_unclaimed_with_controller_args(args: Vec<OsString>) -> Self {
+        Self::start_unclaimed_inner(Upstream::Direct, args)
+    }
+
+    /// Claims an unclaimed stack as [`Stack::fresh`] does (canonical
+    /// origin, backup directory and `sets`) and waits until it is ready.
+    pub(crate) fn claim_fresh(&mut self, sets: &[&str]) {
+        let stack = self;
         let mut all = vec![
             format!("node.canonical_origin={ORIGIN}"),
             format!("storage.backup_dir={}", stack.dirs.backups.display()),
@@ -366,7 +393,6 @@ impl Stack {
         all.extend(sets.iter().map(|set| (*set).to_owned()));
         stack.claim(&all);
         stack.wait_ready();
-        stack
     }
 
     /// Fresh directories, the four processes started and an administrator

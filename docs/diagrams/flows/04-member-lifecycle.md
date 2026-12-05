@@ -40,15 +40,15 @@ sources:
   - docs/evidence/step-3/review-fixes-controller.md
   - docs/evidence/step-3/review-fixes-3b1-controller.md
   - docs/evidence/step-3/review-fixes-store.md
-verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
+verified_commit: 7b9c652
 ---
 ## For developers
 
-Step 3a gives the administrator four acts on a member that need no member key: suspend, resume, archive and remove, plus an offline purge and the re-admission of a key whose data is gone. This topic follows each act across the operator client (`crates/stratum-node-cli/src/lifecycle.rs:212`), the controller's loopback routes (`crates/stratum-controller/src/api/lifecycle.rs:92`), the store's lifecycle transactions (`crates/stratum-store/src/lifecycle.rs:435`), the directory and its enforcement record (`crates/stratum-controller/src/directory.rs:564`), and the gate that turns a listed suspension into refusals (`crates/stratum-gate/src/handler.rs:651`). Purge is a separate one-off binary path (`crates/stratum-controller/src/main.rs:367`) that shares a lock with `serve` and `restore`.
+Step 3a gives the administrator four acts on a member that need no member key: suspend, resume, archive and remove, plus an offline purge and the re-admission of a key whose data is gone. This topic follows each act across the operator client (`crates/stratum-node-cli/src/lifecycle.rs:212`), the controller's loopback routes (`crates/stratum-controller/src/api/lifecycle.rs:93`), the store's lifecycle transactions (`crates/stratum-store/src/lifecycle.rs:448`), the directory and its enforcement record (`crates/stratum-controller/src/directory.rs:564`), and the gate that turns a listed suspension into refusals (`crates/stratum-gate/src/handler.rs:701`). Purge is a separate one-off binary path (`crates/stratum-controller/src/main.rs:385`) that shares a lock with `serve` and `restore`.
 
 The contract is `docs/expectations/step-3a.md`: the member states and the new per-row numbers (`docs/expectations/step-3a.md:44`, `docs/expectations/step-3a.md:52`), the suspension design (`docs/expectations/step-3a.md:62`), removal, archive, purge and re-admission (`docs/expectations/step-3a.md:89`), the administrator routes (`docs/expectations/step-3a.md:121`) and E3a.1 to E3a.20. ADR D04 owns the 403-versus-404 rule, D06 the commit-then-effect order, D08 the archive's encryption, D10 the key as the identity that returns, and D12 the operator's power over data (`docs/design/ADR.md:10`, `docs/design/ADR.md:12`, `docs/design/ADR.md:14`, `docs/design/ADR.md:20`, `docs/design/ADR.md:24`).
 
-Step 3b-1 adds one thing to these acts: suspend, resume and remove also set the disable reasons of the member's application keys in the same store transaction and then tell the signer, waking the key sync worker when the signer does not confirm (`crates/stratum-store/src/lifecycle.rs:487`, `crates/stratum-controller/src/api/lifecycle.rs:127`, `crates/stratum-controller/src/api/lifecycle.rs:135`). The keys themselves, and the signer that holds them, are FLOW-05; the processes they cross are FLOW-06.
+Step 3b-1 adds one thing to these acts: suspend, resume and remove also set the disable reasons of the member's application keys in the same store transaction and then tell the signer, waking the key sync worker when the signer does not confirm (`crates/stratum-store/src/lifecycle.rs:500`, `crates/stratum-controller/src/api/lifecycle.rs:133`, `crates/stratum-controller/src/api/lifecycle.rs:141`). The keys themselves, and the signer that holds them, are FLOW-05; the processes they cross are FLOW-06.
 
 Not covered here: admission up to `active` and the Step 2 backup pause (FLOW-03), the gate's full decision list (NODE-04), the quota measurement loop beyond the point where it publishes a revision (NODE-03), the profile document's content (PUB-01, PUB-03) and backup and restore of lifecycle state (FLOW-02).
 
@@ -74,12 +74,12 @@ stateDiagram-v2
     removed --> reserved: redeem, next generation, no pod data
     cancelled --> reserved: redeem, next generation, no pod data
     note right of suspended
-        UPDATE crates/stratum-store/src/lifecycle.rs:467
+        UPDATE crates/stratum-store/src/lifecycle.rs:480
         remembers suspended_from, suspension plus one
         holds a slot, crates/stratum-node-core/src/admission.rs:432
     end note
     note right of removed
-        UPDATE crates/stratum-store/src/lifecycle.rs:730
+        UPDATE crates/stratum-store/src/lifecycle.rs:755
         purge_not_before stored, slot freed
     end note
     note left of cancelled
@@ -94,7 +94,7 @@ stateDiagram-v2
 
 **What it shows.** Six states on one row per key. Step 3a adds `suspended` and `removed` and three kinds of edge: suspend from `provisioned` or `active`, resume back to whichever state was remembered, remove from `suspended` only, and redemption from `removed` or `cancelled` back to `reserved` under the next generation. `reserved` is never suspended; it is cancelled as in Step 2. The invited stage is the invitation's own machine, drawn in FLOW-03; Step 3a adds that an invitation records the generation it admits and that remove and cancel revoke every one still open for the key (`crates/stratum-store/src/membership.rs:515`, `crates/stratum-store/src/membership.rs:1023`, `crates/stratum-store/src/membership.rs:1234`).
 
-**Why it is this way.** The contract's state table and transition list (`docs/expectations/step-3a.md:44`, `docs/expectations/step-3a.md:50`). Each edge is one store method with its own guard on the current state: suspend accepts only `provisioned` or `active` (`crates/stratum-store/src/lifecycle.rs:455`), resume, archive and remove only `suspended` (`crates/stratum-store/src/lifecycle.rs:541`, `crates/stratum-store/src/lifecycle.rs:623`, `crates/stratum-store/src/lifecycle.rs:707`), and redemption treats only `removed` and `cancelled` as departed (`crates/stratum-store/src/membership.rs:1211`).
+**Why it is this way.** The contract's state table and transition list (`docs/expectations/step-3a.md:44`, `docs/expectations/step-3a.md:50`). Each edge is one store method with its own guard on the current state: suspend accepts only `provisioned` or `active` (`crates/stratum-store/src/lifecycle.rs:468`), resume, archive and remove only `suspended` (`crates/stratum-store/src/lifecycle.rs:566`, `crates/stratum-store/src/lifecycle.rs:648`, `crates/stratum-store/src/lifecycle.rs:732`), and redemption treats only `removed` and `cancelled` as departed (`crates/stratum-store/src/membership.rs:1211`).
 
 **Invariant:** the slot count and the code share one definition: `holds_slot` is true for `reserved`, `provisioned`, `active` and `suspended` (`crates/stratum-node-core/src/admission.rs:432`), and the SQL list the capacity count uses is built from it over every state (`crates/stratum-store/src/membership.rs:407`, `crates/stratum-store/src/membership.rs:1352`). A suspended member keeps their place; a removed one gives it back.
 
@@ -111,12 +111,12 @@ flowchart TB
     RED{"redemption: invitation's generation equals<br/>1 or current plus one?<br/>crates/stratum-store/src/membership.rs:740"}
     WG["refused, wrong generation<br/>crates/stratum-store/src/membership.rs:741"]
     RA["readmit: generation set, suspension 0,<br/>every per-generation field cleared<br/>crates/stratum-store/src/membership.rs:1313"]
-    SUS["suspend: suspension number plus one<br/>crates/stratum-store/src/lifecycle.rs:463"]
-    RES["resume: number kept, archive claim cleared<br/>crates/stratum-store/src/lifecycle.rs:546"]
-    ARC{"archive recorded only for the current<br/>generation and suspension number<br/>crates/stratum-store/src/lifecycle.rs:628"}
-    REM{"remove with archive required: claim matches<br/>current generation and suspension?<br/>crates/stratum-store/src/lifecycle.rs:714"}
-    AR["409 archive_required<br/>crates/stratum-store/src/lifecycle.rs:720"]
-    OPS["every member operation: operation ID<br/>bound to the member's current generation<br/>crates/stratum-store/src/lifecycle.rs:374"]
+    SUS["suspend: suspension number plus one<br/>crates/stratum-store/src/lifecycle.rs:476"]
+    RES["resume: number kept, archive claim cleared<br/>crates/stratum-store/src/lifecycle.rs:571"]
+    ARC{"archive recorded only for the current<br/>generation and suspension number<br/>crates/stratum-store/src/lifecycle.rs:653"}
+    REM{"remove with archive required: claim matches<br/>current generation and suspension?<br/>crates/stratum-store/src/lifecycle.rs:739"}
+    AR["409 archive_required<br/>crates/stratum-store/src/lifecycle.rs:745"]
+    OPS["every member operation: operation ID<br/>bound to the member's current generation<br/>crates/stratum-store/src/lifecycle.rs:387"]
     ISS --> BIND --> RED
     RED -- "no" --> WG
     RED -- "yes" --> RA --> SUS
@@ -130,11 +130,11 @@ flowchart TB
 
 **What it shows.** Two counters on the member row. The generation counts admissions of one key and rises only on re-admission; the suspension number counts suspensions inside one generation and is never reset by resume. Invitations, operation IDs and archive claims each record which of these they belong to, and anything recorded for an earlier value is refused.
 
-**Why it is this way.** The contract's rule that nothing from an earlier generation acts on a later one (`docs/expectations/step-3a.md:102`) and that an archive counts only for the suspension it was taken in (`docs/expectations/step-3a.md:94`). The resume statement clears the archive claim columns because the member may write after resuming (`crates/stratum-store/src/lifecycle.rs:546`, `crates/stratum-store/src/lifecycle.rs:548`).
+**Why it is this way.** The contract's rule that nothing from an earlier generation acts on a later one (`docs/expectations/step-3a.md:102`) and that an archive counts only for the suspension it was taken in (`docs/expectations/step-3a.md:94`). The resume statement clears the archive claim columns because the member may write after resuming (`crates/stratum-store/src/lifecycle.rs:571`, `crates/stratum-store/src/lifecycle.rs:573`).
 
-**Invariant:** an operation ID cannot be replayed into another generation: every lifecycle method binds the mutation to the member and the generation read inside its own transaction before the replay check (`crates/stratum-store/src/lifecycle.rs:373`, `crates/stratum-store/src/lifecycle.rs:374`), and issuing an invitation binds to the generation it would admit (`crates/stratum-store/src/membership.rs:497`).
+**Invariant:** an operation ID cannot be replayed into another generation: every lifecycle method binds the mutation to the member and the generation read inside its own transaction before the replay check (`crates/stratum-store/src/lifecycle.rs:386`, `crates/stratum-store/src/lifecycle.rs:387`), and issuing an invitation binds to the generation it would admit (`crates/stratum-store/src/membership.rs:497`).
 
-**Invariant:** archive, resume, write, suspend again, remove is refused: the second suspension raises the number (`crates/stratum-store/src/lifecycle.rs:463`), resume already discarded the claim (`crates/stratum-store/src/lifecycle.rs:548`), and remove with an archive required needs a claim for the current pair (`crates/stratum-store/src/lifecycle.rs:714`).
+**Invariant:** archive, resume, write, suspend again, remove is refused: the second suspension raises the number (`crates/stratum-store/src/lifecycle.rs:476`), resume already discarded the claim (`crates/stratum-store/src/lifecycle.rs:573`), and remove with an archive required needs a claim for the current pair (`crates/stratum-store/src/lifecycle.rs:739`).
 
 **Invariant:** a returning key's row starts clean: re-admission writes the new generation and nulls the suspension, removal, archive, purge and measurement columns in one guarded update that changes exactly one row or fails (`crates/stratum-store/src/membership.rs:1313`, `crates/stratum-store/src/membership.rs:1323`, `crates/stratum-store/src/membership.rs:1334`).
 
@@ -174,11 +174,11 @@ sequenceDiagram
 
 **Invariant:** the client never reports a stale `enforced`: on a resend the stored answer may belong to a suspension since resumed, so with a wait it always reads, and it refuses if the member's state or suspension number no longer match (`crates/stratum-node-cli/src/lifecycle.rs:231`, `crates/stratum-node-cli/src/lifecycle.rs:629`).
 
-**Invariant:** the lock order is core then directory, so a membership change and a directory answer never deadlock (`crates/stratum-controller/src/directory.rs:495`, `crates/stratum-controller/src/api/lifecycle.rs:95`, `crates/stratum-controller/src/api/lifecycle.rs:102`).
+**Invariant:** the lock order is core then directory, so a membership change and a directory answer never deadlock (`crates/stratum-controller/src/directory.rs:495`, `crates/stratum-controller/src/api/lifecycle.rs:96`, `crates/stratum-controller/src/api/lifecycle.rs:103`).
 
-**Debt:** the signer half of a suspension is best effort. A failed disable is logged as deferred and the route still answers 200 (`suspend` in `crates/stratum-controller/src/api/lifecycle.rs` at ba06669); nothing on the suspend path retries it. The reconcile that repairs it runs at controller start (`crates/stratum-controller/src/boot.rs:292`) and otherwise only when readiness finds the bridge unreconciled or the signer's boot identifier changed (`readyz` in `crates/stratum-controller/src/api/public.rs` at ba06669) or a backup finds the bridge unreconciled (`crates/stratum-controller/src/api/admin.rs:293`). The gate still refuses those keys, because the directory lists an application key only while its owner is `active` (`crates/stratum-store/src/app_key.rs:956`).
+**Debt:** the signer half of a suspension is best effort. A failed disable is logged as deferred and the route still answers 200 (`suspend` in `crates/stratum-controller/src/api/lifecycle.rs` at ba06669); nothing on the suspend path retries it. The reconcile that repairs it runs at controller start (`crates/stratum-controller/src/boot.rs:292`) and otherwise only when readiness finds the bridge unreconciled or the signer's boot identifier changed (`readyz` in `crates/stratum-controller/src/api/public.rs` at ba06669) or a backup finds the bridge unreconciled (`crates/stratum-controller/src/api/admin.rs:293`). The gate still refuses those keys, because the directory lists an application key only while its owner is `active` (`crates/stratum-store/src/app_key.rs:1147`).
 
-**Invariant:** resume orders the two halves the other way: it confirms re-enabled keys with the signer before it publishes the revision, so `app_keys` never lists a key the signer has not confirmed (`crates/stratum-controller/src/api/lifecycle.rs:168`, `crates/stratum-controller/src/api/lifecycle.rs:180`); suspend and remove publish first and tell the signer after (`crates/stratum-controller/src/api/lifecycle.rs:122`, `crates/stratum-controller/src/api/lifecycle.rs:221`).
+**Invariant:** resume orders the two halves the other way: it confirms re-enabled keys with the signer before it publishes the revision, so `app_keys` never lists a key the signer has not confirmed (`crates/stratum-controller/src/api/lifecycle.rs:184`, `crates/stratum-controller/src/api/lifecycle.rs:196`); suspend and remove publish first and tell the signer after (`crates/stratum-controller/src/api/lifecycle.rs:128`, `crates/stratum-controller/src/api/lifecycle.rs:243`).
 
 ## FLOW-04.4 How enforcement is decided
 
@@ -224,23 +224,23 @@ After a controller restart the enforcement record is gone, and the first poll na
 
 ```mermaid
 flowchart TB
-    IN["pod request, lease current<br/>crates/stratum-gate/src/handler.rs:588"]
-    PR{"unsigned GET or HEAD of exactly<br/>the profile path?<br/>crates/stratum-gate/src/handler.rs:609"}
+    IN["pod request, lease current<br/>crates/stratum-gate/src/handler.rs:638"]
+    PR{"unsigned GET or HEAD of exactly<br/>the profile path?<br/>crates/stratum-gate/src/handler.rs:659"}
     PS{"owner provisioned, active or suspended?<br/>crates/stratum-gate/src/directory.rs:347"}
-    CARD["card forwarded, see FLOW-06<br/>crates/stratum-gate/src/handler.rs:614"]
-    P404["404, same as a private card<br/>crates/stratum-gate/src/handler.rs:232"]
+    CARD["card forwarded, see FLOW-06<br/>crates/stratum-gate/src/handler.rs:664"]
+    P404["404, same as a private card<br/>crates/stratum-gate/src/handler.rs:233"]
     D6{"decision 6, claimed author<br/>crates/stratum-gate/src/directory.rs:318"}
-    R6["403 suspended, suspended_requester<br/>crates/stratum-gate/src/handler.rs:651"]
-    NM["403 not_member, removed or unknown author<br/>crates/stratum-gate/src/handler.rs:658"]
+    R6["403 suspended, suspended_requester<br/>crates/stratum-gate/src/handler.rs:701"]
+    NM["403 not_member, removed or unknown author<br/>crates/stratum-gate/src/handler.rs:708"]
     D8{"decision 8, owner after the signature<br/>crates/stratum-gate/src/directory.rs:333"}
-    R8["403 suspended, suspended_owner,<br/>whoever signs<br/>crates/stratum-gate/src/handler.rs:675"]
-    O404["404 owner_not_member,<br/>removed owner as for a stranger<br/>crates/stratum-gate/src/handler.rs:682"]
-    Q{"PUT to an owner over quota?<br/>crates/stratum-gate/src/handler.rs:716"}
-    Q507["507 insufficient_storage, no body read<br/>crates/stratum-gate/src/handler.rs:717"]
-    BODY["body read<br/>crates/stratum-gate/src/handler.rs:737"]
+    R8["403 suspended, suspended_owner,<br/>whoever signs<br/>crates/stratum-gate/src/handler.rs:725"]
+    O404["404 owner_not_member,<br/>removed owner as for a stranger<br/>crates/stratum-gate/src/handler.rs:732"]
+    Q{"PUT to an owner over quota?<br/>crates/stratum-gate/src/handler.rs:766"}
+    Q507["507 insufficient_storage, no body read<br/>crates/stratum-gate/src/handler.rs:767"]
+    BODY["body read<br/>crates/stratum-gate/src/handler.rs:787"]
     RE{"under the permit lock: either end suspended<br/>or unknown in the directory held now?<br/>crates/stratum-gate/src/directory.rs:372"}
-    RA["403 suspended, suspended_after_body,<br/>nothing forwarded<br/>crates/stratum-gate/src/handler.rs:238"]
-    FW["permit, rate tokens, replay entry, forward<br/>crates/stratum-gate/src/handler.rs:749"]
+    RA["403 suspended, suspended_after_body,<br/>nothing forwarded<br/>crates/stratum-gate/src/handler.rs:239"]
+    FW["permit, rate tokens, replay entry, forward<br/>crates/stratum-gate/src/handler.rs:799"]
     IN --> PR
     PR -- "yes" --> PS
     PS -- "yes" --> CARD
@@ -274,26 +274,26 @@ flowchart TB
 sequenceDiagram
     autonumber
     participant CL as member_archive<br/>crates/stratum-node-cli/src/lifecycle.rs:367
-    participant RT as archive route<br/>crates/stratum-controller/src/api/lifecycle.rs:341
+    participant RT as archive route<br/>crates/stratum-controller/src/api/lifecycle.rs:388
     participant DR as Directory archive_hold<br/>crates/stratum-controller/src/directory.rs:599
     participant AC as archive create<br/>crates/stratum-controller/src/archive.rs:157
     participant SG as SignerBridge sign_archive_manifest<br/>crates/stratum-controller/src/signer_client.rs:374
-    participant ST as Store record_archive<br/>crates/stratum-store/src/lifecycle.rs:602
+    participant ST as Store record_archive<br/>crates/stratum-store/src/lifecycle.rs:627
     CL->>RT: POST members pk archive, signed, 15 minute allowance (crates/stratum-node-cli/src/lifecycle.rs:585)
-    RT->>RT: stored response for this operation? answer it first (crates/stratum-controller/src/api/lifecycle.rs:351)
-    RT->>RT: suspended and enforced, else 409 (crates/stratum-controller/src/api/lifecycle.rs:363, crates/stratum-controller/src/api/lifecycle.rs:370)
-    RT->>DR: replaced-gate hold, 409 with seconds left (crates/stratum-controller/src/api/lifecycle.rs:375)
-    RT->>RT: claim the one backup or archive, take the writer lock (crates/stratum-controller/src/api/lifecycle.rs:391, crates/stratum-controller/src/api/lifecycle.rs:393)
-    RT->>DR: pause pod writes, wait for the gate drained and untainted (crates/stratum-controller/src/api/lifecycle.rs:395, crates/stratum-controller/src/api/lifecycle.rs:398)
-    RT->>AC: archive this member, generation and suspension number (crates/stratum-controller/src/api/lifecycle.rs:427)
+    RT->>RT: stored response for this operation? answer it first (crates/stratum-controller/src/api/lifecycle.rs:398)
+    RT->>RT: suspended and enforced, else 409 (crates/stratum-controller/src/api/lifecycle.rs:410, crates/stratum-controller/src/api/lifecycle.rs:419)
+    RT->>DR: replaced-gate hold, 409 with seconds left (crates/stratum-controller/src/api/lifecycle.rs:424)
+    RT->>RT: claim the one backup or archive, take the writer lock (crates/stratum-controller/src/api/lifecycle.rs:440, crates/stratum-controller/src/api/lifecycle.rs:442)
+    RT->>DR: pause pod writes, wait for the gate drained and untainted (crates/stratum-controller/src/api/lifecycle.rs:444, crates/stratum-controller/src/api/lifecycle.rs:447)
+    RT->>AC: archive this member, generation and suspension number (crates/stratum-controller/src/api/lifecycle.rs:476)
     AC->>AC: that key's pod data only, tar, zstd, age (crates/stratum-controller/src/archive.rs:179)
     AC->>SG: sign the manifest under the archive purpose (crates/stratum-controller/src/archive.rs:203)
     AC->>DR: still quiet, same gate, no replaced-gate hold? (crates/stratum-controller/src/archive.rs:210)
     AC->>AC: rename staging into place (crates/stratum-controller/src/archive.rs:211)
-    RT->>DR: resume writes (crates/stratum-controller/src/api/lifecycle.rs:435)
-    RT->>ST: record the claim for this generation and number (crates/stratum-controller/src/api/lifecycle.rs:475)
-    ST-->>RT: refused or replayed, the directory is discarded (crates/stratum-controller/src/api/lifecycle.rs:482)
-    RT-->>CL: directory, entries, bytes, manifest reference (crates/stratum-controller/src/api/lifecycle.rs:461)
+    RT->>DR: resume writes (crates/stratum-controller/src/api/lifecycle.rs:484)
+    RT->>ST: record the claim for this generation and number (crates/stratum-controller/src/api/lifecycle.rs:524)
+    ST-->>RT: refused or replayed, the directory is discarded (crates/stratum-controller/src/api/lifecycle.rs:531)
+    RT-->>CL: directory, entries, bytes, manifest reference (crates/stratum-controller/src/api/lifecycle.rs:510)
 ```
 
 **What it shows.** The administrator's copy is taken from the pod data directory the way a backup is, under the same claim, writer lock and gate drain, and written as two files: the encrypted pod data and a manifest the signer signs under its own purpose (`crates/stratum-controller/src/archive.rs:49`, `crates/stratum-controller/src/archive.rs:52`). Only after the files are published and writes have resumed is the claim recorded against the member's current generation and suspension number, which is what `remove` will ask for. `stratumd verify-archive` checks the signer, the hash and size, the whole authenticated stream and the counts (`crates/stratum-controller/src/archive.rs:308`).
@@ -302,9 +302,9 @@ sequenceDiagram
 
 **Invariant:** the archive holds that key's pod data and nothing else: the names come from the one pod-data rule, exactly the key or the key followed by a dot and a suffix, so a prefix neighbour never matches (`crates/stratum-controller/src/podarchive.rs:211`, `crates/stratum-controller/src/poddata.rs:61`).
 
-**Invariant:** a resend is answered from the stored response before any precondition is tested again, so it neither repeats the archive nor fails on a state that has moved on (`crates/stratum-controller/src/api/lifecycle.rs:351`, `crates/stratum-store/src/lifecycle.rs:406`).
+**Invariant:** a resend is answered from the stored response before any precondition is tested again, so it neither repeats the archive nor fails on a state that has moved on (`crates/stratum-controller/src/api/lifecycle.rs:398`, `crates/stratum-store/src/lifecycle.rs:419`).
 
-**Invariant:** writes resume on every path out, by the drop of a guard created right after the pause (`crates/stratum-controller/src/api/lifecycle.rs:396`, `crates/stratum-controller/src/api/lifecycle.rs:435`).
+**Invariant:** writes resume on every path out, by the drop of a guard created right after the pause (`crates/stratum-controller/src/api/lifecycle.rs:445`, `crates/stratum-controller/src/api/lifecycle.rs:484`).
 
 **Tension (scope):** the pause that protects one member's archive stops writes to every pod, and the client warns of it (`crates/stratum-node-cli/src/lifecycle.rs:374`); the pause lasts as long as reading the one pod takes, and nothing bounds it beyond the 90 s wait for the drain (`crates/stratum-controller/src/directory.rs:102`). The contract chose the backup pause on purpose (`docs/expectations/step-3a.md:93`).
 
@@ -312,22 +312,22 @@ sequenceDiagram
 
 ```mermaid
 flowchart TB
-    IN["POST members pk remove, signed,<br/>require_archive defaults to true<br/>crates/stratum-node-core/src/members.rs:143"]
-    POL["policy and grace from the running configuration<br/>crates/stratum-controller/src/api/lifecycle.rs:202"]
-    LK["directory lock taken before the transaction<br/>crates/stratum-controller/src/api/lifecycle.rs:210"]
-    S{"member suspended?<br/>crates/stratum-store/src/lifecycle.rs:707"}
-    C409["409 conflict, nothing changed<br/>crates/stratum-store/src/lifecycle.rs:708"]
-    AR{"archive required: claim for this<br/>generation and suspension number?<br/>crates/stratum-store/src/lifecycle.rs:713"}
-    E409["409 archive_required<br/>crates/stratum-store/src/lifecycle.rs:720"]
-    WV["waived: the administrator stored as waiver<br/>crates/stratum-store/src/lifecycle.rs:722"]
-    PNB["purge_not_before: now plus the grace,<br/>never under 120 s<br/>crates/stratum-store/src/lifecycle.rs:55"]
-    UP["removed, removal basis stored, slot freed<br/>crates/stratum-store/src/lifecycle.rs:730"]
+    IN["POST members pk remove, signed,<br/>require_archive defaults to true<br/>crates/stratum-node-core/src/members.rs:144"]
+    POL["policy and grace from the running configuration<br/>crates/stratum-controller/src/api/lifecycle.rs:224"]
+    LK["directory lock taken before the transaction<br/>crates/stratum-controller/src/api/lifecycle.rs:232"]
+    S{"member suspended?<br/>crates/stratum-store/src/lifecycle.rs:732"}
+    C409["409 conflict, nothing changed<br/>crates/stratum-store/src/lifecycle.rs:733"]
+    AR{"archive required: claim for this<br/>generation and suspension number?<br/>crates/stratum-store/src/lifecycle.rs:738"}
+    E409["409 archive_required<br/>crates/stratum-store/src/lifecycle.rs:745"]
+    WV["waived: the administrator stored as waiver<br/>crates/stratum-store/src/lifecycle.rs:747"]
+    PNB["purge_not_before: now plus the grace,<br/>never under 120 s<br/>crates/stratum-store/src/lifecycle.rs:68"]
+    UP["removed, removal basis stored, slot freed<br/>crates/stratum-store/src/lifecycle.rs:755"]
     INV["every unredeemed invitation for the key revoked<br/>crates/stratum-store/src/membership.rs:1234"]
-    KEYS["application keys marked for destruction<br/>crates/stratum-store/src/app_key.rs:467"]
-    AU["member.removed audited with basis,<br/>earliest purge and revoked invitations<br/>crates/stratum-store/src/lifecycle.rs:761"]
-    PUB["publish the revision, listing forgotten<br/>crates/stratum-controller/src/api/lifecycle.rs:221"]
-    SGN["destroy the keys at the signer, naming the removal's operation,<br/>a failure wakes the key sync worker<br/>crates/stratum-controller/src/api/lifecycle.rs:222"]
-    OUT["answer: state, purge_not_before, archive or waived,<br/>other members' grants untouched<br/>crates/stratum-controller/src/api/lifecycle.rs:245"]
+    KEYS["application keys marked for destruction<br/>crates/stratum-store/src/app_key.rs:476"]
+    AU["member.removed audited with basis,<br/>earliest purge and revoked invitations<br/>crates/stratum-store/src/lifecycle.rs:806"]
+    PUB["publish the revision, listing forgotten<br/>crates/stratum-controller/src/api/lifecycle.rs:243"]
+    SGN["destroy the keys at the signer, naming the removal's operation,<br/>a failure wakes the key sync worker<br/>crates/stratum-controller/src/api/lifecycle.rs:244"]
+    OUT["answer: state, purge_not_before, archive or waived,<br/>other members' grants untouched<br/>crates/stratum-controller/src/api/lifecycle.rs:273"]
     IN --> POL --> LK --> S
     S -- "no" --> C409
     S -- "yes" --> AR
@@ -339,36 +339,36 @@ flowchart TB
 
 **What it shows.** Removal is a state change and nothing on disk. In one transaction the member becomes `removed`, the removal basis (the archive reference or the waiver) and the earliest purge time are stored, every invitation still open for the key is revoked and the member's application keys are marked for destruction. The new revision drops the member from the directory, so the gate answers 404 for their pod and 403 for their requests. The answer tells the administrator that grants other members wrote for this key are not touched. After the commit the route destroys the keys at the signer, and each `key.destroyed` record names the removal's operation (`crates/stratum-controller/src/signer_client.rs:645`, `crates/stratum-controller/src/signer_client.rs:649`); a destruction the key sync worker finishes later names none, because the store does not keep the removal's operation on the key (`crates/stratum-controller/src/signer_client.rs:506`).
 
-**Why it is this way.** "Removal is not deletion" (`docs/expectations/step-3a.md:91`); a waiver is part of the signed request and audited (`docs/expectations/step-3a.md:95`); the grace is fixed at removal and floored at 120 s, which outlasts any signed request made under the old membership (`docs/expectations/step-3a.md:96`, `crates/stratum-store/src/lifecycle.rs:44`). Revoking open invitations is half of the rule that nothing from one generation acts on the next (`docs/expectations/step-3a.md:102`).
+**Why it is this way.** "Removal is not deletion" (`docs/expectations/step-3a.md:91`); a waiver is part of the signed request and audited (`docs/expectations/step-3a.md:95`); the grace is fixed at removal and floored at 120 s, which outlasts any signed request made under the old membership (`docs/expectations/step-3a.md:96`, `crates/stratum-store/src/lifecycle.rs:57`). Revoking open invitations is half of the rule that nothing from one generation acts on the next (`docs/expectations/step-3a.md:102`).
 
-**Invariant:** changing `membership.removal_grace_days` later never shortens a grace already given: the time is computed once and stored on the row (`crates/stratum-store/src/lifecycle.rs:724`, `crates/stratum-store/src/lifecycle.rs:732`), and purge reads that stored time (`crates/stratum-store/src/lifecycle.rs:985`).
+**Invariant:** changing `membership.removal_grace_days` later never shortens a grace already given: the time is computed once and stored on the row (`crates/stratum-store/src/lifecycle.rs:749`, `crates/stratum-store/src/lifecycle.rs:757`), and purge reads that stored time (`crates/stratum-store/src/lifecycle.rs:1030`).
 
 **Invariant:** the client checks that the node's recorded basis matches what it asked for, and refuses an answer that cites an archive when it waived one, or the reverse (`crates/stratum-node-cli/src/lifecycle.rs:476`).
 
-**Tension (scope):** cancel takes the writer lock before its transaction (`crates/stratum-controller/src/api/members.rs:416`); suspend and remove do not (`crates/stratum-controller/src/api/lifecycle.rs:102`, `crates/stratum-controller/src/api/lifecycle.rs:210`), so a repair in flight can finish after a member is suspended or removed. The review rejected the change on cost, since the lock would queue every suspension behind an archive's drain of up to 90 s, and argued the data effect is nil because removal deletes nothing (`docs/evidence/step-3/review-fixes-controller.md:92`, `docs/evidence/step-3/review-fixes-controller.md:95`).
+**Tension (scope):** cancel takes the writer lock before its transaction (`crates/stratum-controller/src/api/members.rs:416`); suspend and remove do not (`crates/stratum-controller/src/api/lifecycle.rs:103`, `crates/stratum-controller/src/api/lifecycle.rs:232`), so a repair in flight can finish after a member is suspended or removed. The review rejected the change on cost, since the lock would queue every suspension behind an archive's drain of up to 90 s, and argued the data effect is nil because removal deletes nothing (`docs/evidence/step-3/review-fixes-controller.md:92`, `docs/evidence/step-3/review-fixes-controller.md:95`).
 
-**Open:** the node cannot list grants other members wrote for the removed key; it can only say so (`crates/stratum-controller/src/api/lifecycle.rs:45`, `crates/stratum-node-cli/src/lifecycle.rs:51`). The contract names re-admission of the same key as one of two owner-level choices still open to overturn (`docs/expectations/step-3a.md:233`).
+**Open:** the node cannot list grants other members wrote for the removed key; it can only say so (`crates/stratum-controller/src/api/lifecycle.rs:46`, `crates/stratum-node-cli/src/lifecycle.rs:51`). The contract names re-admission of the same key as one of two owner-level choices still open to overturn (`docs/expectations/step-3a.md:233`).
 
 ## FLOW-04.8 The offline purge
 
 ```mermaid
 flowchart TB
-    CMD["stratumd purge, compose profile purge,<br/>no network, state and pods read-write<br/>deploy/compose.yml:290"]
+    CMD["stratumd purge, compose profile purge,<br/>no network, state and pods read-write<br/>deploy/compose.yml:356"]
     LCK{"exclusive non-blocking flock beside the state<br/>directory, shared with serve and restore?<br/>crates/stratum-controller/src/statelock.rs:106"}
     BEG["store begin_purge<br/>crates/stratum-controller/src/purge.rs:173"]
-    ST{"removed or cancelled?<br/>crates/stratum-store/src/lifecycle.rs:976"}
-    GR{"now at or after purge_not_before?<br/>crates/stratum-store/src/lifecycle.rs:987"}
-    CK{"now not earlier than the last audit record?<br/>crates/stratum-store/src/lifecycle.rs:990"}
-    RS{"a purge of this generation begun and not done?<br/>crates/stratum-store/src/lifecycle.rs:808"}
-    RES["resume, nothing appended<br/>crates/stratum-store/src/lifecycle.rs:810"]
-    PB["purge.begun appended<br/>crates/stratum-store/src/lifecycle.rs:819"]
-    SAY["print member, generation and what it rests on,<br/>stop if the console cannot be written<br/>crates/stratum-controller/src/main.rs:373"]
+    ST{"removed or cancelled?<br/>crates/stratum-store/src/lifecycle.rs:1021"}
+    GR{"now at or after purge_not_before?<br/>crates/stratum-store/src/lifecycle.rs:1032"}
+    CK{"now not earlier than the last audit record?<br/>crates/stratum-store/src/lifecycle.rs:1035"}
+    RS{"a purge of this generation begun and not done?<br/>crates/stratum-store/src/lifecycle.rs:853"}
+    RES["resume, nothing appended<br/>crates/stratum-store/src/lifecycle.rs:855"]
+    PB["purge.begun appended<br/>crates/stratum-store/src/lifecycle.rs:864"]
+    SAY["print member, generation and what it rests on,<br/>stop if the console cannot be written<br/>crates/stratum-controller/src/main.rs:391"]
     DEL["delete that key's pod data relative to one pods<br/>descriptor, no links followed, no mounts crossed<br/>crates/stratum-controller/src/poddata.rs:561"]
     MNT["refused, nothing deleted: no mount ID<br/>from the kernel<br/>crates/stratum-controller/src/poddata.rs:579"]
     SYN["sync pods<br/>crates/stratum-controller/src/poddata.rs:594"]
-    PD["purge.done appended<br/>crates/stratum-store/src/lifecycle.rs:863"]
-    END["deleted entries listed, backups and archives<br/>still hold their copies<br/>crates/stratum-controller/src/main.rs:388"]
-    RF["refused, exit non-zero, nothing deleted<br/>crates/stratum-controller/src/main.rs:369"]
+    PD["purge.done appended<br/>crates/stratum-store/src/lifecycle.rs:908"]
+    END["deleted entries listed, backups and archives<br/>still hold their copies<br/>crates/stratum-controller/src/main.rs:406"]
+    RF["refused, exit non-zero, nothing deleted<br/>crates/stratum-controller/src/main.rs:387"]
     CMD --> LCK
     LCK -- "held elsewhere" --> RF
     LCK -- "taken" --> BEG --> ST
@@ -389,13 +389,13 @@ flowchart TB
 
 **Why it is this way.** Purge is "offline, explicit and delayed", deletes by descriptor and can be resumed (`docs/expectations/step-3a.md:97`, `docs/expectations/step-3a.md:98`); departure is two acts because deleting a person's data cannot be undone (`docs/expectations/step-3a.md:247`). The lock sits beside the state directory, not in it, so it also serves a restore that needs that directory empty (`crates/stratum-controller/src/statelock.rs:97`).
 
-**Invariant:** the basis is on the console before anything is deleted; if it cannot be written the purge stops with nothing removed and stays begun (`crates/stratum-controller/src/main.rs:370`, `crates/stratum-controller/src/main.rs:383`).
+**Invariant:** the basis is on the console before anything is deleted; if it cannot be written the purge stops with nothing removed and stays begun (`crates/stratum-controller/src/main.rs:388`, `crates/stratum-controller/src/main.rs:401`).
 
-**Invariant:** purge deletes the live copy only and says so; earlier backups and archives keep the data (`crates/stratum-controller/src/main.rs:389`, `docs/expectations/step-3a.md:99`).
+**Invariant:** purge deletes the live copy only and says so; earlier backups and archives keep the data (`crates/stratum-controller/src/main.rs:407`, `docs/expectations/step-3a.md:99`).
 
 **Invariant:** deletion fails closed where a mount point cannot be ruled out: with no mount ID from the kernel for `pods/`, it refuses before listing anything (`crates/stratum-controller/src/poddata.rs:578`, `crates/stratum-controller/src/poddata.rs:579`).
 
-**Invariant:** no background process deletes pod data: the controller mounts the pods volume read-only, and only purge and restore mount it writable besides the pod service (`deploy/compose.yml:92`, `deploy/compose.yml:315`, `deploy/compose.yml:228`).
+**Invariant:** no background process deletes pod data: the controller mounts the pods volume read-only, and only purge and restore mount it writable besides the pod service (`deploy/compose.yml:107`, `deploy/compose.yml:381`, `deploy/compose.yml:294`).
 
 **Open:** the lock excludes `serve` and `restore` only; nothing in purge checks that the gate and the pod server are stopped, which the contract leaves to the operator's procedure (`docs/expectations/step-3a.md:97`, `crates/stratum-controller/src/purge.rs:167`).
 
@@ -441,7 +441,7 @@ flowchart TB
 
 **Invariant:** the presence test fails closed: an entry of any type with a matching name counts, and an unreadable pod data root counts as present (`crates/stratum-controller/src/poddata.rs:318`, `crates/stratum-controller/src/poddata.rs:322`).
 
-**Invariant:** the controller computes presence for issue and redemption from the same rule and passes it into the store, which never looks at the filesystem (`crates/stratum-controller/src/api/members.rs:250`, `crates/stratum-controller/src/api/tenant.rs:200`, `crates/stratum-store/src/lifecycle.rs:68`).
+**Invariant:** the controller computes presence for issue and redemption from the same rule and passes it into the store, which never looks at the filesystem (`crates/stratum-controller/src/api/members.rs:250`, `crates/stratum-controller/src/api/tenant.rs:200`, `crates/stratum-store/src/lifecycle.rs:81`).
 
 **Tension (scope):** the presence probe runs before the store transaction, so a provisioning call for the earlier membership that timed out locally and lands at the pod server after the redemption commits is not seen (`crates/stratum-controller/src/api/tenant.rs:200`, `crates/stratum-store/src/membership.rs:746`). The store review found no store-only fix (`docs/evidence/step-3/review-fixes-store.md:67`, `docs/evidence/step-3/review-fixes-store.md:69`); the contract accepts the result, an empty pod created for the same key, as review R10 (`docs/expectations/step-3a.md:227`).
 
@@ -454,39 +454,39 @@ flowchart TB
 sequenceDiagram
     autonumber
     participant CL as member_suspend<br/>crates/stratum-node-cli/src/lifecycle.rs:212
-    participant RT as suspend route<br/>crates/stratum-controller/src/api/lifecycle.rs:92
+    participant RT as suspend route<br/>crates/stratum-controller/src/api/lifecycle.rs:93
     participant DR as Directory reserve<br/>crates/stratum-controller/src/directory.rs:495
-    participant ST as Store suspend_member<br/>crates/stratum-store/src/lifecycle.rs:435
+    participant ST as Store suspend_member<br/>crates/stratum-store/src/lifecycle.rs:448
     participant SG as SignerBridge sync_owner_keys<br/>crates/stratum-controller/src/signer_client.rs:619
     participant GT as gate poller run<br/>crates/stratum-gate/src/poller.rs:110
     CL->>RT: POST members pk suspend, signed, node and operation ID (crates/stratum-node-cli/src/lifecycle.rs:218)
-    RT->>DR: take the directory lock, read the next revision (crates/stratum-controller/src/api/lifecycle.rs:102)
-    RT->>RT: enforcement the new suspension would have (crates/stratum-controller/src/api/lifecycle.rs:104)
-    RT->>ST: one transaction: replay check, administrator, state guard (crates/stratum-controller/src/api/lifecycle.rs:107)
-    ST->>ST: suspended, number plus one, member.suspended audited (crates/stratum-store/src/lifecycle.rs:467)
-    ST->>ST: application keys gain reason suspension (crates/stratum-store/src/lifecycle.rs:487)
-    ST-->>RT: stored response names state, enforcement, revision, number (crates/stratum-controller/src/api/lifecycle.rs:112)
-    RT->>DR: publish the revision, record it as first listing (crates/stratum-controller/src/api/lifecycle.rs:122)
-    RT->>SG: disable the member's keys at the signer, naming the operation (crates/stratum-controller/src/api/lifecycle.rs:127)
+    RT->>DR: take the directory lock, read the next revision (crates/stratum-controller/src/api/lifecycle.rs:103)
+    RT->>RT: enforcement the new suspension would have (crates/stratum-controller/src/api/lifecycle.rs:107)
+    RT->>ST: one transaction: replay check, administrator, state guard (crates/stratum-controller/src/api/lifecycle.rs:113)
+    ST->>ST: suspended, number plus one, member.suspended audited (crates/stratum-store/src/lifecycle.rs:480)
+    ST->>ST: application keys gain reason suspension (crates/stratum-store/src/lifecycle.rs:500)
+    ST-->>RT: stored response names state, enforcement, revision, number (crates/stratum-controller/src/api/lifecycle.rs:118)
+    RT->>DR: publish the revision, record it as first listing (crates/stratum-controller/src/api/lifecycle.rs:128)
+    RT->>SG: disable the member's keys at the signer, naming the operation (crates/stratum-controller/src/api/lifecycle.rs:133)
     alt the signer does not confirm
-        RT->>RT: log deferred, wake the key sync worker (crates/stratum-controller/src/api/lifecycle.rs:135)
+        RT->>RT: log deferred, wake the key sync worker (crates/stratum-controller/src/api/lifecycle.rs:141)
     end
-    RT-->>CL: 200 suspended, enforcing (crates/stratum-controller/src/api/lifecycle.rs:139)
+    RT-->>CL: 200 suspended, enforcing (crates/stratum-controller/src/api/lifecycle.rs:151)
     GT->>DR: long poll wakes, answer lists the member as suspended (crates/stratum-controller/src/api/gate.rs:166)
     GT->>GT: apply, lease runs from the poll's sending (crates/stratum-gate/src/poller.rs:129)
     GT->>DR: next poll reports the applied revision (crates/stratum-controller/src/directory.rs:543)
     CL->>RT: with wait, GET the member every 2 s (crates/stratum-node-cli/src/lifecycle.rs:620)
-    RT-->>CL: enforcement is enforced, computed at the read (crates/stratum-controller/src/api/lifecycle.rs:274)
+    RT-->>CL: enforcement is enforced, computed at the read (crates/stratum-controller/src/api/lifecycle.rs:302)
 ```
 
-**What it shows.** The suspension is a store write and a directory revision, joined by the directory lock: the route reserves the lock before the transaction, names in the stored response the revision that will first list the suspension, commits, then publishes that revision and records it as the suspension's listing. Nothing reaches the pod server or the member. The gate learns of it by its ordinary long poll, and its next poll reports the revision it holds, which is what turns `enforcing` into `enforced`. After the publish the route disables the member's application keys at the signer. If the signer does not confirm, the route still answers 200, logs the disable as deferred and wakes the key sync worker, which retries with a doubling wait until every key is confirmed at its revision (`crates/stratum-controller/src/api/lifecycle.rs:134`, `crates/stratum-controller/src/keysync.rs:155`). The client returns at once or, with `--wait`, reads the member until enforced, for at most 330 s by default (`crates/stratum-node-cli/src/lifecycle.rs:35`).
+**What it shows.** The suspension is a store write and a directory revision, joined by the directory lock: the route reserves the lock before the transaction, names in the stored response the revision that will first list the suspension, commits, then publishes that revision and records it as the suspension's listing. Nothing reaches the pod server or the member. The gate learns of it by its ordinary long poll, and its next poll reports the revision it holds, which is what turns `enforcing` into `enforced`. After the publish the route disables the member's application keys at the signer. If the signer does not confirm, the route still answers 200, logs the disable as deferred and wakes the key sync worker, which retries with a doubling wait until every key is confirmed at its revision (`crates/stratum-controller/src/api/lifecycle.rs:140`, `crates/stratum-controller/src/keysync.rs:155`). The client returns at once or, with `--wait`, reads the member until enforced, for at most 330 s by default (`crates/stratum-node-cli/src/lifecycle.rs:35`).
 
 **Why it is this way.** "Suspension is a change to the directory" (`docs/expectations/step-3a.md:64`): the gate already refuses a requester who is not `active` and already learns membership by long poll, so no new channel or key is needed (E3a.5, `docs/expectations/step-3a.md:159`). The revision cannot be seen before the commit because the lock is held from before the transaction until the publish (`crates/stratum-controller/src/directory.rs:400`, `crates/stratum-controller/src/directory.rs:420`). The retry of the signer half came with review finding S01 (`docs/evidence/step-3/review-fixes-3b1-controller.md:66`).
 
 **Invariant:** the client never reports a stale `enforced`: on a resend the stored answer may belong to a suspension since resumed, so with a wait it always reads, and it refuses if the member's state or suspension number no longer match (`crates/stratum-node-cli/src/lifecycle.rs:231`, `crates/stratum-node-cli/src/lifecycle.rs:629`).
 
-**Invariant:** the lock order is core then directory, so a membership change and a directory answer never deadlock (`crates/stratum-controller/src/directory.rs:495`, `crates/stratum-controller/src/api/lifecycle.rs:95`, `crates/stratum-controller/src/api/lifecycle.rs:102`).
+**Invariant:** the lock order is core then directory, so a membership change and a directory answer never deadlock (`crates/stratum-controller/src/directory.rs:495`, `crates/stratum-controller/src/api/lifecycle.rs:96`, `crates/stratum-controller/src/api/lifecycle.rs:103`).
 
-**Invariant:** the gate refuses a suspended member's application keys whether or not the signer has confirmed the disable, because the directory lists an application key only while its owner is `active` (`crates/stratum-store/src/app_key.rs:956`).
+**Invariant:** the gate refuses a suspended member's application keys whether or not the signer has confirmed the disable, because the directory lists an application key only while its owner is `active` (`crates/stratum-store/src/app_key.rs:1147`).
 
-**Invariant:** resume orders the two halves the other way: it confirms re-enabled keys with the signer before it publishes the revision, so `app_keys` never lists a key the signer has not confirmed (`crates/stratum-controller/src/api/lifecycle.rs:170`, `crates/stratum-controller/src/api/lifecycle.rs:180`); suspend and remove publish first and tell the signer after (`crates/stratum-controller/src/api/lifecycle.rs:122`, `crates/stratum-controller/src/api/lifecycle.rs:221`).
+**Invariant:** resume orders the two halves the other way: it confirms re-enabled keys with the signer before it publishes the revision, so `app_keys` never lists a key the signer has not confirmed (`crates/stratum-controller/src/api/lifecycle.rs:186`, `crates/stratum-controller/src/api/lifecycle.rs:196`); suspend and remove publish first and tell the signer after (`crates/stratum-controller/src/api/lifecycle.rs:128`, `crates/stratum-controller/src/api/lifecycle.rs:243`).

@@ -351,7 +351,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 - [ ] **Step 4e · Memory access from a federated node.** A member grants a named principal on a trusted peer access to chosen memory collections, carried over the federation transport. Needs 4a and 4c.
 - [ ] **Step 4f · Scheduled jobs with egress and secrets.** Calendar schedules, signer-held secrets released per lease, and network egress to destinations the administrator approves per application (LAN and external separately, both off by default), for every member. Needs 4b and 4c.
 - [ ] **Guided setup (optional).** A model in the operator's own harness proposes configuration from the schema; a dry run validates it and the operator applies the plan. Stratum embeds no model client. Can follow Step 3b-2.
-- [ ] **Step 4d · Optional sidecars.** Opt-in skill picker and context compactors, each fail-open.
+- [ ] **Step 4d · Optional sidecars.** Opt-in skill picker and context compactors, each fail-open. Includes cost-aware route selection: MetaHarness's router with Retort's measurements, choosing only among routes a member has already authorised.
 - [ ] **Step 5 · Knowledge and full restore.** Obsidian sync, per-member VisionClaw isolation, forum-governed ontology changes and a full-stack restore test.
 - [ ] **Step 4a-live · Agentbox exchange.** Deferred until the Agentbox-side federation work lands. Blocks nothing above.
 
