@@ -1,0 +1,84 @@
+<svg class="rich-terminal" viewBox="0 0 1238 294.0" xmlns="http://www.w3.org/2000/svg">
+    <!-- Generated with Rich https://www.textualize.io -->
+    <style>
+
+    
+    
+
+    .terminal-110192280-matrix {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 20px;
+        line-height: 24.4px;
+        font-variant-east-asian: full-width;
+    }
+
+    .terminal-110192280-title {
+        font-size: 18px;
+        font-weight: bold;
+        font-family: arial;
+    }
+
+    .terminal-110192280-r1 { fill: #3fb8a5;font-weight: bold }
+.terminal-110192280-r2 { fill: #ffffff;font-weight: bold }
+.terminal-110192280-r3 { fill: #d6def0 }
+.terminal-110192280-r4 { fill: #3fb8a5 }
+.terminal-110192280-r5 { fill: #e8a86b }
+    </style>
+
+    <defs>
+    <clipPath id="terminal-110192280-clip-terminal">
+      <rect x="0" y="0" width="1219.0" height="243.0" />
+    </clipPath>
+    <clipPath id="terminal-110192280-line-0">
+    <rect x="0" y="1.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="terminal-110192280-line-1">
+    <rect x="0" y="25.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="terminal-110192280-line-2">
+    <rect x="0" y="50.3" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="terminal-110192280-line-3">
+    <rect x="0" y="74.7" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="terminal-110192280-line-4">
+    <rect x="0" y="99.1" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="terminal-110192280-line-5">
+    <rect x="0" y="123.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="terminal-110192280-line-6">
+    <rect x="0" y="147.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="terminal-110192280-line-7">
+    <rect x="0" y="172.3" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="terminal-110192280-line-8">
+    <rect x="0" y="196.7" width="1220" height="24.65"/>
+            </clipPath>
+    </defs>
+
+    <rect fill="#0b1224" stroke="rgba(255,255,255,0.35)" stroke-width="1" x="1" y="1" width="1236" height="292" rx="8"/><text class="terminal-110192280-title" fill="#d6def0" text-anchor="middle" x="618" y="27">Host&#160;preparation</text>
+            <g transform="translate(26,22)">
+            <circle cx="0" cy="0" r="7" fill="#ff5f57"/>
+            <circle cx="22" cy="0" r="7" fill="#febc2e"/>
+            <circle cx="44" cy="0" r="7" fill="#28c840"/>
+            </g>
+        
+    <g transform="translate(9, 41)" clip-path="url(#terminal-110192280-clip-terminal)">
+    
+    <g class="terminal-110192280-matrix">
+    <text class="terminal-110192280-r1" x="0" y="20" textLength="12.2" clip-path="url(#terminal-110192280-line-0)">$</text><text class="terminal-110192280-r2" x="12.2" y="20" textLength="512.4" clip-path="url(#terminal-110192280-line-0)">&#160;sudo&#160;-E&#160;deploy/host/stratum-host.sh&#160;check</text><text class="terminal-110192280-r3" x="1220" y="20" textLength="12.2" clip-path="url(#terminal-110192280-line-0)">
+</text><text class="terminal-110192280-r1" x="0" y="44.4" textLength="48.8" clip-path="url(#terminal-110192280-line-1)">PASS</text><text class="terminal-110192280-r3" x="48.8" y="44.4" textLength="719.8" clip-path="url(#terminal-110192280-line-1)">&#160;&#160;item&#160;0&#160;node&#160;daemon&#160;user:&#160;present&#160;(checked,&#160;never&#160;changed)</text><text class="terminal-110192280-r3" x="1220" y="44.4" textLength="12.2" clip-path="url(#terminal-110192280-line-1)">
+</text><text class="terminal-110192280-r1" x="0" y="68.8" textLength="48.8" clip-path="url(#terminal-110192280-line-2)">PASS</text><text class="terminal-110192280-r3" x="48.8" y="68.8" textLength="890.6" clip-path="url(#terminal-110192280-line-2)">&#160;&#160;item&#160;1&#160;cgroups:&#160;cgroup&#160;v2&#160;unified;&#160;delegated:&#160;cpuset&#160;cpu&#160;io&#160;memory&#160;pids</text><text class="terminal-110192280-r3" x="1220" y="68.8" textLength="12.2" clip-path="url(#terminal-110192280-line-2)">
+</text><text class="terminal-110192280-r1" x="0" y="93.2" textLength="48.8" clip-path="url(#terminal-110192280-line-3)">PASS</text><text class="terminal-110192280-r3" x="48.8" y="93.2" textLength="1085.8" clip-path="url(#terminal-110192280-line-3)">&#160;&#160;item&#160;2&#160;tenant&#160;daemon&#160;user:&#160;password&#160;locked,&#160;no&#160;SSH&#160;key,&#160;cannot&#160;write&#160;the&#160;rootful&#160;socket</text><text class="terminal-110192280-r3" x="1220" y="93.2" textLength="12.2" clip-path="url(#terminal-110192280-line-3)">
+</text><text class="terminal-110192280-r1" x="0" y="117.6" textLength="48.8" clip-path="url(#terminal-110192280-line-4)">PASS</text><text class="terminal-110192280-r3" x="48.8" y="117.6" textLength="805.2" clip-path="url(#terminal-110192280-line-4)">&#160;&#160;item&#160;3&#160;subordinate&#160;ranges:&#160;tenant&#160;and&#160;node&#160;ranges&#160;do&#160;not&#160;overlap</text><text class="terminal-110192280-r3" x="1220" y="117.6" textLength="12.2" clip-path="url(#terminal-110192280-line-4)">
+</text><text class="terminal-110192280-r1" x="0" y="142" textLength="48.8" clip-path="url(#terminal-110192280-line-5)">PASS</text><text class="terminal-110192280-r3" x="48.8" y="142" textLength="451.4" clip-path="url(#terminal-110192280-line-5)">&#160;&#160;item&#160;4&#160;lingering:&#160;on,&#160;user&#160;manager&#160;</text><text class="terminal-110192280-r4" x="500.2" y="142" textLength="73.2" clip-path="url(#terminal-110192280-line-5)">active</text><text class="terminal-110192280-r3" x="1220" y="142" textLength="12.2" clip-path="url(#terminal-110192280-line-5)">
+</text><text class="terminal-110192280-r1" x="0" y="166.4" textLength="48.8" clip-path="url(#terminal-110192280-line-6)">PASS</text><text class="terminal-110192280-r3" x="48.8" y="166.4" textLength="1049.2" clip-path="url(#terminal-110192280-line-6)">&#160;&#160;item&#160;5&#160;tenant&#160;daemon:&#160;rootless,&#160;cgroup&#160;v2,&#160;systemd&#160;driver,&#160;live-restore&#160;off,&#160;seccomp</text><text class="terminal-110192280-r3" x="1220" y="166.4" textLength="12.2" clip-path="url(#terminal-110192280-line-6)">
+</text><text class="terminal-110192280-r1" x="0" y="190.8" textLength="48.8" clip-path="url(#terminal-110192280-line-7)">PASS</text><text class="terminal-110192280-r3" x="48.8" y="190.8" textLength="1073.6" clip-path="url(#terminal-110192280-line-7)">&#160;&#160;item&#160;6&#160;bridge&#160;directories:&#160;lease&#160;and&#160;runner,&#160;both&#160;drwx--x---+&#160;with&#160;the&#160;contract&#x27;s&#160;ACLs</text><text class="terminal-110192280-r3" x="1220" y="190.8" textLength="12.2" clip-path="url(#terminal-110192280-line-7)">
+</text><text class="terminal-110192280-r5" x="0" y="215.2" textLength="48.8" clip-path="url(#terminal-110192280-line-8)">SKIP</text><text class="terminal-110192280-r3" x="48.8" y="215.2" textLength="475.8" clip-path="url(#terminal-110192280-line-8)">&#160;&#160;item&#160;7&#160;workspace&#160;slots:&#160;not&#160;asked&#160;for</text><text class="terminal-110192280-r3" x="1220" y="215.2" textLength="12.2" clip-path="url(#terminal-110192280-line-8)">
+</text><text class="terminal-110192280-r3" x="0" y="239.6" textLength="256.2" clip-path="url(#terminal-110192280-line-9)">check:&#160;all&#160;items&#160;pass</text><text class="terminal-110192280-r3" x="1220" y="239.6" textLength="12.2" clip-path="url(#terminal-110192280-line-9)">
+</text>
+    </g>
+    </g>
+</svg>

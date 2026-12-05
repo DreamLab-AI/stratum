@@ -115,27 +115,31 @@ Not here yet: Step 3b-3 (workspace slots), federation, agent sessions/memory/mod
 
 ## Quick start
 
-Five small containers on one machine (`node`, `signer`, `gate`, `pod` and `proxy`), and a sixth (`runner`) on a second, rootless Docker daemon that exists only to run members' jobs. Everything is driven from a terminal, so it works over SSH on a headless host. You need Linux with cgroup v2 and systemd, Docker with Compose (rootless, under a dedicated user), `git`, and root once, to prepare the host. Nothing here opens a port to the network: `node` and `gate` answer on the host's loopback address only, `pod` and `proxy` sit on internal networks only, and `signer` and `runner` have no network at all.
+Five small containers on one machine (`node`, `signer`, `gate`, `pod` and `proxy`), and a sixth (`runner`) on a second, rootless Docker daemon that exists only to run members' jobs. Everything is driven from a terminal, so it works over SSH on a headless host. You need Linux with cgroup v2 and systemd, Docker with Compose (rootless, under a dedicated user), `git`, `jq`, [`age`](https://age-encryption.org) 1.3 or later, and root once, to prepare the host. The steps below were run from a fresh clone on a real host, start to finish; the captures are from that run, with identifiers shortened. Nothing here opens a port to the network: `node` and `gate` answer on the host's loopback address only, `pod` and `proxy` sit on internal networks only, and `signer` and `runner` have no network at all.
 
-**1. Prepare the host.** Root creates the tenant daemon user, its rootless daemon and two socket directories (the bridges) that join the two daemons. The script checks before it changes anything, shows a dry run, and can undo what it created. Set the variables [deploy/host/README.md](deploy/host/README.md) lists (the two users, the bridge parent, the project name) first:
+**1. Prepare the host.** Root creates the tenant daemon user, its rootless daemon and two socket directories (the bridges) that join the two daemons. The script checks before it changes anything, shows a dry run, and can undo what it created. It reads its settings from the environment: copy [deploy/examples/host.env.example](deploy/examples/host.env.example) and fill it in. It always needs Docker's rootless extras archive and a static `slirp4netns`, each with its published SHA-256, even where the tenant daemon is already installed, because it verifies the installed files against them ([deploy/host/README.md](deploy/host/README.md)).
 
 ```sh
 git clone https://github.com/DreamLab-AI/stratum && cd stratum
+cp deploy/examples/host.env.example ~/stratum-host.env      # then edit it
+set -a; . ~/stratum-host.env; set +a
 sudo -E deploy/host/stratum-host.sh check
 sudo -E deploy/host/stratum-host.sh prepare --dry-run
 sudo -E deploy/host/stratum-host.sh prepare
+sudo -E deploy/host/stratum-host.sh check                   # every item passes
 ```
 
-**2. Start the node.** The Compose file needs the two bridge paths the script reports. Keep them in an env file outside the repository; every `docker compose -f deploy/compose.yml` command below needs `--env-file` with it, so set an alias. The first build takes a few minutes.
+<p align="center"><img src="assets/setup/01-host.svg" alt="Terminal: the host check after preparation. Items 0 to 6 pass: users, cgroup v2, subordinate ranges, lingering, the rootless tenant daemon and the bridge directories." width="820"></p>
+
+**2. Start the node.** The Compose file needs the two bridge paths, which are `<bridge-parent>/<project>/runner` and `<bridge-parent>/<project>/lease`. Keep them in an env file outside the repository, starting from [deploy/examples/node.env.example](deploy/examples/node.env.example); every `docker compose -f deploy/compose.yml` command below needs `--env-file` with it, so set an alias. The first build takes a few minutes.
 
 ```sh
-cat > ~/stratum-node.env <<'END'
-STRATUM_RUNNER_BRIDGE=<bridge-parent>/<project>/runner
-STRATUM_LEASE_BRIDGE=<bridge-parent>/<project>/lease
-END
+cp deploy/examples/node.env.example ~/stratum-node.env      # then edit it
 alias dc='docker compose -f deploy/compose.yml --env-file ~/stratum-node.env'
 dc up -d --build
 ```
+
+A second node on a host that already runs one needs its own project name and ports: the example file has the three lines, and host preparation must be run for the same project name. The client then needs `STRATUM_URL` and `STRATUM_CONNECT` set to those ports.
 
 **3. Get the client.** It is in the image; copy it onto your path.
 
@@ -168,6 +172,9 @@ echo "$NODE"
 stratum setup --token-file ~/.config/stratum/bootstrap-token --expect-node "$NODE" --set node.name=my-node
 ```
 
+
+<p align="center"><img src="assets/setup/02-claim.svg" alt="Terminal: the five services up, the node reporting unconfigured, then stratum setup showing the configuration change and the claim body, asking for confirmation and binding the administrator." width="820"></p>
+
 `setup` shows the configuration change and the claim it is about to sign, and asks you to confirm before sending. (In a script, where there is no terminal to ask on, add `--yes`.) The token is now spent, so remove your copy: `rm ~/.config/stratum/bootstrap-token`.
 
 **6. Name the node.** Pods are addressed under one canonical name, fixed when the first member joins. Until a public origin exists (a later step) the name is only a label that clients send while connecting to loopback, so choose the name you intend to serve from. Set it, then restart the node so the pod server starts:
@@ -179,23 +186,31 @@ dc restart node
 
 `config apply` shows the change and asks before applying.
 
-**7. Start the runner.** It runs on the tenant daemon, as the tenant daemon user, and needs the node's identity. Give that user the runner image and `deploy/tenant-compose.yml`, write the env file [deploy/README.md](deploy/README.md#the-tenant-project-3b-2) describes, and start it:
+**7. Start the runner.** It runs on the tenant daemon, as the tenant daemon user, and needs the node's identity. Build its image and the report application's, and save both where the tenant daemon user can read them:
 
 ```sh
-docker compose -f deploy/tenant-compose.yml --env-file <tenant env file> up -d
+docker build -f deploy/Dockerfile --target runner -t stratum-runner:0.1.0-alpha.4 .
+docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.4 .
+docker save -o <archives>/images.tar stratum-runner:0.1.0-alpha.4 stratum-report:0.1.0-alpha.4
+cp deploy/tenant-compose.yml deploy/examples/tenant.env.example <archives>/
 ```
 
-Until the runner answers, the node reports `degraded`: that is expected. Now check:
+Then, as the tenant daemon user (with `DOCKER_HOST` pointing at that user's own daemon), load them, fill in the env file and start the runner:
+
+```sh
+docker load -i <archives>/images.tar
+cp <archives>/tenant-compose.yml <archives>/tenant.env.example . && mv tenant.env.example tenant.env   # then edit it
+docker compose -f tenant-compose.yml --env-file tenant.env up -d
+docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.4    # keep this for step 10
+```
+
+Until the runner answers, the node reports `degraded`: that is expected. Now, back as the node's administrator, check:
 
 ```sh
 stratum status
 ```
 
-```console
-status: ready
-node: did:nostr:c662ba2e…
-revision: head 2, active 2
-```
+<p align="center"><img src="assets/setup/03-ready.svg" alt="Terminal: stratum status reporting ready, and the readiness document showing the pod server, proxy, runner and signer each reachable." width="820"></p>
 
 **8. Set up backups.** A backup encrypts pod archives to the node's `backup.age_recipients` and the v2 keystore inside `stratum-signer` to the signer's own post-quantum [`age`](https://age-encryption.org) recipients (`age` 1.3 or later); a backup is refused until both are configured.
 
@@ -223,16 +238,21 @@ The tenant joins through the gate, reads the node's admission notice, and gets a
 ```sh
 export STRATUM_ORIGIN=https://stratum.example STRATUM_CONNECT=127.0.0.1:7461
 stratum --key-file ~/.config/stratum/tenant.nsec join --invitation <invitation> --node "$NODE"
+echo "hello from my pod" > hello.txt
 stratum --key-file ~/.config/stratum/tenant.nsec pod put notes/hello.txt ./hello.txt
 stratum --key-file ~/.config/stratum/tenant.nsec pod ls
 stratum --key-file ~/.config/stratum/tenant.nsec export -o my-pod.tar
 ```
 
+
+<p align="center"><img src="assets/setup/04-tenant.svg" alt="Terminal: the administrator invites a key; the tenant reads the admission notice, joins, writes a file to their pod, lists it and exports the pod." width="820"></p>
+
 `stratum member list` shows who is admitted. From now on `stratum backup` also archives every pod.
 
-**10. Run an application.** The repository ships one, `stratum-report`, which lists a container in the member's pod and writes a digest of the listing back. Build its image, load it into the tenant daemon and put the loaded image's ID into its manifest ([deploy/README.md](deploy/README.md#job-images) has the commands). The administrator approves it, by image ID:
+**10. Run an application.** The repository ships one, `stratum-report`, which lists a container in the member's pod and writes a digest of the listing back. Step 7 built it and loaded it into the tenant daemon. An application is approved by image ID, so put the ID step 7 printed into its manifest, then approve it as the administrator:
 
 ```sh
+jq --arg id <image ID> '.image_id = $id' crates/stratum-report/manifests/report.json > report.manifest.json
 stratum application add report.manifest.json     # prints the application's ID
 ```
 
@@ -246,6 +266,8 @@ me app run <installation> --period 1
 me app jobs <installation>
 me pod get reports/<installation>-1.json
 ```
+
+<p align="center"><img src="assets/setup/05-app.svg" alt="Terminal: the administrator approves stratum-report by image ID; the tenant installs it, consents to two access-control documents, runs it, and reads the result the job wrote to their pod." width="820"></p>
 
 `me app withdraw <installation>` stops any running job, destroys the application's key and removes its access.
 
