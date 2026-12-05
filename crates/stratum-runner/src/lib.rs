@@ -38,6 +38,16 @@
 //! - [`service`]: [`service::Runner`], the behaviour behind each route,
 //!   the start checks, per-owner ordering and `not_after`.
 //! - [`server`]: the `runner.sock` routes and the socket binding.
+//! - [`slots`]: workspace slots (Step 3b-3): the slot flags
+//!   ([`slots::SlotsConfig`]), the filesystem facts the runner checks
+//!   before every use of a slot ([`slots::SlotFacts`]) and the probe that
+//!   reads them ([`slots::SlotProbe`]).
+//! - [`wipe`]: `wipe-slot` and `check-slot`, the code that runs inside a
+//!   one-off container on one slot ([`wipe::wipe_main`],
+//!   [`wipe::check_main`]), and the report file it leaves
+//!   ([`wipe::Report`]).
+//! - [`cli`]: the command line shared by `stratum-runner` and the
+//!   test-only `stratum-runner-fake-slots`.
 //! - `fake` (tests and the `fake` feature only): an in-process daemon and
 //!   its cgroup files.
 //!
@@ -52,6 +62,7 @@
 
 pub mod backend;
 pub mod cgroup;
+pub mod cli;
 pub mod docker;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
@@ -59,8 +70,10 @@ pub mod profile;
 pub mod refusal;
 pub mod server;
 pub mod service;
+pub mod slots;
 pub mod time;
 pub mod validate;
+pub mod wipe;
 
 #[cfg(test)]
 mod tests;

@@ -111,7 +111,7 @@ impl World {
         let grants = self.store.grant_records(id).expect("grants");
         let mutation = self.mutation(owner, &format!("consent-{id}"), id, at(120));
         self.store
-            .consent_installation(&mutation, id, &consent_for(&grants), combine, ok)
+            .consent_installation(&mutation, id, &consent_for(&grants), &[], combine, ok)
             .expect("consent");
     }
 
@@ -635,7 +635,7 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     assert_eq!(
         world
             .store
-            .consent_installation(&early, &inst, &consent_for(&[]), combine, ok),
+            .consent_installation(&early, &inst, &consent_for(&[]), &[], combine, ok),
         Err(InstallationError::KeyMissing)
     );
     let key = InstallationKey {
@@ -693,7 +693,7 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     assert_eq!(
         world
             .store
-            .consent_installation(&by_admin, &inst, &consent_for(&grants), combine, ok),
+            .consent_installation(&by_admin, &inst, &consent_for(&grants), &[], combine, ok),
         Err(InstallationError::NotOwner)
     );
     let mut wrong = consent_for(&grants);
@@ -702,7 +702,7 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     assert_eq!(
         world
             .store
-            .consent_installation(&mismatch, &inst, &wrong, combine, ok),
+            .consent_installation(&mismatch, &inst, &wrong, &[], combine, ok),
         Err(InstallationError::GrantMismatch)
     );
     assert_unchanged(&world, &before, "a refused consent");
@@ -710,7 +710,7 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     let consent = world.mutation(owner, "consent-1", "consent", at(120));
     let Outcome::Fresh { value, .. } = world
         .store
-        .consent_installation(&consent, &inst, &consent_for(&grants), combine, ok)
+        .consent_installation(&consent, &inst, &consent_for(&grants), &[], combine, ok)
         .expect("consent")
     else {
         panic!("fresh");
@@ -742,7 +742,7 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     assert_eq!(
         world
             .store
-            .consent_installation(&twice, &inst, &consent_for(&grants), combine, ok),
+            .consent_installation(&twice, &inst, &consent_for(&grants), &[], combine, ok),
         Err(InstallationError::InvalidTransition {
             from: InstallationState::Active
         })

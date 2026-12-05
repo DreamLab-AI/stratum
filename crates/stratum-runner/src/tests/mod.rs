@@ -24,6 +24,7 @@ mod profile;
 mod secret;
 mod server;
 mod service;
+mod slots;
 mod validate;
 
 /// The secret every test request carries, so the canary test can search

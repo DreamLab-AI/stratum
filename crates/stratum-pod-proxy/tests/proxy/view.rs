@@ -6,7 +6,8 @@
 use std::os::unix::fs::MetadataExt as _;
 use std::time::Duration;
 
-use crate::support::{lease, lease_id, pod, request, Harness};
+use crate::support::{lease, lease_id, pod, request, with_state, Harness};
+use stratum_work_wire::proxy::ViewLeaseState;
 
 fn get(n: u8) -> Vec<u8> {
     request(
@@ -212,6 +213,19 @@ async fn e3b_12_directories_follow_the_view_and_only_stale_ones_go_at_start() {
         dir.join(lease_id(2).to_hex()).join("pod.sock").exists(),
         "the new lease is bound"
     );
+}
+
+#[tokio::test]
+async fn e3b_12_a_stopped_proxy_removes_only_the_directories_of_ended_leases() {
+    let mut h = Harness::new(vec![lease(1), with_state(lease(2), ViewLeaseState::Ended)]).await;
+    let running = h.lease_dir().join(lease_id(1).to_hex());
+    let ended = h.lease_dir().join(lease_id(2).to_hex());
+    assert!(running.exists() && ended.exists(), "both are bound");
+    if let Some(proxy) = h.proxy.take() {
+        proxy.shutdown().await;
+    }
+    assert!(running.exists(), "a running lease keeps its directory");
+    assert!(!ended.exists(), "an ended lease's directory is removed");
 }
 
 #[tokio::test]

@@ -250,6 +250,7 @@ pub(super) fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
         pod_data: app.pods.as_ref().map_or(PodData::Absent, |pods| {
             crate::poddata::presence(&pods.pod_data_dir, &request.subject)
         }),
+        workspace: stratum_store::WorkspaceEvidence::Absent,
     };
     let mutation = Mutation::from_verified(&verified, now).with_operation_id(request.operation_id);
     let node = app.node_did;

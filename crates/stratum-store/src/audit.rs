@@ -127,6 +127,23 @@ pub mod action {
     /// A lease was revoked by withdrawal, suspension, application disable
     /// or removal.
     pub const LEASE_REVOKED: &str = "lease.revoked";
+    /// A workspace slot the runner reports was first recorded.
+    pub const WORKSPACE_RECORDED: &str = "workspace.recorded";
+    /// A free workspace slot was reserved for an owner and generation.
+    pub const WORKSPACE_RESERVED: &str = "workspace.reserved";
+    /// A reserved workspace slot was assigned, with its measured sizes.
+    pub const WORKSPACE_ASSIGNED: &str = "workspace.assigned";
+    /// A purge moved an owner's workspace slot to `wipe_pending`.
+    pub const WORKSPACE_WIPE_PENDING: &str = "workspace.wipe_pending";
+    /// The administrator's wipe of a workspace slot began.
+    pub const WORKSPACE_WIPE_BEGUN: &str = "workspace.wipe.begun";
+    /// A workspace slot was wiped and is `free` again.
+    pub const WORKSPACE_WIPE_DONE: &str = "workspace.wipe.done";
+    /// A workspace slot was quarantined.
+    pub const WORKSPACE_QUARANTINED: &str = "workspace.quarantined";
+    /// The administrator returned a quarantined workspace slot to its
+    /// owner.
+    pub const WORKSPACE_REINSTATED: &str = "workspace.reinstated";
 
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
@@ -148,7 +165,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 46] = [
+    pub(crate) const RESERVED: [&str; 54] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -195,6 +212,14 @@ pub mod action {
         LEASE_ENDED,
         LEASE_EXPIRED,
         LEASE_REVOKED,
+        WORKSPACE_RECORDED,
+        WORKSPACE_RESERVED,
+        WORKSPACE_ASSIGNED,
+        WORKSPACE_WIPE_PENDING,
+        WORKSPACE_WIPE_BEGUN,
+        WORKSPACE_WIPE_DONE,
+        WORKSPACE_QUARANTINED,
+        WORKSPACE_REINSTATED,
     ];
 }
 

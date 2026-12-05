@@ -59,6 +59,12 @@
 //!   [`EnforcementParts`] of a withdrawal or suspension are in the same
 //!   group, and [`DirectoryAppKey`] is the gate directory's `app_keys`
 //!   entry.
+//! - **Workspace slots (Step 3b-3).** [`SlotListResponse`] and [`SlotEntry`]
+//!   show the administrator each slot's state, owner, sizes, quarantine
+//!   ([`QuarantineView`], [`MarkerView`]) and the runner's last report
+//!   ([`SlotRunnerView`]); [`WipeWorkspaceRequest`] and
+//!   [`ReinstateSlotRequest`] are the bodies of the wipe and reinstatement
+//!   routes, and [`WipeBlockedEntry`] names the entry a wipe stopped at.
 //! - **Profile document.** [`profile_card_path`] and [`profile_owner`] give
 //!   the one public path per pod and the gate's byte-exact matcher for it;
 //!   [`profile_card`] and [`profile_acl`] are the document and ACL a client
@@ -120,6 +126,7 @@ mod request;
 mod schedule;
 mod schnorr;
 mod secret;
+mod workspace;
 
 pub use admission::{
     admission_notice_v1_sha256, AdmissionClaim, AdmissionFields, CheckAdmissionError,
@@ -171,6 +178,11 @@ pub use schedule::{
     MIN_SCHEDULE_SECS,
 };
 pub use secret::{NostrSecretKey, ParseKeyError, SignError};
+pub use workspace::{
+    MarkerView, QuarantineView, ReinstateSlotRequest, ReinstateSlotResponse, SlotEntry,
+    SlotListResponse, SlotRunnerView, WipeBlockedEntry, WipeWorkspaceRequest,
+    WipeWorkspaceResponse,
+};
 
 /// The version of the signed-request profile [`verify_request`] enforces and
 /// [`NostrSecretKey::sign_request`] and

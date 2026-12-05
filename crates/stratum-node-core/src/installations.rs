@@ -498,9 +498,12 @@ impl EnforcementParts {
 named_enum!(
     /// What a job's last attempt came to: the five results a job reports;
     /// `limits_not_applied` when the runner could not verify the
-    /// container's limits and killed it; and `limit_above_ceiling` when the
+    /// container's limits and killed it; `limit_above_ceiling` when the
     /// job was never launched because its application's manifest asks for
-    /// a limit above a ceiling lowered since the approval.
+    /// a limit above a ceiling lowered since the approval; and
+    /// `workspace_unavailable` when the job's installation asks for a
+    /// workspace and its owner has no assigned slot, or the runner refused
+    /// to mount it.
     ///
     /// # Examples
     ///
@@ -510,6 +513,8 @@ named_enum!(
     /// assert_eq!(JobOutcome::InsufficientStorage.as_str(), "insufficient_storage");
     /// assert!(!JobOutcome::LimitsNotApplied.is_reportable());
     /// assert!(!JobOutcome::LimitAboveCeiling.is_reportable());
+    /// assert_eq!(JobOutcome::WorkspaceUnavailable.as_str(), "workspace_unavailable");
+    /// assert!(!JobOutcome::WorkspaceUnavailable.is_reportable());
     /// ```
     JobOutcome {
         /// The job created its result.
@@ -531,20 +536,28 @@ named_enum!(
         /// application's manifest asks for a limit above the node's
         /// current ceiling (the ceiling was lowered after the approval).
         LimitAboveCeiling => "limit_above_ceiling",
+        /// The controller failed the job: its installation asks for a
+        /// workspace, and the owner has no assigned slot (none, or one
+        /// waiting for a wipe or quarantined), or the runner refused to
+        /// mount the slot because its marker or filesystem disagreed.
+        WorkspaceUnavailable => "workspace_unavailable",
     }
 );
 
 impl JobOutcome {
     /// Returns `true` for the outcomes a job may report itself, every one
-    /// but `limits_not_applied` and `limit_above_ceiling`, which only the
-    /// controller records.
+    /// but `limits_not_applied`, `limit_above_ceiling` and
+    /// `workspace_unavailable`, which only the controller records.
     pub fn is_reportable(self) -> bool {
-        !matches!(self, Self::LimitsNotApplied | Self::LimitAboveCeiling)
+        !matches!(
+            self,
+            Self::LimitsNotApplied | Self::LimitAboveCeiling | Self::WorkspaceUnavailable
+        )
     }
 }
 
 named_enum!(
-    /// A workspace slot's state (Step 3b-3; 3b-2 never reports a slot).
+    /// A workspace slot's state.
     ///
     /// # Examples
     ///
@@ -568,7 +581,8 @@ named_enum!(
 );
 
 /// A member's workspace slot as the administrator sees it: its state and
-/// usable size, never its contents. Always `null` in Step 3b-2.
+/// usable size, never its contents. `null` in the member view when no slot
+/// names the member.
 ///
 /// # Examples
 ///
@@ -591,8 +605,19 @@ pub struct WorkspaceView {
     pub usable_bytes: Option<u64>,
 }
 
-/// A workspace given at consent: the slot and its usable size (Step 3b-3;
-/// always `null` in 3b-2).
+/// A workspace given at consent: the slot and its usable size.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::WorkspaceGrant;
+///
+/// # fn main() -> Result<(), serde_json::Error> {
+/// let grant = WorkspaceGrant { slot: "slot1".to_owned(), usable_bytes: 1_077_936_128 };
+/// assert_eq!(serde_json::to_string(&grant)?, r#"{"slot":"slot1","usable_bytes":1077936128}"#);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkspaceGrant {
     /// The slot's name.
@@ -807,6 +832,32 @@ pub struct CreateInstallationRequest {
 }
 
 /// The answer to `POST /api/v1/installations`.
+///
+/// `workspace_min_usable_bytes` is present only when the request asked for
+/// a workspace: the node's `limits.workspace_bytes_per_tenant`, the least
+/// usable size a slot given at consent will have. The exact size is in the
+/// consent's answer. An answer without the member reads as `None`.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::CreateInstallationResponse;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let text = format!(
+///     r#"{{"installation":"{}","app_did":"did:nostr:{}","grant":{{"turtle":"","sha256":"{}","containers":[]}},"state":"pending_consent","workspace_min_usable_bytes":10737418240}}"#,
+///     "01".repeat(16),
+///     "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+///     "00".repeat(32),
+/// );
+/// let answer: CreateInstallationResponse = serde_json::from_str(&text)?;
+/// assert_eq!(answer.workspace_min_usable_bytes, Some(10_737_418_240));
+/// // Without a workspace the member is absent, not `null`.
+/// let plain = CreateInstallationResponse { workspace_min_usable_bytes: None, ..answer };
+/// assert!(!serde_json::to_string(&plain)?.contains("workspace_min_usable_bytes"));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CreateInstallationResponse {
     /// The new installation.
@@ -817,6 +868,10 @@ pub struct CreateInstallationResponse {
     pub grant: OfferedGrant,
     /// `pending_consent`.
     pub state: InstallationState,
+    /// The least usable size, in bytes, of the workspace slot a consent
+    /// will give; absent when the request asked for no workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_min_usable_bytes: Option<u64>,
 }
 
 /// The body of `POST /api/v1/installations/{id}/consent`.
@@ -849,11 +904,29 @@ pub struct ConsentRequest {
 }
 
 /// The answer to `POST /api/v1/installations/{id}/consent`.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{ConsentResponse, InstallationState};
+///
+/// # fn main() -> Result<(), serde_json::Error> {
+/// let answer: ConsentResponse = serde_json::from_str(
+///     r#"{"state":"active","workspace":{"slot":"slot1","usable_bytes":1077936128}}"#,
+/// )?;
+/// assert_eq!(answer.state, InstallationState::Active);
+/// assert_eq!(answer.workspace.map(|w| w.slot).as_deref(), Some("slot1"));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConsentResponse {
     /// `active`.
     pub state: InstallationState,
-    /// The workspace given; always `null` in Step 3b-2.
+    /// The slot and its usable size once assigned; `null` when the
+    /// installation asked for no workspace, or when no slot could be
+    /// prepared (see `GET /api/v1/members/{pk}`): the node then assigns one
+    /// when a slot is free.
     pub workspace: Option<WorkspaceGrant>,
 }
 

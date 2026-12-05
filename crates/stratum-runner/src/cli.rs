@@ -1,0 +1,371 @@
+//! The command line shared by the runner's two binaries: `stratum-runner`
+//! and, for tests against the fake engine, `stratum-runner-fake-slots`.
+//!
+//! Both have the same `serve` flags and the same `wipe-slot` and
+//! `check-slot` subcommands; they differ only in the [`ProbeKind`] they
+//! serve with.
+
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use anyhow::{bail, Context};
+use stratum_node_core::{DidNostr, ImageId};
+use stratum_work_wire::runner::RUNNER_SOCKET_PATH;
+
+use crate::cgroup::FsCgroupReader;
+use crate::docker::DockerBackend;
+use crate::profile::normalise;
+use crate::server::{bind_socket, serve};
+use crate::service::{Runner, RunnerConfig};
+use crate::slots::{SlotsConfig, DEFAULT_WORKSPACE_ROOT};
+use crate::validate::Ceilings;
+
+/// The flags of `serve`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct ServeArgs {
+    /// The runner socket to bind (mode 0660 after bind).
+    #[arg(long, default_value = RUNNER_SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The tenant daemon's API socket.
+    #[arg(long, default_value = "/var/run/docker.sock")]
+    pub docker_socket: PathBuf,
+    /// The node DID, `did:nostr:<64 hex>`; every container carries it.
+    #[arg(long)]
+    pub node: DidNostr,
+    /// The lease bridge directory, as the tenant daemon resolves it.
+    #[arg(long)]
+    pub lease_bridge: String,
+    /// The read-only mount of the tenant user manager's container slice.
+    #[arg(long, default_value = "/run/cgroup-tenant")]
+    pub cgroup_root: PathBuf,
+    /// The CPU ceiling, whole CPUs.
+    #[arg(long, default_value_t = 4)]
+    pub max_cpus: u32,
+    /// The memory ceiling, bytes.
+    #[arg(long, default_value_t = 4_294_967_296)]
+    pub max_memory_bytes: u64,
+    /// The process ceiling.
+    #[arg(long, default_value_t = 512)]
+    pub max_pids: u64,
+    /// The `/tmp` ceiling, bytes.
+    #[arg(long, default_value_t = 1_073_741_824)]
+    pub max_tmp_bytes: u64,
+    /// The workspace slots, separated by commas (`--slots=slot0,slot1`);
+    /// empty for none. Each name is `slot` and one to three digits.
+    #[arg(long, default_value = "", value_name = "SLOT,SLOT")]
+    pub slots: String,
+    /// The workspace root as the runner sees it: checks, markers and
+    /// report files are under it.
+    #[arg(long, default_value = DEFAULT_WORKSPACE_ROOT)]
+    pub workspace_root: PathBuf,
+    /// The workspace root as the tenant daemon resolves it (the host
+    /// path), used only to build bind sources. Required with `--slots`.
+    #[arg(long)]
+    pub workspace_source: Option<String>,
+    /// The image of wipe and check containers, `sha256:<64 hex>`. Without
+    /// it the runner uses its own image.
+    #[arg(long)]
+    pub wipe_image: Option<ImageId>,
+}
+
+impl ServeArgs {
+    /// Reads the four ceilings.
+    ///
+    /// # Errors
+    ///
+    /// When `--max-cpus` overflows millicpus, or a ceiling is zero.
+    pub fn ceilings(&self) -> anyhow::Result<Ceilings> {
+        let cpus_milli = self
+            .max_cpus
+            .checked_mul(1000)
+            .context("--max-cpus is too large")?;
+        let ceilings = Ceilings {
+            cpus_milli,
+            memory_bytes: self.max_memory_bytes,
+            pids: self.max_pids,
+            tmp_bytes: self.max_tmp_bytes,
+        };
+        if ceilings.cpus_milli == 0
+            || ceilings.memory_bytes == 0
+            || ceilings.pids == 0
+            || ceilings.tmp_bytes == 0
+        {
+            bail!("every ceiling must be above zero");
+        }
+        Ok(ceilings)
+    }
+
+    /// Reads the slot flags.
+    ///
+    /// # Errors
+    ///
+    /// When a slot name is malformed or repeated, `--workspace-source` is
+    /// missing while a slot is named, or a path is not absolute and
+    /// normalised.
+    pub fn slots_config(&self) -> anyhow::Result<SlotsConfig> {
+        SlotsConfig::from_flags(
+            &self.slots,
+            &self.workspace_root,
+            self.workspace_source.as_deref(),
+            self.wipe_image.clone(),
+        )
+        .context("the workspace slot flags are refused")
+    }
+}
+
+/// How `serve` reads a slot's filesystem facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProbeKind {
+    /// From the filesystem under the workspace root: the shipped runner.
+    Filesystem,
+    /// From one facts file per slot in this directory
+    /// (`--fake-slot-facts`): `stratum-runner-fake-slots` only.
+    #[cfg(any(test, feature = "fake"))]
+    FakeFacts(PathBuf),
+}
+
+/// Turns a subcommand's result into the process's exit code, writing an
+/// error and its causes to standard error.
+pub fn exit_code(result: anyhow::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            // Nothing more can be done if standard error is closed.
+            let _ = writeln!(io::stderr(), "Error: {err:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `normalise-profile`: reads `docker inspect` JSON on standard input and
+/// prints the normalised profile, which never includes `Config.Env`.
+///
+/// # Errors
+///
+/// When standard input is not JSON or not an inspect document, or
+/// standard output cannot be written.
+pub fn normalise_profile() -> anyhow::Result<()> {
+    let mut input = Vec::new();
+    io::stdin()
+        .read_to_end(&mut input)
+        .context("read standard input")?;
+    // The input holds `Config.Env`; no error below quotes it.
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&input) else {
+        bail!("standard input is not JSON");
+    };
+    let profile = normalise(&value).context("normalise the inspect document")?;
+    let text = serde_json::to_string_pretty(&profile).context("write the profile")?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "{text}").context("write standard output")?;
+    Ok(())
+}
+
+/// `serve`: starts logging and the async runtime, checks the daemon and
+/// serves the runner socket until SIGTERM or SIGINT.
+///
+/// # Errors
+///
+/// When a flag is refused, the runner refuses to start, or the socket
+/// cannot be bound or served.
+pub fn serve_blocking(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_target(false)
+        .init();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("start the async runtime")?;
+    runtime.block_on(run(args, probe))
+}
+
+/// The directory a probe reads slot facts from, when it reads files.
+fn facts_dir(probe: &ProbeKind) -> Option<&Path> {
+    match probe {
+        ProbeKind::Filesystem => None,
+        #[cfg(any(test, feature = "fake"))]
+        ProbeKind::FakeFacts(dir) => Some(dir),
+    }
+}
+
+/// Checks the probe's own configuration.
+fn check_probe(probe: &ProbeKind) -> anyhow::Result<()> {
+    if let Some(dir) = facts_dir(probe) {
+        if !dir.is_dir() {
+            bail!(
+                "the slot facts directory {} is not a directory",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
+    let ceilings = args.ceilings()?;
+    let slots = args.slots_config()?;
+    check_probe(&probe)?;
+    if !slots.is_empty() {
+        // Step 3b-3 wave 1 builds the slot service. Until it lands a
+        // runner told to serve slots refuses to start: starting without
+        // them would report no slot while the operator believes it has
+        // some.
+        bail!(
+            "workspace slots are not built in this runner yet; start it without --slots (asked for: {})",
+            slots.slots().join(",")
+        );
+    }
+    if !args.cgroup_root.is_dir() {
+        bail!(
+            "the cgroup slice mount {} is not a directory",
+            args.cgroup_root.display()
+        );
+    }
+    let backend = DockerBackend::connect(&args.docker_socket)
+        .context("the tenant daemon socket is missing")?;
+    let config = RunnerConfig {
+        node: args.node,
+        lease_bridge: args.lease_bridge,
+        ceilings,
+    };
+    let runner = Runner::start(config, backend, FsCgroupReader::new(args.cgroup_root))
+        .await
+        .context("the runner refuses to start")?;
+    let runner = Arc::new(runner);
+    let listener =
+        bind_socket(&args.socket).with_context(|| format!("bind {}", args.socket.display()))?;
+    tracing::info!(
+        node = %runner.node(),
+        boot = %runner.boot(),
+        socket = %args.socket.display(),
+        "runner serving"
+    );
+    serve(listener, runner, shutdown())
+        .await
+        .context("serve the runner socket")?;
+    tracing::info!("runner stopped");
+    Ok(())
+}
+
+async fn shutdown() {
+    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(term) => term,
+        Err(err) => {
+            tracing::warn!(error = %err, "no SIGTERM handler; stopping on SIGINT only");
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{check_probe, ProbeKind, ServeArgs};
+    use crate::slots::DEFAULT_WORKSPACE_ROOT;
+
+    const NODE: &str = "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    #[derive(Debug, Parser)]
+    struct Harness {
+        #[command(flatten)]
+        serve: ServeArgs,
+    }
+
+    fn parse(extra: &[&str]) -> Result<ServeArgs, clap::Error> {
+        let mut args = vec!["runner", "--node", NODE, "--lease-bridge", "/srv/bridge"];
+        args.extend_from_slice(extra);
+        Harness::try_parse_from(args).map(|harness| harness.serve)
+    }
+
+    #[test]
+    fn e3b_28_serve_without_slot_flags_has_no_slots_and_the_default_root() {
+        let args = parse(&[]).expect("the 3b-2 flags alone");
+        assert_eq!(args.slots, "", "no slots");
+        assert_eq!(
+            args.workspace_root.to_str(),
+            Some(DEFAULT_WORKSPACE_ROOT),
+            "the default root"
+        );
+        assert_eq!(args.workspace_source, None, "no source");
+        assert_eq!(args.wipe_image, None, "no wipe image");
+        let slots = args.slots_config().expect("no slots is valid");
+        assert!(slots.is_empty(), "a runner as before");
+        let ceilings = args.ceilings().expect("the default ceilings");
+        assert_eq!(ceilings.cpus_milli, 4000, "4 CPUs");
+    }
+
+    #[test]
+    fn e3b_28_serve_reads_the_four_slot_flags() {
+        let image = format!("sha256:{}", "ab".repeat(32));
+        let args = parse(&[
+            "--slots=slot1,slot0",
+            "--workspace-root",
+            "/run/ws",
+            "--workspace-source",
+            "/srv/stratum/workspaces",
+            "--wipe-image",
+            &image,
+        ])
+        .expect("the slot flags");
+        let slots = args.slots_config().expect("valid");
+        assert_eq!(slots.slots(), ["slot0", "slot1"], "sorted");
+        assert_eq!(slots.workspace_root().to_str(), Some("/run/ws"), "root");
+        assert_eq!(
+            slots.slot_source("slot1").as_deref(),
+            Some("/srv/stratum/workspaces/slot1"),
+            "source"
+        );
+        assert_eq!(
+            slots.wipe_image().map(|i| i.as_str().to_owned()),
+            Some(image),
+            "wipe image"
+        );
+        // An empty value, as Compose writes it for a node without slots.
+        let none = parse(&["--slots="]).expect("an empty value");
+        assert!(none.slots_config().expect("valid").is_empty(), "no slots");
+    }
+
+    #[test]
+    fn e3b_28_serve_refuses_malformed_slot_flags() {
+        assert!(
+            parse(&["--wipe-image", "runner:latest"]).is_err(),
+            "the wipe image is an image ID, never a tag"
+        );
+        let no_source = parse(&["--slots=slot0"]).expect("parses");
+        assert!(
+            no_source.slots_config().is_err(),
+            "a slot without --workspace-source"
+        );
+        let bad_name =
+            parse(&["--slots=markers", "--workspace-source", "/srv/ws"]).expect("parses");
+        assert!(
+            bad_name.slots_config().is_err(),
+            "a name outside the grammar"
+        );
+        let zero = parse(&["--max-pids", "0"]).expect("parses");
+        assert!(zero.ceilings().is_err(), "a zero ceiling");
+    }
+
+    #[test]
+    fn e3b_28_the_fake_facts_directory_must_exist() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert!(check_probe(&ProbeKind::Filesystem).is_ok(), "filesystem");
+        assert!(
+            check_probe(&ProbeKind::FakeFacts(dir.path().to_path_buf())).is_ok(),
+            "an existing directory"
+        );
+        assert!(
+            check_probe(&ProbeKind::FakeFacts(dir.path().join("missing"))).is_err(),
+            "a missing directory"
+        );
+    }
+}

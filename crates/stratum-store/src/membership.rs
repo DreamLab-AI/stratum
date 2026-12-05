@@ -37,6 +37,7 @@ use crate::lifecycle::{
     Measurement, PodData, PurgeProgress, RemovalBasis,
 };
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
+use crate::slot::{self, WorkspaceEvidence};
 use crate::store::{administrator, mutation_detail, Store};
 
 /// The longest last-failure text kept for a member, in bytes; longer text is
@@ -177,6 +178,11 @@ pub struct NewInvitation {
     /// the subject is a `removed` or `cancelled` key; then
     /// [`PodData::Present`] refuses the invitation.
     pub pod_data: PodData,
+    /// Whether a marker on any workspace slot names the subject, from the
+    /// runner. Consulted only when the invitation would admit a new
+    /// generation (a `removed` or `cancelled` key, or one the store does
+    /// not hold); then [`WorkspaceEvidence::Present`] refuses it.
+    pub workspace: WorkspaceEvidence,
 }
 
 /// One membership as stored.
@@ -354,6 +360,9 @@ pub struct Admission {
     /// the signer is a `removed` or `cancelled` key returning under the
     /// next generation; then [`PodData::Present`] refuses the redemption.
     pub pod_data: PodData,
+    /// Whether a marker on any workspace slot names the signer, from the
+    /// runner; [`WorkspaceEvidence::Present`] refuses the redemption.
+    pub workspace: WorkspaceEvidence,
 }
 
 /// The result of [`Store::redeem`].
@@ -455,7 +464,15 @@ impl Store {
     /// key one more than its generation, and only when
     /// [`NewInvitation::pod_data`] is [`PodData::Absent`]; for a key that
     /// holds a membership, its current generation (such an invitation
-    /// admits no one and is revoked if the member is later removed). Then
+    /// admits no one and is revoked if the member is later removed). An
+    /// invitation that would admit a new generation (a departed key, or a
+    /// key the store does not hold) is also refused while the key's
+    /// earlier workspace has not been wiped: when
+    /// [`NewInvitation::workspace`] is [`WorkspaceEvidence::Present`], or
+    /// when a slot row names the key, in its owner column or in the marker
+    /// a quarantine recorded, in `reserved`, `assigned`, `wipe_pending` or
+    /// `quarantined` or with a wipe begun, whatever generation it names (a
+    /// restored store's generation can be behind a marker's). Then
     /// the invitation is inserted as `issued`, an `invitation.issued` audit
     /// record is appended (actor, target, subject, generation, expiry,
     /// operation ID, outcome) and `respond`'s response is stored. Whether
@@ -467,6 +484,7 @@ impl Store {
     /// [`InvitationError::AlreadyExpired`],
     /// [`InvitationError::DuplicateInvitation`] for an identifier in use,
     /// [`InvitationError::PodDataPresent`],
+    /// [`InvitationError::WorkspacePresent`],
     /// [`InvitationError::OperationConflict`] and
     /// [`InvitationError::Database`].
     pub fn issue_invitation<F>(
@@ -511,6 +529,9 @@ impl Store {
         }
         if departed && new.pod_data != PodData::Absent {
             return Err(InvitationError::PodDataPresent);
+        }
+        if (departed || existing.is_none()) && workspace_present(&tx, new.subject, new.workspace)? {
+            return Err(InvitationError::WorkspacePresent);
         }
         tx.execute(
             "INSERT INTO invitation (id, subject, issuer, state, issued_at, expires_at, generation) \
@@ -673,14 +694,17 @@ impl Store {
     ///    `removed` or `cancelled` key;
     /// 7. a returning key's old pod data must be gone
     ///    ([`Admission::pod_data`] is [`PodData::Absent`]);
-    /// 8. fewer than `max_tenants` members may hold a slot
+    /// 8. no workspace may still name the signer: [`Admission::workspace`]
+    ///    is [`WorkspaceEvidence::Absent`] and no slot row names the key
+    ///    (as [`issue_invitation`](Self::issue_invitation) reads it);
+    /// 9. fewer than `max_tenants` members may hold a slot
     ///    ([`MemberState::holds_slot`]);
-    /// 9. the invitation becomes `redeemed`; the member is created
-    ///    `reserved`, or a returning key's row is reset to `reserved` under
-    ///    the next generation with every per-generation field cleared; a
-    ///    `member.reserved` audit record (with the generation, and the
-    ///    previous one for a returning key) is appended and `respond`'s
-    ///    response is stored under the event ID.
+    /// 10. the invitation becomes `redeemed`; the member is created
+    ///     `reserved`, or a returning key's row is reset to `reserved` under
+    ///     the next generation with every per-generation field cleared; a
+    ///     `member.reserved` audit record (with the generation, and the
+    ///     previous one for a returning key) is appended and `respond`'s
+    ///     response is stored under the event ID.
     ///
     /// Any refusal rolls everything back, so a losing racer's invitation
     /// stays issued. Concurrent redemptions are serialised by the immediate
@@ -743,9 +767,7 @@ impl Store {
                 expected,
             });
         }
-        if returning.is_some() && admission.pod_data != PodData::Absent {
-            return Err(RedeemError::PodDataPresent);
-        }
+        earlier_data_gone(&tx, signer, returning.as_ref(), admission)?;
         let used = slots_used(&tx)?;
         if used >= u64::from(admission.max_tenants) {
             return Err(RedeemError::CapacityExhausted {
@@ -1204,6 +1226,34 @@ impl Store {
             INVITATION_COLUMNS
         }
     }
+}
+
+/// Steps 7 and 8 of a redemption: a returning key's old pod data is gone,
+/// and no workspace still names the signer.
+fn earlier_data_gone(
+    conn: &Connection,
+    signer: DidNostr,
+    returning: Option<&Member>,
+    admission: &Admission,
+) -> Result<(), RedeemError> {
+    if returning.is_some() && admission.pod_data != PodData::Absent {
+        return Err(RedeemError::PodDataPresent);
+    }
+    if workspace_present(conn, signer, admission.workspace)? {
+        return Err(RedeemError::WorkspacePresent);
+    }
+    Ok(())
+}
+
+/// Whether a key's earlier workspace still stands in the way of admitting
+/// it: the runner shows a marker naming it, or a slot row names it in a
+/// blocking state.
+fn workspace_present(
+    conn: &Connection,
+    key: DidNostr,
+    evidence: WorkspaceEvidence,
+) -> Result<bool, DatabaseError> {
+    Ok(evidence != WorkspaceEvidence::Absent || slot::names_key(conn, key)?)
 }
 
 /// Whether a key's membership has ended, so the key may be admitted again

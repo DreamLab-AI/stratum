@@ -28,6 +28,7 @@ mod public;
 mod setup;
 mod tenant;
 mod wire;
+mod workspace;
 
 pub use members::{
     INVITATION_REFUSED_ACTION, INVITATION_REVOKE_REFUSED_ACTION, MAX_INVITATION_TTL_SECS,
@@ -150,7 +151,8 @@ async fn internal_socket(request: Request, next: Next) -> Response {
 /// Builds the router with the request policy as the outermost layer, so
 /// every response, refusals and unknown routes included, carries the
 /// security headers. The administrator's catalogue and installation routes
-/// (`api/catalogue.rs`, Step 3b-2) are merged before the fallback and the
+/// (`api/catalogue.rs`, Step 3b-2) and workspace slot routes
+/// (`api/workspace.rs`, Step 3b-3) are merged before the fallback and the
 /// policy layer, so they sit inside the policy.
 pub(crate) fn router(app: App) -> Router {
     Router::new()
@@ -184,6 +186,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/v1/members/{pk}/archive", post(archive_member))
         .route("/api/v1/members/{pk}/remove", post(remove_member))
         .merge(catalogue::router())
+        .merge(workspace::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(

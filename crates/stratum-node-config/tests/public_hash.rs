@@ -34,6 +34,7 @@ limits.max_outstanding_challenges = 16
 limits.max_pod_body_bytes = 16777216
 limits.min_pod_free_bytes = 1073741824
 limits.pod_bytes_per_tenant = 10737418240
+limits.workspace_bytes_per_tenant = 10737418240
 listen.address = \"127.0.0.1:7460\"
 membership.invitation_ttl_secs = 604800
 membership.invitations_enabled = true
@@ -89,7 +90,7 @@ fn public_hash_of_the_defaults_is_pinned() {
 }
 
 const PINNED_DEFAULT_HASH: &str =
-    "8a7d1871694d8b2d96a0e114b0816302340400b1b4d98dbeb06f009b34be0018";
+    "e0f447bda84e3e314c39fb4450199aff0e23ad0058da69c86d50e071885be67c";
 
 #[test]
 fn secret_reference_is_excluded_from_view_and_hash() {
@@ -144,6 +145,7 @@ fn changing_any_public_field_changes_the_hash() {
         Change::new("limits.job_max_tmp_bytes", 268_435_456),
         Change::new("limits.job_max_timeout_secs", 1800),
         Change::new("runner.max_concurrent_jobs", 1),
+        Change::new("limits.workspace_bytes_per_tenant", 1_073_741_824),
     ];
     let public_fields = schema().fields().filter(|f| !f.is_secret_ref()).count();
     assert_eq!(changes.len(), public_fields, "one change per public field");

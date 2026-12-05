@@ -11,6 +11,7 @@ use crate::job::JobState;
 use crate::lease::LeaseState;
 use crate::membership::InvitationState;
 use crate::mutation::{OperationConflictError, ReplayCheckError};
+use crate::slot::SlotState;
 
 /// Implements `From<rusqlite::Error>` through [`DatabaseError`], so no
 /// SQLite message reaches a `Display` implementation.
@@ -358,6 +359,11 @@ pub enum InvitationError {
     /// still on disk (`pod_data_present`, 409). Purge it first.
     #[error("the subject's earlier pod data has not been purged")]
     PodDataPresent,
+    /// The invitation would admit a new generation of a key whose earlier
+    /// workspace has not been wiped (`workspace_present`, 409): a slot row
+    /// or a marker still names the key. Wipe the slot first.
+    #[error("the subject's earlier workspace has not been wiped")]
+    WorkspacePresent,
     /// The invitation is not in the `issued` state.
     #[error("invitation is {state}, not issued")]
     NotIssued {
@@ -410,6 +416,11 @@ pub enum RedeemError {
     /// still on disk (`pod_data_present`, 409).
     #[error("the signer's earlier pod data has not been purged")]
     PodDataPresent,
+    /// A slot row or a marker still names the signer's key
+    /// (`workspace_present`, 409): the earlier workspace has not been
+    /// wiped.
+    #[error("the signer's earlier workspace has not been wiped")]
+    WorkspacePresent,
     /// The invitation was issued for another generation of the signer's
     /// membership: an invitation admits only the generation it records.
     #[error("invitation was issued for generation {invited}, not {expected}")]
@@ -621,6 +632,11 @@ pub enum InstallationError {
     /// reason.
     #[error("installation's key carries no restore reason")]
     NotRestored,
+    /// The installation asks for a workspace and none can be reserved
+    /// (`workspace_unavailable`, 409): no candidate slot is `free`, or the
+    /// owner's slot in this generation is `wipe_pending` or `quarantined`.
+    #[error("no workspace slot can be reserved for the installation")]
+    WorkspaceUnavailable,
     /// The operation ID was already used by a different request.
     #[error(transparent)]
     OperationConflict(#[from] OperationConflictError),
@@ -732,7 +748,46 @@ pub enum JobError {
     Database(#[from] DatabaseError),
 }
 
+/// The reasons a workspace slot transition can be refused. Every refusal
+/// leaves the store unchanged and writes no audit record.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SlotError {
+    /// No administrator is bound yet (the administrator's wipe and
+    /// reinstate only).
+    #[error("no administrator is bound")]
+    NotBound,
+    /// The request signer is not the bound administrator (the
+    /// administrator's wipe and reinstate only).
+    #[error("request signer is not the administrator")]
+    NotAdministrator,
+    /// The slot name is not `slot` followed by one to three digits.
+    #[error("slot name is not slot followed by one to three digits")]
+    InvalidSlot,
+    /// The store holds no slot of this name.
+    #[error("workspace slot is unknown")]
+    UnknownSlot,
+    /// The slot is not in a state the transition starts from, or a wipe
+    /// was finished that had not begun.
+    #[error("workspace slot is {from}; the transition is not allowed")]
+    InvalidTransition {
+        /// The state the slot is in.
+        from: SlotState,
+    },
+    /// The owner and generation given are not the slot's, are not a
+    /// membership the store holds, or already hold another slot.
+    #[error("owner and generation do not match the workspace slot")]
+    OwnerMismatch,
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
 database_from!(
+    SlotError,
     ApplicationError,
     InstallationError,
     JobError,
@@ -750,6 +805,7 @@ database_from!(
 );
 
 replay_from!(
+    SlotError,
     ApplicationError,
     InstallationError,
     JobError,

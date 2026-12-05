@@ -1,10 +1,10 @@
 //! Test doubles for the controller's tests (feature `testing`).
 //!
 //! - [`ScriptedRunner`] serves `runner.sock` on a Unix socket from an
-//!   in-memory model of containers, with switches for refusals, delays,
-//!   unverified limits, a hanging create and an unreachable runner. It
-//!   records every call; a create is recorded with the SHA-256 of its lease
-//!   secret, never the secret.
+//!   in-memory model of containers and workspace slots, with switches for
+//!   refusals, delays, unverified limits, a hanging create and an
+//!   unreachable runner. It records every call; a create is recorded with
+//!   the SHA-256 of its lease secret, never the secret.
 //! - [`ScriptedProxy`] polls the controller's `proxy.sock` as the proxy
 //!   does and relays results; [`ProxyLoop`] keeps polling in the background
 //!   so the controller sees a proxy that holds its leases.
@@ -31,10 +31,57 @@ use crate::proxy::{
     AppliedRevision, LeaseView, LeaseViewQuery, ResultAck, ResultReport, LEASES_PATH, RESULTS_PATH,
 };
 use crate::runner::{
-    call, codes, ClientError, ContainerEntry, ContainerList, ContainerState, CreateRequest,
-    Created, DaemonInfo, ImageFacts, Info, OwnerStopped, RemainingContainer, Removed, RunLimits,
-    RunnerClient, Stopped, WireError,
+    call, codes, BlockedEntry, ClientError, ContainerEntry, ContainerList, ContainerState,
+    CreateRequest, Created, DaemonInfo, ImageFacts, Info, OwnerStopped, RemainingContainer,
+    Removed, ReserveRequest, Reserved, RunLimits, RunnerClient, SlotInfo, SlotMarker, Stopped,
+    WipeRequest, Wiped, WireError, WorkspaceMount,
 };
+
+/// How a [`ScriptedRunner`] answers `POST /v1/slots/{slot}/reserve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReserveBehaviour {
+    /// Behave as the runner does on a healthy node. A slot not in the list
+    /// is 404 `not_found`. A slot already marked for the request's owner
+    /// and generation answers its sizes again. A slot with a problem, a
+    /// wipe begun or another marker is 409 `workspace_mismatch` (the
+    /// `field` is the problem's name, or `marker`). A slot whose usable
+    /// size is below `min_usable_bytes` is 409 `slot_too_small`. Otherwise
+    /// the marker is written into the slot list and the sizes answered.
+    Ok,
+    /// Refuse a listed slot 409 `workspace_mismatch` with this `field`
+    /// (`not_empty`, `daemon_view_differs`, `marker` or a problem's name).
+    /// Nothing changes.
+    Mismatch(&'static str),
+    /// Refuse a listed slot 409 `slot_too_small`. No marker is written.
+    TooSmall,
+    /// Close the connection without an answer, as an unreachable runner
+    /// does, for reserves only. Nothing changes.
+    Down,
+}
+
+/// How a [`ScriptedRunner`] answers `POST /v1/slots/{slot}/wipe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WipeBehaviour {
+    /// Behave as the runner does when the wipe empties the slot, removing
+    /// this many entries. A slot not in the list is 404 `not_found`.
+    /// Without `quarantined`, a marker that names anyone but `expect` is
+    /// 409 `workspace_mismatch` with `field` `marker`, and nothing
+    /// changes. Otherwise the slot's marker and wipe flag are cleared.
+    Ok(u64),
+    /// Refuse 409 `workspace_in_use`. Nothing changes.
+    InUse,
+    /// Refuse 409 `workspace_mismatch` with `field` `marker`. Nothing
+    /// changes.
+    Mismatch,
+    /// Refuse 409 `workspace_wipe_incomplete` naming these entries. The
+    /// slot keeps its marker and reports `wiping`.
+    Incomplete(Vec<BlockedEntry>),
+    /// Refuse 409 `wipe_running`: the wait ran out. The slot keeps its
+    /// marker and reports `wiping`.
+    Running,
+}
 
 /// How a [`ScriptedRunner`] answers a create that passes its checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +124,20 @@ pub enum RunnerCall {
     List(Option<DidNostr>),
     /// `DELETE /v1/containers/{lease}`.
     Remove(LeaseId),
+    /// `POST /v1/slots/{slot}/reserve`, parsed.
+    Reserve {
+        /// The slot in the path.
+        slot: String,
+        /// The body.
+        request: ReserveRequest,
+    },
+    /// `POST /v1/slots/{slot}/wipe`, parsed.
+    Wipe {
+        /// The slot in the path.
+        slot: String,
+        /// The body.
+        request: WipeRequest,
+    },
     /// Anything else, answered 404.
     Other {
         /// The method.
@@ -112,6 +173,8 @@ pub struct RecordedCreate {
     pub period: u64,
     /// Whether a workspace was asked for.
     pub workspace: bool,
+    /// The workspace mount asked for: the slot and the mode.
+    pub mount: Option<WorkspaceMount>,
     /// The `not_after` bound.
     pub not_after: MonoNanos,
 }
@@ -130,6 +193,8 @@ struct RunnerState {
     images: BTreeMap<String, ImageFacts>,
     containers: BTreeMap<LeaseId, Model>,
     create: CreateBehaviour,
+    reserve: ReserveBehaviour,
+    wipe: WipeBehaviour,
     delay: Duration,
     unreachable: bool,
     refuse_next: Option<(u16, String)>,
@@ -206,6 +271,8 @@ impl ScriptedRunner {
             images: BTreeMap::new(),
             containers: BTreeMap::new(),
             create: CreateBehaviour::Run,
+            reserve: ReserveBehaviour::Ok,
+            wipe: WipeBehaviour::Ok(0),
             delay: Duration::ZERO,
             unreachable: false,
             refuse_next: None,
@@ -286,6 +353,72 @@ impl ScriptedRunner {
     /// Sets how the next creates are answered.
     pub fn set_create(&self, behaviour: CreateBehaviour) {
         lock(&self.state).create = behaviour;
+    }
+
+    /// Replaces the workspace slots `/v1/info` reports and the slot routes
+    /// act on. Without a call the runner has no slot, as a runner started
+    /// without `--slots`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::DidNostr;
+    /// use stratum_work_wire::runner::{ReserveRequest, SlotInfo, SlotMarker};
+    /// use stratum_work_wire::testing::ScriptedRunner;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let node = DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?;
+    /// let owner = DidNostr::from_hex("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")?;
+    /// let runner = ScriptedRunner::start(dir.path().join("runner.sock"), node)?;
+    /// runner.set_slots(vec![SlotInfo {
+    ///     slot: "slot0".to_owned(),
+    ///     total_bytes: 1_182_793_728,
+    ///     usable_bytes: Some(1_077_936_128),
+    ///     marker: None,
+    ///     wiping: false,
+    ///     problem: None,
+    /// }]);
+    /// let request = ReserveRequest { owner, generation: 1, min_usable_bytes: 1 << 30 };
+    /// let reserved = runner.client().reserve("slot0", &request)?;
+    /// assert_eq!(reserved.usable_bytes, 1_077_936_128);
+    /// assert_eq!(runner.slots()[0].marker, Some(SlotMarker { owner, generation: 1 }));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_slots(&self, slots: Vec<SlotInfo>) {
+        lock(&self.state).info.slots = slots;
+    }
+
+    /// Returns the slots as `/v1/info` reports them now.
+    pub fn slots(&self) -> Vec<SlotInfo> {
+        lock(&self.state).info.slots.clone()
+    }
+
+    /// Changes one slot in place, as the host or a restore would (a marker
+    /// that appears, a slot unmounted). Returns `false` when the slot is
+    /// not in the list.
+    pub fn update_slot(&self, slot: &str, change: impl FnOnce(&mut SlotInfo)) -> bool {
+        let mut state = lock(&self.state);
+        match state.info.slots.iter_mut().find(|s| s.slot == slot) {
+            Some(found) => {
+                change(found);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sets how the next reserves are answered ([`ReserveBehaviour::Ok`]
+    /// at start).
+    pub fn set_reserve(&self, behaviour: ReserveBehaviour) {
+        lock(&self.state).reserve = behaviour;
+    }
+
+    /// Sets how the next wipes are answered ([`WipeBehaviour::Ok`] with no
+    /// entry removed at start).
+    pub fn set_wipe(&self, behaviour: WipeBehaviour) {
+        lock(&self.state).wipe = behaviour;
     }
 
     /// Delays every answer by `delay`.
@@ -432,7 +565,11 @@ fn serve_one(mut stream: UnixStream, state: &Mutex<RunnerState>) {
             let (status, body) = refuse(status, &code, "scripted refusal", None);
             (status, body, Duration::ZERO)
         }
-        None => route(&request, state),
+        None => match route(&request, state) {
+            Some(answer) => answer,
+            // Closed without an answer: the caller sees an I/O error.
+            None => return,
+        },
     };
     std::thread::sleep(hang);
     let _ = write_response(&mut stream, status, &body);
@@ -442,14 +579,17 @@ fn record(state: &Mutex<RunnerState>, call: RunnerCall) {
     lock(state).calls.push(call);
 }
 
-fn route(request: &Request, state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
+/// Routes one request. `None` closes the connection without an answer.
+fn route(request: &Request, state: &Mutex<RunnerState>) -> Option<(u16, Vec<u8>, Duration)> {
     let (path, query) = request
         .target
         .split_once('?')
         .unwrap_or((request.target.as_str(), ""));
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let plain = |answer: Answer| (answer.0, answer.1, Duration::ZERO);
-    match (request.method.as_str(), segments.as_slice()) {
+    Some(match (request.method.as_str(), segments.as_slice()) {
+        ("POST", ["v1", "slots", slot, "reserve"]) => plain(reserve(slot, &request.body, state)?),
+        ("POST", ["v1", "slots", slot, "wipe"]) => plain(wipe(slot, &request.body, state)),
         ("GET", ["v1", "info"]) => {
             record(state, RunnerCall::Info);
             plain(ok(&lock(state).info))
@@ -476,6 +616,157 @@ fn route(request: &Request, state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Durati
             );
             plain(refuse(404, codes::NOT_FOUND, "no such route", None))
         }
+    })
+}
+
+fn mismatch(field: &str) -> Answer {
+    let code = ErrorCode::WORKSPACE_MISMATCH;
+    refuse(
+        code.status(),
+        code.as_str(),
+        "the slot's marker or filesystem disagrees with the request",
+        Some(field),
+    )
+}
+
+fn no_slot() -> Answer {
+    refuse(404, codes::NOT_FOUND, "no such slot", None)
+}
+
+/// Why a slot cannot be used for `marker` as it stands: the `field` of the
+/// `workspace_mismatch` the runner would answer.
+fn slot_refusal(slot: &SlotInfo) -> Option<&'static str> {
+    if let Some(problem) = slot.problem {
+        return Some(problem.as_str());
+    }
+    slot.wiping.then_some("marker")
+}
+
+/// `None` closes the connection without an answer.
+fn reserve(slot: &str, body: &[u8], state: &Mutex<RunnerState>) -> Option<Answer> {
+    let Ok(request) = serde_json::from_slice::<ReserveRequest>(body) else {
+        return Some(refuse(
+            400,
+            codes::BAD_REQUEST,
+            "malformed reserve",
+            Some("body"),
+        ));
+    };
+    record(
+        state,
+        RunnerCall::Reserve {
+            slot: slot.to_owned(),
+            request,
+        },
+    );
+    let mut s = lock(state);
+    let behaviour = s.reserve;
+    if behaviour == ReserveBehaviour::Down {
+        return None;
+    }
+    let Some(found) = s.info.slots.iter_mut().find(|i| i.slot == slot) else {
+        return Some(no_slot());
+    };
+    Some(match behaviour {
+        ReserveBehaviour::Mismatch(field) => mismatch(field),
+        ReserveBehaviour::TooSmall => refuse(
+            409,
+            codes::SLOT_TOO_SMALL,
+            "the slot's usable size is below the minimum",
+            None,
+        ),
+        ReserveBehaviour::Ok | ReserveBehaviour::Down => {
+            let wanted = SlotMarker {
+                owner: request.owner,
+                generation: request.generation,
+            };
+            if let Some(field) = slot_refusal(found) {
+                return Some(mismatch(field));
+            }
+            if found.marker.is_some_and(|marker| marker != wanted) {
+                return Some(mismatch("marker"));
+            }
+            let usable = found.usable_bytes.unwrap_or(found.total_bytes);
+            if found.marker.is_none() {
+                if usable < request.min_usable_bytes {
+                    return Some(refuse(
+                        409,
+                        codes::SLOT_TOO_SMALL,
+                        "the slot's usable size is below the minimum",
+                        None,
+                    ));
+                }
+                found.marker = Some(wanted);
+                found.usable_bytes = Some(usable);
+            }
+            ok(&Reserved {
+                slot: found.slot.clone(),
+                total_bytes: found.total_bytes,
+                usable_bytes: usable,
+            })
+        }
+    })
+}
+
+fn wipe(slot: &str, body: &[u8], state: &Mutex<RunnerState>) -> Answer {
+    let Ok(request) = serde_json::from_slice::<WipeRequest>(body) else {
+        return refuse(400, codes::BAD_REQUEST, "malformed wipe", Some("body"));
+    };
+    record(
+        state,
+        RunnerCall::Wipe {
+            slot: slot.to_owned(),
+            request,
+        },
+    );
+    let mut s = lock(state);
+    let behaviour = s.wipe.clone();
+    let Some(found) = s.info.slots.iter_mut().find(|i| i.slot == slot) else {
+        return no_slot();
+    };
+    match behaviour {
+        WipeBehaviour::InUse => {
+            let code = ErrorCode::WORKSPACE_IN_USE;
+            refuse(
+                code.status(),
+                code.as_str(),
+                "a container of the owner exists or mounts the slot",
+                None,
+            )
+        }
+        WipeBehaviour::Mismatch => mismatch("marker"),
+        WipeBehaviour::Incomplete(blocked) => {
+            found.wiping = true;
+            let code = ErrorCode::WORKSPACE_WIPE_INCOMPLETE;
+            (
+                code.status(),
+                serde_json::to_vec(
+                    &WireError::new(code.as_str(), "the wipe stopped at an entry", None)
+                        .with_blocked(blocked),
+                )
+                .unwrap_or_default(),
+            )
+        }
+        WipeBehaviour::Running => {
+            found.wiping = true;
+            refuse(
+                409,
+                codes::WIPE_RUNNING,
+                "the wipe container still runs",
+                None,
+            )
+        }
+        WipeBehaviour::Ok(entries_removed) => {
+            if !request.quarantined && found.marker.is_some_and(|m| request.expect != Some(m)) {
+                return mismatch("marker");
+            }
+            found.marker = None;
+            found.wiping = false;
+            ok(&Wiped {
+                slot: found.slot.clone(),
+                entries_removed,
+            })
+        }
     }
 }
 
@@ -486,6 +777,23 @@ fn image_absent() -> Answer {
         "image absent",
         None,
     )
+}
+
+/// Why a create's workspace mount is refused, as the `field` of a
+/// `workspace_mismatch`: it is accepted only for a listed slot whose marker
+/// names the create's owner and generation, and which shows no problem and
+/// no wipe begun.
+fn workspace_refusal(request: &CreateRequest, state: &Mutex<RunnerState>) -> Option<&'static str> {
+    let mount = request.workspace.as_ref()?;
+    let wanted = SlotMarker {
+        owner: request.owner,
+        generation: request.generation,
+    };
+    let s = lock(state);
+    match s.info.slots.iter().find(|i| i.slot == mount.slot) {
+        None => Some("marker"),
+        Some(slot) => slot_refusal(slot).or((slot.marker != Some(wanted)).then_some("marker")),
+    }
 }
 
 fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
@@ -500,13 +808,8 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         ));
     };
     record_create(&request, state);
-    if request.workspace.is_some() {
-        return plain(refuse(
-            400,
-            codes::BAD_REQUEST,
-            "no slot",
-            Some("workspace"),
-        ));
+    if let Some(field) = workspace_refusal(&request, state) {
+        return plain(mismatch(field));
     }
     if request.not_after.has_passed(MonoNanos::now()) {
         let code = ErrorCode::CREATE_EXPIRED;
@@ -570,7 +873,7 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         },
         started_at: Some(now_unix()),
         exit_code: (!verified).then_some(137),
-        slot: None,
+        slot: request.workspace.as_ref().map(|mount| mount.slot.clone()),
     };
     let answer = Created {
         name,
@@ -611,6 +914,7 @@ fn record_create(request: &CreateRequest, state: &Mutex<RunnerState>) {
             lease_deadline: request.env.lease_deadline,
             period: request.env.period,
             workspace: request.workspace.is_some(),
+            mount: request.workspace.clone(),
             not_after: request.not_after,
         }),
     );

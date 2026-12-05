@@ -31,6 +31,7 @@ pub(crate) fn admit_active_member(
                 subject: member_did,
                 expires_at: at(1000),
                 pod_data: PodData::Absent,
+                workspace: stratum_store::WorkspaceEvidence::Absent,
             },
             |_| StoredResponse::new(201, b"{}".to_vec()),
         )
@@ -52,6 +53,7 @@ pub(crate) fn admit_active_member(
                 max_tenants: 8,
                 intake: Intake::Open,
                 pod_data: PodData::Absent,
+                workspace: stratum_store::WorkspaceEvidence::Absent,
             },
             |_| StoredResponse::new(201, b"{}".to_vec()),
         )

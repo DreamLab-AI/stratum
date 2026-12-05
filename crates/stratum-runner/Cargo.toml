@@ -10,11 +10,30 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
-# The binary is src/main.rs, discovered by cargo as `stratum-runner`.
+# `stratum-runner` is the shipped binary. Declaring one `[[bin]]` turns off
+# nothing: cargo still discovers targets, so both are named here to keep
+# their names and paths in one place.
+[[bin]]
+name = "stratum-runner"
+path = "src/main.rs"
+
+# The runner with slot facts read from files instead of the filesystem, for
+# the end-to-end tests against the fake engine (Step 3b-3). It needs the
+# `fake` feature, so a build without it (the image build names
+# `--bin stratum-runner` and no feature) never makes it, and building it
+# with `--features fake --bin stratum-runner-fake-slots` uplifts this
+# binary alone and never rebuilds `stratum-runner` with the feature.
+[[bin]]
+name = "stratum-runner-fake-slots"
+path = "src/bin/fake_slots.rs"
+required-features = ["fake"]
+test = false
+doc = false
 
 [features]
-# The in-process `FakeBackend` and `FakeCgroup`, for tests outside this
-# crate. Never enabled in a shipped binary.
+# The in-process `FakeBackend` and `FakeCgroup`, the file-backed
+# `FakeSlotProbe` and the `stratum-runner-fake-slots` binary, for tests
+# outside this crate. Never enabled in a shipped binary.
 fake = []
 
 [dependencies]

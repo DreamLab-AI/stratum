@@ -395,6 +395,7 @@ fn attach_signer_key_and_consent(
                 request: b"{}".to_vec(),
                 event: b"{}".to_vec(),
             },
+            &[],
             combine,
             ok,
         )

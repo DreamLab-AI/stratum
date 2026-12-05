@@ -77,6 +77,7 @@ impl Node {
             subject,
             expires_at: at(self.clock + DAY),
             pod_data: pod,
+            workspace: stratum_store::WorkspaceEvidence::Absent,
         };
         self.store
             .issue_invitation(&mutation, &new, |_| ok())
@@ -91,6 +92,7 @@ impl Node {
             max_tenants: max,
             intake: Intake::Open,
             pod_data: pod,
+            workspace: stratum_store::WorkspaceEvidence::Absent,
         }
     }
 
@@ -1495,6 +1497,7 @@ fn r07_an_invitation_operation_id_is_bound_to_its_generation() {
             subject: k,
             expires_at: at(node.clock + DAY),
             pod_data: PodData::Absent,
+            workspace: stratum_store::WorkspaceEvidence::Absent,
         };
         node.store
             .issue_invitation(&mutation, &new, |_| StoredResponse::new(200, vec![id]))

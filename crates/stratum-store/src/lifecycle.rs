@@ -872,7 +872,15 @@ impl Store {
     /// `generation` must be the [`PurgeTicket::generation`] the purge was
     /// begun with. The grace and clock checks of
     /// [`begin_purge`](Self::begin_purge) are made again. Calling it again
-    /// after it succeeded returns the member and appends nothing.
+    /// after it succeeded returns the member and appends no `purge.done`.
+    ///
+    /// In the same transaction, on the first call and on every later one,
+    /// each workspace slot `reserved` for or `assigned` to the key in this
+    /// generation becomes `wipe_pending`, with `workspace.wipe_pending`
+    /// (the purge's actor) appended: the workspace outlives the pod data
+    /// until the administrator wipes it, and the key is not admitted again
+    /// before that. A `reserved` slot goes too, since a crash between the
+    /// reservation and the marker may have left a marker on it.
     ///
     /// # Errors
     ///
@@ -893,6 +901,7 @@ impl Store {
         match current.purge() {
             PurgeProgress::NotStarted => return Err(PurgeError::NotBegun),
             PurgeProgress::Done { .. } => {
+                crate::slot::mark_wipe_pending(&tx, did, generation, actor, now)?;
                 tx.commit()?;
                 return Ok(current);
             }
@@ -906,6 +915,7 @@ impl Store {
         let mut detail = purge_detail(&current);
         detail.insert("outcome".to_owned(), "done".to_owned());
         audit::append(&tx, now, actor, action::PURGE_DONE, &detail)?;
+        crate::slot::mark_wipe_pending(&tx, did, generation, actor, now)?;
         let updated = member(&tx, did)?.ok_or(DatabaseError::corrupt("member"))?;
         tx.commit()?;
         Ok(updated)

@@ -169,7 +169,7 @@ impl ErrorCode {
         status: 409,
     };
 
-    /// `workspace_unavailable`, 409: an installation asks for a workspace and no slot is available; always the answer to a workspace mode other than `none` in Step 3b-2.
+    /// `workspace_unavailable`, 409: an installation asks for a workspace and no slot is available: the node has no runner or no slot, or no free slot passes its checks.
     pub const WORKSPACE_UNAVAILABLE: Self = Self {
         code: "workspace_unavailable",
         status: 409,
@@ -225,6 +225,75 @@ impl ErrorCode {
         status: 503,
     };
 
+    /// `workspace_present`, 409: an invitation or redemption for a key that a
+    /// workspace slot still names (in the store or in a slot's marker), in a
+    /// state that holds data or with a wipe begun and not finished. The
+    /// administrator wipes the slot first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::WORKSPACE_PRESENT.as_str(), "workspace_present");
+    /// assert_eq!(ErrorCode::WORKSPACE_PRESENT.status(), 409);
+    /// ```
+    pub const WORKSPACE_PRESENT: Self = Self {
+        code: "workspace_present",
+        status: 409,
+    };
+
+    /// `workspace_in_use`, 409: a wipe was asked for while a container of
+    /// the slot's owner exists, in any state, or a container mounts the
+    /// slot. Nothing was deleted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::WORKSPACE_IN_USE.as_str(), "workspace_in_use");
+    /// assert_eq!(ErrorCode::WORKSPACE_IN_USE.status(), 409);
+    /// ```
+    pub const WORKSPACE_IN_USE: Self = Self {
+        code: "workspace_in_use",
+        status: 409,
+    };
+
+    /// `workspace_mismatch`, 409: a slot's marker or filesystem disagrees
+    /// with the request; the slot is quarantined.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::WORKSPACE_MISMATCH.as_str(), "workspace_mismatch");
+    /// assert_eq!(ErrorCode::WORKSPACE_MISMATCH.status(), 409);
+    /// ```
+    pub const WORKSPACE_MISMATCH: Self = Self {
+        code: "workspace_mismatch",
+        status: 409,
+    };
+
+    /// `workspace_wipe_incomplete`, 409: the wipe stopped at an entry it
+    /// could not remove; the slot keeps its state and marker, and
+    /// `error.errors` names the entry (each item is a
+    /// [`WipeBlockedEntry`](crate::WipeBlockedEntry)).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::WORKSPACE_WIPE_INCOMPLETE.as_str(), "workspace_wipe_incomplete");
+    /// assert_eq!(ErrorCode::WORKSPACE_WIPE_INCOMPLETE.status(), 409);
+    /// ```
+    pub const WORKSPACE_WIPE_INCOMPLETE: Self = Self {
+        code: "workspace_wipe_incomplete",
+        status: 409,
+    };
+
     /// Every code this type defines.
     ///
     /// # Examples
@@ -234,7 +303,7 @@ impl ErrorCode {
     ///
     /// assert!(ErrorCode::ALL.iter().all(|c| ErrorCode::from_code(c.as_str()) == Some(*c)));
     /// ```
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 27] = [
         Self::SUSPENDED,
         Self::ARCHIVE_REQUIRED,
         Self::POD_DATA_PRESENT,
@@ -258,6 +327,10 @@ impl ErrorCode {
         Self::CREATE_EXPIRED,
         Self::RUNNER_UNAVAILABLE,
         Self::SIGNER_UNAVAILABLE,
+        Self::WORKSPACE_PRESENT,
+        Self::WORKSPACE_IN_USE,
+        Self::WORKSPACE_MISMATCH,
+        Self::WORKSPACE_WIPE_INCOMPLETE,
     ];
 
     /// Returns the code as it appears in `error.code`.

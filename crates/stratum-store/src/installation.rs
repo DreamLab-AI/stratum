@@ -4,7 +4,7 @@
 //! |---|---|---|---|
 //! | — | `pending_consent` (no key) | [`Store::create_installation`] | `installation.created` |
 //! | `pending_consent` (no key) | `pending_consent` with key, grant `offered` | [`Store::attach_installation_key`] | `key.created` |
-//! | `pending_consent` | `active`, grant `consented` | [`Store::consent_installation`] | `consent.recorded`, `key.enabled` |
+//! | `pending_consent` | `active`, grant `consented` | [`Store::consent_installation`] | `consent.recorded`, `workspace.reserved` (a workspace installation without a slot yet), `key.enabled` |
 //! | `pending_consent`, `active` | `withdrawn`, grant `withdrawn` | [`Store::withdraw_installation`] | `installation.withdrawn`, `key.disabled`, `lease.revoked`, `job.cancelled` |
 //! | grant `withdrawn` | grant `cleanup_reported` | [`Store::report_cleanup`] | `grant.cleanup_reported` |
 //! | `active` (key with `restore`) | `active` | [`Store::resume_installation_after_restore`] | `installation.resumed`, `key.enabled` when the reason set empties |
@@ -42,6 +42,7 @@ use crate::lease::{revoke_and_cancel, LeaseRef, Scope};
 use crate::membership::{member, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schema::DB_SCHEMA_VERSION;
+use crate::slot::{self, Reservation, WorkspaceSlot};
 use crate::store::{mutation_detail, Store};
 
 /// The most containers one grant names (contract "The manifest").
@@ -96,7 +97,8 @@ impl fmt::Display for InstallationState {
 }
 
 /// The workspace mode of an installation, as the schema's `CHECK` names
-/// it. 3b-2 refuses any mode but `none` before it reaches the store.
+/// it. An installation with a mode other than `none` gets a workspace slot
+/// at consent ([`Store::consent_installation`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WorkspaceMode {
@@ -355,6 +357,11 @@ pub struct Consented {
     /// empty. The controller has the signer enable it and confirms before
     /// answering.
     pub key: AppKey,
+    /// The owner's workspace slot in this generation, for an installation
+    /// whose workspace mode is not `none`: `reserved` now, or the
+    /// `reserved` or `assigned` slot the owner already held. `None` for
+    /// mode `none`.
+    pub slot: Option<WorkspaceSlot>,
 }
 
 /// What [`Store::withdraw_installation`] changed, in its one transaction.
@@ -637,8 +644,8 @@ impl Store {
     /// only after [`attach_installation_key`](Self::attach_installation_key);
     /// so `respond` should store what lets a replay rebuild the answer
     /// from the rows (at least the installation identifier). The workspace
-    /// mode is stored as given: 3b-2's controller refuses any mode but
-    /// `none` with `workspace_unavailable` before calling.
+    /// mode is stored as given and nothing is reserved: the slot is taken
+    /// at consent.
     ///
     /// # Errors
     ///
@@ -866,12 +873,28 @@ impl Store {
     /// grant hash) and `key.enabled` are appended, and `respond`'s response
     /// stored.
     ///
+    /// An installation whose workspace mode is not `none` also gets its
+    /// owner's workspace slot, in the same transaction: the `reserved` or
+    /// `assigned` slot the owner already holds in this generation is
+    /// reused; otherwise the first `free` slot (by name) whose name is in
+    /// `slots` becomes `reserved` for the owner and generation, with
+    /// `workspace.reserved` (actor the member) appended after
+    /// `consent.recorded`. `slots` is the controller's list of slots the
+    /// runner last showed unmarked, sound and large enough; it is not
+    /// consulted for mode `none`. When no candidate is `free`, or the
+    /// owner's slot in this generation is `wipe_pending` or `quarantined`,
+    /// the consent is refused and nothing is committed. Two consents
+    /// cannot take one slot: the transaction is immediate, the reservation
+    /// is guarded by `state = 'free'`, and the schema allows one slot per
+    /// owner and generation.
+    ///
     /// # Errors
     ///
     /// [`InstallationError::UnknownInstallation`],
     /// [`InstallationError::NotOwner`], [`InstallationError::MemberNotActive`],
     /// [`InstallationError::InvalidTransition`],
     /// [`InstallationError::KeyMissing`], [`InstallationError::GrantMismatch`],
+    /// [`InstallationError::WorkspaceUnavailable`],
     /// [`InstallationError::OperationConflict`] and
     /// [`InstallationError::Database`].
     pub fn consent_installation<C, F>(
@@ -879,6 +902,7 @@ impl Store {
         mutation: &Mutation,
         id: &str,
         consent: &Consent,
+        slots: &[&str],
         combine: C,
         respond: F,
     ) -> Result<Outcome<Consented>, InstallationError>
@@ -933,6 +957,21 @@ impl Store {
         detail.insert("key".to_owned(), pk.to_string());
         detail.insert("outcome".to_owned(), "active".to_owned());
         audit::append(&tx, bound.now(), actor, action::CONSENT_RECORDED, &detail)?;
+        let slot = if installation.workspace_mode == WorkspaceMode::None {
+            None
+        } else {
+            let mut base = mutation_detail(&bound);
+            base.insert("installation".to_owned(), installation.id.clone());
+            let holder = (installation.owner, installation.generation);
+            match slot::reserve_for(&tx, holder, slots, actor, &base, bound.now())? {
+                Reservation::Held(slot) | Reservation::Reserved(slot) => Some(slot),
+                // Returning drops the transaction: the consent, its record
+                // and the grant rows are rolled back with it.
+                Reservation::Blocked(_) | Reservation::NoCandidate => {
+                    return Err(InstallationError::WorkspaceUnavailable);
+                }
+            }
+        };
         let key = app_key::enable_if_clear_in(
             &tx,
             actor,
@@ -940,7 +979,11 @@ impl Store {
             operation_text(&bound).as_deref(),
             bound.now(),
         )?;
-        let value = Consented { installation, key };
+        let value = Consented {
+            installation,
+            key,
+            slot,
+        };
         let response = respond(&value);
         mutation::record(&tx, &bound, action::CONSENT_RECORDED, &response)?;
         tx.commit()?;

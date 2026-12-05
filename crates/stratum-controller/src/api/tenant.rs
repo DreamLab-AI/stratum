@@ -200,6 +200,7 @@ fn redeem(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
         pod_data: app.pods.as_ref().map_or(PodData::Absent, |pods| {
             crate::poddata::presence(&pods.pod_data_dir, &verified.signer())
         }),
+        workspace: stratum_store::WorkspaceEvidence::Absent,
     };
     let mutation = Mutation::from_verified(&verified, now);
     let outcome = core

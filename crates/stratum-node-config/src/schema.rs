@@ -704,6 +704,21 @@ static FIELDS: &[FieldDescriptor] = &[
         apply_class: ApplyClass::Live,
         rule: None,
     },
+    FieldDescriptor {
+        path: "limits.workspace_bytes_per_tenant",
+        value_type: ValueType::Integer {
+            min: 67_108_864,
+            max: 1_099_511_627_776,
+        },
+        default: StaticDefault::Int(10_737_418_240),
+        description:
+            "Usable bytes each workspace slot must show when empty: 10737418240 is 10 GiB. \
+            The host script sizes each slot to it (--usable-size must be the same value); a slot \
+            whose measured usable size is below it is never reserved. At least 67108864 (64 MiB, \
+            the host script's floor) and at most 1099511627776 (1 TiB).",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
 ];
 
 #[cfg(test)]

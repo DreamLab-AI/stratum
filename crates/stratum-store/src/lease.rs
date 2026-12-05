@@ -7,6 +7,7 @@
 //! | `started` | `ended` (job `succeeded`, `conflict` or `failed`) | [`Store::record_result`] | `job.succeeded`, `job.conflict`, or `lease.ended` + `job.failed` |
 //! | `started` | `ended` (job `pending` or `failed`) | [`Store::end_lease_without_result`] | `lease.ended`, `job.failed` when final |
 //! | `claimed`, `started` | `expired` (job `pending` or `failed`) | [`Store::expire_lease`], [`Store::expire_leases_after_restore`] | `lease.expired`, `job.failed` when final |
+//! | `claimed` | `expired` (job `failed`, outcome `workspace_unavailable`) | [`Store::expire_lease`] with [`ExpiryCause::WorkspaceRefused`] | `lease.expired`, `job.failed` |
 //! | `claimed`, `started` | `revoked` (job `cancelled`) | withdrawal, suspension, application disable, removal | `lease.revoked`, `job.cancelled` |
 //!
 //! A lease is **current** in `claimed` or `started` only. The store holds
@@ -300,6 +301,14 @@ pub enum ExpiryCause {
     /// attempt counts and fails with outcome
     /// [`ResultKind::LimitsNotApplied`], in the same transaction.
     LimitsNotApplied,
+    /// The runner refused to create the container because the slot's
+    /// marker or filesystem disagreed with the request
+    /// (`workspace_mismatch`): a `claimed` lease only. No container
+    /// started, so the attempt does not count; the job is `failed` at once
+    /// with outcome [`ResultKind::WorkspaceUnavailable`], in the same
+    /// transaction, whatever attempts it has left: another attempt would
+    /// meet the same slot.
+    WorkspaceRefused,
 }
 
 impl ExpiryCause {
@@ -309,6 +318,7 @@ impl ExpiryCause {
             Self::Deadline => "deadline",
             Self::ClaimLost { .. } => "claim_lost",
             Self::LimitsNotApplied => "limits_not_applied",
+            Self::WorkspaceRefused => "workspace_refused",
         }
     }
 }
@@ -566,6 +576,30 @@ fn requeue_or_fail(
         )?;
         Ok(fetch_job(tx, job.id())?.ok_or(DatabaseError::corrupt("job"))?)
     }
+}
+
+/// After a lease the runner refused for its workspace: the `running` job is
+/// `failed` with outcome [`ResultKind::WorkspaceUnavailable`] and
+/// `job.failed`, its counted attempts unchanged. It is not requeued: the
+/// slot has to be put right by the administrator first.
+fn fail_for_workspace(
+    tx: &Connection,
+    job: &Job,
+    owner: DidNostr,
+    now: UnixTime,
+) -> Result<Job, DatabaseError> {
+    let outcome = ResultKind::WorkspaceUnavailable;
+    tx.execute(
+        "UPDATE job SET state = 'failed', outcome = ?2, next_eligible_at = NULL, updated_at = ?3 \
+         WHERE id = ?1 AND state = 'running'",
+        params![job.id(), outcome.as_str(), time_to_sql(now)?],
+    )?;
+    let updated = fetch_job(tx, job.id())?.ok_or(DatabaseError::corrupt("job"))?;
+    let mut detail = job_detail(&AuditDetail::new(), &updated, owner);
+    detail.insert("attempts".to_owned(), updated.attempts().to_string());
+    detail.insert("reason".to_owned(), outcome.as_str().to_owned());
+    audit::append(tx, now, Actor::System, action::JOB_FAILED, &detail)?;
+    Ok(updated)
 }
 
 /// Reads a lease and its `running` job, refusing a lease that is not in one
@@ -959,7 +993,12 @@ impl Store {
     /// [`ExpiryCause::LimitsNotApplied`] takes a `claimed` lease whose
     /// container the runner killed because its limits were not applied: the
     /// attempt counts and the job's outcome becomes
-    /// [`ResultKind::LimitsNotApplied`]. Every other cause clears the job's
+    /// [`ResultKind::LimitsNotApplied`]. [`ExpiryCause::WorkspaceRefused`]
+    /// takes a `claimed` lease whose create the runner refused for its
+    /// workspace: the attempt does not count and the job is `failed` at
+    /// once with outcome [`ResultKind::WorkspaceUnavailable`]
+    /// (`job.failed`, `reason = workspace_unavailable`), never requeued.
+    /// Every other cause clears the job's
     /// outcome, so it always names the last attempt. The job
     /// must be `running`. `lease.expired` (with the cause and whether the
     /// attempt counted) is appended, and `job.failed` when the job has used
@@ -979,7 +1018,9 @@ impl Store {
         let tx = self.write()?;
         let from: &[LeaseState] = match cause {
             ExpiryCause::Deadline => &[LeaseState::Claimed, LeaseState::Started],
-            ExpiryCause::ClaimLost { .. } | ExpiryCause::LimitsNotApplied => &[LeaseState::Claimed],
+            ExpiryCause::ClaimLost { .. }
+            | ExpiryCause::LimitsNotApplied
+            | ExpiryCause::WorkspaceRefused => &[LeaseState::Claimed],
         };
         let (found, job) = current_with_job(&tx, lease, from)?;
         if cause == ExpiryCause::Deadline && now < found.deadline {
@@ -1015,19 +1056,23 @@ impl Store {
         detail.insert("cause".to_owned(), cause.as_str().to_owned());
         detail.insert("counted".to_owned(), counts.to_string());
         audit::append(&tx, now, Actor::System, action::LEASE_EXPIRED, &detail)?;
-        let updated = requeue_or_fail(
-            &tx,
-            &job,
-            &AfterLease {
-                attempts,
-                exit_code: None,
-                outcome,
-                actor: Actor::System,
-                owner: found.owner,
-                now,
-            },
-            &AuditDetail::new(),
-        )?;
+        let updated = if cause == ExpiryCause::WorkspaceRefused {
+            fail_for_workspace(&tx, &job, found.owner, now)?
+        } else {
+            requeue_or_fail(
+                &tx,
+                &job,
+                &AfterLease {
+                    attempts,
+                    exit_code: None,
+                    outcome,
+                    actor: Actor::System,
+                    owner: found.owner,
+                    now,
+                },
+                &AuditDetail::new(),
+            )?
+        };
         tx.commit()?;
         Ok(updated)
     }

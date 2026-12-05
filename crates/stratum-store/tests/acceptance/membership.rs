@@ -45,6 +45,7 @@ fn issue(store: &mut Store, event: u8, id: InvitationId, subject: DidNostr, ttl:
                 subject,
                 expires_at: at(20 + ttl),
                 pod_data: PodData::Absent,
+                workspace: stratum_store::WorkspaceEvidence::Absent,
             },
             |_| ok_response(),
         )
@@ -60,6 +61,7 @@ fn admission(id: InvitationId, subject: DidNostr, max: u32) -> Admission {
         max_tenants: max,
         intake: Intake::Open,
         pod_data: PodData::Absent,
+        workspace: stratum_store::WorkspaceEvidence::Absent,
     }
 }
 
@@ -146,6 +148,7 @@ fn e2_1_issue_list_revoke() {
                 subject: tenant(20),
                 expires_at: at(9999),
                 pod_data: PodData::Absent,
+                workspace: stratum_store::WorkspaceEvidence::Absent,
             },
             |_| unreachable!("a retry does not execute"),
         )

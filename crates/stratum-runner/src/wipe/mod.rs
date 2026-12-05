@@ -1,0 +1,476 @@
+//! `wipe-slot` and `check-slot`: the code that runs inside a one-off
+//! container on one workspace slot, and the report file it leaves.
+//!
+//! The runner cannot read inside a slot (its root belongs to the job user,
+//! mode 0700), so anything that must look inside runs from the runner's own
+//! image as that user, with only the slot (at `/workspace`) and one report
+//! file mounted:
+//!
+//! - [`check_main`] (`stratum-runner check-slot`) counts the slot's entries
+//!   and reads its filesystem, changing nothing, and writes a
+//!   [`CheckReport`];
+//! - [`wipe_main`] (`stratum-runner wipe-slot`) deletes every entry and
+//!   writes a [`WipeReport`].
+//!
+//! Logging is off in those containers, so the report file is the only way
+//! out. The runner creates it before the container starts, reads at most
+//! [`REPORT_MAX_BYTES`] of it afterwards with [`Report::parse`], and
+//! removes it. A report is JSON, one of:
+//!
+//! ```json
+//! {"mode":"check","version":1,"entries":0,"root_uid":65532,"root_mode":448,"f_type":61267,"total_bytes":1182793728,"avail_bytes":1077936128,"fsid":"0123456789abcdef"}
+//! {"mode":"wipe","version":1,"outcome":"emptied","entries_removed":1234,"blocked":[]}
+//! {"mode":"wipe","version":1,"outcome":"blocked","entries_removed":17,"blocked":[{"path":"a/b","reason":"mount_point"}]}
+//! ```
+//!
+//! # What this module fixes for the two engineers who meet here
+//!
+//! The service that starts the containers reads [`Report`]; the walk that
+//! runs inside them writes it. Both sides use the types and
+//! [`Report::to_json`] / [`Report::parse`] here and nothing else.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use serde::{Deserialize, Serialize};
+use stratum_work_wire::runner::{BlockedEntry, WIPE_REPORT_TARGET, WORKSPACE_TARGET};
+
+/// The report format's version.
+pub const REPORT_VERSION: u32 = 1;
+
+/// The most bytes of a report file the runner reads: 64 KiB. A wipe stops
+/// at its first blocked entry and a path is cut at 1024 bytes, so a valid
+/// report is far below it.
+pub const REPORT_MAX_BYTES: usize = 64 * 1024;
+
+/// The exit code of `wipe-slot` and `check-slot` when no report could be
+/// written. Every run that wrote a report exits 0, whatever the report
+/// says.
+pub const EXIT_NO_REPORT: u8 = 2;
+
+/// The fixed reasons a wipe gives for the entry it stopped at
+/// ([`BlockedEntry::reason`]).
+pub mod reasons {
+    /// The entry is on another mount, or is a bind mount of the same
+    /// filesystem: the wipe never crosses a mount.
+    pub const MOUNT_POINT: &str = "mount_point";
+    /// The kernel gave no mount ID, so a mount could not be ruled out.
+    /// Nothing beneath is deleted.
+    pub const MOUNT_ID_UNAVAILABLE: &str = "mount_id_unavailable";
+    /// A directory that is not empty and belongs to another user.
+    pub const NOT_OWNED: &str = "not_owned";
+    /// The entry changed between being examined and being opened.
+    pub const CHANGED: &str = "changed";
+    /// A directory's permissions needed repair and `/proc/self/fd` could
+    /// not be used to reach it by descriptor. There is no repair by name.
+    pub const REPAIR_UNAVAILABLE: &str = "repair_unavailable";
+    /// The slot was emptied but the filesystem could not be synchronised,
+    /// so the deletions are not known to be on disk.
+    pub const SYNC_FAILED: &str = "sync_failed";
+}
+
+/// The paths `wipe-slot` and `check-slot` act on. The defaults are the
+/// mount targets the runner gives its one-off containers, so the container
+/// command is the subcommand alone.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct SlotArgs {
+    /// The slot's root directory.
+    #[arg(long, default_value = WORKSPACE_TARGET)]
+    pub workspace_dir: PathBuf,
+    /// The report file to write. It must exist already: the runner creates
+    /// it and mounts it.
+    #[arg(long, default_value = WIPE_REPORT_TARGET)]
+    pub report: PathBuf,
+}
+
+/// What `check-slot` found. It changed nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckReport {
+    /// The format's version, [`REPORT_VERSION`].
+    pub version: u32,
+    /// The entries in the slot's root, not counting a root-level
+    /// `lost+found` directory that belongs to another user. `None` when
+    /// the root could not be read, which the runner treats as not empty.
+    pub entries: Option<u64>,
+    /// The owner of the slot's root, as the container sees it.
+    pub root_uid: u32,
+    /// The permission bits of the slot's root (0o700 is 448).
+    pub root_mode: u32,
+    /// The filesystem's type, `f_type` (ext4 is 0xEF53, 61267).
+    pub f_type: u64,
+    /// The filesystem's size in bytes, `f_blocks × f_frsize`.
+    pub total_bytes: u64,
+    /// The bytes available to the job user, `f_bavail × f_frsize`.
+    pub avail_bytes: u64,
+    /// The filesystem's identity, the two words of `f_fsid` as 16 hex
+    /// digits; `None` when the platform does not give it.
+    #[serde(default)]
+    pub fsid: Option<String>,
+}
+
+/// How a wipe ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WipeOutcome {
+    /// Every entry is gone and the filesystem was synchronised. Only this
+    /// lets the runner remove the slot's marker.
+    Emptied,
+    /// The wipe stopped at an entry it could not remove.
+    Blocked,
+}
+
+/// What `wipe-slot` did.
+///
+/// [`Report::parse`] accepts `emptied` only with no blocked entry and
+/// `blocked` only with at least one, so a reader never has to decide what
+/// a contradictory report means.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WipeReport {
+    /// The format's version, [`REPORT_VERSION`].
+    pub version: u32,
+    /// How the wipe ended.
+    pub outcome: WipeOutcome,
+    /// The entries this run removed.
+    pub entries_removed: u64,
+    /// The entry the wipe stopped at; empty when `emptied`.
+    pub blocked: Vec<BlockedEntry>,
+}
+
+impl WipeReport {
+    /// The report of a wipe that emptied the slot.
+    pub fn emptied(entries_removed: u64) -> Self {
+        Self {
+            version: REPORT_VERSION,
+            outcome: WipeOutcome::Emptied,
+            entries_removed,
+            blocked: Vec::new(),
+        }
+    }
+
+    /// The report of a wipe that stopped at `entry`.
+    pub fn blocked(entries_removed: u64, entry: BlockedEntry) -> Self {
+        Self {
+            version: REPORT_VERSION,
+            outcome: WipeOutcome::Blocked,
+            entries_removed,
+            blocked: vec![entry],
+        }
+    }
+}
+
+/// A report file's content: the `mode` member says which.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Report {
+    /// Written by `check-slot`.
+    Check(CheckReport),
+    /// Written by `wipe-slot`.
+    Wipe(WipeReport),
+}
+
+/// Why a report file's content is not a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReportError {
+    /// The file is empty: the container wrote nothing.
+    #[error("the report is empty")]
+    Empty,
+    /// The file is longer than [`REPORT_MAX_BYTES`].
+    #[error("the report is too long")]
+    TooLong,
+    /// The content is not a report's JSON shape, or has an unknown member.
+    #[error("the report is malformed")]
+    Malformed,
+    /// The report's version is not [`REPORT_VERSION`].
+    #[error("the report has an unknown version")]
+    Version,
+    /// A wipe report says `emptied` and names a blocked entry, or says
+    /// `blocked` and names none.
+    #[error("the wipe report contradicts itself")]
+    Inconsistent,
+}
+
+impl Report {
+    /// Returns the report as the bytes of its file.
+    pub fn to_json(&self) -> Vec<u8> {
+        // Every member is a number, a string, a list or a fixed name, so
+        // serialisation cannot fail; an empty file reads as no report.
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+
+    /// Reads a report file's content.
+    ///
+    /// # Errors
+    ///
+    /// [`ReportError`] when the content is empty, longer than
+    /// [`REPORT_MAX_BYTES`], not a report, of another version, or a wipe
+    /// report that contradicts itself. No error quotes the content.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ReportError> {
+        if bytes.is_empty() {
+            return Err(ReportError::Empty);
+        }
+        if bytes.len() > REPORT_MAX_BYTES {
+            return Err(ReportError::TooLong);
+        }
+        let report: Self = serde_json::from_slice(bytes).map_err(|_| ReportError::Malformed)?;
+        let version = match &report {
+            Self::Check(check) => check.version,
+            Self::Wipe(wipe) => wipe.version,
+        };
+        if version != REPORT_VERSION {
+            return Err(ReportError::Version);
+        }
+        if let Self::Wipe(wipe) = &report {
+            let consistent = match wipe.outcome {
+                WipeOutcome::Emptied => wipe.blocked.is_empty(),
+                WipeOutcome::Blocked => !wipe.blocked.is_empty(),
+            };
+            if !consistent {
+                return Err(ReportError::Inconsistent);
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Says on standard error that a subcommand is not built, and returns the
+/// exit code of a run that wrote no report.
+fn not_built(subcommand: &str) -> ExitCode {
+    // A failed write to standard error changes nothing: the exit code is
+    // the answer.
+    let _ = writeln!(
+        io::stderr(),
+        "stratum-runner {subcommand}: not built in this binary; no report was written"
+    );
+    ExitCode::from(EXIT_NO_REPORT)
+}
+
+/// `stratum-runner wipe-slot`: deletes every entry in the slot at
+/// `args.workspace_dir` and writes a [`WipeReport`] to `args.report`.
+///
+/// Returns success whenever a report was written, whether it says
+/// `emptied` or `blocked`, and [`EXIT_NO_REPORT`] only when none could be.
+/// Built with the `fake` feature, and only then, it stops after the number
+/// of removals in the environment variable `STRATUM_WIPE_STOP_AFTER` and
+/// exits 137 without a report, as a killed container does.
+///
+/// The walk is Step 3b-3 wave 1's. Until it lands this deletes nothing,
+/// writes no report and returns [`EXIT_NO_REPORT`], which the runner reads
+/// as `wipe_failed`.
+pub fn wipe_main(args: &SlotArgs) -> ExitCode {
+    let _ = args;
+    not_built("wipe-slot")
+}
+
+/// `stratum-runner check-slot`: counts the entries of the slot at
+/// `args.workspace_dir`, reads its filesystem and writes a [`CheckReport`]
+/// to `args.report`. It modifies nothing in the slot.
+///
+/// Returns success whenever a report was written and [`EXIT_NO_REPORT`]
+/// only when none could be.
+///
+/// The check is Step 3b-3 wave 1's. Until it lands this reads nothing,
+/// writes no report and returns [`EXIT_NO_REPORT`], which the runner reads
+/// as a failed check: the slot is not reserved.
+pub fn check_main(args: &SlotArgs) -> ExitCode {
+    let _ = args;
+    not_built("check-slot")
+}
+
+#[cfg(test)]
+mod tests {
+    use stratum_work_wire::runner::BlockedEntry;
+
+    use super::{
+        check_main, reasons, wipe_main, CheckReport, Report, ReportError, SlotArgs, WipeOutcome,
+        WipeReport, REPORT_MAX_BYTES, REPORT_VERSION,
+    };
+
+    fn check() -> CheckReport {
+        CheckReport {
+            version: REPORT_VERSION,
+            entries: Some(0),
+            root_uid: 65532,
+            root_mode: 0o700,
+            f_type: 0xEF53,
+            total_bytes: 1_182_793_728,
+            avail_bytes: 1_077_936_128,
+            fsid: Some("0123456789abcdef".to_owned()),
+        }
+    }
+
+    fn entry() -> BlockedEntry {
+        BlockedEntry {
+            path: "a/b".to_owned(),
+            reason: reasons::MOUNT_POINT.to_owned(),
+        }
+    }
+
+    #[test]
+    fn e3b_29_a_check_report_round_trips_and_reads_the_plans_shape() {
+        let report = Report::Check(check());
+        assert_eq!(Report::parse(&report.to_json()), Ok(report), "round trip");
+        // The shape in the plan, member order as written there, without
+        // the filesystem identity.
+        let plan = br#"{"version":1,"mode":"check","entries":0,"root_uid":65532,"root_mode":448,"f_type":61267,"total_bytes":1182793728,"avail_bytes":1077936128}"#;
+        let mut expected = check();
+        expected.fsid = None;
+        assert_eq!(
+            Report::parse(plan),
+            Ok(Report::Check(expected)),
+            "the plan's shape"
+        );
+        // An unreadable root.
+        let unreadable = br#"{"version":1,"mode":"check","entries":null,"root_uid":0,"root_mode":0,"f_type":61267,"total_bytes":1,"avail_bytes":1}"#;
+        match Report::parse(unreadable) {
+            Ok(Report::Check(check)) => assert_eq!(check.entries, None, "unreadable root"),
+            other => panic!("expected a check report, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn e3b_29_a_wipe_report_round_trips_and_reads_the_plans_shapes() {
+        for report in [
+            Report::Wipe(WipeReport::emptied(1234)),
+            Report::Wipe(WipeReport::blocked(17, entry())),
+        ] {
+            assert_eq!(
+                Report::parse(&report.to_json()),
+                Ok(report.clone()),
+                "round trip of {report:?}"
+            );
+        }
+        assert_eq!(
+            Report::parse(
+                br#"{"version":1,"mode":"wipe","outcome":"emptied","entries_removed":1234,"blocked":[]}"#
+            ),
+            Ok(Report::Wipe(WipeReport::emptied(1234))),
+            "the plan's emptied shape"
+        );
+        assert_eq!(
+            Report::parse(
+                br#"{"version":1,"mode":"wipe","outcome":"blocked","entries_removed":17,"blocked":[{"path":"a/b","reason":"mount_point"}]}"#
+            ),
+            Ok(Report::Wipe(WipeReport::blocked(17, entry()))),
+            "the plan's blocked shape"
+        );
+        assert_eq!(
+            WipeReport::emptied(0).outcome,
+            WipeOutcome::Emptied,
+            "emptied"
+        );
+        assert_eq!(
+            WipeReport::blocked(0, entry()).blocked,
+            vec![entry()],
+            "blocked names its entry"
+        );
+    }
+
+    #[test]
+    fn e3b_29_a_report_that_is_not_a_report_is_never_read_as_emptied() {
+        let long = vec![b' '; REPORT_MAX_BYTES + 1];
+        let cases: [(&[u8], ReportError); 13] = [
+            (b"", ReportError::Empty),
+            (&long, ReportError::TooLong),
+            (b"not json", ReportError::Malformed),
+            (b"{}", ReportError::Malformed),
+            (b"[]", ReportError::Malformed),
+            // A truncated file, as a killed container leaves.
+            (
+                br#"{"version":1,"mode":"wipe","outcome":"emptied","entries_rem"#,
+                ReportError::Malformed,
+            ),
+            // No mode, an unknown mode, an unknown outcome.
+            (
+                br#"{"version":1,"outcome":"emptied","entries_removed":1,"blocked":[]}"#,
+                ReportError::Malformed,
+            ),
+            (
+                br#"{"version":1,"mode":"purge","outcome":"emptied","entries_removed":1,"blocked":[]}"#,
+                ReportError::Malformed,
+            ),
+            (
+                br#"{"version":1,"mode":"wipe","outcome":"done","entries_removed":1,"blocked":[]}"#,
+                ReportError::Malformed,
+            ),
+            // An unknown member, and a missing one.
+            (
+                br#"{"version":1,"mode":"wipe","outcome":"emptied","entries_removed":1,"blocked":[],"extra":1}"#,
+                ReportError::Malformed,
+            ),
+            (
+                br#"{"version":1,"mode":"wipe","outcome":"emptied","blocked":[]}"#,
+                ReportError::Malformed,
+            ),
+            // Another version.
+            (
+                br#"{"version":2,"mode":"wipe","outcome":"emptied","entries_removed":1,"blocked":[]}"#,
+                ReportError::Version,
+            ),
+            // `emptied` that names a blocked entry.
+            (
+                br#"{"version":1,"mode":"wipe","outcome":"emptied","entries_removed":1,"blocked":[{"path":"a","reason":"not_owned"}]}"#,
+                ReportError::Inconsistent,
+            ),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(
+                Report::parse(bytes),
+                Err(expected),
+                "{}",
+                String::from_utf8_lossy(&bytes[..bytes.len().min(120)])
+            );
+        }
+        assert_eq!(
+            Report::parse(
+                br#"{"version":1,"mode":"wipe","outcome":"blocked","entries_removed":1,"blocked":[]}"#
+            ),
+            Err(ReportError::Inconsistent),
+            "blocked that names no entry"
+        );
+        assert_eq!(
+            Report::parse(
+                br#"{"version":1,"mode":"check","entries":0,"root_uid":1,"root_mode":448,"f_type":1,"total_bytes":1,"avail_bytes":1,"note":"x"}"#
+            ),
+            Err(ReportError::Malformed),
+            "an unknown member in a check report"
+        );
+    }
+
+    #[test]
+    fn e3b_29_until_the_walk_lands_the_subcommands_write_no_report_and_touch_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let slot = dir.path().join("slot");
+        std::fs::create_dir(&slot).expect("slot");
+        std::fs::write(slot.join("kept"), b"data").expect("a file in the slot");
+        let report = dir.path().join("report.json");
+        std::fs::write(&report, b"").expect("the report file the runner makes");
+        let args = SlotArgs {
+            workspace_dir: slot.clone(),
+            report: report.clone(),
+        };
+        let failure = format!("{:?}", std::process::ExitCode::from(super::EXIT_NO_REPORT));
+        for (name, code) in [("wipe", wipe_main(&args)), ("check", check_main(&args))] {
+            assert_eq!(
+                format!("{code:?}"),
+                failure,
+                "{name}: the no-report exit code"
+            );
+        }
+        assert_eq!(
+            std::fs::read(slot.join("kept")).expect("still there"),
+            b"data",
+            "nothing in the slot was touched"
+        );
+        assert_eq!(
+            Report::parse(&std::fs::read(&report).expect("report")),
+            Err(ReportError::Empty),
+            "no report was written, which the runner reads as a failure"
+        );
+    }
+}

@@ -11,15 +11,18 @@
 //!    after another, releasing each before the next.
 //! 2. **The writer lock**, `Pods::writer` (`tokio::sync::Mutex<()>`): key
 //!    creation and destruction, backup, archive, provisioning.
-//! 3. **`Core`** (`std::sync::Mutex`, through `App::core`). **Never held
+//! 3. **The slot lock**, `App::slot_lock` (`tokio::sync::Mutex<()>`, Step
+//!    3b-3): one lock for every workspace slot. It is never held across a
+//!    wipe; see [`slots`].
+//! 4. **`Core`** (`std::sync::Mutex`, through `App::core`). **Never held
 //!    across an `.await`**: every store call runs in `spawn_blocking` or in
 //!    a short synchronous section. `clippy::await_holding_lock` (denied by
 //!    `-D warnings`) catches a `Core` guard held across an `.await`; never
 //!    silence it.
-//! 4. **The directory reservation** (`Directory::reserve`), taken inside
+//! 5. **The directory reservation** (`Directory::reserve`), taken inside
 //!    `Core` before a store transaction and published before `Core` is
 //!    released.
-//! 5. The `SignerBridge`'s internal mutex (taken inside its methods).
+//! 6. The `SignerBridge`'s internal mutex (taken inside its methods).
 //!
 //! Two consequences every caller must respect:
 //!
@@ -50,6 +53,7 @@
 //! | [`runner`] | engineer E | the runner's node DID check and container bookkeeping |
 //! | [`enforce`] | engineer F | `enforce::run`: signer disable/destroy and stops, by cause |
 //! | [`parts`] | engineer F | the `authorisation`, `keys` and `work` parts |
+//! | [`slots`] | Step 3b-3 | [`slots::SlotView`], the slot lock, the wiping set and the slot reconcile |
 //!
 //! The async runner handle is [`crate::runner_client::RunnerHandle`]
 //! (`App::runner`).
@@ -62,6 +66,7 @@ pub(crate) mod reconcile;
 pub(crate) mod results;
 pub(crate) mod runner;
 pub(crate) mod scheduler;
+pub(crate) mod slots;
 pub(crate) mod wake;
 
 pub(crate) use owners::OwnerLocks;

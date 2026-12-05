@@ -261,6 +261,7 @@ fn seed(node: &Node, signer_admin: &PathBuf, owner: &NostrSecretKey, app: u8, ta
                 request: b"{}".to_vec(),
                 event: b"{}".to_vec(),
             },
+            &[],
             combine,
             ok,
         )

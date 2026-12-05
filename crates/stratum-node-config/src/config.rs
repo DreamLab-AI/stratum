@@ -79,6 +79,7 @@ pub struct Config {
     job_max_tmp_bytes: u64,
     job_max_timeout_secs: u64,
     max_concurrent_jobs: u32,
+    workspace_bytes_per_tenant: u64,
 }
 
 impl Config {
@@ -121,6 +122,7 @@ impl Config {
             job_max_tmp_bytes: v.u64("limits.job_max_tmp_bytes")?,
             job_max_timeout_secs: v.u64("limits.job_max_timeout_secs")?,
             max_concurrent_jobs: v.u32("runner.max_concurrent_jobs")?,
+            workspace_bytes_per_tenant: v.u64("limits.workspace_bytes_per_tenant")?,
         })
     }
 
@@ -319,6 +321,30 @@ impl Config {
     /// leases at claim.
     pub fn max_concurrent_jobs(&self) -> u32 {
         self.max_concurrent_jobs
+    }
+
+    /// Returns `limits.workspace_bytes_per_tenant`, in bytes,
+    /// `67108864..=1099511627776`: the usable size every workspace slot
+    /// must show when empty. The controller sends it to the runner as the
+    /// least usable size of a reservation and offers no slot below it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_config::{schema, ConfigDocument};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let seed = ConfigDocument::parse(&schema().seed_text())?;
+    /// assert_eq!(seed.config().workspace_bytes_per_tenant(), 10 * 1024 * 1024 * 1024);
+    /// let set = ConfigDocument::parse(
+    ///     "schema_version = 1\n[limits]\nworkspace_bytes_per_tenant = 1073741824\n",
+    /// )?;
+    /// assert_eq!(set.config().workspace_bytes_per_tenant(), 1024 * 1024 * 1024);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn workspace_bytes_per_tenant(&self) -> u64 {
+        self.workspace_bytes_per_tenant
     }
 
     /// Returns `true` when a pod of `pod_bytes` bytes is over quota: the

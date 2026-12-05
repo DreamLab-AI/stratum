@@ -71,6 +71,7 @@ fn step_one_field_set_and_classes() {
             ("limits.job_max_tmp_bytes", ApplyClass::Live),
             ("limits.job_max_timeout_secs", ApplyClass::Live),
             ("runner.max_concurrent_jobs", ApplyClass::Live),
+            ("limits.workspace_bytes_per_tenant", ApplyClass::Live),
         ],
         "field set"
     );

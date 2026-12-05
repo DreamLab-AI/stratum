@@ -22,7 +22,8 @@
 //! | `audit` | The hash-chained audit log, one row per record. |
 //! | `invitation` | Since schema 2. Invitations: identifier, the one subject DID that may redeem it, issuer, stored state (`issued`, `redeemed`, `revoked`; `expired` is derived), issue and expiry times, and (since schema 3) the generation it admits. |
 //! | `member` | Since schema 2, rebuilt in schema 3. One row per member DID: state (`reserved`, `provisioned`, `active`, `cancelled`, `suspended`, `removed`), the invitation consumed, the provisioning operation ID, the promised pod URL, the transition times and the last provisioning failure; since schema 3 the generation, the suspension number and remembered state, the earliest purge time, the removal's archive or waiver, the current archive claim, the purge progress, the `over_quota` flag and the last measurement. |
-//! | `application`, `installation`, `grant_record`, `app_key`, `job`, `lease`, `workspace_slot` | Since schema 4 (Step 3b). The catalogue, installations with their grant record and application keys, jobs and their leases. `workspace_slot` has no methods before 3b-3. See [Step 3b-2](#step-3b-2-applications-installations-jobs-and-leases). |
+//! | `application`, `installation`, `grant_record`, `app_key`, `job`, `lease` | Since schema 4 (Step 3b). The catalogue, installations with their grant record and application keys, jobs and their leases. See [Step 3b-2](#step-3b-2-applications-installations-jobs-and-leases). |
+//! | `workspace_slot` | Since schema 4; used since Step 3b-3. One row per workspace slot the runner has reported: its state, the owner and generation it is reserved for or assigned to, its sizes, the start of an unfinished wipe and why it is quarantined. See [Step 3b-3](#step-3b-3-workspace-slots). |
 //!
 //! # Schema versions
 //!
@@ -78,6 +79,30 @@
 //! [`Actor::System`]. Identifiers are 32 lower-case hexadecimal characters
 //! drawn by the caller: the store has no random source. The lease secret
 //! never reaches the store; a lease holds its SHA-256.
+//!
+//! # Step 3b-3: workspace slots
+//!
+//! An installation that asks for a workspace gets its owner's slot at
+//! consent: [`Store::consent_installation`] reserves a `free` slot in the
+//! consent's own transaction, so two owners never share one, and
+//! [`Store::assign_slot`] records it `assigned` once the runner has checked
+//! it empty and written its marker. The controller's reconcile records the
+//! slots the runner reports ([`Store::record_slot_seen`]), reserves for an
+//! owner left without a slot ([`Store::reserve_slot`]) and quarantines a
+//! slot whose marker or filesystem disagrees with its row
+//! ([`Store::quarantine_slot`]); the administrator reinstates a
+//! quarantined slot ([`Store::reinstate_slot`]) or wipes it. Suspension and
+//! removal leave a slot as it is; [`Store::finish_purge`] moves it to
+//! `wipe_pending`, and [`Store::begin_wipe`] and [`Store::finish_wipe`]
+//! bracket the runner's deletion and return it to `free`. Until then
+//! [`Store::issue_invitation`] and [`Store::redeem`] refuse to admit the
+//! key again. A job whose owner has no slot to mount is failed with
+//! [`ResultKind::WorkspaceUnavailable`]
+//! ([`Store::fail_job_workspace_unavailable`],
+//! [`ExpiryCause::WorkspaceRefused`]).
+//!
+//! The store never reads a slot or a marker: what the runner saw is a
+//! parameter. No audit record holds a file name from a slot.
 //!
 //! # Transactions
 //!
@@ -214,6 +239,7 @@ mod lifecycle;
 mod membership;
 mod mutation;
 mod schema;
+mod slot;
 mod snapshot;
 mod store;
 
@@ -247,7 +273,7 @@ pub use db::DatabaseError;
 pub use error::{
     ActivateError, ApplicationError, ApplyError, ChallengeError, ClaimError, InstallationError,
     InvitationError, JobError, MemberError, OpenError, OperationError, PurgeError, RedeemError,
-    SnapshotError, TokenError,
+    SlotError, SnapshotError, TokenError,
 };
 pub use lifecycle::{
     ArchiveClaim, ArchivePolicy, Measurement, NewArchive, PodData, PurgeBasis, PurgeProgress,
@@ -260,6 +286,10 @@ pub use membership::{
 };
 pub use mutation::{Mutation, OperationConflictError, Outcome, StoredResponse};
 pub use schema::{APPLICATION_ID, BUSY_TIMEOUT, DB_SCHEMA_VERSION};
+pub use slot::{
+    MarkerIdentity, OwnerRecord, Quarantine, QuarantineCause, QuarantineSlot, SlotSeen, SlotState,
+    WipeFrom, WipeStart, WorkspaceEvidence, WorkspaceSlot,
+};
 pub use store::{
     Administrator, AppliedRevision, Challenge, ClaimReceipt, NodeDidRecord, Store, TokenInstall,
     MIN_BOOTSTRAP_TOKEN_LEN,

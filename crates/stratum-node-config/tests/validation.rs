@@ -862,3 +862,134 @@ fn e3b_32_max_pod_body_bytes_stays_capped_at_50_mib() {
     assert_eq!(errors.len(), 1, "above 50 MiB refused: {errors:?}");
     assert_eq!(errors[0].kind(), Kind::OutOfRange, "out of range");
 }
+
+#[test]
+fn e3b_32_workspace_bytes_per_tenant_has_the_contract_default_floor_and_ceiling() {
+    const FLOOR: i64 = 67_108_864;
+    const CEILING: i64 = 1_099_511_627_776;
+    let field = stratum_node_config::schema()
+        .fields()
+        .find(|f| f.path() == "limits.workspace_bytes_per_tenant")
+        .expect("the field is in the schema");
+    assert_eq!(
+        field.apply_class(),
+        stratum_node_config::ApplyClass::Live,
+        "applies live"
+    );
+    assert!(
+        matches!(
+            field.value_type(),
+            stratum_node_config::ValueType::Integer {
+                min: FLOOR,
+                max: CEILING
+            }
+        ),
+        "an integer from 64 MiB to 1 TiB: {:?}",
+        field.value_type()
+    );
+
+    // The default: 10 GiB, in the seed and in a document that leaves it out.
+    let seed =
+        ConfigDocument::parse(&stratum_node_config::schema().seed_text()).expect("seed validates");
+    assert_eq!(
+        seed.config().workspace_bytes_per_tenant(),
+        10 * 1024 * 1024 * 1024,
+        "the seed's default is 10 GiB"
+    );
+    let minimal = ConfigDocument::parse("schema_version = 1\n").expect("minimal");
+    assert_eq!(
+        minimal.config().workspace_bytes_per_tenant(),
+        10_737_418_240,
+        "the default without the key"
+    );
+
+    // The floor and the ceiling are inclusive, and read back exactly.
+    for (value, what) in [
+        (FLOOR, "the floor, 64 MiB"),
+        (1_073_741_824, "1 GiB, the trial's size"),
+        (CEILING, "the ceiling, 1 TiB"),
+    ] {
+        let doc = ConfigDocument::parse(&format!(
+            "schema_version = 1\n[limits]\nworkspace_bytes_per_tenant = {value}\n"
+        ))
+        .unwrap_or_else(|err| panic!("{what} is accepted: {err:?}"));
+        assert_eq!(
+            i64::try_from(doc.config().workspace_bytes_per_tenant()).expect("fits"),
+            value,
+            "{what} reads back"
+        );
+    }
+
+    // One below the floor, zero, a negative size and one above the ceiling.
+    for value in [FLOOR - 1, 0, -1, CEILING + 1, i64::MAX] {
+        let message = single(
+            &format!("[limits]\nworkspace_bytes_per_tenant = {value}\n"),
+            "limits.workspace_bytes_per_tenant",
+            Kind::OutOfRange,
+        );
+        assert_eq!(
+            message, "must be between 67108864 and 1099511627776",
+            "{value}: the message names both bounds"
+        );
+    }
+    single(
+        "[limits]\nworkspace_bytes_per_tenant = \"10GiB\"\n",
+        "limits.workspace_bytes_per_tenant",
+        Kind::WrongType,
+    );
+    single(
+        "[limits]\nworkspace_bytes_per_tenant = 1.5e9\n",
+        "limits.workspace_bytes_per_tenant",
+        Kind::WrongType,
+    );
+}
+
+#[test]
+fn e3b_32_workspace_bytes_per_tenant_changes_the_public_hash() {
+    let default = ConfigDocument::parse("schema_version = 1\n").expect("minimal");
+    let explicit_default = ConfigDocument::parse(
+        "schema_version = 1\n[limits]\nworkspace_bytes_per_tenant = 10737418240\n",
+    )
+    .expect("the default, written out");
+    let one_gib = ConfigDocument::parse(
+        "schema_version = 1\n[limits]\nworkspace_bytes_per_tenant = 1073741824\n",
+    )
+    .expect("1 GiB");
+    let two_gib = ConfigDocument::parse(
+        "schema_version = 1\n[limits]\nworkspace_bytes_per_tenant = 2147483648\n",
+    )
+    .expect("2 GiB");
+
+    assert_eq!(
+        default.public_hash(),
+        explicit_default.public_hash(),
+        "writing the default out does not change the hash"
+    );
+    assert_ne!(
+        default.public_hash(),
+        one_gib.public_hash(),
+        "another value changes the hash"
+    );
+    assert_ne!(
+        one_gib.public_hash(),
+        two_gib.public_hash(),
+        "each value has its own hash"
+    );
+
+    // The field is public: it is in the view and in the canonical text the
+    // hash is taken over, in path order after the pod limit.
+    assert_eq!(
+        one_gib
+            .public_config()
+            .get("limits.workspace_bytes_per_tenant"),
+        Some(&stratum_node_config::Value::Integer(1_073_741_824)),
+        "in the public view"
+    );
+    let text = default.public_config().canonical_text();
+    assert!(
+        text.contains(
+            "limits.pod_bytes_per_tenant = 10737418240\nlimits.workspace_bytes_per_tenant = 10737418240\nlisten.address"
+        ),
+        "in the canonical text, in path order: {text}"
+    );
+}

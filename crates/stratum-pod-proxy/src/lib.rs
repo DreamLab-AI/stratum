@@ -74,7 +74,7 @@ use std::time::Duration;
 use stratum_gate::wire::{Clock, SystemClock, Target};
 use stratum_signer::client::AppClient;
 use stratum_work_wire::lease::LeaseId;
-use stratum_work_wire::proxy::{LEASE_SOCKET_NAME, PROXY_SOCKET_PATH};
+use stratum_work_wire::proxy::{ViewLeaseState, LEASE_SOCKET_NAME, PROXY_SOCKET_PATH};
 use stratum_work_wire::{BootId, RandomUnavailable};
 use tokio::task::{AbortHandle, JoinHandle};
 
@@ -300,11 +300,28 @@ impl ProxyHandle {
     }
 
     /// Stops the poller and every accept loop. Requests already accepted
-    /// run to their end; directories stay.
+    /// run to their end. The directory of a lease that is still running
+    /// stays, because a running container's mount pins it; the directory
+    /// of a lease the view lists as `ended` is removed, since its job is
+    /// over and nothing would otherwise remove it until the next start.
     pub async fn shutdown(mut self) {
         self.stop();
         if let Some(poller) = self.poller.take() {
             let _ = poller.await;
+        }
+        let Some(view) = self.shared.view.held() else {
+            return;
+        };
+        for (lease, entry) in &view.leases {
+            if entry.state != ViewLeaseState::Ended {
+                continue;
+            }
+            match sockets::remove_lease(&self.shared.lease_dir, lease) {
+                Ok(()) => tracing::info!(lease = %lease, "ended lease directory removed at stop"),
+                Err(err) => {
+                    tracing::error!(lease = %lease, error = %err, "could not remove an ended lease directory at stop");
+                }
+            }
         }
     }
 

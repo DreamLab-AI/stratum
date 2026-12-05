@@ -30,6 +30,7 @@ use crate::sockets::{self, GATE_SOCKET_NAME, PROXY_SOCKET_NAME, TENANT_SOCKET_NA
 use crate::statelock::StateLock;
 use crate::work::parts::EnforceState;
 use crate::work::runner::WorkState;
+use crate::work::slots::SlotShared;
 use crate::work::{OwnerLocks, WorkHandles};
 
 /// Most connections served at once on each controller socket: 64.
@@ -488,6 +489,11 @@ pub(crate) struct AppInner {
     /// The enforcement worker's in-memory facts for this start: proofs of
     /// `stopped` and revision floors (`work::parts::state`).
     pub(crate) enforce_state: Arc<EnforceState>,
+    /// Workspace slot state for this start (Step 3b-3): the runner's slots
+    /// as last read, the slot lock and the set of slots being wiped. Read
+    /// each through `App::slots`, `App::slot_lock` and `App::wiping`; the
+    /// lock order is in `crate::work::slots`.
+    pub(crate) slot_state: SlotShared,
     /// Becomes `true` once shutdown starts; background tasks, long polls
     /// and drain waits watch it.
     pub(crate) shutdown: watch::Sender<bool>,
@@ -902,6 +908,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         work: WorkHandles::default(),
         work_state: Arc::default(),
         enforce_state: Arc::default(),
+        slot_state: SlotShared::default(),
         shutdown,
         state_lock: Mutex::new(Some(state_lock)),
     }));

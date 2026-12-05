@@ -7,7 +7,8 @@
 //! | `pending` | `running` | [`Store::claim_lease`] | `lease.claimed` |
 //! | `running` | `succeeded`, `conflict`, `failed` | [`Store::record_result`] | `job.succeeded`, `job.conflict`, `lease.ended` + `job.failed` |
 //! | `running` | `pending`, `failed` | [`Store::end_lease_without_result`], [`Store::expire_lease`], [`Store::expire_leases_after_restore`] | `lease.ended` / `lease.expired`, `job.failed` when final |
-//! | `pending` | `failed` | [`Store::fail_job_above_ceiling`] (launch: the manifest asks for a limit above a lowered ceiling) | `job.failed` |
+//! | `pending` | `failed` | [`Store::fail_job_above_ceiling`] (launch: the manifest asks for a limit above a lowered ceiling), [`Store::fail_job_workspace_unavailable`] (the scheduler: the owner has no workspace slot a job may mount) | `job.failed` |
+//! | `running` | `failed` | [`Store::expire_lease`] with [`ExpiryCause::WorkspaceRefused`](crate::ExpiryCause::WorkspaceRefused) (the runner refused the create for its workspace) | `lease.expired`, `job.failed` |
 //! | `pending`, `running` | `cancelled` | withdrawal, suspension, application disable, removal | `job.cancelled` |
 //!
 //! One job exists per (installation, period): the schema's `UNIQUE`
@@ -111,9 +112,10 @@ impl fmt::Display for JobState {
 
 /// What a job's last attempt came to (`job.outcome`): one of the five
 /// outcomes a job reports through the proxy (`outcome` in the result body,
-/// [`ResultKind::REPORTED`]), or one of the two the controller records
+/// [`ResultKind::REPORTED`]), or one of the three the controller records
 /// itself ([`LimitsNotApplied`](Self::LimitsNotApplied),
-/// [`LimitAboveCeiling`](Self::LimitAboveCeiling)), which
+/// [`LimitAboveCeiling`](Self::LimitAboveCeiling),
+/// [`WorkspaceUnavailable`](Self::WorkspaceUnavailable)), which
 /// [`Store::record_result`] refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -137,11 +139,19 @@ pub enum ResultKind {
     /// asks for a limit above the node's current ceiling
     /// ([`Store::fail_job_above_ceiling`]). Never reported by a job.
     LimitAboveCeiling,
+    /// The job was failed because its installation asks for a workspace
+    /// and no slot could be mounted: the owner holds none, it is
+    /// `wipe_pending` or `quarantined`
+    /// ([`Store::fail_job_workspace_unavailable`]), or the runner refused
+    /// the create for it
+    /// ([`ExpiryCause::WorkspaceRefused`](crate::ExpiryCause::WorkspaceRefused)).
+    /// Never reported by a job.
+    WorkspaceUnavailable,
 }
 
 impl ResultKind {
     /// Every outcome, reported or recorded by the controller.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Created,
         Self::Existing,
         Self::Conflict,
@@ -149,6 +159,7 @@ impl ResultKind {
         Self::NotGranted,
         Self::LimitsNotApplied,
         Self::LimitAboveCeiling,
+        Self::WorkspaceUnavailable,
     ];
 
     /// The outcomes a job may report through the proxy.
@@ -170,13 +181,17 @@ impl ResultKind {
             Self::NotGranted => "not_granted",
             Self::LimitsNotApplied => "limits_not_applied",
             Self::LimitAboveCeiling => "limit_above_ceiling",
+            Self::WorkspaceUnavailable => "workspace_unavailable",
         }
     }
 
     /// Returns `true` for an outcome a job may report through the proxy
     /// ([`REPORTED`](Self::REPORTED)).
     pub const fn is_reported(self) -> bool {
-        !matches!(self, Self::LimitsNotApplied | Self::LimitAboveCeiling)
+        !matches!(
+            self,
+            Self::LimitsNotApplied | Self::LimitAboveCeiling | Self::WorkspaceUnavailable
+        )
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self, DatabaseError> {
@@ -194,8 +209,8 @@ impl ResultKind {
 
     /// The job state a reported outcome leads to: `succeeded` for
     /// `created` and `existing`, `conflict` for `conflict`, and `failed` at
-    /// once for `insufficient_storage` and `not_granted`. The two outcomes
-    /// the controller records are `failed` attempts.
+    /// once for `insufficient_storage` and `not_granted`. The three
+    /// outcomes the controller records are `failed`.
     pub const fn job_state(self) -> JobState {
         match self {
             Self::Created | Self::Existing => JobState::Succeeded,
@@ -203,7 +218,8 @@ impl ResultKind {
             Self::InsufficientStorage
             | Self::NotGranted
             | Self::LimitsNotApplied
-            | Self::LimitAboveCeiling => JobState::Failed,
+            | Self::LimitAboveCeiling
+            | Self::WorkspaceUnavailable => JobState::Failed,
         }
     }
 }
@@ -850,6 +866,41 @@ impl Store {
     /// [`JobError::UnknownJob`], [`JobError::JobNotPending`] (nothing is
     /// written) and [`JobError::Database`].
     pub fn fail_job_above_ceiling(&mut self, job: &str, now: UnixTime) -> Result<Job, JobError> {
+        self.fail_pending_job(job, ResultKind::LimitAboveCeiling, now)
+    }
+
+    /// Fails a `pending` job whose installation asks for a workspace the
+    /// owner cannot be given now: the owner holds no slot in the job's
+    /// generation, or the slot is `wipe_pending` or `quarantined` (the
+    /// scheduler decides; a job whose slot is still `reserved` is left
+    /// `pending`). `pending → failed` with outcome
+    /// [`ResultKind::WorkspaceUnavailable`], no next attempt and no lease,
+    /// and `job.failed` (actor `system`, `reason = workspace_unavailable`,
+    /// the attempts counted so far), in one immediate transaction. The
+    /// failure is visible to the owner and the job leaves the scheduler's
+    /// window. The caller reads the slot; the store only guards the job's
+    /// state.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::UnknownJob`], [`JobError::JobNotPending`] (nothing is
+    /// written) and [`JobError::Database`].
+    pub fn fail_job_workspace_unavailable(
+        &mut self,
+        job: &str,
+        now: UnixTime,
+    ) -> Result<Job, JobError> {
+        self.fail_pending_job(job, ResultKind::WorkspaceUnavailable, now)
+    }
+
+    /// Fails a `pending` job that holds no current lease, with `outcome`
+    /// as both its outcome and the `job.failed` record's reason.
+    fn fail_pending_job(
+        &mut self,
+        job: &str,
+        outcome: ResultKind,
+        now: UnixTime,
+    ) -> Result<Job, JobError> {
         let tx = self.write()?;
         let found = fetch_job(&tx, job)?.ok_or(JobError::UnknownJob)?;
         if found.state != JobState::Pending {
@@ -857,12 +908,10 @@ impl Store {
         }
         let changed = tx.execute(
             "UPDATE job SET state = 'failed', outcome = ?2, next_eligible_at = NULL, \
-             updated_at = ?3 WHERE id = ?1 AND state = 'pending'",
-            params![
-                found.id,
-                ResultKind::LimitAboveCeiling.as_str(),
-                time_to_sql(now)?
-            ],
+             updated_at = ?3 WHERE id = ?1 AND state = 'pending' \
+               AND NOT EXISTS (SELECT 1 FROM lease WHERE lease.job_id = job.id \
+                               AND lease.state IN ('claimed', 'started'))",
+            params![found.id, outcome.as_str(), time_to_sql(now)?],
         )?;
         if changed != 1 {
             return Err(JobError::JobNotPending { state: found.state });
@@ -873,10 +922,7 @@ impl Store {
             .owner();
         let mut detail = job_detail(&AuditDetail::new(), &updated, owner);
         detail.insert("attempts".to_owned(), updated.attempts.to_string());
-        detail.insert(
-            "reason".to_owned(),
-            ResultKind::LimitAboveCeiling.as_str().to_owned(),
-        );
+        detail.insert("reason".to_owned(), outcome.as_str().to_owned());
         audit::append(&tx, now, Actor::System, action::JOB_FAILED, &detail)?;
         tx.commit()?;
         Ok(updated)

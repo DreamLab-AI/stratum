@@ -9,7 +9,8 @@
 //! suspension, removal, purge, re-admission and the quota flag. Step 3b-1
 //! adds the schema 4 migration and application keys; Step 3b-2 adds the
 //! catalogue, installations and the grant record (`catalogue`), and jobs
-//! and leases (`jobs`).
+//! and leases (`jobs`). Step 3b-3 adds workspace slots (`slots`: E3b.28,
+//! E3b.29 and the slot transitions of E3b.30).
 
 mod app_keys;
 mod apply;
@@ -28,4 +29,5 @@ mod migration_v4;
 mod open;
 mod review_fixes;
 mod review_fixes_3b1;
+mod slots;
 mod snapshot;

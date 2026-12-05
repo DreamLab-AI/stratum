@@ -689,6 +689,7 @@ fn created_answer(app: &App, id: &str) -> Answer {
             app_did,
             grant: OfferedGrant::from_containers(containers),
             state: installation.state().to_wire()?,
+            workspace_min_usable_bytes: None,
         },
     ))
 }
@@ -779,6 +780,7 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             &mutation,
             &id,
             &consent,
+            &[],
             |rows| convert::consent_combine(rows, &presented),
             |consented| match consented.installation.state().to_wire() {
                 Ok(state) => stored_json(
