@@ -1427,6 +1427,47 @@ fn e3b_2a_each_socket_has_its_own_connection_limit() {
     check_connection_limit(&harness.admin_path, &harness.app_path);
 }
 
+/// A connection beyond the limit that has read its 503 `busy` can still
+/// write its request: the signer keeps the refused connection open for a
+/// moment and throws the request away, so a client that writes late does
+/// not meet a broken pipe.
+#[test]
+fn e3b_2a_a_refused_connection_can_still_write_its_request() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+    let harness = Harness::start();
+    let held: Vec<UnixStream> = (0..stratum_signer::server::MAX_CONNECTIONS)
+        .map(|_| UnixStream::connect(&harness.app_path).expect("connect"))
+        .collect();
+    for round in 0..50 {
+        let mut stream = UnixStream::connect(&harness.app_path).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        // The whole refusal first: head, then the body it announces.
+        let mut answer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !answer.windows(4).any(|w| w == b"\r\n\r\n") || !answer.ends_with(b"}") {
+            let n = stream.read(&mut chunk).expect("read the refusal");
+            assert!(
+                n > 0,
+                "round {round}: the refusal is complete before the close"
+            );
+            answer.extend_from_slice(&chunk[..n]);
+        }
+        assert!(
+            answer.starts_with(b"HTTP/1.1 503 "),
+            "round {round}: refused busy"
+        );
+        let written = stream.write_all(b"POST /v1/nip98 HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(
+            written.is_ok(),
+            "round {round}: the late request is accepted and discarded: {written:?}"
+        );
+    }
+    drop(held);
+}
+
 /// Sends a request whose head and body together are exactly `total` bytes.
 fn sized(socket: &Path, total: usize) -> (u16, String) {
     let head = |length: usize| {

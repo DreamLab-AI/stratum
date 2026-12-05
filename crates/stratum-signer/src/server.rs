@@ -2,7 +2,7 @@
 //!
 //! Each socket has its own accept thread and its own connections, each on
 //! its own thread, at most [`MAX_CONNECTIONS`] at once; one beyond is
-//! answered 503 `busy` and closed without reading. So administration never
+//! answered 503 `busy` and closed without being served. So administration never
 //! queues behind application signing: the two share only the per-key lock,
 //! which a signature holds for the few microseconds it takes to make.
 
@@ -215,14 +215,47 @@ fn accept_loop(socket: Socket, listener: &UnixListener, custody: &Arc<Custody>, 
     }
 }
 
+/// How long a refused connection is given to send its request and read the
+/// refusal before the socket is closed on it.
+const REFUSAL_LINGER: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Answers 503 `busy` without serving the request.
+///
+/// The request is never parsed, but its bytes are read and thrown away (at
+/// most [`http::MAX_REQUEST_BYTES`], for at most [`REFUSAL_LINGER`]) after
+/// the answer is written and the write side shut. Closing a Unix socket
+/// with unread bytes resets it, and the peer then sees an i/o error in
+/// place of the refusal; a peer still writing its request would meet a
+/// broken pipe. The wait is bounded, so a silent peer delays the accept
+/// loop of its own socket by a tenth of a second and no more.
 fn refuse_busy(mut stream: UnixStream) {
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(100)));
+    use std::io::Read as _;
+
+    let _ = stream.set_write_timeout(Some(REFUSAL_LINGER));
     let body = error_body(&Refusal::new(
         503,
         codes::BUSY,
         "the socket is at its connection limit",
     ));
-    let _ = http::write_response(&mut stream, 503, &body);
+    if http::write_response(&mut stream, 503, &body).is_err() {
+        return;
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let until = Instant::now() + REFUSAL_LINGER;
+    let mut sink = [0u8; 1024];
+    let mut seen = 0usize;
+    while seen < http::MAX_REQUEST_BYTES {
+        let Some(left) = until.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        match stream.read(&mut sink) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => seen += n,
+        }
+    }
 }
 
 fn serve_connection(socket: Socket, mut stream: UnixStream, custody: &Custody) {

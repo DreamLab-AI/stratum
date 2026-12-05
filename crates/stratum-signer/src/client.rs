@@ -76,8 +76,8 @@ fn call<B: Serialize, T: DeserializeOwned>(
     stream
         .set_write_timeout(Some(timeout))
         .map_err(ClientError::Io)?;
-    http::write_request(&mut stream, method, target, body.as_deref()).map_err(ClientError::Io)?;
-    let response = http::read_response(&mut stream, deadline).map_err(ClientError::Io)?;
+    let response = exchange(&mut stream, deadline, method, target, body.as_deref())
+        .map_err(ClientError::Io)?;
     if response.status == 200 {
         return serde_json::from_slice(&response.body).map_err(|_| ClientError::Protocol);
     }
@@ -93,6 +93,34 @@ fn call<B: Serialize, T: DeserializeOwned>(
         message: error.error.message,
         current,
     })
+}
+
+/// Sends one request on a connected stream and reads its answer.
+///
+/// A socket at its connection limit answers 503 `busy` without reading the
+/// request and may have closed by the time the request is written. The
+/// write then fails with a broken pipe or a reset although a complete
+/// answer is waiting, so after such a failure the answer is still read,
+/// and the write error is reported only when there is none.
+fn exchange(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+) -> std::io::Result<http::Response> {
+    match http::write_request(stream, method, target, body) {
+        Ok(()) => http::read_response(stream, deadline),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            http::read_response(stream, deadline).map_err(|_| err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// A client of `signer-admin.sock`, for the controller.
@@ -381,4 +409,38 @@ impl AppClient {
 /// confirmation the contract counts.
 pub fn confirms(answer: &KeyStateResponse, state: KeyState, rev: u64) -> bool {
     answer.state == state && answer.rev == rev
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    const BUSY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    /// The peer answers and closes before the request is written: the write
+    /// meets a broken pipe, and the waiting answer is still the result.
+    #[test]
+    fn an_answer_written_before_the_request_survives_a_broken_pipe() {
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        server.write_all(BUSY).expect("answer");
+        drop(server);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = exchange(&mut client, deadline, "POST", "/v1/nip98", Some(b"{}"))
+            .expect("the answer, not the write error");
+        assert_eq!(response.status, 503);
+        assert_eq!(response.body, b"{}");
+    }
+
+    /// A peer that closes with no answer still yields the write error.
+    #[test]
+    fn a_broken_pipe_with_no_answer_is_the_write_error() {
+        let (mut client, server) = UnixStream::pair().expect("pair");
+        drop(server);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let err = exchange(&mut client, deadline, "POST", "/v1/nip98", Some(b"{}"))
+            .expect_err("no answer");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
 }
