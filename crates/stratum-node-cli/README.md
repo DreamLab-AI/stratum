@@ -77,6 +77,9 @@ listens only on IPv6 must be addressed as `[::1]`.
 | `stratum member resume <did> [--operation-id id] [--yes]` | Returns a `suspended` member to the state they had, `provisioned` or `active` (signed). An archive taken during the suspension no longer counts. Asks first. |
 | `stratum member archive <did> [--operation-id id] [--yes]` | The node's encrypted archive of a suspended member's pod data (signed; allows 15 minutes). The suspension must be `enforced`; refused while a backup or another archive runs. Writes pause for every tenant while the node reads the pod, as for a backup. Prints the directory, entry and byte counts and the archive reference. Asks first. |
 | `stratum member remove <did> [--no-archive] [--operation-id id] [--yes]` | Removes a `suspended` member (signed): the slot is freed and the pod unreachable at once; the data stays on disk until the operator runs `stratumd purge`, no earlier than the printed `purge_not_before`. Needs an archive from the current suspension (`archive_required`, exit 35) unless `--no-archive`, which waives it: the prompt and the output say so, and the node records who waived it. Prints that other members' ACLs naming the key are not changed and that the key regains that access if admitted again. Asks first. |
+| `stratum member wipe-workspace <did> [--slot <slot>] [--operation-id id] [--yes]` | Empties the workspace slot a removed and purged member left behind and frees it (signed; allows 40 minutes). Refused while any container of that member, or any container mounting the slot, still exists (`workspace_in_use`, exit 48). Stops at the first entry it cannot remove and prints it (exit 49); the same command resumes. With `--slot <slot> --quarantined` and no DID it wipes a quarantined slot, whoever its marker names. Asks first. |
+| `stratum workspace list` | Lists every workspace slot (signed): state, owner, generation, usable size, why a slot is quarantined, what the runner last reported, and an unfinished wipe. |
+| `stratum workspace reinstate <slot> [--operation-id id] [--yes]` | Returns a quarantined slot to the member its marker names, contents unchanged (signed). Refused (`workspace_mismatch`, exit 50) unless the marker and the filesystem match again. Asks first. |
 
 | `stratum application add <manifest.json> [--operation-id id] [--yes]` | Approves the application a manifest describes (signed). The manifest (JSON, at most 256 KiB) is checked for shape against the widest ceilings any node allows, shown, and sent as written; the node checks it against its own ceilings and refuses it unless its runner reports the image ID on the tenant daemon with no volume declared (`image_absent`, `image_has_volumes`: exit 41). Asks first. |
 | `stratum application list` | Lists every application: state, name and version, image ID, approval time and installation count (signed). |
@@ -491,19 +494,23 @@ shown again after you are resumed.
 | 35 | `archive_required` (`member remove` needs an archive from the current suspension) |
 | 36 | `pod_data_present` (the key's earlier pod data has not been purged) |
 | 38 | `pod_unavailable` (the pod server cannot be reached, or the node has no pods or no canonical origin yet) |
-| 39 | `workspace_unavailable` (no workspace slot for the installation; every mode but `none` in this release) |
+| 39 | `workspace_unavailable` (the installation asked for a workspace and the node has no slots, or none free) |
 | 40 | `application_unavailable` (the application is withdrawn or disabled) |
 | 41 | `image_absent` or `image_has_volumes` (approval found the image missing from the tenant daemon, or declaring a volume) |
 | 42 | `app install`: an ACL did not read back as written, or consent was refused (by the node, or because the installation stopped being `pending_consent`); what was written was removed |
 | 43 | `app withdraw` or `app cleanup`: the ACL cleanup is still pending for at least one container |
 | 44 | An ACL the client would have to rewrite holds a statement it does not evaluate; nothing was written to it |
-| 45 | `runner_unavailable` (approval could not read the image: the node's runner is down or refused; nothing was stored) |
+| 45 | `runner_unavailable` (the node's runner could not be reached or refused. An approval stored nothing. A consent may have been recorded: the client says which, and `app install` again with the same `--operation-id` finishes it) |
 | 46 | `signer_unavailable` (an installation's create or consent was recorded, but the signer has not yet made or enabled its key. After an install, `app install` again with the same `--operation-id`, or `app list`, finishes it; after a consent the node keeps trying and `app show` reports when it is active) |
+| 47 | `workspace_present` (the key's earlier workspace has not been wiped; `member wipe-workspace` clears it) |
+| 48 | `workspace_in_use` (a container of the slot's owner, or one mounting the slot, still exists; the wipe did not start) |
+| 49 | `workspace_wipe_incomplete` (the wipe stopped at an entry it could not remove; each blocked entry is printed, and the same command resumes it) |
+| 50 | `workspace_mismatch` (a slot's marker or filesystem is not what the request expects; the slot is quarantined) |
 | 64 | Invalid command line |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
 in Step 2, 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
-38 was given to it), and 39 to 46 in Step 3b. Code 37 is unassigned: an
+38 was given to it), and 39 to 50 in Step 3b. Code 37 is unassigned: an
 earlier pre-release gave it to `lease_expired` when that was only the gate's
 log name for a decision. `lease_expired` is now the pod proxy's answer to a
 job; it and the other codes only a job or the controller meets
