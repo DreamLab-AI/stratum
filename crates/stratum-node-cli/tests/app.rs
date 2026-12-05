@@ -973,55 +973,180 @@ fn app_reads_runs_and_resume() {
     assert_eq!(unasked.code, i32::from(exit::NOT_CONFIRMED));
 }
 
+/// The `POST` requests among `requests`, as (path, body text).
+fn posted(requests: &[support::Recorded]) -> Vec<(String, String)> {
+    requests
+        .iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| {
+            (
+                r.path.clone(),
+                String::from_utf8(r.body.clone()).expect("utf8"),
+            )
+        })
+        .collect()
+}
+
+/// The application commands against the fake node, whose answers the test
+/// forces route by route: what matters here is what the client signs and
+/// sends, and how it reads each answer. Every body is addressed to the
+/// node `/readyz` names, as `member suspend` and the other administrator
+/// commands are, so a captured request is of no use against another node
+/// with the same administrator.
 #[test]
-fn application_commands_approve_list_and_move_applications() {
+fn application_add_and_list_address_the_node_and_send_the_manifest_as_given() {
+    const APPLICATIONS: &str = "/api/v1/applications";
     let fx = Fixture::new();
     let node = FakeNode::start_bound();
+    let node_did = node.did();
+    let image = report_manifest()["image_id"].clone();
     let file = fx.path("manifest.json");
     std::fs::write(&file, report_manifest().to_string()).expect("write manifest");
     let file = file.to_str().expect("utf8");
+    node.force(
+        APPLICATIONS,
+        200,
+        &json!({"application": APP_ID, "state": "approved", "image_id": image}).to_string(),
+    );
     let added = fx.run(
         &node.url(),
-        &["--json", "application", "add", file, "--yes"],
+        &[
+            "--json",
+            "application",
+            "add",
+            file,
+            "--yes",
+            "--operation-id",
+            "add-1",
+        ],
     );
     assert_eq!(added.code, 0, "stderr: {}", added.stderr);
-    let id = added.json()["result"]["application"]
-        .as_str()
-        .expect("id")
-        .to_owned();
-    let body = node.with(|st| st.application_bodies[0].clone());
-    assert_eq!(body["manifest"], report_manifest(), "sent as given");
+    assert_eq!(added.json()["result"]["application"], APP_ID);
+    let requests = node.take();
+    assert_eq!(
+        (requests[0].method.as_str(), requests[0].path.as_str()),
+        ("GET", "/readyz"),
+        "the node is read first, to address the body to it"
+    );
+    let sent = posted(&requests);
+    assert_eq!(sent.len(), 1, "one request");
+    assert_eq!(sent[0].0, APPLICATIONS);
+    assert_eq!(
+        serde_json::from_str::<Json>(&sent[0].1).expect("a JSON body"),
+        json!({"node": node_did, "operation_id": "add-1", "manifest": report_manifest()}),
+        "exactly core's ApproveApplicationRequest, the manifest sent as given"
+    );
+    assert!(
+        sent[0]
+            .1
+            .starts_with(&format!(r#"{{"node":"{node_did}","operation_id":"add-1","#)),
+        "node, then the operation: {}",
+        sent[0].1
+    );
+
+    // The list is the node's own route again.
+    node.with(|st| {
+        st.overrides.remove(APPLICATIONS);
+        st.applications.push(json!({
+            "application": APP_ID,
+            "state": "approved",
+            "manifest": report_manifest(),
+            "image_id": image,
+            "approved_at": 1,
+            "installations": 0,
+        }));
+    });
     let listed = fx.run(&node.url(), &["application", "list"]);
     assert!(
         listed
             .stdout
-            .contains(&format!("{id}  approved  report 1.2.3")),
+            .contains(&format!("{APP_ID}  approved  report 1.2.3")),
         "{}",
         listed.stdout
     );
+}
+
+/// The three transitions: each body is core's `ApplicationActionRequest`,
+/// addressed to the node; an answer in another state is refused; nothing
+/// is sent without confirmation.
+#[test]
+fn application_commands_move_an_application_between_states() {
+    const APPLICATIONS: &str = "/api/v1/applications";
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let node_did = node.did();
     for (action, state) in [
         ("withdraw", "withdrawn"),
         ("approve", "approved"),
         ("disable", "disabled"),
     ] {
+        let path = format!("{APPLICATIONS}/{APP_ID}/{action}");
+        node.force(&path, 200, &json!({"state": state}).to_string());
+        let operation = format!("{action}-1");
         let moved = fx.run(
             &node.url(),
-            &["--json", "application", action, &id, "--yes"],
+            &[
+                "--json",
+                "application",
+                action,
+                APP_ID,
+                "--yes",
+                "--operation-id",
+                &operation,
+            ],
         );
         assert_eq!(moved.code, 0, "{action}: {}", moved.stderr);
         assert_eq!(moved.json()["state"], state);
+        let sent = posted(&node.take());
+        assert_eq!(sent.len(), 1, "{action}: one request");
+        assert_eq!(sent[0].0, path);
+        assert_eq!(
+            sent[0].1,
+            format!(r#"{{"node":"{node_did}","operation_id":"{operation}"}}"#),
+            "{action}: exactly core's ApplicationActionRequest"
+        );
     }
-    let again = fx.run(&node.url(), &["application", "approve", &id, "--yes"]);
+    // An answer that is not the state asked for is refused.
+    let approve = format!("{APPLICATIONS}/{APP_ID}/approve");
+    node.force(&approve, 200, r#"{"state":"disabled"}"#);
+    let lied = fx.run(&node.url(), &["application", "approve", APP_ID, "--yes"]);
+    assert_ne!(lied.code, 0, "another state than the one asked for");
+    node.force(
+        &approve,
+        409,
+        r#"{"error":{"code":"conflict","message":"application is disabled"}}"#,
+    );
+    let again = fx.run(&node.url(), &["application", "approve", APP_ID, "--yes"]);
     assert_eq!(
         again.code,
         i32::from(exit::CONFLICT),
         "disabled is terminal"
     );
-    let unasked = fx.run(&node.url(), &["application", "disable", &id]);
+    node.take();
+    let unasked = fx.run(&node.url(), &["application", "disable", APP_ID]);
     assert_eq!(unasked.code, i32::from(exit::NOT_CONFIRMED));
+    assert!(
+        posted(&node.take()).is_empty(),
+        "nothing is sent without confirmation"
+    );
+}
 
+/// What the node refuses an approval for, and what the client refuses to
+/// send.
+#[test]
+fn application_add_maps_each_refusal_to_its_exit_code() {
+    const APPLICATIONS: &str = "/api/v1/applications";
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let file = fx.path("manifest.json");
+    std::fs::write(&file, report_manifest().to_string()).expect("write manifest");
+    let file = file.to_str().expect("utf8");
     for code in ["image_absent", "image_has_volumes"] {
-        node.with(|st| st.refuse_approval = Some((409, code.to_owned())));
+        node.force(
+            APPLICATIONS,
+            409,
+            &json!({"error": {"code": code, "message": "refused by the runner check"}}).to_string(),
+        );
         let refused = fx.run(
             &node.url(),
             &["--json", "application", "add", file, "--yes"],
@@ -1037,7 +1162,7 @@ fn application_commands_approve_list_and_move_applications() {
         assert!(value["error"]["hint"].is_string(), "{code} has a hint");
     }
     node.force(
-        "/api/v1/applications",
+        APPLICATIONS,
         400,
         r#"{"error":{"code":"invalid","message":"the manifest breaks a rule","field":"containers[0].modes"}}"#,
     );

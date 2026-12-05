@@ -864,11 +864,16 @@ async fn e3b_10_result_route_goes_to_the_controller_unsigned_with_the_socket_lea
         "none of them reached the controller"
     );
 
-    // The controller's refusal is relayed.
+    // The controller's refusal is relayed. The body differs from the one
+    // lease 1 has recorded: an identical one is answered by the proxy from
+    // the acknowledgement it holds, as the controller itself would answer.
     h.controller
         .answer_results(409, r#"{"error":{"code":"conflict","message":"x"}}"#);
-    let answer = h.send(1, &post(1, result)).await;
+    let other =
+        br#"{"outcome":"existing","resource":"/pods/x/reports/r.json","sha256":null,"length":5}"#;
+    let answer = h.send(1, &post(1, other)).await;
     assert_eq!(answer.status, 409, "{}", answer.text());
+    assert_eq!(answer.code().as_deref(), Some("conflict"), "relayed");
 
     assert!(h.signer.calls().is_empty(), "a result is never signed");
     assert!(

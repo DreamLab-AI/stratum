@@ -16,7 +16,9 @@
 //! here gets the policy, the security headers and the shared 404. Every
 //! route authenticates the bound administrator; every `POST` follows the
 //! Step 1 order (signature, administrator, stored response by event ID,
-//! body), and the store binds the operation ID to the slot.
+//! body and `node`: 403 `forbidden` when the signed body is addressed to
+//! another node, before anything is read or stored), and the store binds
+//! the operation ID to the slot.
 //!
 //! # A wipe
 //!
@@ -40,7 +42,7 @@
 //! |---|---|---|
 //! | wiped | `→ free`, the answer stored | 200 |
 //! | `workspace_in_use` | unchanged | 409 `workspace_in_use` |
-//! | `workspace_mismatch` | quarantined, owner cleared, the runner's marker kept in the reason | 409 `workspace_mismatch` |
+//! | `workspace_mismatch` | quarantined, owner cleared; the reason names whom the runner's marker names, or, when it shows none it can read, whom the row named; the record carries the wipe's operation | 409 `workspace_mismatch` |
 //! | `workspace_wipe_incomplete` | unchanged | 409 `workspace_wipe_incomplete`, `error.errors` naming the entry |
 //! | anything else, or no answer | unchanged | 503 `runner_unavailable`: the wipe may still be running; the same request sent again attaches to it |
 //!
@@ -61,8 +63,8 @@ use stratum_node_core::{
     WipeWorkspaceResponse,
 };
 use stratum_store::{
-    Actor, MarkerIdentity, Mutation, OwnerRecord, Quarantine, SlotError, SlotState, StoredResponse,
-    WipeFrom, WipeStart, WorkspaceSlot,
+    MarkerIdentity, Mutation, OwnerRecord, Quarantine, QuarantineSlot, SlotError, SlotState,
+    StoredResponse, WipeFrom, WipeStart, WorkspaceSlot,
 };
 use stratum_work_wire::runner::{
     codes, is_slot_name, BlockedEntry, ClientError, RunnerClient, SlotMarker, WipeRequest,
@@ -72,6 +74,7 @@ use stratum_work_wire::runner::{
 use super::context::{require_admin, Mutating, RequestCtx};
 use super::error::{from_stored, json, json_bytes, stored_json, ApiError};
 use super::installations::{serve, Answer, Refusal};
+use super::lifecycle::check_node;
 use super::members::member_in_path;
 use super::parse_body;
 use crate::convert::{ToWire, Unmapped};
@@ -149,13 +152,15 @@ fn wipe_incomplete(blocked: &[BlockedEntry]) -> Response {
 
 // ------------------------------------------------------------ who may call
 
-/// Authenticates an administrator `POST` and parses its body.
+/// Authenticates an administrator `POST`, parses its body and refuses one
+/// addressed to another node (403 `forbidden`, before anything is read or
+/// stored). `addressed` reads the body's node and operation ID.
 /// `Err(Ok(stored))` is a stored response to send as it is.
 fn admin_post<T: serde::de::DeserializeOwned>(
     app: &App,
     ctx: &RequestCtx,
     now: UnixTime,
-    operation_id: impl FnOnce(&T) -> stratum_node_core::OperationId,
+    addressed: impl FnOnce(&T) -> (DidNostr, stratum_node_core::OperationId),
 ) -> Result<Result<(Mutation, T), StoredResponse>, Refusal> {
     let core = app.core();
     let verified = match ctx.authenticate_mutation(&core.store, now, require_admin)? {
@@ -164,8 +169,9 @@ fn admin_post<T: serde::de::DeserializeOwned>(
     };
     drop(core);
     let request: T = parse_body(ctx)?;
-    let mutation =
-        Mutation::from_verified(&verified, now).with_operation_id(operation_id(&request));
+    let (node, operation_id) = addressed(&request);
+    check_node(app, &node)?;
+    let mutation = Mutation::from_verified(&verified, now).with_operation_id(operation_id);
     Ok(Ok((mutation, request)))
 }
 
@@ -430,8 +436,12 @@ fn wipe(app: &App, mutation: &Mutation, slot: &str, aim: Aim) -> Answer {
 
 /// The answer for a wipe the runner refused or did not answer. Only a
 /// `workspace_mismatch` changes the store: the slot is quarantined with
-/// its owner cleared, for the cause the runner named, and the marker the
-/// runner now reports is kept in the reason.
+/// its owner cleared, for the cause the runner named. The reason names
+/// whom the marker the runner now reports names; when the runner shows no
+/// marker it can read, it names whom the row named (its owner, or the
+/// identity of the quarantine it already had), so the slot never stops
+/// naming the key whose data it may hold. The audit record is the
+/// administrator's and carries the wipe's operation ID (E3b.30).
 fn refused_wipe(
     app: &App,
     mutation: &Mutation,
@@ -448,23 +458,27 @@ fn refused_wipe(
             )))
         }
         Some(refusal) if refusal == slots::mismatch_code() => {
-            let marker = info
+            let shown = info
                 .and_then(|info| info.slots.iter().find(|seen| seen.slot == slot))
-                .and_then(|seen| seen.marker)
-                .map(slots::identity);
+                .and_then(|seen| seen.marker);
             let cause = slots::cause_of_field(err.field());
             let now = app.clock.now();
             let mut core = app.core();
             if let Some(row) = core.store.workspace_slot(slot)? {
-                slots::quarantine(
-                    &mut core.store,
-                    &row,
-                    Quarantine { cause, marker },
-                    OwnerRecord::Clear,
-                    Actor::Principal(mutation.actor()),
-                    now,
-                )
-                .map_err(slot_error)?;
+                let marker = shown.map(slots::identity).or_else(|| named_by(&row));
+                core.store
+                    .quarantine_slot_by(
+                        mutation,
+                        &QuarantineSlot {
+                            slot: row.slot(),
+                            from: row.state(),
+                            owner: row.owner().zip(row.generation()),
+                            quarantine: Quarantine { cause, marker },
+                            owner_record: OwnerRecord::Clear,
+                        },
+                        now,
+                    )
+                    .map_err(slot_error)?;
             }
             drop(core);
             tracing::warn!(slot, cause = %cause, "the runner refused the wipe; the slot is quarantined");
@@ -528,11 +542,12 @@ fn replay_without_slot(
 /// the member as its kept owner or in its quarantine's marker.
 fn wipe_member(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let pk = member_in_path(ctx, "/wipe-workspace")?;
-    let (mutation, request) =
-        match admin_post::<WipeWorkspaceRequest>(app, ctx, now, |r| r.operation_id.clone())? {
-            Ok(parts) => parts,
-            Err(stored) => return Ok(from_stored(stored)),
-        };
+    let (mutation, request) = match admin_post::<WipeWorkspaceRequest>(app, ctx, now, |r| {
+        (r.node, r.operation_id.clone())
+    })? {
+        Ok(parts) => parts,
+        Err(stored) => return Ok(from_stored(stored)),
+    };
     if let Some(slot) = &request.slot {
         if !is_slot_name(slot) {
             return Err(ApiError::bad_request("slot is not a slot name").into());
@@ -571,11 +586,12 @@ fn wipe_member(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
 /// `quarantined: true`; `slot`, if given, must be the slot in the path.
 fn wipe_slot(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let slot = slot_in_path(ctx, "/wipe")?;
-    let (mutation, request) =
-        match admin_post::<WipeWorkspaceRequest>(app, ctx, now, |r| r.operation_id.clone())? {
-            Ok(parts) => parts,
-            Err(stored) => return Ok(from_stored(stored)),
-        };
+    let (mutation, request) = match admin_post::<WipeWorkspaceRequest>(app, ctx, now, |r| {
+        (r.node, r.operation_id.clone())
+    })? {
+        Ok(parts) => parts,
+        Err(stored) => return Ok(from_stored(stored)),
+    };
     if !request.quarantined {
         return Err(ApiError::bad_request(
             "this route wipes a quarantined slot only: quarantined must be true",
@@ -599,11 +615,12 @@ fn wipe_slot(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
 /// lock over one `info` call (10 s).
 fn reinstate(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let slot = slot_in_path(ctx, "/reinstate")?;
-    let (mutation, _request) =
-        match admin_post::<ReinstateSlotRequest>(app, ctx, now, |r| r.operation_id.clone())? {
-            Ok(parts) => parts,
-            Err(stored) => return Ok(from_stored(stored)),
-        };
+    let (mutation, _request) = match admin_post::<ReinstateSlotRequest>(app, ctx, now, |r| {
+        (r.node, r.operation_id.clone())
+    })? {
+        Ok(parts) => parts,
+        Err(stored) => return Ok(from_stored(stored)),
+    };
     let first = app
         .core()
         .store

@@ -6,8 +6,9 @@
 //! 2. the view's lease has run out (503 `lease_expired`);
 //! 3. this socket's lease is not in the view (403 `lease_revoked`), or the
 //!    presented secret is not this lease's (401 `unauthorized`);
-//! 4. exact dispatch: any query is 400; then the result route, or a pod
-//!    route, or 404;
+//! 4. exact dispatch: any query is 400; then the result route (with its
+//!    own bucket and held answers, see `result_route`), or a pod route, or
+//!    404;
 //! 5. on a pod route: an `ended` lease or one past its deadline (403
 //!    `lease_revoked`), a `claimed` one (503 `lease_starting`); a method
 //!    other than `GET`, `HEAD`, `PUT`, `DELETE` (405); a path outside the
@@ -27,19 +28,20 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use stratum_gate::wire::{
-    exchange, parse_request_head, relay, Answer, Conn, ConnectionEnd, Framing, HeadError, Outgoing,
-    PodPath, RequestHead, UpstreamError, MAX_HEAD_BYTES,
+    exchange, parse_request_head, read_limited, reason, relay, Answer, Conn, ConnectionEnd,
+    Framing, HeadError, Outgoing, PodPath, RequestHead, UpstreamError, MAX_HEAD_BYTES,
 };
 use stratum_node_core::{ContainerGrant, PodMethod, Sha256Digest};
 use stratum_signer::client::ClientError as SignerError;
 use stratum_work_wire::lease::{LeaseId, LeaseSecret};
 use stratum_work_wire::proxy::{
-    JobResult, ViewLease, ViewLeaseState, LEASE_RESULT_PATH, MAX_RESULT_BYTES, RESULTS_PATH,
+    canonical_body_sha256, JobResult, ViewLease, ViewLeaseState, LEASE_RESULT_PATH,
+    MAX_RESULT_BYTES, RESULTS_PATH,
 };
 use tokio::net::UnixStream;
 use tokio::time::Instant;
 
-use crate::limits::Reservation;
+use crate::limits::{CachedAnswer, Reservation, MAX_CACHED_ANSWER_BYTES};
 use crate::respond::Refusal;
 use crate::view::{HeldView, Lookup};
 use crate::Shared;
@@ -394,10 +396,24 @@ async fn relay_answer(
     drop(reservation);
 }
 
+/// The longest `resource` a result may name, in bytes: the controller's
+/// own bound on a pod path it will record. A longer one can never be
+/// recorded, so it is refused here and not sent.
+pub(crate) const MAX_RESULT_RESOURCE_BYTES: usize = 1024;
+
 /// `POST /_lease/v1/result`: the job's result, with the lease taken from
 /// the socket, forwarded unsigned to the controller and its answer
 /// relayed. Served on `claimed`, `started` and `ended` leases alike; the
 /// controller decides.
+///
+/// A job is not trusted with the controller's time. In order: a missing
+/// or oversize `Content-Length` (400, 413); the concurrency limits and the
+/// body budget (503 `busy`); the lease's result bucket (429
+/// `rate_limited` with `Retry-After`), all before the body is read; then
+/// the body, the lease again, a body that is not a result or names a
+/// `resource` over [`MAX_RESULT_RESOURCE_BYTES`] (400); then a final
+/// answer the proxy already holds for this very result, which is given
+/// again without asking; and only then the controller.
 async fn result_route(
     shared: &Arc<Shared>,
     lease_id: LeaseId,
@@ -414,13 +430,34 @@ async fn result_route(
         .limiter
         .reserve(lease_id, length)
         .ok_or_else(Refusal::busy)?;
+    shared
+        .limiter
+        .take_result_token(lease_id, shared.clock.monotonic())
+        .map_err(Refusal::result_rate_limited)?;
     let Some(body) = read_body(shared, conn, length).await? else {
         return Ok(Finish::Silent);
     };
-    look_up(shared, &lease_id)?;
+    let found = look_up(shared, &lease_id)?;
     let result: JobResult = serde_json::from_slice(&body)
         .map_err(|_| Refusal::bad_request("the body is not a result"))?;
-    let report = serde_json::to_vec(&result.for_lease(lease_id))
+    if result
+        .resource
+        .as_ref()
+        .is_some_and(|resource| resource.len() > MAX_RESULT_RESOURCE_BYTES)
+    {
+        return Err(Refusal::bad_request(
+            "the result's resource is longer than 1024 bytes",
+        ));
+    }
+    let report = result.for_lease(lease_id);
+    let key = canonical_body_sha256(&report);
+    if let Some(cached) = shared.limiter.cached_result(&lease_id, &key) {
+        tracing::info!(lease = %lease_id, status = cached.status, "result answered again from the proxy");
+        write_result_answer(shared, lease_id, conn, &cached).await;
+        drop(reservation);
+        return Ok(Finish::Relayed);
+    }
+    let report = serde_json::to_vec(&report)
         .map_err(|_| Refusal::bad_request("the body is not a result"))?;
     let request = Outgoing {
         method: "POST".to_owned(),
@@ -435,7 +472,73 @@ async fn result_route(
     let answer = exchange(&shared.controller, &request, shared.timeouts.upstream)
         .await
         .map_err(upstream_refusal)?;
-    tracing::info!(lease = %lease_id, status = answer.head.status, "result relayed to the controller");
-    relay_answer(shared, lease_id, conn, answer, reservation).await;
+    let status = answer.head.status;
+    tracing::info!(lease = %lease_id, status, "result relayed to the controller");
+    if !is_final_result_answer(&answer, found.lease.state) {
+        relay_answer(shared, lease_id, conn, answer, reservation).await;
+        return Ok(Finish::Relayed);
+    }
+    let content_type = answer
+        .head
+        .values("content-type")
+        .next()
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .unwrap_or("application/json")
+        .to_owned();
+    let body = read_limited(answer, MAX_CACHED_ANSWER_BYTES, shared.timeouts.upstream)
+        .await
+        .map_err(upstream_refusal)?
+        .ok_or_else(Refusal::bad_gateway)?;
+    let cached = CachedAnswer {
+        status,
+        content_type,
+        body,
+    };
+    write_result_answer(shared, lease_id, conn, &cached).await;
+    shared.limiter.cache_result(&lease_id, key, cached);
+    drop(reservation);
     Ok(Finish::Relayed)
+}
+
+/// Whether the controller's answer to a result is final for that result
+/// on that lease, and small enough to hold.
+///
+/// 200 is the acknowledgement, recorded now or earlier, and the same body
+/// gets it again for good. 409 is final only once the lease is `started`
+/// or `ended` in the view: it then holds a different result or is no
+/// longer current, and neither changes. A `claimed` lease's 409 is not
+/// kept, because the same result is accepted once the lease has started.
+fn is_final_result_answer(answer: &Answer, state: ViewLeaseState) -> bool {
+    let settled = match answer.head.status {
+        200 => true,
+        409 => matches!(state, ViewLeaseState::Started | ViewLeaseState::Ended),
+        _ => false,
+    };
+    let fits = match answer.framing {
+        Framing::Length(n) => usize::try_from(n).is_ok_and(|n| n <= MAX_CACHED_ANSWER_BYTES),
+        _ => false,
+    };
+    settled && fits
+}
+
+/// Writes a kept answer to the job with the fields a relay would pass:
+/// the status, `Content-Type`, a generated `Content-Length` and the body.
+async fn write_result_answer(
+    shared: &Shared,
+    lease_id: LeaseId,
+    conn: &mut Conn<UnixStream>,
+    cached: &CachedAnswer,
+) {
+    let mut out = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        cached.status,
+        reason(cached.status),
+        cached.content_type,
+        cached.body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(&cached.body);
+    if let Err(err) = conn.write_all_within(&out, shared.timeouts.stall).await {
+        tracing::info!(lease = %lease_id, ?err, "the job did not read its result answer");
+    }
 }

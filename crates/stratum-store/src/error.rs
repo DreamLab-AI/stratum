@@ -737,7 +737,9 @@ pub enum JobError {
         deadline: UnixTime,
     },
     /// A result's resource, SHA-256 and length are not all present for
-    /// `created`, `existing` or `conflict`, or not all absent otherwise.
+    /// `created`, `existing` or `conflict`, or not all absent otherwise; or
+    /// its resource is not a pod path inside a container the lease's grant
+    /// allows writing (see `Store::record_result`).
     #[error("result fields do not match its outcome")]
     InvalidResult,
     /// The operation ID was already used by a different request.

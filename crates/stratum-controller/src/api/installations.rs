@@ -67,6 +67,7 @@ use super::error::{from_stored, json, json_bytes, stored_json, ApiError};
 use super::lifecycle::require_pods;
 use super::{blocking, parse_body};
 use crate::convert::{self, ToWire, Unmapped};
+use crate::keysync::{self, PendingKeys};
 use crate::server::App;
 use crate::signer_client::key_unsettled;
 use crate::work::parts::views;
@@ -758,12 +759,15 @@ fn signature_event(ctx: &RequestCtx) -> Vec<u8> {
 fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let id = installation_in_path(ctx, "/consent")?;
     let signer = signer_of(ctx, now)?;
-    let _owner = app.owners().blocking_lock(signer);
+    let owner = app.owners().blocking_lock(signer);
     let mut core = app.core();
+    let held = |core| Held { core, owner };
     let Posted { mutation, request } =
         match posted::<ConsentRequest>(&core.store, ctx, now, |r| r.operation_id.clone())? {
             Ok(posted) => posted,
-            Err(stored) => return confirmed(app, core, &id, stored, Committed::Earlier, now),
+            Err(stored) => {
+                return confirmed(app, held(core), &id, stored, Committed::Earlier);
+            }
         };
     if !request.read_back {
         return Err(ApiError::bad_request(
@@ -780,7 +784,7 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         )
         .map_err(installation_error)?
     {
-        return confirmed(app, core, &id, stored, Committed::Earlier, now);
+        return confirmed(app, held(core), &id, stored, Committed::Earlier);
     }
     let generation = core
         .store
@@ -795,6 +799,14 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             return Err(Refusal::runner_unavailable(
                 "the runner's workspace slots have not been read since this node started; \
                  nothing was stored: send the request again",
+            ));
+        }
+        // A quarantined slot, or a marker the runner shows, that names
+        // this owner's generation: no other slot is reserved until the
+        // administrator reinstates or wipes that one.
+        if slots::named_elsewhere(&core.store, app.slots(), signer, generation) {
+            return Err(installation_error(
+                store::InstallationError::WorkspaceUnavailable,
             ));
         }
         let min = core.runtime.running.config().workspace_bytes_per_tenant();
@@ -833,7 +845,7 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     }
     confirmed(
         app,
-        core,
+        held(core),
         &id,
         outcome.into_response(),
         if fresh {
@@ -841,7 +853,6 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         } else {
             Committed::Earlier
         },
-        now,
     )
 }
 
@@ -854,20 +865,42 @@ enum Committed {
     Earlier,
 }
 
+/// What a consent holds when it reaches [`confirmed`]: `Core` and the
+/// owner's lock. Both are released before the signer is asked and before
+/// the slot step, which takes the owner's lock and the slot lock itself
+/// and holds neither across the runner's `reserve`.
+struct Held<'a> {
+    core: std::sync::MutexGuard<'a, crate::server::Core>,
+    owner: crate::work::owners::OwnerGuard,
+}
+
 /// Sends a consent answer once the installation's key, if it is desired
 /// enabled, is confirmed enabled at its revision; otherwise asks the
 /// signer now and answers 503 if it does not confirm. Wakes the workers
 /// after a fresh consent and publishes a revision once a key is confirmed.
 /// Then, for an installation with a workspace, [`workspace_answer`]
 /// finishes the slot and puts it in the answer.
+///
+/// The signer is asked with neither `Core`, the directory lock nor the
+/// owner's lock held ([`keysync::sync_owner_released`]): a signer slow to
+/// answer one member's enable holds up no one else. The consent is
+/// already committed by then, and the key it enabled is at a new
+/// revision, so no directory revision lists it before the signer's
+/// confirmation at that revision is recorded; the revision that first
+/// lists it is announced with that record. The answer still waits for the
+/// confirmation: the key is read again afterwards, and while it is not
+/// settled the answer is 503 `signer_unavailable`, for this request and
+/// for every resend, and the key sync worker keeps trying. The slot step
+/// runs before the signer is asked; an unconfirmed key's 503 takes
+/// precedence over whatever the slot step answered.
 fn confirmed(
     app: &App,
-    mut core: std::sync::MutexGuard<'_, crate::server::Core>,
+    held: Held<'_>,
     id: &str,
     stored: StoredResponse,
     when: Committed,
-    now: UnixTime,
 ) -> Answer {
+    let Held { core, owner } = held;
     let fresh = when == Committed::Now;
     let installation = core.store.installation(id)?;
     let wake = installation.as_ref().map(|i| {
@@ -877,40 +910,18 @@ fn confirmed(
         })
     });
     let wake = wake.transpose()?;
-    let mut synced = false;
-    let mut unconfirmed = false;
-    if stored.status() == StatusCode::OK.as_u16() {
+    // The installation's key, when the stored answer is a success and the
+    // key is wanted enabled and not yet confirmed so.
+    let unsettled = if stored.status() == StatusCode::OK.as_u16() {
         let key = match installation.as_ref().and_then(store::Installation::app_pk) {
             Some(pk) => core.store.app_key(pk)?,
             None => None,
         };
-        if let Some(key) = key.filter(|k| k.is_enabled() && k.reasons().is_empty()) {
-            if key_unsettled(&key) {
-                synced = true;
-                let result = app.signer.sync_owner_keys(
-                    &mut core.store,
-                    key.owner(),
-                    key.generation(),
-                    None,
-                    now,
-                    crate::signer_client::DestroyKeys::Defer,
-                );
-                let settled = result.is_ok()
-                    && core
-                        .store
-                        .app_key(key.pk())?
-                        .is_some_and(|k| !key_unsettled(&k));
-                if let Err(err) = result {
-                    tracing::warn!(installation = %id, error = %err, "the key's enable is not confirmed; the key sync worker retries");
-                }
-                if !settled {
-                    app.signer.request_sync();
-                    unconfirmed = true;
-                }
-            }
-        }
-    }
-    if (fresh || synced) && !unconfirmed {
+        key.filter(|k| k.is_enabled() && k.reasons().is_empty() && key_unsettled(k))
+    } else {
+        None
+    };
+    if fresh && unsettled.is_none() {
         app.directory_changed();
     }
     drop(core);
@@ -920,12 +931,12 @@ fn confirmed(
         }
         app.work().wake(&WakeCause::Jobs);
     }
-    if unconfirmed {
-        return Err(Refusal::signer_unavailable(
-            "the application key's enable is not confirmed yet; send the request again",
-        ));
-    }
-    match installation {
+    drop(owner);
+    // The slot step first, straight after the locks are released: the
+    // slot reconcile was woken above, and given a signer call's length it
+    // would take the owner's reservation over. It would finish it just the
+    // same, but this answer would then say `workspace: null`.
+    let answer = match installation {
         Some(installation)
             if stored.status() == StatusCode::OK.as_u16()
                 && installation.state() == store::InstallationState::Active
@@ -934,22 +945,44 @@ fn confirmed(
             workspace_answer(app, &installation, stored)
         }
         _ => Ok(from_stored(stored)),
+    };
+    if let Some(key) = unsettled {
+        // No lock is held from here until the key is read again.
+        keysync::sync_owner_released(app, key.owner(), key.generation(), PendingKeys::Defer);
+        let settled = app
+            .core()
+            .store
+            .app_key(key.pk())?
+            .is_some_and(|k| !key_unsettled(&k));
+        if !settled {
+            tracing::warn!(installation = %id, "the key's enable is not confirmed; the key sync worker retries");
+            app.signer.request_sync();
+            return Err(Refusal::signer_unavailable(
+                "the application key's enable is not confirmed yet; send the request again",
+            ));
+        }
     }
+    answer
 }
 
 /// The slot step of a consent answer (plan §3.6.3), after the commit and
-/// outside `Core`: under the slot lock (the caller holds the owner's
-/// lock), finishes the owner's reservation at the runner, one `reserve`
-/// call bounded by `RESERVE_TIMEOUT`, and answers from the slot row.
+/// with neither `Core` nor the owner's lock held: finishes the owner's
+/// reservation at the runner and answers from the slot row. The owner's
+/// lock and the slot lock are taken inside for the store steps and never
+/// held across the runner's `reserve`, whose wait also ends when the
+/// server begins to stop.
 ///
-/// - `assigned`: the stored answer with `workspace` set to the slot and
-///   its usable size.
-/// - still `reserved` (the runner did not answer): 503
-///   `runner_unavailable`. The consent is recorded; the resend, or the
-///   slot reconcile, finishes it.
-/// - no slot (every candidate failed its check): the stored answer, whose
-///   `workspace` is `null`. The installation is `active` and the slot
-///   reconcile gives it a slot once one is free.
+/// - `assigned`, and the runner's last reading shows the slot sound under
+///   this owner's marker: the stored answer with `workspace` set to the
+///   slot and its usable size.
+/// - still `reserved` (the runner did not answer, or another reserve of
+///   the slot is in flight), or `assigned` with no reading yet since this
+///   start to show it: 503 `runner_unavailable`. The consent is recorded;
+///   the resend, or the slot reconcile, finishes it.
+/// - no slot (every candidate failed its check, or another slot names
+///   this owner): the stored answer, whose `workspace` is `null`. The
+///   installation is `active` and the slot reconcile gives it a slot once
+///   one is free.
 fn workspace_answer(
     app: &App,
     installation: &store::Installation,
@@ -958,15 +991,8 @@ fn workspace_answer(
     let Some(runner) = app.runner() else {
         return Ok(from_stored(stored));
     };
-    let client = slots::reserve_client(runner);
-    let slot_lock = app.slot_lock().blocking_lock();
-    let finished = slots::finish_reservation(
-        app,
-        &client,
-        installation.owner(),
-        installation.generation(),
-    );
-    drop(slot_lock);
+    let finished =
+        slots::finish_reservation(app, runner, installation.owner(), installation.generation());
     match finished {
         Finished::Assigned(row) => {
             let mut answer: ConsentResponse = serde_json::from_slice(stored.body())
@@ -1135,11 +1161,18 @@ fn cleanup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
 /// `active` owner in its generation; a key with another reason (a
 /// withdrawal, an application disable, a suspension) stays disabled. The
 /// key is confirmed with the signer before the revision that lists it.
+///
+/// The signer is asked after the commit, with neither `Core`, the
+/// directory lock nor the owner's lock held
+/// ([`keysync::sync_owner_released`]). A key the resumption enables is at
+/// a new revision, so the revision published with the commit does not
+/// list it; the one that first does is announced when the signer's
+/// confirmation at that revision is recorded.
 fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let id = installation_in_path(ctx, "/resume")?;
     let signer = signer_of(ctx, now)?;
     let pods = require_pods(app)?;
-    let _owner = app.owners().blocking_lock(signer);
+    let owner = app.owners().blocking_lock(signer);
     let mut core = app.core();
     let Posted { mutation, .. } =
         match posted::<InstallationActionRequest>(&core.store, ctx, now, |r| {
@@ -1161,23 +1194,17 @@ fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         })
         .map_err(installation_error)?;
     if let Outcome::Fresh { value, .. } = &outcome {
-        if let Err(err) = app.signer.sync_owner_keys(
-            &mut core.store,
-            value.key.owner(),
-            value.key.generation(),
-            mutation
-                .operation_id()
-                .map(stratum_node_core::OperationId::as_str),
-            now,
-            crate::signer_client::DestroyKeys::Defer,
-        ) {
-            tracing::warn!(installation = %id, error = %err, "signer key enable deferred after resume; the key sync worker retries");
-            app.signer.request_sync();
-        }
         let published = reservation.publish();
         tracing::info!(installation = %id, rev = published, "installation resumed after restore");
+        drop(core);
+        drop(owner);
+        keysync::sync_owner_released(
+            app,
+            value.key.owner(),
+            value.key.generation(),
+            PendingKeys::Defer,
+        );
     }
-    drop(core);
     Ok(from_stored(outcome.into_response()))
 }
 

@@ -16,7 +16,7 @@ use crate::client::{Client, Response};
 use crate::error::CliError;
 use crate::exit;
 use crate::output::sanitize;
-use crate::session::{operation_id, to_body, Confirmation, Session};
+use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
 
 /// The members route; a member's wipe is `MEMBERS/<pk>/wipe-workspace`.
 const MEMBERS: &str = "/api/v1/members";
@@ -114,7 +114,9 @@ impl Session {
     /// slot the client reads the slot list and shows why it is quarantined
     /// and whom its marker names.
     ///
-    /// The body is core's [`WipeWorkspaceRequest`]. The request is allowed
+    /// The body is core's [`WipeWorkspaceRequest`], addressed to the node
+    /// `/readyz` names, so the signed request is of no use against another
+    /// node with the same administrator. The request is allowed
     /// [`WIPE_REQUEST_TIMEOUT`]. A wipe cannot be undone; a workspace is not
     /// in any backup.
     ///
@@ -158,6 +160,7 @@ impl Session {
         let operation_id = operation_id(options.operation_id.as_deref())?;
         let key = self.key()?;
         let client = self.client()?;
+        let ready = readyz(&client)?;
         if options.quarantined {
             if let Some(slot) = options.slot.as_deref() {
                 self.note_quarantined(&client, &key, slot)?;
@@ -181,6 +184,7 @@ impl Session {
             target.subject
         ))?;
         let body = to_body(&WipeWorkspaceRequest {
+            node: ready.node_did,
             operation_id: operation_id.clone(),
             slot: match options.member {
                 Some(_) => options.slot.clone(),
@@ -262,7 +266,8 @@ impl Session {
     /// slot to the owner its marker names. Asks first. Signed.
     ///
     /// Sends `POST /api/v1/workspace/slots/<slot>/reinstate` with core's
-    /// [`ReinstateSlotRequest`]. The node agrees only when the marker beside
+    /// [`ReinstateSlotRequest`], addressed to the node `/readyz` names. The
+    /// node agrees only when the marker beside
     /// the slot names the owner and generation the slot was quarantined
     /// with, its runner reports no problem and no wipe, and that owner still
     /// holds a membership in that generation. Nothing in the slot is
@@ -303,6 +308,7 @@ impl Session {
         let operation_id = operation_id(operation_id_arg)?;
         let key = self.key()?;
         let client = self.client()?;
+        let ready = readyz(&client)?;
         let question = format!(
             "reinstate {slot}? The owner its marker names gets the slot back with its contents \
              as they are"
@@ -315,6 +321,7 @@ impl Session {
              {operation_id}: the retry must send the same request)"
         ))?;
         let body = to_body(&ReinstateSlotRequest {
+            node: ready.node_did,
             operation_id: operation_id.clone(),
         })?;
         let path = format!("{SLOTS}/{slot}/reinstate");

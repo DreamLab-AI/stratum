@@ -3,8 +3,9 @@
 //! S32). It forwards every request unchanged unless a rule matches the
 //! request line: a rule can drop the connection without an answer (a
 //! transient failure with the signer's boot identifier unchanged), rewrite
-//! the JSON body of the signer's answer, or answer in the signer's place
-//! with a fixed status and body.
+//! the JSON body of the signer's answer, answer in the signer's place
+//! with a fixed status and body, or hold the request for a while before
+//! forwarding it (a signer that is slow to answer).
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
@@ -24,6 +25,8 @@ enum Action {
     Rewrite(Rewrite),
     /// Answer with this status and JSON body; the request is not forwarded.
     Answer(u16, Vec<u8>),
+    /// Hold the request this long, then forward it unchanged.
+    Stall(Duration),
 }
 
 struct Rule {
@@ -140,6 +143,18 @@ impl Relay {
         });
     }
 
+    /// Holds each of the next `times` requests whose request line contains
+    /// `pattern` for `hold`, then forwards it unchanged: a signer that
+    /// answers, slowly.
+    pub(crate) fn stall_next(&self, pattern: &str, times: usize, hold: Duration) {
+        self.lock().rules.push(Rule {
+            pattern: pattern.to_owned(),
+            action: Action::Stall(hold),
+            skip: 0,
+            remaining: times,
+        });
+    }
+
     /// Removes every rule.
     pub(crate) fn clear(&self) {
         self.lock().rules.clear();
@@ -212,6 +227,7 @@ fn serve(mut client: UnixStream, upstream: &Path, shared: &Mutex<Shared>) {
     };
     let line = head.lines().next().unwrap_or_default().to_owned();
     let mut answer = None;
+    let mut hold = None;
     let action = {
         let mut guard = shared
             .lock()
@@ -235,6 +251,10 @@ fn serve(mut client: UnixStream, upstream: &Path, shared: &Mutex<Shared>) {
             match &rule.action {
                 Action::Drop => None,
                 Action::Rewrite(_) => Some(index),
+                Action::Stall(duration) => {
+                    hold = Some(*duration);
+                    Some(index)
+                }
                 Action::Answer(status, body) => {
                     let head = format!(
                         "HTTP/1.1 {status} Relay\r\nContent-Type: application/json\r\n\
@@ -255,6 +275,9 @@ fn serve(mut client: UnixStream, upstream: &Path, shared: &Mutex<Shared>) {
     }
     if action == Some(None) {
         return;
+    }
+    if let Some(hold) = hold {
+        std::thread::sleep(hold);
     }
     let Ok(mut up) = UnixStream::connect(upstream) else {
         return;

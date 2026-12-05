@@ -161,7 +161,10 @@ pub struct OneOffSources<'a> {
 /// read-only root, every capability dropped, `no-new-privileges`, no
 /// network, private namespaces, logging off, no restart. Its only mounts
 /// are the slot at `/workspace` and the report file at
-/// `/run/stratum-wipe/report.json`, both read-write. It carries the node,
+/// `/run/stratum-wipe/report.json`. The report file is read-write for
+/// both roles. The slot is read-write for a wipe and read-only for a
+/// check, which only reads: a check can then change nothing in a slot,
+/// whatever its code does. It carries the node,
 /// role, slot and profile labels and no owner, generation, installation or
 /// lease label, so no owner stop, list or reconcile acts on it.
 ///
@@ -204,7 +207,7 @@ pub fn oneoff_spec(
             BindMount {
                 source: sources.slot.to_owned(),
                 target: WORKSPACE_TARGET.to_owned(),
-                read_only: false,
+                read_only: role == SlotRole::Check,
             },
             BindMount {
                 source: sources.report.to_owned(),

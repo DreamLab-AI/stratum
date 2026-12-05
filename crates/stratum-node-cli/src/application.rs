@@ -16,7 +16,7 @@ use crate::app::summary_line;
 use crate::error::CliError;
 use crate::exit;
 use crate::output::sanitize;
-use crate::session::{operation_id, to_body, Confirmation, Session};
+use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
 
 /// The applications route; each application is `APPLICATIONS/<id>`.
 const APPLICATIONS: &str = "/api/v1/applications";
@@ -93,7 +93,9 @@ impl Session {
     ///
     /// The manifest is read (at most 256 KiB), checked for shape locally
     /// against the widest ceilings any node allows, shown, and sent as
-    /// given. The node validates it against its own ceilings, and refuses
+    /// given, in a body addressed to the node `/readyz` names, so the
+    /// signed request is of no use against another node with the same
+    /// administrator. The node validates it against its own ceilings, and refuses
     /// it unless its runner reports the image ID present on the tenant
     /// daemon with no volumes declared.
     ///
@@ -128,6 +130,7 @@ impl Session {
             })?;
         let key = self.key()?;
         let client = self.client()?;
+        let ready = readyz(&client)?;
         let shown = valid.manifest();
         self.output().line(&format!(
             "application: {} {}",
@@ -152,6 +155,7 @@ impl Session {
         }
         self.note_admin_operation(&operation)?;
         let body = to_body(&ApproveApplicationRequest {
+            node: ready.node_did,
             operation_id: operation.clone(),
             manifest,
         })?;
@@ -206,7 +210,8 @@ impl Session {
     }
 
     /// `stratum application withdraw|approve|disable <id> [--yes]`: moves an
-    /// application to another state. Asks first. Signed.
+    /// application to another state. Asks first. Signed, in a body
+    /// addressed to the node `/readyz` names.
     ///
     /// # Errors
     ///
@@ -223,11 +228,13 @@ impl Session {
         let operation = operation_id(operation_id_arg)?;
         let key = self.key()?;
         let client = self.client()?;
+        let ready = readyz(&client)?;
         if !self.confirmed(&action.question(application), confirmation)? {
             return Err(CliError::NotConfirmed);
         }
         self.note_admin_operation(&operation)?;
         let body = to_body(&ApplicationActionRequest {
+            node: ready.node_did,
             operation_id: operation.clone(),
         })?;
         let path = format!("{APPLICATIONS}/{application}/{}", action.segment());

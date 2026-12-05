@@ -186,8 +186,10 @@ pub(crate) async fn run(shared: Arc<Shared>) {
                         rev: view.rev,
                     };
                     let keys = view.leases.values().map(|l| l.app_pk).collect();
+                    let leases = view.leases.keys().copied().collect();
                     if shared.view.apply(view, lease_secs, sent) {
                         shared.limiter.retain_keys(&keys);
+                        shared.limiter.retain_leases(&leases);
                         let complete = shared
                             .view
                             .held()

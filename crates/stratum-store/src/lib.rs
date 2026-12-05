@@ -262,6 +262,7 @@ pub use job::{
 };
 pub use lease::{
     ClaimArgs, ExpiryCause, JobResult, Lease, LeaseRef, LeaseState, LeaseViewEntry, ResultOutcome,
+    MAX_RESULT_RESOURCE_BYTES,
 };
 
 pub use audit::{

@@ -130,8 +130,8 @@ async fn e3b_9_app_key_rules_and_proxy_listener() {
     assert_eq!(r.error_code(), "app_forbidden", "code");
 
     // 7. App key on admission route (both listeners) -> 403 `app_forbidden`.
-    let auth = sign_nonce(&app_a, "GET", "/api/v1/admission/status", None, h.now());
-    let adm = get_req("/api/v1/admission/status", Some(&auth));
+    let auth = sign_nonce(&app_a, "GET", "/api/v1/admission/operation", None, h.now());
+    let adm = get_req("/api/v1/admission/operation", Some(&auth));
     let r = send(h.addr, &adm).await;
     assert_eq!(r.status, 403, "admission on member listener");
     assert_eq!(r.error_code(), "app_forbidden", "code");

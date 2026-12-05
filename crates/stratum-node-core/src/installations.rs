@@ -690,9 +690,13 @@ impl JobCounts {
     }
 }
 
-/// The body of `POST /api/v1/applications`: the manifest to approve.
+/// The body of `POST /api/v1/applications`: the node it is addressed to
+/// and the manifest to approve.
 ///
-/// The manifest is carried as JSON and validated by the node with
+/// `node` is part of the signed body, so a request captured on one node
+/// is refused (403 `forbidden`) by a node with another identity that has
+/// the same administrator. The manifest is carried as JSON and validated
+/// by the node with
 /// [`ValidManifest::from_value`](crate::ValidManifest::from_value), so a
 /// refusal names the member and rule that failed (400 `invalid` with
 /// `error.field`).
@@ -700,17 +704,30 @@ impl JobCounts {
 /// # Examples
 ///
 /// ```
-/// use stratum_node_core::ApproveApplicationRequest;
+/// use stratum_node_core::{ApproveApplicationRequest, DidNostr};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let body = ApproveApplicationRequest { operation_id: "app-1".parse()?, manifest: serde_json::json!({"name":"x"}) };
-/// assert_eq!(serde_json::to_string(&body)?, r#"{"operation_id":"app-1","manifest":{"name":"x"}}"#);
+/// let node = DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?;
+/// let body = ApproveApplicationRequest {
+///     node,
+///     operation_id: "app-1".parse()?,
+///     manifest: serde_json::json!({"name":"x"}),
+/// };
+/// assert_eq!(
+///     serde_json::to_string(&body)?,
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"app-1","manifest":{"name":"x"}}"#,
+/// );
+/// assert!(serde_json::from_str::<ApproveApplicationRequest>(
+///     r#"{"operation_id":"app-1","manifest":{}}"#
+/// ).is_err(), "node is required");
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApproveApplicationRequest {
+    /// The node the request is addressed to.
+    pub node: DidNostr,
     /// The administrator's operation ID.
     pub operation_id: OperationId,
     /// The manifest, as JSON.
@@ -729,7 +746,11 @@ pub struct ApproveApplicationResponse {
 }
 
 /// The body of `POST /api/v1/applications/{id}/withdraw`, `…/approve` and
-/// `…/disable`.
+/// `…/disable`: the node it is addressed to and the operation ID.
+///
+/// `node` is part of the signed body, so a request captured on one node
+/// is refused (403 `forbidden`) by a node with another identity that has
+/// the same administrator.
 ///
 /// # Examples
 ///
@@ -737,15 +758,23 @@ pub struct ApproveApplicationResponse {
 /// use stratum_node_core::ApplicationActionRequest;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let body: ApplicationActionRequest = serde_json::from_str(r#"{"operation_id":"d-1"}"#)?;
+/// let body: ApplicationActionRequest = serde_json::from_str(
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"d-1"}"#
+/// )?;
 /// assert_eq!(body.operation_id.as_str(), "d-1");
-/// assert!(serde_json::from_str::<ApplicationActionRequest>(r#"{"operation_id":"d-1","x":1}"#).is_err());
+/// assert_eq!(body.node.to_hex(), "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
+/// assert!(serde_json::from_str::<ApplicationActionRequest>(r#"{"operation_id":"d-1"}"#).is_err());
+/// assert!(serde_json::from_str::<ApplicationActionRequest>(
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"d-1","x":1}"#
+/// ).is_err());
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApplicationActionRequest {
+    /// The node the request is addressed to.
+    pub node: DidNostr,
     /// The administrator's operation ID.
     pub operation_id: OperationId,
 }

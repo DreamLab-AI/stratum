@@ -7,7 +7,7 @@
 //! | `free` | `reserved` | [`Store::consent_installation`] (the member), [`Store::reserve_slot`] (the reconcile) | `workspace.reserved` |
 //! | `reserved` | `assigned` | [`Store::assign_slot`] | `workspace.assigned` |
 //! | `reserved`, `assigned` | `wipe_pending` | [`Store::finish_purge`] | `workspace.wipe_pending` |
-//! | any | `quarantined` | [`Store::quarantine_slot`] | `workspace.quarantined` |
+//! | any | `quarantined` | [`Store::quarantine_slot`], [`Store::quarantine_slot_by`] (an administrator's request) | `workspace.quarantined` |
 //! | `wipe_pending`, `quarantined` | the same, wipe begun | [`Store::begin_wipe`] | `workspace.wipe.begun`, once per wipe |
 //! | `wipe_pending`, `quarantined` (wipe begun) | `free` | [`Store::finish_wipe`] | `workspace.wipe.done` |
 //! | `quarantined` (no wipe begun) | `assigned` | [`Store::reinstate_slot`] | `workspace.reinstated` |
@@ -37,10 +37,21 @@
 //! {"v":1,"cause":"marker_mismatch","marker":{"owner":"<64 hex>","generation":3}}
 //! ```
 //!
-//! `marker` is `null` when there was none. Re-admission
-//! ([`Store::issue_invitation`], [`Store::redeem`]) and
-//! [`Store::workspace_slots_naming`] read both the owner column and that
-//! marker.
+//! `marker` is the identity the slot is quarantined with: the owner and
+//! generation the runner's marker named, or, when the runner showed none
+//! it could read and the slot was its owner's (the caller decides), the
+//! owner and generation the row held. It is `null` when neither names
+//! anyone. Re-admission ([`Store::issue_invitation`], [`Store::redeem`])
+//! and [`Store::workspace_slots_naming`] read both the owner column and
+//! that identity, so a key whose slot was quarantined with its owner
+//! cleared is still named by it after its purge, which moves only
+//! `reserved` and `assigned` rows.
+//!
+//! While a quarantine names an owner's exact generation, in the row or in
+//! its reason, no other slot is reserved for that owner and generation
+//! ([`Store::consent_installation`], [`Store::reserve_slot`]): a
+//! replacement would make [`Store::reinstate_slot`] impossible, leaving a
+//! wipe of the owner's data as the only way out.
 //!
 //! No audit record holds a file name from a slot: a record names the slot,
 //! the owner and generation when known, the cause and the marker's
@@ -221,8 +232,10 @@ pub struct MarkerIdentity {
 pub struct Quarantine {
     /// The cause.
     pub cause: QuarantineCause,
-    /// The marker's owner and generation; `None` when there was no marker
-    /// or it named no one.
+    /// The owner and generation the quarantine names: what the runner's
+    /// marker named, or, for a slot that was its owner's and whose marker
+    /// the runner could not show, the pair the row held. `None` when
+    /// neither names anyone.
     pub marker: Option<MarkerIdentity>,
 }
 
@@ -391,7 +404,8 @@ pub(crate) enum Reservation {
     /// A `free` candidate was reserved now.
     Reserved(WorkspaceSlot),
     /// The owner's slot in this generation is `wipe_pending` or
-    /// `quarantined`.
+    /// `quarantined`, or a quarantined slot whose owner was cleared names
+    /// this owner and generation in its reason.
     Blocked(SlotState),
     /// No candidate is `free`.
     NoCandidate,
@@ -584,11 +598,31 @@ pub(crate) fn names_key(conn: &Connection, key: DidNostr) -> Result<bool, Databa
     Ok(named)
 }
 
+/// Whether a quarantined slot whose owner was cleared names exactly
+/// `(owner, generation)` in its reason.
+fn quarantine_names_pair(
+    conn: &Connection,
+    owner: DidNostr,
+    generation: u64,
+) -> Result<bool, DatabaseError> {
+    let named: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM workspace_slot \
+         WHERE state = 'quarantined' \
+           AND json_extract(quarantine_reason, '$.marker.owner') = ?1 \
+           AND json_extract(quarantine_reason, '$.marker.generation') = ?2)",
+        params![owner.to_hex(), to_sql_int(generation)?],
+        |row| row.get(0),
+    )?;
+    Ok(named)
+}
+
 /// Reserves a slot for `(owner, generation)` inside the caller's
 /// transaction: the pair's own `reserved` or `assigned` row is reused;
 /// otherwise the first `free` row, by slot name, whose name is in
 /// `candidates` becomes `reserved` and `workspace.reserved` (with `base`
-/// merged in) is appended.
+/// merged in) is appended. Nothing is reserved while a quarantined slot
+/// names the pair, by the owner it kept or in its reason: the slot may
+/// hold the owner's data, and a second slot would bar its reinstatement.
 pub(crate) fn reserve_for(
     tx: &Connection,
     (owner, generation): (DidNostr, u64),
@@ -602,6 +636,9 @@ pub(crate) fn reserve_for(
             SlotState::Reserved | SlotState::Assigned => Reservation::Held(held),
             state => Reservation::Blocked(state),
         });
+    }
+    if quarantine_names_pair(tx, owner, generation)? {
+        return Ok(Reservation::Blocked(SlotState::Quarantined));
     }
     let sql = format!("{SLOT_SELECT} WHERE state = 'free' ORDER BY slot");
     let free = query_slots(tx, &sql, [])?;
@@ -690,6 +727,58 @@ fn check_wipe_source(found: &WorkspaceSlot, from: WipeFrom) -> Result<(), SlotEr
         (WipeFrom::Quarantined, SlotState::Quarantined) => Ok(()),
         (_, state) => Err(SlotError::InvalidTransition { from: state }),
     }
+}
+
+/// Quarantines a slot inside the caller's transaction, appending
+/// `workspace.quarantined` with `base` merged in. See
+/// [`Store::quarantine_slot`] for the guard.
+fn quarantine_in(
+    tx: &Connection,
+    request: &QuarantineSlot<'_>,
+    actor: Actor,
+    base: &AuditDetail,
+    now: UnixTime,
+) -> Result<WorkspaceSlot, SlotError> {
+    let found = fetch_slot(tx, request.slot)?.ok_or(SlotError::UnknownSlot)?;
+    if found.state != request.from {
+        return Err(SlotError::InvalidTransition { from: found.state });
+    }
+    if found.holder() != request.owner {
+        return Err(SlotError::OwnerMismatch);
+    }
+    let keep = request.owner_record == OwnerRecord::Keep;
+    if keep && found.state != SlotState::Assigned {
+        return Err(SlotError::InvalidTransition { from: found.state });
+    }
+    let sql = if keep {
+        "UPDATE workspace_slot SET state = 'quarantined', quarantine_reason = ?3, \
+         updated_at = ?4 WHERE slot = ?1 AND state = ?2"
+    } else {
+        "UPDATE workspace_slot SET state = 'quarantined', owner = NULL, generation = NULL, \
+         quarantine_reason = ?3, updated_at = ?4 WHERE slot = ?1 AND state = ?2"
+    };
+    let changed = tx.execute(
+        sql,
+        params![
+            request.slot,
+            found.state.as_str(),
+            encode_reason(&request.quarantine)?,
+            time_to_sql(now)?
+        ],
+    )?;
+    if changed != 1 {
+        return Err(SlotError::InvalidTransition { from: found.state });
+    }
+    let mut detail = slot_detail(base, request.slot, found.holder());
+    detail.insert("from".to_owned(), found.state.as_str().to_owned());
+    insert_quarantine(&mut detail, &request.quarantine);
+    detail.insert("owner_kept".to_owned(), keep.to_string());
+    detail.insert(
+        "outcome".to_owned(),
+        SlotState::Quarantined.as_str().to_owned(),
+    );
+    audit::append(tx, now, actor, action::WORKSPACE_QUARANTINED, &detail)?;
+    Ok(reread(tx, request.slot)?)
 }
 
 impl Store {
@@ -846,8 +935,8 @@ impl Store {
     ///
     /// [`SlotError::OwnerMismatch`] when the owner is not such a member or
     /// has no such installation, [`SlotError::InvalidTransition`] (with
-    /// its state) when a row already holds the pair, and
-    /// [`SlotError::Database`].
+    /// its state) when a row already holds the pair or a quarantined
+    /// slot's reason names it, and [`SlotError::Database`].
     pub fn reserve_slot(
         &mut self,
         owner: DidNostr,
@@ -953,7 +1042,7 @@ impl Store {
     }
 
     /// Quarantines a slot: any state → `quarantined`, with the cause and
-    /// the marker's identity kept in the row's reason.
+    /// the identity it names kept in the row's reason.
     ///
     /// In one immediate transaction: the slot must be in
     /// [`QuarantineSlot::from`] and hold exactly [`QuarantineSlot::owner`]
@@ -963,9 +1052,13 @@ impl Store {
     /// they are, so a half-wiped slot is still recorded half-wiped. A slot
     /// already `quarantined` may be quarantined again, which replaces its
     /// reason (a wipe the runner refused for its marker).
-    /// `workspace.quarantined` (the cause, the marker's identity, the
-    /// owner and generation the row held, and whether they were kept) is
+    /// `workspace.quarantined` (the cause, the identity named, the owner
+    /// and generation the row held, and whether they were kept) is
     /// appended.
+    ///
+    /// For a quarantine an administrator's request led to, use
+    /// [`quarantine_slot_by`](Self::quarantine_slot_by), whose record
+    /// carries the operation.
     ///
     /// # Errors
     ///
@@ -980,46 +1073,41 @@ impl Store {
         now: UnixTime,
     ) -> Result<WorkspaceSlot, SlotError> {
         let tx = self.write()?;
-        let found = fetch_slot(&tx, request.slot)?.ok_or(SlotError::UnknownSlot)?;
-        if found.state != request.from {
-            return Err(SlotError::InvalidTransition { from: found.state });
-        }
-        if found.holder() != request.owner {
-            return Err(SlotError::OwnerMismatch);
-        }
-        let keep = request.owner_record == OwnerRecord::Keep;
-        if keep && found.state != SlotState::Assigned {
-            return Err(SlotError::InvalidTransition { from: found.state });
-        }
-        let sql = if keep {
-            "UPDATE workspace_slot SET state = 'quarantined', quarantine_reason = ?3, \
-             updated_at = ?4 WHERE slot = ?1 AND state = ?2"
-        } else {
-            "UPDATE workspace_slot SET state = 'quarantined', owner = NULL, generation = NULL, \
-             quarantine_reason = ?3, updated_at = ?4 WHERE slot = ?1 AND state = ?2"
-        };
-        let changed = tx.execute(
-            sql,
-            params![
-                request.slot,
-                found.state.as_str(),
-                encode_reason(&request.quarantine)?,
-                time_to_sql(now)?
-            ],
+        let quarantined = quarantine_in(&tx, request, actor, &AuditDetail::new(), now)?;
+        tx.commit()?;
+        Ok(quarantined)
+    }
+
+    /// Quarantines a slot as the consequence of an administrator's signed
+    /// request (a wipe the runner refused for the slot's marker or
+    /// filesystem): as [`quarantine_slot`](Self::quarantine_slot), with
+    /// the administrator as the actor and the request's operation ID and
+    /// event ID on the `workspace.quarantined` record (E3b.30).
+    ///
+    /// The signer must be the bound administrator. Nothing is stored under
+    /// the operation ID: the wipe it belongs to has not finished, and the
+    /// same request sent again runs the wipe again.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotError::NotBound`], [`SlotError::NotAdministrator`] and the
+    /// errors of [`quarantine_slot`](Self::quarantine_slot).
+    pub fn quarantine_slot_by(
+        &mut self,
+        mutation: &Mutation,
+        request: &QuarantineSlot<'_>,
+        now: UnixTime,
+    ) -> Result<WorkspaceSlot, SlotError> {
+        let tx = self.write()?;
+        let bound = bound_slot(mutation, request.slot);
+        let admin = require_administrator(&tx, &bound).map_err(admin_refusal)?;
+        let quarantined = quarantine_in(
+            &tx,
+            request,
+            Actor::Principal(admin),
+            &mutation_detail(&bound),
+            now,
         )?;
-        if changed != 1 {
-            return Err(SlotError::InvalidTransition { from: found.state });
-        }
-        let mut detail = slot_detail(&AuditDetail::new(), request.slot, found.holder());
-        detail.insert("from".to_owned(), found.state.as_str().to_owned());
-        insert_quarantine(&mut detail, &request.quarantine);
-        detail.insert("owner_kept".to_owned(), keep.to_string());
-        detail.insert(
-            "outcome".to_owned(),
-            SlotState::Quarantined.as_str().to_owned(),
-        );
-        audit::append(&tx, now, actor, action::WORKSPACE_QUARANTINED, &detail)?;
-        let quarantined = reread(&tx, request.slot)?;
         tx.commit()?;
         Ok(quarantined)
     }

@@ -17,8 +17,8 @@ use stratum_store::{AuditDetail, ConfirmedKeyState};
 
 use crate::backup::run_backup;
 use crate::common::{
-    active, admin, bind, captured, listing, pq_identity, tenant_a, write_0600, GateMode, GateSim,
-    Node, PodStandIn, Req, Start, Volume, ORIGIN, T0,
+    active, admin, bind, captured, listing, pq_identity, tenant_a, tenant_b, write_0600, GateMode,
+    GateSim, Node, PodStandIn, Req, Start, Volume, ORIGIN, T0,
 };
 use crate::e3a::{
     audit_since, gate_a, gate_poll, member_path, remove_body, resume, suspend, Basis,
@@ -1001,6 +1001,268 @@ fn s09_a_disable_meeting_a_destroyed_key_is_not_retried() {
         stored.confirmed().is_none_or(|c| c.rev < stored.key_rev()),
         "nothing confirmed: {:?}",
         stored.confirmed()
+    );
+    node.stop();
+}
+
+/// How long the relay holds a signer call in the stalled-signer test:
+/// under the controller's 10 s signer timeout, well over [`PROMPT`].
+const STALL: Duration = Duration::from_secs(6);
+
+/// The longest a request that must not wait on the signer may take.
+const PROMPT: Duration = Duration::from_secs(2);
+
+/// What must stay prompt while one member's signer call is stalled:
+/// `/readyz`, a read of another member, and a suspension or resumption of
+/// another member (which needs `Core` and the directory lock).
+///
+/// `ready_status` is what `/readyz` answers with: 200, or 503 while a key
+/// waits to be destroyed and the writer lock is held, which readiness
+/// reports as `degraded` whoever holds the lock.
+fn others_answer_promptly(node: &Node, action: &str, ready_status: u16, why: &str) {
+    let other = tenant_b().public();
+    let began = Instant::now();
+    let ready = node.admin(Req::get("/readyz"));
+    let took = began.elapsed();
+    assert_eq!(
+        ready.status,
+        ready_status,
+        "{why}: readyz: {}",
+        ready.text()
+    );
+    assert!(took < PROMPT, "{why}: /readyz waited {took:?}");
+    let began = Instant::now();
+    let shown = node.admin_get(&admin(), &member_path(&other, None));
+    let took = began.elapsed();
+    assert_eq!(shown.status, 200, "{why}: member show: {}", shown.text());
+    assert!(
+        took < PROMPT,
+        "{why}: another member's view waited {took:?}"
+    );
+    let began = Instant::now();
+    let acted = node.admin_post(
+        &admin(),
+        &member_path(&other, Some(action)),
+        &crate::e3a::action_body(node, &format!("op-other-{action}")),
+    );
+    let took = began.elapsed();
+    assert_eq!(acted.status, 200, "{why}: {action}: {}", acted.text());
+    assert!(
+        took < PROMPT,
+        "{why}: another member's {action} waited {took:?}"
+    );
+}
+
+/// Older finding (signer calls under `Core`): `suspend` and `resume` used
+/// to call the signer while holding `Core`, and `resume` the directory
+/// lock too, for up to 10 s per key. With the signer slow to answer one
+/// member's key change, `/readyz` and every other member's request waited
+/// behind it. Now each commits, publishes and releases before it asks the
+/// signer. The contract's guarantees hold: the directory lists the key
+/// again only once the signer has confirmed it enabled, and the
+/// suspension's key part waits for the signer's confirmation.
+#[test]
+fn a_stalled_signer_during_suspend_and_resume_blocks_neither_readyz_nor_another_member() {
+    let (volume, _pod, relay, node, _identity) = relayed();
+    active(&node, &tenant_a());
+    active(&node, &tenant_b());
+    let owner = tenant_a().public();
+    let key = node
+        .handle()
+        .create_and_enable_app_key("inst-stall", owner, 1, ORIGIN)
+        .expect("create and enable");
+    assert!(directory_lists(&node, &key).1, "listed while enabled");
+
+    // Suspend A with the signer's disable held back.
+    relay.stall_next("/disable", 1, STALL);
+    let disables = relay.count("/disable");
+    std::thread::scope(|scope| {
+        let suspended = scope.spawn(|| {
+            node.admin_post(
+                &admin(),
+                &member_path(&owner, Some("suspend")),
+                &crate::e3a::action_body(&node, "op-stall-suspend"),
+            )
+        });
+        eventually(
+            Duration::from_secs(5),
+            "the disable to reach the signer",
+            || relay.count("/disable") > disables,
+        );
+        // The suspension is committed and published; only the signer's
+        // confirmation is outstanding. The directory read needs `Core`.
+        let began = Instant::now();
+        let listed = directory_lists(&node, &key).1;
+        let took = began.elapsed();
+        assert!(took < PROMPT, "the directory waited {took:?}");
+        assert!(!listed, "dropped from the directory");
+        let stored = node.store().app_key(key).expect("read").expect("row");
+        assert!(!stored.is_enabled(), "the store already wants it disabled");
+        assert!(
+            stored.confirmed().is_none_or(|c| c.rev < stored.key_rev()),
+            "the signer has not confirmed the disable yet"
+        );
+        // `/readyz` may itself settle the key from here on: it starts a
+        // key reconcile, which no longer waits behind the suspension.
+        others_answer_promptly(&node, "suspend", 200, "during a stalled suspend");
+        assert!(
+            !suspended.is_finished(),
+            "all of that was answered while the signer call was still held"
+        );
+        let resp = suspended.join().expect("suspend thread");
+        assert_eq!(resp.status, 200, "suspend: {}", resp.text());
+    });
+    // Whoever settled it (this request, or the reconcile `/readyz` began),
+    // the signer holds the key disabled at or above the store's revision
+    // and the store holds that confirmation, which the keys part waits for.
+    let stored = node.store().app_key(key).expect("read").expect("row");
+    let at_signer = signer_state(&volume, &key).expect("the key");
+    assert_eq!(at_signer.0, KeyState::Disabled, "disabled at the signer");
+    assert!(at_signer.1 >= stored.key_rev(), "at the store's revision");
+    assert!(
+        stored
+            .confirmed()
+            .is_some_and(|c| c.state == ConfirmedKeyState::Disabled && c.rev >= stored.key_rev()),
+        "the disable's confirmation is recorded"
+    );
+
+    // Resume A with the signer's enable held back.
+    relay.stall_next("/enable", 1, STALL);
+    let enables = relay.count("/enable");
+    std::thread::scope(|scope| {
+        let resumed = scope.spawn(|| {
+            node.admin_post(
+                &admin(),
+                &member_path(&owner, Some("resume")),
+                &crate::e3a::action_body(&node, "op-stall-resume"),
+            )
+        });
+        eventually(
+            Duration::from_secs(5),
+            "the enable to reach the signer",
+            || relay.count("/enable") > enables,
+        );
+        // Resumed in the store and published, the key not yet confirmed:
+        // the directory does not list it.
+        let began = Instant::now();
+        let (rev_before, listed) = directory_lists(&node, &key);
+        let took = began.elapsed();
+        assert!(took < PROMPT, "the directory waited {took:?}");
+        assert!(!listed, "not listed before the signer confirms the enable");
+        assert_eq!(
+            node.store()
+                .member(owner)
+                .expect("read")
+                .expect("member")
+                .state()
+                .to_string(),
+            "active",
+            "the resumption is committed"
+        );
+        others_answer_promptly(&node, "resume", 200, "during a stalled resume");
+        assert!(
+            !resumed.is_finished(),
+            "all of that was answered while the signer call was still held"
+        );
+        let resp = resumed.join().expect("resume thread");
+        assert_eq!(resp.status, 200, "resume: {}", resp.text());
+        let (rev_after, listed) = directory_lists(&node, &key);
+        assert!(listed, "listed once the signer has confirmed it enabled");
+        assert!(
+            rev_after > rev_before,
+            "a new revision announces the confirmed key: {rev_before} then {rev_after}"
+        );
+    });
+    let at_signer = signer_state(&volume, &key).expect("the key");
+    assert_eq!(at_signer.0, KeyState::Enabled, "enabled at the signer");
+    assert!(
+        directory_lists(&node, &key).1,
+        "and still listed: a second settler's later answer did not unlist it"
+    );
+    node.stop();
+}
+
+/// The remaining signer call under `Core` on the administrator's side:
+/// `remove` used to take `Core` again for the key destroy, holding it for
+/// as long as the signer took. Now it commits, publishes and releases,
+/// and destroys the member's keys holding the writer lock alone (keys are
+/// destroyed only under it), taking `Core` only to record each answer.
+/// With the signer slow to answer the destroy, `/readyz` and another
+/// member's requests are answered at once; the removal is already
+/// committed; and the key is destroyed in the store only once the signer
+/// has answered.
+#[test]
+fn a_stalled_signer_during_remove_blocks_neither_readyz_nor_another_member() {
+    let (volume, _pod, relay, node, _identity) = relayed();
+    active(&node, &tenant_a());
+    active(&node, &tenant_b());
+    let owner = tenant_a().public();
+    let key = node
+        .handle()
+        .create_and_enable_app_key("inst-stall-remove", owner, 1, ORIGIN)
+        .expect("create and enable");
+    suspend(&node, &tenant_a());
+    eventually(
+        Duration::from_secs(10),
+        "the key disabled at the signer",
+        || signer_state(&volume, &key).is_some_and(|(state, _)| state == KeyState::Disabled),
+    );
+
+    relay.stall_next("/destroy", 1, STALL);
+    let destroys = relay.count("/destroy");
+    std::thread::scope(|scope| {
+        let removed = scope.spawn(|| {
+            node.admin_post(
+                &admin(),
+                &member_path(&owner, Some("remove")),
+                &remove_body(&node, "op-stall-remove", Basis::Waive),
+            )
+        });
+        eventually(
+            Duration::from_secs(5),
+            "the destroy to reach the signer",
+            || relay.count("/destroy") > destroys,
+        );
+        // The removal is committed; only the signer's destroy is
+        // outstanding, and the store does not call the key destroyed
+        // before the signer has answered.
+        assert_eq!(
+            node.store()
+                .member(owner)
+                .expect("read")
+                .expect("member")
+                .state()
+                .to_string(),
+            "removed",
+            "the removal is committed"
+        );
+        let stored = node.store().app_key(key).expect("read").expect("row");
+        assert!(stored.is_destroy_pending(), "the destroy is wanted");
+        assert!(!stored.is_destroyed(), "and not yet recorded as done");
+        // Readiness says `degraded` for as long as the key waits to be
+        // destroyed and the writer lock is held, as it does beside a
+        // backup; what matters is that it says so at once.
+        others_answer_promptly(&node, "suspend", 503, "during a stalled remove");
+        assert!(
+            !removed.is_finished(),
+            "all of that was answered while the signer call was still held"
+        );
+        let resp = removed.join().expect("remove thread");
+        assert_eq!(resp.status, 200, "remove: {}", resp.text());
+    });
+    eventually(
+        Duration::from_secs(10),
+        "the key destroyed in the store",
+        || {
+            node.store()
+                .app_key(key)
+                .expect("read")
+                .is_some_and(|k| k.is_destroyed())
+        },
+    );
+    assert!(
+        signer_state(&volume, &key).is_none_or(|(state, _)| state == KeyState::Destroyed),
+        "destroyed at the signer"
     );
     node.stop();
 }

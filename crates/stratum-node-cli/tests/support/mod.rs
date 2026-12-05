@@ -592,11 +592,11 @@ fn applications(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
     let Some(object) = body.as_object() else {
         return error(400, "bad_request", "body is not an object");
     };
-    if !object.contains_key("operation_id") || object.contains_key("node") {
+    if !object.contains_key("operation_id") || !object.contains_key("node") {
         return error(400, "bad_request", "unexpected body members");
     }
     if path == "/api/v1/applications" {
-        if object.len() != 2 || !object.contains_key("manifest") {
+        if object.len() != 3 || !object.contains_key("manifest") {
             return error(400, "bad_request", "unexpected body members");
         }
         if let Some((status, code)) = st.refuse_approval.take() {

@@ -21,13 +21,21 @@
 //! revision after the commit while still holding it (see
 //! [`crate::directory`]), so `suspend` can name in its stored response the
 //! revision that first lists the suspension.
+//!
+//! None of them asks the signer while it holds `Core` or the directory
+//! lock: a signer call can take 10 s, once per key the member holds, and
+//! held under `Core` it stalled `/readyz` and every other member's
+//! request. Each commits, publishes and releases, and only then settles
+//! the member's keys with the signer
+//! ([`crate::keysync::sync_owner_released`]). `remove` does so holding
+//! the writer lock, and nothing else, since it destroys keys.
 
 use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Serialize;
 use stratum_node_core::{
-    ArchiveResponse, Enforcement, MemberActionRequest, MemberState, MemberView, OperationId,
-    RemoveRequest, RemoveResponse, ResumeResponse, SuspendResponse, UnixTime,
+    ArchiveResponse, Enforcement, MemberActionRequest, MemberState, MemberView, RemoveRequest,
+    RemoveResponse, ResumeResponse, SuspendResponse, UnixTime,
 };
 use stratum_store::{action, ArchivePolicy, Member, Mutation, NewArchive, Outcome, Removal};
 
@@ -37,6 +45,7 @@ use super::error::{from_stored, json, stored_json, ApiError};
 use super::members::{member_error, member_in_path};
 use super::parse_body;
 use crate::directory::SuspensionId;
+use crate::keysync::PendingKeys;
 use crate::server::{App, Pods};
 use crate::work::wake::WakeCause;
 
@@ -78,7 +87,10 @@ fn authenticated<T: serde::de::DeserializeOwned>(
     Ok(Ok((verified, request)))
 }
 
-fn check_node(app: &App, node: &stratum_node_core::DidNostr) -> Result<(), ApiError> {
+/// Refuses (403 `forbidden`) a signed body addressed to another node: the
+/// same administrator may be bound on several nodes, and a request captured
+/// on one must not act on another.
+pub(super) fn check_node(app: &App, node: &stratum_node_core::DidNostr) -> Result<(), ApiError> {
     if *node == app.node_did {
         Ok(())
     } else {
@@ -130,24 +142,18 @@ pub(super) fn suspend(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
             generation: value.generation(),
             suspension: value.suspension(),
         });
-        if let Err(err) = app.signer.sync_owner_keys(
-            &mut core.store,
-            did,
-            value.generation(),
-            mutation.operation_id().map(OperationId::as_str),
-            now,
-            crate::signer_client::DestroyKeys::Defer,
-        ) {
-            tracing::warn!(member = %did, error = %err, "signer key disable deferred after suspension; the key sync worker retries");
-            app.signer.request_sync();
-        }
         tracing::info!(member = %did, suspension = value.suspension(), rev = published, "member suspended");
         let cause = WakeCause::Suspension {
             owner: did,
             suspension: value.suspension(),
         };
+        // Committed and published: release `Core` before the signer is
+        // asked. The suspension's `keys` part stays `disabling` until the
+        // signer's confirmation is recorded, so `enforced` still waits for
+        // the keys.
         drop(core);
         app.work().wake(&cause);
+        crate::keysync::sync_owner_released(app, did, value.generation(), PendingKeys::Defer);
     }
     Ok(from_stored(outcome.into_response()))
 }
@@ -161,7 +167,7 @@ pub(super) fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
     // The owner lock first (lock order): queued enforcement work for this
     // member holds it while it acts, so a resume cannot land between its
     // cause check and its stop.
-    let _owner = app.owners().blocking_lock(did);
+    let owner = app.owners().blocking_lock(did);
     let mut core = app.core();
     let (verified, request) = match authenticated::<MemberActionRequest>(&core.store, ctx, now)? {
         Ok(parts) => parts,
@@ -182,19 +188,13 @@ pub(super) fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         })
         .map_err(member_error)?;
     if let Outcome::Fresh { value, .. } = &outcome {
-        // Confirm re-enabled keys with the signer before publishing the
-        // directory revision so `app_keys` lists them only once confirmed.
-        if let Err(err) = app.signer.sync_owner_keys(
-            &mut core.store,
-            did,
-            value.generation(),
-            mutation.operation_id().map(OperationId::as_str),
-            now,
-            crate::signer_client::DestroyKeys::Defer,
-        ) {
-            tracing::warn!(member = %did, error = %err, "signer key enable deferred after resume; the key sync worker retries");
-            app.signer.request_sync();
-        }
+        // The revision published here lists the member as resumed and none
+        // of its application keys: a resumption raises each key's revision,
+        // and the directory lists a key only once the signer's
+        // confirmation at that revision is recorded. The signer is asked
+        // after `Core`, the directory lock and the owner's lock are
+        // released, and the revision that first lists a key is announced
+        // when its confirmation is recorded.
         let published = reservation.publish_ended(did);
         tracing::info!(member = %did, state = %value.state(), rev = published, "member resumed");
         let cause = WakeCause::Suspension {
@@ -202,7 +202,9 @@ pub(super) fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
             suspension: value.suspension(),
         };
         drop(core);
+        drop(owner);
         app.work().wake(&cause);
+        crate::keysync::sync_owner_released(app, did, value.generation(), PendingKeys::Defer);
     }
     Ok(from_stored(outcome.into_response()))
 }
@@ -247,30 +249,32 @@ pub(super) fn remove(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         let suspension = value.suspension();
         let op_id = mutation.operation_id().map(|id| id.as_str().to_owned());
         tracing::info!(member = %did, rev = published, "member removed");
+        // Committed and published: release `Core` before the signer is
+        // asked, and wake the enforcement worker first, so neither waits
+        // for the signer.
         drop(core);
-        // Keys are destroyed only under the writer lock (contract "Restore").
-        // Try it without blocking removal behind a 90 s backup drain; if busy,
-        // the key sync worker finishes the destroy once the writer lock frees.
-        if let Ok(_writer) = pods.writer.try_lock() {
-            let mut core = app.core();
-            if let Err(err) = app.signer.sync_owner_keys(
-                &mut core.store,
-                did,
-                generation,
-                op_id.as_deref(),
-                now,
-                crate::signer_client::DestroyKeys::Allow,
-            ) {
-                tracing::warn!(member = %did, error = %err, "signer key destroy deferred after removal; the key sync worker retries");
-                app.signer.request_sync();
-            }
-        } else {
-            app.signer.request_sync();
-        }
         app.work().wake(&WakeCause::Suspension {
             owner: did,
             suspension,
         });
+        // Keys are destroyed only under the writer lock (contract "Restore").
+        // Try it without blocking removal behind a 90 s backup drain; if busy,
+        // the key sync worker finishes the destroy once the writer lock frees.
+        // `Core` is taken only to record each of the signer's answers.
+        if let Ok(writer) = pods.writer.try_lock() {
+            crate::keysync::sync_owner_released(
+                app,
+                did,
+                generation,
+                PendingKeys::Destroy {
+                    _writer: &writer,
+                    operation_id: op_id.as_deref(),
+                    now,
+                },
+            );
+        } else {
+            app.signer.request_sync();
+        }
     }
     Ok(from_stored(outcome.into_response()))
 }

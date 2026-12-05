@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use stratum_node_core::ImageId;
 use stratum_work_wire::runner::{is_slot_name, SlotProblem, WIPE_TIMEOUT};
 
-use crate::wipe::CheckReport;
+use crate::wipe::{CheckReport, WipeReport};
 
 pub mod marker;
 pub mod ops;
@@ -243,6 +243,13 @@ pub struct SlotFacts {
     /// digits. `None` when the platform does not give it.
     #[serde(default)]
     pub fsid: Option<String>,
+    /// The mount ID of the slot's directory as the runner sees it, which
+    /// changes whenever the slot is mounted again. `None` when the kernel
+    /// gives none. It is not compared with a marker: it only tells the
+    /// runner that its view of the slot is no longer the one the tenant
+    /// daemon's view was last compared with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_id: Option<u64>,
 }
 
 /// What a slot's marker recorded about its filesystem when the slot was
@@ -302,6 +309,38 @@ pub fn daemon_view_agrees(facts: &SlotFacts, report: &CheckReport) -> bool {
         }
 }
 
+/// Returns `true` when a wipe container's report names the filesystem the
+/// runner itself sees at the slot: ext4, and the identity in `facts`.
+///
+/// Stricter than [`daemon_view_agrees`], because a slot's marker is
+/// deleted on the strength of it: where the runner sees an identity, a
+/// report that names none, or another, does not agree. Only where the
+/// platform gives the runner no identity is the type alone compared.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_runner::slots::{wipe_view_agrees, SlotFacts, EXT4_MAGIC};
+/// use stratum_runner::wipe::{Filesystem, WipeReport};
+///
+/// let facts: SlotFacts = serde_json::from_str(
+///     r#"{"mount_point":true,"ext4":true,"root_uid":65532,"total_bytes":1,"avail_bytes":1,"fsid":"0123456789abcdef"}"#,
+/// )?;
+/// let on = |fsid: &str| WipeReport::emptied(0).on(Filesystem { f_type: EXT4_MAGIC, fsid: Some(fsid.to_owned()) });
+/// assert!(wipe_view_agrees(&facts, &on("0123456789abcdef")));
+/// assert!(!wipe_view_agrees(&facts, &on("fedcba9876543210")));
+/// assert!(!wipe_view_agrees(&facts, &WipeReport::emptied(0)));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+pub fn wipe_view_agrees(facts: &SlotFacts, report: &WipeReport) -> bool {
+    report.f_type == Some(EXT4_MAGIC)
+        && match (&facts.fsid, &report.fsid) {
+            (Some(ours), Some(theirs)) => ours == theirs,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+}
+
 /// Why a slot's facts could not be read. The runner reports any of them as
 /// [`SlotProblem::Unreadable`].
 #[derive(Debug, thiserror::Error)]
@@ -353,6 +392,10 @@ pub trait SlotProbe: Send + Sync + 'static {
     /// Whether a check container's report (the slot as the tenant daemon
     /// resolved it) agrees with `facts`.
     fn daemon_view_agrees(&self, facts: &SlotFacts, report: &CheckReport) -> bool;
+
+    /// Whether a wipe container's report names the filesystem in `facts`:
+    /// what was emptied is the slot the runner sees.
+    fn wipe_view_agrees(&self, facts: &SlotFacts, report: &WipeReport) -> bool;
 }
 
 /// The probe of the real filesystem. It holds a descriptor of the
@@ -455,6 +498,7 @@ impl FsSlotProbe {
             total_bytes: fs.f_blocks.saturating_mul(fs.f_frsize),
             avail_bytes: fs.f_bavail.saturating_mul(fs.f_frsize),
             fsid: Some(fsid_hex(fs.f_fsid)),
+            mount_id: here.mount,
         })
     }
 }
@@ -470,11 +514,15 @@ impl SlotProbe for FsSlotProbe {
     fn daemon_view_agrees(&self, facts: &SlotFacts, report: &CheckReport) -> bool {
         daemon_view_agrees(facts, report)
     }
+
+    fn wipe_view_agrees(&self, facts: &SlotFacts, report: &WipeReport) -> bool {
+        wipe_view_agrees(facts, report)
+    }
 }
 
 /// A probe that reads each slot's facts from `<facts dir>/<slot>.json`
-/// and always agrees with the daemon's view, because the fake engine runs
-/// check containers on plain directories. A test edits the file to
+/// and always agrees with the daemon's view and with a wipe's, because the
+/// fake engine runs check and wipe containers on plain directories. A test edits the file to
 /// unmount, resize or replace a slot.
 ///
 /// Compiled only for this crate's tests and with the `fake` feature; never
@@ -511,6 +559,10 @@ impl SlotProbe for FakeSlotProbe {
     }
 
     fn daemon_view_agrees(&self, _facts: &SlotFacts, _report: &CheckReport) -> bool {
+        true
+    }
+
+    fn wipe_view_agrees(&self, _facts: &SlotFacts, _report: &WipeReport) -> bool {
         true
     }
 }
@@ -578,6 +630,29 @@ pub(crate) enum Activity {
     Reserve,
     /// A wipe has passed its checks and is deleting.
     Wipe,
+    /// A create is comparing the tenant daemon's view of the slot with
+    /// the runner's, before its job mounts the slot.
+    Check,
+}
+
+/// The runner's view of a slot when the tenant daemon's view was last
+/// shown to agree with it. While the runner's view is still this one, a
+/// job is given the slot without another check container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgreedView {
+    fsid: Option<String>,
+    total_bytes: u64,
+    mount_id: Option<u64>,
+}
+
+impl AgreedView {
+    fn of(facts: &SlotFacts) -> Self {
+        Self {
+            fsid: facts.fsid.clone(),
+            total_bytes: facts.total_bytes,
+            mount_id: facts.mount_id,
+        }
+    }
 }
 
 /// A slot's busy flag, cleared when dropped.
@@ -608,6 +683,10 @@ pub struct SlotStore {
     timings: SlotTimings,
     /// The busy slots. Never held across an `.await`.
     busy: Mutex<HashMap<String, Activity>>,
+    /// Per slot, the runner's view the tenant daemon's was last shown to
+    /// agree with. Kept in memory only, so the first job to mount a slot
+    /// after the runner starts has the views compared again.
+    agreed: Mutex<HashMap<String, AgreedView>>,
 }
 
 impl fmt::Debug for SlotStore {
@@ -675,6 +754,7 @@ impl SlotStore {
             wipe_image,
             timings: SlotTimings::default(),
             busy: Mutex::default(),
+            agreed: Mutex::default(),
         })
     }
 
@@ -723,6 +803,26 @@ impl SlotStore {
         })
     }
 
+    /// Whether the tenant daemon's view of `slot` has been shown to agree
+    /// with the runner's view `facts`, since the runner started and since
+    /// the runner's view last changed (another filesystem, another size,
+    /// or the slot mounted again).
+    pub(crate) fn view_agreed(&self, slot: &str, facts: &SlotFacts) -> bool {
+        self.agreed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(slot)
+            .is_some_and(|agreed| *agreed == AgreedView::of(facts))
+    }
+
+    /// Records that a check container's report agreed with `facts`.
+    pub(crate) fn record_view_agreed(&self, slot: &str, facts: &SlotFacts) {
+        self.agreed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(slot.to_owned(), AgreedView::of(facts));
+    }
+
     /// What `slot` is busy with, if anything.
     pub(crate) fn activity(&self, slot: &str) -> Option<Activity> {
         self.busy
@@ -764,6 +864,7 @@ mod tests {
             total_bytes: TOTAL,
             avail_bytes: AVAIL,
             fsid: Some("0123456789abcdef".to_owned()),
+            mount_id: Some(41),
         }
     }
 
@@ -784,6 +885,8 @@ mod tests {
             total_bytes: TOTAL,
             avail_bytes: AVAIL,
             fsid: Some("0123456789abcdef".to_owned()),
+            root_attributes: Some(0),
+            root_flags: Some(0),
         }
     }
 
@@ -917,6 +1020,7 @@ mod tests {
             total_bytes: TOTAL + 4096,
             avail_bytes: AVAIL,
             fsid: Some("ffffffffffffffff".to_owned()),
+            mount_id: None,
         };
         let marker = recorded();
         assert_eq!(
@@ -1008,9 +1112,21 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                r#"{{"mount_point":true,"ext4":true,"root_uid":65532,"total_bytes":{TOTAL},"avail_bytes":{AVAIL},"fsid":"0123456789abcdef"}}"#
+                r#"{{"mount_point":true,"ext4":true,"root_uid":65532,"total_bytes":{TOTAL},"avail_bytes":{AVAIL},"fsid":"0123456789abcdef","mount_id":41}}"#
             ),
             "the facts file's shape"
+        );
+        // A facts file written before the mount ID existed reads as it
+        // did, and facts without one are written as they were.
+        let earlier = format!(
+            r#"{{"mount_point":true,"ext4":true,"root_uid":65532,"total_bytes":{TOTAL},"avail_bytes":{AVAIL},"fsid":"0123456789abcdef"}}"#
+        );
+        let read: SlotFacts = serde_json::from_str(&earlier).expect("the earlier shape");
+        assert_eq!(read.mount_id, None, "no mount ID");
+        assert_eq!(
+            serde_json::to_string(&read).expect("serialise"),
+            earlier,
+            "the earlier shape, unchanged"
         );
         assert_eq!(
             serde_json::from_str::<SlotFacts>(&text).expect("parse"),

@@ -21,9 +21,11 @@ use stratum_signer::wire::KeyState;
 use stratum_store::{ConfirmedKeyState, KeyDisableReason};
 
 use crate::common::{
-    active, admin, op, operation_body, stranger, tenant_a, tenant_b, Node, Resp, Start,
+    active, admin, bind, op, operation_body, stranger, tenant_a, tenant_b, Node, PodStandIn, Req,
+    Resp, Start, Volume,
 };
-use crate::support::{pods_with_work, WorkNode};
+use crate::enforce::relay::Relay;
+use crate::support::{pods_with_work, runner_socket, WorkNode};
 
 // ------------------------------------------------------------- helpers
 
@@ -49,7 +51,9 @@ fn manifest(image: &ImageId, workspace: &str) -> Value {
 }
 
 fn approve_with(node: &Node, operation: &str, manifest: &Value) -> Resp {
-    let body = json!({"operation_id": operation, "manifest": manifest}).to_string();
+    let body =
+        json!({"node": node.did.to_string(), "operation_id": operation, "manifest": manifest})
+            .to_string();
     node.admin_post(&admin(), "/api/v1/applications", body.as_bytes())
 }
 
@@ -67,7 +71,7 @@ fn approved(work: &WorkNode, byte: u8, workspace: &str) -> String {
 }
 
 fn application_action(node: &Node, id: &str, action: &str) -> Resp {
-    let body = json!({"operation_id": op(action)}).to_string();
+    let body = json!({"node": node.did.to_string(), "operation_id": op(action)}).to_string();
     node.admin_post(
         &admin(),
         &format!("/api/v1/applications/{id}/{action}"),
@@ -1049,4 +1053,193 @@ fn e3b_6_run_creates_one_job_per_period() {
     let jobs = tenant_get(node, &tenant_a(), &installation_path(&id, "jobs")).json();
     assert_eq!(jobs["jobs"].as_array().map(Vec::len), Some(1), "{jobs}");
     assert_eq!(jobs["jobs"][0]["period"], 7);
+}
+
+// ------------------------------------------------- a signer slow to answer
+
+/// How long the relay holds a signer call: under the controller's 10 s
+/// signer timeout, well over [`PROMPT`].
+const STALL: Duration = Duration::from_secs(6);
+
+/// The longest a request that must not wait on the signer may take.
+const PROMPT: Duration = Duration::from_secs(2);
+
+/// A work node whose signer calls go through a relay. The node is dropped
+/// before the relay.
+fn relayed_work() -> (WorkNode, Relay) {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let relay = Relay::start(
+        volume.dir.path().join("relay.sock"),
+        volume.signer_admin.clone(),
+    );
+    let pods = pods_with_work(&volume, pod.upstream());
+    let node = Start::new(&volume, &pod)
+        .via(&relay.path)
+        .tune(move |options| options.with_pods(pods))
+        .run();
+    bind(&node, &volume, &[]);
+    let socket = runner_socket(&volume);
+    std::fs::create_dir_all(socket.parent().expect("runner directory"))
+        .expect("create the runner directory");
+    let runner = stratum_work_wire::testing::ScriptedRunner::start(&socket, node.did)
+        .expect("start the scripted runner");
+    (
+        WorkNode {
+            node,
+            runner,
+            pod,
+            volume,
+        },
+        relay,
+    )
+}
+
+/// Whether the store would list `installation`'s key in the directory.
+fn listed(node: &Node, installation: &str) -> bool {
+    let pk = app_key(node, installation).pk();
+    node.store()
+        .directory_app_keys()
+        .expect("read")
+        .iter()
+        .any(|k| k.pk == pk)
+}
+
+/// What must stay prompt while tenant A's signer call is stalled:
+/// `/readyz`, and tenant B installing and consenting, which needs `Core`,
+/// the directory and the signer.
+fn others_answer_promptly(node: &Node, application: &str, why: &str) {
+    let began = Instant::now();
+    let ready = node.admin(Req::get("/readyz"));
+    let took = began.elapsed();
+    // 503 `degraded` here: no proxy runs beside this node. Only how long
+    // the answer takes is in question.
+    assert!(
+        ready.status == 200 || ready.status == 503,
+        "{why}: readyz: {}",
+        ready.text()
+    );
+    assert!(took < PROMPT, "{why}: /readyz waited {took:?}");
+    let began = Instant::now();
+    let theirs = installed(node, &tenant_b(), application);
+    let took = began.elapsed();
+    assert!(
+        took < PROMPT,
+        "{why}: another member's install and consent waited {took:?}"
+    );
+    assert!(listed(node, &theirs), "{why}: and their key is listed");
+}
+
+/// The consent key step used to ask the signer while holding `Core` and
+/// the owner's lock. Now the consent commits and releases both, and only
+/// then asks the signer to enable the key. With the signer slow to answer,
+/// `/readyz` and another member's install and consent are answered at
+/// once. The guarantees hold: the consent is committed first, the key is
+/// not listed before the signer has confirmed it enabled, and the answer
+/// is sent only then.
+#[test]
+fn a_stalled_signer_during_consent_blocks_neither_readyz_nor_another_member() {
+    let (work, relay) = relayed_work();
+    let node = &work.node;
+    active(node, &tenant_a());
+    active(node, &tenant_b());
+    let application = approved(&work, 0xab, "none");
+    let created = install(node, &tenant_a(), &application);
+    let id = created["installation"].as_str().expect("id").to_owned();
+    let sha = created["grant"]["sha256"].as_str().expect("sha").to_owned();
+
+    relay.stall_next("/enable", 1, STALL);
+    let enables = relay.count("/enable");
+    std::thread::scope(|scope| {
+        let consented = scope.spawn(|| consent_with(node, &tenant_a(), &id, &sha));
+        wait_for("the enable to reach the signer", || {
+            relay.count("/enable") > enables
+        });
+        // Committed, and only the signer's confirmation outstanding.
+        let stored = node
+            .store()
+            .installation(&id)
+            .expect("read")
+            .expect("installation");
+        assert_eq!(
+            stored.state(),
+            stratum_store::InstallationState::Active,
+            "the consent is committed"
+        );
+        assert!(
+            !listed(node, &id),
+            "not listed before the signer confirms the enable"
+        );
+        others_answer_promptly(node, &application, "during a stalled consent");
+        assert!(
+            !consented.is_finished(),
+            "all of that was answered while the signer call was still held"
+        );
+        let r = consented.join().expect("consent thread");
+        assert_eq!(r.status, 200, "consent: {}", r.text());
+    });
+    assert_eq!(
+        signer_state(&work, &id),
+        Some(KeyState::Enabled),
+        "enabled at the signer when the consent answers"
+    );
+    assert!(listed(node, &id), "and listed");
+}
+
+/// An installation's `resume` after a restore used to ask the signer
+/// while holding `Core`, the owner's lock and the directory lock. Now it
+/// commits, publishes and releases, and only then asks the signer. With
+/// the signer slow to answer, `/readyz` and another member's install and
+/// consent are answered at once; the key is listed only once the signer
+/// has confirmed it enabled.
+#[test]
+fn a_stalled_signer_during_an_installations_resume_blocks_neither_readyz_nor_another_member() {
+    let (work, relay) = relayed_work();
+    let node = &work.node;
+    active(node, &tenant_a());
+    active(node, &tenant_b());
+    let application = approved(&work, 0xab, "none");
+    let id = installed(node, &tenant_a(), &application);
+    // Stand in for the restore's step that marks every key `restore`.
+    node.store()
+        .mark_all_app_keys_restored_with_operation(
+            stratum_node_core::UnixTime::from_secs(node.now()),
+            "restore-test",
+        )
+        .expect("mark restored");
+    assert!(!listed(node, &id), "a restored key is not listed");
+
+    relay.stall_next("/enable", 1, STALL);
+    let enables = relay.count("/enable");
+    std::thread::scope(|scope| {
+        let resumed = scope.spawn(|| action(node, &tenant_a(), &id, "resume"));
+        wait_for("the enable to reach the signer", || {
+            relay.count("/enable") > enables
+        });
+        let stored = app_key(node, &id);
+        assert!(
+            stored.is_enabled() && stored.reasons().is_empty(),
+            "the resumption is committed"
+        );
+        assert!(
+            !listed(node, &id),
+            "not listed before the signer confirms the enable"
+        );
+        others_answer_promptly(node, &application, "during a stalled resume");
+        assert!(
+            !resumed.is_finished(),
+            "all of that was answered while the signer call was still held"
+        );
+        let r = resumed.join().expect("resume thread");
+        assert_eq!(
+            (r.status, r.json()),
+            (200, json!({"keys": "enabled"})),
+            "{}",
+            r.text()
+        );
+    });
+    wait_for("the resumed key confirmed enabled at the signer", || {
+        signer_state(&work, &id) == Some(KeyState::Enabled)
+    });
+    wait_for("the resumed key listed", || listed(node, &id));
 }

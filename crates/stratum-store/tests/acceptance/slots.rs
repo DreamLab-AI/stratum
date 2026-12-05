@@ -1447,13 +1447,21 @@ fn e3b_28_reinstate_needs_the_matching_marker_and_a_membership_in_that_generatio
         )
         .expect("quarantine");
     }
-    // B was given another slot meanwhile; C was removed.
+    // The store gives B no other slot while slot1's quarantine names B's
+    // generation. A restored store can still hold one (reserved before the
+    // quarantine was recorded), so the row is written directly. C was
+    // removed.
+    let before = node.snapshot();
     let now = node.tick();
-    node.world
-        .store
-        .reserve_slot(b, 1, &["slot3"], now)
-        .expect("reserve")
-        .expect("slot3");
+    assert_eq!(
+        node.world.store.reserve_slot(b, 1, &["slot3"], now),
+        Err(SlotError::InvalidTransition {
+            from: SlotState::Quarantined
+        }),
+        "no replacement beside a quarantine that names the pair"
+    );
+    node.unchanged(&before, "a reservation beside a naming quarantine");
+    force(&node, "slot3", "reserved", Some((b, 1)), None);
     node.remove(c, "c");
     // A slot whose quarantine names no member of this store.
     node.see(&SlotSeen {
@@ -1656,6 +1664,7 @@ fn e3b_28_a_pending_job_without_a_slot_is_failed_workspace_unavailable() {
             },
             [7; 32],
             now,
+            &[],
             |_| b"{}".to_vec(),
         ),
         Err(JobError::InvalidResult),
@@ -2532,6 +2541,318 @@ fn e3b_29_readmission_is_workspace_present_at_issue_and_redemption() {
     // member holds its membership, and its slot is its own.
     node.issue(member, Present)
         .expect("an invitation for a key that holds a membership");
+}
+
+/// E3b.28, review finding F2: while a quarantined slot names an owner's
+/// exact generation, by the pair it kept or in its reason, no other slot
+/// is reserved for that pair, at consent or by the reconcile. A second
+/// slot would make reinstating the first impossible, and no route leaves
+/// that state without wiping the owner's data. The reinstate stays
+/// possible, and a wipe lifts the block.
+#[test]
+fn e3b_28_f2_no_slot_is_reserved_while_a_quarantine_names_the_owners_generation() {
+    let mut node = Node::new(&["slot0", "slot1", "slot2"]);
+    let a = node.assigned(20, 2, "slot0");
+    let other = node.member(21);
+    // Restore case: the slot is quarantined with its owner cleared, and
+    // its reason names A in the generation A holds.
+    node.quarantine(
+        "slot0",
+        Quarantine {
+            cause: QuarantineCause::MarkerOnFreeSlot,
+            marker: Some(marker(a, 1)),
+        },
+        OwnerRecord::Clear,
+    )
+    .expect("quarantine");
+    assert_eq!(
+        node.world.store.workspace_slot_of(a, 1).expect("read"),
+        None,
+        "no row holds the pair"
+    );
+
+    // The reconcile's reservation and a consent are both refused, and
+    // neither writes anything.
+    let before = node.snapshot();
+    let now = node.tick();
+    assert_eq!(
+        node.world
+            .store
+            .reserve_slot(a, 1, &["slot1", "slot2"], now),
+        Err(SlotError::InvalidTransition {
+            from: SlotState::Quarantined
+        }),
+        "the reconcile reserves nothing"
+    );
+    let second = node.install(a, 5, WorkspaceMode::Write);
+    let before_consent = node.snapshot();
+    assert!(
+        matches!(
+            node.consent(a, &second, &["slot1", "slot2"]),
+            Err(InstallationError::WorkspaceUnavailable)
+        ),
+        "a consent reserves nothing"
+    );
+    node.unchanged(&before_consent, "a consent beside a naming quarantine");
+    assert_ne!(
+        before, before_consent,
+        "only the new installation was added"
+    );
+    for slot in ["slot1", "slot2"] {
+        assert_eq!(
+            node.slot(slot).state(),
+            SlotState::Free,
+            "{slot} stays free"
+        );
+    }
+
+    // The quarantine names A in generation 1 only: another owner, and a
+    // reason naming another generation of A, block nobody else.
+    let (_, held) = {
+        let installation = node.install(other, 6, WorkspaceMode::Write);
+        let consented = fresh(
+            node.consent(other, &installation, &["slot1"])
+                .expect("consent"),
+        );
+        (installation, consented.slot.expect("a slot"))
+    };
+    assert_eq!(held.slot(), "slot1", "another owner is reserved a slot");
+
+    // The reinstate the block exists for: the marker is A's, A holds no
+    // other slot, so the slot goes back to A.
+    let mutation = node.admin("reinstate-f2");
+    let back = fresh(
+        node.world
+            .store
+            .reinstate_slot(&mutation, "slot0", marker(a, 1), TOTAL, ok)
+            .expect("reinstate"),
+    );
+    assert_eq!(
+        (back.state(), back.owner(), back.generation()),
+        (SlotState::Assigned, Some(a), Some(1)),
+        "reinstated to the owner the quarantine named"
+    );
+
+    // Quarantined again and wiped: the block is lifted and A is reserved
+    // a fresh slot.
+    node.quarantine(
+        "slot0",
+        Quarantine {
+            cause: QuarantineCause::MarkerUnreadable,
+            marker: Some(marker(a, 1)),
+        },
+        OwnerRecord::Clear,
+    )
+    .expect("quarantine");
+    let now = node.tick();
+    assert!(
+        node.world
+            .store
+            .reserve_slot(a, 1, &["slot2"], now)
+            .is_err(),
+        "blocked again"
+    );
+    node.wipe("slot0", WipeFrom::Quarantined, "wipe-f2");
+    let now = node.tick();
+    let fresh_slot = node
+        .world
+        .store
+        .reserve_slot(a, 1, &["slot2"], now)
+        .expect("reserve")
+        .expect("a free candidate");
+    assert_eq!(
+        fresh_slot.slot(),
+        "slot2",
+        "reserved once the slot is wiped"
+    );
+}
+
+/// E3b.29, review finding F3: a slot quarantined with its owner cleared
+/// because its marker could not be read keeps the former owner in its
+/// reason. Purge moves only `reserved` and `assigned` rows, so the slot
+/// stays quarantined, still names the key, and the key is not admitted
+/// again, at issue or at redemption, until the slot is wiped.
+#[test]
+fn e3b_29_f3_a_key_named_only_by_a_cleared_quarantine_is_not_readmitted_after_its_purge() {
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    // What the controller records for an assigned slot whose marker the
+    // runner cannot read: the owner cleared, the pair the row held kept.
+    let quarantined = node
+        .quarantine(
+            "slot0",
+            Quarantine {
+                cause: QuarantineCause::MarkerUnreadable,
+                marker: Some(marker(a, 1)),
+            },
+            OwnerRecord::Clear,
+        )
+        .expect("quarantine");
+    assert_eq!(quarantined.owner(), None, "the owner column is cleared");
+
+    node.remove(a, "a");
+    node.purge(a);
+    let after = node.slot("slot0");
+    assert_eq!(
+        (after.state(), after.owner(), after.quarantine()),
+        (
+            SlotState::Quarantined,
+            None,
+            Some(Quarantine {
+                cause: QuarantineCause::MarkerUnreadable,
+                marker: Some(marker(a, 1)),
+            })
+        ),
+        "the purge leaves the quarantine and its identity as they were"
+    );
+    assert!(
+        records(&node.world.store, action::WORKSPACE_WIPE_PENDING).is_empty(),
+        "nothing was moved to wipe_pending"
+    );
+    assert_eq!(
+        node.world.store.workspace_slots_naming(a).expect("read"),
+        vec![after],
+        "the purged key is still named by its old slot"
+    );
+
+    let before = node.snapshot();
+    assert_eq!(
+        node.issue(a, WorkspaceEvidence::Absent),
+        Err(InvitationError::WorkspacePresent),
+        "no invitation while the old slot is quarantined"
+    );
+    node.unchanged(&before, "a refused invitation");
+
+    // An invitation issued before the quarantine existed is refused at
+    // redemption too.
+    let reason = raw(node.world.store.path())
+        .query_row(
+            "SELECT quarantine_reason FROM workspace_slot WHERE slot = 'slot0'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("the stored reason");
+    force(&node, "slot0", "free", None, None);
+    let invited = node
+        .issue(a, WorkspaceEvidence::Absent)
+        .expect("issued while nothing named the key");
+    force(&node, "slot0", "quarantined", None, Some(&reason));
+    let before = node.snapshot();
+    assert_eq!(
+        node.redeem(a, invited, WorkspaceEvidence::Absent),
+        Err(RedeemError::WorkspacePresent),
+        "no admission while the old slot is quarantined"
+    );
+    node.unchanged(&before, "a refused redemption");
+    assert_eq!(node.state(a), MemberState::Removed, "not admitted");
+
+    node.wipe("slot0", WipeFrom::Quarantined, "wipe-f3");
+    assert!(
+        matches!(
+            node.redeem(a, invited, WorkspaceEvidence::Absent),
+            Ok(Redemption::Admitted { .. })
+        ),
+        "admitted once the slot is wiped"
+    );
+}
+
+/// E3b.30, review finding F5: a quarantine an administrator's request led
+/// to (a wipe the runner refused for the slot's marker) is recorded with
+/// the administrator as actor and the request's operation ID and event ID.
+/// Anyone else is refused and nothing is written. Purge is the operator's
+/// offline command and has no operation ID, so its `workspace.wipe_pending`
+/// record names the operator and none.
+#[test]
+fn e3b_30_f5_an_administrators_quarantine_is_recorded_with_its_operation() {
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    node.purge(a);
+    let pending = records(&node.world.store, action::WORKSPACE_WIPE_PENDING);
+    assert_eq!(pending.len(), 1, "one slot moved");
+    assert_eq!(pending[0].actor(), Actor::Operator, "the purge's actor");
+    assert_eq!(
+        pending[0].detail().get("operation_id"),
+        None,
+        "a purge has no operation ID to record"
+    );
+
+    let begin = node.admin("wipe-f5");
+    node.world
+        .store
+        .begin_wipe(&begin, "slot0", WipeFrom::WipePending { owner: a })
+        .expect("begin wipe");
+    let row = node.slot("slot0");
+    let request = QuarantineSlot {
+        slot: "slot0",
+        from: row.state(),
+        owner: row.owner().zip(row.generation()),
+        quarantine: Quarantine {
+            cause: QuarantineCause::MarkerUnreadable,
+            marker: Some(marker(a, 1)),
+        },
+        owner_record: OwnerRecord::Clear,
+    };
+
+    // Not the administrator: refused, nothing written.
+    let before = node.snapshot();
+    let now = node.tick();
+    let stranger = node.world.mutation(did(60), "wipe-f5", "wipe-f5", now);
+    assert_eq!(
+        node.world
+            .store
+            .quarantine_slot_by(&stranger, &request, now),
+        Err(SlotError::NotAdministrator),
+        "only the administrator's request quarantines this way"
+    );
+    node.unchanged(&before, "a refused quarantine");
+
+    let refused = node.admin("wipe-f5");
+    let now = node.tick();
+    let quarantined = node
+        .world
+        .store
+        .quarantine_slot_by(&refused, &request, now)
+        .expect("quarantine");
+    assert_eq!(
+        (
+            quarantined.state(),
+            quarantined.owner(),
+            quarantined.wipe_begun_at().is_some()
+        ),
+        (SlotState::Quarantined, None, true),
+        "quarantined with its owner cleared and the wipe still begun"
+    );
+    let record = records(&node.world.store, action::WORKSPACE_QUARANTINED)
+        .pop()
+        .expect("the record");
+    assert_eq!(record.actor(), Actor::Principal(admin()), "actor");
+    let detail = record.detail();
+    assert_eq!(detail["operation_id"], "wipe-f5", "the operation");
+    assert_eq!(
+        detail["event_id"],
+        refused.event_id().to_string(),
+        "the signed request"
+    );
+    assert_eq!(detail["target"], "slot0", "target");
+    assert_eq!(detail["generation"], "1", "generation");
+    assert_eq!(detail["owner"], a.to_string(), "the owner it held");
+    assert_eq!(detail["cause"], "marker_unreadable", "cause");
+    assert_eq!(detail["owner_kept"], "false", "cleared");
+
+    // Nothing was stored under the operation ID: the same request still
+    // runs the wipe.
+    let again = node.admin("wipe-f5");
+    assert!(
+        matches!(
+            node.world
+                .store
+                .begin_wipe(&again, "slot0", WipeFrom::Quarantined),
+            Ok(WipeStart::Started(_))
+        ),
+        "the operation is not finished"
+    );
+    node.world.store.verify_audit().expect("the chain verifies");
 }
 
 /// What one `workspace.*` record must name: its action, actor and slot,

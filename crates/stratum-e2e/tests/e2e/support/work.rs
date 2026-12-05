@@ -848,6 +848,32 @@ impl Workspace {
     }
 }
 
+/// Gives the owner back read, write and search on every directory beneath
+/// `dir` (and on `dir`), never following a link, so a temporary directory
+/// holding what `workspace-plant` made (modes `000`) can be removed.
+fn restore_directory_modes(dir: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode() | 0o700;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode));
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        restore_directory_modes(&entry.path());
+    }
+}
+
+impl Drop for Workspace {
+    /// A test that dies between planting and wiping must still leave a
+    /// removable directory (plan §10): restore the owner's access inside
+    /// this workspace's own temporary directory, and nowhere else.
+    fn drop(&mut self) {
+        restore_directory_modes(self.dir.path());
+    }
+}
+
 /// A manifest for the report application on `image`, granting `Read` on
 /// `reports-input/` and `Read`, `Write` on `reports/`.
 pub(crate) fn report_manifest(image: &str) -> Value {
@@ -992,10 +1018,6 @@ impl WorkStack {
     /// ([`WorkStack::take_workspace`]), on a fresh fake engine holding
     /// `images` and the wipe image. The store is the restored one; the
     /// markers are not restored with it.
-    #[expect(
-        dead_code,
-        reason = "for the Step 3b-3 restore scenarios (step3b3_restore.rs), written in wave 2; delete this attribute with the first caller"
-    )]
     pub(crate) fn on_restored_with_workspace(
         node_dirs: super::stack::Dirs,
         admin_key: PathBuf,
@@ -2626,11 +2648,15 @@ mod tests {
         let (exit, report) = run_slot_container(&fake, &workspace, &node, SlotRole::Wipe, "slot0");
         assert_eq!(exit, 0, "wipe exits 0:\n{}", fake.job_output());
         let report = report_of(&report);
+        // Only the fields that matter: the report also carries the
+        // filesystem's `f_type` and `fsid`.
+        assert_eq!(report["mode"], "wipe", "{report}");
         assert_eq!(
-            report,
-            json!({ "mode": "wipe", "version": 1, "outcome": "emptied", "entries_removed": 3, "blocked": [] }),
-            "emptied by the rerun"
+            report["outcome"], "emptied",
+            "emptied by the rerun: {report}"
         );
+        assert_eq!(report["entries_removed"], 3, "{report}");
+        assert_eq!(report["blocked"], json!([]), "{report}");
         assert_eq!(left(&slot), 0, "the slot is empty");
         assert_eq!(
             std::fs::read(&outside).expect("the link's target"),

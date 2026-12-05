@@ -11,6 +11,7 @@
 //! | `support` | the Step 3b-2 harness (`tests/step3b2/support/mod.rs`), included as is: `WorkNode` and the doubles |
 //! | `slots` | the slot reconcile, consent, the scheduler and launch (E3b.28) |
 //! | `api` | the administrator's slot routes, invitations and redemption (E3b.29) |
+//! | `review` | the correctness review's findings F1 to F7, one test each |
 
 #[path = "../step2/common.rs"]
 #[expect(
@@ -27,4 +28,5 @@ mod common;
 mod support;
 
 mod api;
+mod review;
 mod slots;

@@ -108,13 +108,24 @@ The second part of the [Step 3b contract](docs/expectations/step-3b.md), release
 
 ### Workspace slots (Step 3b-3, on `main`, not yet released)
 
-The last part of Step 3b is built on `main` and passes against the real binaries with a stand-in container engine. It has **not** yet run on a host with real slots, its two independent reviews ([security](docs/expectations/step-3b3-code-review-security.md), [correctness](docs/expectations/step-3b3-code-review-correctness.md)) are being answered, and it is not in `0.1.0-alpha.4`.
+The last part of Step 3b is built on `main` and passes against the real binaries with a stand-in container engine. Two independent reviews ([security](docs/expectations/step-3b3-code-review-security.md), [correctness](docs/expectations/step-3b3-code-review-correctness.md)) found no way for one member's data to reach another, and every finding they did raise is fixed on `main`. It has **not** yet run on a host with real slots, and it is not in `0.1.0-alpha.4`.
 
 | | |
 |---|---|
 | **A fixed-size disk per member** | A workspace slot is one ext4 disk image of a fixed size, made and mounted by the host's root with `stratum-host.sh add-slots`. A member whose installation asks for a workspace gets one slot, mounted at `/workspace` into that member's job containers only, read-only or read-write as the grant says. A job cannot fill the host's disk, and no other member's job can see it. |
 | **The slot says whose it is** | The runner keeps a marker beside each slot naming its owner. It mounts a slot only when the marker matches the request, so a store restored from an older backup cannot hand a slot to the wrong member: any disagreement quarantines the slot until the administrator reinstates or wipes it (`stratum workspace list`, `stratum workspace reinstate`). |
 | **Wipe before reuse** | Workspaces are not backed up. When a member is removed and purged, the slot waits for `stratum member wipe-workspace`, and the member's key cannot be admitted again until it has run. The wipe runs in its own container with no privileges, never follows a link or crosses a mount, and can be rerun after an interruption. |
+
+### Hardened on `main` since `0.1.0-alpha.4`
+
+An outside review of the released code found four weaknesses. All are fixed on `main` and will ship in `0.1.0-alpha.5`; `0.1.0-alpha.4` has them.
+
+| | |
+|---|---|
+| **Gate** | Member routes are checked for a valid signature at the gate, before anything is forwarded or logged against a member's key, and are rate-limited. Only the four real admission routes are served. |
+| **Job results** | A job's result is rate-limited per lease, and its `resource` must be a path the job was allowed to write. A hostile job can no longer contend the store or write arbitrary text into the audit log. |
+| **Administrator requests** | Application approve, withdraw, reapprove and disable now name the node in the signed body, like every other administrator request, so one captured on one node cannot be replayed on another. This changes the request types in `stratum-node-core`. |
+| **Signer stalls** | No member or installation route holds the node's main lock while it waits for the signer, so a stalled signer no longer freezes readiness and every other request. |
 
 Not here yet: federation, agent sessions/memory/model routing, Obsidian sync, TLS or any remote access. See the [roadmap](#roadmap).
 
@@ -449,7 +460,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 - [ ] **Step 3b · Isolated work and revocation.** Run the same application image for both members on a separate tenant daemon under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and that suspension stops running work. The [contract](docs/expectations/step-3b.md) is settled after an [independent design review](docs/expectations/step-3b-design-review.md) and measurements on the host:
   - **3b-1 · Keys behind the signer:** Released in `0.1.0-alpha.3`, passing end to end against all real binaries (`stratum-signer`, `stratumd`, `stratum-gate`, `solid-pod-rs-server`, `stratum`), with an [independent code review](docs/expectations/step-3b1-code-review.md) answered. [Run on the target host](docs/evidence/step-3/host-trial.md), including the upgrade from a Step 2 deployment.
   - **3b-2 · Isolated work:** `stratum-pod-proxy`, `stratum-runner`, the installation, job and lease flows and the rootless tenant daemon. Released in `0.1.0-alpha.4`, passing end to end against the real binaries, with an [independent code review](docs/evidence/step-3/step-3b2-review.md) answered. [Run on the target host](docs/evidence/step-3/step-3b2-host-trial.md) against a real tenant daemon: two members at once, the container profile, each limit attributed, isolation from inside a job, three crash points, withdrawal and suspension mid-job.
-  - **3b-3 · Workspace slots:** Fixed-size ext4 slots mounted at `/workspace`, markers, quarantine after a restore, and `wipe-workspace`. Built on `main` and passing end to end against a stand-in container engine. Still to do before release: answer the two reviews, run on the target host with real slots, release as `0.1.0-alpha.5`.
+  - **3b-3 · Workspace slots:** Fixed-size ext4 slots mounted at `/workspace`, markers, quarantine after a restore, and `wipe-workspace`. Built on `main` and passing end to end against a stand-in container engine. Both reviews are answered. Still to do before release: run on the target host with real slots, then release as `0.1.0-alpha.5`.
 - [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
 - [ ] **Step 4b · Sessions, instructions and skills.** Per-member agent sessions with `stratum attach` over an authenticated stream.
 - [ ] **Step 4c · Memory and model routing.** One memory sidecar per member; the model gateway with budgets.

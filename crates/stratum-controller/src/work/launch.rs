@@ -23,9 +23,13 @@
 //!    - 409 `create_expired`: the runner never began it; the lease expires
 //!      without counting.
 //!    - 409 `workspace_mismatch`: the runner will not mount the slot (its
-//!      marker or filesystem disagrees). The slot is quarantined under the
-//!      slot lock and the lease expires `workspace_refused`: the attempt
-//!      is not counted and the job fails `workspace_unavailable`.
+//!      marker or filesystem disagrees). The lease expires
+//!      `workspace_refused`: the attempt is not counted and the job fails
+//!      `workspace_unavailable`. The slot is quarantined under the slot
+//!      lock when the runner, read again, shows it; when that read fails
+//!      or does not list the slot, the row is left `assigned` for the
+//!      slot reconcile, which decides from a reading of its own. The
+//!      runner refuses every mount of the slot meanwhile.
 //!    - 409 `conflict`: the runner is reserving the slot and began
 //!      nothing; the lease expires without counting, the job is tried
 //!      again, and the slot is left as it is.
@@ -56,7 +60,7 @@ use stratum_node_core::{
 use stratum_store::{Actor, ExpiryCause, OwnerRecord, Quarantine, QuarantineCause, SlotState};
 use stratum_work_wire::lease::{not_after, LeaseId, LeaseSecret, MonoNanos};
 use stratum_work_wire::runner::{
-    codes, CreateRequest, JobEnv, RunLimits, SlotInfo, SlotProblem, WorkspaceMount,
+    codes, CreateRequest, Info, JobEnv, RunLimits, SlotInfo, SlotProblem, WorkspaceMount,
 };
 
 use super::owners::OwnerGuard;
@@ -238,7 +242,8 @@ struct Attempt {
 
 /// Judges a failed create (step 3 of the module documentation), under
 /// the owner's lock: an unknown outcome is recorded for the reconcile; a
-/// refused workspace quarantines the slot and fails the job uncounted;
+/// refused workspace fails the job uncounted and quarantines the slot if
+/// the runner can be read again;
 /// any other refusal expires the lease, counted unless the runner never
 /// began the create.
 async fn create_failed(
@@ -345,15 +350,18 @@ struct RefusedSlot {
 }
 
 /// Whether a refused slot keeps its owner in quarantine, and why it is
-/// quarantined. The owner is kept only when the refusal names a
-/// filesystem problem **and** the runner, asked again, shows a marker
-/// naming this owner and generation: then the data is shown to be the
-/// owner's and only the filesystem beneath it is at fault. A runner that
-/// does not answer shows nothing, so the owner is cleared.
-fn refused_quarantine(refused: &RefusedSlot, seen: Option<&SlotInfo>) -> (Quarantine, OwnerRecord) {
-    let marker = seen.and_then(|s| s.marker).map(slots::identity);
-    let matches = seen.is_some_and(|s| !s.wiping)
-        && marker.is_some_and(|m| m.owner == refused.owner && m.generation == refused.generation);
+/// quarantined, given what the runner shows of it now (`seen`). The owner
+/// is kept only when the refusal names a filesystem problem **and** the
+/// runner shows a marker naming this owner and generation with no wipe
+/// begun: then the data is shown to be the owner's and only the
+/// filesystem beneath it is at fault. Every other case clears the owner;
+/// the reason then names whom the marker names, or, when the runner shows
+/// no marker it can read, the owner and generation the slot was mounted
+/// for, so the slot still names whose data it may hold.
+fn refused_quarantine(refused: &RefusedSlot, seen: &SlotInfo) -> (Quarantine, OwnerRecord) {
+    let own = (refused.owner, refused.generation);
+    let marker = slots::named_in_quarantine(seen.marker, Some(own));
+    let matches = !seen.wiping && seen.marker.is_some_and(|m| (m.owner, m.generation) == own);
     let problem = refused.field.as_deref().and_then(SlotProblem::from_name);
     match problem {
         Some(problem) if problem.is_filesystem() && matches => (
@@ -380,23 +388,50 @@ fn refused_quarantine(refused: &RefusedSlot, seen: Option<&SlotInfo>) -> (Quaran
     }
 }
 
+/// What the runner shows of `slot` in the `info` read after a refused
+/// create, or `None` when there is nothing to decide from: the runner did
+/// not answer, answered for another node than `node`, or does not list
+/// the slot.
+fn slot_reading<'a>(
+    node: DidNostr,
+    read: Result<&'a Info, &RunnerError>,
+    slot: &str,
+) -> Option<&'a SlotInfo> {
+    let info = read.ok().filter(|info| info.node == node)?;
+    info.slots.iter().find(|seen| seen.slot == slot)
+}
+
 /// Quarantines the slot a create was refused for, under the slot lock
 /// (the caller holds the owner's lock: owner lock, then slot lock). The
 /// runner is asked again first, with no `Core` held, to decide whether
 /// the owner is kept. Only the owner's own `assigned` row for that slot
 /// is touched.
+///
+/// **Nothing is quarantined without that second reading.** A refusal
+/// alone does not show whose data the slot holds, and a quarantine made
+/// blind would have to clear the owner: one failed `info` call would
+/// turn a late mount into a slot that can only be wiped. The row stays
+/// `assigned`, the runner goes on refusing every mount of it, and the
+/// next slot reconcile applies its matrix to a reading of its own (an
+/// assigned slot under its own marker with a filesystem problem is
+/// quarantined with its owner kept).
 async fn quarantine_refused(app: &App, runner: &RunnerHandle, refused: RefusedSlot) {
     let _slot = app.slot_lock().lock().await;
-    let info = match runner.info().await {
-        Ok(info) if info.node == app.node_did => {
-            app.slots().update(&info);
-            Some(info)
+    let read = runner.info().await;
+    match &read {
+        Ok(info) if info.node == app.node_did => app.slots().update(info),
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(slot = refused.slot, error = %err, "the runner could not be read again after it refused a mount");
         }
-        _ => None,
+    }
+    let Some(seen) = slot_reading(app.node_did, read.as_ref(), &refused.slot) else {
+        tracing::warn!(
+            slot = refused.slot,
+            "a slot the runner refused to mount is left assigned: the slot reconcile decides once the runner shows it"
+        );
+        return;
     };
-    let seen = info
-        .as_ref()
-        .and_then(|info| info.slots.iter().find(|s| s.slot == refused.slot));
     let (quarantine, owner_record) = refused_quarantine(&refused, seen);
     let cause = quarantine.cause;
     let slot = refused.slot.clone();
@@ -508,9 +543,12 @@ async fn open_window(
 mod tests {
     use stratum_node_core::{DidNostr, NostrSecretKey};
     use stratum_store::{OwnerRecord, QuarantineCause};
-    use stratum_work_wire::runner::{ClientError, SlotInfo, SlotMarker, SlotProblem};
+    use stratum_work_wire::runner::{
+        ClientError, DaemonInfo, Info, SlotInfo, SlotMarker, SlotProblem,
+    };
+    use stratum_work_wire::BootId;
 
-    use super::{refusal_counts, refused_quarantine, RefusedSlot};
+    use super::{refusal_counts, refused_quarantine, slot_reading, RefusedSlot};
     use crate::runner_client::RunnerError;
 
     fn owner(byte: u8) -> DidNostr {
@@ -548,10 +586,26 @@ mod tests {
         seen
     }
 
+    fn info(node: DidNostr, slots: Vec<SlotInfo>) -> Info {
+        Info {
+            boot: BootId::from_bytes([1; 16]),
+            node,
+            daemon: DaemonInfo {
+                version: "test".to_owned(),
+                cgroup_version: 2,
+                cgroup_driver: "systemd".to_owned(),
+                live_restore: false,
+                security_options: Vec::new(),
+            },
+            images: Vec::new(),
+            slots,
+        }
+    }
+
     #[test]
     fn e3b_28_a_refused_slot_keeps_its_owner_only_for_a_filesystem_fault_under_its_own_marker() {
         let own = seen(Some((2, 3)), Some(SlotProblem::NotMounted));
-        let (quarantine, record) = refused_quarantine(&refused(Some("not_mounted")), Some(&own));
+        let (quarantine, record) = refused_quarantine(&refused(Some("not_mounted")), &own);
         assert_eq!(
             (quarantine.cause, record),
             (QuarantineCause::NotMounted, OwnerRecord::Keep),
@@ -563,59 +617,112 @@ mod tests {
             "the marker is kept in the reason"
         );
 
-        for (field, reading, cause) in [
-            // The runner did not answer again: nothing shows whose data it is.
-            (Some("not_mounted"), None, QuarantineCause::MarkerMismatch),
-            // Another owner's marker, another generation, no marker, a wipe begun.
+        // (field, reading, cause, whom the reason names)
+        for (field, reading, cause, named) in [
+            // Another owner's marker, another generation: the reason
+            // names whom the marker names.
             (
                 Some("not_mounted"),
-                Some(seen(Some((4, 3)), None)),
+                seen(Some((4, 3)), None),
                 QuarantineCause::MarkerMismatch,
+                (owner(4), 3),
             ),
             (
                 Some("size_changed"),
-                Some(seen(Some((2, 4)), None)),
+                seen(Some((2, 4)), None),
                 QuarantineCause::MarkerMismatch,
+                (owner(2), 4),
             ),
+            // No marker the runner can read (review finding F3): the
+            // reason names the owner the slot was mounted for.
             (
                 Some("not_ext4"),
-                Some(seen(None, None)),
+                seen(None, None),
                 QuarantineCause::MarkerMismatch,
+                (owner(2), 3),
             ),
             (
+                Some("marker_unreadable"),
+                seen(None, Some(SlotProblem::MarkerUnreadable)),
+                QuarantineCause::MarkerUnreadable,
+                (owner(2), 3),
+            ),
+            (
+                Some("marker_other_node"),
+                seen(None, None),
+                QuarantineCause::MarkerOtherNode,
+                (owner(2), 3),
+            ),
+            // A wipe begun under the owner's own marker.
+            (
                 Some("wrong_owner"),
-                Some(wiping(seen(Some((2, 3)), None))),
+                wiping(seen(Some((2, 3)), None)),
                 QuarantineCause::MarkerMismatch,
+                (owner(2), 3),
             ),
             // The refusal is about the marker itself.
             (
                 Some("marker"),
-                Some(seen(Some((2, 3)), None)),
+                seen(Some((2, 3)), None),
                 QuarantineCause::MarkerMismatch,
-            ),
-            (
-                Some("marker_unreadable"),
-                Some(seen(Some((2, 3)), None)),
-                QuarantineCause::MarkerUnreadable,
-            ),
-            (
-                Some("marker_other_node"),
-                Some(seen(None, None)),
-                QuarantineCause::MarkerOtherNode,
+                (owner(2), 3),
             ),
             (
                 None,
-                Some(seen(Some((2, 3)), None)),
+                seen(Some((2, 3)), None),
                 QuarantineCause::MarkerMismatch,
+                (owner(2), 3),
             ),
         ] {
-            let (quarantine, record) = refused_quarantine(&refused(field), reading.as_ref());
+            let (quarantine, record) = refused_quarantine(&refused(field), &reading);
             assert_eq!(
                 (quarantine.cause, record),
                 (cause, OwnerRecord::Clear),
                 "{field:?} with {reading:?}: the owner is cleared"
             );
+            assert_eq!(
+                quarantine.marker.map(|m| (m.owner, m.generation)),
+                Some(named),
+                "{field:?} with {reading:?}: whom the reason names"
+            );
         }
+    }
+
+    /// Review finding F1: a create refused `not_mounted` followed by a
+    /// failed re-read of the runner gives no reading to quarantine from,
+    /// so nothing is quarantined: the owner and the marker's identity are
+    /// never cleared on a refusal alone. The same holds when the runner
+    /// answers for another node or no longer lists the slot.
+    #[test]
+    fn e3b_28_f1_a_failed_reread_after_a_refused_create_gives_nothing_to_quarantine_from() {
+        let slot = seen(Some((2, 3)), Some(SlotProblem::NotMounted));
+        let listed = info(owner(1), vec![slot.clone()]);
+        assert_eq!(
+            slot_reading(owner(1), Ok(&listed), "slot0"),
+            Some(&slot),
+            "a reading of the slot is what a quarantine is decided from"
+        );
+        let down = RunnerError::Client(ClientError::Io(std::io::Error::other("timed out")));
+        assert_eq!(
+            slot_reading(owner(1), Err(&down), "slot0"),
+            None,
+            "the runner timed out"
+        );
+        assert_eq!(
+            slot_reading(owner(1), Err(&RunnerError::Interrupted), "slot0"),
+            None,
+            "the call was interrupted"
+        );
+        assert_eq!(
+            slot_reading(owner(9), Ok(&listed), "slot0"),
+            None,
+            "the runner answers for another node"
+        );
+        assert_eq!(
+            slot_reading(owner(1), Ok(&info(owner(1), Vec::new())), "slot0"),
+            None,
+            "the runner no longer lists the slot"
+        );
     }
 
     #[test]

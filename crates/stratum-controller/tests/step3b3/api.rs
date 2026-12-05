@@ -25,7 +25,7 @@ use crate::support::WorkNode;
 
 // ------------------------------------------------------------- helpers
 
-fn wipes(runner: &ScriptedRunner) -> Vec<(String, WipeRequest)> {
+pub(crate) fn wipes(runner: &ScriptedRunner) -> Vec<(String, WipeRequest)> {
     runner
         .calls()
         .into_iter()
@@ -36,15 +36,29 @@ fn wipes(runner: &ScriptedRunner) -> Vec<(String, WipeRequest)> {
         .collect()
 }
 
-fn post(node: &Node, path: &str, body: &Value) -> Resp {
-    node.admin_post(&admin(), path, body.to_string().as_bytes())
+/// `body` addressed to `node`, as the client sends every administrator
+/// request: the signed body names the node it is meant for. A body that
+/// already has a `node` member is left as it is.
+pub(crate) fn addressed(node: &Node, body: &Value) -> Value {
+    let mut body = body.clone();
+    if let Some(object) = body.as_object_mut() {
+        object
+            .entry("node")
+            .or_insert_with(|| json!(node.did.to_string()));
+    }
+    body
 }
 
-fn member_wipe_path(did: DidNostr) -> String {
+/// An administrator `POST` of `body`, addressed to `node`.
+pub(crate) fn post(node: &Node, path: &str, body: &Value) -> Resp {
+    node.admin_post(&admin(), path, addressed(node, body).to_string().as_bytes())
+}
+
+pub(crate) fn member_wipe_path(did: DidNostr) -> String {
     format!("/api/v1/members/{}/wipe-workspace", did.to_hex())
 }
 
-fn slot_wipe_path(slot: &str) -> String {
+pub(crate) fn slot_wipe_path(slot: &str) -> String {
     format!("/api/v1/workspace/slots/{slot}/wipe")
 }
 
@@ -56,7 +70,7 @@ fn listed(node: &Node) -> Value {
 
 /// Suspends, removes (archive waived) and purges `member`, so that its
 /// slot waits for a wipe. Returns the generation that was purged.
-fn purged(node: &Node, member: &NostrSecretKey) -> u64 {
+pub(crate) fn purged(node: &Node, member: &NostrSecretKey) -> u64 {
     let did = member.public();
     let purged_generation = generation(node, did);
     let r = member_action(node, member, "suspend");
@@ -152,9 +166,15 @@ fn e3b_29_wipe_route_refuses_unless_wipe_pending() {
     let r = post(
         node,
         &member_wipe_path(a),
-        &json!({"operation_id": op("wipe"), "node": node.did.to_string()}),
+        &json!({"operation_id": op("wipe"), "force": true}),
     );
     assert_eq!(r.status, 400, "an unknown member: {}", r.text());
+    let r = node.admin_post(
+        &admin(),
+        &member_wipe_path(a),
+        json!({"operation_id": op("wipe")}).to_string().as_bytes(),
+    );
+    assert_eq!(r.status, 400, "a body that names no node: {}", r.text());
     assert!(wipes(&work.runner).is_empty(), "the runner was never asked");
     assert_eq!(node.audit_len(), audit, "nothing was recorded");
     assert_eq!(facts(node, "slot0").0, SlotState::Assigned);
@@ -163,7 +183,10 @@ fn e3b_29_wipe_route_refuses_unless_wipe_pending() {
     assert_eq!(facts(node, "slot0").0, SlotState::WipePending);
     // `"slot": null`, as the client writes an unset slot, is the same as
     // the member absent.
-    let body = json!({"operation_id": op("wipe"), "slot": null, "quarantined": false});
+    let body = addressed(
+        node,
+        &json!({"operation_id": op("wipe"), "slot": null, "quarantined": false}),
+    );
     let r = node.admin_post(
         &tenant_b(),
         &member_wipe_path(a),

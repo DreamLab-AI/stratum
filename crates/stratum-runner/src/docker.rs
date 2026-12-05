@@ -52,10 +52,11 @@
 //! `["check-slot"]` (a job's body has no `Cmd`); `"Env": []`; the labels
 //! `org.stratum.node`, `org.stratum.role` (`wipe` or `check`),
 //! `org.stratum.slot` and `"org.stratum.profile": "wipe/1"`, and no owner,
-//! generation, installation or lease label; exactly two mounts, both
-//! read-write, `<workspace source>/<slot>` at `/workspace` and
+//! generation, installation or lease label; exactly two mounts,
+//! `<workspace source>/<slot>` at `/workspace` (`"ReadOnly": true` for a
+//! check, which only reads; `false` for a wipe) and
 //! `<workspace source>/markers/reports/<slot>.json` at
-//! `/run/stratum-wipe/report.json`; `"Tmpfs": {}`; and fixed limits (1 CPU,
+//! `/run/stratum-wipe/report.json` (read-write); `"Tmpfs": {}`; and fixed limits (1 CPU,
 //! 256 MiB with no swap, 64 processes).
 //!
 //! **The inspect answer** is read for `Id`, `Name` (a leading `/` is

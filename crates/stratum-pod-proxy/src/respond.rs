@@ -122,6 +122,11 @@ impl Refusal {
         .retry_after(retry_after)
     }
 
+    /// 429 on the result route: the lease's result bucket is empty.
+    pub(crate) fn result_rate_limited(retry_after: u64) -> Self {
+        Self::of(ErrorCode::RATE_LIMITED, "result rate limit exceeded").retry_after(retry_after)
+    }
+
     pub(crate) fn pod_auth_refused() -> Self {
         Self::of(
             ErrorCode::POD_AUTH_REFUSED,

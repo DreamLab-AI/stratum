@@ -3,9 +3,10 @@
 
 use std::time::Duration;
 
-use stratum_pod_proxy::ProxyLimits;
+use stratum_pod_proxy::{ProxyLimits, RESULT_BURST, RESULT_REFILL_SECS};
+use stratum_work_wire::proxy::ViewLeaseState;
 
-use crate::support::{lease, pod, request, Harness, Job};
+use crate::support::{lease, pod, request, with_state, Harness, Job};
 
 fn bearer(n: u8) -> String {
     Harness::bearer(n)
@@ -278,4 +279,203 @@ async fn e3b_11_a_lease_socket_caps_its_open_connections() {
 
 fn third_stream(job: Job) -> tokio::net::UnixStream {
     job.into_stream()
+}
+
+/// A result post on lease `n`'s socket.
+fn result_post(n: u8, body: &[u8]) -> Vec<u8> {
+    request(
+        "POST",
+        "/_lease/v1/result",
+        Some(&bearer(n)),
+        &[("Content-Type", "application/json")],
+        Some(body),
+    )
+}
+
+/// A result naming `resource`, with `outcome`.
+fn result_body(outcome: &str, resource: &str) -> Vec<u8> {
+    format!(r#"{{"outcome":"{outcome}","resource":"{resource}","sha256":null,"length":5}}"#)
+        .into_bytes()
+}
+
+const CONFLICT: &str = r#"{"error":{"code":"conflict","message":"x"}}"#;
+
+/// A hostile job cannot load the controller through the result route: each
+/// lease has a bucket of five results refilling one every 10 s, on an ended
+/// lease too, and beyond it the answer is 429 `rate_limited` with
+/// `Retry-After` before the body is read.
+#[tokio::test]
+async fn e3b_11_the_result_route_admits_five_a_lease_then_429_before_the_body() {
+    let h = Harness::new(vec![lease(1), with_state(lease(2), ViewLeaseState::Ended)]).await;
+    h.controller.answer_results(409, CONFLICT);
+    for n in [1, 2] {
+        for i in 0..RESULT_BURST {
+            let body = result_body("created", &format!("/pods/x/reports/{n}-{i}.json"));
+            let answer = h.send(n, &result_post(n, &body)).await;
+            assert_eq!(answer.status, 409, "lease {n}, result {i}: relayed");
+        }
+        // A head that declares a body it never sends: the answer can only
+        // come before the body is read.
+        let head = format!(
+            "POST /_lease/v1/result HTTP/1.1\r\nHost: job\r\nAuthorization: Bearer \
+             {}\r\nContent-Length: 64\r\n\r\n",
+            bearer(n)
+        );
+        let limited = h.send(n, head.as_bytes()).await;
+        assert_eq!(
+            (limited.status, limited.code().as_deref()),
+            (429, Some("rate_limited")),
+            "lease {n}: {}",
+            limited.text()
+        );
+        assert_eq!(
+            limited.get("Retry-After"),
+            Some(RESULT_REFILL_SECS.to_string().as_str()),
+            "lease {n}: when the next token returns"
+        );
+    }
+    let reached = usize::try_from(RESULT_BURST).expect("small") * 2;
+    assert_eq!(
+        h.controller.results().len(),
+        reached,
+        "only the burst of each lease reached the controller"
+    );
+
+    // Ten seconds later each lease has one more, and only one.
+    h.clock.advance(u64::from(RESULT_REFILL_SECS));
+    let body = result_body("created", "/pods/x/reports/later.json");
+    let answer = h.send(1, &result_post(1, &body)).await;
+    assert_eq!(answer.status, 409, "one token returned");
+    let limited = h.send(1, &result_post(1, &body)).await;
+    assert_eq!(limited.status, 429, "and no more: {}", limited.text());
+    assert_eq!(h.controller.results().len(), reached + 1);
+    assert!(h.signer.calls().is_empty(), "a result is never signed");
+}
+
+/// A legitimate job's result and its retry both pass, and the retry (the
+/// same result, whatever its layout) is answered from the acknowledgement
+/// the proxy holds: the controller hears it once. A different result for
+/// the lease reaches the controller once, and its 409 is then repeated by
+/// the proxy.
+#[tokio::test]
+async fn e3b_11_a_result_and_its_retry_pass_and_repeats_do_not_reach_the_controller() {
+    let h = Harness::new(vec![lease(1)]).await;
+    let first = result_body("created", "/pods/x/reports/r.json");
+    let answer = h.send(1, &result_post(1, &first)).await;
+    assert_eq!(answer.status, 200, "the result: {}", answer.text());
+    let acknowledged = answer.body.clone();
+    assert!(
+        String::from_utf8_lossy(&acknowledged).contains("succeeded"),
+        "the controller's acknowledgement"
+    );
+
+    // The retry, laid out differently: the same canonical result.
+    let retry =
+        br#"{ "length": 5, "sha256": null, "resource": "/pods/x/reports/r.json", "outcome": "created" }"#;
+    // Were the controller asked again, it would say 409 here.
+    h.controller.answer_results(409, CONFLICT);
+    let again = h.send(1, &result_post(1, retry)).await;
+    assert_eq!(again.status, 200, "the retry: {}", again.text());
+    assert_eq!(again.body, acknowledged, "the stored acknowledgement");
+    assert_eq!(
+        again.get("Content-Type"),
+        Some("application/json"),
+        "{}",
+        again.text()
+    );
+    assert_eq!(
+        h.controller.results().len(),
+        1,
+        "the controller heard it once"
+    );
+
+    // A different result: the controller's 409, then the proxy's copy of it.
+    let other = result_body("existing", "/pods/x/reports/r.json");
+    for round in 0..2 {
+        let answer = h.send(1, &result_post(1, &other)).await;
+        assert_eq!(
+            (answer.status, answer.code().as_deref()),
+            (409, Some("conflict")),
+            "round {round}: {}",
+            answer.text()
+        );
+    }
+    assert_eq!(
+        h.controller.results().len(),
+        2,
+        "the conflicting result reached the controller once"
+    );
+}
+
+/// A 409 for a lease that is only `claimed` is not final (the same result
+/// is accepted once the lease has started), so it is not held: the result
+/// reaches the controller again and is then recorded.
+#[tokio::test]
+async fn e3b_11_a_claimed_leases_409_is_not_held() {
+    let h = Harness::new(vec![with_state(lease(1), ViewLeaseState::Claimed)]).await;
+    let body = result_body("created", "/pods/x/reports/r.json");
+    h.controller.answer_results(409, CONFLICT);
+    let early = h.send(1, &result_post(1, &body)).await;
+    assert_eq!(early.status, 409, "not current yet: {}", early.text());
+    h.controller
+        .answer_results(200, r#"{"job":"j","state":"succeeded"}"#);
+    let later = h.send(1, &result_post(1, &body)).await;
+    assert_eq!(later.status, 200, "asked again: {}", later.text());
+    assert_eq!(
+        h.controller.results().len(),
+        2,
+        "both reached the controller"
+    );
+}
+
+/// A `resource` over 1024 bytes can never be recorded: it is 400 at the
+/// proxy and not sent. One of exactly 1024 bytes is forwarded.
+#[tokio::test]
+async fn e3b_10_a_result_resource_over_1024_bytes_is_refused_and_not_sent() {
+    let h = Harness::new(vec![lease(1)]).await;
+    let resource = |len: usize| format!("/pods/x/{}", "r".repeat(len - "/pods/x/".len()));
+    let long = h
+        .send(1, &result_post(1, &result_body("created", &resource(1025))))
+        .await;
+    assert_eq!(
+        (long.status, long.code().as_deref()),
+        (400, Some("bad_request")),
+        "{}",
+        long.text()
+    );
+    assert!(h.controller.results().is_empty(), "not sent");
+    let fits = h
+        .send(1, &result_post(1, &result_body("created", &resource(1024))))
+        .await;
+    assert_eq!(fits.status, 200, "1024 bytes: {}", fits.text());
+    assert_eq!(h.controller.results().len(), 1, "sent");
+}
+
+/// The controller's 400 (a result whose `resource` is not somewhere the
+/// lease may write) is not a held answer: the same result is sent to the
+/// controller again, and is recorded when the controller accepts it.
+#[tokio::test]
+async fn e3b_11_a_400_from_the_controller_is_not_held() {
+    let h = Harness::new(vec![lease(1)]).await;
+    let body = result_body("created", "/pods/x/reports/r.json");
+    h.controller
+        .answer_results(400, r#"{"error":{"code":"bad_request","message":"x"}}"#);
+    for round in 0..2 {
+        let refused = h.send(1, &result_post(1, &body)).await;
+        assert_eq!(
+            (refused.status, refused.code().as_deref()),
+            (400, Some("bad_request")),
+            "round {round}: relayed"
+        );
+    }
+    assert_eq!(
+        h.controller.results().len(),
+        2,
+        "each reached the controller"
+    );
+    h.controller
+        .answer_results(200, r#"{"job":"j","state":"succeeded"}"#);
+    let accepted = h.send(1, &result_post(1, &body)).await;
+    assert_eq!(accepted.status, 200, "asked again: {}", accepted.text());
+    assert_eq!(h.controller.results().len(), 3, "and reached it again");
 }

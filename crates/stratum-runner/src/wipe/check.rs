@@ -7,7 +7,7 @@ use std::path::Path;
 
 use rustix::fs::{Dir, FileType, Mode, OFlags};
 
-use super::walk::{meta_at, LOST_AND_FOUND};
+use super::walk::{meta_at, tenant_attributes, tenant_flags_set, LOST_AND_FOUND};
 use super::{CheckReport, REPORT_VERSION};
 
 /// The identity of the filesystem `fd` is on: the two words of `f_fsid`,
@@ -59,11 +59,13 @@ fn count(root: BorrowedFd<'_>, listing: Dir, uid: u32) -> io::Result<u64> {
 }
 
 /// Reads the slot at `workspace`: its root's owner and mode, its
-/// filesystem, and how many entries its root holds.
+/// filesystem, how many entries its root holds, and what its root's own
+/// inode carries that an owner could have left there.
 ///
-/// Nothing is modified, and permissions are not repaired: a root that
-/// cannot be listed gives `entries: None`, which the runner treats as not
-/// empty.
+/// Nothing is modified, and permissions are not repaired, so the slot may
+/// be mounted read-only: a root that cannot be read gives `entries`,
+/// `root_attributes` and `root_flags` as `None`, which the runner treats
+/// as not empty and not clean.
 ///
 /// # Errors
 ///
@@ -86,16 +88,24 @@ pub(super) fn check(workspace: &Path) -> io::Result<CheckReport> {
         0 => unsigned(statfs.f_bsize),
         size => size,
     };
-    let entries = rustix::fs::openat(
+    // Through the handle, so what is read is the directory examined. A
+    // handle lists no attributes and answers no `ioctl`; this descriptor
+    // does, and reading needs no write access to the mount.
+    let readable = rustix::fs::openat(
         &root,
         c".",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(io::Error::from)
-    .and_then(|fd| Ok(Dir::new(fd)?))
-    .and_then(|listing| count(root.as_fd(), listing, uid))
     .ok();
+    let readable = readable.as_ref().map(AsFd::as_fd);
+    let root_attributes = readable
+        .and_then(|fd| tenant_attributes(fd).ok())
+        .map(|names| u64::try_from(names.len()).unwrap_or(u64::MAX));
+    let root_flags = readable.and_then(|fd| tenant_flags_set(fd).ok());
+    let entries = readable
+        .and_then(|fd| Dir::read_from(fd).ok())
+        .and_then(|listing| count(root.as_fd(), listing, uid).ok());
     Ok(CheckReport {
         version: REPORT_VERSION,
         entries,
@@ -105,5 +115,7 @@ pub(super) fn check(workspace: &Path) -> io::Result<CheckReport> {
         total_bytes: statfs.f_blocks.saturating_mul(block),
         avail_bytes: statfs.f_bavail.saturating_mul(block),
         fsid: filesystem_id(&root),
+        root_attributes,
+        root_flags,
     })
 }

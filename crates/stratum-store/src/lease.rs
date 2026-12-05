@@ -18,9 +18,10 @@
 //! refused with nothing written (E3b.19, E3b.30).
 
 use std::fmt;
+use std::ops::ControlFlow;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use stratum_node_core::{DidNostr, MemberState, UnixTime};
+use stratum_node_core::{DidNostr, MemberState, PodPath, UnixTime};
 
 use crate::app_key::fetch_app_key;
 use crate::application::{fetch_application, is_record_id, ApplicationState};
@@ -279,6 +280,110 @@ pub enum ResultOutcome {
     /// a lease that is not `started` (or whose job is not `running`) and
     /// has none: 409. Nothing was written.
     Conflict,
+}
+
+/// The longest `resource` a job's result may name, in bytes. A longer one
+/// is refused before anything is stored or audited.
+pub const MAX_RESULT_RESOURCE_BYTES: usize = 1024;
+
+/// One reported result, as [`Store::record_result`] takes it.
+struct Reported<'a> {
+    lease: &'a str,
+    result: &'a JobResult,
+    body_sha256: [u8; 32],
+    now: UnixTime,
+    writable: &'a [&'a str],
+}
+
+/// Whether `resource` is a place the lease's job could have written its
+/// result: a pod path of at most [`MAX_RESULT_RESOURCE_BYTES`] bytes that
+/// names a resource (not a container, not an ACL) in `owner`'s pod, inside
+/// one of `containers` (each relative to the pod root and ending in `/`).
+fn resource_allowed(resource: &str, owner: DidNostr, containers: &[String]) -> bool {
+    if resource.len() > MAX_RESULT_RESOURCE_BYTES {
+        return false;
+    }
+    let Ok(path) = PodPath::parse(resource) else {
+        return false;
+    };
+    if path.owner() != owner || path.is_container() || path.is_acl() {
+        return false;
+    }
+    let root = PodPath::pod_root(&owner);
+    let Some(inner) = resource.strip_prefix(root.as_str()) else {
+        return false;
+    };
+    containers
+        .iter()
+        .any(|container| container.ends_with('/') && inner.starts_with(container.as_str()))
+}
+
+/// The containers of `installation` a result may be written in: its
+/// `consented` grants that `writable` also names.
+fn result_containers(
+    conn: &Connection,
+    installation: &str,
+    writable: &[&str],
+) -> Result<Vec<String>, DatabaseError> {
+    let mut stmt = conn.prepare(
+        "SELECT container_path FROM grant_record \
+         WHERE installation_id = ?1 AND state = 'consented' ORDER BY container_path",
+    )?;
+    let granted = stmt
+        .query_map([installation], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(granted
+        .into_iter()
+        .filter(|path| writable.contains(&path.as_str()))
+        .collect())
+}
+
+/// Decides what a reported result comes to, reading only: `Break` with the
+/// answer when nothing is to be written, `Continue` with the `started`
+/// lease and its `running` job when the result is to be recorded. The
+/// order is the one [`Store::record_result`] documents: an unknown lease,
+/// a lease that holds a result, a result that is refused, a lease that is
+/// not current.
+fn decide_result(
+    conn: &Connection,
+    report: &Reported<'_>,
+) -> Result<ControlFlow<ResultOutcome, (Lease, Job)>, JobError> {
+    let answer = |outcome| Ok(ControlFlow::Break(outcome));
+    let found = fetch_lease(conn, report.lease)?.ok_or(JobError::UnknownLease)?;
+    if let Some(stored) = found.result_body_sha256 {
+        if stored != report.body_sha256 {
+            return answer(ResultOutcome::Conflict);
+        }
+        let ack: Option<Vec<u8>> = conn.query_row(
+            "SELECT result_response FROM lease WHERE id = ?1",
+            [report.lease],
+            |row| row.get(0),
+        )?;
+        return answer(ResultOutcome::Identical(
+            ack.ok_or(DatabaseError::corrupt("result_response"))?,
+        ));
+    }
+    if !report.result.is_consistent() {
+        return Err(JobError::InvalidResult);
+    }
+    if let Some(resource) = &report.result.resource {
+        let containers = result_containers(conn, &found.installation_id, report.writable)?;
+        if !resource_allowed(resource, found.owner, &containers) {
+            return Err(JobError::InvalidResult);
+        }
+    }
+    if found.state != LeaseState::Started || report.now >= found.deadline {
+        return answer(ResultOutcome::Conflict);
+    }
+    let job = fetch_job(conn, &found.job_id)?.ok_or(DatabaseError::corrupt("job"))?;
+    if job.state() != JobState::Running {
+        return answer(ResultOutcome::Conflict);
+    }
+    let owner_generation = member(conn, found.owner)?.map(|owner| owner.generation());
+    if owner_generation != Some(found.generation) {
+        return answer(ResultOutcome::Conflict);
+    }
+    Ok(ControlFlow::Continue((found, job)))
 }
 
 /// Why [`Store::expire_lease`] expires a lease.
@@ -796,22 +901,38 @@ impl Store {
     /// Records the result a job reported through the proxy: the
     /// acknowledgement (`POST /internal/v1/results`, E3b.18).
     ///
-    /// In one immediate transaction:
+    /// The decision is made from a read first, and a write transaction is
+    /// opened only for a result that will be recorded, where every check
+    /// is made again. So a repeated result, a result for a lease that is
+    /// not `started` and a refused result take no write lock:
     ///
     /// - a lease that already holds a result returns
     ///   [`ResultOutcome::Identical`] with the stored acknowledgement when
     ///   `body_sha256` matches, and [`ResultOutcome::Conflict`] when it does
     ///   not; neither writes anything, so one lease gets exactly one
     ///   `job.succeeded`;
+    /// - a result whose fields do not fit its outcome, or whose `resource`
+    ///   breaks the rule below, is [`JobError::InvalidResult`] and nothing
+    ///   of it is stored or audited;
     /// - a lease that is not `started`, or whose job is not `running`, or
     ///   whose generation is not the owner's current one, is
     ///   [`ResultOutcome::Conflict`] and writes nothing;
-    /// - otherwise the lease becomes `ended` with the body hash and the
-    ///   acknowledgement `respond` returns, and the job takes the state of
-    ///   [`ResultKind::job_state`] with the outcome, resource, SHA-256,
-    ///   length and body hash; the record is `job.succeeded`, `job.conflict`,
-    ///   or `lease.ended` then `job.failed` (actor `system`, never the
-    ///   body).
+    /// - otherwise, in one immediate transaction, the lease becomes `ended`
+    ///   with the body hash and the acknowledgement `respond` returns, and
+    ///   the job takes the state of [`ResultKind::job_state`] with the
+    ///   outcome, resource, SHA-256, length and body hash; the record is
+    ///   `job.succeeded`, `job.conflict`, or `lease.ended` then
+    ///   `job.failed` (actor `system`, never the body).
+    ///
+    /// **The resource rule.** A job is not trusted: `resource` is text it
+    /// chose. It is accepted only when it is at most
+    /// [`MAX_RESULT_RESOURCE_BYTES`] long, is a valid pod path naming a
+    /// resource (not a container and not an ACL), lies in the pod of the
+    /// lease's owner, and lies inside a container that is both named in
+    /// `writable` and a `consented` grant of the lease's installation.
+    /// `writable` is the containers, relative to the pod root, that the
+    /// installation's manifest grants with write access; the store holds
+    /// the manifest as opaque text, so the caller reads it.
     ///
     /// `body_sha256` is the SHA-256 of the canonical result body the
     /// controller and the proxy agree on; the store does not compute it.
@@ -826,43 +947,29 @@ impl Store {
         result: &JobResult,
         body_sha256: [u8; 32],
         now: UnixTime,
+        writable: &[&str],
         respond: F,
     ) -> Result<ResultOutcome, JobError>
     where
         F: FnOnce(&Job) -> Vec<u8>,
     {
+        let report = Reported {
+            lease,
+            result,
+            body_sha256,
+            now,
+            writable,
+        };
+        if let ControlFlow::Break(outcome) = decide_result(&self.conn, &report)? {
+            return Ok(outcome);
+        }
         let tx = self.write()?;
-        let found = fetch_lease(&tx, lease)?.ok_or(JobError::UnknownLease)?;
-        if let Some(stored) = found.result_body_sha256 {
-            if stored != body_sha256 {
-                return Ok(ResultOutcome::Conflict);
-            }
-            let ack: Option<Vec<u8>> = tx.query_row(
-                "SELECT result_response FROM lease WHERE id = ?1",
-                [lease],
-                |row| row.get(0),
-            )?;
-            return Ok(ResultOutcome::Identical(
-                ack.ok_or(DatabaseError::corrupt("result_response"))?,
-            ));
-        }
-        if !result.is_consistent() {
-            return Err(JobError::InvalidResult);
-        }
-        if found.state != LeaseState::Started {
-            return Ok(ResultOutcome::Conflict);
-        }
-        if now >= found.deadline {
-            return Ok(ResultOutcome::Conflict);
-        }
-        let job = fetch_job(&tx, &found.job_id)?.ok_or(DatabaseError::corrupt("job"))?;
-        if job.state() != JobState::Running {
-            return Ok(ResultOutcome::Conflict);
-        }
-        let owner_generation = member(&tx, found.owner)?.map(|owner| owner.generation());
-        if owner_generation != Some(found.generation) {
-            return Ok(ResultOutcome::Conflict);
-        }
+        // Another connection may have written since the read: decide again
+        // inside the transaction that records the result.
+        let (found, job) = match decide_result(&tx, &report)? {
+            ControlFlow::Break(outcome) => return Ok(outcome),
+            ControlFlow::Continue(current) => current,
+        };
         let state = result.outcome.job_state();
         let at = time_to_sql(now)?;
         let length = result.length.map(to_sql_int).transpose()?;

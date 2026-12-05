@@ -1,12 +1,17 @@
 //! Gate rate limits:
 //!
-//! 1. The admission rate limit (E2.15): at most
-//!    `limits.admission_requests_per_minute` redemption requests in each
-//!    60-second window, counted for the whole gate.
+//! 1. The admission rate limits (E2.15), counted for the whole gate: at
+//!    most `limits.admission_requests_per_minute` requests in each
+//!    60-second window on `redeem`, and as many again on `notice`; and a
+//!    token bucket ([`ADMISSION_SIGNED_RATE`], [`ADMISSION_SIGNED_BURST`])
+//!    shared by `operation` and `confirm`, which a joining client polls.
 //! 2. The signed pod-request token buckets (E3b.11a): per principal (10/s,
 //!    burst 20), all application keys together (20/s, burst 20), and the
 //!    whole node (40/s, burst 40), keeping the pod server's 10,000-entry
 //!    replay cache from filling.
+//! 3. The tenant-route token buckets ([`TENANT_RATE_LIMITS`]): per verified
+//!    member and for the whole node, taken once the signature has been
+//!    verified and before anything is forwarded to the controller.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -41,6 +46,39 @@ pub const DEFAULT_NODE_RATE: u32 = 40;
 
 /// Default burst for the whole node: 40 requests.
 pub const DEFAULT_NODE_BURST: u32 = 40;
+
+/// Sustained rate of `operation` and `confirm` together, for the whole
+/// gate: 10 requests a second.
+///
+/// The directory publishes no figure for these two routes, and
+/// `limits.admission_requests_per_minute` (30 by default) cannot serve: one
+/// joining client polls `operation` every 2 s for up to two minutes, which
+/// is that whole allowance. Ten a second carries some twenty clients
+/// joining at once and still bounds what the controller is asked.
+pub const ADMISSION_SIGNED_RATE: u32 = 10;
+
+/// Burst of the bucket `operation` and `confirm` share: 20 requests.
+pub const ADMISSION_SIGNED_BURST: u32 = 20;
+
+/// The limits on tenant routes: 30 requests a second per verified member
+/// with a burst of 60, and 60 a second for the whole node with a burst of
+/// 120.
+///
+/// These are constants of the gate, as the pod limits are: the directory
+/// publishes no figure for tenant routes. The `stratum` client sends at
+/// most three tenant requests for one command, so a script that runs a
+/// command every 100 ms stays inside one member's allowance; the node-wide
+/// figure bounds what the controller, which verifies each request and
+/// reads its store, is asked in all. The application-key figures are not
+/// used: an application key is never admitted on a tenant route.
+pub const TENANT_RATE_LIMITS: PodRateLimits = PodRateLimits {
+    per_principal_rate: 30,
+    per_principal_burst: 60,
+    app_keys_rate: 60,
+    app_keys_burst: 120,
+    node_rate: 60,
+    node_burst: 120,
+};
 
 /// Token-bucket limits for signed pod requests (E3b.11a).
 ///
@@ -184,7 +222,8 @@ struct PodBuckets {
     node: Option<TokenBucket>,
 }
 
-/// Monotonic token-bucket rate limiter for signed pod requests.
+/// Monotonic token-bucket rate limiter for signed pod requests, and, as a
+/// second instance with its own limits, for tenant routes.
 #[derive(Debug)]
 pub(crate) struct PodRateLimiter {
     limits: PodRateLimits,
@@ -300,7 +339,8 @@ struct Window {
     count: u32,
 }
 
-/// A fixed-window counter on the injected clock for admission redemptions.
+/// A fixed-window counter on the injected clock: one admission route's
+/// requests in the current minute.
 #[derive(Debug, Default)]
 pub(crate) struct RateLimiter {
     window: Mutex<Window>,
@@ -329,10 +369,117 @@ impl RateLimiter {
     }
 }
 
+/// An admission route the controller serves. Any other name under
+/// `/api/v1/admission/` is not a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdmissionRoute {
+    /// `notice`: unsigned, static.
+    Notice,
+    /// `redeem`: signed by the invited identity, who is not yet a member.
+    Redeem,
+    /// `operation`: signed by a member, polled while a pod is provisioned.
+    Operation,
+    /// `confirm`: signed by a member.
+    Confirm,
+}
+
+impl AdmissionRoute {
+    /// The route `name` is, if the controller serves it.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "notice" => Some(Self::Notice),
+            "redeem" => Some(Self::Redeem),
+            "operation" => Some(Self::Operation),
+            "confirm" => Some(Self::Confirm),
+            _ => None,
+        }
+    }
+}
+
+/// The admission routes' limits, each counted for the whole gate: the gate
+/// verifies no signature on these routes, so there is no principal to
+/// count by.
+#[derive(Debug, Default)]
+pub(crate) struct AdmissionLimiter {
+    notice: RateLimiter,
+    redeem: RateLimiter,
+    signed: Mutex<Option<TokenBucket>>,
+}
+
+impl AdmissionLimiter {
+    /// Counts one request on `route`: `notice` and `redeem` each against
+    /// `per_minute` in their own window at `now`; `operation` and `confirm`
+    /// against their shared bucket at `monotonic`. `Err` carries the
+    /// `Retry-After` in seconds (at least 1).
+    pub(crate) fn check(
+        &self,
+        route: AdmissionRoute,
+        now: UnixTime,
+        monotonic: Duration,
+        per_minute: u32,
+    ) -> Result<(), u64> {
+        match route {
+            AdmissionRoute::Notice => self.notice.check(now, per_minute),
+            AdmissionRoute::Redeem => self.redeem.check(now, per_minute),
+            AdmissionRoute::Operation | AdmissionRoute::Confirm => self
+                .signed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(|| {
+                    TokenBucket::new(ADMISSION_SIGNED_RATE, ADMISSION_SIGNED_BURST, monotonic)
+                })
+                .try_take(monotonic),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use stratum_node_core::NostrSecretKey;
+
+    /// Each admission route is limited; `notice` and `redeem` have their
+    /// own windows, and `operation` and `confirm` share one bucket.
+    #[test]
+    fn e2_15_every_admission_route_has_a_limit() {
+        let limiter = AdmissionLimiter::default();
+        let (now, mono) = (UnixTime::from_secs(1000), Duration::from_secs(7));
+        for route in [AdmissionRoute::Notice, AdmissionRoute::Redeem] {
+            assert_eq!(limiter.check(route, now, mono, 2), Ok(()), "{route:?} 1");
+            assert_eq!(limiter.check(route, now, mono, 2), Ok(()), "{route:?} 2");
+            assert_eq!(limiter.check(route, now, mono, 2), Err(60), "{route:?} 3");
+        }
+        for n in 0..ADMISSION_SIGNED_BURST {
+            let route = if n % 2 == 0 {
+                AdmissionRoute::Operation
+            } else {
+                AdmissionRoute::Confirm
+            };
+            assert_eq!(limiter.check(route, now, mono, 0), Ok(()), "signed {n}");
+        }
+        assert_eq!(
+            limiter.check(AdmissionRoute::Operation, now, mono, 0),
+            Err(1),
+            "the shared bucket is empty"
+        );
+        assert_eq!(
+            limiter.check(AdmissionRoute::Confirm, now, mono, 0),
+            Err(1),
+            "for confirm too"
+        );
+        let later = mono + Duration::from_millis(100);
+        assert_eq!(
+            limiter.check(AdmissionRoute::Confirm, now, later, 0),
+            Ok(()),
+            "one returned after a tenth of a second"
+        );
+        for name in ["notice", "redeem", "operation", "confirm"] {
+            assert!(AdmissionRoute::from_name(name).is_some(), "{name}");
+        }
+        for name in ["status", "redeem2", "", "Notice"] {
+            assert!(AdmissionRoute::from_name(name).is_none(), "{name:?}");
+        }
+    }
 
     fn key(byte: u8) -> DidNostr {
         NostrSecretKey::from_bytes(&[byte; 32])

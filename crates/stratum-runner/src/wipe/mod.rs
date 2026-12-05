@@ -18,10 +18,14 @@
 //! removes it. A report is JSON, one of:
 //!
 //! ```json
-//! {"mode":"check","version":1,"entries":0,"root_uid":65532,"root_mode":448,"f_type":61267,"total_bytes":1182793728,"avail_bytes":1077936128,"fsid":"0123456789abcdef"}
-//! {"mode":"wipe","version":1,"outcome":"emptied","entries_removed":1234,"blocked":[]}
-//! {"mode":"wipe","version":1,"outcome":"blocked","entries_removed":17,"blocked":[{"path":"a/b","reason":"mount_point"}]}
+//! {"mode":"check","version":1,"entries":0,"root_uid":65532,"root_mode":448,"f_type":61267,"total_bytes":1182793728,"avail_bytes":1077936128,"fsid":"0123456789abcdef","root_attributes":0,"root_flags":0}
+//! {"mode":"wipe","version":1,"outcome":"emptied","entries_removed":1234,"blocked":[],"f_type":61267,"fsid":"0123456789abcdef"}
+//! {"mode":"wipe","version":1,"outcome":"blocked","entries_removed":17,"blocked":[{"path":"a/b","reason":"mount_point"}],"f_type":61267,"fsid":"0123456789abcdef"}
 //! ```
+//!
+//! `fsid`, `f_type`, `root_attributes` and `root_flags` may be absent: a
+//! report without them still reads, and the runner then treats the slot's
+//! filesystem as not shown and its root as not shown clean.
 //!
 //! The service that starts the containers reads [`Report`]; the code that
 //! runs inside them writes it. Both sides use the types and
@@ -34,12 +38,25 @@
 //! root's mount, and deletes nothing where the kernel reports no mount
 //! IDs; it restores the permissions of a directory its owner made
 //! unreadable through a descriptor checked to be that directory, never by
-//! name; and it holds a fixed number of descriptors, and memory that
-//! grows only with depth (a few words a level), never with the size of a
-//! directory. It stops at the first entry it
-//! cannot remove and names it, with one of the fixed [`reasons`]. A
-//! root-level `lost+found` directory of another owner (the one
-//! `mkfs.ext4` makes) is kept, and neither wiped nor counted.
+//! name; and it holds a fixed number of descriptors and a bounded amount
+//! of memory, whatever the width or depth of the tree: it keeps no list of
+//! a directory's names, and it is never inside more than a fixed number of
+//! directories at once (one found deeper is first moved to the slot's
+//! root, under a name beginning `.stratum-wipe-hoisted-`). It stops at the
+//! first entry it cannot remove and names it, with one of the fixed
+//! [`reasons`]. A root-level `lost+found` directory of another owner (the
+//! one `mkfs.ext4` makes) is kept, and neither wiped nor counted.
+//!
+//! The slot's root is the one inode of the previous owner's that stays.
+//! Before a slot is reported `emptied` the root loses every extended
+//! attribute and inode flag its owner could set (`user.*` attributes,
+//! POSIX access and default ACLs) and gets mode 0700 exactly; `check-slot`
+//! reports any that a root carries, and the runner reserves no slot whose
+//! root carries one.
+//!
+//! A path in a report is printable ASCII and text only: bytes that are not
+//! UTF-8, control characters, invisible and direction-changing characters
+//! and the backslash are written `\xNN`.
 //!
 //! A slot is reported `emptied` only after the filesystem has been
 //! synchronised, so the deletions are on disk before the runner removes
@@ -53,6 +70,7 @@ use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, Write};
 use std::ops::ControlFlow;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -61,6 +79,7 @@ use serde::{Deserialize, Serialize};
 use stratum_work_wire::runner::{BlockedEntry, WIPE_REPORT_TARGET, WORKSPACE_TARGET};
 
 pub use check::filesystem_id;
+pub(crate) use walk::printable;
 
 /// The report format's version.
 pub const REPORT_VERSION: u32 = 1;
@@ -112,6 +131,43 @@ pub mod reasons {
     /// others names (a read error, an immutable file). The cause is
     /// written to the container's standard error only.
     pub const IO_ERROR: &str = "io_error";
+    /// Every entry is gone, but the slot's root (`.`) still carries an
+    /// extended attribute, an ACL or an inode flag its previous owner
+    /// set, or could not be given mode 0700. The slot is not called
+    /// emptied while its root carries anything of its previous owner's.
+    pub const ROOT_METADATA: &str = "root_metadata";
+}
+
+/// The mode of a fresh slot's root, and of the root of a slot a wipe
+/// reported emptied: 0700, the owner's alone.
+pub const SLOT_ROOT_MODE: u32 = walk::SLOT_ROOT_MODE;
+
+/// Which filesystem a descriptor is on, as a report names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filesystem {
+    /// The filesystem's type, `f_type` (ext4 is 0xEF53, 61267).
+    pub f_type: u64,
+    /// The filesystem's identity, as [`filesystem_id`] writes it.
+    pub fsid: Option<String>,
+}
+
+impl Filesystem {
+    /// Reads the filesystem `fd` is on; `None` when it cannot be read.
+    ///
+    /// ```
+    /// let here = std::fs::File::open(".")?;
+    /// let filesystem = stratum_runner::wipe::Filesystem::of(&here).expect("a filesystem");
+    /// assert_eq!(filesystem.fsid, stratum_runner::wipe::filesystem_id(&here));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn of<Fd: AsFd>(fd: Fd) -> Option<Self> {
+        let fd = fd.as_fd();
+        let f_type = u64::try_from(rustix::fs::fstatfs(fd).ok()?.f_type).ok()?;
+        Some(Self {
+            f_type,
+            fsid: filesystem_id(fd),
+        })
+    }
 }
 
 /// The paths `wipe-slot` and `check-slot` act on. The defaults are the
@@ -152,6 +208,41 @@ pub struct CheckReport {
     /// digits; `None` when the platform does not give it.
     #[serde(default)]
     pub fsid: Option<String>,
+    /// How many extended attributes the slot's root carries that its
+    /// owner could have set: `user.*` names and POSIX ACLs. `None` when
+    /// they could not be listed, which the runner treats as not clean.
+    #[serde(default)]
+    pub root_attributes: Option<u64>,
+    /// The inode flags set on the slot's root that its owner could have
+    /// set, as `FS_IOC_GETFLAGS` numbers them; 0 on a filesystem without
+    /// inode flags. `None` when they could not be read, which the runner
+    /// treats as not clean.
+    #[serde(default)]
+    pub root_flags: Option<u32>,
+}
+
+impl CheckReport {
+    /// Returns `true` when the slot's root is shown to carry nothing of a
+    /// previous owner's: mode [`SLOT_ROOT_MODE`] exactly, no extended
+    /// attribute or ACL its owner could set, and no such inode flag. A
+    /// report that does not say reads as not clean.
+    ///
+    /// ```
+    /// use stratum_runner::wipe::Report;
+    ///
+    /// let clean = br#"{"mode":"check","version":1,"entries":0,"root_uid":65532,"root_mode":448,"f_type":61267,"total_bytes":1,"avail_bytes":1,"root_attributes":0,"root_flags":0}"#;
+    /// let Ok(Report::Check(report)) = Report::parse(clean) else { panic!("a check report") };
+    /// assert!(report.root_is_clean());
+    ///
+    /// let silent = br#"{"mode":"check","version":1,"entries":0,"root_uid":65532,"root_mode":448,"f_type":61267,"total_bytes":1,"avail_bytes":1}"#;
+    /// let Ok(Report::Check(report)) = Report::parse(silent) else { panic!("a check report") };
+    /// assert!(!report.root_is_clean());
+    /// ```
+    pub fn root_is_clean(&self) -> bool {
+        self.root_mode == SLOT_ROOT_MODE
+            && self.root_attributes == Some(0)
+            && self.root_flags == Some(0)
+    }
 }
 
 /// How a wipe ended.
@@ -182,27 +273,60 @@ pub struct WipeReport {
     pub entries_removed: u64,
     /// The entry the wipe stopped at; empty when `emptied`.
     pub blocked: Vec<BlockedEntry>,
+    /// The type of the filesystem the wipe worked on, `f_type`, read from
+    /// the descriptor of the slot's root it removed everything through.
+    /// `None` when the root was never opened.
+    #[serde(default)]
+    pub f_type: Option<u64>,
+    /// That filesystem's identity, as [`CheckReport::fsid`] is written.
+    /// The runner deletes a slot's marker only when this is the
+    /// filesystem it sees at the slot itself.
+    #[serde(default)]
+    pub fsid: Option<String>,
 }
 
 impl WipeReport {
-    /// The report of a wipe that emptied the slot.
+    /// The report of a wipe that emptied the slot. It names no
+    /// filesystem; see [`on`](Self::on).
     pub fn emptied(entries_removed: u64) -> Self {
         Self {
             version: REPORT_VERSION,
             outcome: WipeOutcome::Emptied,
             entries_removed,
             blocked: Vec::new(),
+            f_type: None,
+            fsid: None,
         }
     }
 
-    /// The report of a wipe that stopped at `entry`.
+    /// The report of a wipe that stopped at `entry`. It names no
+    /// filesystem; see [`on`](Self::on).
     pub fn blocked(entries_removed: u64, entry: BlockedEntry) -> Self {
         Self {
             version: REPORT_VERSION,
             outcome: WipeOutcome::Blocked,
             entries_removed,
             blocked: vec![entry],
+            f_type: None,
+            fsid: None,
         }
+    }
+
+    /// The same report, naming the filesystem the wipe worked on.
+    ///
+    /// ```
+    /// use stratum_runner::wipe::{Filesystem, WipeReport};
+    ///
+    /// let filesystem = Filesystem { f_type: 0xEF53, fsid: Some("0123456789abcdef".to_owned()) };
+    /// let report = WipeReport::emptied(3).on(filesystem);
+    /// assert_eq!(report.f_type, Some(0xEF53));
+    /// assert_eq!(report.fsid.as_deref(), Some("0123456789abcdef"));
+    /// ```
+    #[must_use]
+    pub fn on(mut self, filesystem: Filesystem) -> Self {
+        self.f_type = Some(filesystem.f_type);
+        self.fsid = filesystem.fsid;
+        self
     }
 }
 
@@ -354,7 +478,8 @@ fn run_wipe(args: &SlotArgs, stop_after: Option<u64>) -> ExitCode {
         let removed = match stage {
             walk::Stage::Opened => 0,
             walk::Stage::Removed(removed) => removed,
-            walk::Stage::Emptied => return ControlFlow::Continue(()),
+            // A move to the root removes nothing.
+            walk::Stage::Hoisted(_) | walk::Stage::Emptied => return ControlFlow::Continue(()),
         };
         if stop_after == Some(removed) {
             ControlFlow::Break(())
@@ -367,6 +492,12 @@ fn run_wipe(args: &SlotArgs, stop_after: Option<u64>) -> ExitCode {
         walk::WalkEnd::Emptied => WipeReport::emptied(walked.removed),
         walk::WalkEnd::Blocked(entry) => WipeReport::blocked(walked.removed, entry.into()),
         walk::WalkEnd::Stopped => return ExitCode::from(EXIT_STOPPED),
+    };
+    // The filesystem of the root the walk opened and checked, so the
+    // runner can tell that what was emptied is the slot it sees.
+    let outcome = match walked.filesystem {
+        Some(filesystem) => outcome.on(filesystem),
+        None => outcome,
     };
     match report.write(&Report::Wipe(outcome)) {
         Ok(()) => ExitCode::SUCCESS,
@@ -440,6 +571,8 @@ mod tests {
             total_bytes: 1_182_793_728,
             avail_bytes: 1_077_936_128,
             fsid: Some("0123456789abcdef".to_owned()),
+            root_attributes: Some(0),
+            root_flags: Some(0),
         }
     }
 
@@ -459,6 +592,8 @@ mod tests {
         let plan = br#"{"version":1,"mode":"check","entries":0,"root_uid":65532,"root_mode":448,"f_type":61267,"total_bytes":1182793728,"avail_bytes":1077936128}"#;
         let mut expected = check();
         expected.fsid = None;
+        expected.root_attributes = None;
+        expected.root_flags = None;
         assert_eq!(
             Report::parse(plan),
             Ok(Report::Check(expected)),

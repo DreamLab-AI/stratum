@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use stratum_node_core::{
-    profile_owner, DidNostr, ErrorCode, PodPath, RequestTarget, UnverifiedRequest,
+    profile_owner, DidNostr, ErrorCode, PodPath, RequestTarget, Sha256Digest, UnverifiedRequest,
     PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
 };
 use tokio::net::TcpStream;
@@ -19,6 +19,7 @@ use crate::http::{
     parse_request_head, Conn, ConnectionEnd, HeadError, RequestHead, MAX_HEAD_BYTES,
 };
 use crate::log::{Entry, RouteClass};
+use crate::ratelimit::AdmissionRoute;
 use crate::replay::{ReserveError, REPLAY_RETENTION_SECS};
 use crate::upstream::{exchange, read_limited, relay, Outgoing, Target, UpstreamError};
 use crate::{len_u64, Shared};
@@ -200,6 +201,30 @@ impl Refusal {
             code.as_str(),
             "signed pod request rate limit exceeded",
             "pod_rate_limited",
+        )
+        .with_header("Retry-After", retry_after_secs.max(1).to_string())
+    }
+
+    /// 429 `rate_limited` on a tenant route: the member's bucket or the
+    /// node's is empty.
+    fn tenant_rate_limited(retry_after_secs: u64) -> Self {
+        let code = ErrorCode::RATE_LIMITED;
+        Self::new(
+            code.status(),
+            code.as_str(),
+            "tenant request rate limit exceeded",
+            "tenant_rate_limited",
+        )
+        .with_header("Retry-After", retry_after_secs.max(1).to_string())
+    }
+
+    /// 429 `too_many_requests` on an admission route.
+    fn admission_rate_limited(retry_after_secs: u64) -> Self {
+        Self::new(
+            429,
+            "too_many_requests",
+            "too many admission requests",
+            "rate_limited",
         )
         .with_header("Retry-After", retry_after_secs.max(1).to_string())
     }
@@ -437,7 +462,8 @@ impl From<Refusal> for Stop {
 /// The route a path names (decision 1, after the grammar).
 enum Route {
     Pod(PodPath),
-    Admission(String),
+    /// One of the admission routes the controller serves.
+    Admission(AdmissionRoute),
     /// A tenant route path, forwarded to `tenant.sock` (Step 3b-2).
     Tenant,
 }
@@ -449,15 +475,11 @@ fn classify(path: &str, target: &str, entry: &mut Entry) -> Result<Route, Refusa
     }
     if let Some(name) = path.strip_prefix(ADMISSION_PREFIX) {
         entry.route = RouteClass::Admission;
-        let valid = !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        return if valid {
-            Ok(Route::Admission(name.to_owned()))
-        } else {
-            Err(Refusal::not_found("not_found"))
-        };
+        // The allow-list names the routes the controller serves, exactly:
+        // any other name, however well formed, is not forwarded.
+        return AdmissionRoute::from_name(name)
+            .map(Route::Admission)
+            .ok_or_else(|| Refusal::not_found("not_found"));
     }
     match PodPath::parse(path) {
         Ok(pod) => {
@@ -524,14 +546,14 @@ async fn handle(
     check_host_origin(head, &directory)?;
     match route {
         Route::Pod(path) => pod(shared, conn, head, entry, &directory, path, listener).await,
-        Route::Admission(name) => {
+        Route::Admission(route) => {
             if listener == ListenerKind::Proxy {
                 return Err(Stop::Refuse(Refusal::app_forbidden(
                     "admission routes are not served on the proxy listener",
                     "proxy_admission_forbidden",
                 )));
             }
-            admission(shared, conn, head, entry, &directory, &name).await
+            admission(shared, conn, head, entry, &directory, route).await
         }
         Route::Tenant => tenant(shared, conn, head, entry, &directory, listener).await,
     }
@@ -560,13 +582,23 @@ fn tenant_methods(target: &str) -> (&'static [&'static str], &'static str) {
 /// 3. a method the route does not take (`HEAD` included): 405 with `Allow`;
 /// 4. the directory lease has run out: 503, because the membership check
 ///    below rests on the directory;
-/// 5. a requester that is not an `active` member: 403 `suspended` for a
-///    `suspended` one, 403 for anyone else (an unknown, provisioned or
-///    removed key, or no well-formed `Authorization`);
-/// 6. a body over 64 KiB: 413.
+/// 5. a claimed author that is not an `active` member: 403 `suspended` for
+///    a `suspended` one, 403 for anyone else (an unknown, provisioned or
+///    removed key, or no well-formed `Authorization`), before any signature
+///    work;
+/// 6. the signature, event ID, kind, tags, URL, method or time fails: 401,
+///    as on a pod route, and no requester is logged;
+/// 7. a declared body over 64 KiB: 413;
+/// 8. the member's bucket or the node's is empty: 429 `rate_limited` with
+///    `Retry-After`. A token is taken from each only here, after the
+///    signature, so that no one can spend a member's tokens by naming their
+///    key;
+/// 9. once the body is held: an event with a `payload` tag that is not the
+///    body's SHA-256: 401.
 ///
-/// The gate does not verify the signature: the controller does, against
-/// its canonical origin, and refuses any key that is not the
+/// The requester is recorded for the log at 6, so it is always a verified
+/// key. The controller verifies the request again, against its canonical
+/// origin, keeps the replay record, and refuses any key that is not the
 /// installation's owner. Only `Authorization`, `Content-Type` and
 /// `Content-Length` are forwarded, as on admission routes.
 async fn tenant(
@@ -583,10 +615,10 @@ async fn tenant(
             "proxy_tenant_forbidden",
         )));
     }
-    let author = head
+    let unverified = head
         .get("authorization")
-        .and_then(|auth| UnverifiedRequest::parse(auth, &shared.policy).ok())
-        .map(|unverified| unverified.claimed_author());
+        .and_then(|auth| UnverifiedRequest::parse(auth, &shared.policy).ok());
+    let author = unverified.as_ref().map(UnverifiedRequest::claimed_author);
     if let Some(author) = &author {
         if directory.is_app_key(author) || directory.is_conflicted(author) {
             return Err(Stop::Refuse(Refusal::app_forbidden(
@@ -602,7 +634,7 @@ async fn tenant(
     if !shared.state.lease_current(&*shared.clock) {
         return Err(Stop::Refuse(Refusal::lease_expired()));
     }
-    let Some(author) = author else {
+    let (Some(unverified), Some(author)) = (unverified, author) else {
         return Err(Stop::Refuse(Refusal::not_member()));
     };
     match directory.state(&author) {
@@ -615,8 +647,34 @@ async fn tenant(
         }
         _ => return Err(Stop::Refuse(Refusal::not_member())),
     }
-    entry.requester = Some(author.to_hex());
-    forward_to_controller(shared, conn, head, entry, directory).await
+    // The signature, over the canonical URL of the target as received.
+    // Until it holds, the author is only a claim: nothing is logged as the
+    // requester, no token is taken and nothing is forwarded.
+    let url = format!("{}{}", directory.origin.origin, head.target);
+    let checked = unverified
+        .verify_without_body(&RequestTarget::new(&head.method, &url), shared.clock.now())
+        .map_err(|_| Refusal::unauthorized("signed request is not valid", "bad_signature"))?;
+    let signer: DidNostr = checked.signer();
+    entry.requester = Some(signer.to_hex());
+    let length = controller_body_length(head)?;
+    if let Some(limiter) = shared.tenant_limiter.as_ref() {
+        limiter
+            .try_take(shared.clock.monotonic(), &signer, ListenerKind::Member)
+            .map_err(Refusal::tenant_rate_limited)?;
+    }
+    let body = read_admission_body(shared, conn, length, entry).await?;
+    // The gate holds the whole body, so a digest the event commits to is
+    // checked here and not left for the controller to find.
+    if checked
+        .claimed_payload()
+        .is_some_and(|claimed| claimed != Sha256Digest::of(&body))
+    {
+        return Err(Stop::Refuse(Refusal::unauthorized(
+            "signed request does not match its body",
+            "payload_mismatch",
+        )));
+    }
+    send_to_controller(shared, conn, head, entry, directory, body).await
 }
 
 #[expect(
@@ -892,13 +950,21 @@ async fn pod(
     Ok(respond(shared, conn, head, entry, answer).await)
 }
 
+/// An admission route: the method, the application-key refusal (E3b.9),
+/// the route's rate limit, then the body and the controller, which
+/// authenticates the request itself.
+///
+/// Every route is limited, for the whole gate, because the gate verifies
+/// no signature here and so has no principal to count by: `notice` and
+/// `redeem` each by the directory's `admission_requests_per_minute`,
+/// `operation` and `confirm` by the bucket they share.
 async fn admission(
     shared: &Arc<Shared>,
     conn: &mut Conn<TcpStream>,
     head: &RequestHead,
     entry: &mut Entry,
     directory: &Directory,
-    name: &str,
+    route: AdmissionRoute,
 ) -> Result<ConnectionEnd, Stop> {
     if !matches!(head.method.as_str(), "GET" | "HEAD" | "POST") {
         return Err(Stop::Refuse(Refusal::method_not_allowed("GET, HEAD, POST")));
@@ -915,44 +981,42 @@ async fn admission(
             }
         }
     }
-    if name == "redeem" {
-        shared
-            .limiter
-            .check(shared.clock.now(), directory.admission_requests_per_minute)
-            .map_err(|retry| {
-                Refusal::new(
-                    429,
-                    "too_many_requests",
-                    "too many admission requests",
-                    "rate_limited",
-                )
-                .with_header("Retry-After", retry.to_string())
-            })?;
-    }
-    forward_to_controller(shared, conn, head, entry, directory).await
+    shared
+        .admission_limiter
+        .check(
+            route,
+            shared.clock.now(),
+            shared.clock.monotonic(),
+            directory.admission_requests_per_minute,
+        )
+        .map_err(Refusal::admission_rate_limited)?;
+    let length = controller_body_length(head)?;
+    let body = read_admission_body(shared, conn, length, entry).await?;
+    send_to_controller(shared, conn, head, entry, directory, body).await
 }
 
-/// Reads a body of at most [`MAX_ADMISSION_BODY_BYTES`] (413 above it) and
-/// forwards the request to the controller's `tenant.sock` with
-/// `Authorization`, `Content-Type` and `Content-Length` only, then relays
-/// the answer: the tail of an admission or tenant route.
-async fn forward_to_controller(
+/// The declared length of a body bound for the controller: 413 above
+/// [`MAX_ADMISSION_BODY_BYTES`], decided from `Content-Length` with nothing
+/// read.
+fn controller_body_length(head: &RequestHead) -> Result<u64, Refusal> {
+    let length = head.content_length.unwrap_or(0);
+    if length > MAX_ADMISSION_BODY_BYTES {
+        return Err(too_large());
+    }
+    Ok(length)
+}
+
+/// Forwards the request, with the `body` already read, to the controller's
+/// `tenant.sock` with `Authorization`, `Content-Type` and `Content-Length`
+/// only, then relays the answer: the tail of an admission or tenant route.
+async fn send_to_controller(
     shared: &Arc<Shared>,
     conn: &mut Conn<TcpStream>,
     head: &RequestHead,
     entry: &mut Entry,
     directory: &Directory,
+    body: Vec<u8>,
 ) -> Result<ConnectionEnd, Stop> {
-    let length = head.content_length.unwrap_or(0);
-    if length > MAX_ADMISSION_BODY_BYTES {
-        return Err(Stop::Refuse(Refusal::new(
-            413,
-            "payload_too_large",
-            "request body is too large",
-            "too_large",
-        )));
-    }
-    let body = read_admission_body(shared, conn, length, entry).await?;
     let mut headers = Vec::new();
     if let Some(value) = head.get("authorization") {
         headers.push(("Authorization", value.to_owned()));

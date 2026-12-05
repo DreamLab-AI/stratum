@@ -10,9 +10,10 @@
 //!   only when their devices match and `statx` reports the same mount ID
 //!   for both; where the kernel reports no mount ID nothing is deleted;
 //! - the walk holds a fixed number of descriptors however deep the tree
-//!   is: the slot's root, the directory being emptied, and for a moment
-//!   its parent (reached through `..` and checked by device and inode), a
-//!   directory listing or a handle used to repair permissions.
+//!   is: the slot's root, the directory being emptied (its entries are
+//!   read through that same descriptor), and for a moment its parent
+//!   (reached through `..` and checked by device and inode), a directory
+//!   about to be entered or a handle used to repair permissions.
 //!
 //! What differs from purge:
 //!
@@ -25,19 +26,41 @@
 //!   descriptor: it must be the examined directory and on the root's
 //!   mount. Device and inode alone do not show a bind mount of the same
 //!   filesystem.
-//! - **Memory is bounded as well as descriptors.** The walk runs under a
-//!   memory limit on a tree its owner chose, so it never holds a whole
-//!   directory's names: it lists at most [`BATCH`] names, removes them and
-//!   lists again. An empty directory is removed with `rmdir` from its
-//!   parent without being opened, so the walk keeps no list of names per
-//!   level, only its device, inode and place in the shown path: after
-//!   emptying a directory it climbs, lists the parent again and removes
-//!   the now empty directory there.
+//! - **Memory is bounded as well as descriptors**, whatever the tree's
+//!   width or depth. The walk runs under a memory limit on a tree its
+//!   owner chose.
+//!   - *Width.* It never holds a directory's names: it reads one directory
+//!     stream, removing each entry as it is read, and when the stream ends
+//!     reads the directory again from its beginning. Only a reading from
+//!     the beginning that shows nothing proves a directory empty.
+//!   - *Depth.* An empty directory is removed with `rmdir` from its parent
+//!     without being opened, so a level costs only its device, inode, its
+//!     place in the shown path and the position in its parent's stream to
+//!     come back to. The walk is inside at most [`MAX_DEPTH`] directories
+//!     at once. A directory that would be one deeper is not entered: it is
+//!     moved, by one `renameat2` that replaces nothing, to a name of the
+//!     walk's own in the slot's root (on the same mount, or the move
+//!     fails), where it is an entry like any other and is emptied later
+//!     from depth one. A walk killed after such a move leaves an ordinary
+//!     directory in the root, which the next run removes.
+//! - **Time is linear in the number of entries.** After emptying a
+//!   directory the walk climbs and resumes its parent's stream at the
+//!   position of the directory it left, instead of reading the parent
+//!   from its beginning. A position the filesystem does not honour costs
+//!   time only: every entry is examined afresh wherever it is read.
 //! - **The walk stops at the first entry it cannot remove** and names it,
 //!   with one of the fixed [`reasons`](super::reasons).
 //! - A root-level `lost+found` directory of another owner is kept and not
 //!   counted: `mkfs.ext4` makes it as host root, and this user can neither
 //!   read nor remove it.
+//! - **The root's own inode is cleaned.** Before a slot is called emptied
+//!   its root loses every extended attribute and inode flag its owner
+//!   could have set (`user.*`, POSIX ACLs), and its mode is set to
+//!   [`SLOT_ROOT_MODE`] exactly. If any of that cannot be done the wipe is
+//!   blocked at `.`.
+//! - **A shown path is printable.** [`render`] escapes every byte that is
+//!   not valid UTF-8, every control character, every invisible or
+//!   direction-changing character and the backslash itself as `\xNN`.
 
 use std::ffi::{CStr, CString};
 use std::fmt::{Display, Write as _};
@@ -47,16 +70,49 @@ use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, StatxFlags, CWD};
+use rustix::fs::{
+    AtFlags, Dir, FileType, IFlags, Mode, OFlags, RenameFlags, ResolveFlags, SeekFrom, StatxFlags,
+    CWD,
+};
 use rustix::io::Errno;
 use stratum_work_wire::runner::BlockedEntry;
 
-use super::reasons;
+use super::{reasons, Filesystem};
 
-/// The most names read from a directory before they are removed. It bounds
-/// the walk's memory: a name is at most 255 bytes, so a batch is under
-/// 100 KiB whatever the directory holds.
-const BATCH: usize = 256;
+/// The most directories below the slot's root the walk is inside at once.
+///
+/// A level costs one [`Level`] (32 bytes), so the levels never take more
+/// than 128 KiB of the wipe container's 256 MiB, however deep the tree
+/// its owner left. A directory one deeper than this is moved to the
+/// slot's root instead of being entered (see [`Walk::hoist`]).
+///
+/// The value is above anything a path can name: `PATH_MAX` is 4096 bytes
+/// and a level takes at least two, so a tree deeper than about 2000
+/// levels can only have been built by descriptor, on purpose. It is kept
+/// low for time as well as memory. Opening `..` costs the kernel a walk
+/// over every ancestor when the mount's root is not the filesystem's own
+/// root (`path_connected`); the limit bounds that walk. Raising the value
+/// raises both costs in proportion; lowering it costs one `rename` for
+/// each directory found at the limit.
+pub(super) const MAX_DEPTH: usize = 4_096;
+
+/// What the name of a directory moved to the slot's root begins with; a
+/// number the walk counts up follows. A name of that form already in the
+/// root is never replaced: the walk takes the next number.
+pub(super) const HOISTED_PREFIX: &str = ".stratum-wipe-hoisted-";
+
+/// The mode of a fresh slot's root, and of the root of a slot reported
+/// emptied: the owner's alone, with no set-ID or sticky bit.
+pub(super) const SLOT_ROOT_MODE: u32 = 0o700;
+
+/// The most bytes the kernel returns for one file's attribute names
+/// (`XATTR_LIST_MAX`).
+const XATTR_LIST_MAX: usize = 65_536;
+
+/// `FS_CASEFOLD_FL`: names in the directory compare without case. Its
+/// owner can set it on an empty directory of a filesystem with the
+/// feature; rustix does not name it.
+const CASEFOLD_FLAG: u32 = 0x4000_0000;
 
 /// The most bytes of an entry's path a report carries.
 pub(super) const PATH_SHOWN_MAX: usize = 1024;
@@ -67,7 +123,7 @@ const PATH_KEPT_MAX: usize = PATH_SHOWN_MAX + 8;
 
 /// Read, write and search for the owner: what the walk needs on a
 /// directory it empties.
-const OWNER_RWX: u32 = 0o700;
+const OWNER_RWX: u32 = SLOT_ROOT_MODE;
 
 /// The permission bits of a mode, with set-user-ID, set-group-ID and
 /// sticky.
@@ -247,42 +303,353 @@ fn chmod_handle(handle: BorrowedFd<'_>, mode: u32) -> bool {
         && meta_at(handle, c"").is_ok_and(|meta| meta.mode == mode & PERMISSION_BITS)
 }
 
-/// Up to [`BATCH`] names in `dir`, without `.`, `..` and the names in
-/// `skip`.
-fn list_batch(dir: BorrowedFd<'_>, skip: &[CString]) -> io::Result<Vec<CString>> {
-    let mut names = Vec::new();
-    for entry in Dir::read_from(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == c"." || name == c".." || skip.iter().any(|kept| kept.as_c_str() == name) {
-            continue;
-        }
-        names.push(name.to_owned());
-        if names.len() == BATCH {
-            break;
+/// Moves the directory `name` in `dir` to `target` in `root`, replacing
+/// nothing: `EEXIST` when the target name is taken.
+///
+/// Where the kernel or the filesystem has no `renameat2` the target is
+/// examined first and a plain `rename` follows; nothing else writes to the
+/// slot while it is wiped, and a plain `rename` of a directory can at most
+/// replace an empty directory.
+fn rename_no_replace(
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    root: BorrowedFd<'_>,
+    target: &CStr,
+) -> rustix::io::Result<()> {
+    if renameat2_usable() {
+        let moved = rustix::fs::renameat_with(dir, name, root, target, RenameFlags::NOREPLACE);
+        if !matches!(moved, Err(Errno::NOSYS | Errno::INVAL)) {
+            return moved;
         }
     }
-    Ok(names)
+    match rustix::fs::statx(root, target, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::TYPE) {
+        Ok(_) => Err(Errno::EXIST),
+        Err(Errno::NOENT) => rustix::fs::renameat(dir, name, root, target),
+        Err(err) => Err(err),
+    }
 }
 
-/// A path for a report: valid UTF-8 as it is, any other byte as `\xNN`,
-/// cut before [`PATH_SHOWN_MAX`] bytes without splitting a character or an
-/// escape.
+/// Whether `renameat2` may be tried.
+fn renameat2_usable() -> bool {
+    #[cfg(test)]
+    if seam::renameat2_hidden() {
+        return false;
+    }
+    true
+}
+
+/// Whether an extended attribute of this name is one a directory's owner
+/// can set without a capability: the `user.` namespace, and the POSIX
+/// access and default ACLs. Other namespaces (`security.`, `trusted.`)
+/// need a capability no job has, and may be the host's own labels.
+fn is_tenant_attribute(name: &[u8]) -> bool {
+    name.starts_with(b"user.") || name.starts_with(b"system.posix_acl_")
+}
+
+/// The names of the extended attributes on `fd` that its owner could have
+/// set. None on a filesystem without extended attributes.
+///
+/// # Errors
+///
+/// The listing's error: the attributes are then not known to be absent.
+pub(super) fn tenant_attributes(fd: BorrowedFd<'_>) -> rustix::io::Result<Vec<CString>> {
+    let mut buffer = vec![0_u8; XATTR_LIST_MAX];
+    let len = match rustix::fs::flistxattr(fd, &mut buffer[..]) {
+        Ok(len) => len,
+        Err(Errno::NOTSUP) => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let listed = buffer.get(..len).unwrap_or(&buffer);
+    Ok(listed
+        .split(|byte| *byte == 0)
+        .filter(|name| is_tenant_attribute(name))
+        .filter_map(|name| CString::new(name).ok())
+        .collect())
+}
+
+/// The inode flags a directory's owner can set without a capability.
+/// Immutable and append-only need `CAP_LINUX_IMMUTABLE` and journalled
+/// data `CAP_SYS_RESOURCE`, which no job has; the flags the filesystem
+/// sets itself (an indexed directory, extents) are not the owner's.
+fn tenant_flags() -> IFlags {
+    IFlags::SYNC
+        | IFlags::DIRSYNC
+        | IFlags::NOATIME
+        | IFlags::NODUMP
+        | IFlags::NOCOW
+        | IFlags::COMPRESSED
+        | IFlags::NOTAIL
+        | IFlags::SECURE_REMOVAL
+        | IFlags::UNRM
+        | IFlags::TOPDIR
+        | IFlags::PROJECT_INHERIT
+        | IFlags::from_bits_retain(CASEFOLD_FLAG)
+}
+
+/// All the inode flags of `fd`; none on a filesystem that has no inode
+/// flags.
+fn inode_flags(fd: BorrowedFd<'_>) -> rustix::io::Result<IFlags> {
+    #[cfg(test)]
+    if let Some(flags) = seam::root_flags() {
+        return Ok(IFlags::from_bits_retain(flags));
+    }
+    match rustix::fs::ioctl_getflags(fd) {
+        Ok(flags) => Ok(flags),
+        Err(Errno::NOTTY | Errno::NOTSUP) => Ok(IFlags::empty()),
+        Err(err) => Err(err),
+    }
+}
+
+/// The inode flags set on `fd` that its owner could have set, as
+/// `FS_IOC_GETFLAGS` gives them. Zero on a filesystem without inode flags.
+///
+/// # Errors
+///
+/// The read's error: the flags are then not known to be clear.
+pub(super) fn tenant_flags_set(fd: BorrowedFd<'_>) -> rustix::io::Result<u32> {
+    Ok((inode_flags(fd)? & tenant_flags()).bits())
+}
+
+/// Removes from the directory `fd` every extended attribute and inode
+/// flag its owner could have set. What it could not remove is found by the
+/// caller's own look afterwards.
+fn clear_tenant_metadata(fd: BorrowedFd<'_>) {
+    #[cfg(test)]
+    if seam::root_metadata_kept() {
+        return;
+    }
+    let complain = |what: &str, err: Errno| {
+        let _ = writeln!(
+            io::stderr(),
+            "stratum-runner wipe-slot: {what} the slot's root failed: {err}"
+        );
+    };
+    match tenant_attributes(fd) {
+        Ok(names) => {
+            for name in names {
+                // Removing the access ACL leaves the mode's own bits; the
+                // caller sets the mode afterwards.
+                match rustix::fs::fremovexattr(fd, name.as_c_str()) {
+                    Ok(()) | Err(Errno::NODATA) => {}
+                    Err(err) => complain("removing an extended attribute of", err),
+                }
+            }
+        }
+        Err(err) => complain("listing the extended attributes of", err),
+    }
+    match inode_flags(fd) {
+        Ok(flags) if flags.intersects(tenant_flags()) => {
+            if let Err(err) = rustix::fs::ioctl_setflags(fd, flags.difference(tenant_flags())) {
+                complain("clearing the inode flags of", err);
+            }
+        }
+        Ok(_) => {}
+        Err(err) => complain("reading the inode flags of", err),
+    }
+}
+
+/// One reading of a directory, entry by entry, through a descriptor of
+/// the directory that it owns.
+///
+/// Entries are removed while the stream is read. A stream may then skip or
+/// repeat entries that were added or removed, never ones left alone, so
+/// the end of a stream is not proof of an empty directory: only a pass
+/// that began at the directory's beginning and showed no entry is. Memory
+/// is one buffer of directory entries, whatever the directory holds
+/// (rustix stops growing it at 1024 entry headers' worth, some tens of
+/// KiB).
+struct Listing {
+    dir: Dir,
+    /// The stream position after the last entry read: where the next entry
+    /// is, as `d_off` gives it.
+    position: u64,
+    /// Whether this pass began at the directory's beginning.
+    from_start: bool,
+    /// Whether this pass showed an entry the walk does not keep.
+    seen: bool,
+    /// Whether this pass removed an entry, moved one or was left for a
+    /// directory below.
+    progressed: bool,
+}
+
+impl std::fmt::Debug for Listing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listing")
+            .field("position", &self.position)
+            .field("from_start", &self.from_start)
+            .field("seen", &self.seen)
+            .field("progressed", &self.progressed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Listing {
+    /// Reads the directory `fd` from `position`: 0 is its beginning, and
+    /// anything else a position an earlier reading of it gave. A position
+    /// the filesystem will not seek to is read as the beginning, which
+    /// costs time and nothing else.
+    fn open(fd: OwnedFd, position: u64) -> rustix::io::Result<Self> {
+        #[cfg(test)]
+        seam::count_listing();
+        let position = match position {
+            0 => 0,
+            wanted => match rustix::fs::seek(&fd, SeekFrom::Start(wanted)) {
+                Ok(_) => wanted,
+                Err(_) => rustix::fs::seek(&fd, SeekFrom::Start(0))?,
+            },
+        };
+        #[cfg(test)]
+        if position == 0 {
+            seam::count_from_start();
+        }
+        Ok(Self {
+            dir: Dir::new(fd)?,
+            position,
+            from_start: position == 0,
+            seen: false,
+            progressed: false,
+        })
+    }
+
+    /// The directory itself, for calls relative to it. They neither read
+    /// nor move the stream.
+    fn fd(&self) -> rustix::io::Result<BorrowedFd<'_>> {
+        self.dir.fd()
+    }
+
+    /// The next name that is not `.` or `..`, and the position it was read
+    /// from; `None` at the end of this pass.
+    fn next(&mut self) -> rustix::io::Result<Option<(CString, u64)>> {
+        loop {
+            let Some(entry) = self.dir.read() else {
+                return Ok(None);
+            };
+            let entry = entry?;
+            let before = self.position;
+            // A position that cannot be a position reads as the
+            // beginning, which is always a place to resume from.
+            self.position = u64::try_from(entry.offset()).unwrap_or(0);
+            #[cfg(test)]
+            seam::count_read();
+            let name = entry.file_name();
+            if name != c"." && name != c".." {
+                return Ok(Some((name.to_owned(), before)));
+            }
+        }
+    }
+
+    /// At the end of a pass: whether it proves the directory empty. Only
+    /// a pass from the directory's beginning that showed no entry does.
+    fn shows_empty(&self) -> bool {
+        self.from_start && !self.seen
+    }
+
+    /// Begins another pass, at the directory's beginning.
+    fn restart(&mut self) {
+        #[cfg(test)]
+        seam::count_from_start();
+        self.dir.rewind();
+        self.position = 0;
+        self.from_start = true;
+        self.seen = false;
+        self.progressed = false;
+    }
+}
+
+/// Whether `ch` could change how the text around it is shown: a control
+/// character (C0, DEL, C1), a character that is invisible or breaks a
+/// line, or one that changes the direction of text.
+fn is_unsafe_to_show(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// A path for a report, in printable characters only.
+///
+/// Text is kept as it is. Every byte that is not valid UTF-8, every byte
+/// of a character that is [unsafe to show](is_unsafe_to_show) and every
+/// backslash is written `\xNN`, so a backslash in the result always begins
+/// an escape the walk wrote. The result is cut before [`PATH_SHOWN_MAX`]
+/// bytes without splitting a character or an escape.
+///
+/// This is the one place a tenant's file name becomes text: the wipe
+/// report's `blocked[].path`, which the runner passes on as the
+/// `blocked` entries of `workspace_wipe_incomplete`, and the wipe
+/// container's standard error.
 pub(super) fn render(raw: &[u8]) -> String {
     let mut out = String::new();
+    // `false` when the escape does not fit. Writing to a `String` cannot
+    // fail.
+    let escape = |out: &mut String, byte: u8| {
+        let fits = out.len() + 4 <= PATH_SHOWN_MAX;
+        if fits {
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+        fits
+    };
     for chunk in raw.utf8_chunks() {
         for ch in chunk.valid().chars() {
-            if out.len() + ch.len_utf8() > PATH_SHOWN_MAX {
-                return out;
+            if ch == '\\' || is_unsafe_to_show(ch) {
+                let mut bytes = [0_u8; 4];
+                let encoded = ch.encode_utf8(&mut bytes).as_bytes();
+                // A character's escapes are shown together or not at all.
+                if out.len() + 4 * encoded.len() > PATH_SHOWN_MAX {
+                    return out;
+                }
+                for byte in encoded {
+                    escape(&mut out, *byte);
+                }
+            } else {
+                if out.len() + ch.len_utf8() > PATH_SHOWN_MAX {
+                    return out;
+                }
+                out.push(ch);
             }
-            out.push(ch);
         }
         for byte in chunk.invalid() {
-            if out.len() + 4 > PATH_SHOWN_MAX {
+            if !escape(&mut out, *byte) {
                 return out;
             }
-            // Writing to a `String` cannot fail.
-            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    out
+}
+
+/// `text` with every character that is [unsafe to show](is_unsafe_to_show)
+/// written as the `\xNN` of its bytes, cut as [`render`] cuts.
+///
+/// [`render`] already writes a path this way, and this changes nothing in
+/// what it wrote (a backslash is kept, so its escapes stay as they are).
+/// The runner applies it to what it reads from a wipe report before
+/// passing it on, so the answer of `POST /v1/slots/{slot}/wipe` is
+/// printable whatever wrote the report file.
+pub(crate) fn printable(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if is_unsafe_to_show(ch) {
+            let mut bytes = [0_u8; 4];
+            let encoded = ch.encode_utf8(&mut bytes).as_bytes();
+            if out.len() + 4 * encoded.len() > PATH_SHOWN_MAX {
+                break;
+            }
+            for byte in encoded {
+                // Writing to a `String` cannot fail.
+                let _ = write!(out, "\\x{byte:02x}");
+            }
+        } else {
+            if out.len() + ch.len_utf8() > PATH_SHOWN_MAX {
+                break;
+            }
+            out.push(ch);
         }
     }
     out
@@ -361,6 +728,9 @@ pub(super) enum Stage {
     Opened,
     /// One more entry is gone; the count so far.
     Removed(u64),
+    /// One more directory at the depth limit was moved to the slot's
+    /// root; how many so far.
+    Hoisted(u64),
     /// Every entry is gone; the filesystem is not yet synchronised.
     Emptied,
 }
@@ -385,6 +755,12 @@ pub(super) struct Walked {
     /// The entries this run removed.
     pub(super) removed: u64,
     pub(super) end: WalkEnd,
+    /// The filesystem of the slot's root, read from the descriptor the
+    /// walk emptied; `None` when the root was never opened.
+    pub(super) filesystem: Option<Filesystem>,
+    /// The most bytes of per-level state the walk held room for at once:
+    /// what its depth costs in memory.
+    pub(super) level_bytes_peak: usize,
 }
 
 /// Why the walk stops early.
@@ -440,15 +816,31 @@ enum Place {
     Below,
 }
 
-/// One directory below the slot's root that the walk is inside.
+/// One directory below the slot's root that the walk is inside. This is
+/// all the walk keeps per level; [`MAX_DEPTH`] bounds how many there are.
 #[derive(Debug)]
 struct Level {
     /// Its device and inode, checked when the walk climbs back to it.
     id: (u64, u64),
     /// Leaves it in the shown path.
     mark: usize,
-    /// Whether a listing of it ever showed an entry.
-    listed: bool,
+    /// Where its entry is in its parent's stream: the parent is read on
+    /// from there once this directory is empty.
+    resume: u64,
+}
+
+/// What a walk counts as it goes.
+#[derive(Debug, Default)]
+struct Tally {
+    /// The entries removed.
+    removed: u64,
+    /// The directories moved to the slot's root.
+    hoisted: u64,
+    /// The next number for a moved directory's name. It never goes back,
+    /// so no name is tried twice in one run.
+    next_name: u64,
+    /// See [`Walked::level_bytes_peak`].
+    level_bytes_peak: usize,
 }
 
 /// What every step of one walk compares against.
@@ -458,6 +850,18 @@ struct Walk {
     root: Meta,
     /// This process's user.
     uid: u32,
+    /// The most directories below the root the walk is inside at once: at
+    /// least one, and [`MAX_DEPTH`] outside tests.
+    max_depth: usize,
+}
+
+/// The depth limit of a walk.
+fn max_depth() -> usize {
+    #[cfg(test)]
+    if let Some(depth) = seam::max_depth() {
+        return depth.max(1);
+    }
+    MAX_DEPTH
 }
 
 impl Walk {
@@ -602,78 +1006,148 @@ impl Walk {
         Ok(up)
     }
 
-    /// Removes every entry below `root`, counting into `removed`.
-    fn empty(&self, root: &OwnedFd, removed: &mut u64, hook: &mut Hook<'_>) -> Result<(), Stop> {
-        // The directory being emptied, when it is not the root.
-        let mut below: Option<OwnedFd> = None;
-        let mut levels: Vec<Level> = Vec::new();
-        // Root-level names left alone.
-        let mut kept: Vec<CString> = Vec::new();
-        let mut shown = Shown::default();
+    /// Moves the directory `name` in `dir`, which is at the depth limit,
+    /// to a fresh name in the slot's root, so the walk never goes deeper
+    /// than [`MAX_DEPTH`].
+    ///
+    /// The name is [`HOISTED_PREFIX`] and the walk's own count. The move
+    /// replaces nothing: a name of that form its owner left in the root
+    /// only makes the walk take the next number, and since the count never
+    /// goes back, such names cost one refused call each in a whole run. A
+    /// move cannot leave the filesystem (`EXDEV` is reported as a mount
+    /// point), needs no permission the walk did not already repair, and is
+    /// one system call. The moved directory is not entered here: it is
+    /// found again when the root is read, and examined like any entry.
+    fn hoist(
+        dir: BorrowedFd<'_>,
+        name: &CStr,
+        root: BorrowedFd<'_>,
+        tally: &mut Tally,
+        shown: &dyn Fn() -> String,
+    ) -> Result<(), Stop> {
         loop {
-            let current = below.as_ref().map_or(root.as_fd(), AsFd::as_fd);
-            let skip: &[CString] = if levels.is_empty() { &kept } else { &[] };
-            let names = list_batch(current, skip)
+            let target = CString::new(format!("{HOISTED_PREFIX}{}", tally.next_name))
+                .map_err(|err| failed(shown(), "naming the moved directory", err))?;
+            tally.next_name = tally.next_name.saturating_add(1);
+            match rename_no_replace(dir, name, root, &target) {
+                Ok(()) => {
+                    tally.hoisted += 1;
+                    return Ok(());
+                }
+                // Gone since it was opened: nothing is left to move.
+                Err(Errno::NOENT) => return Ok(()),
+                // The name is taken: the next number.
+                Err(Errno::EXIST | Errno::NOTEMPTY) if tally.next_name < u64::MAX => {}
+                Err(Errno::XDEV) => return Err(blocked(shown(), reasons::MOUNT_POINT)),
+                Err(err) => {
+                    return Err(failed(
+                        shown(),
+                        "moving the directory to the slot's root",
+                        err,
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Opens a reading of the directory `fd` from `position`; `shown` is
+    /// that directory.
+    fn list(fd: OwnedFd, position: u64, shown: &Shown) -> Result<Listing, Stop> {
+        Listing::open(fd, position)
+            .map_err(|err| failed(shown.here(), "reading the directory", err))
+    }
+
+    /// Removes every entry below `root`, counting into `tally`.
+    fn empty(&self, root: &OwnedFd, tally: &mut Tally, hook: &mut Hook<'_>) -> Result<(), Stop> {
+        let mut levels: Vec<Level> = Vec::new();
+        let mut shown = Shown::default();
+        // The root is read through a descriptor of its own, so the one
+        // the caller holds keeps no position.
+        let first = open_dir_at(root.as_fd(), c".")
+            .map_err(|err| failed(shown.here(), "opening the slot to read it", err))?;
+        // The directory being emptied.
+        let mut listing = Self::list(first, 0, &shown)?;
+        // Whether any reading of that directory, since the walk entered
+        // it, showed an entry. The root may be empty from the start.
+        let mut ever_listed = true;
+        loop {
+            let next = listing
+                .next()
                 .map_err(|err| failed(shown.here(), "listing the directory", err))?;
-            if names.is_empty() {
+            let Some((name, before)) = next else {
+                if !listing.shows_empty() {
+                    if listing.seen && !listing.progressed {
+                        // Every name shown was gone when examined: a
+                        // listing that does not follow the directory
+                        // would never end.
+                        return Err(blocked(shown.here(), reasons::CHANGED));
+                    }
+                    // The end of a stream proves nothing while entries
+                    // were being removed: read from the beginning.
+                    listing.restart();
+                    continue;
+                }
+                // Read from its beginning, the directory shows nothing.
                 let Some(level) = levels.pop() else {
                     return Ok(());
                 };
-                if !level.listed {
-                    // `rmdir` said it held entries and a listing shows
-                    // none: going round again would never end.
+                if !ever_listed {
+                    // `rmdir` said it held entries and no reading shows
+                    // one: going round again would never end.
                     return Err(blocked(shown.here(), reasons::CHANGED));
                 }
                 shown.truncate(level.mark);
                 let parent = levels.last().map_or(self.root.id(), |level| level.id);
-                let up = self.climb(current, parent, &|| shown.here())?;
-                // Back in the parent, the next listing finds the directory
-                // just emptied and removes it.
-                below = (!levels.is_empty()).then_some(up);
+                let here = listing
+                    .fd()
+                    .map_err(|err| failed(shown.here(), "returning to the directory", err))?;
+                let up = self.climb(here, parent, &|| shown.here())?;
+                // Back in the parent, at the entry of the directory just
+                // emptied: the next name read is that directory, and it
+                // is removed.
+                listing = Self::list(up, level.resume, &shown)?;
+                ever_listed = true;
                 continue;
-            }
-            if let Some(level) = levels.last_mut() {
-                level.listed = true;
-            }
+            };
+            ever_listed = true;
             let place = if levels.is_empty() {
                 Place::Root
             } else {
                 Place::Below
             };
-            let mut progressed = false;
-            let mut descend = None;
-            for name in names {
-                match self.examine(current, &name, place, &|| shown.child(&name))? {
-                    Entry::Gone => {}
-                    Entry::Removed => {
-                        progressed = true;
-                        *removed += 1;
-                        at(hook, Stage::Removed(*removed))?;
-                    }
-                    Entry::Kept => {
-                        progressed = true;
-                        kept.push(name);
-                    }
-                    Entry::Directory(fd, meta) => {
-                        descend = Some((fd, meta, name));
-                        break;
-                    }
+            let current = listing
+                .fd()
+                .map_err(|err| failed(shown.here(), "using the directory", err))?;
+            match self.examine(current, &name, place, &|| shown.child(&name))? {
+                Entry::Gone => listing.seen = true,
+                Entry::Kept => {}
+                Entry::Removed => {
+                    listing.seen = true;
+                    listing.progressed = true;
+                    tally.removed += 1;
+                    at(hook, Stage::Removed(tally.removed))?;
                 }
-            }
-            match descend {
-                Some((fd, meta, name)) => {
+                Entry::Directory(fd, _) if levels.len() >= self.max_depth => {
+                    // One level too deep to enter: it goes to the root.
+                    drop(fd);
+                    Self::hoist(current, &name, root.as_fd(), tally, &|| shown.child(&name))?;
+                    listing.seen = true;
+                    listing.progressed = true;
+                    at(hook, Stage::Hoisted(tally.hoisted))?;
+                }
+                Entry::Directory(fd, meta) => {
                     let mark = shown.push(&name);
                     levels.push(Level {
                         id: meta.id(),
                         mark,
-                        listed: false,
+                        resume: before,
                     });
-                    below = Some(fd);
+                    tally.level_bytes_peak = tally
+                        .level_bytes_peak
+                        .max(levels.capacity().saturating_mul(size_of::<Level>()));
+                    listing = Self::list(fd, 0, &shown)?;
+                    ever_listed = false;
                 }
-                // Every listed name was gone when examined: a listing that
-                // does not follow the directory would never end either.
-                None if !progressed => return Err(blocked(shown.here(), reasons::CHANGED)),
-                None => {}
             }
         }
     }
@@ -710,7 +1184,11 @@ fn open_root(workspace: &Path, uid: u32) -> Result<(OwnedFd, Meta), Stop> {
     }
     let handle = open_handle(CWD, &path)
         .map_err(|err| failed(here(), "opening a handle on the slot", err))?;
-    let walk = Walk { root: seen, uid };
+    let walk = Walk {
+        root: seen,
+        uid,
+        max_depth: max_depth(),
+    };
     if seen.mode & OWNER_RWX == OWNER_RWX {
         let held = meta_at(handle.as_fd(), c"")
             .map_err(|err| failed(here(), "examining the slot's handle", err))?;
@@ -732,14 +1210,27 @@ fn open_root(workspace: &Path, uid: u32) -> Result<(OwnedFd, Meta), Stop> {
     Ok((root, opened))
 }
 
-/// Sets the emptied root's mode back to the owner's alone and
-/// synchronises the filesystem, so the deletions are on disk before
-/// anyone is told the slot is empty.
+/// Cleans the emptied root's own inode and synchronises the filesystem,
+/// so the deletions are on disk before anyone is told the slot is empty.
+///
+/// The root is the one inode the previous owner owned that a wipe does not
+/// delete. It loses every extended attribute and inode flag its owner
+/// could set, its mode becomes [`SLOT_ROOT_MODE`], and all three are read
+/// back: anything left is blocked [`reasons::ROOT_METADATA`] at `.`.
 fn finish(root: &OwnedFd, hook: &mut Hook<'_>) -> Result<(), Stop> {
     let here = || ".".to_owned();
     at(hook, Stage::Emptied)?;
-    rustix::fs::fchmod(root, Mode::from_raw_mode(OWNER_RWX))
+    clear_tenant_metadata(root.as_fd());
+    // After the attributes: removing an access ACL leaves the group bits
+    // it masked.
+    rustix::fs::fchmod(root, Mode::from_raw_mode(SLOT_ROOT_MODE))
         .map_err(|err| failed(here(), "setting the slot's mode", err))?;
+    let clean = meta_at(root.as_fd(), c"").is_ok_and(|meta| meta.mode == SLOT_ROOT_MODE)
+        && tenant_attributes(root.as_fd()).is_ok_and(|names| names.is_empty())
+        && tenant_flags_set(root.as_fd()).is_ok_and(|flags| flags == 0);
+    if !clean {
+        return Err(blocked(here(), reasons::ROOT_METADATA));
+    }
     sync_filesystem(root.as_fd()).map_err(|err| {
         let _ = writeln!(
             io::stderr(),
@@ -757,12 +1248,19 @@ fn finish(root: &OwnedFd, hook: &mut Hook<'_>) -> Result<(), Stop> {
 /// success. Nothing here returns an error: every refusal names an entry.
 pub(super) fn wipe(workspace: &Path, hook: &mut Hook<'_>) -> Walked {
     let uid = rustix::process::getuid().as_raw();
-    let mut removed = 0;
+    let mut tally = Tally::default();
+    let mut filesystem = None;
     let end = match open_root(workspace, uid) {
         Ok((root, meta)) => {
-            let walk = Walk { root: meta, uid };
+            // Of the descriptor everything below is removed through.
+            filesystem = Filesystem::of(&root);
+            let walk = Walk {
+                root: meta,
+                uid,
+                max_depth: max_depth(),
+            };
             let emptied = at(hook, Stage::Opened)
-                .and_then(|()| walk.empty(&root, &mut removed, hook))
+                .and_then(|()| walk.empty(&root, &mut tally, hook))
                 .and_then(|()| finish(&root, hook));
             match emptied {
                 Ok(()) => WalkEnd::Emptied,
@@ -778,7 +1276,12 @@ pub(super) fn wipe(workspace: &Path, hook: &mut Hook<'_>) -> Walked {
         Err(Stop::Blocked(entry)) => WalkEnd::Blocked(entry),
         Err(Stop::Hook) => WalkEnd::Stopped,
     };
-    Walked { removed, end }
+    Walked {
+        removed: tally.removed,
+        end,
+        filesystem,
+        level_bytes_peak: tally.level_bytes_peak,
+    }
 }
 
 /// Test seams, for this thread only: make `statx` appear to report no
@@ -801,6 +1304,87 @@ pub(super) mod seam {
         static NO_OPENAT2: Cell<bool> = const { Cell::new(false) };
         static NO_PROC_FD: Cell<bool> = const { Cell::new(false) };
         static SYNC_FAILS: Cell<bool> = const { Cell::new(false) };
+        static NO_RENAMEAT2: Cell<bool> = const { Cell::new(false) };
+        static MAX_DEPTH: Cell<Option<usize>> = const { Cell::new(None) };
+        static KEEP_ROOT_METADATA: Cell<bool> = const { Cell::new(false) };
+        static ROOT_FLAGS: Cell<Option<u32>> = const { Cell::new(None) };
+        static LISTINGS: Cell<u64> = const { Cell::new(0) };
+        static READS: Cell<u64> = const { Cell::new(0) };
+        static FROM_START: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// From now on, on this thread, `renameat2` is not tried.
+    pub(in super::super) fn hide_renameat2() {
+        NO_RENAMEAT2.with(|flag| flag.set(true));
+    }
+
+    pub(super) fn renameat2_hidden() -> bool {
+        NO_RENAMEAT2.with(Cell::get)
+    }
+
+    /// From now on, on this thread, a walk is inside at most `depth`
+    /// directories below the root at once.
+    pub(in super::super) fn limit_depth(depth: usize) {
+        MAX_DEPTH.with(|slot| slot.set(Some(depth)));
+    }
+
+    pub(super) fn max_depth() -> Option<usize> {
+        MAX_DEPTH.with(Cell::get)
+    }
+
+    /// From now on, on this thread, a wipe removes nothing from the root's
+    /// own inode: an attribute or flag that will not go.
+    pub(in super::super) fn keep_root_metadata() {
+        KEEP_ROOT_METADATA.with(|flag| flag.set(true));
+    }
+
+    pub(super) fn root_metadata_kept() -> bool {
+        KEEP_ROOT_METADATA.with(Cell::get)
+    }
+
+    /// From now on, on this thread, every directory reports these inode
+    /// flags, as a filesystem with flags would.
+    pub(in super::super) fn report_inode_flags(flags: u32) {
+        ROOT_FLAGS.with(|slot| slot.set(Some(flags)));
+    }
+
+    pub(super) fn root_flags() -> Option<u32> {
+        ROOT_FLAGS.with(Cell::get)
+    }
+
+    pub(super) fn count_listing() {
+        LISTINGS.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn count_read() {
+        READS.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn count_from_start() {
+        FROM_START.with(|count| count.set(count.get() + 1));
+    }
+
+    /// What listing has cost this thread.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(in super::super) struct ListingWork {
+        /// Directory streams opened.
+        pub(in super::super) streams: u64,
+        /// Readings begun at a directory's beginning: a stream opened
+        /// there, or sent back there. Each makes the kernel pass over
+        /// whatever the directory's earlier entries left behind, so this
+        /// is what must not grow with the size of a directory.
+        pub(in super::super) from_start: u64,
+        /// Entries read, `.` and `..` included.
+        pub(in super::super) reads: u64,
+    }
+
+    /// What listing has cost this thread so far.
+    pub(in super::super) fn listing_work() -> ListingWork {
+        ListingWork {
+            streams: LISTINGS.with(Cell::get),
+            from_start: FROM_START.with(Cell::get),
+            reads: READS.with(Cell::get),
+        }
     }
 
     /// From now on, on this thread, `statx` reports no mount ID.

@@ -15,11 +15,22 @@
 //! - a different body for a lease with a result, a result for a lease that
 //!   is not current, or an unknown lease: 409, nothing written.
 //!
+//! A job is not trusted. The `resource` it reports is accepted only when
+//! it is a pod path of at most 1024 bytes naming a resource in the lease
+//! owner's pod, inside a container the lease's grant allows writing: one
+//! the application's manifest grants with write access ([`writable`])
+//! and the member consented to (the store checks that, with the rest of
+//! the rule, in `Store::record_result`). Anything else is 400, the
+//! refusal for a result whose fields do not fit, and nothing of it is
+//! stored, audited or logged. The store decides from a read and opens a
+//! write transaction only for a result it will record, so a job that
+//! repeats or invents results cannot hold the write lock.
+//!
 //! After a fresh record the lease is no longer current: the proxy view is
 //! announced and the workers are woken with `WakeCause::Lease`, so its
 //! window is closed and its container stopped.
 
-use stratum_store::{JobError, ResultOutcome};
+use stratum_store::{JobError, ResultOutcome, Store};
 use stratum_work_wire::proxy::{canonical_body_sha256, ResultReport};
 
 use super::runner::with_store;
@@ -39,8 +50,9 @@ pub(crate) enum Recorded {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub(crate) enum RecordError {
-    /// The result's fields do not fit its outcome, or the outcome is not
-    /// known to this node: 400.
+    /// The result's fields do not fit its outcome, the outcome is not
+    /// known to this node, or its resource is not somewhere the lease may
+    /// write: 400.
     #[error("the result's fields do not fit its outcome")]
     Invalid,
     /// The store failed: 500.
@@ -58,6 +70,34 @@ fn ack(job: &stratum_store::Job) -> Vec<u8> {
     .unwrap_or_default()
 }
 
+/// The containers, relative to the pod root, that `lease`'s grant allows
+/// writing: those the manifest of its installation's application grants
+/// with write access. Empty when the lease, its installation, its
+/// application or a manifest that parses is missing, so a result naming a
+/// resource is then refused.
+fn writable(store: &Store, lease: &str) -> Vec<String> {
+    let manifest = store
+        .lease(lease)
+        .ok()
+        .flatten()
+        .and_then(|lease| store.installation(lease.installation_id()).ok().flatten())
+        .and_then(|installation| {
+            store
+                .application(installation.application_id())
+                .ok()
+                .flatten()
+        })
+        .and_then(|application| crate::convert::manifest(application.manifest_json()).ok());
+    manifest.map_or_else(Vec::new, |manifest| {
+        manifest
+            .containers
+            .iter()
+            .filter(|grant| grant.writes())
+            .map(|grant| grant.path.as_str().to_owned())
+            .collect()
+    })
+}
+
 /// Records `report` for its lease.
 ///
 /// # Errors
@@ -70,7 +110,9 @@ pub(crate) async fn record(app: &App, report: ResultReport) -> Result<Recorded, 
     let lease = report.lease;
     let lease_hex = lease.to_hex();
     let outcome = with_store(app, move |store, now| {
-        let outcome = store.record_result(&lease_hex, &result, body_sha256, now, ack);
+        let containers = writable(store, &lease_hex);
+        let names: Vec<&str> = containers.iter().map(String::as_str).collect();
+        let outcome = store.record_result(&lease_hex, &result, body_sha256, now, &names, ack);
         let owner = store.lease(&lease_hex).ok().flatten().map(|l| l.owner());
         (outcome, owner)
     })

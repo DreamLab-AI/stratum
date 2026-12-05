@@ -199,7 +199,10 @@ pub struct SlotListResponse {
 /// slot and `quarantined` must be `true`.
 ///
 /// A wipe deletes every entry in the slot and cannot be undone. The
-/// operation ID makes a resend return the first answer.
+/// operation ID makes a resend return the first answer. `node` is the node
+/// the request is addressed to: it is part of the signed body, so a
+/// request captured on one node is refused (403 `forbidden`) by a node
+/// with another identity that has the same administrator.
 ///
 /// # Examples
 ///
@@ -207,20 +210,27 @@ pub struct SlotListResponse {
 /// use stratum_node_core::WipeWorkspaceRequest;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let body: WipeWorkspaceRequest = serde_json::from_str(r#"{"operation_id":"wipe-1"}"#)?;
+/// let body: WipeWorkspaceRequest = serde_json::from_str(
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"wipe-1"}"#
+/// )?;
 /// assert_eq!(body.slot, None);
 /// assert!(!body.quarantined);
 /// assert_eq!(
 ///     serde_json::to_string(&body)?,
-///     r#"{"operation_id":"wipe-1","slot":null,"quarantined":false}"#,
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"wipe-1","slot":null,"quarantined":false}"#,
 /// );
-/// assert!(serde_json::from_str::<WipeWorkspaceRequest>(r#"{"operation_id":"x","force":true}"#).is_err());
+/// assert!(serde_json::from_str::<WipeWorkspaceRequest>(r#"{"operation_id":"x"}"#).is_err());
+/// assert!(serde_json::from_str::<WipeWorkspaceRequest>(
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"x","force":true}"#
+/// ).is_err());
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WipeWorkspaceRequest {
+    /// The node the request is addressed to.
+    pub node: DidNostr,
     /// The administrator's operation ID.
     pub operation_id: OperationId,
     /// The slot to wipe; optional on the members route for a slot that
@@ -258,23 +268,37 @@ pub struct WipeWorkspaceResponse {
     pub entries_removed: u64,
 }
 
-/// The body of `POST /api/v1/workspace/slots/{slot}/reinstate`.
+/// The body of `POST /api/v1/workspace/slots/{slot}/reinstate`: the node
+/// it is addressed to and the operation ID.
+///
+/// `node` is part of the signed body, so a request captured on one node
+/// is refused (403 `forbidden`) by a node with another identity that has
+/// the same administrator.
 ///
 /// # Examples
 ///
 /// ```
-/// use stratum_node_core::ReinstateSlotRequest;
+/// use stratum_node_core::{DidNostr, ReinstateSlotRequest};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let body = ReinstateSlotRequest { operation_id: "reinstate-1".parse()? };
-/// assert_eq!(serde_json::to_string(&body)?, r#"{"operation_id":"reinstate-1"}"#);
-/// assert!(serde_json::from_str::<ReinstateSlotRequest>(r#"{"operation_id":"x","slot":"slot1"}"#).is_err());
+/// let node = DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?;
+/// let body = ReinstateSlotRequest { node, operation_id: "reinstate-1".parse()? };
+/// assert_eq!(
+///     serde_json::to_string(&body)?,
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"reinstate-1"}"#,
+/// );
+/// assert!(serde_json::from_str::<ReinstateSlotRequest>(r#"{"operation_id":"x"}"#).is_err());
+/// assert!(serde_json::from_str::<ReinstateSlotRequest>(
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"x","slot":"slot1"}"#
+/// ).is_err());
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReinstateSlotRequest {
+    /// The node the request is addressed to.
+    pub node: DidNostr,
     /// The administrator's operation ID.
     pub operation_id: OperationId,
 }
@@ -431,29 +455,40 @@ mod tests {
 
     #[test]
     fn the_wipe_request_denies_unknown_members_and_defaults_the_optional_ones() {
+        let node = format!(r#""node":"did:nostr:{KEY}""#);
         let minimal: WipeWorkspaceRequest =
-            serde_json::from_str(r#"{"operation_id":"w-1"}"#).expect("minimal");
+            serde_json::from_str(&format!(r#"{{{node},"operation_id":"w-1"}}"#)).expect("minimal");
+        assert_eq!(minimal.node, key(), "node");
         assert_eq!(minimal.slot, None, "slot defaults to none");
         assert!(!minimal.quarantined, "quarantined defaults to false");
-        let full: WipeWorkspaceRequest =
-            serde_json::from_str(r#"{"operation_id":"w-2","slot":"slot2","quarantined":true}"#)
-                .expect("full");
+        let full: WipeWorkspaceRequest = serde_json::from_str(&format!(
+            r#"{{{node},"operation_id":"w-2","slot":"slot2","quarantined":true}}"#
+        ))
+        .expect("full");
         assert_eq!(full.slot.as_deref(), Some("slot2"), "slot");
         assert!(full.quarantined, "quarantined");
         let text = serde_json::to_string(&full).expect("serialise");
+        assert!(
+            text.starts_with(&format!("{{{node},")),
+            "node first: {text}"
+        );
         assert_eq!(
             serde_json::from_str::<WipeWorkspaceRequest>(&text).expect("parse"),
             full,
             "round trip"
         );
         for refused in [
-            r#"{"operation_id":"w-3","quarantine":true}"#,
-            r#"{"operation_id":"w-3","slot":"slot1","owner":"x"}"#,
-            r#"{"slot":"slot1"}"#,
-            r#"{"operation_id":"w-3","quarantined":"yes"}"#,
+            format!(r#"{{{node},"operation_id":"w-3","quarantine":true}}"#),
+            format!(r#"{{{node},"operation_id":"w-3","slot":"slot1","owner":"x"}}"#),
+            format!(r#"{{{node},"slot":"slot1"}}"#),
+            format!(r#"{{{node},"operation_id":"w-3","quarantined":"yes"}}"#),
+            // The node is required: a body without it could be replayed
+            // against any node with the same administrator.
+            r#"{"operation_id":"w-3"}"#.to_owned(),
+            r#"{"node":"did:nostr:xyz","operation_id":"w-3"}"#.to_owned(),
         ] {
             assert!(
-                serde_json::from_str::<WipeWorkspaceRequest>(refused).is_err(),
+                serde_json::from_str::<WipeWorkspaceRequest>(&refused).is_err(),
                 "refused: {refused}"
             );
         }
@@ -461,15 +496,21 @@ mod tests {
 
     #[test]
     fn the_reinstate_request_denies_unknown_members_and_its_answer_round_trips() {
+        let node = format!(r#""node":"did:nostr:{KEY}""#);
         let body: ReinstateSlotRequest =
-            serde_json::from_str(r#"{"operation_id":"r-1"}"#).expect("body");
+            serde_json::from_str(&format!(r#"{{{node},"operation_id":"r-1"}}"#)).expect("body");
         assert_eq!(body.operation_id.as_str(), "r-1", "operation id");
+        assert_eq!(body.node, key(), "node");
         assert!(
-            serde_json::from_str::<ReinstateSlotRequest>(
-                r#"{"operation_id":"r-1","quarantined":true}"#
-            )
+            serde_json::from_str::<ReinstateSlotRequest>(&format!(
+                r#"{{{node},"operation_id":"r-1","quarantined":true}}"#
+            ))
             .is_err(),
             "an unknown member is refused"
+        );
+        assert!(
+            serde_json::from_str::<ReinstateSlotRequest>(r#"{"operation_id":"r-1"}"#).is_err(),
+            "the node is required"
         );
         let answer = ReinstateSlotResponse {
             slot: "slot1".to_owned(),

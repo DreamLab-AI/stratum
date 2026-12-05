@@ -441,6 +441,17 @@ Declining leaves the installation `pending_consent` with nothing written;
 the printed operation ID, given back with `--operation-id` and the same
 flags, continues it.
 
+The same continues an install that stopped with exit 45 or 46 after the
+node recorded the consent (it was still preparing the workspace or the
+application's key). The node then answers the create with the installation
+as it is, `active`. The client accepts that only for the application,
+schedule and workspace the command names, reads each granted container's
+ACL back and requires the offered authorisation in it, writes nothing,
+sends the same consent again for the node's answer, and prints the
+workspace slot and its usable size (exit 0). If an ACL no longer holds the
+grant it says which and exits 42; for an installation the command does not
+describe it exits 7.
+
 `app withdraw` withdraws the installation (the node disables its key and
 stops its jobs; its gate and proxy refuse the key within 310 s), then edits
 the installation's authorisation out of each granted container's ACL with

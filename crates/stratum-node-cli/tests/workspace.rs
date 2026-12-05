@@ -50,6 +50,15 @@ fn refusal(code: &str, message: &str) -> String {
     json!({"error": {"code": code, "message": message}}).to_string()
 }
 
+/// Core's `WipeWorkspaceRequest` as the client writes it for `node`:
+/// the node, the operation, then `rest` (the slot and the option).
+fn wipe_body(node: &FakeNode, operation: &str, rest: &str) -> String {
+    format!(
+        r#"{{"node":"{}","operation_id":"{operation}",{rest}}}"#,
+        node.did()
+    )
+}
+
 /// The POSTs the node recorded, in order.
 fn posts(requests: &[Recorded]) -> Vec<&Recorded> {
     requests.iter().filter(|r| r.method == "POST").collect()
@@ -87,13 +96,21 @@ fn e3b_29_wipe_workspace_prints_the_result_and_maps_each_code() {
     );
     let requests = node.take();
     let sent = posts(&requests);
-    assert_eq!(sent.len(), 1, "one request, and no read first");
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect::<Vec<_>>(),
+        [("GET", "/readyz"), ("POST", wipe_path().as_str())],
+        "the node is read, to address the body to it, and the slot list is not"
+    );
+    assert_eq!(sent.len(), 1, "one request");
     assert_eq!(sent[0].path, wipe_path());
     assert_signed_by_operator(sent[0]);
     assert_eq!(
         text(&sent[0].body),
-        r#"{"operation_id":"wipe-1","slot":null,"quarantined":false}"#,
-        "exactly core's WipeWorkspaceRequest"
+        wipe_body(&node, "wipe-1", r#""slot":null,"quarantined":false"#),
+        "exactly core's WipeWorkspaceRequest, addressed to the node"
     );
 
     for (status, code, exit_code) in [
@@ -238,15 +255,15 @@ fn e3b_29_a_quarantined_slot_is_shown_then_wiped_on_the_slot_route_or_the_member
         run.stderr
     );
     let requests = node.take();
-    assert_eq!(requests[0].method, "GET", "the list is read first");
-    assert_eq!(requests[0].path, SLOTS);
+    let read: Vec<&str> = requests.iter().map(|r| r.path.as_str()).take(2).collect();
+    assert_eq!(read, ["/readyz", SLOTS], "the node, then the list");
     let sent = posts(&requests);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].path, slot_route);
     assert_signed_by_operator(sent[0]);
     assert_eq!(
         text(&sent[0].body),
-        r#"{"operation_id":"q-1","slot":null,"quarantined":true}"#,
+        wipe_body(&node, "q-1", r#""slot":null,"quarantined":true"#),
         "the slot route names the slot in its path"
     );
 
@@ -280,7 +297,7 @@ fn e3b_29_a_quarantined_slot_is_shown_then_wiped_on_the_slot_route_or_the_member
     assert_eq!(sent[0].path, wipe_path());
     assert_eq!(
         text(&sent[0].body),
-        r#"{"operation_id":"q-2","slot":"slot2","quarantined":true}"#
+        wipe_body(&node, "q-2", r#""slot":"slot2","quarantined":true"#)
     );
 
     // An answer for another slot than the one asked for is refused.
@@ -371,7 +388,8 @@ fn e3b_29_a_wipe_asks_first_and_sends_nothing_that_names_no_slot() {
     assert!(node.take().is_empty(), "no request at all was made");
 }
 
-/// A node that holds every request for `hold` before answering `body`.
+/// A node that answers `/readyz` at once and holds every other request
+/// for `hold` before answering `body`.
 fn slow_node(hold: Duration, body: &'static str) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -379,8 +397,25 @@ fn slow_node(hold: Duration, body: &'static str) -> String {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             thread::spawn(move || {
-                let _request = read_request(&stream);
-                thread::sleep(hold);
+                let Some((request_line, _raw)) = read_request(&stream) else {
+                    return;
+                };
+                let body = if request_line.starts_with("GET /readyz ") {
+                    json!({
+                        "status": "ready",
+                        "version": "0.1.0-alpha.1",
+                        "image_digests": null,
+                        "head_revision": 1,
+                        "active_revision": 1,
+                        "public_config_hash": null,
+                        "node_did": key(NODE_SECRET_HEX).public(),
+                        "api_version": 1,
+                    })
+                    .to_string()
+                } else {
+                    thread::sleep(hold);
+                    body.to_owned()
+                };
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
@@ -496,7 +531,11 @@ fn e3b_28_workspace_reinstate_prints_the_owner_and_generation() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].path, path);
     assert_signed_by_operator(sent[0]);
-    assert_eq!(text(&sent[0].body), r#"{"operation_id":"re-1"}"#);
+    assert_eq!(
+        text(&sent[0].body),
+        format!(r#"{{"node":"{}","operation_id":"re-1"}}"#, node.did()),
+        "exactly core's ReinstateSlotRequest, addressed to the node"
+    );
 
     let mut json_args = vec!["--json"];
     json_args.extend_from_slice(&args);
@@ -1159,4 +1198,172 @@ fn e3b_28_only_a_4xx_refusal_of_consent_removes_what_was_written() {
         run.stderr
     );
     assert!(gate.stored(&reports_acl()).is_some());
+}
+
+/// The arguments of the install the replay tests run and rerun.
+const REPLAY_ARGS: [&str; 8] = [
+    "app",
+    "install",
+    APP_ID,
+    "--workspace",
+    "write",
+    "--yes",
+    "--operation-id",
+    "inst-9",
+];
+
+/// A first run whose consent the node recorded and answered 503
+/// `runner_unavailable` (exit 45), after which the node answers the create,
+/// replayed under the same operation ID, as the real node does: with the
+/// installation as it is now, `active`. Returns the gate and the
+/// application key.
+fn recorded_consent_then_active_replay(fx: &Fixture) -> (StandInGate, DidNostr) {
+    let gate = gate();
+    let app = seed_workspace_install(&gate, Some(MIN_USABLE));
+    let node = CommitsThenAnswers503::start(&gate, "runner_unavailable");
+    let run = run_at(fx, &node.connect(), &REPLAY_ARGS);
+    assert_eq!(run.code, 45, "stderr: {}", run.stderr);
+    assert_eq!(
+        gate.installation(SEEDED)["state"],
+        "active",
+        "the first run's consent was recorded"
+    );
+    assert_eq!(
+        grants_naming(&gate, &app),
+        1,
+        "the first run wrote the grant"
+    );
+    gate.take();
+    let manifest: Manifest = serde_json::from_value(manifest()).expect("manifest");
+    let grant = render_offered(&app, &tenant(), &manifest.containers);
+    gate.force(
+        "POST",
+        "/api/v1/installations",
+        200,
+        &json!({
+            "installation": SEEDED, "app_did": app, "grant": grant, "state": "active",
+            "workspace_min_usable_bytes": MIN_USABLE,
+        })
+        .to_string(),
+    );
+    gate.force(
+        "POST",
+        &seeded_consent(),
+        200,
+        &json!({"state": "active", "workspace": {"slot": "slot1", "usable_bytes": USABLE}})
+            .to_string(),
+    );
+    (gate, app)
+}
+
+/// E3b.28: after exit 45 at a recorded consent, the same command with the
+/// same operation ID gets the create replayed as `active`. The client reads
+/// the grant back, writes nothing, sends the same consent, prints the slot
+/// and its usable size, and exits 0.
+#[test]
+fn e3b_28_a_create_replayed_as_active_completes_the_install_with_the_slot() {
+    let fx = Fixture::new();
+    let (gate, app) = recorded_consent_then_active_replay(&fx);
+    let run = run_at(&fx, &gate.connect(), &REPLAY_ARGS);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    let done = format!(
+        "installation {SEEDED}: active; consent was already recorded; 1 container ACL(s) read \
+         back as granted"
+    );
+    assert_eq!(
+        &lines[lines.len() - 2..],
+        [
+            done.as_str(),
+            &format!("workspace slot1: {USABLE} bytes usable")
+        ],
+        "the final lines: {}",
+        run.stdout
+    );
+    let requests = gate.take();
+    assert!(pod_writes(&requests).is_empty(), "nothing is written");
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.method == "GET" && r.path() == reports_acl()),
+        "the grant was read back"
+    );
+    assert_eq!(consent_bodies(&requests).len(), 1, "one consent, resent");
+    assert_eq!(grants_naming(&gate, &app), 1);
+    assert_eq!(gate.violations(), Vec::<String>::new());
+
+    // The JSON report says the same.
+    let mut json_args = vec!["--json"];
+    json_args.extend_from_slice(&REPLAY_ARGS);
+    let report = run_at(&fx, &gate.connect(), &json_args).json();
+    assert_eq!(report["continued"], true);
+    assert_eq!(report["state"], "active");
+    assert_eq!(report["acls_read_back"], 1);
+    assert_eq!(report["workspace"]["slot"], "slot1");
+    assert_eq!(report["workspace"]["usable_bytes"], USABLE);
+}
+
+/// E3b.28: an `active` answer to a create is accepted only for the
+/// installation this run asks for, with its grant in the pod. Without an
+/// operation ID, with another schedule, or with the grant gone from the
+/// ACL, the run is refused, sends no consent and writes nothing.
+#[test]
+fn e3b_28_a_create_replayed_as_active_is_refused_unless_it_is_this_runs_and_granted() {
+    // No operation ID: a new create cannot be answered `active`.
+    let fx = Fixture::new();
+    let (gate, _app) = recorded_consent_then_active_replay(&fx);
+    let run = run_at(
+        &fx,
+        &gate.connect(),
+        &["app", "install", APP_ID, "--workspace", "write", "--yes"],
+    );
+    assert_eq!(run.code, i32::from(exit::REFUSED), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("as active, not pending_consent"),
+        "{}",
+        run.stderr
+    );
+
+    // Another schedule than the installation's.
+    let mut other = REPLAY_ARGS.to_vec();
+    other.extend_from_slice(&["--schedule", "300"]);
+    let run = run_at(&fx, &gate.connect(), &other);
+    assert_eq!(run.code, i32::from(exit::REFUSED), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("is active, but it is not the one this command asks for"),
+        "{}",
+        run.stderr
+    );
+
+    // The grant is no longer in the container's ACL.
+    let pk = tenant().to_hex();
+    gate.put(
+        &reports_acl(),
+        "text/turtle",
+        format!(
+            "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n<#owner> a acl:Authorization; \
+             acl:agent <did:nostr:{pk}>; acl:accessTo </pods/{pk}/reports/>; \
+             acl:default </pods/{pk}/reports/>; acl:mode acl:Read, acl:Write, acl:Control.\n"
+        )
+        .as_bytes(),
+    );
+    gate.take();
+    let run = run_at(&fx, &gate.connect(), &REPLAY_ARGS);
+    assert_eq!(
+        run.code,
+        i32::from(exit::GRANT_NOT_CONFIRMED),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("does not hold the offered authorisation"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stdout.contains(": active;"), "{}", run.stdout);
+    let requests = gate.take();
+    assert!(consent_bodies(&requests).is_empty(), "no consent is sent");
+    assert!(pod_writes(&requests).is_empty(), "nothing is written");
 }

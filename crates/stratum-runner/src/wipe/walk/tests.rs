@@ -12,16 +12,20 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::fs::{AtFlags, IFlags, Mode, OFlags, XattrFlags};
 
 use super::super::{
-    check_main, reasons, run_wipe, wipe_main, Report, ReportError, SlotArgs, WipeReport,
-    EXIT_NO_REPORT, EXIT_STOPPED, STOP_AFTER_ENV,
+    check_main, reasons, run_wipe, wipe_main, Filesystem, Report, ReportError, SlotArgs,
+    WipeOutcome, WipeReport, EXIT_NO_REPORT, EXIT_STOPPED, STOP_AFTER_ENV,
 };
 use super::{
-    meta_at, render, seam, wipe, Blocked, Meta, MountCheck, Place, Stage, Walk, WalkEnd, Walked,
-    BATCH, PATH_SHOWN_MAX,
+    meta_at, printable, render, seam, wipe, Blocked, Level, Meta, MountCheck, Place, Stage, Walk,
+    WalkEnd, Walked, HOISTED_PREFIX, MAX_DEPTH, PATH_SHOWN_MAX,
 };
+
+/// More entries than one buffer of a directory stream holds, so a
+/// directory of a few of these is read in several goes.
+const BATCH: usize = 1024;
 
 /// A slot in a temporary directory, with a report file and a directory
 /// outside the slot for link targets.
@@ -74,6 +78,15 @@ impl Slot {
             .collect();
         names.sort();
         names
+    }
+
+    /// The report of a wipe that emptied this slot of `removed` entries:
+    /// it names the filesystem the slot is on.
+    fn emptied(&self, removed: u64) -> Report {
+        let root = std::fs::File::open(&self.path).expect("open the slot");
+        Report::Wipe(
+            WipeReport::emptied(removed).on(Filesystem::of(&root).expect("the slot's filesystem")),
+        )
     }
 
     fn read_report(&self) -> Result<Report, ReportError> {
@@ -191,7 +204,7 @@ fn e3b_29_a_symbolic_link_is_removed_and_its_target_kept() {
     assert_eq!(
         slot.read_report(),
         // Three links, the socket, two links in sub/, and sub/.
-        Ok(Report::Wipe(WipeReport::emptied(7))),
+        Ok(slot.emptied(7)),
         "emptied, every link counted as one entry"
     );
     assert!(slot.names().is_empty(), "the slot is empty");
@@ -451,6 +464,7 @@ fn e3b_29_proc_is_refused_as_a_mount_point() {
     let walk = Walk {
         root: root_meta,
         uid: rustix::process::getuid().as_raw(),
+        max_depth: MAX_DEPTH,
     };
     let refused = walk.examine(root.as_fd(), c"proc", Place::Root, &|| "proc".to_owned());
     match refused {
@@ -657,6 +671,7 @@ fn e3b_29_the_wipe_can_be_run_again_after_a_stop_at_each_stage() {
             Stage::Opened => 0,
             Stage::Removed(removed) => removed,
             Stage::Emptied => total,
+            Stage::Hoisted(_) => unreachable!("nothing here is deep enough to be moved"),
         };
         assert_eq!(first.removed, expected, "removed before {stop:?}");
         let second = run(&slot);
@@ -684,11 +699,7 @@ fn e3b_29_a_stopped_wipe_writes_no_report_and_the_rerun_reports_emptied() {
         if stop_after > total {
             // Never reached: the wipe finishes.
             assert_eq!(code(first), code(ExitCode::SUCCESS), "finished");
-            assert_eq!(
-                slot.read_report(),
-                Ok(Report::Wipe(WipeReport::emptied(total))),
-                "emptied"
-            );
+            assert_eq!(slot.read_report(), Ok(slot.emptied(total)), "emptied");
             continue;
         }
         assert_eq!(
@@ -708,7 +719,7 @@ fn e3b_29_a_stopped_wipe_writes_no_report_and_the_rerun_reports_emptied() {
         );
         assert_eq!(
             slot.read_report(),
-            Ok(Report::Wipe(WipeReport::emptied(total - stop_after))),
+            Ok(slot.emptied(total - stop_after)),
             "the rerun reports what it removed itself (stop at {stop_after})"
         );
         assert!(slot.names().is_empty(), "empty (stop at {stop_after})");
@@ -764,13 +775,13 @@ fn e3b_29_the_stop_variable_is_honoured_only_in_a_fake_build() {
         );
         assert_eq!(
             slot.read_report(),
-            Ok(Report::Wipe(WipeReport::emptied(total - 2))),
+            Ok(slot.emptied(total - 2)),
             "the rerun removed the rest"
         );
     } else {
         assert_eq!(
             slot.read_report(),
-            Ok(Report::Wipe(WipeReport::emptied(total))),
+            Ok(slot.emptied(total)),
             "the shipped build ignores the variable"
         );
     }
@@ -1145,4 +1156,719 @@ fn e3b_29_a_slot_that_is_not_this_users_directory_is_refused_whole() {
         ControlFlow::Continue(())
     });
     assert_eq!(walked.end, blocked_at(".", reasons::IO_ERROR), "absent");
+}
+
+/// Whether the directory at `path` takes a user extended attribute. Says
+/// why the test proves nothing where it does not.
+fn takes_user_xattrs(path: &Path) -> bool {
+    let probe = rustix::fs::setxattr(path, "user.stratum-probe", b"1", XattrFlags::empty())
+        .and_then(|()| rustix::fs::removexattr(path, "user.stratum-probe"));
+    if let Err(err) = probe {
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: this filesystem takes no user extended attributes ({err})"
+        );
+    }
+    probe.is_ok()
+}
+
+/// The names of the extended attributes of `path`.
+fn xattr_names(path: &Path) -> Vec<String> {
+    let mut buffer = vec![0_u8; 65_536];
+    let len = rustix::fs::listxattr(path, &mut buffer[..]).expect("list the attributes");
+    buffer[..len]
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect()
+}
+
+/// A default ACL in the kernel's form: version 2, then the owner, the
+/// owning group and others, each with no named ID.
+fn default_acl() -> Vec<u8> {
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(0x01_u16, 7_u16), (0x04, 5), (0x20, 5)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    acl
+}
+
+/// L1: what the previous owner hung on the slot's root itself does not
+/// outlive a wipe that says `emptied`.
+#[test]
+fn e3b_29_l1_an_emptied_slots_root_carries_no_attributes_acl_or_odd_mode() {
+    let slot = Slot::new();
+    if !takes_user_xattrs(&slot.path) {
+        return;
+    }
+    plant(&slot);
+    rustix::fs::setxattr(
+        &slot.path,
+        "user.secret",
+        b"left behind",
+        XattrFlags::empty(),
+    )
+    .expect("a user attribute on the root");
+    rustix::fs::setxattr(&slot.path, "user.second", &[7_u8; 512], XattrFlags::empty())
+        .expect("a second one");
+    let acl = rustix::fs::setxattr(
+        &slot.path,
+        "system.posix_acl_default",
+        &default_acl(),
+        XattrFlags::empty(),
+    )
+    .is_ok();
+    // Set-group-ID and sticky, and open to everyone.
+    chmod(&slot.path, 0o3777);
+
+    assert_eq!(
+        code(wipe_main(&slot.args())),
+        code(ExitCode::SUCCESS),
+        "a report was written"
+    );
+    match slot.read_report() {
+        Ok(Report::Wipe(report)) => {
+            assert_eq!(report.outcome, WipeOutcome::Emptied, "emptied: {report:?}");
+        }
+        other => panic!("expected a wipe report, got {other:?}"),
+    }
+    assert_eq!(
+        xattr_names(&slot.path),
+        Vec::<String>::new(),
+        "no attribute is left on the root (a default ACL was set: {acl})"
+    );
+    assert_eq!(slot.mode(""), 0o700, "the mode of a fresh slot, exactly");
+}
+
+/// I1: a name is a tenant's text. Nothing in it reaches a terminal or a
+/// page as a control.
+#[test]
+fn e3b_29_i1_control_characters_in_a_name_are_escaped() {
+    assert_eq!(render(b"a\x1b[31mb"), "a\\x1b[31mb", "ESC");
+    assert_eq!(
+        render(b"a\nb\tc\rd\0e\x7f"),
+        "a\\x0ab\\x09c\\x0dd\\x00e\\x7f",
+        "C0 and DEL"
+    );
+    assert_eq!(
+        render("a\u{85}b\u{9b}".as_bytes()),
+        "a\\xc2\\x85b\\xc2\\x9b",
+        "C1"
+    );
+    assert_eq!(
+        render("x\u{202e}gpj.exe\u{2066}".as_bytes()),
+        "x\\xe2\\x80\\xaegpj.exe\\xe2\\x81\\xa6",
+        "bidirectional overrides and isolates"
+    );
+    assert_eq!(
+        render("a\u{200b}b\u{2028}c\u{feff}".as_bytes()),
+        "a\\xe2\\x80\\x8bb\\xe2\\x80\\xa8c\\xef\\xbb\\xbf",
+        "invisible and line-breaking characters"
+    );
+    // A backslash is escaped too, so an escape in a shown path is always
+    // one the walk wrote.
+    assert_eq!(render(b"a\\x1bb"), "a\\x5cx1bb", "a backslash in a name");
+    assert_eq!(
+        render("né/日本 ok".as_bytes()),
+        "né/日本 ok",
+        "text is kept"
+    );
+    for raw in [&b"\x1b\x1b\x1b"[..], "\u{202e}".repeat(600).as_bytes()] {
+        let shown = render(raw);
+        assert!(shown.len() <= PATH_SHOWN_MAX, "cut: {}", shown.len());
+        assert_eq!(shown.len() % 4, 0, "never cut inside an escape: {shown}");
+    }
+
+    // Through the walk, into the report.
+    let slot = Slot::new();
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = slot
+            .path
+            .join(std::ffi::OsStr::from_bytes(b"up\x1b[2J\n\xe2\x80\xaedown"));
+        std::fs::create_dir(&odd).expect("a name with controls");
+        std::fs::write(odd.join("file"), b"1").expect("its file");
+        seam::own_mount(id_of(&odd));
+    }
+    assert_eq!(
+        code(wipe_main(&slot.args())),
+        code(ExitCode::SUCCESS),
+        "a report was written"
+    );
+    match slot.read_report() {
+        Ok(Report::Wipe(report)) => {
+            let path = &report.blocked[0].path;
+            assert_eq!(path, "up\\x1b[2J\\x0a\\xe2\\x80\\xaedown", "escaped");
+            assert!(
+                path.chars().all(|ch| ch == ' ' || ch.is_ascii_graphic()),
+                "nothing but printable ASCII here: {path:?}"
+            );
+        }
+        other => panic!("expected a blocked wipe report, got {other:?}"),
+    }
+}
+
+#[test]
+fn e3b_29_i1_what_the_runner_passes_on_is_printable_whatever_wrote_it() {
+    // What the walk wrote is left exactly as it is.
+    for raw in [
+        &b"plain/path"[..],
+        b"a\x1b[31mb\\c",
+        b"odd-\xff/\xe2\x80\xae",
+    ] {
+        let shown = render(raw);
+        assert_eq!(printable(&shown), shown, "unchanged: {shown}");
+    }
+    // Text that did not come from the walk is made printable.
+    assert_eq!(printable("a\u{1b}[2J\nb"), "a\\x1b[2J\\x0ab", "controls");
+    assert_eq!(
+        printable("x\u{202e}y"),
+        "x\\xe2\\x80\\xaey",
+        "direction changes"
+    );
+    assert_eq!(printable("mount_point"), "mount_point", "a reason");
+    let long = printable(&"\u{7}".repeat(5000));
+    assert!(long.len() <= PATH_SHOWN_MAX, "cut: {}", long.len());
+    assert_eq!(long.len() % 4, 0, "on a whole escape");
+}
+
+/// A chain of `depth` directories named `d` below `root`, made by
+/// descriptor, with a file `f` in every `every`th and in the deepest.
+/// Returns how many entries that is.
+fn plant_chain(root: &Path, depth: u64, every: u64) -> u64 {
+    let open = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC;
+    let mut current = rustix::fs::open(root, open, Mode::empty()).expect("open the slot");
+    let mut entries = 0;
+    for level in 0..depth {
+        if level % every == 0 {
+            rustix::fs::openat(&current, c"f", file, Mode::from_raw_mode(0o600))
+                .expect("a file on the way down");
+            entries += 1;
+        }
+        rustix::fs::mkdirat(&current, c"d", Mode::from_raw_mode(0o700)).expect("mkdir");
+        current = rustix::fs::openat(&current, c"d", open, Mode::empty()).expect("descend");
+        entries += 1;
+    }
+    rustix::fs::openat(&current, c"f", file, Mode::from_raw_mode(0o600)).expect("the deepest file");
+    entries + 1
+}
+
+/// M1: the review's case, at the limit the wipe ships with. A chain ten
+/// times as deep as the walk will go is emptied, and what the walk keeps
+/// per level never grows past the limit: the count is of the bytes of
+/// per-level state held, not of descriptors.
+#[test]
+fn e3b_29_m1_a_chain_deeper_than_the_limit_is_wiped_with_bounded_per_level_state() {
+    let depth = u64::try_from(10 * MAX_DEPTH + 123).expect("a small number");
+    let slot = Slot::new();
+    let _chain = Chain(slot.path.clone());
+    let planted = plant_chain(&slot.path, depth, 10_000);
+
+    let mut moves = 0;
+    let walked = wipe(&slot.path, &mut |stage| {
+        if let Stage::Hoisted(count) = stage {
+            moves = count;
+        }
+        ControlFlow::Continue(())
+    });
+    assert_eq!(walked.end, WalkEnd::Emptied, "emptied to the bottom");
+    assert_eq!(walked.removed, planted, "every entry removed, once");
+    assert!(slot.names().is_empty(), "nothing is left, moved or not");
+    assert_eq!(moves, 10, "the chain was cut ten times, each at the limit");
+
+    let level = size_of::<Level>();
+    assert_eq!(level, 32, "what one level costs");
+    assert_eq!(
+        walked.level_bytes_peak,
+        MAX_DEPTH * level,
+        "the walk went as deep as the limit and held room for no level more"
+    );
+    assert!(
+        walked.level_bytes_peak <= 128 * 1024,
+        "128 KiB of the container's 256 MiB at the most: {} bytes",
+        walked.level_bytes_peak
+    );
+    // Without the limit this chain would have cost one level each.
+    assert!(
+        usize::try_from(depth).expect("fits") * level > 10 * walked.level_bytes_peak,
+        "the chain is ten times past what was held"
+    );
+}
+
+/// A tree that is deep, and wide at the depth limit of 3: several
+/// directories holding entries sit one level too deep, and names of the
+/// walk's own form are already in the root. Returns the entries planted.
+fn plant_past_the_limit(slot: &Slot) -> u64 {
+    let root = &slot.path;
+    std::fs::write(slot.outside.join("target"), b"outside").expect("target");
+    std::fs::create_dir(slot.outside.join("dir")).expect("an outside directory");
+    std::fs::write(slot.outside.join("dir/kept"), b"kept").expect("its file");
+    // Depth 1 to 3, then four directories at depth 4, two of them deeper.
+    std::fs::create_dir_all(root.join("a/b/c/d1/e/f/g")).expect("the long branch");
+    std::fs::create_dir_all(root.join("a/b/c/d2/e")).expect("a second branch");
+    std::fs::create_dir(root.join("a/b/c/d3")).expect("a third");
+    std::fs::create_dir(root.join("a/b/c/empty")).expect("an empty one");
+    for file in [
+        "a/top",
+        "a/b/c/here",
+        "a/b/c/d1/one",
+        "a/b/c/d1/e/f/g/deepest",
+        "a/b/c/d2/e/two",
+        "a/b/c/d3/three",
+    ] {
+        std::fs::write(root.join(file), b"1").expect("a file");
+    }
+    // Names of the form the walk gives a moved directory, left by the
+    // previous owner: a file, a directory holding a file, and a link to a
+    // directory outside the slot.
+    std::fs::write(root.join(format!("{HOISTED_PREFIX}0")), b"theirs").expect("a file");
+    std::fs::create_dir(root.join(format!("{HOISTED_PREFIX}1"))).expect("a directory");
+    std::fs::write(root.join(format!("{HOISTED_PREFIX}1/inside")), b"theirs").expect("its file");
+    std::os::unix::fs::symlink(
+        slot.outside.join("dir"),
+        root.join(format!("{HOISTED_PREFIX}2")),
+    )
+    .expect("a link");
+    // a, b, c, d1, e, f, g, d2, e, d3, empty: 11 directories; 6 files;
+    // the three planted names and the file inside one.
+    11 + 6 + 4
+}
+
+/// M1: a directory one level too deep is moved to the root under a name
+/// of the walk's own, never onto a name that exists and never through a
+/// link, and a walk killed after any move or removal is finished by the
+/// next one. With `renameat2`, and with the fallback for a kernel or
+/// filesystem without it.
+#[test]
+fn e3b_29_m1_a_walk_killed_at_any_move_or_removal_is_finished_by_the_rerun() {
+    for fallback in [false, true] {
+        // The seams are per thread: each case gets its own.
+        std::thread::spawn(move || {
+            // The same tree with no limit in the way: what a wipe counts.
+            let unlimited = {
+                let slot = Slot::new();
+                let planted = plant_past_the_limit(&slot);
+                let walked = run(&slot);
+                assert_eq!(walked.end, WalkEnd::Emptied, "emptied without a limit");
+                assert_eq!(walked.removed, planted, "every entry counted once");
+                planted
+            };
+
+            seam::limit_depth(3);
+            if fallback {
+                seam::hide_renameat2();
+            }
+            // Every point the limited walk passes.
+            let mut stages = Vec::new();
+            {
+                let slot = Slot::new();
+                plant_past_the_limit(&slot);
+                let walked = wipe(&slot.path, &mut |stage| {
+                    stages.push(stage);
+                    ControlFlow::Continue(())
+                });
+                assert_eq!(walked.end, WalkEnd::Emptied, "emptied under the limit");
+                assert_eq!(
+                    walked.removed, unlimited,
+                    "moving a directory changes no count (fallback: {fallback})"
+                );
+                assert!(slot.names().is_empty(), "no moved directory is left");
+                assert!(
+                    walked.level_bytes_peak <= 4 * size_of::<Level>(),
+                    "room for the three levels of the limit, and the fourth a vector \
+                     starts with: {} bytes",
+                    walked.level_bytes_peak
+                );
+                let moves = stages
+                    .iter()
+                    .filter(|stage| matches!(stage, Stage::Hoisted(_)))
+                    .count();
+                // d1, d2 and d3 from depth 4; then g of the long branch,
+                // which is at depth 4 once d1 is in the root.
+                assert_eq!(moves, 4, "directories were moved");
+                assert_eq!(
+                    std::fs::read(slot.outside.join("dir/kept")).expect("still there"),
+                    b"kept",
+                    "a link with the walk's own form of name was removed, not followed"
+                );
+            }
+
+            for stop in stages {
+                let slot = Slot::new();
+                plant_past_the_limit(&slot);
+                let first = wipe(&slot.path, &mut |stage| {
+                    if stage == stop {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                assert_eq!(first.end, WalkEnd::Stopped, "stopped at {stop:?}");
+                let second = run(&slot);
+                assert_eq!(second.end, WalkEnd::Emptied, "the rerun after {stop:?}");
+                assert_eq!(
+                    first.removed + second.removed,
+                    unlimited,
+                    "the two runs removed every entry once between them ({stop:?})"
+                );
+                assert!(slot.names().is_empty(), "empty after {stop:?}");
+                assert!(
+                    slot.outside.join("target").is_file()
+                        && slot.outside.join("dir/kept").is_file(),
+                    "nothing outside the slot was touched ({stop:?})"
+                );
+            }
+        })
+        .join()
+        .expect("the case passes");
+    }
+}
+
+/// L4: a directory is read on from where the walk left it, not from its
+/// beginning again. ext4 never gives back the blocks of removed entries,
+/// so every reading from the beginning passes over all of them: a wide
+/// root whose every directory holds something used to be read from its
+/// beginning once per directory, which is the square of its width.
+///
+/// What is counted is readings begun at a directory's beginning. Entries
+/// handed to the walk would not show the difference: a reading from the
+/// beginning hands over only live entries, and the cost is in what the
+/// kernel passes over to reach them.
+#[test]
+fn e3b_29_l4_a_directory_is_read_on_from_where_the_walk_left_it() {
+    fn work(directories: u64, files: u64) -> (u64, seam::ListingWork) {
+        std::thread::spawn(move || {
+            let slot = Slot::new();
+            for n in 0..directories {
+                let dir = slot.path.join(format!("dir-{n:05}"));
+                std::fs::create_dir(&dir).expect("a directory");
+                std::fs::write(dir.join("inside"), b"").expect("its file");
+            }
+            for n in 0..files {
+                std::fs::write(slot.path.join(format!("file-{n:05}")), b"").expect("a file");
+            }
+            let walked = run(&slot);
+            assert_eq!(walked.end, WalkEnd::Emptied, "emptied");
+            assert!(slot.names().is_empty(), "all gone");
+            (walked.removed, seam::listing_work())
+        })
+        .join()
+        .expect("the walk passes")
+    }
+
+    for (directories, files) in [(500, 500), (4_000, 4_000)] {
+        let (removed, work) = work(directories, files);
+        assert_eq!(removed, 2 * directories + files, "every entry, once");
+        // A stream for the root, one into each directory, one back out.
+        assert_eq!(work.streams, 1 + 2 * directories, "streams opened");
+        // Each directory entered is read from its beginning twice: when
+        // it is entered, and once more to prove it empty. The root is
+        // too. Coming back to the root does not start it again.
+        assert_eq!(
+            work.from_start,
+            2 * (directories + 1),
+            "readings from a beginning: two for each directory, whatever the root's width \
+             ({directories} directories; reading the root again for each would be {})",
+            3 * directories + 2
+        );
+        // And no entry is handed to the walk more than a fixed number of
+        // times (`.` and `..` are read with each pass).
+        assert!(
+            work.reads <= 8 * removed,
+            "{} entries read to remove {removed}",
+            work.reads
+        );
+    }
+
+    // One wide directory of files only: read once, and once more to
+    // prove it empty, however many buffers it fills.
+    let (removed, work) = work(0, 5_000);
+    assert_eq!(removed, 5_000, "every file");
+    assert_eq!(work.streams, 1, "one stream");
+    assert_eq!(work.from_start, 2, "begun twice, not once for each buffer");
+}
+
+/// L1: what `check-slot` says about the root's own inode, before and
+/// after a wipe; and a real inode flag, where the filesystem has them.
+#[test]
+fn e3b_29_l1_check_reports_what_the_root_carries_and_a_wipe_removes_it() {
+    let slot = Slot::new();
+    if !takes_user_xattrs(&slot.path) {
+        return;
+    }
+    let checked = |slot: &Slot| {
+        std::fs::write(&slot.report, b"").expect("a fresh report file");
+        assert_eq!(
+            code(check_main(&slot.args())),
+            code(ExitCode::SUCCESS),
+            "a report was written"
+        );
+        match slot.read_report() {
+            Ok(Report::Check(report)) => report,
+            other => panic!("expected a check report, got {other:?}"),
+        }
+    };
+    let fresh = checked(&slot);
+    assert_eq!(fresh.root_attributes, Some(0), "a fresh root has none");
+    assert_eq!(fresh.root_flags, Some(0), "nor a flag");
+    assert!(fresh.root_is_clean(), "a fresh slot is clean: {fresh:?}");
+
+    rustix::fs::setxattr(&slot.path, "user.one", b"1", XattrFlags::empty()).expect("one");
+    rustix::fs::setxattr(&slot.path, "user.two", b"2", XattrFlags::empty()).expect("two");
+    let acl = rustix::fs::setxattr(
+        &slot.path,
+        "system.posix_acl_default",
+        &default_acl(),
+        XattrFlags::empty(),
+    )
+    .is_ok();
+    // An inode flag its owner may set, where the filesystem has flags.
+    let root = std::fs::File::open(&slot.path).expect("open the root");
+    let flagged = rustix::fs::ioctl_getflags(&root)
+        .and_then(|flags| rustix::fs::ioctl_setflags(&root, flags | IFlags::NOATIME))
+        .is_ok();
+    let carrying = checked(&slot);
+    assert_eq!(
+        carrying.root_attributes,
+        Some(2 + u64::from(acl)),
+        "the user attributes and the ACL are counted"
+    );
+    assert_eq!(
+        carrying.root_flags,
+        Some(if flagged { IFlags::NOATIME.bits() } else { 0 }),
+        "the flag its owner set is reported"
+    );
+    assert_eq!(carrying.entries, Some(0), "though the slot holds no entry");
+    assert!(!carrying.root_is_clean(), "not clean: {carrying:?}");
+    assert_eq!(
+        xattr_names(&slot.path).len(),
+        2 + usize::from(acl),
+        "the check removed nothing"
+    );
+
+    // A mode other than a fresh slot's is not clean either.
+    let other_mode = Slot::new();
+    chmod(&other_mode.path, 0o750);
+    let report = checked(&other_mode);
+    assert_eq!(report.root_mode, 0o750, "the mode as found");
+    assert!(!report.root_is_clean(), "another mode: {report:?}");
+
+    let walked = run(&slot);
+    assert_eq!(walked.end, WalkEnd::Emptied, "emptied");
+    assert_eq!(walked.removed, 0, "there was no entry to remove");
+    let wiped = checked(&slot);
+    assert!(wiped.root_is_clean(), "clean after the wipe: {wiped:?}");
+    if flagged {
+        let flags = rustix::fs::ioctl_getflags(&root).expect("read the flags");
+        assert!(
+            !flags.contains(IFlags::NOATIME),
+            "the flag is gone: {flags:?}"
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "note: this filesystem has no inode flags; a real flag was not exercised"
+        );
+    }
+}
+
+/// L1: a root that keeps what its previous owner left on it is never
+/// called emptied, even with every entry gone.
+#[test]
+fn e3b_29_l1_a_root_that_keeps_its_metadata_is_never_called_emptied() {
+    // An attribute that will not go.
+    std::thread::spawn(|| {
+        let slot = Slot::new();
+        if !takes_user_xattrs(&slot.path) {
+            return;
+        }
+        let total = plant(&slot);
+        rustix::fs::setxattr(&slot.path, "user.stays", b"1", XattrFlags::empty()).expect("set");
+        seam::keep_root_metadata();
+        assert_eq!(
+            code(wipe_main(&slot.args())),
+            code(ExitCode::SUCCESS),
+            "a report was written"
+        );
+        match slot.read_report() {
+            Ok(Report::Wipe(report)) => {
+                assert_eq!(report.outcome, WipeOutcome::Blocked, "not emptied");
+                assert_eq!(report.entries_removed, total, "every entry is gone");
+                assert_eq!(report.blocked.len(), 1, "one entry named");
+                assert_eq!(report.blocked[0].path, ".", "the root itself");
+                assert_eq!(report.blocked[0].reason, reasons::ROOT_METADATA, "why");
+                assert!(
+                    report.fsid.is_some(),
+                    "a blocked report names its filesystem too"
+                );
+            }
+            other => panic!("expected a blocked wipe report, got {other:?}"),
+        }
+        assert_eq!(xattr_names(&slot.path), ["user.stays"], "it is still there");
+    })
+    .join()
+    .expect("the attribute case passes");
+
+    // An inode flag that will not go: the filesystem keeps reporting it.
+    std::thread::spawn(|| {
+        let slot = Slot::new();
+        plant(&slot);
+        seam::report_inode_flags(IFlags::DIRSYNC.bits());
+        let walked = run(&slot);
+        assert_eq!(
+            walked.end,
+            blocked_at(".", reasons::ROOT_METADATA),
+            "a flag left on the root"
+        );
+        // A flag the filesystem sets itself is not the previous owner's.
+        let slot = Slot::new();
+        plant(&slot);
+        seam::report_inode_flags(0x0008_1000);
+        assert_eq!(run(&slot).end, WalkEnd::Emptied, "indexed, with extents");
+    })
+    .join()
+    .expect("the flag case passes");
+}
+
+/// L3: a wipe report names the filesystem whose root the walk opened.
+#[test]
+fn e3b_29_l3_a_wipe_report_names_the_filesystem_it_worked_on() {
+    let slot = Slot::new();
+    let total = plant(&slot);
+    let here = Filesystem::of(std::fs::File::open(&slot.outside).expect("open"))
+        .expect("the filesystem of the temporary directory");
+    assert!(here.fsid.is_some(), "this platform gives an identity");
+    assert_eq!(
+        code(wipe_main(&slot.args())),
+        code(ExitCode::SUCCESS),
+        "a report was written"
+    );
+    match slot.read_report() {
+        Ok(Report::Wipe(report)) => {
+            assert_eq!(report.outcome, WipeOutcome::Emptied, "emptied");
+            assert_eq!(report.entries_removed, total, "the count is as before");
+            assert_eq!(report.f_type, Some(here.f_type), "the type");
+            assert_eq!(report.fsid, here.fsid, "the identity");
+        }
+        other => panic!("expected a wipe report, got {other:?}"),
+    }
+    // A slot that could not be opened names none: nothing was worked on.
+    std::fs::write(&slot.report, b"").expect("a fresh report file");
+    let absent = SlotArgs {
+        workspace_dir: slot.dir.path().join("absent"),
+        report: slot.report.clone(),
+    };
+    assert_eq!(
+        code(wipe_main(&absent)),
+        code(ExitCode::SUCCESS),
+        "a report was written"
+    );
+    match slot.read_report() {
+        Ok(Report::Wipe(report)) => {
+            assert_eq!(report.outcome, WipeOutcome::Blocked, "blocked");
+            assert_eq!((report.f_type, report.fsid), (None, None), "no filesystem");
+        }
+        other => panic!("expected a wipe report, got {other:?}"),
+    }
+    // The shape without the two members still reads, as naming none.
+    assert_eq!(
+        Report::parse(
+            br#"{"version":1,"mode":"wipe","outcome":"emptied","entries_removed":3,"blocked":[]}"#
+        ),
+        Ok(Report::Wipe(WipeReport::emptied(3))),
+        "the earlier shape"
+    );
+}
+
+/// M1: the name a moved directory gets is the walk's own, and is never
+/// one that exists: whatever the previous owner left under such a name
+/// stays where it is, and a link there is not followed.
+#[test]
+fn e3b_29_m1_a_moved_directory_never_takes_a_name_that_exists() {
+    for fallback in [false, true] {
+        std::thread::spawn(move || {
+            if fallback {
+                seam::hide_renameat2();
+            }
+            let slot = Slot::new();
+            let root = &slot.path;
+            std::fs::create_dir(slot.outside.join("dir")).expect("an outside directory");
+            std::fs::create_dir_all(root.join("parent/deep")).expect("the directory to move");
+            std::fs::write(root.join("parent/deep/inside"), b"moved with it").expect("its file");
+            let name = |n: u64| root.join(format!("{HOISTED_PREFIX}{n}"));
+            std::fs::write(name(0), b"theirs").expect("a file");
+            std::fs::create_dir(name(1)).expect("an empty directory");
+            std::fs::create_dir(name(2)).expect("a directory");
+            std::fs::write(name(2).join("inside"), b"theirs").expect("its file");
+            std::os::unix::fs::symlink(slot.outside.join("dir"), name(3)).expect("a link");
+
+            let open = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            let root_fd = rustix::fs::open(root, open, Mode::empty()).expect("open the root");
+            let parent = rustix::fs::open(root.join("parent"), open, Mode::empty()).expect("open");
+            let mut tally = super::Tally::default();
+            Walk::hoist(
+                parent.as_fd(),
+                c"deep",
+                root_fd.as_fd(),
+                &mut tally,
+                &|| "parent/deep".to_owned(),
+            )
+            .expect("moved");
+
+            assert_eq!(
+                tally.next_name, 5,
+                "four names were taken; the fifth was free"
+            );
+            assert_eq!(tally.hoisted, 1, "one directory was moved");
+            assert_eq!(
+                std::fs::read(name(4).join("inside")).expect("the moved directory"),
+                b"moved with it",
+                "moved to the first free name (fallback: {fallback})"
+            );
+            assert!(
+                !root.join("parent/deep").exists(),
+                "and gone from its parent"
+            );
+            assert_eq!(std::fs::read(name(0)).expect("the file"), b"theirs", "kept");
+            assert!(name(1).is_dir(), "an empty directory is not replaced");
+            assert_eq!(
+                std::fs::read(name(2).join("inside")).expect("the directory's file"),
+                b"theirs",
+                "kept"
+            );
+            assert!(name(3).is_symlink(), "the link is still a link");
+            assert_eq!(
+                std::fs::read_dir(slot.outside.join("dir"))
+                    .expect("list")
+                    .count(),
+                0,
+                "nothing was moved through the link"
+            );
+
+            // The names the walk takes never go back, so a second move
+            // does not try the taken ones again.
+            std::fs::create_dir(root.join("parent/next")).expect("another");
+            Walk::hoist(
+                parent.as_fd(),
+                c"next",
+                root_fd.as_fd(),
+                &mut tally,
+                &|| "parent/next".to_owned(),
+            )
+            .expect("moved");
+            assert_eq!(tally.next_name, 6, "one name, tried once");
+            assert_eq!(tally.hoisted, 2, "two directories moved");
+            assert!(name(5).is_dir(), "the next number");
+
+            // Everything here is then an entry like any other.
+            let walked = run(&slot);
+            assert_eq!(walked.end, WalkEnd::Emptied, "emptied");
+            assert!(slot.names().is_empty(), "all gone");
+        })
+        .join()
+        .expect("the case passes");
+    }
 }

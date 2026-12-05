@@ -99,20 +99,29 @@
 //! A refusal of a `HEAD` request carries the same status and fields as the
 //! `GET` refusal, `Content-Length` included, and no body.
 //!
-//! `/api/v1/admission/…` goes through the grammar, `Host` and `Origin`, the
-//! rate limit on `redeem` (429 with `Retry-After`) and a 64 KiB body limit,
-//! then to the controller's `tenant.sock` with `Authorization`,
-//! `Content-Type` and `Content-Length` only. The controller authenticates
-//! it. The tenant route paths (`/api/v1/catalogue`, `/api/v1/installations`,
+//! `/api/v1/admission/<name>` is served for the four names the controller
+//! serves (`notice`, `redeem`, `operation`, `confirm`; any other is 404).
+//! It goes through the grammar, `Host` and `Origin`, its rate limit (429
+//! with `Retry-After`: `limits.admission_requests_per_minute` on `notice`
+//! and on `redeem`, a token bucket shared by `operation` and `confirm`)
+//! and a 64 KiB body limit, then to the controller's `tenant.sock` with
+//! `Authorization`, `Content-Type` and `Content-Length` only. The
+//! controller authenticates it. The tenant route paths
+//! (`/api/v1/catalogue`, `/api/v1/installations`,
 //! `/api/v1/installations/<id>` and `/api/v1/installations/<id>/<action>`,
-//! exactly, with no query) go to `tenant.sock` in the same way, for an
-//! `active` member only. Refusals, in order: on the proxy listener, or when
-//! the claimed author is a listed application key, 403 `app_forbidden`; a
-//! method the path does not take, 405; a directory lease that has run out,
-//! 503 `gate_unavailable`; a claimed author who is not an `active` member,
-//! 403 (`suspended` for a suspended one, else `forbidden`); a declared body
-//! over 64 KiB, 413. The controller verifies the signature. Every other
-//! path is 404.
+//! exactly, with no query) go to `tenant.sock` with the same three fields,
+//! for an `active` member whose signature the gate has verified. Refusals,
+//! in order: on the proxy listener, or when the claimed author is a listed
+//! application key, 403 `app_forbidden`; a method the path does not take,
+//! 405; a directory lease that has run out, 503 `gate_unavailable`; a
+//! claimed author who is not an `active` member, 403 (`suspended` for a
+//! suspended one, else `forbidden`); a signature, event ID, kind, tag, URL,
+//! method or time that fails, 401; a declared body over 64 KiB, 413; the
+//! member's or the node's tenant bucket empty ([`TENANT_RATE_LIMITS`]), 429
+//! `rate_limited` with `Retry-After`; and, once the body is held, a
+//! `payload` tag that is not the body's SHA-256, 401. The requester is
+//! logged only once verified. The controller verifies the request again.
+//! Every other path is 404.
 //!
 //! # The directory
 //!
@@ -213,15 +222,16 @@ pub use handler::{BUDGET_RETRY_AFTER_SECS, MAX_ADMISSION_BODY_BYTES, PAUSED_RETR
 pub use http::MAX_HEAD_BYTES;
 pub use poller::POLL_WAIT_SECS;
 pub use ratelimit::{
-    PodRateLimits, DEFAULT_APP_KEYS_BURST, DEFAULT_APP_KEYS_RATE, DEFAULT_NODE_BURST,
-    DEFAULT_NODE_RATE, DEFAULT_PRINCIPAL_BURST, DEFAULT_PRINCIPAL_RATE,
+    PodRateLimits, ADMISSION_SIGNED_BURST, ADMISSION_SIGNED_RATE, DEFAULT_APP_KEYS_BURST,
+    DEFAULT_APP_KEYS_RATE, DEFAULT_NODE_BURST, DEFAULT_NODE_RATE, DEFAULT_PRINCIPAL_BURST,
+    DEFAULT_PRINCIPAL_RATE, TENANT_RATE_LIMITS,
 };
 pub use replay::{DEFAULT_REPLAY_CAPACITY, REPLAY_RETENTION_SECS};
 
 use crate::budget::BodyBudget;
 use crate::directory::{ListenerKind, State};
 use crate::log::RequestLog;
-use crate::ratelimit::{PodRateLimiter, RateLimiter};
+use crate::ratelimit::{AdmissionLimiter, PodRateLimiter};
 use crate::replay::ReplayCache;
 
 /// Most connections served at once: 256. Further callers wait in the
@@ -401,8 +411,10 @@ pub(crate) struct Shared {
     pub(crate) replay: ReplayCache,
     pub(crate) body_budget: Arc<BodyBudget>,
     pub(crate) proxy_body_budget: Arc<BodyBudget>,
-    pub(crate) limiter: RateLimiter,
+    pub(crate) admission_limiter: AdmissionLimiter,
     pub(crate) pod_limiter: Option<PodRateLimiter>,
+    /// The tenant routes' buckets: per verified member and node-wide.
+    pub(crate) tenant_limiter: Option<PodRateLimiter>,
     pub(crate) log: RequestLog,
     pub(crate) upstream: String,
     pub(crate) tenant_sock: PathBuf,
@@ -436,6 +448,7 @@ pub struct GateOptions {
     proxy_body_budget_bytes: u64,
     proxy_max_connections: usize,
     pod_rate_limits: Option<PodRateLimits>,
+    tenant_rate_limits: Option<PodRateLimits>,
     reconnect_max: Duration,
 }
 
@@ -454,6 +467,7 @@ impl std::fmt::Debug for GateOptions {
             .field("proxy_body_budget_bytes", &self.proxy_body_budget_bytes)
             .field("proxy_max_connections", &self.proxy_max_connections)
             .field("pod_rate_limits", &self.pod_rate_limits)
+            .field("tenant_rate_limits", &self.tenant_rate_limits)
             .field("reconnect_max", &self.reconnect_max)
             .finish_non_exhaustive()
     }
@@ -486,6 +500,7 @@ impl GateOptions {
             proxy_body_budget_bytes: DEFAULT_PROXY_BODY_BUDGET_BYTES,
             proxy_max_connections: MAX_PROXY_CONNECTIONS,
             pod_rate_limits: Some(PodRateLimits::default()),
+            tenant_rate_limits: Some(TENANT_RATE_LIMITS),
             reconnect_max: RECONNECT_BACKOFF_MAX,
         }
     }
@@ -555,6 +570,16 @@ impl GateOptions {
     #[must_use]
     pub fn with_pod_rate_limits(mut self, limits: Option<PodRateLimits>) -> Self {
         self.pod_rate_limits = limits;
+        self
+    }
+
+    /// Replaces the tenant-route rate limits ([`TENANT_RATE_LIMITS`] by
+    /// default), or disables them when `None`. For tests only; the gate
+    /// binary always uses the defaults. The application-key figures are
+    /// not read.
+    #[must_use]
+    pub fn with_tenant_rate_limits(mut self, limits: Option<PodRateLimits>) -> Self {
+        self.tenant_rate_limits = limits;
         self
     }
 
@@ -885,8 +910,9 @@ async fn start_resolved(
         replay: ReplayCache::new(options.replay_capacity),
         body_budget: BodyBudget::new(options.body_budget_bytes),
         proxy_body_budget: BodyBudget::new(proxy_budget_cap),
-        limiter: RateLimiter::default(),
+        admission_limiter: AdmissionLimiter::default(),
         pod_limiter: options.pod_rate_limits.map(PodRateLimiter::new),
+        tenant_limiter: options.tenant_rate_limits.map(PodRateLimiter::new),
         log: RequestLog::new(options.log),
         upstream: options.upstream,
         tenant_sock: options.run_dir.join(TENANT_SOCKET),

@@ -44,9 +44,9 @@ use crate::support::{pods_with_work, runner_socket, WorkNode};
 #[path = "../step2/relay.rs"]
 #[expect(
     dead_code,
-    reason = "the Step 3b-1 relay is shared whole; these tests use its drop rules"
+    reason = "the Step 3b-1 relay is shared whole; these tests and the stalled-signer tests of `api` use part of it"
 )]
-mod relay;
+pub(crate) mod relay;
 
 /// How long a test waits for the worker to act.
 const ACT: Duration = Duration::from_secs(20);

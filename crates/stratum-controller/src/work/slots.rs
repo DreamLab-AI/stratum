@@ -15,6 +15,22 @@
 //! is put in [`App::wiping`] instead, and every other slot path skips or
 //! refuses a slot in that set.
 //!
+//! **No lock is held across a reserve** either. The runner's `reserve`
+//! runs a check container and can take up to [`RESERVE_TIMEOUT`]; the
+//! owner's lock and the slot lock are held only around the store steps on
+//! each side of it and the `info` read that follows it (the runner
+//! client's default timeout, 10 s). While the call is out the slot is in
+//! the set of slots being reserved: the reconcile skips it and a second
+//! [`finish_reservation`] for it answers [`Finished::Pending`]. This is
+//! sound because nothing else can move a `reserved` row meanwhile (purge
+//! is offline, a wipe needs `wipe_pending` or `quarantined`, and a launch
+//! touches only `assigned` rows), the runner refuses a second reserve of
+//! a slot it is busy with, and the row is read again under the locks
+//! before the answer is applied. The wait for the answer ends when
+//! shutdown begins: the call is left to finish on its own thread, nothing
+//! more is recorded, and a marker written meanwhile is what the next
+//! start's reconcile finishes (`reserved` with its own marker).
+//!
 //! # The view
 //!
 //! [`SlotView`] is the controller's last `GET /v1/info` reading of the
@@ -32,8 +48,26 @@
 //! work on a blocking thread of its own, so the container reconcile, the
 //! exit poll and lease expiry never wait on a runner `reserve` (up to
 //! 90 s). One slot pass runs at a time. Per store row it applies the
-//! matrix in [`plan`]; then it reserves a slot for every owner whose
-//! active installation asks for a workspace and who holds none.
+//! matrix in [`plan`], every quarantine and assignment first and the
+//! unfinished reservations after them; then it reserves a slot for every
+//! owner whose active installation asks for a workspace and who holds
+//! none. It looks at the shutdown flag before every step.
+//!
+//! # Whom a quarantine names
+//!
+//! A quarantine that clears the row's owner records, in its reason, the
+//! owner and generation the runner's marker names. When the runner shows
+//! no marker it can read and the slot was its owner's (every case but a
+//! reserve the runner refused), the reason records the pair the row held
+//! instead ([`named_in_quarantine`]): otherwise the store would keep no
+//! trace of whose data the slot holds, a purge would move nothing, and
+//! the key could be admitted again while its old slot is quarantined.
+//!
+//! No slot is reserved for an owner while a quarantine's reason, a kept
+//! owner or a marker the runner shows names that owner's exact generation
+//! ([`named_elsewhere`]): the owner stays without a slot until the
+//! administrator reinstates or wipes the one that names it. A replacement
+//! would make the reinstatement impossible for good.
 //!
 //! The reading a pass starts with is old by the time it acts: a consent
 //! may have reserved and assigned a slot since. So before anything is
@@ -51,8 +85,8 @@ use stratum_store::{
     QuarantineSlot, SlotError, SlotSeen, SlotState, Store, WorkspaceMode, WorkspaceSlot,
 };
 use stratum_work_wire::runner::{
-    codes, is_slot_name, Info, ReserveRequest, RunnerClient, SlotInfo, SlotMarker, SlotProblem,
-    RESERVE_TIMEOUT,
+    codes, is_slot_name, ClientError, Info, ReserveRequest, Reserved, RunnerClient, SlotInfo,
+    SlotMarker, SlotProblem, RESERVE_TIMEOUT,
 };
 use stratum_work_wire::BootId;
 
@@ -179,6 +213,8 @@ pub(crate) struct SlotShared {
     view: SlotView,
     lock: tokio::sync::Mutex<()>,
     wiping: Mutex<HashSet<String>>,
+    /// The slots whose runner `reserve` is in flight in this process.
+    reserving: Mutex<HashSet<String>>,
     pass: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Reservations in a row, per slot, that the runner neither finished
     /// nor refused for what the slot holds.
@@ -236,6 +272,20 @@ impl App {
             .contains(slot)
     }
 
+    /// Whether a runner `reserve` of `slot` is in flight in this process.
+    pub(crate) fn is_reserving(&self, slot: &str) -> bool {
+        self.slot_state
+            .reserving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(slot)
+    }
+
+    /// Whether shutdown has begun.
+    fn stopping(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
     /// The running configuration's `limits.workspace_bytes_per_tenant`
     /// (live): the least usable size of a slot that may be reserved.
     /// Takes `Core` briefly: never call it while holding the guard.
@@ -263,16 +313,65 @@ pub(crate) fn identity(marker: SlotMarker) -> MarkerIdentity {
     }
 }
 
-/// A blocking client for a reserve, and for the `info` read after it: its
-/// timeout is [`RESERVE_TIMEOUT`], above the runner's own bound on a
-/// check container.
-pub(crate) fn reserve_client(runner: &RunnerHandle) -> RunnerClient {
+/// A blocking client for a reserve only: its timeout is
+/// [`RESERVE_TIMEOUT`], above the runner's own bound on a check
+/// container. Every `info` read uses the runner handle's own client, whose
+/// timeout is the wire crate's default (10 s).
+fn reserve_client(runner: &RunnerHandle) -> RunnerClient {
     RunnerClient::new(runner.socket()).with_timeout(RESERVE_TIMEOUT)
+}
+
+/// The owner and generation a quarantine that clears its row records in
+/// its reason: what the runner's marker names, or, when the runner shows
+/// none it can read, the pair the row held (`held`), so the slot still
+/// names whose data it may hold. Pass `None` for `held` when the slot
+/// never became its owner's (a reserve the runner refused).
+pub(crate) fn named_in_quarantine(
+    seen: Option<SlotMarker>,
+    held: Option<(DidNostr, u64)>,
+) -> Option<MarkerIdentity> {
+    seen.map(identity)
+        .or_else(|| held.map(|(owner, generation)| MarkerIdentity { owner, generation }))
+}
+
+/// Whether something other than the pair's own `reserved` or `assigned`
+/// row names exactly `(owner, generation)`: a quarantined slot, by the
+/// owner it kept or in its reason, or a marker the runner last showed on
+/// another slot. While it does, no slot is reserved for the pair. A store
+/// that cannot be read counts as naming it.
+pub(crate) fn named_elsewhere(
+    store: &Store,
+    view: &SlotView,
+    owner: DidNostr,
+    generation: u64,
+) -> bool {
+    let pair = MarkerIdentity { owner, generation };
+    let Ok(rows) = store.workspace_slots() else {
+        return true;
+    };
+    let own = rows.iter().find(|row| {
+        row.owner() == Some(owner)
+            && row.generation() == Some(generation)
+            && matches!(row.state(), SlotState::Reserved | SlotState::Assigned)
+    });
+    let quarantined = rows.iter().any(|row| {
+        row.state() == SlotState::Quarantined
+            && (row.owner().zip(row.generation()) == Some((owner, generation))
+                || row.quarantine().and_then(|quarantine| quarantine.marker) == Some(pair))
+    });
+    let marked = view.snapshot().is_some_and(|snapshot| {
+        snapshot.slots.iter().any(|seen| {
+            seen.marker.map(identity) == Some(pair) && own.is_none_or(|row| row.slot() != seen.slot)
+        })
+    });
+    quarantined || marked
 }
 
 /// Reads the runner's `info` and records its slots. `None`, and the last
 /// reading kept, when the runner does not answer or answers for another
-/// node. Call it from a blocking thread, never while holding `Core`.
+/// node. Call it from a blocking thread, never while holding `Core`, and
+/// with the runner handle's own client ([`RunnerHandle::blocking`], 10 s)
+/// whenever the owner's lock or the slot lock is held.
 pub(crate) fn refresh(app: &App, client: &RunnerClient) -> Option<Info> {
     match client.info() {
         Ok(info) if info.node == app.node_did => {
@@ -360,122 +459,293 @@ pub(crate) enum Finished {
     NoSlot,
 }
 
+/// A slot's place among the slots whose reserve is in flight; it leaves
+/// the set when dropped, however the reserve ends.
+struct Reserving {
+    app: App,
+    slot: String,
+}
+
+impl Reserving {
+    /// Claims `slot`'s reserve, or `None` when one is already in flight.
+    fn claim(app: &App, slot: &str) -> Option<Self> {
+        app.slot_state
+            .reserving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(slot.to_owned())
+            .then(|| Self {
+                app: app.clone(),
+                slot: slot.to_owned(),
+            })
+    }
+}
+
+impl Drop for Reserving {
+    fn drop(&mut self) {
+        self.app
+            .slot_state
+            .reserving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.slot);
+    }
+}
+
+/// Sends one `reserve` and waits for its answer or for shutdown,
+/// whichever comes first. `None` when shutdown began: the call is left to
+/// finish on its own thread and its answer is dropped.
+///
+/// The caller holds no lock and is on a blocking thread of the runtime.
+/// The call runs on a thread of its own, not a runtime thread, so a
+/// runtime that is shutting down does not wait for it.
+fn reserve_or_stop(
+    app: &App,
+    runner: &RunnerHandle,
+    slot: &str,
+    request: ReserveRequest,
+) -> Option<Result<Reserved, ClientError>> {
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let client = reserve_client(runner);
+    let name = slot.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("stratum-slot-reserve".to_owned())
+        .spawn(move || {
+            // The receiver is gone when shutdown ended the wait.
+            let _ = answered.send(client.reserve(&name, &request));
+        });
+    if let Err(err) = spawned {
+        return Some(Err(ClientError::Io(err)));
+    }
+    let mut shutdown = app.shutdown.subscribe();
+    tokio::runtime::Handle::current().block_on(async {
+        tokio::select! {
+            answer = answer => Some(answer.unwrap_or(Err(ClientError::Protocol))),
+            _ = shutdown.wait_for(|stopping| *stopping) => None,
+        }
+    })
+}
+
+/// The answer for a row that is already `assigned`: the slot, when the
+/// runner's last reading shows it sound under this owner's marker;
+/// otherwise [`Finished::Pending`], which a consent answers as it does an
+/// unreachable runner. Before the runner has been read since this start
+/// nothing shows that a restored store's row still matches the slot, and
+/// a reading that shows another marker, a wipe begun or a problem is
+/// about to quarantine it.
+fn shown_assigned(app: &App, row: WorkspaceSlot, owner: DidNostr, generation: u64) -> Finished {
+    let own = MarkerIdentity { owner, generation };
+    let sound = app.slots().snapshot().is_some_and(|snapshot| {
+        snapshot.slots.iter().any(|seen| {
+            seen.slot == row.slot()
+                && !seen.wiping
+                && seen.problem.is_none()
+                && seen.marker.map(identity) == Some(own)
+        })
+    });
+    if sound {
+        Finished::Assigned(row)
+    } else {
+        Finished::Pending
+    }
+}
+
 /// Finishes `owner`'s reservation in `generation`: asks the runner to
 /// reserve the slot (the emptiness and filesystem checks, then the
 /// marker) and records it `assigned`. A slot the runner refuses for what
 /// it holds or is (`workspace_mismatch`, `slot_too_small`) is quarantined
 /// with its owner cleared and the next free candidate is reserved and
-/// tried.
+/// tried, unless something else names the pair ([`named_elsewhere`]).
 ///
-/// The caller holds the owner's lock and the slot lock, and not `Core`;
-/// it is on a blocking thread. The runner call is bounded by `client`'s
-/// timeout.
+/// The caller holds **neither** the owner's lock nor the slot lock, and
+/// not `Core`; it is on a blocking thread. Both locks are taken here for
+/// the store steps and the `info` read (10 s) and released for the
+/// runner's `reserve` (module documentation). Returns
+/// [`Finished::Pending`] at once when shutdown has begun, and as soon as
+/// it begins while a reserve is out.
 pub(crate) fn finish_reservation(
     app: &App,
-    client: &RunnerClient,
+    runner: &RunnerHandle,
     owner: DidNostr,
     generation: u64,
 ) -> Finished {
     let min = app.workspace_bytes_per_tenant();
     for _ in 0..MAX_RESERVE_TRIES {
-        let row = match app.core().store.workspace_slot_of(owner, generation) {
-            Ok(Some(row)) => row,
-            Ok(None) => return Finished::NoSlot,
-            Err(err) => {
-                tracing::warn!(error = %err, "an owner's slot could not be read");
-                return Finished::Pending;
-            }
-        };
-        match row.state() {
-            SlotState::Assigned => return Finished::Assigned(row),
-            SlotState::Reserved => {}
-            _ => return Finished::NoSlot,
+        if app.stopping() {
+            return Finished::Pending;
         }
+        // Step 1, under the locks: the row, and the claim on its reserve.
+        let (row, reserving) = {
+            let _owner = app.owners().blocking_lock(owner);
+            let _slot = app.slot_lock().blocking_lock();
+            let row = match app.core().store.workspace_slot_of(owner, generation) {
+                Ok(Some(row)) => row,
+                Ok(None) => return Finished::NoSlot,
+                Err(err) => {
+                    tracing::warn!(error = %err, "an owner's slot could not be read");
+                    return Finished::Pending;
+                }
+            };
+            match row.state() {
+                SlotState::Assigned => return shown_assigned(app, row, owner, generation),
+                SlotState::Reserved => {}
+                _ => return Finished::NoSlot,
+            }
+            let Some(reserving) = Reserving::claim(app, row.slot()) else {
+                return Finished::Pending;
+            };
+            (row, reserving)
+        };
+        // Step 2, no lock held: the runner's reserve, or shutdown.
         let request = ReserveRequest {
             owner,
             generation,
             min_usable_bytes: min,
         };
-        let refused = match client.reserve(row.slot(), &request) {
-            Ok(reserved) => {
-                app.slot_state.reserve_decided(row.slot());
-                let now = app.clock.now();
-                let assigned = app.core().store.assign_slot(
-                    row.slot(),
-                    owner,
-                    generation,
-                    reserved.total_bytes,
-                    reserved.usable_bytes,
-                    now,
-                );
-                refresh(app, client);
-                return match assigned {
-                    Ok(row) => {
-                        tracing::info!(slot = row.slot(), owner = %owner, generation, "workspace slot assigned");
-                        app.work().wake(&WakeCause::Jobs);
-                        Finished::Assigned(row)
-                    }
-                    Err(err) => {
-                        tracing::warn!(slot = row.slot(), error = %err, "a reserved slot could not be recorded assigned");
-                        Finished::Pending
-                    }
-                };
-            }
-            Err(err) => err,
-        };
-        let info = refresh(app, client);
-        let cause = match refused.code() {
-            Some(code) if code == mismatch_code() => cause_of_field(refused.field()),
-            Some(codes::SLOT_TOO_SMALL) => QuarantineCause::SizeChanged,
-            _ => {
-                let failures = app.slot_state.reserve_unfinished(row.slot());
-                if failures >= UNFINISHED_IS_AN_ERROR {
-                    tracing::error!(
-                        slot = row.slot(),
-                        owner = %owner,
-                        generation,
-                        failures,
-                        error = %refused,
-                        "a reservation keeps failing; the slot stays reserved and its owner's jobs wait"
-                    );
-                } else {
-                    tracing::warn!(slot = row.slot(), failures, error = %refused, "a reservation is not finished yet");
-                }
-                return Finished::Pending;
-            }
-        };
-        app.slot_state.reserve_decided(row.slot());
-        let marker = info
-            .as_ref()
-            .and_then(|info| info.slots.iter().find(|s| s.slot == row.slot()))
-            .and_then(|s| s.marker)
-            .map(identity);
-        let now = app.clock.now();
-        let candidates = app.slots().candidates(min);
-        let names: Vec<&str> = candidates.iter().map(String::as_str).collect();
-        let mut core = app.core();
-        if let Err(err) = quarantine(
-            &mut core.store,
-            &row,
-            Quarantine { cause, marker },
-            OwnerRecord::Clear,
-            Actor::System,
-            now,
-        ) {
-            tracing::warn!(slot = row.slot(), error = %err, "a refused slot could not be quarantined");
+        let Some(answer) = reserve_or_stop(app, runner, row.slot(), request) else {
             return Finished::Pending;
-        }
-        tracing::warn!(slot = row.slot(), cause = %cause, "a reserved slot failed its check and is quarantined");
-        match core.store.reserve_slot(owner, generation, &names, now) {
-            Ok(Some(_)) => {}
-            Ok(None) => return Finished::NoSlot,
-            Err(err) => {
-                tracing::debug!(error = %err, "no other slot was reserved");
-                return Finished::NoSlot;
-            }
+        };
+        // Step 3, under the locks again, the row read again.
+        let _owner = app.owners().blocking_lock(owner);
+        let _slot = app.slot_lock().blocking_lock();
+        let _reserving = reserving;
+        match apply_reserve_answer(app, runner, &row, min, answer) {
+            Applied::Finished(finished) => return finished,
+            Applied::TryNext => {}
         }
     }
     Finished::Pending
+}
+
+/// What applying one reserve answer came to.
+enum Applied {
+    /// The reservation is settled for now: this is the answer.
+    Finished(Finished),
+    /// The slot was quarantined and another was reserved for the owner:
+    /// finish that one.
+    TryNext,
+}
+
+/// Step 3 of [`finish_reservation`]: applies the runner's `answer` to the
+/// reserve of `row` (a `reserved` row, as read before the call). The
+/// caller holds the owner's lock and the slot lock and still holds the
+/// slot's place among the slots being reserved.
+///
+/// The row is read again first: if it is no longer what it was, nothing
+/// is recorded. Then the runner's `info` (10 s): an accepted reserve is
+/// recorded `assigned`; a slot refused for what it holds or is, is
+/// quarantined with its owner cleared and, unless something else names
+/// the owner ([`named_elsewhere`]), the next free candidate is reserved;
+/// any other failure leaves the row `reserved` and is counted.
+fn apply_reserve_answer(
+    app: &App,
+    runner: &RunnerHandle,
+    row: &WorkspaceSlot,
+    min: u64,
+    answer: Result<Reserved, ClientError>,
+) -> Applied {
+    let pending = Applied::Finished(Finished::Pending);
+    let Some((owner, generation)) = row.owner().zip(row.generation()) else {
+        return pending;
+    };
+    match app.core().store.workspace_slot(row.slot()) {
+        Ok(Some(now)) if now == *row => {}
+        Ok(_) => {
+            tracing::warn!(
+                slot = row.slot(),
+                "a slot changed while the runner reserved it; nothing is recorded"
+            );
+            return pending;
+        }
+        Err(err) => {
+            tracing::warn!(slot = row.slot(), error = %err, "a reserved slot could not be read again");
+            return pending;
+        }
+    }
+    let info = refresh(app, runner.blocking());
+    let refused = match answer {
+        Ok(reserved) => {
+            app.slot_state.reserve_decided(row.slot());
+            let now = app.clock.now();
+            let assigned = app.core().store.assign_slot(
+                row.slot(),
+                owner,
+                generation,
+                reserved.total_bytes,
+                reserved.usable_bytes,
+                now,
+            );
+            return match assigned {
+                Ok(row) => {
+                    tracing::info!(slot = row.slot(), owner = %owner, generation, "workspace slot assigned");
+                    app.work().wake(&WakeCause::Jobs);
+                    Applied::Finished(Finished::Assigned(row))
+                }
+                Err(err) => {
+                    tracing::warn!(slot = row.slot(), error = %err, "a reserved slot could not be recorded assigned");
+                    pending
+                }
+            };
+        }
+        Err(err) => err,
+    };
+    let cause = match refused.code() {
+        Some(code) if code == mismatch_code() => cause_of_field(refused.field()),
+        Some(codes::SLOT_TOO_SMALL) => QuarantineCause::SizeChanged,
+        _ => {
+            let failures = app.slot_state.reserve_unfinished(row.slot());
+            if failures >= UNFINISHED_IS_AN_ERROR {
+                tracing::error!(
+                    slot = row.slot(),
+                    owner = %owner,
+                    generation,
+                    failures,
+                    error = %refused,
+                    "a reservation keeps failing; the slot stays reserved and its owner's jobs wait"
+                );
+            } else {
+                tracing::warn!(slot = row.slot(), failures, error = %refused, "a reservation is not finished yet");
+            }
+            return pending;
+        }
+    };
+    app.slot_state.reserve_decided(row.slot());
+    // The runner refused to make the slot this owner's, so the reason
+    // names only what its marker shows, never the pair reserved.
+    let marker = named_in_quarantine(
+        info.as_ref()
+            .and_then(|info| info.slots.iter().find(|s| s.slot == row.slot()))
+            .and_then(|s| s.marker),
+        None,
+    );
+    let now = app.clock.now();
+    let candidates = app.slots().candidates(min);
+    let names: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    let mut core = app.core();
+    if let Err(err) = quarantine(
+        &mut core.store,
+        row,
+        Quarantine { cause, marker },
+        OwnerRecord::Clear,
+        Actor::System,
+        now,
+    ) {
+        tracing::warn!(slot = row.slot(), error = %err, "a refused slot could not be quarantined");
+        return pending;
+    }
+    tracing::warn!(slot = row.slot(), cause = %cause, "a reserved slot failed its check and is quarantined");
+    if named_elsewhere(&core.store, app.slots(), owner, generation) {
+        tracing::warn!(owner = %owner, generation, "another slot names this owner; no other slot is reserved until it is reinstated or wiped");
+        return Applied::Finished(Finished::NoSlot);
+    }
+    match core.store.reserve_slot(owner, generation, &names, now) {
+        Ok(Some(_)) => Applied::TryNext,
+        Ok(None) => Applied::Finished(Finished::NoSlot),
+        Err(err) => {
+            tracing::debug!(error = %err, "no other slot was reserved");
+            Applied::Finished(Finished::NoSlot)
+        }
+    }
 }
 
 // -------------------------------------------------------------- the matrix
@@ -515,6 +785,10 @@ pub(crate) enum Act {
 /// "another marker"; the cause names the marker problem when there is
 /// one. `wipe_pending` and `quarantined` rows are never touched here: a
 /// wipe refuses a wrong marker itself.
+///
+/// A quarantine that clears the owner names the marker's owner and
+/// generation, or, when the runner shows none it can read, the pair the
+/// row held ([`named_in_quarantine`]).
 pub(crate) fn plan(
     state: SlotState,
     holder: Option<(DidNostr, u64)>,
@@ -522,7 +796,7 @@ pub(crate) fn plan(
 ) -> Act {
     let clear = |cause: QuarantineCause, seen: &SlotInfo| Act::Quarantine {
         cause,
-        marker: seen.marker.map(identity),
+        marker: named_in_quarantine(seen.marker, holder),
         owner_record: OwnerRecord::Clear,
     };
     let other_marker = |seen: &SlotInfo| match seen.problem {
@@ -597,19 +871,20 @@ pub(crate) fn reconcile(app: &App, runner: &RunnerHandle, info: &Info) {
     if running.as_ref().is_some_and(|pass| !pass.is_finished()) {
         return;
     }
-    let client = reserve_client(runner);
+    let runner = runner.clone();
     let info = info.clone();
     let app = app.clone();
     *running = Some(tokio::task::spawn_blocking(move || {
-        pass(&app, &client, &info);
+        pass(&app, &runner, &info);
     }));
 }
 
 /// Waits for the slot pass that is running, if one is. The reconcile
 /// worker calls it before it returns at shutdown, so no slot pass writes
 /// to the store after the server's background tasks are reported
-/// stopped. A pass looks at the shutdown flag between rows, so this
-/// waits for at most the runner call in flight.
+/// stopped. A pass looks at the shutdown flag before every step and
+/// stops waiting for a reserve the moment shutdown begins, so this waits
+/// for at most one `info` read (10 s) and one store step.
 pub(crate) async fn settle(app: &App) {
     let running = app
         .slot_state
@@ -625,7 +900,12 @@ pub(crate) async fn settle(app: &App) {
 }
 
 /// One slot pass, on a blocking thread, holding no lock on entry.
-fn pass(app: &App, client: &RunnerClient, info: &Info) {
+///
+/// Rows the first reading wants quarantined or assigned are acted on
+/// before any reservation is finished, so a slot whose marker names an
+/// owner is quarantined, and seen by [`named_elsewhere`], before that
+/// owner could be reserved another.
+fn pass(app: &App, runner: &RunnerHandle, info: &Info) {
     let rows = {
         let _slot = app.slot_lock().blocking_lock();
         let now = app.clock.now();
@@ -639,18 +919,26 @@ fn pass(app: &App, client: &RunnerClient, info: &Info) {
             }
         }
     };
-    for row in &rows {
-        if *app.shutdown.borrow() {
-            return;
-        }
+    let planned = |row: &WorkspaceSlot| {
         let seen = info.slots.iter().find(|s| s.slot == row.slot());
-        let holder = row.owner().zip(row.generation());
-        if app.is_wiping(row.slot()) || plan(row.state(), holder, seen) == Act::Keep {
-            continue;
+        plan(row.state(), row.owner().zip(row.generation()), seen)
+    };
+    for finishing in [false, true] {
+        for row in &rows {
+            if app.stopping() {
+                return;
+            }
+            let act = planned(row);
+            if act == Act::Keep || (act == Act::Finish) != finishing {
+                continue;
+            }
+            act_on_row(app, runner, row);
         }
-        act_on_row(app, client, row);
     }
-    reserve_on_demand(app, client);
+    if app.stopping() {
+        return;
+    }
+    reserve_on_demand(app, runner);
 }
 
 /// Records every slot the runner lists and the store has never seen:
@@ -701,86 +989,93 @@ fn record_unseen(store: &mut Store, info: &Info, now: stratum_node_core::UnixTim
 
 /// Acts on one row the pass's first reading wants changed: under the
 /// row's owner lock and the slot lock, with the row and the runner both
-/// read again.
-fn act_on_row(app: &App, client: &RunnerClient, first: &WorkspaceSlot) {
+/// read again (the runner with its 10 s client). A reservation to finish
+/// is finished after both locks are released ([`finish_reservation`]
+/// takes them itself, and not across the reserve).
+fn act_on_row(app: &App, runner: &RunnerHandle, first: &WorkspaceSlot) {
     let owner = first.owner();
-    let _owner = owner.map(|owner| app.owners().blocking_lock(owner));
-    let _slot = app.slot_lock().blocking_lock();
-    if app.is_wiping(first.slot()) {
-        return;
-    }
-    let Some(info) = refresh(app, client) else {
-        return;
-    };
-    let row = match app.core().store.workspace_slot(first.slot()) {
-        Ok(Some(row)) if row.owner() == owner => row,
-        _ => return,
-    };
-    let holder = row.owner().zip(row.generation());
-    let seen = info.slots.iter().find(|s| s.slot == row.slot());
-    match plan(row.state(), holder, seen) {
-        Act::Keep => {}
-        Act::Finish => {
-            if let Some((owner, generation)) = holder {
-                let _ = finish_reservation(app, client, owner, generation);
-            }
+    let finish = {
+        let _owner = owner.map(|owner| app.owners().blocking_lock(owner));
+        let _slot = app.slot_lock().blocking_lock();
+        if app.is_wiping(first.slot()) || app.is_reserving(first.slot()) || app.stopping() {
+            return;
         }
-        Act::Assign {
-            total_bytes,
-            usable_bytes,
-        } => {
-            let Some((owner, generation)) = holder else {
-                return;
-            };
-            let now = app.clock.now();
-            let assigned = app.core().store.assign_slot(
-                row.slot(),
-                owner,
-                generation,
+        let Some(info) = refresh(app, runner.blocking()) else {
+            return;
+        };
+        let row = match app.core().store.workspace_slot(first.slot()) {
+            Ok(Some(row)) if row.owner() == owner => row,
+            _ => return,
+        };
+        let holder = row.owner().zip(row.generation());
+        let seen = info.slots.iter().find(|s| s.slot == row.slot());
+        match plan(row.state(), holder, seen) {
+            Act::Keep => None,
+            Act::Finish => holder,
+            Act::Assign {
                 total_bytes,
                 usable_bytes,
-                now,
-            );
-            match assigned {
-                Ok(_) => {
-                    tracing::info!(slot = row.slot(), owner = %owner, generation, "a reservation the runner had finished is recorded assigned");
-                    app.work().wake(&WakeCause::Jobs);
+            } => {
+                let Some((owner, generation)) = holder else {
+                    return;
+                };
+                let now = app.clock.now();
+                let assigned = app.core().store.assign_slot(
+                    row.slot(),
+                    owner,
+                    generation,
+                    total_bytes,
+                    usable_bytes,
+                    now,
+                );
+                match assigned {
+                    Ok(_) => {
+                        tracing::info!(slot = row.slot(), owner = %owner, generation, "a reservation the runner had finished is recorded assigned");
+                        app.work().wake(&WakeCause::Jobs);
+                    }
+                    Err(err) => {
+                        tracing::warn!(slot = row.slot(), error = %err, "a marked slot could not be recorded assigned");
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(slot = row.slot(), error = %err, "a marked slot could not be recorded assigned");
-                }
+                None
             }
-        }
-        Act::Quarantine {
-            cause,
-            marker,
-            owner_record,
-        } => {
-            let now = app.clock.now();
-            let done = quarantine(
-                &mut app.core().store,
-                &row,
-                Quarantine { cause, marker },
+            Act::Quarantine {
+                cause,
+                marker,
                 owner_record,
-                Actor::System,
-                now,
-            );
-            match done {
-                Ok(_) => {
-                    tracing::warn!(slot = row.slot(), cause = %cause, "workspace slot quarantined");
+            } => {
+                let now = app.clock.now();
+                let done = quarantine(
+                    &mut app.core().store,
+                    &row,
+                    Quarantine { cause, marker },
+                    owner_record,
+                    Actor::System,
+                    now,
+                );
+                match done {
+                    Ok(_) => {
+                        tracing::warn!(slot = row.slot(), cause = %cause, "workspace slot quarantined");
+                    }
+                    Err(err) => {
+                        tracing::warn!(slot = row.slot(), error = %err, "a slot could not be quarantined");
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(slot = row.slot(), error = %err, "a slot could not be quarantined");
-                }
+                None
             }
         }
+    };
+    if let Some((owner, generation)) = finish {
+        let _ = finish_reservation(app, runner, owner, generation);
     }
 }
 
 /// Reserves and finishes a slot for every owner and generation with an
-/// `active` installation that asks for a workspace and no slot row. The
-/// store checks the membership.
-fn reserve_on_demand(app: &App, client: &RunnerClient) {
+/// `active` installation that asks for a workspace and no slot row,
+/// unless a quarantined slot or a marker the runner shows names that
+/// owner and generation ([`named_elsewhere`]). The store checks the
+/// membership.
+fn reserve_on_demand(app: &App, runner: &RunnerHandle) {
     if app
         .slots()
         .candidates(app.workspace_bytes_per_tenant())
@@ -812,25 +1107,29 @@ fn reserve_on_demand(app: &App, client: &RunnerClient) {
         pairs
     };
     for (owner, generation) in wanting {
-        if *app.shutdown.borrow() {
+        if app.stopping() {
             return;
         }
-        let _owner = app.owners().blocking_lock(owner);
-        let _slot = app.slot_lock().blocking_lock();
-        let candidates = app.slots().candidates(app.workspace_bytes_per_tenant());
-        if candidates.is_empty() {
-            continue;
-        }
-        let names: Vec<&str> = candidates.iter().map(String::as_str).collect();
-        let now = app.clock.now();
-        let reserved = app
-            .core()
-            .store
-            .reserve_slot(owner, generation, &names, now);
+        let reserved = {
+            let _owner = app.owners().blocking_lock(owner);
+            let _slot = app.slot_lock().blocking_lock();
+            let candidates = app.slots().candidates(app.workspace_bytes_per_tenant());
+            if candidates.is_empty() {
+                continue;
+            }
+            let names: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let now = app.clock.now();
+            let mut core = app.core();
+            if named_elsewhere(&core.store, app.slots(), owner, generation) {
+                tracing::debug!(owner = %owner, generation, "a slot names this owner; none is reserved on demand");
+                continue;
+            }
+            core.store.reserve_slot(owner, generation, &names, now)
+        };
         match reserved {
             Ok(Some(row)) => {
                 tracing::info!(slot = row.slot(), owner = %owner, generation, "workspace slot reserved for an installation without one");
-                let _ = finish_reservation(app, client, owner, generation);
+                let _ = finish_reservation(app, runner, owner, generation);
             }
             Ok(None) => {}
             Err(err) => {
@@ -848,7 +1147,10 @@ mod tests {
 
     use stratum_store::{MarkerIdentity, OwnerRecord, QuarantineCause, SlotState};
 
-    use super::{cause_of_field, plan, Act, Evidence, SlotShared, SlotView};
+    use super::{
+        cause_of_field, named_elsewhere, named_in_quarantine, plan, Act, Evidence, SlotShared,
+        SlotView,
+    };
 
     const GIB: u64 = 1 << 30;
 
@@ -1119,7 +1421,7 @@ mod tests {
         for (seen, cause) in other_markers() {
             assert_eq!(
                 plan(SlotState::Reserved, holder, Some(&seen)),
-                cleared(cause, seen.marker),
+                cleared(cause, seen.marker.or(Some(marker(2, 3)))),
                 "{seen:?}"
             );
         }
@@ -1136,8 +1438,9 @@ mod tests {
         for problem in [None, Some(SlotProblem::NotMounted)] {
             assert_eq!(
                 plan(SlotState::Assigned, holder, Some(&with(None, problem))),
-                cleared(QuarantineCause::MarkerMissing, None),
-                "no marker: the data is gone, whatever the filesystem shows"
+                cleared(QuarantineCause::MarkerMissing, Some(marker(2, 3))),
+                "no marker: the data is gone, whatever the filesystem shows; \
+                 the reason still names whose slot it was"
             );
         }
         let own = Some(marker(2, 3));
@@ -1163,7 +1466,7 @@ mod tests {
         for (seen, cause) in other_markers() {
             assert_eq!(
                 plan(SlotState::Assigned, holder, Some(&seen)),
-                cleared(cause, seen.marker),
+                cleared(cause, seen.marker.or(Some(marker(2, 3)))),
                 "restore case 2 and its kin: {seen:?}"
             );
         }
@@ -1212,6 +1515,134 @@ mod tests {
         ] {
             assert_eq!(cause_of_field(field), cause, "{field:?}");
         }
+    }
+
+    /// Review finding F3: a quarantine that clears its row names whom the
+    /// runner's marker names; when the runner shows no marker it can read
+    /// (unreadable, another node's, gone, or a wipe begun with none), it
+    /// names the owner and generation the row held, so purge's blind spot
+    /// and the re-admission check still see the key. A free row held
+    /// nobody and names nobody.
+    #[test]
+    fn e3b_29_f3_a_cleared_quarantine_names_the_former_holder_when_no_marker_can_be_read() {
+        let holder = (key(2), 3);
+        let held = Some(MarkerIdentity {
+            owner: key(2),
+            generation: 3,
+        });
+        for state in [SlotState::Reserved, SlotState::Assigned] {
+            for seen in [
+                with(None, Some(SlotProblem::MarkerUnreadable)),
+                with(None, Some(SlotProblem::MarkerOtherNode)),
+                wiping(with(None, None)),
+            ] {
+                let Act::Quarantine {
+                    marker,
+                    owner_record,
+                    ..
+                } = plan(state, Some(holder), Some(&seen))
+                else {
+                    panic!("{state} with {seen:?} is quarantined");
+                };
+                assert_eq!(owner_record, OwnerRecord::Clear, "{state} {seen:?}");
+                assert_eq!(marker, held, "{state} {seen:?}: the former holder");
+            }
+        }
+        // A marker the runner can read names its own owner, not the row's.
+        let other = with(Some(marker(3, 9)), None);
+        assert_eq!(
+            plan(SlotState::Assigned, Some(holder), Some(&other)),
+            cleared(QuarantineCause::MarkerMismatch, other.marker),
+            "a readable marker is what the reason names"
+        );
+        assert_eq!(
+            plan(
+                SlotState::Free,
+                None,
+                Some(&with(None, Some(SlotProblem::MarkerUnreadable)))
+            ),
+            cleared(QuarantineCause::MarkerOnFreeSlot, None),
+            "a free row held nobody"
+        );
+        assert_eq!(
+            named_in_quarantine(None, None),
+            None,
+            "a refused reserve names nobody: the slot never became the owner's"
+        );
+        assert_eq!(
+            named_in_quarantine(Some(marker(3, 9)), Some(holder)),
+            Some(MarkerIdentity {
+                owner: key(3),
+                generation: 9
+            }),
+            "the marker comes first"
+        );
+    }
+
+    /// Review finding F2: a pair is named elsewhere, and so is reserved
+    /// no slot, while a quarantined slot's reason names exactly that owner
+    /// and generation or the runner's last reading shows its marker on a
+    /// slot that is not its own row. Another generation of the same owner,
+    /// another owner, a free slot and an unread runner name nobody.
+    #[test]
+    fn e3b_28_f2_a_pair_is_named_elsewhere_by_a_quarantine_reason_or_a_marker_the_runner_shows() {
+        use stratum_store::{SlotSeen, Store};
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let mut store = Store::open(dir.path().join("stratum.db")).expect("open a store");
+        let at = stratum_node_core::UnixTime::from_secs(1_764_720_000);
+        let seen = |slot: &'static str, named: Option<(u8, u64)>| SlotSeen {
+            slot,
+            marker: named.map(|(k, generation)| MarkerIdentity {
+                owner: key(k),
+                generation,
+            }),
+            any_marker: named.is_some(),
+            total_bytes: GIB + GIB / 10,
+            usable_bytes: Some(GIB),
+        };
+        // slot0 is free; slot1 was first seen carrying key 2's marker of
+        // generation 3, so it is quarantined naming that pair.
+        store
+            .record_slot_seen(&seen("slot0", None), at)
+            .expect("slot0");
+        store
+            .record_slot_seen(&seen("slot1", Some((2, 3))), at)
+            .expect("slot1");
+
+        let unread = SlotView::default();
+        assert!(
+            named_elsewhere(&store, &unread, key(2), 3),
+            "the quarantine's reason names the pair, whatever the runner shows"
+        );
+        for (owner, generation, why) in [
+            (key(2), 4, "another generation of the same owner"),
+            (key(3), 3, "another owner"),
+        ] {
+            assert!(
+                !named_elsewhere(&store, &unread, owner, generation),
+                "{why} is not named"
+            );
+        }
+
+        // The runner shows key 3's marker of generation 1 on slot0, which
+        // the store holds as free: restore case 1 before it is quarantined.
+        let view = SlotView::default();
+        let mut marked = slot("slot0", Some(GIB));
+        marked.marker = Some(marker(3, 1));
+        view.update(&info(1, vec![marked, slot("slot1", Some(GIB))]));
+        assert!(
+            named_elsewhere(&store, &view, key(3), 1),
+            "a marker on a slot that is not the pair's own row names it"
+        );
+        assert!(
+            !named_elsewhere(&store, &view, key(3), 2),
+            "the marker names one generation only"
+        );
+        assert!(
+            !named_elsewhere(&store, &view, key(1), 1),
+            "nobody else is named"
+        );
     }
 
     #[test]

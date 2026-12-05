@@ -9,12 +9,32 @@
 //!   the slot's filesystem is the one the marker recorded (checked when
 //!   the create is begun, under its owner's turn).
 //! - A reserve writes a marker only on a slot with no marker, after a
-//!   check container found it empty; it never replaces a marker.
+//!   check container found it empty, with a root that carries nothing a
+//!   previous owner could have left on it (extended attributes, ACLs,
+//!   inode flags, a mode other than 0700); it never replaces a marker.
+//! - The slot a job is given is the filesystem the runner checked, in the
+//!   tenant daemon's view too. A check container's report is compared
+//!   with the runner's view at the reserve, and again before the first
+//!   job mounts the slot after the runner starts or after the runner's
+//!   view of the slot changes (another filesystem, or the slot mounted
+//!   again). Between those, jobs mount the slot with no check container.
 //! - A wipe is refused unless its request names the marker's owner and
 //!   generation (or says the slot is quarantined), and while any container
 //!   of that owner, or any container mounting the slot, exists. The marker
 //!   records the wipe before the wipe container starts, and is deleted
-//!   only after that container reported the slot emptied.
+//!   only after that container reported the slot emptied, and named as
+//!   the filesystem it emptied the one the runner sees at the slot, before
+//!   the wipe and after it. For a wipe aimed at an owner that is also the
+//!   filesystem the marker recorded, which was required before the wipe
+//!   began; a quarantined slot is wiped as it is, so there the marker's
+//!   record is not compared.
+//!
+//! # A tenant's file names
+//!
+//! The entry a wipe stopped at is a tenant's file name. It goes to the
+//! caller in `blocked` and is never logged. The wipe writes it in
+//! printable characters only, and what is read from the report file is
+//! put through the same rule again ([`SlotRefusal::blocked`]).
 //!
 //! # Ordering
 //!
@@ -42,7 +62,7 @@ use crate::cgroup::CgroupReader;
 use crate::profile::{oneoff_spec, OneOffSources};
 use crate::refusal::Refusal;
 use crate::service::Runner;
-use crate::wipe::{Report, WipeOutcome};
+use crate::wipe::{printable, CheckReport, Report, WipeOutcome};
 
 /// The `field` of a 409 `workspace_mismatch` whose marker is another
 /// owner's, another generation's, or records a wipe.
@@ -62,7 +82,9 @@ pub struct SlotRefusal {
     pub refusal: Refusal,
     /// The entries a wipe could not remove (`workspace_wipe_incomplete`);
     /// empty otherwise. A path here is a tenant's file name: it goes to
-    /// the caller and is never logged.
+    /// the caller and is never logged. Path and reason hold no control
+    /// character, no invisible or direction-changing character: each is
+    /// written as the `\xNN` of its bytes.
     pub blocked: Vec<BlockedEntry>,
 }
 
@@ -117,6 +139,16 @@ const WIPE_RUNNING: Refusal = Refusal {
     status: 409,
     code: codes::WIPE_RUNNING,
     message: "the wipe is still running; send the request again to wait for it",
+    field: None,
+};
+
+/// The wipe container reported the slot emptied, but named another
+/// filesystem than the one the runner sees at the slot, or none: the
+/// daemon bound something else, so the slot is not shown to be empty.
+const WIPE_ELSEWHERE: Refusal = Refusal {
+    status: 500,
+    code: codes::WIPE_FAILED,
+    message: "the wipe container did not empty the filesystem the runner sees at the slot; the slot keeps its marker",
     field: None,
 };
 
@@ -316,7 +348,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     pub(crate) fn workspace_for<'request>(
         &self,
         request: &'request CreateRequest,
-    ) -> Result<Option<(&'request WorkspaceMount, String)>, Refusal> {
+    ) -> Result<Option<(&'request WorkspaceMount, String, SlotFacts)>, Refusal> {
         let Some(workspace) = &request.workspace else {
             return Ok(None);
         };
@@ -327,7 +359,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         })?;
         match store.activity(slot) {
             Some(Activity::Wipe) => return Err(mismatch(FIELD_MARKER)),
-            Some(Activity::Reserve) => return Err(BUSY),
+            Some(Activity::Reserve | Activity::Check) => return Err(BUSY),
             None => {}
         }
         let marker = match store.markers().read(slot, &self.node) {
@@ -348,12 +380,99 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             return Err(problem(found));
         }
         let (source, _) = store.sources(slot)?;
-        Ok(Some((workspace, source)))
+        Ok(Some((workspace, source, facts)))
+    }
+
+    /// Shows that the tenant daemon resolves `slot` to the filesystem the
+    /// runner sees as `facts`, before a job mounts it. Call it under the
+    /// owner's turn, with the facts [`workspace_for`](Self::workspace_for)
+    /// accepted.
+    ///
+    /// The runner checks a slot through its own mount namespace and the
+    /// daemon binds it through the daemon's. A reserve compares the two;
+    /// this compares them again when that comparison no longer covers the
+    /// runner's view: after the runner started (the record is kept in
+    /// memory only) and after the runner's view of the slot changed. It
+    /// runs one check container then, and none otherwise, so jobs are not
+    /// each preceded by a container.
+    ///
+    /// What this cannot see: a change in the daemon's mount namespace
+    /// alone, with the runner's view of the slot left exactly as it was.
+    /// After mounting or unmounting slots on the host, restart the runner
+    /// (and the tenant daemon) so the views are compared afresh.
+    ///
+    /// # Errors
+    ///
+    /// 409 `workspace_mismatch`, `field` `daemon_view_differs`, when the
+    /// views differ, or `filesystem_changed` when the runner's view
+    /// changed during the check. 409 `conflict` while the slot is busy.
+    /// 502 `daemon_error` when the check container left no valid report.
+    pub(crate) async fn confirm_daemon_view(
+        &self,
+        slot: &str,
+        facts: &SlotFacts,
+    ) -> Result<(), Refusal> {
+        let store = self.slot_store(slot)?;
+        if store.view_agreed(slot, facts) {
+            return Ok(());
+        }
+        let Some(_busy) = store.begin(slot, Activity::Check) else {
+            return Err(BUSY);
+        };
+        let report = self.checked(store, slot).await?;
+        if !store.probe().daemon_view_agrees(facts, &report) {
+            tracing::warn!(slot, "the tenant daemon's view of the slot differs");
+            return Err(mismatch(FIELD_DAEMON_VIEW_DIFFERS));
+        }
+        // The runner's view the report was compared with must still be
+        // the runner's view.
+        let after = store.facts(slot)?;
+        store.record_view_agreed(slot, facts);
+        if !store.view_agreed(slot, &after) {
+            return Err(problem(SlotProblem::FilesystemChanged));
+        }
+        Ok(())
+    }
+
+    /// Runs a check container on `slot` and returns its report.
+    ///
+    /// # Errors
+    ///
+    /// 409 `conflict` while a wipe container of the slot still runs; 502
+    /// `daemon_error` when the check container did not finish in time (it
+    /// is then killed and removed) or left no valid report.
+    async fn checked(&self, store: &SlotStore, slot: &str) -> Result<CheckReport, Refusal> {
+        // A wipe container can only be here if a wipe was cut off after
+        // its marker was deleted; one still running is not disturbed.
+        let wipe = slot_container_name(&self.node, SlotRole::Wipe, slot);
+        if let Some(left) = self.own_oneoff(&wipe).await? {
+            if left.state == ContainerState::Running {
+                return Err(BUSY);
+            }
+            self.backend.remove(&left.id).await?;
+        }
+        let deadline = Instant::now() + store.timings().check_wait;
+        let ended = self
+            .run_oneoff(store, SlotRole::Check, slot, deadline)
+            .await?;
+        if matches!(ended, OneOff::TimedOut) {
+            let check = slot_container_name(&self.node, SlotRole::Check, slot);
+            tracing::warn!(slot, "the check container did not finish in time; killed");
+            self.remove_oneoff(&check).await?;
+            return Err(CHECK_FAILED);
+        }
+        let Some(Report::Check(report)) = ended.report() else {
+            tracing::warn!(slot, "the check container left no valid report");
+            return Err(CHECK_FAILED);
+        };
+        Ok(report)
     }
 
     /// `POST /v1/slots/{slot}/reserve`: checks an unmarked slot (mounted,
-    /// ext4, owned by the job user, empty as a check container sees it,
-    /// the same filesystem in the daemon's view, at least
+    /// ext4, owned by the job user, empty as a check container sees it
+    /// with a root that carries no attribute, ACL, inode flag or mode a
+    /// previous owner could have left, the same filesystem in the
+    /// daemon's view, at least
     /// `min_usable_bytes` usable) and writes its marker for the owner and
     /// generation. For a slot whose marker already names them it checks
     /// the filesystem again and answers the marker's sizes.
@@ -405,30 +524,21 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         if let Some(found) = before.problem(None) {
             return Err(problem(found));
         }
-        // A wipe container can only be here if a wipe was cut off after
-        // its marker was deleted; one still running is not disturbed.
-        let wipe = slot_container_name(&self.node, SlotRole::Wipe, slot);
-        if let Some(left) = self.own_oneoff(&wipe).await? {
-            if left.state == ContainerState::Running {
-                return Err(BUSY);
-            }
-            self.backend.remove(&left.id).await?;
-        }
-        let deadline = Instant::now() + store.timings().check_wait;
-        let ended = self
-            .run_oneoff(store, SlotRole::Check, slot, deadline)
-            .await?;
-        if matches!(ended, OneOff::TimedOut) {
-            let check = slot_container_name(&self.node, SlotRole::Check, slot);
-            tracing::warn!(slot, "the check container did not finish in time; killed");
-            self.remove_oneoff(&check).await?;
-            return Err(CHECK_FAILED);
-        }
-        let Some(Report::Check(report)) = ended.report() else {
-            tracing::warn!(slot, "the check container left no valid report");
-            return Err(CHECK_FAILED);
-        };
+        let report = self.checked(store, slot).await?;
         if report.entries != Some(0) {
+            return Err(mismatch(FIELD_NOT_EMPTY));
+        }
+        // The root's own inode is the one thing of a previous owner's a
+        // wipe does not delete. Anything left on it is that owner's data
+        // in a slot called free, so it is refused as entries are.
+        if !report.root_is_clean() {
+            tracing::warn!(
+                slot,
+                root_mode = report.root_mode,
+                root_attributes = ?report.root_attributes,
+                root_flags = ?report.root_flags,
+                "the slot's root carries a previous owner's metadata"
+            );
             return Err(mismatch(FIELD_NOT_EMPTY));
         }
         if !store.probe().daemon_view_agrees(&before, &report) {
@@ -446,6 +556,11 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         }
         if after.fsid != before.fsid {
             return Err(problem(SlotProblem::FilesystemChanged));
+        }
+        if after.mount_id == before.mount_id {
+            // The comparison above covers the view a job will be checked
+            // against, so the first create runs no second check.
+            store.record_view_agreed(slot, &after);
         }
         if after.avail_bytes < request.min_usable_bytes {
             return Err(Refusal {
@@ -498,7 +613,9 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// expected owner, or one mounting the slot, exists in any state; 409
     /// `workspace_wipe_incomplete` with the entry the wipe stopped at; 409
     /// `wipe_running` when the wait ran out; 500 `wipe_failed` when the
-    /// container left no valid report; 503 or 502 for the daemon.
+    /// container left no valid report, or reported emptying a filesystem
+    /// that is not the one the runner sees at the slot; 503 or 502 for
+    /// the daemon.
     pub async fn wipe(&self, slot: &str, request: &WipeRequest) -> Result<Wiped, SlotRefusal> {
         let store = self.slot_store(slot)?;
         if store.activity(slot).is_some() {
@@ -574,6 +691,22 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         };
         match report.outcome {
             WipeOutcome::Emptied => {
+                // The marker goes only if what was emptied is the slot:
+                // the filesystem the runner saw before the wipe (which a
+                // wipe aimed at an owner required to be the marker's) and
+                // sees now. Otherwise the daemon bound something else,
+                // and the owner's data may still be in the slot.
+                let now = store.facts(slot)?;
+                let probe = store.probe();
+                if !(probe.wipe_view_agrees(&facts, &report)
+                    && probe.wipe_view_agrees(&now, &report))
+                {
+                    tracing::warn!(
+                        slot,
+                        "the wipe container emptied another filesystem than the slot's"
+                    );
+                    return Err(WIPE_ELSEWHERE.into());
+                }
                 store.markers().delete(slot).map_err(|err| {
                     tracing::error!(slot, error = %err, "the marker could not be deleted");
                     internal("the slot is empty but its marker could not be deleted")
@@ -592,7 +725,16 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                         ErrorCode::WORKSPACE_WIPE_INCOMPLETE,
                         "the wipe stopped at an entry it could not remove; the slot keeps its marker",
                     ),
-                    blocked: report.blocked,
+                    // Written printable by the wipe; made so again here,
+                    // whatever wrote the file.
+                    blocked: report
+                        .blocked
+                        .into_iter()
+                        .map(|entry| BlockedEntry {
+                            path: printable(&entry.path),
+                            reason: printable(&entry.reason),
+                        })
+                        .collect(),
                 })
             }
         }

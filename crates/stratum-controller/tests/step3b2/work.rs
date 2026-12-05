@@ -365,7 +365,18 @@ fn until_started(work: &WorkNode, proxy: &mut ScriptedProxy, job: &str) -> strat
     found.expect("started")
 }
 
+/// A `created` result for `lease` naming `resource`, a path in tenant
+/// A's pod relative to its root (`reports/` is the container the test
+/// manifest grants with write access).
 fn report(lease: LeaseId, resource: &str) -> ResultReport {
+    report_naming(
+        lease,
+        &format!("/pods/{}/{resource}", tenant_a().public().to_hex()),
+    )
+}
+
+/// A `created` result for `lease` naming `resource` exactly as given.
+fn report_naming(lease: LeaseId, resource: &str) -> ResultReport {
     ResultReport {
         length: Some(12),
         lease,
@@ -476,6 +487,79 @@ fn e3b_18_a_job_launches_after_the_proxy_holds_it_and_its_result_is_recorded_onc
         view.leases.iter().all(|l| l.lease != lease_id),
         "an ended lease leaves the view after 300 s"
     );
+}
+
+/// E3b.18, hostile job (older finding): the `resource` a job reports is
+/// recorded only when it is a pod path of at most 1024 bytes in the lease
+/// owner's pod, inside a container the lease's grant allows writing.
+/// Anything else is 400, the refusal for a result whose fields do not fit;
+/// nothing is stored or audited, the lease stays `started` and the job
+/// `running`, and the job can still report a true result.
+#[test]
+fn e3b_18_a_result_naming_a_resource_the_lease_may_not_write_is_400_and_stores_nothing() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xd1, 0xe1, 0);
+    active(&work.node, &tenant_b());
+    let mut proxy = work.scripted_proxy(1);
+    proxy.poll(0).expect("the proxy polls");
+    let job = job(&work.node, &seeded, 7);
+    let lease = until_started(&work, &mut proxy, &job);
+    let lease_id: LeaseId = lease.id().parse().expect("lease id");
+    let own = tenant_a().public().to_hex();
+    let other = tenant_b().public().to_hex();
+
+    let before = work.node.audit_len();
+    for (resource, why) in [
+        ("reports/x-7.json".to_owned(), "not a pod path"),
+        (
+            format!("/pods/{other}/reports/x-7.json"),
+            "another member's pod",
+        ),
+        (
+            format!("/pods/{own}/private/x-7.json"),
+            "a container the installation was not granted",
+        ),
+        (format!("/pods/{own}/x-7.json"), "outside every container"),
+        (format!("/pods/{own}/reports/"), "a container"),
+        (
+            format!("/pods/{own}/reports/x-7.json.acl"),
+            "an access-control resource",
+        ),
+        (
+            format!("/pods/{own}/reports/../profile/card"),
+            "a dot segment",
+        ),
+        (
+            format!("/pods/{own}/reports/{}", "x".repeat(1024)),
+            "longer than 1024 bytes",
+        ),
+    ] {
+        let refused = proxy
+            .report(&report_naming(lease_id, &resource))
+            .expect_err(why);
+        assert_eq!(refused_status(&refused), Some(400), "{why}");
+    }
+    assert_eq!(work.node.audit_len(), before, "nothing was audited");
+    let stored = job_state(&work.node, &job);
+    assert_eq!(stored.state(), JobState::Running, "the job still runs");
+    assert_eq!(stored.result_resource(), None, "no resource was stored");
+    assert_eq!(
+        the_lease(&work.node, &job).map(|l| l.state()),
+        Some(LeaseState::Started),
+        "the lease is still started"
+    );
+
+    let recorded = proxy
+        .report(&report(lease_id, "reports/x-7.json"))
+        .expect("a resource inside the write grant is recorded");
+    assert_eq!(recorded.state, stratum_node_core::JobState::Succeeded);
+    assert_eq!(
+        job_state(&work.node, &job).result_resource(),
+        Some(format!("/pods/{own}/reports/x-7.json").as_str()),
+        "as reported"
+    );
+    assert_eq!(audit_count(&work.node, action::JOB_SUCCEEDED), 1);
 }
 
 /// The result route's refusals: an unknown lease 409, a malformed body

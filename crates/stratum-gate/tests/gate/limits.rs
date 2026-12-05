@@ -33,9 +33,10 @@ async fn redeem_is_rate_limited() {
     assert_eq!(r.status, 429, "over the limit");
     assert_eq!(r.error_code(), "too_many_requests", "code");
     assert_eq!(r.header("retry-after"), Some("45"), "retry-after");
-    // Other admission routes are not limited.
+    // Another admission route has its own window: `redeem` being over its
+    // limit does not close `notice`.
     let notice = send(h.addr, &get_req("/api/v1/admission/notice", None)).await;
-    assert_eq!(notice.status, 200, "notice not limited");
+    assert_eq!(notice.status, 200, "notice has its own window");
     h.clock.advance(45);
     assert_eq!(
         send(h.addr, &redeem(b"{}")).await.status,

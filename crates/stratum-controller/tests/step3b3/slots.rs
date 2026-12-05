@@ -42,18 +42,18 @@ pub(crate) const TOTAL: u64 = 12 * GIB;
 const ACT: Duration = Duration::from_secs(20);
 
 /// The spare member whose suspension and resumption wake the workers.
-fn spare() -> NostrSecretKey {
+pub(crate) fn spare() -> NostrSecretKey {
     key(0x5a)
 }
 
-fn real_now() -> u64 {
+pub(crate) fn real_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time")
         .as_secs()
 }
 
-fn image(byte: u8) -> ImageId {
+pub(crate) fn image(byte: u8) -> ImageId {
     ImageId::from_digest([byte; 32])
 }
 
@@ -178,7 +178,7 @@ pub(crate) fn slot_node(slots: Vec<SlotInfo>) -> WorkNode {
 }
 
 /// The report application's manifest for `image`, allowing `workspace`.
-fn manifest(image: &ImageId, workspace: &str) -> Value {
+pub(crate) fn manifest(image: &ImageId, workspace: &str) -> Value {
     json!({
         "name": "report",
         "version": "1.0.0",
@@ -197,8 +197,7 @@ fn manifest(image: &ImageId, workspace: &str) -> Value {
 /// returns the application identifier.
 pub(crate) fn approved(work: &WorkNode, byte: u8, workspace: &str) -> String {
     work.runner.add_image(image(byte), Vec::new());
-    let body =
-        json!({"operation_id": op("approve"), "manifest": manifest(&image(byte), workspace)})
+    let body = json!({"node": work.node.did.to_string(), "operation_id": op("approve"), "manifest": manifest(&image(byte), workspace)})
             .to_string();
     let r = work
         .node
@@ -295,7 +294,7 @@ pub(crate) fn installed_on(
 }
 
 /// Asks for the job of `period`; returns its identifier.
-fn run(node: &Node, key: &NostrSecretKey, installation: &str, period: u64) -> String {
+pub(crate) fn run(node: &Node, key: &NostrSecretKey, installation: &str, period: u64) -> String {
     let r = tenant_post(
         node,
         key,
@@ -306,15 +305,15 @@ fn run(node: &Node, key: &NostrSecretKey, installation: &str, period: u64) -> St
     r.json()["job"].as_str().expect("job").to_owned()
 }
 
-fn job(node: &Node, id: &str) -> stratum_store::Job {
+pub(crate) fn job(node: &Node, id: &str) -> stratum_store::Job {
     node.store().job(id).expect("read").expect("job")
 }
 
-fn leases(node: &Node, job: &str) -> Vec<stratum_store::Lease> {
+pub(crate) fn leases(node: &Node, job: &str) -> Vec<stratum_store::Lease> {
     node.store().leases_of_job(job).expect("leases")
 }
 
-fn creates(runner: &ScriptedRunner) -> Vec<RecordedCreate> {
+pub(crate) fn creates(runner: &ScriptedRunner) -> Vec<RecordedCreate> {
     runner
         .calls()
         .into_iter()
@@ -341,7 +340,7 @@ pub(crate) fn reserves(runner: &ScriptedRunner) -> Vec<(String, DidNostr, u64, u
         .collect()
 }
 
-fn runner_marker(runner: &ScriptedRunner, name: &str) -> Option<SlotMarker> {
+pub(crate) fn runner_marker(runner: &ScriptedRunner, name: &str) -> Option<SlotMarker> {
     runner
         .slots()
         .into_iter()
@@ -714,7 +713,9 @@ fn e3b_28_a_failed_emptiness_check_quarantines_and_reserves_the_next_slot() {
     // The administrator wipes the quarantined slot; the reconcile then
     // reserves it for the installation that has none.
     work.runner.set_reserve(ReserveBehaviour::Ok);
-    let body = json!({"operation_id": op("wipe"), "quarantined": true}).to_string();
+    let body =
+        json!({"node": node.did.to_string(), "operation_id": op("wipe"), "quarantined": true})
+            .to_string();
     let wiped = node.admin_post(
         &admin(),
         "/api/v1/workspace/slots/slot2/wipe",
@@ -898,7 +899,12 @@ fn e3b_28_an_unmounted_slot_is_quarantined_and_mounted_into_nobody() {
 
 /// E3b.28: a create the runner refuses `workspace_mismatch` quarantines
 /// the slot under the slot lock, expires the lease without counting the
-/// attempt and fails the job `workspace_unavailable`.
+/// attempt and fails the job `workspace_unavailable`. The refusal is
+/// scripted here whatever the slot holds; a refusal the runner makes
+/// because the marker names another owner is
+/// `review::e3b_28_f7_a_job_launched_before_the_reconcile_sees_another_owners_marker_is_refused`,
+/// and one where the runner cannot be read again afterwards is
+/// `review::e3b_28_f1_a_refused_create_with_the_runner_unreadable_leaves_the_slot_assigned`.
 #[test]
 fn e3b_28_a_create_refused_for_its_workspace_quarantines_the_slot_and_fails_the_job_uncounted() {
     let work = slot_node(vec![slot("slot0")]);
@@ -947,8 +953,14 @@ fn e3b_28_a_create_refused_for_its_workspace_quarantines_the_slot_and_fails_the_
 
 /// E3b.28 (restore case 1): the store says a slot is free and its marker
 /// names an owner. The slot is quarantined with no owner and the marker
-/// in the reason; it is never offered to a consent. A slot first seen
-/// already carrying a marker is recorded quarantined.
+/// in the reason, and a consent tried once it is quarantined is refused.
+/// A slot first seen already carrying a marker is recorded quarantined.
+///
+/// This test changes the marker while the controller runs, so it does not
+/// show the window between a start on a restored store and the first slot
+/// pass. `review::e3b_28_f2_no_replacement_is_reserved_while_a_marker_names_the_owner_and_reinstate_works`
+/// restarts the controller on such a store and shows that the marked slot
+/// is given to nobody there, and the owner it names no other slot.
 #[test]
 fn e3b_28_a_free_slot_with_a_marker_is_quarantined() {
     let work = slot_node(vec![slot("slot0")]);
@@ -1087,6 +1099,12 @@ fn e3b_28_an_assigned_slot_whose_marker_names_another_owner_is_quarantined() {
 /// then the answer is 409 `workspace_mismatch` and nothing changes. A
 /// slot quarantined with its owner cleared is reinstated to the owner
 /// its marker names, if that member still holds that generation.
+///
+/// The cleared-owner case here is a member with no workspace
+/// installation, so nothing competes to give that member another slot.
+/// The case where the member has one, and the reconcile must not reserve
+/// a replacement that would bar the reinstate, is
+/// `review::e3b_28_f2_no_replacement_is_reserved_while_a_marker_names_the_owner_and_reinstate_works`.
 #[test]
 fn e3b_28_reinstate_returns_a_matching_slot_to_assigned() {
     let work = slot_node(vec![slot("slot0"), slot("slot1")]);
@@ -1096,7 +1114,7 @@ fn e3b_28_reinstate_returns_a_matching_slot_to_assigned() {
     let created = installed_on(node, &tenant_a(), &application, "write", "slot0");
     let generation_a = generation(node, a);
     let reinstate = |slot: &str, operation: &str| {
-        let body = json!({"operation_id": operation}).to_string();
+        let body = json!({"node": node.did.to_string(), "operation_id": operation}).to_string();
         node.admin_post(
             &admin(),
             &format!("/api/v1/workspace/slots/{slot}/reinstate"),
@@ -1129,7 +1147,7 @@ fn e3b_28_reinstate_returns_a_matching_slot_to_assigned() {
     let r = node.admin_post(
         &tenant_a(),
         "/api/v1/workspace/slots/slot0/reinstate",
-        json!({"operation_id": op("reinstate")})
+        json!({"node": node.did.to_string(), "operation_id": op("reinstate")})
             .to_string()
             .as_bytes(),
     );
@@ -1197,7 +1215,7 @@ fn e3b_28_reinstate_refuses_a_marker_of_a_generation_the_member_does_not_hold() 
     wait_kicking(node, "the slot to be quarantined", || {
         facts(node, "slot0").0 == SlotState::Quarantined
     });
-    let body = json!({"operation_id": op("reinstate")}).to_string();
+    let body = json!({"node": node.did.to_string(), "operation_id": op("reinstate")}).to_string();
     let r = node.admin_post(
         &admin(),
         "/api/v1/workspace/slots/slot0/reinstate",

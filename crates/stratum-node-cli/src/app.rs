@@ -780,6 +780,72 @@ impl Tenant<'_> {
         Ok((Governing::Nothing, Fingerprint::Nothing, None))
     }
 
+    /// The one authorisation the node offered for `container`, parsed with
+    /// the container's ACL as base.
+    fn offered_authorisation(
+        &self,
+        container: &PodPath,
+        acl: &PodPath,
+        offered_text: &str,
+    ) -> Result<Authorisation, CliError> {
+        let offered = self
+            .parse(acl, offered_text.as_bytes())
+            .map_err(|_| {
+                CliError::Protocol(format!("the offered rule for {container} does not parse"))
+            })?
+            .authorisations;
+        let [offered] = <[Authorisation; 1]>::try_from(offered).map_err(|_| {
+            CliError::Protocol(format!(
+                "the offered rule for {container} is not exactly one authorisation"
+            ))
+        })?;
+        Ok(offered)
+    }
+
+    /// Reads every granted container's ACL and checks that it stands as an
+    /// earlier run left it: present, holding the offered authorisation
+    /// exactly, and giving the application key no `Control`. Nothing is
+    /// written. Returns how many ACLs were read.
+    ///
+    /// This is the read-back of a run that writes nothing: an installation
+    /// found `active` is reported as complete only if its grant is in the
+    /// pod now.
+    fn verify_granted(
+        &self,
+        installation: &InstallationId,
+        app: &DidNostr,
+        grant: &OfferedGrant,
+    ) -> Result<usize, CliError> {
+        for offered in &grant.containers {
+            let container = offered.path.under(&self.owner);
+            let acl = container
+                .acl_path()
+                .ok_or_else(|| CliError::Protocol(format!("{container} has no ACL path")))?;
+            let wanted = self.offered_authorisation(&container, &acl, &offered.turtle)?;
+            let fix = format!(
+                "installation {installation} is active without it: `stratum app withdraw \
+                 {installation}` withdraws it, and a new install writes the grant again"
+            );
+            let Some((bytes, _etag)) = self.read_acl(&acl)? else {
+                return Err(CliError::ReadBackMismatch(format!(
+                    "{container}: its ACL {acl} is absent, so the grant is not in the pod; {fix}"
+                )));
+            };
+            let back = self.parse(&acl, &bytes).map_err(|err| {
+                CliError::ReadBackMismatch(format!(
+                    "{container}: its ACL {acl} could not be read back ({err}); {fix}"
+                ))
+            })?;
+            if !back.authorisations.contains(&wanted) {
+                return Err(CliError::ReadBackMismatch(format!(
+                    "{container}: its ACL {acl} does not hold the offered authorisation; {fix}"
+                )));
+            }
+            acl::check_no_app_control(&back, app, &container)?;
+        }
+        Ok(grant.containers.len())
+    }
+
     /// Plans one container's ACL from what governs it now.
     fn plan(
         &self,
@@ -792,17 +858,7 @@ impl Tenant<'_> {
             .acl_path()
             .ok_or_else(|| CliError::Protocol(format!("{container} has no ACL path")))?;
         let url = self.gate.target().origin().url(acl.as_str());
-        let offered = self
-            .parse(&acl, offered_text.as_bytes())
-            .map_err(|_| {
-                CliError::Protocol(format!("the offered rule for {container} does not parse"))
-            })?
-            .authorisations;
-        let [offered] = <[Authorisation; 1]>::try_from(offered).map_err(|_| {
-            CliError::Protocol(format!(
-                "the offered rule for {container} is not exactly one authorisation"
-            ))
-        })?;
+        let offered = self.offered_authorisation(container, &acl, offered_text)?;
         let (governing, fingerprint, previous) = self.read_governing(container, planned)?;
         let document = acl::materialise(&acl::Materialise {
             owner: &self.owner,
@@ -907,7 +963,14 @@ impl Tenant<'_> {
         let (created, _raw): (CreateInstallationResponse, Json) =
             self.post(INSTALLATIONS, &body)?;
         let installation = created.installation;
-        if created.state != InstallationState::PendingConsent {
+        // A create is answered `pending_consent`. The one exception is a
+        // create replayed under an earlier run's operation ID after that
+        // run's consent was recorded: the node answers with the
+        // installation as it is now, `active`, and the checks below decide
+        // whether it is the installation this run asked for.
+        let replayed_active =
+            created.state == InstallationState::Active && options.operation_id.is_some();
+        if created.state != InstallationState::PendingConsent && !replayed_active {
             return Err(CliError::Refused(format!(
                 "the node reports installation {installation} as {}, not pending_consent",
                 created.state
@@ -936,10 +999,26 @@ impl Tenant<'_> {
         if options.operation_id.is_some() {
             let (view, _raw) = self.installation(&installation)?;
             if view.state == InstallationState::Active {
+                // The installation must be the one this run asks for: the
+                // operation ID alone does not say so.
+                if view.application != options.application
+                    || view.schedule_secs != options.schedule_secs
+                    || view.workspace != options.workspace
+                    || view.app_did != Some(app)
+                {
+                    return Err(CliError::Refused(format!(
+                        "installation {installation} is active, but it is not the one this \
+                         command asks for: the node holds application {}, schedule {} s and \
+                         workspace {}. Run install again with the flags of the run that made it, \
+                         or without --operation-id for a new installation",
+                        view.application, view.schedule_secs, view.workspace
+                    )));
+                }
                 output.note(&format!(
                     "installation {installation} is already active: an earlier run's consent \
                      was recorded. Nothing is written; asking the node for its answer again"
                 ))?;
+                let read_back = self.verify_granted(&installation, &app, &grant)?;
                 let consent =
                     self.consent(options, operation, &installation, &grant, &flags, &[])?;
                 output.json(&json!({
@@ -951,14 +1030,23 @@ impl Tenant<'_> {
                     "grant_sha256": grant.sha256,
                     "continued": true,
                     "consented": true,
+                    "acls_read_back": read_back,
                     "state": consent.state,
                     "workspace_mode": options.workspace,
                     "workspace": consent.workspace,
                 }))?;
                 output.line(&format!(
-                    "installation {installation}: active; consent was already recorded"
+                    "installation {installation}: active; consent was already recorded; \
+                     {read_back} container ACL(s) read back as granted"
                 ))?;
                 return self.finish_workspace(options, &consent);
+            }
+            if replayed_active {
+                return Err(CliError::Refused(format!(
+                    "the node answered the create with installation {installation} as active, \
+                     and reports it as {} when read",
+                    view.state
+                )));
             }
         }
 

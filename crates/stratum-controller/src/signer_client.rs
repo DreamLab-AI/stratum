@@ -217,19 +217,6 @@ fn confirmed_state(state: KeyState) -> ConfirmedKeyState {
     }
 }
 
-/// Whether [`SignerBridge::sync_owner_keys`] may destroy `destroy_pending`
-/// keys immediately (only when the caller holds `Pods::writer`) or must defer
-/// destruction to the key sync worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DestroyKeys {
-    /// The caller holds `Pods::writer` (or the node has no pods), so key
-    /// destruction is safe with respect to backups.
-    Allow,
-    /// The caller does not hold `Pods::writer`; leave `destroy_pending` keys
-    /// for the key sync worker and wake it.
-    Defer,
-}
-
 impl SignerBridge {
     /// Creates a bridge for `socket` expecting `node_did`. `boot` is the
     /// signer's boot identifier when it answered at start, or `None` when
@@ -621,70 +608,50 @@ impl SignerBridge {
         Ok(store.app_keys()?.iter().any(key_unsettled))
     }
 
-    /// Synchronises all keys owned by `owner` at `generation` with the signer
-    /// (called after member suspend, resume or remove). Every answer is
-    /// checked against the request before it is recorded (review S06). A
-    /// key the signer reports already destroyed is final
-    /// ([`destroy_final`](Self::destroy_final)). Each destruction's record
-    /// names `operation_id`, the member operation that led to it (review
-    /// S22). On an error the caller asks the key sync worker to retry
-    /// ([`request_sync`](Self::request_sync)).
-    pub(crate) fn sync_owner_keys(
+    /// Asks the signer to put one key in the state the store wants (enabled
+    /// when the store has it enabled with no disable reason, disabled
+    /// otherwise) at the key's revision, and returns the checked answer as
+    /// the confirmation to record (review S06).
+    ///
+    /// This is signer I/O only: it takes no lock and reads no store, so a
+    /// caller makes it with `Core` released and records the confirmation
+    /// afterwards ([`crate::keysync::sync_owner_released`]).
+    pub(crate) fn settle_key(&self, key: &AppKey) -> Result<KeyConfirmation, SignerBridgeError> {
+        let change = if key.is_enabled() && key.reasons().is_empty() {
+            Change::Enable
+        } else {
+            Change::Disable
+        };
+        let resp = self.change_checked(&key.pk(), change, key.key_rev(), OnStale::Retry)?;
+        Ok(KeyConfirmation {
+            state: confirmed_state(resp.state),
+            rev: resp.rev,
+            boot: resp.boot.to_hex(),
+        })
+    }
+
+    /// Asks the signer to destroy one key the store holds pending
+    /// destruction, at the revision after the key's, and returns the
+    /// checked answer as the confirmation to record: `None` when the
+    /// signer reports the key already destroyed, which is final
+    /// ([`destroy_final`](Self::destroy_final)).
+    ///
+    /// This is signer I/O only: it takes no lock and reads no store. Keys
+    /// are destroyed only under the writer lock, which the caller holds
+    /// ([`crate::keysync::sync_owner_released`]).
+    pub(crate) fn destroy_key(
         &self,
-        store: &mut Store,
-        owner: DidNostr,
-        generation: u64,
-        operation_id: Option<&str>,
-        now: UnixTime,
-        destroy: DestroyKeys,
-    ) -> Result<(), SignerBridgeError> {
-        let keys: Vec<AppKey> = store
-            .app_keys()?
-            .into_iter()
-            .filter(|k| k.owner() == owner && k.generation() == generation && !k.is_destroyed())
-            .collect();
-        for key in keys {
-            if key.is_destroy_pending() {
-                if destroy == DestroyKeys::Defer {
-                    self.request_sync();
-                    continue;
-                }
-                let rev = key.key_rev().saturating_add(1);
-                if let Destroyed::Confirmed(resp) = self.destroy_final(&key.pk(), rev)? {
-                    store.record_app_key_confirmation(
-                        key.pk(),
-                        &KeyConfirmation {
-                            state: confirmed_state(resp.state),
-                            rev: resp.rev,
-                            boot: resp.boot.to_hex(),
-                        },
-                    )?;
-                }
-                store.mark_app_key_destroyed(
-                    Actor::System,
-                    key.pk(),
-                    generation,
-                    operation_id,
-                    now,
-                )?;
-                continue;
-            }
-            let change = if key.is_enabled() && key.reasons().is_empty() {
-                Change::Enable
-            } else {
-                Change::Disable
-            };
-            let resp = self.change_checked(&key.pk(), change, key.key_rev(), OnStale::Retry)?;
-            store.record_app_key_confirmation(
-                key.pk(),
-                &KeyConfirmation {
-                    state: confirmed_state(resp.state),
-                    rev: resp.rev,
-                    boot: resp.boot.to_hex(),
-                },
-            )?;
-        }
-        Ok(())
+        key: &AppKey,
+    ) -> Result<Option<KeyConfirmation>, SignerBridgeError> {
+        let rev = key.key_rev().saturating_add(1);
+        Ok(match self.destroy_final(&key.pk(), rev)? {
+            Destroyed::Confirmed(resp) => Some(KeyConfirmation {
+                state: confirmed_state(resp.state),
+                rev: resp.rev,
+                boot: resp.boot.to_hex(),
+            }),
+            Destroyed::AlreadyGone => None,
+        })
     }
 
     /// Utility for comparing undestroyed keys in the store against the key

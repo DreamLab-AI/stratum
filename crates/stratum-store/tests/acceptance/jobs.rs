@@ -8,13 +8,13 @@
 use stratum_node_core::{DidNostr, UnixTime};
 use stratum_store::{
     action, Actor, ExpiryCause, JobCreate, JobError, JobResult, JobState, LeaseState, NewJob,
-    Outcome, ResultKind, ResultOutcome, Store, MAX_ATTEMPTS,
+    Outcome, ResultKind, ResultOutcome, Store, MAX_ATTEMPTS, MAX_RESULT_RESOURCE_BYTES,
 };
 
 use crate::catalogue::{
     assert_unchanged, claim, hex_id, ok, records, resume, snapshot, suspend, World,
 };
-use crate::common::{admin, at, did};
+use crate::common::{admin, at, did, raw};
 
 const OWNER: u8 = 20;
 const INSTALLATION: u32 = 2;
@@ -63,10 +63,18 @@ fn created(world: &mut World, id: u32, period: u64, now: UnixTime) {
     );
 }
 
+/// The containers the fixture's manifest would grant with write access.
+const WRITABLE: &[&str] = &["reports/"];
+
+/// A resource in the owner's pod, inside the writable container.
+fn in_reports(name: &str) -> String {
+    format!("/pods/{}/reports/{name}", did(OWNER).to_hex())
+}
+
 fn created_result() -> JobResult {
     JobResult {
         outcome: ResultKind::Created,
-        resource: Some("reports/x-1.json".to_owned()),
+        resource: Some(in_reports("x-1.json")),
         sha256: Some([3; 32]),
         length: Some(42),
     }
@@ -575,27 +583,32 @@ fn e3b_18_one_result_one_job_succeeded() {
     assert_eq!(
         world
             .store
-            .record_result(&lease, &inconsistent, [1; 32], at(220), ack),
+            .record_result(&lease, &inconsistent, [1; 32], at(220), WRITABLE, ack),
         Err(JobError::InvalidResult)
     );
     assert_eq!(
-        world
-            .store
-            .record_result(&hex_id(99), &created_result(), [1; 32], at(220), ack),
+        world.store.record_result(
+            &hex_id(99),
+            &created_result(),
+            [1; 32],
+            at(220),
+            WRITABLE,
+            ack
+        ),
         Err(JobError::UnknownLease)
     );
     assert_unchanged(&world, &before, "an invalid result");
 
     let ResultOutcome::Recorded { job, ack: stored } = world
         .store
-        .record_result(&lease, &created_result(), [1; 32], at(220), ack)
+        .record_result(&lease, &created_result(), [1; 32], at(220), WRITABLE, ack)
         .expect("record")
     else {
         panic!("recorded");
     };
     assert_eq!(job.state(), JobState::Succeeded);
     assert_eq!(job.outcome(), Some(ResultKind::Created));
-    assert_eq!(job.result_resource(), Some("reports/x-1.json"));
+    assert_eq!(job.result_resource(), Some(in_reports("x-1.json").as_str()));
     assert_eq!(job.result_sha256(), Some([3; 32]));
     assert_eq!(job.result_length(), Some(42));
     let ended = world.store.lease(&lease).expect("read").expect("lease");
@@ -607,9 +620,14 @@ fn e3b_18_one_result_one_job_succeeded() {
         assert_eq!(
             world
                 .store
-                .record_result(&lease, &created_result(), [1; 32], at(230), |_| {
-                    panic!("an identical resubmission must not build a new answer")
-                })
+                .record_result(
+                    &lease,
+                    &created_result(),
+                    [1; 32],
+                    at(230),
+                    WRITABLE,
+                    |_| { panic!("an identical resubmission must not build a new answer") }
+                )
                 .expect("identical"),
             ResultOutcome::Identical(stored.clone())
         );
@@ -619,7 +637,7 @@ fn e3b_18_one_result_one_job_succeeded() {
     assert_eq!(
         world
             .store
-            .record_result(&lease, &other, [2; 32], at(231), ack)
+            .record_result(&lease, &other, [2; 32], at(231), WRITABLE, ack)
             .expect("conflict"),
         ResultOutcome::Conflict
     );
@@ -638,7 +656,7 @@ fn e3b_18_one_result_one_job_succeeded() {
     assert_eq!(
         world
             .store
-            .record_result(&revoked, &created_result(), [4; 32], at(321), ack)
+            .record_result(&revoked, &created_result(), [4; 32], at(321), WRITABLE, ack)
             .expect("refused"),
         ResultOutcome::Conflict
     );
@@ -661,7 +679,7 @@ fn a_fresh_result_at_or_after_the_deadline_is_refused() {
     let lease = launch(&mut world, 10, 50, at(210));
     let ResultOutcome::Recorded { ack: stored, .. } = world
         .store
-        .record_result(&lease, &created_result(), [1; 32], at(220), ack)
+        .record_result(&lease, &created_result(), [1; 32], at(220), WRITABLE, ack)
         .expect("recorded")
     else {
         panic!("expected Recorded");
@@ -682,7 +700,14 @@ fn a_fresh_result_at_or_after_the_deadline_is_refused() {
     assert_eq!(
         world
             .store
-            .record_result(&expired_lease, &created_result(), [5; 32], deadline, ack)
+            .record_result(
+                &expired_lease,
+                &created_result(),
+                [5; 32],
+                deadline,
+                WRITABLE,
+                ack
+            )
             .expect("refused at deadline"),
         ResultOutcome::Conflict
     );
@@ -690,12 +715,264 @@ fn a_fresh_result_at_or_after_the_deadline_is_refused() {
     assert_eq!(
         world
             .store
-            .record_result(&lease, &created_result(), [1; 32], at(10_000), |_| {
-                panic!("identical replay after deadline must return stored ack")
-            })
+            .record_result(
+                &lease,
+                &created_result(),
+                [1; 32],
+                at(10_000),
+                WRITABLE,
+                |_| { panic!("identical replay after deadline must return stored ack") }
+            )
             .expect("identical replay after deadline"),
         ResultOutcome::Identical(stored)
     );
+}
+
+/// A `created` result naming `resource`.
+fn naming(resource: &str) -> JobResult {
+    JobResult {
+        resource: Some(resource.to_owned()),
+        ..created_result()
+    }
+}
+
+/// E3b.18, hostile job: the `resource` a job reports is text it chose. It
+/// is stored and audited only when it is a pod path of at most 1024 bytes
+/// naming a resource in the lease owner's pod, inside a container the
+/// lease's grant allows writing. Anything else is refused as a bad result
+/// and nothing of it reaches any table or the audit log.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of every refused resource, then the accepted ones"
+)]
+fn e3b_18_a_result_whose_resource_is_outside_the_leases_write_grant_is_refused_and_stores_nothing()
+{
+    let mut world = world();
+    created(&mut world, 10, 1, at(200));
+    let lease = launch(&mut world, 10, 50, at(210));
+    let owner = did(OWNER).to_hex();
+    let other = did(77).to_hex();
+    let too_long = in_reports(&"x".repeat(MAX_RESULT_RESOURCE_BYTES));
+    assert!(too_long.len() > MAX_RESULT_RESOURCE_BYTES, "over the bound");
+
+    let before = snapshot(world.store.path());
+    // (resource, the write containers the manifest names, why)
+    let refused: [(String, &[&str], &str); 14] = [
+        (too_long, WRITABLE, "longer than 1024 bytes"),
+        ("reports/x-1.json".to_owned(), WRITABLE, "not a pod path"),
+        (String::new(), WRITABLE, "empty"),
+        (
+            format!("/pods/{other}/reports/x-1.json"),
+            WRITABLE,
+            "another member's pod",
+        ),
+        (
+            format!("/pods/{owner}/reports/"),
+            WRITABLE,
+            "a container, not a resource",
+        ),
+        (
+            format!("/pods/{owner}/reports/x-1.json.acl"),
+            WRITABLE,
+            "an access-control resource",
+        ),
+        (
+            format!("/pods/{owner}/reports/../profile/card"),
+            WRITABLE,
+            "a dot segment",
+        ),
+        (
+            format!("/pods/{owner}/reports/a b.json"),
+            WRITABLE,
+            "a forbidden character",
+        ),
+        (
+            format!("/pods/{owner}/reports/line\nbreak"),
+            WRITABLE,
+            "a control character",
+        ),
+        (
+            format!("/pods/{owner}/x-1.json"),
+            WRITABLE,
+            "the pod root, outside every container",
+        ),
+        (
+            format!("/pods/{owner}/reports-input/x-1.json"),
+            WRITABLE,
+            "a granted container the manifest gives no write access",
+        ),
+        (
+            format!("/pods/{owner}/private/x-1.json"),
+            &["private/", "reports/"],
+            "a container the installation was never granted",
+        ),
+        (
+            format!("/pods/{owner}/reportsx/x-1.json"),
+            WRITABLE,
+            "a sibling whose name begins like the container's",
+        ),
+        (
+            format!("/pods/{owner}/reports/x-1.json"),
+            &[],
+            "no container is writable",
+        ),
+    ];
+    for (resource, writable, why) in &refused {
+        assert_eq!(
+            world.store.record_result(
+                &lease,
+                &naming(resource),
+                [1; 32],
+                at(220),
+                writable,
+                |_| panic!("a refused result is never acknowledged")
+            ),
+            Err(JobError::InvalidResult),
+            "{why}"
+        );
+        assert_unchanged(&world, &before, why);
+    }
+    let audit: Vec<String> = world
+        .store
+        .audit_entries(0, 100_000)
+        .expect("audit")
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .record()
+                .detail()
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for needle in [other.as_str(), "private/", "reportsx", "break"] {
+        assert!(
+            audit.iter().all(|value| !value.contains(needle)),
+            "the audit holds {needle:?}"
+        );
+    }
+
+    // The bound is inclusive, and a nested resource is inside its
+    // container: both are recorded as reported.
+    let prefix = in_reports("");
+    let longest = in_reports(&format!(
+        "2026/{}",
+        "y".repeat(MAX_RESULT_RESOURCE_BYTES - prefix.len() - "2026/".len())
+    ));
+    assert_eq!(
+        longest.len(),
+        MAX_RESULT_RESOURCE_BYTES,
+        "exactly the bound"
+    );
+    let ResultOutcome::Recorded { job, .. } = world
+        .store
+        .record_result(&lease, &naming(&longest), [1; 32], at(220), WRITABLE, ack)
+        .expect("record")
+    else {
+        panic!("recorded");
+    };
+    assert_eq!(job.result_resource(), Some(longest.as_str()), "as reported");
+    let succeeded = records(&world.store, action::JOB_SUCCEEDED);
+    assert_eq!(succeeded.len(), 1, "one job.succeeded");
+    assert_eq!(succeeded[0].detail()["resource"], longest, "audited");
+}
+
+/// Hostile job, second half: the decision is made from a read, so a
+/// repeated result, a result for a lease that is not `started` and a
+/// refused result are answered while another connection holds the write
+/// lock. Before, each waited for the lock and failed busy after ten
+/// seconds, so a job repeating its result could hold up every writer.
+#[test]
+fn e3b_18_a_repeated_or_stale_result_takes_no_write_lock() {
+    let mut world = world();
+    created(&mut world, 10, 1, at(200));
+    let ended = launch(&mut world, 10, 50, at(210));
+    let ResultOutcome::Recorded { ack: stored, .. } = world
+        .store
+        .record_result(&ended, &created_result(), [1; 32], at(220), WRITABLE, ack)
+        .expect("recorded")
+    else {
+        panic!("recorded");
+    };
+    // A second job whose lease is claimed and never started.
+    created(&mut world, 11, 2, at(300));
+    let claimed = world
+        .store
+        .claim_lease(&hex_id(11), &claim(hex_id(51), at(310)))
+        .expect("claim")
+        .id()
+        .to_owned();
+
+    let writer = raw(world.store.path());
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("another connection takes the write lock");
+    let before = snapshot(world.store.path());
+    let began = std::time::Instant::now();
+    assert_eq!(
+        world
+            .store
+            .record_result(
+                &ended,
+                &created_result(),
+                [1; 32],
+                at(320),
+                WRITABLE,
+                |_| { panic!("a repeat is answered from the store") }
+            )
+            .expect("the identical result"),
+        ResultOutcome::Identical(stored),
+        "the stored acknowledgement"
+    );
+    assert_eq!(
+        world
+            .store
+            .record_result(&ended, &created_result(), [2; 32], at(320), WRITABLE, ack)
+            .expect("another body"),
+        ResultOutcome::Conflict,
+        "a different body for a lease with a result"
+    );
+    assert_eq!(
+        world
+            .store
+            .record_result(&claimed, &created_result(), [3; 32], at(320), WRITABLE, ack)
+            .expect("a lease that is not started"),
+        ResultOutcome::Conflict,
+        "a lease that is not started"
+    );
+    assert_eq!(
+        world.store.record_result(
+            &claimed,
+            &naming("reports/x-1.json"),
+            [3; 32],
+            at(320),
+            WRITABLE,
+            ack
+        ),
+        Err(JobError::InvalidResult),
+        "a refused result"
+    );
+    assert_eq!(
+        world.store.record_result(
+            &hex_id(99),
+            &created_result(),
+            [3; 32],
+            at(320),
+            WRITABLE,
+            ack
+        ),
+        Err(JobError::UnknownLease),
+        "an unknown lease"
+    );
+    let waited = began.elapsed();
+    assert!(
+        waited < std::time::Duration::from_secs(5),
+        "none of these waits for the write lock (busy timeout 10 s): took {waited:?}"
+    );
+    writer.execute_batch("ROLLBACK").expect("release");
+    assert_unchanged(&world, &before, "results that record nothing");
 }
 
 /// E3b.19: a 507 (`insufficient_storage`) fails the job at once, and a
@@ -713,7 +990,7 @@ fn e3b_19_insufficient_storage_fails_at_once() {
     };
     let ResultOutcome::Recorded { job, .. } = world
         .store
-        .record_result(&lease, &full, [5; 32], at(220), ack)
+        .record_result(&lease, &full, [5; 32], at(220), WRITABLE, ack)
         .expect("record")
     else {
         panic!("recorded");
@@ -731,7 +1008,7 @@ fn e3b_19_insufficient_storage_fails_at_once() {
     conflict.outcome = ResultKind::Conflict;
     let ResultOutcome::Recorded { job, .. } = world
         .store
-        .record_result(&lease, &conflict, [6; 32], at(320), ack)
+        .record_result(&lease, &conflict, [6; 32], at(320), WRITABLE, ack)
         .expect("record")
     else {
         panic!("recorded");
@@ -817,7 +1094,7 @@ fn e3b_12_lease_view_lists_current_and_recently_ended() {
     let ended = launch(&mut world, 10, 50, at(210));
     world
         .store
-        .record_result(&ended, &created_result(), [1; 32], at(220), ack)
+        .record_result(&ended, &created_result(), [1; 32], at(220), WRITABLE, ack)
         .expect("result");
     let expired = launch(&mut world, 11, 51, at(230));
     world
@@ -868,9 +1145,14 @@ fn e3b_30_audit_holds_no_secret_or_body() {
         .expect("start");
     world
         .store
-        .record_result(lease.id(), &created_result(), [0xbd; 32], at(220), |_| {
-            b"{\"body\":\"secret-ack\"}".to_vec()
-        })
+        .record_result(
+            lease.id(),
+            &created_result(),
+            [0xbd; 32],
+            at(220),
+            WRITABLE,
+            |_| b"{\"body\":\"secret-ack\"}".to_vec(),
+        )
         .expect("result");
     for entry in world.store.audit_entries(0, 100_000).expect("audit") {
         let text = String::from_utf8_lossy(entry.bytes()).into_owned();
@@ -1016,7 +1298,7 @@ fn e3b_15_limits_not_applied_fails_the_attempt_with_its_own_outcome() {
     assert_eq!(
         world
             .store
-            .record_result(&started, &reported, [7; 32], at(252), ack),
+            .record_result(&started, &reported, [7; 32], at(252), WRITABLE, ack),
         Err(JobError::InvalidResult)
     );
     assert_unchanged(&world, &before, "a reported limits_not_applied");

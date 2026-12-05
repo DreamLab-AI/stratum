@@ -414,7 +414,10 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         let mut spec = build_spec(&self.node, &self.lease_bridge, request);
         // Under the owner's turn: a wipe of this owner's slot waits for
         // this create, and then finds its container.
-        if let Some((workspace, source)) = self.workspace_for(request)? {
+        if let Some((workspace, source, facts)) = self.workspace_for(request)? {
+            // The daemon binds the slot through its own mount namespace:
+            // it must resolve to the filesystem that was just checked.
+            self.confirm_daemon_view(&workspace.slot, &facts).await?;
             mount_workspace(&mut spec, &workspace.slot, &source, workspace.mode);
         }
         let profile = expected(&spec);

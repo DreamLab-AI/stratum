@@ -47,7 +47,7 @@ fn manifest(image: &ImageId) -> Value {
 /// returns the application identifier.
 fn approved(work: &WorkNode, byte: u8) -> String {
     work.runner.add_image(image(byte), Vec::new());
-    let body = json!({"operation_id": op("approve"), "manifest": manifest(&image(byte))});
+    let body = json!({"node": work.node.did.to_string(), "operation_id": op("approve"), "manifest": manifest(&image(byte))});
     let r = work.node.admin_post(
         &admin(),
         "/api/v1/applications",
@@ -162,7 +162,7 @@ fn client_reconciliation_runner_and_signer_unavailable_are_node_core_codes() {
     let application = approved(&work, 0xd2);
 
     work.runner.go_down();
-    let body = json!({"operation_id": op("approve-down"), "manifest": manifest(&image(0xd3))});
+    let body = json!({"node": work.node.did.to_string(), "operation_id": op("approve-down"), "manifest": manifest(&image(0xd3))});
     let down = work.node.admin_post(
         &admin(),
         "/api/v1/applications",
@@ -212,7 +212,7 @@ fn client_reconciliation_a_refused_manifest_is_400_invalid_with_its_field() {
     work.runner.add_image(image(0xd4), Vec::new());
     let mut bad = manifest(&image(0xd4));
     bad["limits"]["timeout_secs"] = json!(60);
-    let body = json!({"operation_id": op("approve-bad"), "manifest": bad});
+    let body = json!({"node": work.node.did.to_string(), "operation_id": op("approve-bad"), "manifest": bad});
     let r = work.node.admin_post(
         &admin(),
         "/api/v1/applications",

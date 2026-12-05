@@ -2,7 +2,11 @@
 //!
 //! A line holds the time, the method, the route class, the owner key in the
 //! path, the verified requester key, the decision, the status and the byte
-//! counts. It never holds an `Authorization` value, a path beyond the owner
+//! counts. The requester is set only once the gate has verified the
+//! request's signature, on a pod route and on a tenant route alike: a
+//! request refused before that, or one whose signature fails, logs none,
+//! whatever key its `Authorization` names. Admission routes log none: the
+//! gate verifies no signature on them. It never holds an `Authorization` value, a path beyond the owner
 //! key, a query string or a body: the [`Entry`] type has no field that could
 //! carry one.
 
@@ -22,9 +26,9 @@ pub(crate) enum RouteClass {
     /// `/api/v1/admission/…`.
     Admission,
     /// A tenant route path (`/api/v1/catalogue`, `/api/v1/installations…`),
-    /// forwarded to `tenant.sock` for active members (Step 3b-2). Application
-    /// keys are refused 403 `app_forbidden`; suspended members are refused
-    /// 403 `suspended`.
+    /// forwarded to `tenant.sock` for active members whose signature the
+    /// gate verified (Step 3b-2). Application keys are refused 403
+    /// `app_forbidden`; suspended members are refused 403 `suspended`.
     Tenant,
     /// Anything else (refused with 404).
     Other,
@@ -37,6 +41,8 @@ pub(crate) struct Entry {
     pub(crate) method: Option<String>,
     pub(crate) route: RouteClass,
     pub(crate) owner: Option<String>,
+    /// The key that signed the request, once the signature is verified;
+    /// never a key the request only claims.
     pub(crate) requester: Option<String>,
     pub(crate) decision: &'static str,
     /// `None` when the connection was closed without a response.

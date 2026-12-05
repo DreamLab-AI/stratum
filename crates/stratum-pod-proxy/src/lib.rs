@@ -17,7 +17,13 @@
 //!    constant time, and only against the lease of the socket it arrived
 //!    on;
 //! 3. dispatches on the exact target: `POST /_lease/v1/result` goes to the
-//!    controller unsigned; `GET`, `HEAD`, `PUT` and `DELETE` on
+//!    controller unsigned, under the lease's own bucket ([`RESULT_BURST`]
+//!    results, then one every [`RESULT_REFILL_SECS`] s; beyond it 429
+//!    before the body is read), with a `resource` over 1024 bytes refused
+//!    (400), and with the controller's final answer to a result (its
+//!    acknowledgement, or the 409 of a lease that has started) given again
+//!    to an identical repeat without asking; `GET`, `HEAD`, `PUT` and
+//!    `DELETE` on
 //!    `/pods/<owner>/…` are checked against the lease's grant (method,
 //!    path, ACL test, body limit), its per-key token buckets, the
 //!    concurrency limits and the body budget; anything else is 404, and
@@ -85,7 +91,10 @@ mod respond;
 mod sockets;
 mod view;
 
-pub use limits::ProxyLimits;
+pub use limits::{
+    ProxyLimits, MAX_CACHED_ANSWER_BYTES, MAX_CACHED_RESULTS_PER_LEASE, RESULT_BURST,
+    RESULT_REFILL_SECS,
+};
 
 /// The controller's proxy socket, as mounted in the proxy container.
 pub const DEFAULT_CONTROLLER_SOCKET: &str = PROXY_SOCKET_PATH;

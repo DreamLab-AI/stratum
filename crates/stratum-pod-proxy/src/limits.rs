@@ -1,6 +1,7 @@
 //! The proxy's own limits: per-key and all-keys token buckets (the gate's
 //! [`TokenBucket`], taken all or nothing as the gate takes them), requests
-//! in flight per lease and in all, and the total body budget.
+//! in flight per lease and in all, the total body budget, and the result
+//! route's own bucket and answer cache for each lease.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,8 +11,34 @@ use stratum_gate::wire::{
     TokenBucket, DEFAULT_APP_KEYS_BURST, DEFAULT_APP_KEYS_RATE, DEFAULT_PRINCIPAL_BURST,
     DEFAULT_PRINCIPAL_RATE,
 };
-use stratum_node_core::DidNostr;
+use stratum_node_core::{DidNostr, Sha256Digest};
 use stratum_work_wire::lease::LeaseId;
+
+/// The burst of one lease's result bucket: 5 results at once.
+///
+/// A job reports one result, and sends it again only after an answer it
+/// did not receive (a 502, a 504 or a broken connection), so a handful
+/// covers every honest job with room to spare. Raising it lets a hostile
+/// job reach the controller that many more times at once.
+pub const RESULT_BURST: u32 = 5;
+
+/// The result bucket's refill: one more result every 10 s.
+///
+/// A job's retries after an outage are seconds apart at the fastest, and
+/// the bucket outlives the lease by the 300 s for which an ended lease
+/// keeps its result route, so the most one lease can send the controller
+/// in that time is `RESULT_BURST + 300 / 10` results.
+pub const RESULT_REFILL_SECS: u32 = 10;
+
+/// The most answers the proxy remembers for one lease: the recorded
+/// result and a few conflicting ones. A job that invents more bodies than
+/// this is answered by the controller for the rest, at the bucket's rate.
+pub const MAX_CACHED_RESULTS_PER_LEASE: usize = 4;
+
+/// The largest controller answer the proxy remembers, in bytes. An
+/// acknowledgement or an error envelope is under 200 bytes; a longer
+/// answer is relayed and not remembered.
+pub const MAX_CACHED_ANSWER_BYTES: usize = 4096;
 
 /// The proxy's limits. [`Default`] gives the contract's figures; tests
 /// replace them through
@@ -59,6 +86,31 @@ struct State {
     bytes: u64,
     keys: HashMap<DidNostr, TokenBucket>,
     all: Option<TokenBucket>,
+    results: HashMap<LeaseId, LeaseResults>,
+}
+
+/// One lease's result route: its bucket and the controller's final
+/// answers, by the result's canonical hash.
+#[derive(Debug)]
+struct LeaseResults {
+    bucket: TokenBucket,
+    answers: Vec<(Sha256Digest, Arc<CachedAnswer>)>,
+}
+
+/// A final answer of the controller to one result on one lease, kept to
+/// answer an identical repeat without asking again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedAnswer {
+    pub(crate) status: u16,
+    pub(crate) content_type: String,
+    pub(crate) body: Vec<u8>,
+}
+
+/// The monotonic reading the result bucket is given: real time divided by
+/// [`RESULT_REFILL_SECS`], so that the gate's bucket at one token a
+/// second refills one token in that many real seconds.
+fn result_clock(now: Duration) -> Duration {
+    now / RESULT_REFILL_SECS
 }
 
 /// The limits' state, behind one short lock.
@@ -111,6 +163,61 @@ impl Limiter {
     /// back starts with a full bucket, as a new key does.
     pub(crate) fn retain_keys(&self, keys: &HashSet<DidNostr>) {
         self.lock().keys.retain(|key, _| keys.contains(key));
+    }
+
+    /// Takes one token from `lease`'s result bucket at monotonic `now`.
+    /// `Err` carries the `Retry-After` in seconds: the wait rounded up to
+    /// a whole number of [`RESULT_REFILL_SECS`], so never too short.
+    pub(crate) fn take_result_token(&self, lease: LeaseId, now: Duration) -> Result<(), u64> {
+        let scaled = result_clock(now);
+        let mut state = self.lock();
+        let entry = state.results.entry(lease).or_insert_with(|| LeaseResults {
+            bucket: TokenBucket::new(1, RESULT_BURST, scaled),
+            answers: Vec::new(),
+        });
+        entry
+            .bucket
+            .try_take(scaled)
+            .map_err(|wait| wait.saturating_mul(u64::from(RESULT_REFILL_SECS)).max(1))
+    }
+
+    /// The controller's final answer to the result with canonical hash
+    /// `result` on `lease`, if the proxy holds it.
+    pub(crate) fn cached_result(
+        &self,
+        lease: &LeaseId,
+        result: &Sha256Digest,
+    ) -> Option<Arc<CachedAnswer>> {
+        let state = self.lock();
+        let entry = state.results.get(lease)?;
+        entry
+            .answers
+            .iter()
+            .find(|(hash, _)| hash == result)
+            .map(|(_, answer)| Arc::clone(answer))
+    }
+
+    /// Remembers the controller's final `answer` to the result with
+    /// canonical hash `result` on `lease`. Nothing is kept for a lease
+    /// that has left the view, past [`MAX_CACHED_RESULTS_PER_LEASE`], or
+    /// for a result already held.
+    pub(crate) fn cache_result(&self, lease: &LeaseId, result: Sha256Digest, answer: CachedAnswer) {
+        let mut state = self.lock();
+        let Some(entry) = state.results.get_mut(lease) else {
+            return;
+        };
+        let held = entry.answers.iter().any(|(hash, _)| *hash == result);
+        if !held && entry.answers.len() < MAX_CACHED_RESULTS_PER_LEASE {
+            entry.answers.push((result, Arc::new(answer)));
+        }
+    }
+
+    /// Forgets the result buckets and answers of leases no longer in the
+    /// view: such a lease has no socket, so nothing more arrives for it.
+    pub(crate) fn retain_leases(&self, leases: &HashSet<LeaseId>) {
+        self.lock()
+            .results
+            .retain(|lease, _| leases.contains(lease));
     }
 
     /// Reserves one request slot on `lease` and `bytes` of the body budget,
@@ -201,6 +308,96 @@ mod tests {
         let fits = limiter.reserve(b, 80).expect("80 fits");
         drop((first, second, fits));
         assert_eq!(limiter.in_use(), (0, 0), "every reservation released");
+    }
+
+    #[test]
+    fn e3b_11_a_leases_result_bucket_admits_five_then_one_every_ten_seconds() {
+        let limiter = Limiter::new(ProxyLimits::default());
+        let a = LeaseId::from_bytes([1; 16]);
+        let b = LeaseId::from_bytes([2; 16]);
+        let start = Duration::from_secs(1000);
+        for n in 0..RESULT_BURST {
+            assert_eq!(limiter.take_result_token(a, start), Ok(()), "burst {n}");
+        }
+        assert_eq!(
+            limiter.take_result_token(a, start),
+            Err(10),
+            "empty: one returns in 10 s"
+        );
+        assert_eq!(
+            limiter.take_result_token(a, start + Duration::from_secs(4)),
+            Err(10),
+            "4 s later 6 s remain, stated as a whole period: never too short"
+        );
+        assert_eq!(
+            limiter.take_result_token(b, start),
+            Ok(()),
+            "another lease has its own bucket"
+        );
+        let later = start + Duration::from_secs(10);
+        assert_eq!(limiter.take_result_token(a, later), Ok(()), "one returned");
+        assert_eq!(limiter.take_result_token(a, later), Err(10), "only one");
+        // Over the 300 s an ended lease keeps its route: the burst, then one
+        // every 10 s, however often the job asks.
+        let limiter = Limiter::new(ProxyLimits::default());
+        let mut admitted = 0_u32;
+        for tenth in 0..=3000_u64 {
+            let now = start + Duration::from_millis(tenth * 100);
+            if limiter.take_result_token(a, now).is_ok() {
+                admitted += 1;
+            }
+        }
+        assert_eq!(
+            admitted,
+            RESULT_BURST + 300 / RESULT_REFILL_SECS,
+            "the bound"
+        );
+    }
+
+    #[test]
+    fn e3b_11_cached_results_are_per_lease_bounded_and_dropped_with_the_lease() {
+        let limiter = Limiter::new(ProxyLimits::default());
+        let a = LeaseId::from_bytes([1; 16]);
+        let b = LeaseId::from_bytes([2; 16]);
+        let now = Duration::from_secs(1);
+        let answer = |status| CachedAnswer {
+            status,
+            content_type: "application/json".to_owned(),
+            body: b"{}".to_vec(),
+        };
+        let hash = |n: u8| Sha256Digest::of(&[n]);
+        limiter.cache_result(&a, hash(0), answer(200));
+        assert_eq!(
+            limiter.cached_result(&a, &hash(0)),
+            None,
+            "nothing is kept for a lease that never asked"
+        );
+        limiter.take_result_token(a, now).expect("a token");
+        limiter.take_result_token(b, now).expect("a token");
+        limiter.cache_result(&a, hash(0), answer(200));
+        limiter.cache_result(&a, hash(0), answer(409));
+        assert_eq!(
+            limiter.cached_result(&a, &hash(0)).map(|c| c.status),
+            Some(200),
+            "the first answer stands"
+        );
+        assert_eq!(limiter.cached_result(&b, &hash(0)), None, "per lease");
+        for n in 1..=10 {
+            limiter.cache_result(&a, hash(n), answer(409));
+        }
+        let held = (0..=10)
+            .filter(|n| limiter.cached_result(&a, &hash(*n)).is_some())
+            .count();
+        assert_eq!(held, MAX_CACHED_RESULTS_PER_LEASE, "bounded");
+        limiter.retain_leases(&HashSet::from([b]));
+        assert_eq!(limiter.cached_result(&a, &hash(0)), None, "dropped with a");
+        for n in 0..RESULT_BURST {
+            assert_eq!(
+                limiter.take_result_token(a, now),
+                Ok(()),
+                "a fresh bucket {n}"
+            );
+        }
     }
 
     #[test]

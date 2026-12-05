@@ -20,9 +20,10 @@
 //! tenant route only; the administrator lists applications here.
 //!
 //! Every `POST` follows the Step 1 order: signature, administrator, stored
-//! response by event ID, body, then the store's replay lookup by operation
-//! ID, so a resend is answered before the manifest is checked again or the
-//! runner asked again.
+//! response by event ID, body and `node` (403 `forbidden` when the signed
+//! body is addressed to another node, before anything is read or stored),
+//! then the store's replay lookup by operation ID, so a resend is answered
+//! before the manifest is checked again or the runner asked again.
 
 use std::sync::Arc;
 
@@ -33,7 +34,8 @@ use axum::routing::{get, post};
 use axum::{Extension, Router};
 use stratum_node_core::{
     ApplicationActionRequest, ApplicationList, ApplicationStateResponse, ApproveApplicationRequest,
-    ApproveApplicationResponse, ErrorCode, InstallationList, UnixTime, ValidManifest,
+    ApproveApplicationResponse, DidNostr, ErrorCode, InstallationList, OperationId, UnixTime,
+    ValidManifest,
 };
 use stratum_store as store;
 use stratum_store::{action, ApplicationError, Mutation, Outcome, StoredResponse};
@@ -41,6 +43,7 @@ use stratum_store::{action, ApplicationError, Mutation, Outcome, StoredResponse}
 use super::context::{require_admin, Mutating, RequestCtx};
 use super::error::{from_stored, json, stored_json, ApiError};
 use super::installations::{random_id, serve, view_of, Answer, Refusal};
+use super::lifecycle::check_node;
 use super::parse_body;
 use crate::convert::{self, ToWire};
 use crate::server::App;
@@ -66,22 +69,37 @@ fn application_error(err: ApplicationError) -> Refusal {
     })
 }
 
-/// Authenticates an administrator `POST` and parses its body.
-/// `Err(Ok(stored))` is a stored response to send as it is.
+/// Authenticates an administrator `POST`, parses its body and refuses one
+/// addressed to another node. `addressed` reads the body's node and
+/// operation ID. `Err(Ok(stored))` is a stored response to send as it is.
 fn admin_post<T: serde::de::DeserializeOwned>(
+    app: &App,
     store: &store::Store,
     ctx: &RequestCtx,
     now: UnixTime,
-    operation_id: impl FnOnce(&T) -> stratum_node_core::OperationId,
+    addressed: impl FnOnce(&T) -> (DidNostr, OperationId),
 ) -> Result<Result<(Mutation, T), StoredResponse>, Refusal> {
     let verified = match ctx.authenticate_mutation(store, now, require_admin)? {
         Mutating::Stored(stored) => return Ok(Err(stored)),
         Mutating::Fresh(verified) => verified,
     };
     let request: T = parse_body(ctx)?;
-    let mutation =
-        Mutation::from_verified(&verified, now).with_operation_id(operation_id(&request));
+    let (node, operation_id) = addressed(&request);
+    check_node(app, &node)?;
+    let mutation = Mutation::from_verified(&verified, now).with_operation_id(operation_id);
     Ok(Ok((mutation, request)))
+}
+
+/// [`admin_post`] for the three transitions.
+fn action_post(
+    app: &App,
+    store: &store::Store,
+    ctx: &RequestCtx,
+    now: UnixTime,
+) -> Result<Result<(Mutation, ApplicationActionRequest), StoredResponse>, Refusal> {
+    admin_post::<ApplicationActionRequest>(app, store, ctx, now, |r| {
+        (r.node, r.operation_id.clone())
+    })
 }
 
 /// The application identifier in `/api/v1/applications/<id><suffix>`.
@@ -112,8 +130,8 @@ fn approve(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let (mutation, request) = {
         let core = app.core();
         let (mutation, request) =
-            match admin_post::<ApproveApplicationRequest>(&core.store, ctx, now, |r| {
-                r.operation_id.clone()
+            match admin_post::<ApproveApplicationRequest>(app, &core.store, ctx, now, |r| {
+                (r.node, r.operation_id.clone())
             })? {
                 Ok(parts) => parts,
                 Err(stored) => return Ok(from_stored(stored)),
@@ -203,9 +221,7 @@ fn state_body(application: &store::Application) -> StoredResponse {
 fn withdraw(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let id = application_in_path(ctx, "/withdraw")?;
     let mut core = app.core();
-    let (mutation, _) = match admin_post::<ApplicationActionRequest>(&core.store, ctx, now, |r| {
-        r.operation_id.clone()
-    })? {
+    let (mutation, _) = match action_post(app, &core.store, ctx, now)? {
         Ok(parts) => parts,
         Err(stored) => return Ok(from_stored(stored)),
     };
@@ -221,9 +237,7 @@ fn withdraw(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
 fn reapprove(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let id = application_in_path(ctx, "/approve")?;
     let mut core = app.core();
-    let (mutation, _) = match admin_post::<ApplicationActionRequest>(&core.store, ctx, now, |r| {
-        r.operation_id.clone()
-    })? {
+    let (mutation, _) = match action_post(app, &core.store, ctx, now)? {
         Ok(parts) => parts,
         Err(stored) => return Ok(from_stored(stored)),
     };
@@ -244,9 +258,7 @@ fn reapprove(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
 fn disable(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let id = application_in_path(ctx, "/disable")?;
     let mut core = app.core();
-    let (mutation, _) = match admin_post::<ApplicationActionRequest>(&core.store, ctx, now, |r| {
-        r.operation_id.clone()
-    })? {
+    let (mutation, _) = match action_post(app, &core.store, ctx, now)? {
         Ok(parts) => parts,
         Err(stored) => return Ok(from_stored(stored)),
     };

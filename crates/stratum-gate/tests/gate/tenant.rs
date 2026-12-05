@@ -3,6 +3,8 @@
 //! paths and methods only, with the 64 KiB body limit of admission routes
 //! and three headers.
 
+use base64::Engine as _;
+use stratum_gate::PodRateLimits;
 use stratum_node_core::NostrSecretKey;
 
 use crate::common::{key, pk, send, sign, Dir, Harness, Reply, HOST, ORIGIN};
@@ -319,4 +321,230 @@ async fn e3b_6_an_expired_directory_lease_forwards_nothing() {
         h.controller.tenant_requests().is_empty(),
         "nothing reached tenant.sock"
     );
+}
+
+/// A request with the given `Authorization` value, closing the connection.
+fn with_authorization(
+    method: &str,
+    target: &str,
+    authorization: &str,
+    body: Option<&[u8]>,
+) -> Vec<u8> {
+    let framing = body
+        .map(|body| {
+            format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            )
+        })
+        .unwrap_or_default();
+    let mut bytes = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nAuthorization: {authorization}\r\n{framing}\r\n"
+    )
+    .into_bytes();
+    if let Some(body) = body {
+        bytes.extend_from_slice(body);
+    }
+    bytes
+}
+
+/// `authorization` with its signature replaced by one that cannot verify:
+/// a well-formed event that still names its author.
+fn with_broken_signature(authorization: &str) -> String {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let encoded = authorization.strip_prefix("Nostr ").expect("scheme");
+    let mut event: serde_json::Value =
+        serde_json::from_slice(&engine.decode(encoded).expect("base64")).expect("event");
+    let sig = event["sig"].as_str().expect("sig").to_owned();
+    let flipped = if sig.starts_with('0') { "1" } else { "0" };
+    event["sig"] = serde_json::Value::from(format!("{flipped}{}", &sig[1..]));
+    format!("Nostr {}", engine.encode(event.to_string()))
+}
+
+/// The log lines of tenant routes, parsed.
+fn tenant_lines(h: &Harness) -> Vec<serde_json::Value> {
+    h.log
+        .text()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a JSON line"))
+        .filter(|line| line["route"] == "tenant")
+        .collect()
+}
+
+/// The gate verifies the signature before it records a requester or
+/// forwards anything. An event that names an active member but is signed
+/// by no one, by another key's signature, for another target or method,
+/// or outside the time window is 401 with `WWW-Authenticate: Nostr`;
+/// nothing reaches `tenant.sock`, and no line logs the member as the
+/// requester.
+#[tokio::test]
+async fn e3b_6_an_unverified_author_is_refused_401_and_logs_no_requester() {
+    let h = harness().await;
+    let target = "/api/v1/installations";
+    let body: &[u8] = br#"{"operation_id":"op-1"}"#;
+    let now = h.now();
+    let forged = [
+        (
+            "a broken signature",
+            "GET",
+            with_broken_signature(&sign(&h.a, "GET", target, None, now)),
+            None,
+        ),
+        (
+            "a broken signature on a POST",
+            "POST",
+            with_broken_signature(&sign(&h.a, "POST", target, Some(body), now)),
+            Some(body),
+        ),
+        (
+            "a signature for another path",
+            "GET",
+            sign(&h.a, "GET", "/api/v1/catalogue", None, now),
+            None,
+        ),
+        (
+            "a signature for another method",
+            "POST",
+            sign(&h.a, "GET", target, None, now),
+            Some(body),
+        ),
+        (
+            "a signature from an hour ago",
+            "GET",
+            sign(&h.a, "GET", target, None, now - 3600),
+            None,
+        ),
+    ];
+    for (what, method, authorization, body) in &forged {
+        let r = send(
+            h.addr,
+            &with_authorization(method, target, authorization, *body),
+        )
+        .await;
+        assert_eq!(
+            (r.status, r.error_code().as_str()),
+            (401, "unauthorized"),
+            "{what}"
+        );
+        assert_eq!(r.header("www-authenticate"), Some("Nostr"), "{what}");
+    }
+    assert!(
+        h.controller.tenant_requests().is_empty(),
+        "nothing reached tenant.sock"
+    );
+    let lines = tenant_lines(&h);
+    assert_eq!(lines.len(), forged.len(), "one line each");
+    for line in &lines {
+        assert_eq!(line["decision"], "bad_signature", "{line}");
+        assert!(line["requester"].is_null(), "no requester: {line}");
+        assert!(
+            !line.to_string().contains(&pk(&h.a)),
+            "the member's key is nowhere in the line: {line}"
+        );
+    }
+
+    // The same member's own request is forwarded and logged as theirs.
+    let r = get(&h, &h.a, target).await;
+    assert_eq!(r.status, 200, "the member's own request");
+    let lines = tenant_lines(&h);
+    let last = lines.last().expect("a line");
+    assert_eq!(last["decision"], "forwarded");
+    assert_eq!(last["requester"], pk(&h.a), "the verified signer");
+}
+
+/// The gate holds the whole body before it forwards, so an event that
+/// commits to a body is held to it: a body that is not the one signed is
+/// 401 and is not forwarded.
+#[tokio::test]
+async fn e3b_6_a_body_that_is_not_the_one_signed_is_refused() {
+    let h = harness().await;
+    let target = "/api/v1/installations";
+    let signed: &[u8] = br#"{"operation_id":"op-1"}"#;
+    let sent: &[u8] = br#"{"operation_id":"op-2"}"#;
+    let authorization = sign(&h.a, "POST", target, Some(signed), h.now());
+    let r = send(
+        h.addr,
+        &with_authorization("POST", target, &authorization, Some(sent)),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.error_code().as_str()),
+        (401, "unauthorized"),
+        "another body"
+    );
+    assert!(
+        h.controller.tenant_requests().is_empty(),
+        "nothing reached tenant.sock"
+    );
+    let lines = tenant_lines(&h);
+    assert_eq!(lines[0]["decision"], "payload_mismatch", "{}", lines[0]);
+
+    // The signed body itself passes.
+    let r = post(&h, &h.a, target, signed).await;
+    assert_eq!(r.status, 200, "the body that was signed");
+    assert_eq!(h.controller.tenant_requests()[0].body, signed);
+}
+
+/// Tenant routes are limited per verified member and for the whole node,
+/// before anything is forwarded: over either is 429 `rate_limited` with
+/// `Retry-After`. A request that only names a member, without their
+/// signature, takes none of that member's tokens.
+#[tokio::test]
+async fn e3b_6_tenant_routes_are_rate_limited_per_member_and_for_the_node() {
+    let h = Harness::start_with(
+        |o| {
+            o.with_tenant_rate_limits(Some(PodRateLimits {
+                per_principal_rate: 1,
+                per_principal_burst: 2,
+                app_keys_rate: 1,
+                app_keys_burst: 1,
+                node_rate: 1,
+                node_burst: 3,
+            }))
+        },
+        members,
+    )
+    .await;
+    let target = "/api/v1/installations";
+
+    // Forged requests in A's name: each refused, none counted against A.
+    for _ in 0..5 {
+        let forged = with_broken_signature(&sign(&h.a, "GET", target, None, h.now()));
+        let r = send(h.addr, &with_authorization("GET", target, &forged, None)).await;
+        assert_eq!(r.status, 401, "forged");
+    }
+    for n in 0..2 {
+        assert_eq!(get(&h, &h.a, target).await.status, 200, "A's request {n}");
+    }
+    let r = get(&h, &h.a, target).await;
+    assert_eq!(
+        (r.status, r.error_code().as_str()),
+        (429, "rate_limited"),
+        "A's bucket is empty"
+    );
+    assert_eq!(r.header("retry-after"), Some("1"), "when a token returns");
+
+    // B has their own bucket, and takes the node's third token.
+    assert_eq!(get(&h, &h.b, target).await.status, 200, "B's first");
+    let r = get(&h, &h.b, target).await;
+    assert_eq!(
+        (r.status, r.error_code().as_str()),
+        (429, "rate_limited"),
+        "the node's bucket is empty although B has a token"
+    );
+    assert_eq!(
+        h.controller.tenant_requests().len(),
+        3,
+        "only the admitted three were forwarded"
+    );
+    let limited = tenant_lines(&h)
+        .iter()
+        .filter(|line| line["decision"] == "tenant_rate_limited")
+        .count();
+    assert_eq!(limited, 2, "both refusals are logged as such");
+
+    // A second later one token has returned to each bucket.
+    h.clock.advance(1);
+    assert_eq!(get(&h, &h.a, target).await.status, 200, "refilled");
+    assert_eq!(h.controller.tenant_requests().len(), 4);
 }
