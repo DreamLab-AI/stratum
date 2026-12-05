@@ -1532,6 +1532,68 @@ fn e3b_33_tenant_compose_runner_matches_contract() {
 /// is in the image workspace's list, every binary it names is produced and
 /// checked, and the proxy, runner, report and probe stages run their
 /// binaries and declare no VOLUME.
+/// Every path the Dockerfile copies from the build context that the
+/// repository's `.dockerignore` (an allow-list: everything excluded, then
+/// named paths let back in) does not let in. A `COPY --from=<stage>` reads
+/// another stage, not the context, and is skipped.
+fn context_paths_not_allowed(dockerfile: &str, ignore: &str) -> Vec<String> {
+    let allowed: Vec<&str> = ignore
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('!'))
+        .collect();
+    let mut missing = Vec::new();
+    for line in dockerfile.lines() {
+        let Some(rest) = line.trim().strip_prefix("COPY ") else {
+            continue;
+        };
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        if words.iter().any(|word| word.starts_with("--from=")) {
+            continue;
+        }
+        let sources: Vec<&str> = words
+            .iter()
+            .copied()
+            .filter(|word| !word.starts_with("--"))
+            .collect();
+        // The last word is the destination.
+        for source in &sources[..sources.len().saturating_sub(1)] {
+            let source = source.trim_start_matches("./");
+            let let_in = allowed.iter().any(|entry| {
+                source == *entry
+                    || source
+                        .strip_prefix(entry)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            });
+            if !let_in {
+                missing.push(source.to_owned());
+            }
+        }
+    }
+    missing
+}
+
+/// The image build's context is an allow-list. A crate the Dockerfile
+/// copies but the list leaves out fails the build on the host with "not
+/// found", which nothing that runs without Docker would otherwise see (found
+/// in the 3b-2 host trial: the five 3b-2 crates were missing).
+#[test]
+fn e3b_35_build_context_lets_in_everything_the_dockerfile_copies() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ignore = std::fs::read_to_string(root.join(".dockerignore")).expect("read .dockerignore");
+    let dockerfile = deploy_file("Dockerfile");
+    let missing = context_paths_not_allowed(&dockerfile, &ignore);
+    assert!(
+        missing.is_empty(),
+        ".dockerignore does not let in: {missing:?}"
+    );
+    // The check itself sees a missing entry.
+    let without = ignore.replace("!crates/stratum-report\n", "");
+    assert_eq!(
+        context_paths_not_allowed(&dockerfile, &without),
+        vec!["crates/stratum-report".to_owned()]
+    );
+}
+
 #[test]
 fn e3b_33_dockerfile_stages_build_what_exists() {
     let problems = check_images(

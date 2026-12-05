@@ -14,6 +14,11 @@
 !crates/stratum-controller
 !crates/stratum-gate
 !crates/stratum-pod-launch
+!crates/stratum-work-wire
+!crates/stratum-pod-proxy
+!crates/stratum-runner
+!crates/stratum-node-sdk
+!crates/stratum-report
 
 !deploy/registry-workspace.sh
 !deploy/Cargo.lock
