@@ -26,7 +26,7 @@ sources:
   - docs/expectations/step-3a.md
   - docs/expectations/step-3b.md
   - docs/design/ADR.md
-verified_commit: ba066696b7687bfb19ce9a2a0a9ccabc2395e6e6
+verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
 ---
 ## For developers
 
@@ -627,7 +627,7 @@ flowchart TB
         RL["rate_limited, 429<br/>crates/stratum-node-core/src/error_code.rs:86"]
     end
     ALL["ALL lists all five, from_code is exact and case-sensitive<br/>crates/stratum-node-core/src/error_code.rs:100"]
-    GT["the gate builds its refusals from the constant<br/>crates/stratum-gate/src/handler.rs:143"]
+    GT["the gate builds its refusals from the constant<br/>crates/stratum-gate/src/handler.rs:173"]
     CT["the controller builds its answers from the constant<br/>crates/stratum-controller/src/api/error.rs:57"]
     SU --> ALL
     AR --> ALL
@@ -638,7 +638,7 @@ flowchart TB
     ALL --> CT
 ```
 
-**What it shows.** Five codes carry one definition each, shared by the two senders and the client that reads them (`crates/stratum-node-core/src/error_code.rs:8`). The gate takes the status and the string from the constant (`crates/stratum-gate/src/handler.rs:143`, `crates/stratum-gate/src/handler.rs:160`), and so does the controller (`crates/stratum-controller/src/api/error.rs:49`, `crates/stratum-controller/src/api/error.rs:57`).
+**What it shows.** Five codes carry one definition each, shared by the two senders and the client that reads them (`crates/stratum-node-core/src/error_code.rs:8`). The gate takes the status and the string from the constant (`crates/stratum-gate/src/handler.rs:173`, `crates/stratum-gate/src/handler.rs:190`), and so does the controller (`crates/stratum-controller/src/api/error.rs:49`, `crates/stratum-controller/src/api/error.rs:57`).
 
 **Why it is this way.** The contract names `suspended` 403, `archive_required` 409 and `pod_data_present` 409 as Step 3a's new codes (`docs/expectations/step-3a.md:135`). `app_forbidden` and `rate_limited` are Step 3b-1's gate refusals: a key on the wrong listener, and a signed pod request over its bucket (`docs/expectations/step-3b.md:356`, `docs/expectations/step-3b.md:571`).
 

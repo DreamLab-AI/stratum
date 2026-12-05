@@ -36,12 +36,13 @@ sources:
   - deploy/compose.yml
   - docs/expectations/step-2.md
   - docs/expectations/step-3a.md
+  - docs/expectations/step-3b.md
   - docs/design/ADR.md
-verified_commit: ba066696b7687bfb19ce9a2a0a9ccabc2395e6e6
+verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
 ---
 ## For developers
 
-Step 2 adds tenants to the node. An administrator invites a `did:nostr`, the invitee redeems the invitation through the gate, the controller asks the pod server to create the pod, and the invitee writes and reads a probe before stating that the pod works. Backup grows to cover every pod, which needs the gate's cooperation, and restore grows to install the pods with the state. This topic follows those four paths across the client (`crates/stratum-node-cli/src/join.rs:117`), the gate (`crates/stratum-gate/src/handler.rs:775`), the controller's tenant and gate sockets (`crates/stratum-controller/src/api/tenant.rs:324`, `crates/stratum-controller/src/api/gate.rs:292`), the store (`crates/stratum-store/src/membership.rs:692`) and the pod server, and ends with the deployment the contract specifies and the Compose project that ships it (`deploy/compose.yml:1`).
+Step 2 adds tenants to the node. An administrator invites a `did:nostr`, the invitee redeems the invitation through the gate, the controller asks the pod server to create the pod, and the invitee writes and reads a probe before stating that the pod works. Backup grows to cover every pod, which needs the gate's cooperation, and restore grows to install the pods with the state. This topic follows those four paths across the client (`crates/stratum-node-cli/src/join.rs:117`), the gate (`crates/stratum-gate/src/handler.rs:845`), the controller's tenant and gate sockets (`crates/stratum-controller/src/api/tenant.rs:324`, `crates/stratum-controller/src/api/gate.rs:292`), the store (`crates/stratum-store/src/membership.rs:692`) and the pod server, and ends with the deployment the contract specifies and the Compose project that ships it (`deploy/compose.yml:1`).
 
 The contract is `docs/expectations/step-2.md`: the membership states (`docs/expectations/step-2.md:98`), E2.2 to E2.8 for admission, E2.22 to E2.25 for backup and restore, the wire shapes (`docs/expectations/step-2.md:133`) and the deployment paragraph (`docs/expectations/step-2.md:180`). ADR D03 owns admission, D04 the gate and pod authority, D06 the transaction and reconcile rule, D08 backup and restore, and D14 the post-quantum recipient rule (`docs/design/ADR.md:9`, `docs/design/ADR.md:10`, `docs/design/ADR.md:12`, `docs/design/ADR.md:14`, `docs/design/ADR.md:46`).
 
@@ -119,20 +120,20 @@ stateDiagram-v2
 sequenceDiagram
     autonumber
     participant CL as join<br/>crates/stratum-node-cli/src/join.rs:117
-    participant GT as gate admission<br/>crates/stratum-gate/src/handler.rs:775
+    participant GT as gate admission<br/>crates/stratum-gate/src/handler.rs:845
     participant TR as tenant redeem<br/>crates/stratum-controller/src/api/tenant.rs:170
     participant ST as Store redeem<br/>crates/stratum-store/src/membership.rs:692
     participant RC as reconciler run<br/>crates/stratum-controller/src/reconcile.rs:71
     participant PC as PodClient provision<br/>crates/stratum-controller/src/pod.rs:124
     participant PS as pod server
     CL->>GT: GET notice, unsigned (crates/stratum-node-cli/src/join.rs:372)
-    GT->>TR: forward over the tenant socket (crates/stratum-gate/src/handler.rs:839)
+    GT->>TR: forward over the tenant socket (crates/stratum-gate/src/handler.rs:909)
     TR-->>CL: node, origin, notice, hash (crates/stratum-controller/src/api/tenant.rs:106)
     CL->>CL: node, origin, notice hash must match (crates/stratum-node-cli/src/join.rs:374)
     CL->>GT: GET operation, 403 or 404 means no member (crates/stratum-node-cli/src/join.rs:425)
     CL->>GT: POST redeem, signed (crates/stratum-node-cli/src/join.rs:244)
-    GT->>GT: refuse an application key, then rate limit and body limit (crates/stratum-gate/src/handler.rs:787, crates/stratum-gate/src/handler.rs:798)
-    GT->>TR: forward, Host set to canonical (crates/stratum-gate/src/handler.rs:836)
+    GT->>GT: refuse an application key, then rate limit and body limit (crates/stratum-gate/src/handler.rs:857, crates/stratum-gate/src/handler.rs:868)
+    GT->>TR: forward, Host set to canonical (crates/stratum-gate/src/handler.rs:906)
     TR->>TR: refuse a suspended signer before any stored response (crates/stratum-controller/src/api/tenant.rs:172)
     TR->>ST: verify, check claim, redeem (crates/stratum-controller/src/api/tenant.rs:207)
     ST-->>TR: reserved, response stored (crates/stratum-store/src/membership.rs:796)
@@ -148,7 +149,7 @@ sequenceDiagram
     GT->>PS: a provisioned owner reaches only their own pod (crates/stratum-gate/src/directory.rs:321)
     CL->>GT: make sure the profile card exists (crates/stratum-node-cli/src/join.rs:157)
     CL->>GT: POST confirm, signed (crates/stratum-node-cli/src/join.rs:173)
-    GT->>TR: forward over the tenant socket (crates/stratum-gate/src/handler.rs:839)
+    GT->>TR: forward over the tenant socket (crates/stratum-gate/src/handler.rs:909)
     TR->>ST: provisioned becomes active (crates/stratum-controller/src/api/tenant.rs:286)
     TR-->>CL: 200 did, active, pod URL (crates/stratum-controller/src/api/tenant.rs:277)
 ```
@@ -157,11 +158,11 @@ sequenceDiagram
 
 **Why it is this way.** The gate forwards admission requests unparsed beyond its grammar, rate and size checks and leaves authentication to the tenant socket (`docs/expectations/step-2.md:131`); the tenant socket verifies against `<canonical origin><path>` whatever `Host` says (`crates/stratum-controller/src/api/tenant.rs:7`). The pod server is called only by the controller with the admin key, which the gate never holds (`docs/expectations/step-2.md:83`). Both the sockets are bound under a private name, set to mode `0600` and renamed into place (`crates/stratum-controller/src/sockets.rs:49`).
 
-**Invariant:** until the gate has a directory it does not know the canonical origin, so it answers 503 to every request, admission routes included (`crates/stratum-gate/src/handler.rs:483`, `docs/expectations/step-2.md:127`).
+**Invariant:** until the gate has a directory it does not know the canonical origin, so it answers 503 to every request, admission routes included (`crates/stratum-gate/src/handler.rs:521`, `docs/expectations/step-2.md:127`).
 
 **Invariant:** the client accepts a pod URL only if it is exactly `<origin>/pods/<its key>/`, or empty while still `reserved` (`crates/stratum-node-cli/src/join.rs:455`, `crates/stratum-node-cli/src/join.rs:456`), and the controller checks the same string on its side before it records `provisioned` (`crates/stratum-controller/src/pod.rs:140`).
 
-**Invariant:** an application key is never admitted on an admission route: the gate refuses it before any forwarding (`crates/stratum-gate/src/handler.rs:787`, `crates/stratum-gate/src/handler.rs:791`).
+**Invariant:** an application key is never admitted on an admission route: the gate refuses it before any forwarding (`crates/stratum-gate/src/handler.rs:857`, `crates/stratum-gate/src/handler.rs:861`).
 
 **Drift (E2.27 vs client):** the contract says `join` writes and reads the probe before it confirms (`docs/expectations/step-2.md:92`); the client also deletes the probe, and a failed delete aborts the join before the confirm request is sent (`crates/stratum-node-cli/src/join.rs:355`, `crates/stratum-node-cli/src/join.rs:360`). A pod that accepts a write and a read but refuses the delete can never be confirmed through this client.
 
@@ -241,7 +242,7 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    A["reconciler task spawned at start<br/>crates/stratum-controller/src/server.rs:786"]
+    A["reconciler task spawned at start<br/>crates/stratum-controller/src/server.rs:867"]
     B["a committed redemption wakes it<br/>crates/stratum-controller/src/api/tenant.rs:216"]
     C["pass: list members, keep the reserved ones<br/>crates/stratum-controller/src/reconcile.rs:124"]
     D{"canonical origin set?<br/>crates/stratum-controller/src/reconcile.rs:141"}
@@ -272,7 +273,7 @@ flowchart TB
 
 **What it shows.** The pod call and the store write are separate steps under one lock. Success records `provisioned` once; failure keeps the last error for the administrator's member list and the tenant's operation, and the delay between passes doubles to a ceiling of 60 s. Cancel and repair take the same lock, so neither runs while a provisioning call is in flight or a backup holds it. The reconciler lists members before it takes the lock, so once it holds the lock it reads each member again and skips one that a cancel, a repair, or a cancel followed by a new redemption has moved on; a failed read retries the pass (`crates/stratum-controller/src/reconcile.rs:153`, `crates/stratum-controller/src/reconcile.rs:50`, `crates/stratum-controller/src/reconcile.rs:159`). Repair likewise reads its member again under the lock (`crates/stratum-controller/src/api/members.rs:484`) and acts only on a member that may be provisioned (`crates/stratum-controller/src/api/members.rs:465`).
 
-**Why it is this way.** D06 asks for intended changes to be persisted before external effects, reconciled by stable operation ID and retried boundedly (`docs/design/ADR.md:12`). E2.6 and E2.7 fix the URL check, the backoff and the crash case (`docs/expectations/step-2.md:71`, `docs/expectations/step-2.md:72`); the writer lock is E2.22's (`docs/expectations/step-2.md:87`). A pod directory created for a member who is then cancelled stays on disk, unreachable through the gate, until the administrator purges it after the grace period (`docs/expectations/step-2.md:105`, `crates/stratum-controller/src/main.rs:168`, `docs/expectations/step-3a.md:172`).
+**Why it is this way.** D06 asks for intended changes to be persisted before external effects, reconciled by stable operation ID and retried boundedly (`docs/design/ADR.md:12`). E2.6 and E2.7 fix the URL check, the backoff and the crash case (`docs/expectations/step-2.md:71`, `docs/expectations/step-2.md:72`); the writer lock is E2.22's (`docs/expectations/step-2.md:87`). A pod directory created for a member who is then cancelled stays on disk, unreachable through the gate, until the administrator purges it after the grace period (`docs/expectations/step-2.md:105`, `crates/stratum-controller/src/main.rs:169`, `docs/expectations/step-3a.md:172`).
 
 **Invariant:** a crash between the pod call and the store write records the transition once: the next start calls the admin route again, and a member already `provisioned` or `active` is left alone with no second audit record (`crates/stratum-store/src/membership.rs:835`, `crates/stratum-controller/src/reconcile.rs:22`).
 
@@ -291,64 +292,67 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     autonumber
-    participant CL as stratum backup<br/>crates/stratum-node-cli/src/session.rs:428
-    participant BH as backup with pods<br/>crates/stratum-controller/src/api/admin.rs:273
+    participant CL as stratum backup<br/>crates/stratum-node-cli/src/session.rs:429
+    participant BH as backup with pods<br/>crates/stratum-controller/src/api/admin.rs:282
     participant DR as Directory<br/>crates/stratum-controller/src/directory.rs:208
     participant GS as gate state report<br/>crates/stratum-gate/src/directory.rs:560
-    participant BK as backup create<br/>crates/stratum-controller/src/backup.rs:261
+    participant BK as backup create<br/>crates/stratum-controller/src/backup.rs:377
     participant PA as pod archive write<br/>crates/stratum-controller/src/podarchive.rs:176
-    CL->>BH: POST backup, signed, 15 minute allowance (crates/stratum-node-cli/src/session.rs:446)
-    BH->>BH: signature, node, recipients, then release the core lock (crates/stratum-controller/src/api/admin.rs:264)
-    BH->>BH: claim the one running backup or archive, a second gets 409 (crates/stratum-controller/src/api/admin.rs:281, crates/stratum-controller/src/api/admin.rs:282)
-    BH->>BH: take the writer lock, so reconcile, repair and cancel wait (crates/stratum-controller/src/api/admin.rs:283)
-    BH->>BH: finish the key reconcile with the signer if it has not run (crates/stratum-controller/src/api/admin.rs:284)
-    BH->>DR: pause pod writes, new revision (crates/stratum-controller/src/api/admin.rs:294)
+    CL->>BH: POST backup, signed, 15 minute allowance (crates/stratum-node-cli/src/session.rs:447)
+    BH->>BH: signature, node, recipients, then release the core lock (crates/stratum-controller/src/api/admin.rs:273)
+    BH->>BH: claim the one running backup or archive, a second gets 409 (crates/stratum-controller/src/api/admin.rs:290, crates/stratum-controller/src/api/admin.rs:291)
+    BH->>BH: take the writer lock, so reconcile, repair and cancel wait (crates/stratum-controller/src/api/admin.rs:292)
+    BH->>BH: finish the key reconcile with the signer if it has not run (crates/stratum-controller/src/api/admin.rs:293)
+    BH->>DR: pause pod writes, new revision (crates/stratum-controller/src/api/admin.rs:312)
     GS->>DR: long poll reports boot ID, applied revision, drained, tainted (crates/stratum-gate/src/poller.rs:57)
     DR->>BH: wait_drained, same gate, pause applied, untainted, drained (crates/stratum-controller/src/directory.rs:766, crates/stratum-controller/src/directory.rs:770)
     alt no report in 90 s, another boot ID, or tainted
-        BH-->>CL: 503 gate_unavailable, nothing written (crates/stratum-controller/src/api/admin.rs:310)
-        BH->>DR: resume pod writes, by guard (crates/stratum-controller/src/api/admin.rs:426)
+        BH-->>CL: 503 gate_unavailable, nothing written (crates/stratum-controller/src/api/admin.rs:328)
+        BH->>DR: resume pod writes, by guard (crates/stratum-controller/src/api/admin.rs:445)
     else gate is drained
-        BH->>BK: create from snapshot, signer, pod data dir (crates/stratum-controller/src/api/admin.rs:326)
-        BK->>BK: VACUUM INTO the snapshot, read its facts (crates/stratum-controller/src/backup.rs:290, crates/stratum-controller/src/backup.rs:291)
-        BK->>BK: export the keystore through the signer and compare its keys with the snapshot (crates/stratum-controller/src/backup.rs:303, crates/stratum-controller/src/backup.rs:309)
-        BK->>PA: tar, zstd and age to the configured recipients (crates/stratum-controller/src/backup.rs:328)
-        BK->>BK: hash the files, sign manifest format 2 through the signer (crates/stratum-controller/src/backup.rs:339, crates/stratum-controller/src/backup.rs:348, crates/stratum-controller/src/backup.rs:363)
-        BK->>DR: re-check the latest report (crates/stratum-controller/src/backup.rs:371)
+        BH->>BK: create from snapshot, signer, pod data dir (crates/stratum-controller/src/api/admin.rs:345)
+        BK->>BK: snapshot beside the store, read its facts (crates/stratum-controller/src/backup.rs:410, crates/stratum-controller/src/backup.rs:411)
+        BK->>BK: encrypt snapshot and configuration, remove the snapshot (crates/stratum-controller/src/backup.rs:418, crates/stratum-controller/src/backup.rs:424)
+        BK->>BK: export the keystore through the signer and compare its keys with the snapshot (crates/stratum-controller/src/backup.rs:434, crates/stratum-controller/src/backup.rs:440)
+        BK->>PA: tar, zstd and age to the configured recipients (crates/stratum-controller/src/backup.rs:459)
+        BK->>BK: hash the files, sign manifest format 3 through the signer (crates/stratum-controller/src/backup.rs:470, crates/stratum-controller/src/backup.rs:479, crates/stratum-controller/src/backup.rs:491)
+        BK->>DR: re-check the latest report (crates/stratum-controller/src/backup.rs:499)
         DR-->>BK: same gate, pause applied, drained, untainted? (crates/stratum-controller/src/directory.rs:709)
         alt the gate changed, stopped being drained, or is tainted
-            BK->>BK: staging removed by its guard, nothing published (crates/stratum-controller/src/backup.rs:286)
-            BH-->>CL: 503 gate_unavailable (crates/stratum-controller/src/api/admin.rs:354)
+            BK->>BK: staging removed by its guard, nothing published (crates/stratum-controller/src/backup.rs:402)
+            BH-->>CL: 503 gate_unavailable (crates/stratum-controller/src/api/admin.rs:373)
         else still quiet
-            BK->>BK: rename staging into place (crates/stratum-controller/src/backup.rs:375)
-            BH->>BH: record backup.created, or discard the directory (crates/stratum-controller/src/api/admin.rs:359)
+            BK->>BK: rename staging into place (crates/stratum-controller/src/backup.rs:503)
+            BH->>BH: record backup.created, or discard the directory (crates/stratum-controller/src/api/admin.rs:378)
         end
-        BH->>DR: resume pod writes, by guard (crates/stratum-controller/src/api/admin.rs:426)
-        BH-->>CL: 200 directory, manifest, checkpoint (crates/stratum-controller/src/api/admin.rs:389)
+        BH->>DR: resume pod writes, by guard (crates/stratum-controller/src/api/admin.rs:445)
+        BH-->>CL: 200 directory, manifest, checkpoint (crates/stratum-controller/src/api/admin.rs:408)
     end
 ```
 
-**What it shows.** The administrator's backup holds three things before a byte is copied: the single running-backup flag, the writer lock, and a pause the gate has confirmed. The gate reports `drained` only when writes are paused and no write permit is held, and `tainted` for 60 s after it starts or after a forwarded write ended without an answer (`crates/stratum-gate/src/directory.rs:568`, `crates/stratum-gate/src/directory.rs:569`). Only then does the snapshot, the keystore export and the pod archive happen. Once every file is staged and before the rename publishes the backup, the latest gate report is checked again: it must still come from the gate that drained, have applied the pause or a later revision, and be drained and untainted, or the backup is 503 `gate_unavailable` and its staging directory is removed (`crates/stratum-controller/src/api/admin.rs:270`, `crates/stratum-controller/src/directory.rs:709`). Writes resume when the handler ends on any path.
+**What it shows.** The administrator's backup holds three things before a byte is copied: the single running-backup flag, the writer lock, and a pause the gate has confirmed. The gate reports `drained` only when writes are paused and no write permit is held, and `tainted` for 60 s after it starts or after a forwarded write ended without an answer (`crates/stratum-gate/src/directory.rs:568`, `crates/stratum-gate/src/directory.rs:569`). Only then does the snapshot, the keystore export and the pod archive happen. Once every file is staged and before the rename publishes the backup, the latest gate report is checked again: it must still come from the gate that drained, have applied the pause or a later revision, and be drained and untainted, or the backup is 503 `gate_unavailable` and its staging directory is removed (`crates/stratum-controller/src/api/admin.rs:279`, `crates/stratum-controller/src/directory.rs:709`). Writes resume when the handler ends on any path.
 
 **Why it is this way.** E2.22 and E2.23 define the sequence and the three failure causes (`docs/expectations/step-2.md:87`, `docs/expectations/step-2.md:88`); the contract change records why pausing the gate alone was not enough, since an abandoned write looked finished and a replacement gate could not be told from the original (`docs/expectations/step-2.md:206`). The 90 s wait is `DRAIN_TIMEOUT` (`crates/stratum-controller/src/directory.rs:102`), and the client allows 15 minutes so it does not report a working node as unreachable (`docs/expectations/step-2.md:217`).
 
-**Invariant:** a write cannot be in flight unseen when the gate reports drained: the gate tests the pause and takes a write permit under one lock (`crates/stratum-gate/src/directory.rs:586`, `crates/stratum-gate/src/directory.rs:597`), takes it only once the body is in memory (`crates/stratum-gate/src/handler.rs:667`, `crates/stratum-gate/src/handler.rs:679`) and holds it until the pod server has answered (`crates/stratum-gate/src/directory.rs:638`).
+**Invariant:** a write cannot be in flight unseen when the gate reports drained: the gate tests the pause and takes a write permit under one lock (`crates/stratum-gate/src/directory.rs:586`, `crates/stratum-gate/src/directory.rs:597`), takes it only once the body is in memory (`crates/stratum-gate/src/handler.rs:737`, `crates/stratum-gate/src/handler.rs:749`) and holds it until the pod server has answered (`crates/stratum-gate/src/directory.rs:638`).
 
-**Invariant:** writes resume on every path out of a backup, because the resume is the drop of a guard created right after the pause (`crates/stratum-controller/src/api/admin.rs:295`, `crates/stratum-controller/src/api/admin.rs:422`).
+**Invariant:** writes resume on every path out of a backup, because the resume is the drop of a guard created right after the pause (`crates/stratum-controller/src/api/admin.rs:313`, `crates/stratum-controller/src/api/admin.rs:441`).
 
 **Invariant:** a controller crash cannot leave the gate paused: the pause is held in memory only, and a controller that starts again draws a new epoch and starts open (`crates/stratum-controller/src/directory.rs:446`, `crates/stratum-controller/src/directory.rs:447`, `crates/stratum-controller/src/directory.rs:450`, `docs/expectations/step-2.md:205`).
 
-**Invariant:** the writer lock is taken before the core lock and never while holding it, which is why the handler releases the core lock before it waits (`crates/stratum-controller/src/server.rs:339`, `crates/stratum-controller/src/api/admin.rs:264`).
+**Invariant:** the writer lock is taken before the core lock and never while holding it, which is why the handler releases the core lock before it waits (`crates/stratum-controller/src/server.rs:378`, `crates/stratum-controller/src/api/admin.rs:273`).
 
-**Invariant:** reads are never paused: only a write takes a permit and consults the pause (`crates/stratum-gate/src/handler.rs:523`, `crates/stratum-gate/src/directory.rs:596`, `crates/stratum-gate/src/directory.rs:608`).
+**Invariant:** reads are never paused: only a write takes a permit and consults the pause (`crates/stratum-gate/src/handler.rs:593`, `crates/stratum-gate/src/directory.rs:596`, `crates/stratum-gate/src/directory.rs:608`).
 
-**Open:** the contract bounds the wait for the drain at 90 s (`docs/expectations/step-2.md:88`), but nothing bounds the pause that follows: writes stay paused through the snapshot, the two signer calls, the archive of every pod and the record (`crates/stratum-controller/src/api/admin.rs:294`, `crates/stratum-controller/src/api/admin.rs:359`), and the client's 15 minute allowance (`crates/stratum-node-cli/src/session.rs:45`) is a limit on the client's wait that the handler has no counterpart for. Is an unbounded write pause acceptable for a node whose pods can be large?
+**Open:** the contract bounds the wait for the drain at 90 s (`docs/expectations/step-2.md:88`), but nothing bounds the pause that follows: writes stay paused through the snapshot, the two signer calls, the archive of every pod and the record (`crates/stratum-controller/src/api/admin.rs:312`, `crates/stratum-controller/src/api/admin.rs:378`), and the client's 15 minute allowance (`crates/stratum-node-cli/src/session.rs:46`) is a limit on the client's wait that the handler has no counterpart for. Is an unbounded write pause acceptable for a node whose pods can be large?
 
-**Invariant:** no backup is published if a gate change, a taint or the end of the drain was reported between the drain and the end of the archive: the re-check runs after the last file is synced and before the rename (`crates/stratum-controller/src/backup.rs:368`, `crates/stratum-controller/src/backup.rs:371`, `crates/stratum-controller/src/backup.rs:375`).
+**Invariant:** no backup is published if a gate change, a taint or the end of the drain was reported between the drain and the end of the archive: the re-check runs after the last file is synced and before the rename (`crates/stratum-controller/src/backup.rs:496`, `crates/stratum-controller/src/backup.rs:499`, `crates/stratum-controller/src/backup.rs:503`).
 
 **Debt:** the re-check reads the latest report the controller holds (`crates/stratum-controller/src/directory.rs:710`). A gate that drained and then died during the archive, replaced by one that has not yet polled, still looks drained and clean, so that backup is published (`docs/evidence/step-2/review-fixes-controller.md:41`). The drained gate held no write permit when it reported (`crates/stratum-gate/src/directory.rs:568`).
 
 ## FLOW-03.6 The pod archive inside the backup
+
+> **Superseded** by FLOW-03.12 at a2ca3af (frozen at ba06669).
 
 ```mermaid
 flowchart TB
@@ -380,32 +384,33 @@ flowchart TB
 
 **Invariant:** a file that shrinks while it is archived cannot yield a malformed entry: the reader is bound to the size read when the file was opened and fails if the file ends sooner (`crates/stratum-controller/src/podarchive.rs:309`, `crates/stratum-controller/src/podarchive.rs:354`).
 
-**Invariant:** a node without pods keeps the format 1 manifest, and a manifest is consistent only if its version and its `pod_archive` member agree (`crates/stratum-controller/src/backup.rs:348`, `crates/stratum-controller/src/restore.rs:421`).
+**Invariant:** a node without pods keeps the format 1 manifest, and a manifest is consistent only if its version and its `pod_archive` member agree (`create` in `crates/stratum-controller/src/backup.rs` at ba06669, `crates/stratum-controller/src/restore.rs:559`).
 
 **Debt:** a symbolic link, socket or FIFO anywhere in the pod data directory makes every backup fail (`crates/stratum-controller/src/podarchive.rs:318`); the failure is deliberate so every backup can be restored (`crates/stratum-controller/src/podarchive.rs:7`), and nothing in the node removes such an entry that arrives by some other route.
 
-**Drift (doc comment vs code):** the `format_version` field is documented as "always" the pod-less version (`crates/stratum-controller/src/backup.rs:105`), while the code writes version 2 whenever a pod archive is present (`crates/stratum-controller/src/backup.rs:348`).
+**Drift (doc comment vs code):** the `format_version` field is documented as "always" the pod-less version, while the code writes version 2 whenever a pod archive is present (`Manifest` and `create` in `crates/stratum-controller/src/backup.rs` at ba06669).
 
 ## FLOW-03.7 Offline restore of state and pods
 
 ```mermaid
 flowchart TB
     S["stratumd restore, node, signer, gate and pod server stopped<br/>crates/stratum-controller/src/main.rs:423"]
-    LK{"state directory lock free?<br/>crates/stratum-controller/src/restore.rs:509"}
-    D1{"state directory absent or empty,<br/>its parent exists?<br/>crates/stratum-controller/src/restore.rs:337"}
-    D2{"pod data destination a directory itself, not a link;<br/>stale staging removed; then empty?<br/>crates/stratum-controller/src/restore.rs:749"}
-    D3{"backup is exactly the pod-less files<br/>and at most the pod archive?<br/>crates/stratum-controller/src/restore.rs:365"}
-    D4{"pod archive present and<br/>a pod data directory given?<br/>crates/stratum-controller/src/restore.rs:518"}
-    ST["stage every file with race-checked opens, check<br/>manifest signature, file list, sizes, hashes<br/>crates/stratum-controller/src/restore.rs:643"]
-    KY{"keystore export decrypts and is the expected node?<br/>crates/stratum-controller/src/restore.rs:537"}
-    SN{"snapshot node, audit tail, head revision,<br/>configuration and application keys match?<br/>crates/stratum-controller/src/restore.rs:876"}
-    MB{"no pod archive but members in the snapshot?<br/>crates/stratum-controller/src/restore.rs:553"}
-    XP["unpack the pod archive into a staging directory<br/>inside the pod data directory, see FLOW-03.8<br/>crates/stratum-controller/src/restore.rs:567"]
-    FN["staged state: database, challenges expired, keys disabled,<br/>node.restored appended, configuration projected<br/>crates/stratum-controller/src/restore.rs:577"]
-    KI["keystore installed into the empty keys directory,<br/>application keys disabled<br/>crates/stratum-controller/src/restore.rs:597"]
-    CM["commit: rename pod entries in, then the state directory;<br/>any failure removes the pod entries and the key files<br/>crates/stratum-controller/src/restore.rs:822"]
-    OK["exit 0, or exit 3 if only the final directory<br/>sync failed<br/>crates/stratum-controller/src/main.rs:455"]
-    RF["refused, exit 1, staging removed<br/>crates/stratum-controller/src/main.rs:457"]
+    LK{"state directory lock free?<br/>crates/stratum-controller/src/restore.rs:648"}
+    D1{"state directory absent or empty,<br/>its parent exists?<br/>crates/stratum-controller/src/restore.rs:367"}
+    D2{"pod data destination a directory itself, not a link;<br/>stale staging removed; then empty?<br/>crates/stratum-controller/src/restore.rs:912"}
+    D3{"backup is exactly the pod-less files of one format,<br/>3 or older, and at most the pod archive?<br/>crates/stratum-controller/src/restore.rs:417"}
+    D4{"pod archive present and<br/>a pod data directory given?<br/>crates/stratum-controller/src/restore.rs:658"}
+    ST["stage every file with race-checked opens, check<br/>manifest signature, file list, sizes, hashes<br/>crates/stratum-controller/src/restore.rs:796"]
+    KY{"keystore export decrypts with the signer identity<br/>and is the expected node?<br/>crates/stratum-controller/src/restore.rs:674"}
+    US{"format 3: store and configuration decrypt<br/>with the backup identity?<br/>crates/stratum-controller/src/restore.rs:685"}
+    SN{"snapshot node, audit tail, head revision,<br/>configuration and application keys match?<br/>crates/stratum-controller/src/restore.rs:1039"}
+    MB{"no pod archive but members in the snapshot?<br/>crates/stratum-controller/src/restore.rs:706"}
+    XP["unpack the pod archive into a staging directory<br/>inside the pod data directory, see FLOW-03.8<br/>crates/stratum-controller/src/restore.rs:720"]
+    FN["staged state: database, challenges expired, keys disabled,<br/>node.restored appended, configuration projected<br/>crates/stratum-controller/src/restore.rs:730"]
+    KI["keystore installed into the empty keys directory,<br/>application keys disabled<br/>crates/stratum-controller/src/restore.rs:750"]
+    CM["commit: rename pod entries in, then the state directory;<br/>any failure removes the pod entries and the key files<br/>crates/stratum-controller/src/restore.rs:985"]
+    OK["exit 0, or exit 3 if only the final directory<br/>sync failed<br/>crates/stratum-controller/src/main.rs:454"]
+    RF["refused, exit 1, staging removed<br/>crates/stratum-controller/src/main.rs:456"]
     S --> LK
     LK -- "no" --> RF
     LK -- "yes" --> D1
@@ -418,32 +423,34 @@ flowchart TB
     D4 -- "no" --> RF
     D4 -- "yes" --> ST --> KY
     KY -- "no" --> RF
-    KY -- "yes" --> SN
+    KY -- "yes" --> US
+    US -- "no" --> RF
+    US -- "yes" --> SN
     SN -- "no" --> RF
     SN -- "yes" --> MB
     MB -- "yes" --> RF
     MB -- "no" --> XP --> FN --> KI --> CM --> OK
 ```
 
-**What it shows.** Everything is validated on copies before anything is installed: the store, the keystore and the pod archive each in staging, with the destination checked first. The pod entries are renamed into the pod data directory, then the state directory is renamed into place. Any failure after the first pod rename, whether another rename, removing the empty staging directory, syncing the pod data directory or installing the state, removes every pod entry already installed and syncs the directory again, both best effort (`crates/stratum-controller/src/restore.rs:781`, `crates/stratum-controller/src/restore.rs:790`, `crates/stratum-controller/src/restore.rs:838`, `crates/stratum-controller/src/restore.rs:799`). A failed commit also removes the key files just written (`crates/stratum-controller/src/restore.rs:625`). The restore prints every member the snapshot held, with state and generation (`crates/stratum-controller/src/main.rs:295`).
+**What it shows.** Everything is validated on copies before anything is installed: the store, the keystore and the pod archive each in staging, with the destination checked first. The pod entries are renamed into the pod data directory, then the state directory is renamed into place. Any failure after the first pod rename, whether another rename, removing the empty staging directory, syncing the pod data directory or installing the state, removes every pod entry already installed and syncs the directory again, both best effort (`crates/stratum-controller/src/restore.rs:944`, `crates/stratum-controller/src/restore.rs:953`, `crates/stratum-controller/src/restore.rs:1001`, `crates/stratum-controller/src/restore.rs:962`). A failed commit also removes the key files just written (`crates/stratum-controller/src/restore.rs:778`). The restore prints every member the snapshot held, with state and generation (`crates/stratum-controller/src/main.rs:296`).
 
-**Why it is this way.** E2.24 requires restore with everything stopped, validation in staging before any install, an empty destination and all-or-nothing installation (`docs/expectations/step-2.md:89`); the contract change gives the reason: the node mounts pod data read-only, so only a one-off service with the others stopped can write it (`docs/expectations/step-2.md:207`). The pod archive is staged inside the pod data directory so installing it is a rename even when that directory is a volume's mount point (`crates/stratum-controller/src/restore.rs:557`), and the state directory must not itself be a mount point for the same reason (`docs/expectations/step-2.md:220`). A restore reinstates the membership exactly as the backup held it (`docs/expectations/step-3a.md:163`).
+**Why it is this way.** E2.24 requires restore with everything stopped, validation in staging before any install, an empty destination and all-or-nothing installation (`docs/expectations/step-2.md:89`); the contract change gives the reason: the node mounts pod data read-only, so only a one-off service with the others stopped can write it (`docs/expectations/step-2.md:207`). The pod archive is staged inside the pod data directory so installing it is a rename even when that directory is a volume's mount point (`crates/stratum-controller/src/restore.rs:710`), and the state directory must not itself be a mount point for the same reason (`docs/expectations/step-2.md:220`). A restore reinstates the membership exactly as the backup held it (`docs/expectations/step-3a.md:163`).
 
-**Invariant:** a backup with no pod archive restores only if its snapshot holds no members, and a backup with one needs a pod data directory (`crates/stratum-controller/src/restore.rs:553`, `crates/stratum-controller/src/restore.rs:518`).
+**Invariant:** a backup with no pod archive restores only if its snapshot holds no members, and a backup with one needs a pod data directory (`crates/stratum-controller/src/restore.rs:706`, `crates/stratum-controller/src/restore.rs:658`).
 
-**Invariant:** the restored node expires every outstanding challenge and records `node.restored`, while keeping the replay table, because only the challenge table is cleared (`crates/stratum-controller/src/restore.rs:924`, `crates/stratum-store/src/store.rs:600`).
+**Invariant:** the restored node expires every outstanding challenge and records `node.restored`, while keeping the replay table, because only the challenge table is cleared (`crates/stratum-controller/src/restore.rs:1087`, `crates/stratum-store/src/store.rs:600`).
 
-**Tension (scope):** the contract says restore installs all parts or none (`docs/expectations/step-2.md:207`). The code undoes the pod entries and the key files when the state rename fails (`crates/stratum-controller/src/restore.rs:836`, `crates/stratum-controller/src/restore.rs:625`), but a crash between the two renames leaves the pod entries installed and the state directory absent, and a second run then refuses because the pod data directory is no longer empty (`crates/stratum-controller/src/restore.rs:831`, `crates/stratum-controller/src/restore.rs:835`, `crates/stratum-controller/src/restore.rs:757`). A crash after the keystore install and before the state rename leaves the keys in place, and a second run refuses for the same reason (`crates/stratum-controller/src/restore.rs:597`, `crates/stratum-signer/src/export.rs:154`).
+**Tension (scope):** the contract says restore installs all parts or none (`docs/expectations/step-2.md:207`). The code undoes the pod entries and the key files when the state rename fails (`crates/stratum-controller/src/restore.rs:999`, `crates/stratum-controller/src/restore.rs:778`), but a crash between the two renames leaves the pod entries installed and the state directory absent, and a second run then refuses because the pod data directory is no longer empty (`crates/stratum-controller/src/restore.rs:994`, `crates/stratum-controller/src/restore.rs:998`, `crates/stratum-controller/src/restore.rs:920`). A crash after the keystore install and before the state rename leaves the keys in place, and a second run refuses for the same reason (`crates/stratum-controller/src/restore.rs:750`, `crates/stratum-signer/src/export.rs:154`).
 
-**Tension (scope):** the contract says a failed restore leaves every destination untouched (`docs/expectations/step-2.md:89`). Before it checks emptiness, the code deletes any directory in the pod data destination named like its own staging directory (`crates/stratum-controller/src/restore.rs:754`); only an interrupted restore's leftovers match, but the removal happens before any validation has passed.
+**Tension (scope):** the contract says a failed restore leaves every destination untouched (`docs/expectations/step-2.md:89`). Before it checks emptiness, the code deletes any directory in the pod data destination named like its own staging directory (`crates/stratum-controller/src/restore.rs:917`); only an interrupted restore's leftovers match, but the removal happens before any validation has passed.
 
-**Invariant:** nothing is listed or removed through a pod data destination that is a symbolic link: it is refused as not empty before the stale-staging removal runs (`crates/stratum-controller/src/restore.rs:750`, `crates/stratum-controller/src/restore.rs:752`, `crates/stratum-controller/src/restore.rs:754`).
+**Invariant:** nothing is listed or removed through a pod data destination that is a symbolic link: it is refused as not empty before the stale-staging removal runs (`crates/stratum-controller/src/restore.rs:913`, `crates/stratum-controller/src/restore.rs:915`, `crates/stratum-controller/src/restore.rs:917`).
 
-**Open:** the state directory lock stops a second `serve`, `restore` or `purge` on the same state directory (`crates/stratum-controller/src/restore.rs:509`, `docs/expectations/step-3a.md:172`), but nothing in `stratumd restore` checks that the gate, the pod server and the signer are stopped; the contract and the doc comment state it as a procedure (`docs/expectations/step-2.md:89`, `crates/stratum-controller/src/restore.rs:474`), and the deployment relies on the one-off service running while the others are stopped (`docs/expectations/step-2.md:180`).
+**Open:** the state directory lock stops a second `serve`, `restore` or `purge` on the same state directory (`crates/stratum-controller/src/restore.rs:648`, `docs/expectations/step-3a.md:172`), but nothing in `stratumd restore` checks that the gate, the pod server and the signer are stopped; the contract and the doc comment state it as a procedure (`docs/expectations/step-2.md:89`, `crates/stratum-controller/src/restore.rs:613`), and the deployment relies on the one-off service running while the others are stopped (`docs/expectations/step-2.md:180`).
 
-**Open:** nothing refuses a state directory that is a mount point before the work is done: the check only looks for an absent or empty directory (`crates/stratum-controller/src/restore.rs:337`), so the failure the contract warns of (`docs/expectations/step-2.md:220`) would surface at the final rename (`crates/stratum-controller/src/restore.rs:865`), after the archive has been unpacked.
+**Open:** nothing refuses a state directory that is a mount point before the work is done: the check only looks for an absent or empty directory (`crates/stratum-controller/src/restore.rs:367`), so the failure the contract warns of (`docs/expectations/step-2.md:220`) would surface at the final rename (`crates/stratum-controller/src/restore.rs:1028`), after the archive has been unpacked.
 
-**Debt:** a crash during restore leaves its staging directory beside the state directory, and only the pod-side leftover is removed by the next run (`crates/stratum-controller/src/restore.rs:522`, `crates/stratum-controller/src/restore.rs:724`).
+**Debt:** a crash during restore leaves its staging directory beside the state directory, and only the pod-side leftover is removed by the next run (`crates/stratum-controller/src/restore.rs:662`, `crates/stratum-controller/src/restore.rs:887`).
 
 ## FLOW-03.8 What the pod archive may not contain
 
@@ -460,7 +467,7 @@ flowchart TB
     EXC["file created exclusively, mode 0600,<br/>never following a link<br/>crates/stratum-controller/src/podarchive.rs:527"]
     FIN["entry and byte totals equal the manifest?<br/>crates/stratum-controller/src/podarchive.rs:487"]
     TRL["after the tar, at most 10,240 bytes, all zero,<br/>read to the end so the last chunk is authenticated<br/>crates/stratum-controller/src/podarchive.rs:496"]
-    REF["archive refused, staging removed,<br/>destinations untouched<br/>crates/stratum-controller/src/restore.rs:527"]
+    REF["archive refused, staging removed,<br/>destinations untouched<br/>crates/stratum-controller/src/restore.rs:667"]
     IN --> WIN --> CNT --> PTH --> TYP --> DUP --> DIRP --> BYT --> EXC --> FIN --> TRL
     WIN -. "refuse" .-> REF
     CNT -. "refuse" .-> REF
@@ -479,25 +486,25 @@ flowchart TB
 
 **Invariant:** nothing an archive entry says can place a file outside the staging directory: paths are rebuilt from normal components only, and files are created with `create_new` and `O_NOFOLLOW` (`crates/stratum-controller/src/podarchive.rs:367`, `crates/stratum-controller/src/podarchive.rs:531`, `crates/stratum-controller/src/podarchive.rs:533`).
 
-**Invariant:** a hostile frame cannot demand unbounded memory: the zstd window is capped at 2 to the 27 bytes, set explicitly (`crates/stratum-controller/src/podarchive.rs:53`, `crates/stratum-controller/src/podarchive.rs:422`), and the encrypted file is bounded to 4 TiB before it is copied (`crates/stratum-controller/src/restore.rs:41`, `crates/stratum-controller/src/restore.rs:401`).
+**Invariant:** a hostile frame cannot demand unbounded memory: the zstd window is capped at 2 to the 27 bytes, set explicitly (`crates/stratum-controller/src/podarchive.rs:53`, `crates/stratum-controller/src/podarchive.rs:422`), and the encrypted file is bounded to 4 TiB before it is copied (`crates/stratum-controller/src/restore.rs:42`, `crates/stratum-controller/src/restore.rs:539`).
 
 ## FLOW-03.9 verify-restore with pods
 
 ```mermaid
 flowchart TB
-    S["stratumd verify-restore<br/>crates/stratum-controller/src/main.rs:460"]
-    K{"signer lists the expected node,<br/>no damaged key record?<br/>crates/stratum-controller/src/restore.rs:1098"}
-    M{"backup manifest is signed by the expected node?<br/>crates/stratum-controller/src/restore.rs:1119"}
-    N{"store records the expected node?<br/>crates/stratum-controller/src/restore.rs:1127"}
-    A{"audit chain extends the manifest checkpoint?<br/>crates/stratum-controller/src/restore.rs:1131"}
-    KC{"store's undestroyed keys equal<br/>the signer's key list?<br/>crates/stratum-controller/src/restore.rs:1137"}
-    P{"node key and every application key sign a fresh<br/>32 byte challenge and each proof verifies?<br/>crates/stratum-controller/src/restore.rs:1141"}
-    GV{"pod data directory given?<br/>crates/stratum-controller/src/restore.rs:1176"}
-    NP{"backup has a pod archive, or the store has<br/>a provisioned, active or suspended member?<br/>crates/stratum-controller/src/restore.rs:1177"}
-    RQ["refused: pass --pod-data-dir<br/>crates/stratum-controller/src/restore.rs:1178"]
-    PD{"every such member has<br/>pods/pk as a directory and pods/pk.acl as a file?<br/>crates/stratum-controller/src/restore.rs:1183"}
-    OK["verified, backup checkpoint, current checkpoint<br/>crates/stratum-controller/src/main.rs:334"]
-    RF["verify-restore failed, exit 1<br/>crates/stratum-controller/src/main.rs:333"]
+    S["stratumd verify-restore<br/>crates/stratum-controller/src/main.rs:459"]
+    K{"signer lists the expected node,<br/>no damaged key record?<br/>crates/stratum-controller/src/restore.rs:1264"}
+    M{"backup manifest is signed by the expected node?<br/>crates/stratum-controller/src/restore.rs:1285"}
+    N{"store records the expected node?<br/>crates/stratum-controller/src/restore.rs:1293"}
+    A{"audit chain extends the manifest checkpoint?<br/>crates/stratum-controller/src/restore.rs:1297"}
+    KC{"store's undestroyed keys equal<br/>the signer's key list?<br/>crates/stratum-controller/src/restore.rs:1303"}
+    P{"node key and every application key sign a fresh<br/>32 byte challenge and each proof verifies?<br/>crates/stratum-controller/src/restore.rs:1307"}
+    GV{"pod data directory given?<br/>crates/stratum-controller/src/restore.rs:1346"}
+    NP{"backup has a pod archive, or the store has<br/>a provisioned, active or suspended member?<br/>crates/stratum-controller/src/restore.rs:1347"}
+    RQ["refused: pass --pod-data-dir<br/>crates/stratum-controller/src/restore.rs:1348"]
+    PD{"every such member has<br/>pods/pk as a directory and pods/pk.acl as a file?<br/>crates/stratum-controller/src/restore.rs:1353"}
+    OK["verified, backup checkpoint, current checkpoint<br/>crates/stratum-controller/src/main.rs:335"]
+    RF["verify-restore failed, exit 1<br/>crates/stratum-controller/src/main.rs:334"]
     S --> K
     K -- "no" --> RF
     K -- "yes" --> M
@@ -519,15 +526,15 @@ flowchart TB
     PD -- "yes" --> OK
 ```
 
-**What it shows.** The checks of FLOW-02.6, then the pod addition: for every member in a state the gate lists, the pod directory and the root ACL must exist in the pod data directory. The check is existence only: a directory, and a regular file named `<pk>.acl` (`crates/stratum-controller/src/restore.rs:1186`, `crates/stratum-controller/src/restore.rs:1187`). Without `--pod-data-dir`, verification succeeds only when there is nothing to check: the manifest has no pod archive and the restored store holds no such member (`crates/stratum-controller/src/restore.rs:1081`, `crates/stratum-controller/src/main.rs:159`).
+**What it shows.** The checks of FLOW-02.6, then the pod addition: for every member in a state the gate lists, the pod directory and the root ACL must exist in the pod data directory. The check is existence only: a directory, and a regular file named `<pk>.acl` (`crates/stratum-controller/src/restore.rs:1356`, `crates/stratum-controller/src/restore.rs:1357`). Without `--pod-data-dir`, verification succeeds only when there is nothing to check: the manifest has no pod archive and the restored store holds no such member (`crates/stratum-controller/src/restore.rs:1247`, `crates/stratum-controller/src/main.rs:160`).
 
 **Why it is this way.** A backup holding memberships without their pods would restore to a node that looks whole and is not (`docs/expectations/step-2.md:200`), so E2.24 makes `verify-restore` look for each pod directory and root ACL, and refuse to report success without the pod data directory when there are pods (`docs/expectations/step-2.md:89`). The membership states that need a pod are the three the gate lists (`crates/stratum-controller/src/api/gate.rs:166`).
 
-**Invariant:** `reserved`, `cancelled` and `removed` members are skipped, because the gate lists none of them (`crates/stratum-controller/src/restore.rs:1151`, `crates/stratum-node-core/src/admission.rs:480`).
+**Invariant:** `reserved`, `cancelled` and `removed` members are skipped, because the gate lists none of them (`crates/stratum-controller/src/restore.rs:1317`, `crates/stratum-node-core/src/admission.rs:480`).
 
-**Invariant:** a restore with pods can never be reported verified without its pods being looked at: a missing `--pod-data-dir` is refused whenever either the manifest or the store shows pods (`crates/stratum-controller/src/restore.rs:1177`, `crates/stratum-controller/src/restore.rs:1178`).
+**Invariant:** a restore with pods can never be reported verified without its pods being looked at: a missing `--pod-data-dir` is refused whenever either the manifest or the store shows pods (`crates/stratum-controller/src/restore.rs:1347`, `crates/stratum-controller/src/restore.rs:1348`).
 
-**Open:** the check proves a root ACL file exists, not that it grants the owner control, and a missing ACL is the failure that locks an owner out (`docs/expectations/step-2.md:196`, `crates/stratum-controller/src/restore.rs:1187`). Is existence the intended bar for a restore proof?
+**Open:** the check proves a root ACL file exists, not that it grants the owner control, and a missing ACL is the failure that locks an owner out (`docs/expectations/step-2.md:196`, `crates/stratum-controller/src/restore.rs:1357`). Is existence the intended bar for a restore proof?
 
 ## FLOW-03.10 The deployment the contract specifies
 
@@ -567,7 +574,7 @@ flowchart TB
 
 **Why it is this way.** The four narrow networks replace one shared internal network because on the shared network the gate could reach the administrator API, and with a writable socket mount it could remove the controller's sockets (`docs/expectations/step-2.md:215`). The control volume is shared read-only with the pod service so the admin key reaches the pod server and never the gate (`docs/expectations/step-2.md:83`, `docs/expectations/step-2.md:198`). The origin is reached on loopback in Step 2 because public access was parked on 4 December (`docs/expectations/step-2.md:190`).
 
-**Invariant:** the node refuses to start with a control directory the pod archive or a backup would contain, so the admin key cannot enter either (`crates/stratum-controller/src/server.rs:849`, `docs/expectations/step-2.md:198`).
+**Invariant:** the node refuses to start with a control directory the pod archive or a backup would contain, so the admin key cannot enter either (`crates/stratum-controller/src/server.rs:930`, `docs/expectations/step-2.md:198`).
 
 **Invariant:** inside the container the node listens on a non-loopback interface only when told the namespace is private, and requests must still name a loopback `Host` (`crates/stratum-controller/src/main.rs:84`, `crates/stratum-controller/src/main.rs:86`).
 
@@ -577,21 +584,21 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    HOST["the host's loopback address only,<br/>each port overridable<br/>deploy/compose.yml:63, :127"]
-    NEG["gate-edge: carries only the published port,<br/>address masquerading off<br/>deploy/compose.yml:318"]
-    NEN["node-edge: carries only the published port,<br/>address masquerading off<br/>deploy/compose.yml:321"]
-    GATE["gate service<br/>read-only, UID and GID 65532, capabilities dropped<br/>deploy/compose.yml:108, :26"]
-    NODE["node service, stratumd serve<br/>read-only, UID and GID 65532, capabilities dropped<br/>deploy/compose.yml:37, :26"]
-    POD["pod service, the launcher then the pod server<br/>read-only, UID and GID 65532, capabilities dropped<br/>deploy/compose.yml:138, :26"]
-    NGP["gate-pod network, internal<br/>deploy/compose.yml:312"]
-    NNP["node-pod network, internal<br/>deploy/compose.yml:314"]
-    RUN["run volume: tenant.sock and gate.sock<br/>deploy/compose.yml:289"]
-    CTL["control volume: canonical-origin and admin-key<br/>deploy/compose.yml:290"]
-    PDV["pods volume<br/>deploy/compose.yml:291"]
-    STV["state volume, also the default backup directory<br/>deploy/compose.yml:288"]
-    SIG["signer service, its keys volume and<br/>admin socket volume: see FLOW-06<br/>deploy/compose.yml:82"]
-    RST["restore service, profile restore, no network,<br/>runs stratumd restore once<br/>deploy/compose.yml:170"]
-    INP["backup and age identity,<br/>a host directory bound read-only<br/>deploy/compose.yml:199"]
+    HOST["the host's loopback address only,<br/>each port overridable<br/>deploy/compose.yml:78, :149"]
+    NEG["gate-edge: carries only the published port,<br/>address masquerading off<br/>deploy/compose.yml:350"]
+    NEN["node-edge: carries only the published port,<br/>address masquerading off<br/>deploy/compose.yml:353"]
+    GATE["gate service<br/>read-only, UID and GID 65532, capabilities dropped<br/>deploy/compose.yml:126, :41"]
+    NODE["node service, stratumd serve<br/>read-only, UID and GID 65532, capabilities dropped<br/>deploy/compose.yml:52, :41"]
+    POD["pod service, the launcher then the pod server<br/>read-only, UID and GID 65532, capabilities dropped<br/>deploy/compose.yml:162, :41"]
+    NGP["gate-pod network, internal<br/>deploy/compose.yml:344"]
+    NNP["node-pod network, internal<br/>deploy/compose.yml:346"]
+    RUN["run volume: tenant.sock and gate.sock<br/>deploy/compose.yml:319"]
+    CTL["control volume: canonical-origin and admin-key<br/>deploy/compose.yml:320"]
+    PDV["pods volume<br/>deploy/compose.yml:321"]
+    STV["state volume, also the default backup directory<br/>deploy/compose.yml:318"]
+    SIG["signer service, its keys volume and<br/>admin socket volume: see FLOW-06<br/>deploy/compose.yml:100"]
+    RST["restore service, profile restore, no network,<br/>runs stratumd restore once<br/>deploy/compose.yml:198"]
+    INP["backup and age identity,<br/>a host directory bound read-only<br/>deploy/compose.yml:229"]
     HOST -- "port 7461" --> NEG --> GATE
     HOST -- "port 7460" --> NEN --> NODE
     GATE --> NGP --> POD
@@ -609,16 +616,55 @@ flowchart TB
     INP -- "read-only" --> RST
 ```
 
-**What it shows.** The Step 2 part of the Compose project in `deploy/compose.yml`, which matches the contract's deployment paragraph mount for mount and network for network (`docs/expectations/step-2.md:180`). Three services and a one-off, four networks each joining two ends, and four volumes. The gate and the node share no network; they meet only in the run volume, which the gate mounts read-only (`deploy/compose.yml:132`, `deploy/compose.yml:305`). The pod service mounts the pods volume read-write and the control volume read-only (`deploy/compose.yml:159`, `deploy/compose.yml:158`); the node mounts the pods volume read-only (`deploy/compose.yml:77`). Every service shares one hardening block: UID and GID 65532, a read-only root, every capability dropped, no new privileges and a `/tmp` in memory (`deploy/compose.yml:26`, `deploy/compose.yml:31`, `deploy/compose.yml:33`). The restore service is behind a profile so `up` never starts it, has no network at all, and reads its backup and identity from a host directory bound read-only that Compose will not create (`deploy/compose.yml:172`, `deploy/compose.yml:180`, `deploy/compose.yml:199`, `deploy/compose.yml:204`). No service depends on another: each waits for what it needs, so stopping the node leaves the gate and the pod server running (`deploy/compose.yml:19`). The project also holds the signer service, the keys, signer-admin and signer-app volumes, a fifth network for the proxy and further one-off services (`deploy/compose.yml:82`, `deploy/compose.yml:292`, `deploy/compose.yml:316`); they belong to FLOW-06.
+**What it shows.** The Step 2 part of the Compose project in `deploy/compose.yml`, which matches the contract's deployment paragraph mount for mount and network for network (`docs/expectations/step-2.md:180`). Three services and a one-off, four networks each joining two ends, and four volumes. The gate and the node share no network; they meet only in the run volume, which the gate mounts read-only (`deploy/compose.yml:154`, `deploy/compose.yml:337`). The pod service mounts the pods volume read-write and the control volume read-only (`deploy/compose.yml:183`, `deploy/compose.yml:182`); the node mounts the pods volume read-only (`deploy/compose.yml:92`). Every service shares one hardening block: UID and GID 65532, a read-only root, every capability dropped, no new privileges and a `/tmp` in memory (`deploy/compose.yml:41`, `deploy/compose.yml:46`, `deploy/compose.yml:48`). The restore service is behind a profile so `up` never starts it, has no network at all, and reads its backup and identity from a host directory bound read-only that Compose will not create (`deploy/compose.yml:200`, `deploy/compose.yml:208`, `deploy/compose.yml:229`, `deploy/compose.yml:234`). No service depends on another: each waits for what it needs, so stopping the node leaves the gate and the pod server running (`deploy/compose.yml:19`). The project also holds the signer service, the keys, signer-admin and signer-app volumes, a fifth network for the proxy and further one-off services (`deploy/compose.yml:100`, `deploy/compose.yml:322`, `deploy/compose.yml:348`); they belong to FLOW-06.
 
 **Why it is this way.** The four narrow networks replace one shared internal network because on the shared network the gate could reach the administrator API, and with a writable socket mount it could remove the controller's sockets (`docs/expectations/step-2.md:215`). The control volume is shared read-only with the pod service so the admin key reaches the pod server and never the gate (`docs/expectations/step-2.md:83`, `docs/expectations/step-2.md:198`). The origin is reached on loopback in Step 2 because public access was parked on 4 December (`docs/expectations/step-2.md:190`).
 
-**Invariant:** the gate has no mount that holds the pod admin key, the state, the keys or pod data: its only volume is the run volume, read-only (`deploy/compose.yml:128`, `deploy/compose.yml:132`).
+**Invariant:** the gate has no mount that holds the pod admin key, the state, the keys or pod data: its only volume is the run volume, read-only (`deploy/compose.yml:150`, `deploy/compose.yml:154`).
 
-**Invariant:** the pod server publishes no port and sits only on the two internal networks (`deploy/compose.yml:8`, `deploy/compose.yml:161`, `deploy/compose.yml:162`, `deploy/compose.yml:313`, `deploy/compose.yml:315`).
+**Invariant:** the pod server publishes no port and sits only on the two internal networks (`deploy/compose.yml:8`, `deploy/compose.yml:185`, `deploy/compose.yml:186`, `deploy/compose.yml:345`, `deploy/compose.yml:347`).
 
-**Invariant:** both published ports bind `127.0.0.1` (`deploy/compose.yml:63`, `deploy/compose.yml:127`).
+**Invariant:** both published ports bind `127.0.0.1` (`deploy/compose.yml:78`, `deploy/compose.yml:149`).
 
-**Invariant:** the node refuses to start with a control directory the pod archive or a backup would contain, so the admin key cannot enter either (`crates/stratum-controller/src/server.rs:849`, `docs/expectations/step-2.md:198`).
+**Invariant:** the node refuses to start with a control directory the pod archive or a backup would contain, so the admin key cannot enter either (`crates/stratum-controller/src/server.rs:930`, `docs/expectations/step-2.md:198`).
 
-**Invariant:** inside the container the node listens on a non-loopback interface only because the Compose file says the namespace is private, and requests must still name a loopback `Host` (`deploy/compose.yml:53`, `crates/stratum-controller/src/main.rs:84`, `crates/stratum-controller/src/main.rs:86`).
+**Invariant:** inside the container the node listens on a non-loopback interface only because the Compose file says the namespace is private, and requests must still name a loopback `Host` (`deploy/compose.yml:68`, `crates/stratum-controller/src/main.rs:84`, `crates/stratum-controller/src/main.rs:86`).
+
+## FLOW-03.12 The pod archive inside a format 3 backup
+
+```mermaid
+flowchart TB
+    S["staging directory, then the sealed store,<br/>the sealed configuration and the keystore export<br/>crates/stratum-controller/src/backup.rs:400"]
+    PD{"node has a pod data directory?<br/>crates/stratum-controller/src/backup.rs:450"}
+    W["walk the pod data directory in name order,<br/>never following links<br/>crates/stratum-controller/src/podarchive.rs:268"]
+    T{"entry is a directory<br/>or a regular file?<br/>crates/stratum-controller/src/podarchive.rs:296"}
+    BAD["backup fails, nothing published<br/>crates/stratum-controller/src/podarchive.rs:318"]
+    CNT{"more than 1,000,000 entries?<br/>crates/stratum-controller/src/podarchive.rs:326"}
+    ENC["tar, zstd, age to the configured recipients,<br/>file name pods.tar.zst.age<br/>crates/stratum-controller/src/podarchive.rs:181"]
+    FACTS["entry and byte counts of what was written<br/>crates/stratum-controller/src/podarchive.rs:64"]
+    HASH["hash and size the data files,<br/>pod archive last<br/>crates/stratum-controller/src/backup.rs:468"]
+    MAN["manifest format 3, pod_archive present<br/>exactly when the archive is, signed through the signer<br/>crates/stratum-controller/src/backup.rs:479<br/>crates/stratum-controller/src/backup.rs:485"]
+    CLI["client reads formats 1, 2 and 3; in 3 the<br/>pod_archive member decides the file list<br/>crates/stratum-node-cli/src/session.rs:757"]
+    RST["restore takes version 3 with or without pod facts,<br/>and the listing must agree with them<br/>crates/stratum-controller/src/restore.rs:562"]
+    S --> PD
+    PD -- "no" --> HASH
+    PD -- "yes" --> W --> T
+    T -- "no" --> BAD
+    T -- "yes" --> CNT
+    CNT -- "yes" --> BAD
+    CNT -- "no" --> ENC --> FACTS --> HASH --> MAN
+    MAN --> CLI
+    MAN --> RST
+```
+
+**What it shows.** Every new backup, with pods or without, is format 3; a node with pods adds the pod archive as the last file and the `pod_archive` member to the manifest (`crates/stratum-controller/src/backup.rs:461`, `crates/stratum-controller/src/backup.rs:485`). Since the format no longer says whether pods are present, the member does: the client and restore both list the pod archive exactly when the manifest carries it (`crates/stratum-node-cli/src/session.rs:787`, `crates/stratum-controller/src/restore.rs:841`). The archive itself is unchanged: a stream of tar, zstd and `age` written while the gate is drained.
+
+**Why it is this way.** A backup of memberships without their pods would restore to a node that looks whole and is not, and a plain archive of every tenant's data would contradict D08 and D14 (`docs/expectations/step-2.md:200`, `docs/design/ADR.md:14`, `docs/design/ADR.md:46`). Format 2 brought the pod archive under the signature (`docs/expectations/step-2.md:216`); format 3 came with the 3b-1 review, which encrypted the store and configuration as the contract asks (`docs/expectations/step-3b.md:474`, FLOW-02.10). Formats 1 and 2 are still read, and for them the version and the member must still agree (`crates/stratum-controller/src/restore.rs:560`, `crates/stratum-controller/src/restore.rs:561`). The manifest's field documentation now says that version 3 is what the crate writes and 1 or 2 are older backups (`crates/stratum-controller/src/backup.rs:135`).
+
+**Invariant:** backup never writes an archive that restore would refuse for size: more than 1,000,000 entries fails the backup instead (`crates/stratum-controller/src/podarchive.rs:328`, `crates/stratum-controller/src/podarchive.rs:45`).
+
+**Invariant:** a file that shrinks while it is archived cannot yield a malformed entry: the reader is bound to the size read when the file was opened and fails if the file ends sooner (`crates/stratum-controller/src/podarchive.rs:309`, `crates/stratum-controller/src/podarchive.rs:354`).
+
+**Invariant:** a format 3 listing cannot be read as an older one or mixed with one: the sealed and plain store and configuration names refuse each other, and the listing's format must be the manifest's (`crates/stratum-controller/src/restore.rs:445`, `crates/stratum-controller/src/restore.rs:832`).
+
+**Debt:** a symbolic link, socket or FIFO anywhere in the pod data directory makes every backup fail (`crates/stratum-controller/src/podarchive.rs:318`); the failure is deliberate so every backup can be restored (`crates/stratum-controller/src/podarchive.rs:7`), and nothing in the node removes such an entry that arrives by some other route.

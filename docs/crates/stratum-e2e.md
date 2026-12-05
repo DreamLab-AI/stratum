@@ -33,7 +33,7 @@ From the repository root:
 STRATUM_TEST_POD_SERVER=<path to solid-pod-rs-server> cargo test -p stratum-e2e --no-fail-fast
 ```
 
-The `launcher` scenario reads process details from `/proc`, so the suite assumes Linux. No scenario starts a container. The one that checks the deployment reads `deploy/compose.yml` as text and asserts its networks, mounts, ports and profiles; the images, the isolation Docker gives and the offline one-off services are not run here.
+The `launcher` scenario reads process details from `/proc`, so the suite assumes Linux. No scenario starts a container. The one that checks the deployment parses `deploy/compose.yml` with a YAML parser (the dev-dependency `yaml-rust2`, pinned and declared in this crate's own manifest) and reads `deploy/Dockerfile` for the volumes each image declares; the images, the isolation Docker gives and the offline one-off services are not run here.
 
 ## What it covers
 
@@ -62,18 +62,19 @@ Step 3a (one scenario per end-to-end check in the contract):
 | `removal` | An archive holding exactly what the tenant wrote, removal needing an archive or a recorded waiver, purge deleting one pod and a purged key being admitted again |
 | `quota` | A pod over its limit refusing writes with 507 until cleared, while reads continue |
 
-Step 3b-1 (all in `step3b1`):
+Step 3b-1 (in `step3b1`, except E3b.33 in `compose`):
 
 | Scenario | Area |
 |---|---|
 | E3b.3 | `stratum-signer keymove` moving a version 1 keystore into the keys directory, a second run changing nothing, and `stratumd` refusing to start while a legacy key file or temporary secret remains in the state directory |
 | E3b.4 and E3b.30 | Backup, restore and `verify-restore` with two application keys, restored keys installed disabled, and a search for the node key's and application keys' secret bytes in every service log, offline output and audit record |
-| E3b.8a and E3b.9 | A direct-signing application client through the gate's proxy listener to the real pod server: container grants honoured, a read-only grant refused for writes, outside-grant and ACL and cross-pod requests refused, and each listener confined to its own role |
-| E3b.11a | The gate's signed-pod rate limits, scaled down, against a pod server whose replay cache is made small: a control run shows the cache exhausted without limits, and the limited run shows no 401 and some 429 |
-| E3b.33 | The compose file read as text: `proxy-gate` internal, the signer and the offline one-offs with no network and no ports, the one-offs behind profiles, only the signer mounting `keys` among the always-on services, only the node (read-only) and the signer mounting `signer-admin`, the gate with three networks and one loopback port |
+| E3b.8a | A direct-signing application client through the gate's proxy listener to the real pod server: container grants honoured, a read-only grant refused for writes, outside-grant and ACL and cross-pod requests refused, and each listener confined to its own role |
+| E3b.9 | A Step 3a gate as built, from the Step 3a commit, refusing an application key that is not a member and still serving members. The test takes the gate's source from this repository's history with `git archive` and builds it with `cargo build --locked` in cargo's temporary directory, or uses a prebuilt one named by `STRATUM_TEST_STEP3A_GATE`; a checkout without history fails this test with a message saying why |
+| E3b.11a | The gate's signed-pod rate limits against a pod server whose replay cache is made small: a control phase shows the cache exhausted without limits, and the limited phase shows no 401 and some 429. Two tests: `e3b_11a_rate_limits_hold_under_short_scaled_load` runs in the default suite with two 15 s phases, and `e3b_11a_rate_limits_hold_for_the_specified_200_s` is ignored by default and runs the contract's two 200 s phases with `--ignored` |
+| E3b.33 | Now its own module, `compose`, as `e3b_33_compose_networks_mounts_and_identity_match_contract`: the compose file parsed and every service's mounts, networks, image, user and hardening compared with an exact table, `proxy-gate` internal, the signer and the offline one-offs with no network and no ports, only the signer mounting `keys` among the always-on services, the gate's proxy listener bound through its `proxy-gate` alias, the `restore` service passing both identity files, and the volumes each image declares. Further `e3b_33_check_*` tests apply one change each to the real file and require the check to refuse it |
 | E3b.35a | Stopping the real signer degrading `/readyz` while the gate keeps serving members |
 
-Shared helpers live under `tests/e2e/support/`: locating the binaries (`binaries.rs`), starting and stopping a whole node including the signer (`stack.rs`), a small HTTP client (`http.rs`), child-process handling (`process.rs`), a recording proxy that shows what reached the pod server (`proxy.rs`), running the controller's offline commands (`offline.rs`) and a signed upload sent in parts so a scenario can hold a body while something else lands (`upload.rs`).
+Shared helpers live under `tests/e2e/support/`: locating the binaries (`binaries.rs`), starting and stopping a whole node including the signer (`stack.rs`), a small HTTP client (`http.rs`), child-process handling (`process.rs`), a recording proxy that shows what reached the pod server (`proxy.rs`), running the controller's offline commands, restore with both identity files (`offline.rs`), building or locating the Step 3a gate for E3b.9 (`step3a_gate.rs`) and a signed upload sent in parts so a scenario can hold a body while something else lands (`upload.rs`).
 
 ## What it deliberately does not do
 

@@ -30,7 +30,7 @@ sources:
   - docs/expectations/step-3b.md
   - docs/design/ADR.md
   - docs/reviews/step-1-code-review-round-3b.md
-verified_commit: ba066696b7687bfb19ce9a2a0a9ccabc2395e6e6
+verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
 ---
 ## For developers
 
@@ -340,7 +340,7 @@ flowchart TB
 
 **Invariant:** a field added after Step 1 changes every node's public hash on upgrade, because the hash covers effective values with defaults filled in (`crates/stratum-node-config/src/document.rs:130`, `docs/expectations/step-3a.md:137`).
 
-**Open:** the contract left `storage.state_dir` to be dropped or checked against the running directory at start (`docs/expectations/step-1.md:117`); at this revision it is neither: the field is validated and kept, and the controller starts from its own `--state-dir` option (`crates/stratum-node-config/src/config.rs:131`, `crates/stratum-controller/src/server.rs:649`).
+**Open:** the contract left `storage.state_dir` to be dropped or checked against the running directory at start (`docs/expectations/step-1.md:117`); at this revision it is neither: the field is validated and kept, and the controller starts from its own `--state-dir` option (`crates/stratum-node-config/src/config.rs:131`, `crates/stratum-controller/src/server.rs:723`).
 
 **Open:** `federation.egress_enabled` is validated, carries the class `live`, and is read by no binary (`crates/stratum-node-config/src/schema.rs:503`, `crates/stratum-node-config/src/config.rs:156`). Should an apply that changes it report a class that promises an effect?
 

@@ -18,9 +18,13 @@ It speaks to two upstreams. Pod requests go over plain HTTP to the pod server's 
 
 | Command | Flags | What it does |
 |---|---|---|
-| `stratum-gate` | `--upstream <host:port>` (required); `--run-dir <dir>` (required); `--listen <addr>` (default port 7461 on the host's loopback address); `--proxy-listen <addr>` (optional second listener for application keys); `--bind-private-network`; `--body-budget-bytes <n>` (default 512 MiB); `--proxy-body-budget-bytes <n>` (default 128 MiB, counted within the whole budget) | Binds the listener, starts the directory client and serves until Ctrl-C or SIGTERM. Requests already accepted run to completion, so an upstream write in flight is not abandoned. |
+| `stratum-gate` | `--upstream <host:port>` (required); `--run-dir <dir>` (required); `--listen <addr>` (default port 7461 on the host's loopback address); `--proxy-listen <addr or host:port>` (optional second listener for application keys); `--bind-private-network`; `--body-budget-bytes <n>` (default 512 MiB); `--proxy-body-budget-bytes <n>` (default and ceiling 128 MiB, counted within the whole budget; a higher figure refuses the start) | Binds the listener, starts the directory client and serves until Ctrl-C or SIGTERM. Requests already accepted run to completion, so an upstream write in flight is not abandoned. |
 
 `--listen` and `--proxy-listen` must be loopback addresses unless `--bind-private-network` is given. That flag exists for containers, where a published port reaches the container's own interface; it states that the network namespace is private and the port is published on the host's loopback address only. It relaxes nothing else: `Host` must still be the canonical authority. `--run-dir` holds the controller's `gate.sock` and `tenant.sock`.
+
+`--proxy-listen` takes `IP:PORT`, `[IPv6]:PORT` or `HOST:PORT`. A host name is resolved once at start and every address it resolves to is bound, all sharing the listener's one connection limit and body budget; a name that resolves to nothing stops the gate. Each address is held to the loopback rule above. The Compose deployment passes a network alias that exists on `proxy-gate` alone, so the listener is bound only on the gate's `proxy-gate` address.
+
+The library adds `ProxyListen` (with `ProxyListenParseError`), `GateOptions::with_proxy_listen_at` and `GateHandle::proxy_addrs`; `StartError` gains `ProxyLimit` and `ProxyUnresolved`. `with_proxy_listen` and `proxy_addr` keep their signatures.
 
 The request log, one JSON line per request, goes to standard output. Operational messages go to standard error. Exit status is 0 on a clean stop, 1 when the gate refuses to start or fails, and 2 for a usage error.
 
@@ -41,14 +45,14 @@ A request is read under a strict HTTP/1.1 grammar and refused with 400 if it bre
 10. By a clock read immediately before it, the event is reserved in the replay cache: refused if dated before the gate's start during its first 60 seconds, if it has left the 60-second signing window while its body arrived, or if it was used before (401), and 503 if the cache is full.
 11. The request is built from the parsed parts, with a fixed list of headers, and sent once. No answer is 502; too slow is 504.
 
-Admission routes are served on the member listener only. They pass the grammar, `Host` and `Origin`, a refusal of any application key (403 `app_forbidden`), the per-minute limit on `redeem` (429), a 64 KiB body bound, and then go to the controller's tenant socket. Every other path is 404.
+Admission routes are served on the member listener only. They pass the grammar, `Host` and `Origin`, a refusal of any application key (403 `app_forbidden`), the per-minute limit on `redeem` (429), a 64 KiB body bound, and then go to the controller's tenant socket. The tenant route paths of Step 3b, `/api/v1/catalogue`, `/api/v1/installations`, `/api/v1/installations/<id>` and `/api/v1/installations/<id>/<action>`, matched exactly with no query, are recognised but never forwarded in 3b-1: on the proxy listener, or from a claimed author that is a listed application key, they are 403 `app_forbidden`; anyone else gets 404. Their log lines carry the route class `tenant`. Every other path is 404.
 
 ## Invariants it holds
 
 - No signature is verified for a key that is not in the member directory.
 - A suspended member reaches no pod, and nobody reaches a suspended member's pod, once the gate holds the revision that suspends them; a body that was arriving when the suspension landed is refused after it arrives.
 - An application key is admitted only on the proxy listener, only on its owner's pod and never on an ACL; a member key is never admitted there. A key listed both as member and as application key is refused in both roles.
-- The proxy listener holds at most 16 connections and 128 MiB of bodies, counted within the global 256 connections and 512 MiB.
+- The proxy listener holds at most 16 connections and 128 MiB of bodies, counted within the global 256 connections and 512 MiB. A setting above either is refused at start with `StartError::ProxyLimit`, never silently capped; lower figures work. When a host name resolves to several addresses, they share the one limit, and a listener takes its permits only after it has accepted a connection, so an idle address reserves nothing.
 - Signed pod requests pass token buckets: 10 a second, burst 20, per key; 20 a second, burst 20, for all application keys together; 40 a second, burst 40, for the node. A request refused 429 reserves no replay entry and is not forwarded. The limits are constants, not configuration.
 - The unsigned profile read carries no `Authorization`, no body and no conditional field upstream, and a caller cannot tell a private card from a missing one.
 - A request is built from what the gate parsed. Only `Authorization`, `Content-Type`, `Content-Length`, `Accept`, `If-Match`, `If-None-Match` and `Range` reach the pod server; `Set-Cookie`, every `Access-Control-` field and every hop-by-hop field are removed from the answer.
@@ -80,5 +84,5 @@ Admission routes are served on the member listener only. They pass the grammar, 
 - The admission body read has a stall bound but no whole-body deadline, and the admission rate limit is a fixed window, so up to twice the limit can pass across a window boundary.
 - Rate tokens are taken before the replay reservation and the send, so a request then refused at the reservation, or ending in 502 or 504, has spent its tokens.
 - A requester in a state the gate does not know is 403 `forbidden` before the body but 403 `suspended` when the same state is met after it.
-- The deployment binds the proxy listener on every interface of the gate container, so it is reachable on the gate's other internal networks as well as `proxy-gate`.
+- Binding the proxy listener to the `proxy-gate` address alone rests on the Compose network alias; the gate binds whatever the name resolves to and does not itself check which network an address belongs to.
 - The replay cache and the body budget are in memory. After a restart the replay cache is empty, and the first 60 seconds are covered by refusing events dated before the start.

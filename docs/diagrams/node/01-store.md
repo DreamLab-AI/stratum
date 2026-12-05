@@ -27,7 +27,7 @@ sources:
   - docs/expectations/step-3b.md
   - docs/evidence/step-3/review-fixes-store.md
   - docs/design/ADR.md
-verified_commit: ba066696b7687bfb19ce9a2a0a9ccabc2395e6e6
+verified_commit: aff3114e7b9cd57c5ef65e09e52107091bf26d60
 ---
 ## For developers
 
@@ -117,7 +117,7 @@ sequenceDiagram
 
 **Invariant:** a repeat of a committed claim executes nothing and returns the stored bytes, because the replay check precedes every other check in the same transaction (`crates/stratum-store/src/store.rs:654`).
 
-**Tension (contract vs store API):** the contract at `d93cefc` said the claim activates revision 1 at once (its activation rule in `docs/expectations/step-1.md` at that revision), but activation is not part of the claim transaction: the controller calls `set_active_revision` afterwards (`crates/stratum-controller/src/api/bootstrap.rs:169`), so a crash between the two leaves a bound node with no active revision until the next boot activates the head (`crates/stratum-controller/src/boot.rs:189`).
+**Tension (contract vs store API):** the contract at `d93cefc` said the claim activates revision 1 at once (its activation rule in `docs/expectations/step-1.md` at that revision), but activation is not part of the claim transaction: the controller calls `set_active_revision` afterwards (`crates/stratum-controller/src/api/bootstrap.rs:169`), so a crash between the two leaves a bound node with no active revision until the next boot activates the head (`crates/stratum-controller/src/boot.rs:223`).
 
 ## NODE-01.3 Retry or conflict: the replay decision
 
@@ -293,7 +293,7 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     autonumber
-    participant AH as record_backup<br/>crates/stratum-controller/src/api/admin.rs:364
+    participant AH as record_backup<br/>crates/stratum-controller/src/api/admin.rs:383
     participant ST as Store record_operation<br/>crates/stratum-store/src/store.rs:956
     participant AU as audit append<br/>crates/stratum-store/src/audit.rs:513
     Note over AH: the external effect is done first,<br/>synced and published
@@ -313,7 +313,7 @@ sequenceDiagram
 
 **Debt:** the crash window between an external effect and its record is accepted by design: effect first means a retry repeats the effect, record first means a retry replays a success that never happened (`crates/stratum-store/src/store.rs:935`, `crates/stratum-store/src/store.rs:938`); artefacts left between the two must be reconciled at restart (`crates/stratum-store/src/store.rs:948`).
 
-**Debt:** restore expires challenges, marks every application key restored and appends its own `node.restored` record in three separate store transactions, all as `operator` (`crates/stratum-controller/src/restore.rs:933`, `crates/stratum-controller/src/restore.rs:936`, `crates/stratum-controller/src/restore.rs:945`).
+**Debt:** restore expires challenges, marks every application key restored and appends its own `node.restored` record in three separate store transactions, all as `operator` (`crates/stratum-controller/src/restore.rs:1096`, `crates/stratum-controller/src/restore.rs:1102`, `crates/stratum-controller/src/restore.rs:1111`). Since the 3b-1 review the key records carry the restore's own identifier, the manifest event ID that `node.restored` also names, as their operation (`crates/stratum-controller/src/restore.rs:1100`).
 
 ## NODE-01.9 What the file holds
 
@@ -382,7 +382,7 @@ sequenceDiagram
     CT->>ST: set_active_revision in a second transaction (crates/stratum-controller/src/api/bootstrap.rs:169)
 ```
 
-**What it shows.** Every request-driven write runs the same three phases inside one immediate transaction: replay check, its own checks, then its writes plus the audit record plus the stored response. A failure anywhere rolls back all of it, including a failed audit or response insert. Activation of the first revision is a separate call made after the commit; the next start activates the head if that call never happened (`crates/stratum-controller/src/boot.rs:189`, `crates/stratum-controller/src/boot.rs:191`).
+**What it shows.** Every request-driven write runs the same three phases inside one immediate transaction: replay check, its own checks, then its writes plus the audit record plus the stored response. A failure anywhere rolls back all of it, including a failed audit or response insert. Activation of the first revision is a separate call made after the commit; the next start activates the head if that call never happened (`crates/stratum-controller/src/boot.rs:223`, `crates/stratum-controller/src/boot.rs:225`).
 
 **Why it is this way.** E1.8 requires the claim, the first revision, token consumption and the audit record to commit together, and states that activating revision 1 is a separate step straight after the commit, repaired by the next start if it fails (`docs/expectations/step-1.md:50`). The wire rules require a resend to be matched by event ID before any token, freshness or already-bound check (`docs/expectations/step-1.md:153`). Nothing committed comes from an unsigned parameter: the administrator and the config text are read back from the stored challenge (`crates/stratum-store/src/store.rs:695`, `crates/stratum-store/src/store.rs:701`).
 
@@ -534,7 +534,7 @@ flowchart TB
 
 **Debt:** the crate documentation names schema 3 as current and its table list stops at the member table, while the schema constant is 4; the handle's version documentation likewise says a read-only handle may report 1 or 2 (`crates/stratum-store/src/lib.rs:29`, `crates/stratum-store/src/lib.rs:24`, `crates/stratum-store/src/schema.rs:38`, `crates/stratum-store/src/store.rs:73`, `crates/stratum-store/src/store.rs:74`).
 
-**Open:** nothing in the store writes or reads `application`, `installation`, `grant_record`, `job`, `lease` or `workspace_slot`, apart from the two joins that list application keys, so their constraints are exercised by no operation; their operations belong to 3b-2 and 3b-3 (`crates/stratum-store/src/app_key.rs:899`, `crates/stratum-store/src/app_key.rs:900`, `docs/expectations/step-3b.md:777`). `app_key.installation_id` carries no foreign key to `installation`, which lets the 3b-1 test fixture write keys without the installation flow (`crates/stratum-store/src/schema.rs:314`, `docs/expectations/step-3b.md:777`); whether 3b-2 adds the reference is not stated.
+**Open:** nothing in the store writes or reads `application`, `installation`, `grant_record`, `job`, `lease` or `workspace_slot`, apart from the two joins that list application keys, so their constraints are exercised by no operation; their operations belong to 3b-2 and 3b-3 (`crates/stratum-store/src/app_key.rs:945`, `crates/stratum-store/src/app_key.rs:946`, `docs/expectations/step-3b.md:778`). `app_key.installation_id` carries no foreign key to `installation`, which lets the 3b-1 test fixture write keys without the installation flow (`crates/stratum-store/src/schema.rs:314`, `docs/expectations/step-3b.md:778`); whether 3b-2 adds the reference is not stated.
 
 ## NODE-01.14 The member states and their transitions
 
@@ -729,7 +729,7 @@ flowchart TB
 
 **Invariant:** the chain cannot skip or repeat a step: each step moves `schema_version` from its own literal source to its own literal target, and the update must change exactly one row (`crates/stratum-store/src/schema.rs:716`, `crates/stratum-store/src/schema.rs:734`, `crates/stratum-store/src/schema.rs:744`, `crates/stratum-store/src/schema.rs:703`).
 
-**Drift (contract vs code):** the contract gives a row already `cancelled` the grace configured at migration (`docs/expectations/step-3a.md:139`); the controller opens the store with `Store::open`, which uses the 30-day default and not `membership.removal_grace_days`, and `open_with_grace` has no caller there (`crates/stratum-store/src/store.rs:276`, `crates/stratum-store/src/store.rs:277`, `crates/stratum-store/src/lifecycle.rs:50`, `crates/stratum-controller/src/boot.rs:170`, `crates/stratum-controller/src/restore.rs:930`).
+**Drift (contract vs code):** the contract gives a row already `cancelled` the grace configured at migration (`docs/expectations/step-3a.md:139`); the controller opens the store with `Store::open`, which uses the 30-day default and not `membership.removal_grace_days`, and `open_with_grace` has no caller there (`crates/stratum-store/src/store.rs:276`, `crates/stratum-store/src/store.rs:277`, `crates/stratum-store/src/lifecycle.rs:50`, `crates/stratum-controller/src/boot.rs:186`, `crates/stratum-controller/src/restore.rs:1093`).
 
 ## NODE-01.19 An application key record and its transitions
 
@@ -759,7 +759,7 @@ stateDiagram-v2
         reason set drawn from suspension, application,
         withdrawal and restore, each change raises the revision
         crates/stratum-store/src/app_key.rs:618
-        crates/stratum-store/src/app_key.rs:677
+        crates/stratum-store/src/app_key.rs:692
     end note
     note right of PendingDestroy
         disabled and never re-enabled
@@ -768,37 +768,37 @@ stateDiagram-v2
     end note
     note right of Destroyed
         enabled cleared, revision raised, key.destroyed
-        crates/stratum-store/src/app_key.rs:729
         crates/stratum-store/src/app_key.rs:744
+        crates/stratum-store/src/app_key.rs:759
     end note
 ```
 
-**What it shows.** The store keeps the desired state of each application key and the signer's last confirmation of it; the signer itself knows only enabled or disabled at a revision (`crates/stratum-store/src/app_key.rs:1`). Every transition is one conditional update guarded by the key's state and generation, followed by its audit record in the same transaction; a failed guard returns an error before any write and appends nothing (`crates/stratum-store/src/app_key.rs:553`, `crates/stratum-store/src/app_key.rs:575`, `crates/stratum-store/src/app_key.rs:580`). Adding a reason disables the key and raises the key revision; clearing the last reason, with no destruction pending, enables it at the next revision and writes `key.enabled` (`crates/stratum-store/src/app_key.rs:612`, `crates/stratum-store/src/app_key.rs:665`, `crates/stratum-store/src/app_key.rs:693`). Suspension and resume reach the same columns from inside the member transaction (`crates/stratum-store/src/app_key.rs:354`, `crates/stratum-store/src/app_key.rs:407`, NODE-01.15). A restore marks every undestroyed key with the reason `restore`, clears the cached confirmations and audits each as `operator` (`crates/stratum-store/src/app_key.rs:795`, `crates/stratum-store/src/app_key.rs:816`, `crates/stratum-store/src/app_key.rs:827`). A confirmation is not overwritten by a lower revision from the same signer boot (`crates/stratum-store/src/app_key.rs:763`). The remote half, where the signer holds the key, is FLOW-05.
+**What it shows.** The store keeps the desired state of each application key and the signer's last confirmation of it; the signer itself knows only enabled or disabled at a revision (`crates/stratum-store/src/app_key.rs:1`). Every transition is one conditional update guarded by the key's state and generation, followed by its audit record in the same transaction; a failed guard returns an error before any write and appends nothing (`crates/stratum-store/src/app_key.rs:553`, `crates/stratum-store/src/app_key.rs:575`, `crates/stratum-store/src/app_key.rs:580`). Adding a reason disables the key and raises the key revision; clearing the last reason, with no destruction pending, enables it at the next revision and writes `key.enabled` (`crates/stratum-store/src/app_key.rs:612`, `crates/stratum-store/src/app_key.rs:680`, `crates/stratum-store/src/app_key.rs:708`). Only `suspension` and `restore` can be cleared: `withdrawal` ends in destruction and `application` is never lifted, so clearing either is `InvalidTransition` and writes nothing (`crates/stratum-store/src/app_key.rs:673`, `crates/stratum-store/src/app_key.rs:677`). Suspension and resume reach the same columns from inside the member transaction (`crates/stratum-store/src/app_key.rs:354`, `crates/stratum-store/src/app_key.rs:407`, NODE-01.15). A restore marks every undestroyed key with the reason `restore`, clears the cached confirmations and audits each as `operator`, naming the operation the caller passes; `mark_all_app_keys_restored_with_operation` is the only form, the one without an operation having been removed (`crates/stratum-store/src/app_key.rs:832`, `crates/stratum-store/src/app_key.rs:862`, `crates/stratum-store/src/app_key.rs:873`). A confirmation is not overwritten by a lower revision from the same signer boot (`crates/stratum-store/src/app_key.rs:778`). The remote half, where the signer holds the key, is FLOW-05.
 
 **Why it is this way.** The contract lists the key's stored fields and its four transitions, orders every change by revision and requires every transition to be audited and conditional (`docs/expectations/step-3b.md:168`, `docs/expectations/step-3b.md:174`, `docs/expectations/step-3b.md:617`). E3b.4 requires keys restored disabled with the reason `restore` (`docs/expectations/step-3b.md:586`).
 
-**Invariant:** a transition whose guard fails changes nothing and writes no audit record: `enable_app_key`, `disable_app_key`, `clear_app_key_disable_reason` and `mark_app_key_destroyed` return `InvalidTransition` before the audit append, and each update repeats the guard in its `WHERE` clause (`crates/stratum-store/src/app_key.rs:558`, `crates/stratum-store/src/app_key.rs:566`, `crates/stratum-store/src/app_key.rs:630`, `crates/stratum-store/src/app_key.rs:690`, `crates/stratum-store/src/app_key.rs:740`).
+**Invariant:** a transition whose guard fails changes nothing and writes no audit record: `enable_app_key`, `disable_app_key`, `clear_app_key_disable_reason` and `mark_app_key_destroyed` return `InvalidTransition` before the audit append, and each update repeats the guard in its `WHERE` clause (`crates/stratum-store/src/app_key.rs:558`, `crates/stratum-store/src/app_key.rs:566`, `crates/stratum-store/src/app_key.rs:630`, `crates/stratum-store/src/app_key.rs:705`, `crates/stratum-store/src/app_key.rs:755`).
 
 **Invariant:** a key that is destroyed, or that carries any disable reason, is stored disabled, and a destroyed key is never re-enabled: the table check refuses the combination and `enable_app_key` refuses a destroyed or pending key (`crates/stratum-store/src/schema.rs:332`, `crates/stratum-store/src/schema.rs:333`, `crates/stratum-store/src/app_key.rs:553`).
 
-**Open:** `record_app_key` and `enable_app_key` check the owner's generation or the key's own state but not the owner's member state, so a key created for a suspended owner has no `suspension` reason and could be enabled; only the directory's join on the owner being `active` keeps it from being listed (`crates/stratum-store/src/app_key.rs:495`, `crates/stratum-store/src/app_key.rs:553`, `crates/stratum-store/src/app_key.rs:910`).
+**Open:** `record_app_key` and `enable_app_key` check the owner's generation or the key's own state but not the owner's member state, so a key created for a suspended owner has no `suspension` reason and could be enabled; only the directory's join on the owner being `active` keeps it from being listed (`crates/stratum-store/src/app_key.rs:495`, `crates/stratum-store/src/app_key.rs:553`, `crates/stratum-store/src/app_key.rs:956`).
 
 ## NODE-01.20 Which application keys the directory lists
 
 ```mermaid
 flowchart TB
-    G0["handle holds schema 4, else no keys<br/>crates/stratum-store/src/app_key.rs:892"]
-    K1["undestroyed, not pending destruction, enabled<br/>crates/stratum-store/src/app_key.rs:901"]
-    K2["no disable reason of any of the four kinds<br/>crates/stratum-store/src/app_key.rs:904"]
-    K3["signer confirmed enabled at exactly the current key revision<br/>crates/stratum-store/src/app_key.rs:908"]
-    K4["owner is active, in the key's generation<br/>crates/stratum-store/src/app_key.rs:910"]
-    K5["its application, if a row exists, is not disabled<br/>crates/stratum-store/src/app_key.rs:912"]
-    LI["listed with its owner, ordered by public key<br/>crates/stratum-store/src/app_key.rs:913"]
+    G0["handle holds schema 4, else no keys<br/>crates/stratum-store/src/app_key.rs:938"]
+    K1["undestroyed, not pending destruction, enabled<br/>crates/stratum-store/src/app_key.rs:947"]
+    K2["no disable reason of any of the four kinds<br/>crates/stratum-store/src/app_key.rs:950"]
+    K3["signer confirmed enabled at exactly the current key revision<br/>crates/stratum-store/src/app_key.rs:954"]
+    K4["owner is active, in the key's generation<br/>crates/stratum-store/src/app_key.rs:956"]
+    K5["its application, if a row exists, is not disabled<br/>crates/stratum-store/src/app_key.rs:958"]
+    LI["listed with its owner, ordered by public key<br/>crates/stratum-store/src/app_key.rs:959"]
     G0 --> K1 --> K2 --> K3 --> K4 --> K5 --> LI
 ```
 
-**What it shows.** `directory_app_keys` is one query: a key is listed only when every step above holds, so a key the signer has not yet confirmed at the current revision is not published even though the store holds it enabled (`crates/stratum-store/src/app_key.rs:891`). The joins to `installation` and `application` are left joins, so a key whose installation row does not exist is judged on the other conditions (`crates/stratum-store/src/app_key.rs:899`, `crates/stratum-store/src/app_key.rs:900`). A read-only handle on an older file lists nothing, because the tables do not exist there (`crates/stratum-store/src/app_key.rs:892`).
+**What it shows.** `directory_app_keys` is one query: a key is listed only when every step above holds, so a key the signer has not yet confirmed at the current revision is not published even though the store holds it enabled (`crates/stratum-store/src/app_key.rs:937`). The joins to `installation` and `application` are left joins, so a key whose installation row does not exist is judged on the other conditions (`crates/stratum-store/src/app_key.rs:945`, `crates/stratum-store/src/app_key.rs:946`). A read-only handle on an older file lists nothing, because the tables do not exist there (`crates/stratum-store/src/app_key.rs:938`).
 
 **Why it is this way.** The directory carries `app_keys` for enabled keys only, and a key is listed after the signer has enabled it and the enable is confirmed, never before (`docs/expectations/step-3b.md:484`, `docs/expectations/step-3b.md:176`). The gate side of the list is NODE-04 and the custody side is FLOW-05.
 
-**Invariant:** the listing cannot include a key whose confirmation is for an older revision: the comparison is to the key's own `key_rev` in the same row (`crates/stratum-store/src/app_key.rs:909`).
+**Invariant:** the listing cannot include a key whose confirmation is for an older revision: the comparison is to the key's own `key_rev` in the same row (`crates/stratum-store/src/app_key.rs:955`).
