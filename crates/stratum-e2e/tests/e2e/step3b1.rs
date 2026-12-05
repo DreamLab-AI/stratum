@@ -622,7 +622,16 @@ fn e3b_35a_signer_stop_degrades_readyz_but_gate_keeps_serving_members() {
 
     // Restart signer -> controller recovers to ready with a new boot id.
     stack.start_signer();
-    let status_rec = stack.admin(&["--json", "status"]).ok().json();
+    // Awaited: while the key sync worker reconciles with the new signer
+    // boot, readiness answers `degraded` once more instead of waiting.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status_rec = loop {
+        let run = stack.admin(&["--json", "status"]);
+        if run.code == 0 || Instant::now() >= deadline {
+            break run.ok().json();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert_eq!(status_rec["status"], "ready");
     assert_eq!(status_rec["signer"]["reachable"], true);
     let boot2 = status_rec["signer"]["boot"]

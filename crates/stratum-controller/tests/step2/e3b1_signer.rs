@@ -75,7 +75,18 @@ fn e3b_35a_readyz_reports_signer_status_and_degrades_when_stopped() {
     assert!(dbody["signer"]["boot"].is_null());
 
     volume.start_signer();
-    let recovered = node.admin(Req::get("/readyz"));
+    // The key sync worker may hold the writer lock while it reconciles with
+    // the new signer boot; readiness then answers `degraded` once more
+    // instead of waiting for the lock, so recovery is awaited, not assumed
+    // on the first read.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let recovered = loop {
+        let answer = node.admin(Req::get("/readyz"));
+        if answer.status == 200 || std::time::Instant::now() >= deadline {
+            break answer;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     assert_eq!(recovered.status, 200, "recovered: {}", recovered.text());
     let rbody = recovered.json();
     assert_eq!(rbody["status"], "ready");
@@ -127,7 +138,16 @@ fn e3b_2_signer_restart_boot_change_reopens_live_window() {
 
     // Controller notices the new boot identifier on `/readyz` and reopens
     // every remembered live window.
-    let ready = node.admin(Req::get("/readyz"));
+    // Awaited: the key sync worker may hold the writer lock on the first
+    // read, and readiness then answers `degraded` without waiting for it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let ready = loop {
+        let answer = node.admin(Req::get("/readyz"));
+        if answer.status == 200 || std::time::Instant::now() >= deadline {
+            break answer;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     assert_eq!(ready.status, 200, "readyz reconciles after restart");
 
     let reopened = app_client.sign(&app_pk, lease, "GET", &url, None);
