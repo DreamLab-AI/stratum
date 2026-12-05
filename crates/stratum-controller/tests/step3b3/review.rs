@@ -902,13 +902,20 @@ fn a_request_addressed_to_another_node_is_refused_and_stores_nothing() {
         assert_eq!(r.status, 200, "list: {}", r.text());
         r.json()["applications"].clone()
     };
-    // The reconcile reads the runner (`Info`, `List`) on its own timer, so
-    // only the calls a request could cause are counted.
+    // The reconcile reads the runner on its own timer and the enforcement
+    // of the purge above stops the member's containers when it gets to it,
+    // so only the calls these requests could cause are counted: an
+    // approval looks the image up, a wipe wipes, a reinstate reserves.
     let asked = || {
         work.runner
             .calls()
             .iter()
-            .filter(|call| !matches!(call, RunnerCall::Info | RunnerCall::List(_)))
+            .filter(|call| {
+                matches!(
+                    call,
+                    RunnerCall::Image(_) | RunnerCall::Reserve { .. } | RunnerCall::Wipe { .. }
+                )
+            })
             .count()
     };
     let before = (node.audit_len(), applications(node), asked());
