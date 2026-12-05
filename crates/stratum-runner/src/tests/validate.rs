@@ -5,11 +5,12 @@ use stratum_work_wire::runner::WorkspaceMount;
 
 use super::{did, lease, request, request_json, CANARY};
 use crate::refusal::Refusal;
+use crate::slots::SlotsConfig;
 use crate::validate::{parse_create, validate, Ceilings};
 
 fn parse(value: &serde_json::Value) -> Result<(), Refusal> {
     let request = parse_create(&serde_json::to_vec(value).expect("serialises"))?;
-    validate(&request, &Ceilings::DEFAULT)
+    validate(&request, &Ceilings::DEFAULT, &SlotsConfig::none())
 }
 
 fn field_of(value: &serde_json::Value) -> Option<&'static str> {
@@ -108,17 +109,62 @@ fn e3b_14_a_malformed_lease_id_is_refused() {
 
 #[test]
 fn e3b_14_a_slot_not_in_the_list_is_refused() {
-    let mut request = request(did(2), lease(1));
-    request.workspace = Some(WorkspaceMount {
-        slot: "slot-1".to_owned(),
-        mode: stratum_node_core::WorkspaceMode::Write,
-    });
-    let refusal = validate(&request, &Ceilings::DEFAULT).expect_err("refused");
+    let workspace = |slot: &str, mode| {
+        let mut request = request(did(2), lease(1));
+        request.workspace = Some(WorkspaceMount {
+            slot: slot.to_owned(),
+            mode,
+        });
+        request
+    };
+    let write = stratum_node_core::WorkspaceMode::Write;
+    let refused = |request, slots: &SlotsConfig| {
+        let refusal = validate(&request, &Ceilings::DEFAULT, slots).expect_err("refused");
+        assert_eq!(refusal.status, 400, "{refusal:?}");
+        assert_eq!(refusal.code, "bad_request", "{refusal:?}");
+        refusal.field
+    };
+
+    // A runner without slots refuses every workspace, as in Step 3b-2.
+    for slot in ["slot0", "slot-1", "markers", ""] {
+        assert_eq!(
+            refused(workspace(slot, write), &SlotsConfig::none()),
+            Some("workspace"),
+            "{slot:?} on a runner without slots"
+        );
+    }
+
+    let slots = SlotsConfig::from_flags(
+        "slot0,slot2",
+        std::path::Path::new("/run/workspaces"),
+        Some("/srv/stratum/workspaces"),
+        None,
+    )
+    .expect("valid flags");
+    for slot in [
+        "slot1", "slot00", "markers", "reports", "../slot0", "slot0/", "",
+    ] {
+        assert_eq!(
+            refused(workspace(slot, write), &slots),
+            Some("workspace"),
+            "{slot:?} is not one of the runner's slots"
+        );
+    }
     assert_eq!(
-        refusal.field,
+        refused(
+            workspace("slot0", stratum_node_core::WorkspaceMode::None),
+            &slots
+        ),
         Some("workspace"),
-        "no slot is in the list in 3b-2"
+        "a workspace with no mode mounts nothing"
     );
+    for mode in [stratum_node_core::WorkspaceMode::Read, write] {
+        assert_eq!(
+            validate(&workspace("slot2", mode), &Ceilings::DEFAULT, &slots),
+            Ok(()),
+            "a configured slot, {mode:?}: well-formed (the marker is checked at the create)"
+        );
+    }
 }
 
 #[test]

@@ -1,0 +1,74 @@
+# Stratum, Step 3b-3: the workspace override for the tenant project. Use it
+# only on a node whose host has workspace slots (deploy/host/README.md, item
+# 7, `add-slots`), always after the base file:
+#
+#   docker compose -f deploy/tenant-compose.yml \
+#     -f deploy/tenant-compose.workspace.yml --env-file <env file> up -d
+#
+# It gives the runner one more mount, the workspace root, and tells it which
+# slots exist. Nothing else mounts the workspace root: no service of the
+# node project does, and a job container gets one slot, never the root.
+#
+# Two more variables, beside the base file's; Compose refuses to start while
+# either is unset:
+#   STRATUM_WORKSPACE_ROOT  the workspace root as the tenant daemon resolves
+#                           it: the --workspace-root given to the host script
+#   STRATUM_SLOTS           the slot names, comma-separated, such as
+#                           slot0,slot1,slot2 (`add-slots` prints the value).
+#                           Not the host script's STRATUM_SLOTS, which is a
+#                           count and lives in the host env file
+#
+# The node's limits.workspace_bytes_per_tenant must equal the --usable-size
+# the slots were made with: a slot that shows less is never reserved.
+#
+# Compose replaces `command` and merges `volumes` and `labels`, so the
+# command below is the base file's, word for word, and then the three
+# workspace flags. A test keeps the two in step.
+#
+# --workspace-root is the path inside this container; --workspace-source is
+# the same directory as the tenant daemon sees it, which the runner never
+# opens: it only names it as the source of a slot's bind into a job.
+
+services:
+  runner:
+    labels:
+      org.stratum.runner: ${STRATUM_NODE_DID:?set STRATUM_NODE_DID to the node's did:nostr}
+    command:
+      - serve
+      - --socket
+      - /run/runner/runner.sock
+      - --docker-socket
+      - /var/run/docker.sock
+      - --node
+      - ${STRATUM_NODE_DID:?set STRATUM_NODE_DID to the node's did:nostr}
+      - --lease-bridge
+      - ${STRATUM_LEASE_BRIDGE:?set STRATUM_LEASE_BRIDGE to <bridge-parent>/<project>/lease}
+      - --cgroup-root
+      - /run/cgroup-tenant
+      - --max-cpus
+      - ${STRATUM_RUNNER_MAX_CPUS:-4}
+      - --max-memory-bytes
+      - ${STRATUM_RUNNER_MAX_MEMORY_BYTES:-4294967296}
+      - --max-pids
+      - ${STRATUM_RUNNER_MAX_PIDS:-512}
+      - --max-tmp-bytes
+      - ${STRATUM_RUNNER_MAX_TMP_BYTES:-1073741824}
+      - --workspace-root
+      - /run/workspaces
+      - --workspace-source
+      - ${STRATUM_WORKSPACE_ROOT:?set STRATUM_WORKSPACE_ROOT to the host script's --workspace-root}
+      - --slots=${STRATUM_SLOTS:?set STRATUM_SLOTS to the slot names, such as slot0,slot1}
+    volumes:
+      # Read-write: the runner writes each slot's marker beside it, in
+      # markers/, and stats each slot. It cannot read inside a slot (its
+      # root is owned by tenant-mapped 65532, mode 0700).
+      # create_host_path: false, as every bind: a missing workspace root
+      # stops the runner. propagation: rslave, so a slot mounted or
+      # remounted on the host after the runner started is seen here; without
+      # it the runner would go on seeing the empty directory beneath.
+      - type: bind
+        source: ${STRATUM_WORKSPACE_ROOT:?set STRATUM_WORKSPACE_ROOT to the host script's --workspace-root}
+        target: /run/workspaces
+        bind:
+          create_host_path: false
+          propagation: rslave

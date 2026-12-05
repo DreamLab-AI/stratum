@@ -15,17 +15,33 @@
 //! [`FsSlotProbe`] reads the real filesystem. `FakeSlotProbe` (tests and
 //! the `fake` feature) reads the facts from a file per slot, so a test can
 //! unmount or resize a slot by editing the file.
+//!
+//! [`SlotStore`] is what a serving runner holds: the configuration, the
+//! probe, the markers directory ([`marker`]), the image of one-off
+//! containers and the per-slot busy flag. The behaviour behind the two
+//! slot routes, `/v1/info`'s slot list and a create's workspace mount is
+//! in [`ops`].
 
+use std::collections::HashMap;
+use std::fmt;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, StatxFlags};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use stratum_node_core::ImageId;
-use stratum_work_wire::runner::{is_slot_name, SlotProblem};
+use stratum_work_wire::runner::{is_slot_name, SlotProblem, WIPE_TIMEOUT};
 
 use crate::wipe::CheckReport;
+
+pub mod marker;
+pub mod ops;
+
+use marker::{MarkerDir, MARKERS_DIR};
 
 /// The owner of every slot's root: the job user, tenant-mapped 65532, as
 /// the runner's user namespace shows it.
@@ -300,9 +316,28 @@ pub enum SlotProbeError {
     /// The facts could not be read as facts (a fake's file).
     #[error("the slot's facts are malformed")]
     Malformed,
-    /// The probe is not built yet (Step 3b-3 wave 1).
-    #[error("the slot probe is not built in this binary")]
-    NotBuilt,
+}
+
+/// A filesystem's identity as 16 lower-case hex digits: the form of
+/// [`SlotFacts::fsid`] and of [`CheckReport::fsid`], which must be written
+/// the same way to compare.
+///
+/// `fsid` is `f_fsid` as `rustix::fs::fstatvfs` gives it: the two words
+/// of the kernel's `f_fsid` in one number, the first word in the low
+/// half. (`fstatfs`'s own `f_fsid` cannot be read without `unsafe`;
+/// `fstatvfs`'s can.) The text is the first word, then the second, each
+/// as eight digits, which is how `check-slot` writes it.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_runner::slots::fsid_hex;
+///
+/// assert_eq!(fsid_hex(0x89ab_cdef_0123_4567), "0123456789abcdef");
+/// assert_eq!(fsid_hex(1), "0000000100000000");
+/// ```
+pub fn fsid_hex(fsid: u64) -> String {
+    format!("{:08x}{:08x}", fsid & 0xffff_ffff, fsid >> 32)
 }
 
 /// Reads a slot's filesystem facts and compares them with a check
@@ -350,15 +385,86 @@ impl FsSlotProbe {
     }
 }
 
+/// What `statx` (or `fstat`) says about one opened directory.
+struct Opened {
+    /// The mount ID, when the kernel gives one.
+    mount: Option<u64>,
+    /// The device.
+    dev: u64,
+    /// The owner.
+    uid: u32,
+}
+
+/// Reads the mount, device and owner of the directory `fd` is open on.
+fn opened(fd: impl AsFd) -> io::Result<Opened> {
+    let fd = fd.as_fd();
+    let wanted = StatxFlags::UID | StatxFlags::MNT_ID;
+    match rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, wanted) {
+        Ok(stat) => {
+            let has_mount = stat.stx_mask & StatxFlags::MNT_ID.bits() != 0;
+            Ok(Opened {
+                mount: has_mount.then_some(stat.stx_mnt_id),
+                dev: rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+                uid: stat.stx_uid,
+            })
+        }
+        // An old kernel, or a seccomp profile without `statx`: no mount ID,
+        // so only another device shows a mount.
+        Err(Errno::NOSYS | Errno::PERM) => {
+            let stat = rustix::fs::fstat(fd)?;
+            Ok(Opened {
+                mount: None,
+                dev: stat.st_dev,
+                uid: stat.st_uid,
+            })
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+impl FsSlotProbe {
+    /// Examines the directory `name` in the workspace root. Every fact is
+    /// read from one descriptor, opened with `O_PATH | O_DIRECTORY |
+    /// O_NOFOLLOW`, which needs no permission on the directory itself and
+    /// never follows a link at the name.
+    fn examine(&self, name: &str) -> io::Result<SlotFacts> {
+        let slot = rustix::fs::openat(
+            &self.root,
+            name,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let above = opened(&self.root)?;
+        let here = opened(&slot)?;
+        // Another mount ID or another device is a mount point. Without
+        // mount IDs a bind mount of the same filesystem cannot be told
+        // from a plain directory, and reads as not mounted.
+        let mount_point = match (above.mount, here.mount) {
+            (Some(root), Some(slot)) => root != slot || above.dev != here.dev,
+            _ => above.dev != here.dev,
+        };
+        // The type comes from `fstatfs`; the sizes and the identity from
+        // `fstatvfs`, which gives `f_frsize` already defaulted and
+        // `f_fsid` as one number. Both read the same descriptor.
+        let kind = rustix::fs::fstatfs(&slot)?.f_type;
+        let fs = rustix::fs::fstatvfs(&slot)?;
+        Ok(SlotFacts {
+            mount_point,
+            ext4: u64::try_from(kind).is_ok_and(|kind| kind == EXT4_MAGIC),
+            root_uid: here.uid,
+            total_bytes: fs.f_blocks.saturating_mul(fs.f_frsize),
+            avail_bytes: fs.f_bavail.saturating_mul(fs.f_frsize),
+            fsid: Some(fsid_hex(fs.f_fsid)),
+        })
+    }
+}
+
 impl SlotProbe for FsSlotProbe {
-    /// Step 3b-3 wave 1 builds the `statx` and `fstatfs` reading. Until it
-    /// lands every slot is refused [`SlotProbeError::NotBuilt`], which the
-    /// runner reports as unreadable: no slot is reserved or mounted.
     fn inspect(&self, slot: &str) -> Result<SlotFacts, SlotProbeError> {
         if !is_slot_name(slot) {
             return Err(SlotProbeError::InvalidName);
         }
-        Err(SlotProbeError::NotBuilt)
+        self.examine(slot).map_err(SlotProbeError::Io)
     }
 
     fn daemon_view_agrees(&self, facts: &SlotFacts, report: &CheckReport) -> bool {
@@ -409,17 +515,236 @@ impl SlotProbe for FakeSlotProbe {
     }
 }
 
+/// How long the runner waits for its one-off containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotTimings {
+    /// The pause between two looks at a running one-off container.
+    pub poll: Duration,
+    /// The longest wait for a check container; after it the container is
+    /// killed and the reserve fails. Well inside the controller's
+    /// [`stratum_work_wire::runner::RESERVE_TIMEOUT`].
+    pub check_wait: Duration,
+    /// The longest one wipe call waits for a wipe container; after it the
+    /// call answers `wipe_running` and the container is left running.
+    pub wipe_wait: Duration,
+}
+
+impl Default for SlotTimings {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_millis(250),
+            check_wait: Duration::from_secs(60),
+            wipe_wait: WIPE_TIMEOUT,
+        }
+    }
+}
+
+/// Why a runner configured with slots refuses to start.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SlotsStartError {
+    /// The workspace root is missing, is not a directory or is a link.
+    #[error("the workspace root is not a directory")]
+    RootNotDirectory,
+    /// `markers/` is missing, is not a directory, is a link, belongs to
+    /// another user or has a mode other than 0700.
+    #[error("markers/ in the workspace root must be a directory owned by the runner's user with mode 0700: {0}")]
+    Markers(&'static str),
+    /// A configured slot's directory is missing, is not a directory or is
+    /// a link. (A slot that is a directory and not mounted starts, and is
+    /// reported as a problem.)
+    #[error("{0} in the workspace root is not a directory")]
+    SlotNotDirectory(String),
+    /// `markers/reports/` could not be made, or stale scratch files could
+    /// not be removed.
+    #[error("the runner's files under markers/ could not be prepared: {0}")]
+    Scratch(io::ErrorKind),
+    /// The image of one-off containers is not on the tenant daemon.
+    #[error("the wipe image is not on the tenant daemon")]
+    WipeImageAbsent,
+    /// The image of one-off containers declares a volume.
+    #[error("the wipe image's configuration declares a volume")]
+    WipeImageHasVolumes,
+    /// The runner could not find its own image.
+    #[error("the runner could not find its own image: {0}")]
+    OwnImage(&'static str),
+}
+
+/// What a slot is busy with. A busy slot is never reserved, wiped or
+/// mounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activity {
+    /// A reserve is checking the slot.
+    Reserve,
+    /// A wipe has passed its checks and is deleting.
+    Wipe,
+}
+
+/// A slot's busy flag, cleared when dropped.
+#[derive(Debug)]
+pub(crate) struct Busy<'store> {
+    store: &'store SlotStore,
+    slot: String,
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.store
+            .busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.slot);
+    }
+}
+
+/// The slots of a serving runner: the configuration, the probe, the
+/// markers directory, the image of one-off containers and which slots are
+/// busy.
+pub struct SlotStore {
+    config: SlotsConfig,
+    probe: Box<dyn SlotProbe>,
+    markers: MarkerDir,
+    wipe_image: ImageId,
+    timings: SlotTimings,
+    /// The busy slots. Never held across an `.await`.
+    busy: Mutex<HashMap<String, Activity>>,
+}
+
+impl fmt::Debug for SlotStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotStore")
+            .field("config", &self.config)
+            .field("wipe_image", &self.wipe_image)
+            .field("timings", &self.timings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SlotStore {
+    /// Checks the workspace root and opens the markers directory.
+    ///
+    /// The runner refuses to start unless the workspace root is a
+    /// directory; `markers/` in it is a directory, not a link, owned by
+    /// the runner's own user with mode 0700; and every configured slot's
+    /// directory exists and is a directory, not a link. It then makes
+    /// `markers/reports/` (mode 0700) if it is missing and removes stale
+    /// marker temporaries and report files. `wipe_image` is the image of
+    /// one-off containers; [`crate::service::Runner::start_with_slots`]
+    /// checks it against the daemon.
+    ///
+    /// # Errors
+    ///
+    /// The first [`SlotsStartError`] that applies.
+    pub fn open(
+        config: SlotsConfig,
+        probe: Box<dyn SlotProbe>,
+        wipe_image: ImageId,
+    ) -> Result<Self, SlotsStartError> {
+        let root = rustix::fs::open(
+            config.workspace_root(),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| SlotsStartError::RootNotDirectory)?;
+        let stat = rustix::fs::statat(&root, MARKERS_DIR, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| SlotsStartError::Markers("it is missing"))?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            return Err(SlotsStartError::Markers("it is not a directory"));
+        }
+        if stat.st_uid != rustix::process::getuid().as_raw() {
+            return Err(SlotsStartError::Markers("it belongs to another user"));
+        }
+        if stat.st_mode & 0o7777 != 0o700 {
+            return Err(SlotsStartError::Markers("its mode is not 0700"));
+        }
+        for slot in config.slots() {
+            let is_dir = rustix::fs::statat(&root, slot.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory);
+            if !is_dir {
+                return Err(SlotsStartError::SlotNotDirectory(slot.clone()));
+            }
+        }
+        let markers = MarkerDir::open(&root).map_err(|err| SlotsStartError::Scratch(err.kind()))?;
+        markers
+            .clear_scratch()
+            .map_err(|err| SlotsStartError::Scratch(err.kind()))?;
+        Ok(Self {
+            config,
+            probe,
+            markers,
+            wipe_image,
+            timings: SlotTimings::default(),
+            busy: Mutex::default(),
+        })
+    }
+
+    /// The same store with other waits.
+    #[must_use]
+    pub fn with_timings(mut self, timings: SlotTimings) -> Self {
+        self.timings = timings;
+        self
+    }
+
+    /// The slot flags.
+    pub fn config(&self) -> &SlotsConfig {
+        &self.config
+    }
+
+    /// The markers directory.
+    pub fn markers(&self) -> &MarkerDir {
+        &self.markers
+    }
+
+    /// The image of one-off containers.
+    pub fn wipe_image(&self) -> &ImageId {
+        &self.wipe_image
+    }
+
+    /// The waits for one-off containers.
+    pub fn timings(&self) -> SlotTimings {
+        self.timings
+    }
+
+    /// The probe.
+    pub(crate) fn probe(&self) -> &dyn SlotProbe {
+        self.probe.as_ref()
+    }
+
+    /// Marks `slot` busy with `activity`, unless it is busy already.
+    pub(crate) fn begin(&self, slot: &str, activity: Activity) -> Option<Busy<'_>> {
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        if busy.contains_key(slot) {
+            return None;
+        }
+        busy.insert(slot.to_owned(), activity);
+        Some(Busy {
+            store: self,
+            slot: slot.to_owned(),
+        })
+    }
+
+    /// What `slot` is busy with, if anything.
+    pub(crate) fn activity(&self, slot: &str) -> Option<Activity> {
+        self.busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(slot)
+            .copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     use stratum_node_core::ImageId;
     use stratum_work_wire::runner::SlotProblem;
 
     use super::{
-        daemon_view_agrees, FakeSlotProbe, FsSlotProbe, RecordedFilesystem, SlotFacts, SlotProbe,
-        SlotProbeError, SlotsConfig, SlotsConfigError, DEFAULT_WORKSPACE_ROOT, EXT4_MAGIC,
-        SLOT_OWNER_UID,
+        daemon_view_agrees, fsid_hex, FakeSlotProbe, FsSlotProbe, RecordedFilesystem, SlotFacts,
+        SlotProbe, SlotProbeError, SlotsConfig, SlotsConfigError, DEFAULT_WORKSPACE_ROOT,
+        EXT4_MAGIC, SLOT_OWNER_UID,
     };
     use crate::wipe::{CheckReport, REPORT_VERSION};
 
@@ -763,13 +1088,63 @@ mod tests {
     }
 
     #[test]
-    fn e3b_28_until_the_probe_lands_the_real_probe_reports_no_slot_as_healthy() {
+    fn e3b_28_the_real_probe_reads_a_plain_directory_as_not_mounted_and_never_follows_a_link() {
         let dir = tempfile::tempdir().expect("dir");
         std::fs::create_dir(dir.path().join("slot0")).expect("slot");
         let probe = FsSlotProbe::open(dir.path()).expect("the root opens");
+        let facts = probe.inspect("slot0").expect("a directory is examined");
         assert!(
-            matches!(probe.inspect("slot0"), Err(SlotProbeError::NotBuilt)),
-            "not built: an error, never facts"
+            !facts.mount_point,
+            "a directory in the root's own filesystem is not a mount point: {facts:?}"
+        );
+        assert_eq!(
+            facts.problem(None),
+            Some(SlotProblem::NotMounted),
+            "so the slot is never reserved or mounted"
+        );
+        assert_eq!(
+            facts.root_uid,
+            rustix::process::getuid().as_raw(),
+            "the owner is read from the directory"
+        );
+        assert!(facts.total_bytes > 0, "the filesystem's size: {facts:?}");
+        assert_eq!(
+            facts.fsid.as_deref().map(str::len),
+            Some(16),
+            "the identity is 16 hex digits: {facts:?}"
+        );
+        assert_eq!(
+            probe.inspect("slot0").expect("again").fsid,
+            facts.fsid,
+            "and is the same at every read"
+        );
+
+        // The mode of the slot's root is the job user's, 0700, and the
+        // runner is another user: no permission on the directory is needed.
+        let closed = dir.path().join("slot1");
+        std::fs::create_dir(&closed).expect("slot");
+        let restore = Unlock(closed.clone());
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        assert!(
+            probe.inspect("slot1").is_ok(),
+            "a directory with no permission bits is still examined"
+        );
+        drop(restore);
+
+        assert!(
+            matches!(probe.inspect("slot2"), Err(SlotProbeError::Io(_))),
+            "a missing slot is an error, never facts"
+        );
+        std::os::unix::fs::symlink(dir.path().join("slot0"), dir.path().join("slot3"))
+            .expect("link");
+        assert!(
+            matches!(probe.inspect("slot3"), Err(SlotProbeError::Io(_))),
+            "a symbolic link at a slot's name is not followed"
+        );
+        std::fs::write(dir.path().join("slot4"), b"x").expect("file");
+        assert!(
+            matches!(probe.inspect("slot4"), Err(SlotProbeError::Io(_))),
+            "a file at a slot's name is not a slot"
         );
         assert!(
             matches!(probe.inspect("../x"), Err(SlotProbeError::InvalidName)),
@@ -788,6 +1163,42 @@ mod tests {
         assert!(
             FsSlotProbe::open(&link).is_err(),
             "a symbolic link is not followed"
+        );
+    }
+
+    /// Restores a directory's permissions so the temporary directory can
+    /// be removed even if the test fails.
+    struct Unlock(std::path::PathBuf);
+
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[test]
+    fn e3b_28_the_real_probe_sees_proc_as_a_mount_point_that_is_not_ext4() {
+        // Read-only: `/proc` is examined, never opened for reading and
+        // never walked.
+        let probe = FsSlotProbe::open(Path::new("/")).expect("the root opens");
+        let facts = probe.examine("proc").expect("proc is examined");
+        assert!(facts.mount_point, "proc is its own mount: {facts:?}");
+        assert!(!facts.ext4, "and is not ext4: {facts:?}");
+        assert_eq!(
+            facts.problem(None),
+            Some(SlotProblem::NotExt4),
+            "a mount of another filesystem is refused as such"
+        );
+    }
+
+    #[test]
+    fn e3b_28_the_filesystem_identity_is_sixteen_hex_digits() {
+        assert_eq!(fsid_hex(0), "0000000000000000", "zero is padded");
+        assert_eq!(fsid_hex(u64::MAX), "ffffffffffffffff", "both words");
+        assert_eq!(
+            fsid_hex(0x0000_0002_0000_0001),
+            "0000000100000002",
+            "the first word, the low half, is written first"
         );
     }
 }

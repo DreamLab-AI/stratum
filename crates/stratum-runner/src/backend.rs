@@ -5,8 +5,8 @@
 //! only code in the workspace that links it) and, for tests,
 //! `crate::fake::FakeBackend`. A backend only translates: every
 //! [`ContainerSpec`] it receives was built by [`crate::profile::build_spec`]
-//! from the fixed profile, and no backend method takes a caller-supplied
-//! Docker request.
+//! or [`crate::profile::oneoff_spec`] from a fixed profile, and no backend
+//! method takes a caller-supplied Docker request.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -105,9 +105,10 @@ pub struct BindMount {
     pub read_only: bool,
 }
 
-/// Everything a backend needs to create one job container. Built only by
-/// [`crate::profile::build_spec`]; a backend translates it field by field
-/// and adds nothing.
+/// Everything a backend needs to create one container. Built only by
+/// [`crate::profile::build_spec`] (a job) and
+/// [`crate::profile::oneoff_spec`] (a wipe or check container on one
+/// slot); a backend translates it field by field and adds nothing.
 #[derive(Debug, Clone)]
 pub struct ContainerSpec {
     /// The container name, `stratum-<node tag>-<lease>`.
@@ -118,6 +119,9 @@ pub struct ContainerSpec {
     pub labels: BTreeMap<String, String>,
     /// The job's environment; its `Debug` hides the values.
     pub env: SpecEnv,
+    /// `Config.Cmd`. Empty for a job, so the image's own command runs; a
+    /// one-off container names the runner's subcommand here.
+    pub cmd: Vec<String>,
     /// `User`, overriding the image's.
     pub user: String,
     /// `HostConfig.ReadonlyRootfs`.

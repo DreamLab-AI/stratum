@@ -23,18 +23,44 @@
 //! {"mode":"wipe","version":1,"outcome":"blocked","entries_removed":17,"blocked":[{"path":"a/b","reason":"mount_point"}]}
 //! ```
 //!
-//! # What this module fixes for the two engineers who meet here
-//!
-//! The service that starts the containers reads [`Report`]; the walk that
+//! The service that starts the containers reads [`Report`]; the code that
 //! runs inside them writes it. Both sides use the types and
 //! [`Report::to_json`] / [`Report::parse`] here and nothing else.
+//!
+//! # What a wipe does and does not touch
+//!
+//! The wipe works by descriptor from the slot's root. It removes a
+//! symbolic link and never what the link points to; it never leaves the
+//! root's mount, and deletes nothing where the kernel reports no mount
+//! IDs; it restores the permissions of a directory its owner made
+//! unreadable through a descriptor checked to be that directory, never by
+//! name; and it holds a fixed number of descriptors, and memory that
+//! grows only with depth (a few words a level), never with the size of a
+//! directory. It stops at the first entry it
+//! cannot remove and names it, with one of the fixed [`reasons`]. A
+//! root-level `lost+found` directory of another owner (the one
+//! `mkfs.ext4` makes) is kept, and neither wiped nor counted.
+//!
+//! A slot is reported `emptied` only after the filesystem has been
+//! synchronised, so the deletions are on disk before the runner removes
+//! the slot's marker. Every removal is one system call, so a wipe killed
+//! at any point leaves a slot that a second run empties.
 
+mod check;
+mod walk;
+
+use std::fmt::Display;
+use std::fs::File;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use stratum_work_wire::runner::{BlockedEntry, WIPE_REPORT_TARGET, WORKSPACE_TARGET};
+
+pub use check::filesystem_id;
 
 /// The report format's version.
 pub const REPORT_VERSION: u32 = 1;
@@ -49,6 +75,17 @@ pub const REPORT_MAX_BYTES: usize = 64 * 1024;
 /// says.
 pub const EXIT_NO_REPORT: u8 = 2;
 
+/// The exit code of a `wipe-slot` stopped by [`STOP_AFTER_ENV`]: the code
+/// of a process ended by SIGKILL, as a killed container reports. No report
+/// is written.
+pub const EXIT_STOPPED: u8 = 137;
+
+/// The environment variable that stops a `wipe-slot` after that many
+/// removals, in a build with the `fake` feature only: the end-to-end
+/// tests' stand-in for killing the wipe container part way. The shipped
+/// binary never reads it.
+pub const STOP_AFTER_ENV: &str = "STRATUM_WIPE_STOP_AFTER";
+
 /// The fixed reasons a wipe gives for the entry it stopped at
 /// ([`BlockedEntry::reason`]).
 pub mod reasons {
@@ -58,9 +95,12 @@ pub mod reasons {
     /// The kernel gave no mount ID, so a mount could not be ruled out.
     /// Nothing beneath is deleted.
     pub const MOUNT_ID_UNAVAILABLE: &str = "mount_id_unavailable";
-    /// A directory that is not empty and belongs to another user.
+    /// A directory that is not empty and belongs to another user; or, for
+    /// the slot's root (`.`), a root that is not this user's.
     pub const NOT_OWNED: &str = "not_owned";
-    /// The entry changed between being examined and being opened.
+    /// The entry changed between being examined and being opened, or a
+    /// directory did not hold what removing it said it held; or, for the
+    /// slot's root (`.`), the root is not a directory.
     pub const CHANGED: &str = "changed";
     /// A directory's permissions needed repair and `/proc/self/fd` could
     /// not be used to reach it by descriptor. There is no repair by name.
@@ -68,6 +108,10 @@ pub mod reasons {
     /// The slot was emptied but the filesystem could not be synchronised,
     /// so the deletions are not known to be on disk.
     pub const SYNC_FAILED: &str = "sync_failed";
+    /// A filesystem call on the entry failed for a reason none of the
+    /// others names (a read error, an immutable file). The cause is
+    /// written to the container's standard error only.
+    pub const IO_ERROR: &str = "io_error";
 }
 
 /// The paths `wipe-slot` and `check-slot` act on. The defaults are the
@@ -238,48 +282,143 @@ impl Report {
     }
 }
 
-/// Says on standard error that a subcommand is not built, and returns the
-/// exit code of a run that wrote no report.
-fn not_built(subcommand: &str) -> ExitCode {
+/// Says on standard error why a subcommand wrote no report, and returns
+/// the exit code of such a run.
+fn no_report(subcommand: &str, why: impl Display) -> ExitCode {
     // A failed write to standard error changes nothing: the exit code is
     // the answer.
     let _ = writeln!(
         io::stderr(),
-        "stratum-runner {subcommand}: not built in this binary; no report was written"
+        "stratum-runner {subcommand}: no report was written: {why}"
     );
     ExitCode::from(EXIT_NO_REPORT)
+}
+
+/// The report file, open for writing before anything else is done.
+#[derive(Debug)]
+struct ReportFile(File);
+
+impl ReportFile {
+    /// Opens the report file the runner made. It is never created here,
+    /// and a symbolic link at its name is refused.
+    fn open(path: &Path) -> io::Result<Self> {
+        let fd = rustix::fs::open(
+            path,
+            OFlags::WRONLY | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(Self(File::from(fd)))
+    }
+
+    /// Writes `report` as the file's whole content.
+    fn write(mut self, report: &Report) -> io::Result<()> {
+        self.0.write_all(&report.to_json())?;
+        // The runner reads the file as soon as the container has exited,
+        // so it need not survive a crash: after one the wipe runs again.
+        let _ = self.0.sync_all();
+        Ok(())
+    }
+}
+
+/// How many removals a `wipe-slot` stops after, from [`STOP_AFTER_ENV`].
+/// Only a build with the `fake` feature has this function: the shipped
+/// binary never reads the variable.
+///
+/// # Errors
+///
+/// The variable is set to something that is not a number: running the
+/// whole wipe then would not be what the test asked for.
+#[cfg(feature = "fake")]
+fn stop_after_from_env() -> Result<Option<u64>, String> {
+    let Some(value) = std::env::var_os(STOP_AFTER_ENV) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .map(Some)
+        .ok_or_else(|| format!("{STOP_AFTER_ENV} is not a number of removals"))
+}
+
+/// `wipe-slot` with the stop point given: `Some(n)` stops the walk once
+/// `n` entries are gone (at once for 0), writes no report and returns
+/// [`EXIT_STOPPED`].
+fn run_wipe(args: &SlotArgs, stop_after: Option<u64>) -> ExitCode {
+    // Before anything is deleted: a wipe that could not report would
+    // leave the runner unable to tell what it did.
+    let report = match ReportFile::open(&args.report) {
+        Ok(report) => report,
+        Err(err) => return no_report("wipe-slot", err),
+    };
+    let mut hook = |stage: walk::Stage| {
+        let removed = match stage {
+            walk::Stage::Opened => 0,
+            walk::Stage::Removed(removed) => removed,
+            walk::Stage::Emptied => return ControlFlow::Continue(()),
+        };
+        if stop_after == Some(removed) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let walked = walk::wipe(&args.workspace_dir, &mut hook);
+    let outcome = match walked.end {
+        walk::WalkEnd::Emptied => WipeReport::emptied(walked.removed),
+        walk::WalkEnd::Blocked(entry) => WipeReport::blocked(walked.removed, entry.into()),
+        walk::WalkEnd::Stopped => return ExitCode::from(EXIT_STOPPED),
+    };
+    match report.write(&Report::Wipe(outcome)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => no_report("wipe-slot", err),
+    }
 }
 
 /// `stratum-runner wipe-slot`: deletes every entry in the slot at
 /// `args.workspace_dir` and writes a [`WipeReport`] to `args.report`.
 ///
 /// Returns success whenever a report was written, whether it says
-/// `emptied` or `blocked`, and [`EXIT_NO_REPORT`] only when none could be.
-/// Built with the `fake` feature, and only then, it stops after the number
-/// of removals in the environment variable `STRATUM_WIPE_STOP_AFTER` and
-/// exits 137 without a report, as a killed container does.
+/// `emptied` or `blocked`, and [`EXIT_NO_REPORT`] only when none could be:
+/// the report file is opened before anything is deleted, so a run that
+/// cannot report deletes nothing. The file must exist; it is never
+/// created here.
 ///
-/// The walk is Step 3b-3 wave 1's. Until it lands this deletes nothing,
-/// writes no report and returns [`EXIT_NO_REPORT`], which the runner reads
-/// as `wipe_failed`.
+/// Built with the `fake` feature, and only then, it stops once the number
+/// of removals in the environment variable [`STOP_AFTER_ENV`] is reached
+/// and exits [`EXIT_STOPPED`] without a report, as a killed container
+/// does.
 pub fn wipe_main(args: &SlotArgs) -> ExitCode {
-    let _ = args;
-    not_built("wipe-slot")
+    #[cfg(feature = "fake")]
+    let stop_after = match stop_after_from_env() {
+        Ok(stop_after) => stop_after,
+        Err(why) => return no_report("wipe-slot", why),
+    };
+    #[cfg(not(feature = "fake"))]
+    let stop_after = None;
+    run_wipe(args, stop_after)
 }
 
 /// `stratum-runner check-slot`: counts the entries of the slot at
 /// `args.workspace_dir`, reads its filesystem and writes a [`CheckReport`]
-/// to `args.report`. It modifies nothing in the slot.
+/// to `args.report`. It modifies nothing in the slot, and repairs no
+/// permissions: a root it cannot list is reported with `entries` absent.
 ///
 /// Returns success whenever a report was written and [`EXIT_NO_REPORT`]
-/// only when none could be.
-///
-/// The check is Step 3b-3 wave 1's. Until it lands this reads nothing,
-/// writes no report and returns [`EXIT_NO_REPORT`], which the runner reads
-/// as a failed check: the slot is not reserved.
+/// only when none could be: the report file is missing, or the slot's
+/// root is not a directory that can be examined.
 pub fn check_main(args: &SlotArgs) -> ExitCode {
-    let _ = args;
-    not_built("check-slot")
+    let report = match ReportFile::open(&args.report) {
+        Ok(report) => report,
+        Err(err) => return no_report("check-slot", err),
+    };
+    let checked = match check::check(&args.workspace_dir) {
+        Ok(checked) => checked,
+        Err(err) => return no_report("check-slot", err),
+    };
+    match report.write(&Report::Check(checked)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => no_report("check-slot", err),
+    }
 }
 
 #[cfg(test)]
@@ -287,8 +426,8 @@ mod tests {
     use stratum_work_wire::runner::BlockedEntry;
 
     use super::{
-        check_main, reasons, wipe_main, CheckReport, Report, ReportError, SlotArgs, WipeOutcome,
-        WipeReport, REPORT_MAX_BYTES, REPORT_VERSION,
+        reasons, CheckReport, Report, ReportError, WipeOutcome, WipeReport, REPORT_MAX_BYTES,
+        REPORT_VERSION,
     };
 
     fn check() -> CheckReport {
@@ -439,38 +578,6 @@ mod tests {
             ),
             Err(ReportError::Malformed),
             "an unknown member in a check report"
-        );
-    }
-
-    #[test]
-    fn e3b_29_until_the_walk_lands_the_subcommands_write_no_report_and_touch_nothing() {
-        let dir = tempfile::tempdir().expect("dir");
-        let slot = dir.path().join("slot");
-        std::fs::create_dir(&slot).expect("slot");
-        std::fs::write(slot.join("kept"), b"data").expect("a file in the slot");
-        let report = dir.path().join("report.json");
-        std::fs::write(&report, b"").expect("the report file the runner makes");
-        let args = SlotArgs {
-            workspace_dir: slot.clone(),
-            report: report.clone(),
-        };
-        let failure = format!("{:?}", std::process::ExitCode::from(super::EXIT_NO_REPORT));
-        for (name, code) in [("wipe", wipe_main(&args)), ("check", check_main(&args))] {
-            assert_eq!(
-                format!("{code:?}"),
-                failure,
-                "{name}: the no-report exit code"
-            );
-        }
-        assert_eq!(
-            std::fs::read(slot.join("kept")).expect("still there"),
-            b"data",
-            "nothing in the slot was touched"
-        );
-        assert_eq!(
-            Report::parse(&std::fs::read(&report).expect("report")),
-            Err(ReportError::Empty),
-            "no report was written, which the runner reads as a failure"
         );
     }
 }

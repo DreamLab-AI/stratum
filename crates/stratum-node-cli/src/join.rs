@@ -79,7 +79,8 @@ impl Session {
     ///    `suspended` member stops here. A `removed` or `cancelled` key is
     ///    not a member: it goes on to redeem the new invitation, and the
     ///    node decides (`pod_data_present` until its old pod data is
-    ///    purged).
+    ///    purged, `workspace_present` until its old workspace slot is
+    ///    wiped).
     /// 3. Otherwise show the notice and ask for confirmation (a terminal is
     ///    required unless `--yes`), then redeem with the admission claim
     ///    signed by the caller. If the connection fails after the request
@@ -112,8 +113,8 @@ impl Session {
     /// [`CliError::TimedOut`] when provisioning does not finish in time
     /// (rerun `join` to continue); and key, transport and server errors
     /// (`invitation_refused`, `invitations_disabled`, `capacity_exhausted`,
-    /// `too_many_requests`, `suspended`, `pod_data_present` and
-    /// `insufficient_storage` among them).
+    /// `too_many_requests`, `suspended`, `pod_data_present`,
+    /// `workspace_present` and `insufficient_storage` among them).
     pub fn join(&self, target: &GateTarget, options: &JoinOptions) -> Result<u8, CliError> {
         let key = self.key()?;
         let me = key.public();
@@ -450,7 +451,8 @@ fn own_operation(
         // An ended membership is not a membership: a removed or cancelled
         // key may hold a new invitation, so the join goes on to redeem it
         // and the node decides (`pod_data_present` until the old data is
-        // purged, `forbidden` for an invitation already used).
+        // purged, `workspace_present` until the old workspace slot is
+        // wiped, `forbidden` for an invitation already used).
         MemberState::Cancelled | MemberState::Removed => Ok(None),
         _ => Ok(Some(operation)),
     }
@@ -494,7 +496,7 @@ fn suspended() -> CliError {
 fn removed() -> CliError {
     CliError::Refused(
         "the administrator removed this membership; ask them for a new invitation, which they \
-         can issue once the old pod data has been purged"
+         can issue once the old pod data has been purged and any workspace slot wiped"
             .to_owned(),
     )
 }

@@ -29,8 +29,10 @@
 //! and answers a resend with the stored response.
 //!
 //! **Locks.** The owner lock first, then (create only) the writer lock,
-//! then `Core`, then the directory reservation where the route publishes a
-//! revision (withdraw, resume). The reservation follows `Core` because
+//! then (consent's slot step only, Step 3b-3) the slot lock, then `Core`,
+//! then the directory reservation where the route publishes a revision
+//! (withdraw, resume). Consent holds the owner lock and the slot lock, and
+//! never `Core`, over its one runner `reserve` call. The reservation follows `Core` because
 //! every existing holder of both (suspend, resume, remove, the quota
 //! measurement) takes them in that order (`directory::Directory::reserve`).
 //! `Core` is released around the signer's key creation. Work the route
@@ -68,6 +70,7 @@ use crate::convert::{self, ToWire, Unmapped};
 use crate::server::App;
 use crate::signer_client::key_unsettled;
 use crate::work::parts::views;
+use crate::work::slots::{self, Finished};
 use crate::work::wake::WakeCause;
 
 // ------------------------------------------------------------------ refusals
@@ -233,6 +236,7 @@ fn installation_error(err: InstallationError) -> Refusal {
         InstallationError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")
         }
+        InstallationError::WorkspaceUnavailable => workspace_unavailable(),
         other => ApiError::internal(&other),
     })
 }
@@ -434,20 +438,13 @@ struct CreatedIntent {
     installation: String,
 }
 
-/// The workspace step: 3b-2 has no slots, so any workspace mode other than
-/// `none` is refused 409 `workspace_unavailable` (contract, Installation;
-/// E3b.28a). This is the one place 3b-3 replaces with the slot reservation
-/// (plan 5.6); both create and consent go through it.
-fn workspace_slot(mode: WorkspaceMode) -> Result<Option<WorkspaceGrant>, Refusal> {
-    if mode == WorkspaceMode::None {
-        Ok(None)
-    } else {
-        Err(ApiError::coded(
-            ErrorCode::WORKSPACE_UNAVAILABLE,
-            "no workspace slot is available on this node",
-        )
-        .into())
-    }
+/// 409 `workspace_unavailable`: no slot can be given (contract,
+/// Installation; E3b.28a).
+fn workspace_unavailable() -> ApiError {
+    ApiError::coded(
+        ErrorCode::WORKSPACE_UNAVAILABLE,
+        "no workspace slot is available on this node",
+    )
 }
 
 /// What a create request leads to once authenticated: an installation to
@@ -474,11 +471,18 @@ fn intent_from(stored: StoredResponse) -> Intent {
     }
 }
 
-/// The requested workspace: no more than the manifest allows (400), then
-/// the workspace step (409 `workspace_unavailable` for anything but
-/// `none`). An unknown or unapproved application is left to the store,
-/// which refuses it 409 `application_unavailable`.
-fn check_workspace(store: &Store, request: &CreateInstallationRequest) -> Result<(), Refusal> {
+/// The requested workspace: no more than the manifest allows (400). A
+/// mode other than `none` is then 409 `workspace_unavailable` on a node
+/// without a runner or whose store has never recorded a slot, which is
+/// every node without slots (E3b.28a). Otherwise it is accepted and
+/// nothing is reserved: the slot is reserved at consent. An unknown or
+/// unapproved application is left to the store, which refuses it 409
+/// `application_unavailable`.
+fn check_workspace(
+    app: &App,
+    store: &Store,
+    request: &CreateInstallationRequest,
+) -> Result<(), Refusal> {
     if let Some(application) = store.application(&request.application.to_hex())? {
         let manifest = convert::manifest(application.manifest_json())?;
         if request.workspace > manifest.workspace {
@@ -488,7 +492,12 @@ fn check_workspace(store: &Store, request: &CreateInstallationRequest) -> Result
             .into());
         }
     }
-    workspace_slot(request.workspace).map(|_| ())
+    if request.workspace != WorkspaceMode::None
+        && (app.runner().is_none() || store.workspace_slots()?.is_empty())
+    {
+        return Err(workspace_unavailable().into());
+    }
+    Ok(())
 }
 
 /// The intent step of a create, under the owner and writer locks: the
@@ -515,7 +524,7 @@ fn create_intent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Intent, R
     {
         return Ok(intent_from(stored));
     }
-    check_workspace(&core.store, &request)?;
+    check_workspace(app, &core.store, &request)?;
     let new = store::NewInstallation {
         id: random_id()?,
         application: request.application.to_hex(),
@@ -681,6 +690,10 @@ fn created_answer(app: &App, id: &str) -> Answer {
         .iter()
         .map(convert::offered_container)
         .collect::<Result<Vec<_>, _>>()?;
+    // What the member is told before agreeing: the least usable size a
+    // slot reserved for this installation will have.
+    let workspace_min_usable_bytes = (installation.workspace_mode() != store::WorkspaceMode::None)
+        .then(|| core.runtime.running.config().workspace_bytes_per_tenant());
     drop(core);
     Ok(json(
         StatusCode::OK,
@@ -689,7 +702,7 @@ fn created_answer(app: &App, id: &str) -> Answer {
             app_did,
             grant: OfferedGrant::from_containers(containers),
             state: installation.state().to_wire()?,
-            workspace_min_usable_bytes: None,
+            workspace_min_usable_bytes,
         },
     ))
 }
@@ -734,6 +747,14 @@ fn signature_event(ctx: &RequestCtx) -> Vec<u8> {
 /// answer. A resend answers the stored response only once the enable is
 /// confirmed; while the signer does not confirm it the answer is 503 and
 /// the key sync worker keeps trying.
+///
+/// For an installation with a workspace the same transaction reserves a
+/// slot for the owner, from the slots the runner last reported unmarked,
+/// healthy and large enough: 503 `runner_unavailable` when the runner has
+/// not been read since start, 409 `workspace_unavailable` when no slot is
+/// free, and in both cases nothing is committed. The stored answer says
+/// `workspace: null`; [`confirmed`] then finishes the reservation at the
+/// runner and answers from the slot row.
 fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let id = installation_in_path(ctx, "/consent")?;
     let signer = signer_of(ctx, now)?;
@@ -767,7 +788,19 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         .map(|m| m.generation())
         .ok_or_else(|| ApiError::forbidden("signer is not an active member"))?;
     let installation = owned(&core.store, &id, signer, generation)?;
-    let workspace = workspace_slot(installation.workspace_mode().to_wire()?)?;
+    let candidates = if installation.workspace_mode() == store::WorkspaceMode::None {
+        Vec::new()
+    } else {
+        if !app.slots().is_known() {
+            return Err(Refusal::runner_unavailable(
+                "the runner's workspace slots have not been read since this node started; \
+                 nothing was stored: send the request again",
+            ));
+        }
+        let min = core.runtime.running.config().workspace_bytes_per_tenant();
+        app.slots().candidates(min)
+    };
+    let slot_names: Vec<&str> = candidates.iter().map(String::as_str).collect();
     let consent = store::Consent {
         grant_sha256: *request.grant_sha256.as_bytes(),
         request: ctx.body.as_deref().unwrap_or_default().to_vec(),
@@ -780,14 +813,14 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             &mutation,
             &id,
             &consent,
-            &[],
+            &slot_names,
             |rows| convert::consent_combine(rows, &presented),
             |consented| match consented.installation.state().to_wire() {
                 Ok(state) => stored_json(
                     StatusCode::OK,
                     &ConsentResponse {
                         state,
-                        workspace: workspace.clone(),
+                        workspace: None,
                     },
                 ),
                 Err(err) => ApiError::internal(&err).stored(),
@@ -825,6 +858,8 @@ enum Committed {
 /// enabled, is confirmed enabled at its revision; otherwise asks the
 /// signer now and answers 503 if it does not confirm. Wakes the workers
 /// after a fresh consent and publishes a revision once a key is confirmed.
+/// Then, for an installation with a workspace, [`workspace_answer`]
+/// finishes the slot and puts it in the answer.
 fn confirmed(
     app: &App,
     mut core: std::sync::MutexGuard<'_, crate::server::Core>,
@@ -890,7 +925,63 @@ fn confirmed(
             "the application key's enable is not confirmed yet; send the request again",
         ));
     }
-    Ok(from_stored(stored))
+    match installation {
+        Some(installation)
+            if stored.status() == StatusCode::OK.as_u16()
+                && installation.state() == store::InstallationState::Active
+                && installation.workspace_mode() != store::WorkspaceMode::None =>
+        {
+            workspace_answer(app, &installation, stored)
+        }
+        _ => Ok(from_stored(stored)),
+    }
+}
+
+/// The slot step of a consent answer (plan §3.6.3), after the commit and
+/// outside `Core`: under the slot lock (the caller holds the owner's
+/// lock), finishes the owner's reservation at the runner, one `reserve`
+/// call bounded by `RESERVE_TIMEOUT`, and answers from the slot row.
+///
+/// - `assigned`: the stored answer with `workspace` set to the slot and
+///   its usable size.
+/// - still `reserved` (the runner did not answer): 503
+///   `runner_unavailable`. The consent is recorded; the resend, or the
+///   slot reconcile, finishes it.
+/// - no slot (every candidate failed its check): the stored answer, whose
+///   `workspace` is `null`. The installation is `active` and the slot
+///   reconcile gives it a slot once one is free.
+fn workspace_answer(
+    app: &App,
+    installation: &store::Installation,
+    stored: StoredResponse,
+) -> Answer {
+    let Some(runner) = app.runner() else {
+        return Ok(from_stored(stored));
+    };
+    let client = slots::reserve_client(runner);
+    let slot_lock = app.slot_lock().blocking_lock();
+    let finished = slots::finish_reservation(
+        app,
+        &client,
+        installation.owner(),
+        installation.generation(),
+    );
+    drop(slot_lock);
+    match finished {
+        Finished::Assigned(row) => {
+            let mut answer: ConsentResponse = serde_json::from_slice(stored.body())
+                .map_err(|e| Refusal::Api(ApiError::internal(&e)))?;
+            answer.workspace = Some(WorkspaceGrant {
+                slot: row.slot().to_owned(),
+                usable_bytes: row.usable_bytes().unwrap_or_default(),
+            });
+            Ok(json(StatusCode::OK, &answer))
+        }
+        Finished::Pending => Err(Refusal::runner_unavailable(
+            "consent recorded; the workspace slot is not prepared yet: send the request again",
+        )),
+        Finished::NoSlot => Ok(from_stored(stored)),
+    }
 }
 
 /// `POST /api/v1/installations/{id}/run`: the job for `period`, or the

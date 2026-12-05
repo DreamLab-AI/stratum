@@ -153,17 +153,27 @@ impl WorkBinaries {
 
 static WORK_BINARIES: OnceLock<WorkBinaries> = OnceLock::new();
 
+/// The test-only runner binary's name.
+const FAKE_SLOTS_RUNNER: &str = "stratum-runner-fake-slots";
+
 /// Runs `cargo build --bins` for `packages`; the executables cargo reports
 /// by target name, or cargo's standard error.
 fn cargo_bins(packages: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let mut command = Command::new(cargo);
-    command.args(["build", "--quiet", "--message-format=json"]);
+    let mut selection: Vec<&str> = Vec::new();
     for package in packages {
-        command.args(["-p", package]);
+        selection.extend(["-p", package]);
     }
-    let output = command
-        .arg("--bins")
+    selection.push("--bins");
+    cargo_build(&selection)
+}
+
+/// Runs `cargo build` with `selection` (packages, features, targets); the
+/// executables cargo reports by target name, or cargo's standard error.
+fn cargo_build(selection: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let output = Command::new(cargo)
+        .args(["build", "--quiet", "--message-format=json"])
+        .args(selection)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("run cargo build");
@@ -180,6 +190,29 @@ fn cargo_bins(packages: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
             path.is_file().then_some((name, path))
         })
         .collect())
+}
+
+/// `stratum-runner-fake-slots`: the runner with slot facts read from files,
+/// which is also the image of the wipe and check containers the fake
+/// engine runs (Step 3b-3). Built on first use, apart from every other
+/// binary and with the runner's `fake` feature, so `stratum-runner` itself
+/// is never built with that feature.
+pub(crate) fn fake_slots_runner() -> &'static PathBuf {
+    static FAKE_SLOTS: OnceLock<PathBuf> = OnceLock::new();
+    FAKE_SLOTS.get_or_init(|| {
+        cargo_build(&[
+            "-p",
+            "stratum-runner",
+            "--features",
+            "fake",
+            "--bin",
+            FAKE_SLOTS_RUNNER,
+        ])
+        .unwrap_or_else(|err| panic!("{FAKE_SLOTS_RUNNER} builds: {err}"))
+        .into_iter()
+        .find_map(|(name, path)| (name == FAKE_SLOTS_RUNNER).then_some(path))
+        .unwrap_or_else(|| panic!("cargo reports the {FAKE_SLOTS_RUNNER} executable"))
+    })
 }
 
 /// The isolated-work binaries, built once per test process.

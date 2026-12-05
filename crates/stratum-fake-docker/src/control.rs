@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::docker::{error, json_answer};
-use crate::engine::{Behaviour, Engine, HoldPoint, Release};
+use crate::engine::{Behaviour, Engine, HoldPoint, Injection, Release};
 
 /// The prefix of every control route.
 pub(crate) const PREFIX: &str = "/_fake/v1/";
@@ -65,6 +65,16 @@ pub(crate) async fn handle(engine: &Engine, method: &Method, rest: &str, body: &
                 Err(err) => error(StatusCode::BAD_REQUEST, &format!("release: {err}")),
             }
         }
+        ("POST", "inject-env") => match serde_json::from_slice::<Injection>(body) {
+            Ok(injection) => match injection.problem() {
+                None => {
+                    let waiting = engine.inject_env(injection);
+                    json_answer(StatusCode::OK, &json!({ "waiting": waiting }))
+                }
+                Some(problem) => error(StatusCode::BAD_REQUEST, &format!("inject-env: {problem}")),
+            },
+            Err(err) => error(StatusCode::BAD_REQUEST, &format!("inject-env: {err}")),
+        },
         ("POST", "daemon-restart") => {
             let ended: Vec<Value> = engine
                 .daemon_restart()

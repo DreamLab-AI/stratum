@@ -578,6 +578,50 @@ fn e3b_6_only_the_owner_acts_on_an_installation_and_no_administrator_route_does(
     }
 }
 
+/// E3b.6 (route inventory, Step 3b-3): the workspace slot routes are the
+/// reverse of the installation routes: the administrator's, on the
+/// loopback API alone. On the tenant socket they are no route, whoever
+/// signs; on the loopback API a member's signature is refused and nothing
+/// is stored.
+#[test]
+fn e3b_6_the_workspace_slot_routes_are_the_administrators_on_the_loopback_api_alone() {
+    let work = WorkNode::start();
+    let node = &work.node;
+    active(node, &tenant_a());
+    active(node, &admin());
+    let audit = node.audit_len();
+    let member = tenant_a().public().to_hex();
+    for (method, path) in [
+        ("GET", "/api/v1/workspace/slots".to_owned()),
+        ("POST", format!("/api/v1/members/{member}/wipe-workspace")),
+        ("POST", "/api/v1/workspace/slots/slot0/wipe".to_owned()),
+        ("POST", "/api/v1/workspace/slots/slot0/reinstate".to_owned()),
+    ] {
+        let body = json!({"operation_id": op("slot"), "quarantined": true}).to_string();
+        let body = (method == "POST").then_some(body.as_bytes());
+        for signer in [tenant_a(), admin()] {
+            let r = node.tenant(&node.tenant_req(&signer, method, &path, body));
+            assert_eq!(
+                r.status,
+                404,
+                "tenant socket {method} {path} is no route: {}",
+                r.text()
+            );
+        }
+        let r = match body {
+            Some(body) => node.admin_post(&tenant_a(), &path, body),
+            None => node.admin_get(&tenant_a(), &path),
+        };
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (403, "forbidden"),
+            "loopback {method} {path} signed by a member: {}",
+            r.text()
+        );
+    }
+    assert_eq!(node.audit_len(), audit, "no refusal changes the store");
+}
+
 /// E3b.6 (create and consent): the create answer carries the installation,
 /// the application key's DID and the offered grant (the per-container
 /// rules in manifest order and the hash of their join); the key exists at

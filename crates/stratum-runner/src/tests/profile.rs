@@ -256,3 +256,75 @@ fn e3b_13_normalise_refuses_anything_but_one_container() {
     assert!(normalise(&json!([{}, {}])).is_err(), "two containers");
     assert!(normalise(&json!("text")).is_err(), "not an object");
 }
+
+#[test]
+fn e3b_13_a_job_with_a_slot_normalises_to_the_expected_profile() {
+    use stratum_node_core::WorkspaceMode;
+
+    use crate::profile::mount_workspace;
+
+    for (mode, read_only) in [(WorkspaceMode::Read, true), (WorkspaceMode::Write, false)] {
+        let mut spec = spec();
+        mount_workspace(&mut spec, "slot1", "/srv/stratum/workspaces/slot1", mode);
+        // What Docker reports for it: the label, the requested mount in
+        // `HostConfig.Mounts` and the made mount in the top-level `Mounts`.
+        let mut inspect = docker_inspect();
+        inspect[0]["Config"]["Labels"] = json!(spec.labels);
+        inspect[0]["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .expect("mounts")
+            .push(json!({
+                "Type": "bind",
+                "Source": "/srv/stratum/workspaces/slot1",
+                "Target": "/workspace",
+                "ReadOnly": read_only
+            }));
+        inspect[0]["Mounts"]
+            .as_array_mut()
+            .expect("mounts")
+            .push(json!({
+                "Type": "bind",
+                "Source": "/srv/stratum/workspaces/slot1",
+                "Destination": "/workspace",
+                "Mode": "",
+                "RW": !read_only,
+                "Propagation": "rprivate"
+            }));
+        let found = normalise(&inspect).expect("normalises");
+        let want = expected(&spec);
+        assert_eq!(
+            found.differences(&want),
+            Vec::<&str>::new(),
+            "{mode:?}: a job with its slot matches its expected profile"
+        );
+        assert_eq!(
+            found.effective_mounts.len(),
+            2,
+            "the lease directory and the slot"
+        );
+        // The same container against a profile without the slot, or with
+        // the other mode, is another identity.
+        assert_eq!(
+            found.differences(&expected(&super::profile::spec())),
+            vec!["mounts", "effective_mounts"],
+            "{mode:?}: the slot is part of the identity"
+        );
+        let mut other = super::profile::spec();
+        let other_mode = if read_only {
+            WorkspaceMode::Write
+        } else {
+            WorkspaceMode::Read
+        };
+        mount_workspace(
+            &mut other,
+            "slot1",
+            "/srv/stratum/workspaces/slot1",
+            other_mode,
+        );
+        assert_eq!(
+            found.differences(&expected(&other)),
+            vec!["mounts", "effective_mounts"],
+            "{mode:?}: and so is its mode"
+        );
+    }
+}

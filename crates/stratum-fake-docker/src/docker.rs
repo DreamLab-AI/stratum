@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,8 +18,8 @@ use time::OffsetDateTime;
 
 use crate::control;
 use crate::engine::{
-    random_id, status_text, ActError, Container, Engine, Force, HoldPoint, Lookup, Phase, Release,
-    StartError, LEASE_TARGET,
+    random_id, status_text, ActError, BindSources, Container, Engine, Force, HoldPoint, Lookup,
+    Phase, Release, StartError,
 };
 use crate::options::ImageSpec;
 
@@ -306,16 +306,17 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// A checked create: the mounts as `inspect` will show them, and the
-/// lease directory.
+/// bind sources the process is told about.
 #[derive(Debug)]
 struct CheckedMounts {
     mounts: Vec<Value>,
-    lease_dir: Option<PathBuf>,
+    sources: BindSources,
 }
 
 /// Checks `HostConfig` as the rootless daemon would, plus the fake's own
-/// refusal of `Binds`: a bind source must exist (a `Binds` entry would
-/// have the daemon create it).
+/// refusal of `Binds`: a bind source must exist, whether it is a directory
+/// or a file (a `Binds` entry would have the daemon create a missing one
+/// as a directory).
 fn check_host_config(
     engine: &Engine,
     host: &Value,
@@ -341,7 +342,7 @@ fn check_host_config(
     }
     let mut checked = CheckedMounts {
         mounts: Vec::new(),
-        lease_dir: None,
+        sources: BindSources::default(),
     };
     let empty = Vec::new();
     let requested = match host.get("Mounts") {
@@ -365,9 +366,7 @@ fn check_host_config(
                         "invalid mount config for type \"bind\": bind source path does not exist: {source}"
                     ));
                 }
-                if target == LEASE_TARGET {
-                    checked.lease_dir = Some(PathBuf::from(source));
-                }
+                checked.sources.note(target, source);
                 json!({ "Type": "bind", "Source": source, "Destination": target,
                         "Mode": "", "RW": !read_only, "Propagation": "rprivate" })
             }
@@ -468,7 +467,7 @@ async fn create_effect(engine: &Arc<Engine>, name: String, body: Map<String, Val
         Ok(checked) => checked,
         Err(message) => return error(StatusCode::BAD_REQUEST, &message),
     };
-    let id = match engine.insert(&name, image, &body, checked.mounts, checked.lease_dir) {
+    let id = match engine.insert(&name, image, &body, checked.mounts, checked.sources) {
         Ok(id) => id,
         Err(message) if message.starts_with("Conflict.") => {
             return error(StatusCode::CONFLICT, &message)

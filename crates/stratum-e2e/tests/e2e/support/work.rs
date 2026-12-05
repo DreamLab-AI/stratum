@@ -8,6 +8,14 @@
 //! of them wrote, killed instances included, can be read back for the
 //! secret searches. The fake engine is also usable alone ([`FakeDocker`]).
 //!
+//! A stack with workspace slots (Step 3b-3) has a [`Workspace`]: a
+//! temporary workspace root with one directory per slot and `markers/`,
+//! and one facts file per slot. Its runner is `stratum-runner-fake-slots`,
+//! which reads each slot's filesystem facts from that file, and the fake
+//! engine holds that same binary as the wipe image ([`JobImage::wipe`]),
+//! so a wipe or check container is the real `wipe-slot` or `check-slot`
+//! run on the slot's temporary directory.
+//!
 //! What this proves and what it does not: routing, authorisation, recovery
 //! and enforcement with real binaries. Not isolation: jobs run as host
 //! processes of the test user, with no namespaces (plan §5.3).
@@ -17,6 +25,7 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,7 +38,7 @@ use stratum_store::Store;
 use stratum_work_wire::runner::RunnerClient;
 use tempfile::TempDir;
 
-use super::binaries::work_binaries;
+use super::binaries::{fake_slots_runner, work_binaries};
 use super::process::{Proc, Stream};
 use super::stack::{Run, Stack, Tenant};
 use super::{eventually, path_str, random_hex16, write_file};
@@ -88,6 +97,9 @@ pub(crate) enum JobBinary {
     Report,
     /// `stratum-probe`.
     Probe,
+    /// `stratum-runner-fake-slots`, whose `wipe-slot` and `check-slot` are
+    /// the shipped runner's.
+    FakeSlotsRunner,
     /// Any other executable (a stand-in).
     Path(PathBuf),
 }
@@ -126,6 +138,19 @@ impl JobImage {
         }
     }
 
+    /// The wipe image, named `wipe`: the runner's own image on a real
+    /// host, here the test-only runner binary. The runner gives the
+    /// subcommand as the container's command, so the image has no default
+    /// arguments.
+    pub(crate) fn wipe() -> Self {
+        Self {
+            name: WIPE_IMAGE.to_owned(),
+            binary: JobBinary::FakeSlotsRunner,
+            args: Vec::new(),
+            volumes: Vec::new(),
+        }
+    }
+
     /// A stand-in executable named `name`.
     pub(crate) fn stand_in(name: &str, path: &Path) -> Self {
         Self {
@@ -147,6 +172,7 @@ impl JobImage {
         let binary = match &self.binary {
             JobBinary::Report => work_binaries().report().clone(),
             JobBinary::Probe => work_binaries().probe().clone(),
+            JobBinary::FakeSlotsRunner => fake_slots_runner().clone(),
             JobBinary::Path(path) => path.clone(),
         };
         let mut spec = format!("{}={}", image_id(&self.name), binary.display());
@@ -165,6 +191,10 @@ impl JobImage {
         spec
     }
 }
+
+/// The name of the wipe image ([`JobImage::wipe`]); its ID is
+/// `image_id(WIPE_IMAGE)`.
+pub(crate) const WIPE_IMAGE: &str = "wipe";
 
 /// The image ID of the image named `name`: `sha256:` and the SHA-256 of
 /// `stratum-e2e image <name>`, so every test agrees on it.
@@ -492,8 +522,22 @@ impl FakeDocker {
             .collect()
     }
 
+    /// Adds `env` (`NAME=value` entries) to the environment of the next
+    /// create whose container name contains `name_contains`, once. The
+    /// wipe kill point: `inject_env("-wipe-", &["STRATUM_WIPE_STOP_AFTER=2"])`
+    /// makes the next wipe container stop after two removals and exit 137,
+    /// as a killed one does.
+    pub(crate) fn inject_env(&self, name_contains: &str, env: &[&str]) {
+        self.control(
+            "POST",
+            "inject-env",
+            Some(&json!({ "name_contains": name_contains, "env": env })),
+        );
+    }
+
     /// The engine's view of its containers:
-    /// `{id, name, image, state, pid, exit_code, labels, lease_dir, ...}`.
+    /// `{id, name, image, state, pid, exit_code, labels, lease_dir,
+    /// workspace_dir, report, injected_env, ...}`.
     pub(crate) fn containers(&self) -> Vec<Value> {
         self.control("GET", "containers", None)["containers"]
             .as_array()
@@ -652,6 +696,158 @@ impl WorkDirs {
     }
 }
 
+/// The size every fake slot reports, in bytes (`total_bytes`).
+pub(crate) const SLOT_TOTAL_BYTES: u64 = 1_182_793_728;
+
+/// The usable bytes every fake slot reports (`avail_bytes`): a little over
+/// 1 GiB, so a node set to `limits.workspace_bytes_per_tenant=1073741824`
+/// accepts it.
+pub(crate) const SLOT_USABLE_BYTES: u64 = 1_077_936_128;
+
+const _: () = assert!(
+    SLOT_USABLE_BYTES >= 1 << 30 && SLOT_USABLE_BYTES < SLOT_TOTAL_BYTES,
+    "a fake slot is usable for at least 1 GiB, within its size"
+);
+
+/// The owner a healthy slot's root shows the runner: tenant-mapped 65532.
+const SLOT_OWNER_UID: u32 = 65_532;
+
+/// A workspace root in a temporary directory of its own: one directory per
+/// slot, `markers/`, and beside the root one facts file per slot.
+///
+/// It is apart from [`WorkDirs`] so it can outlive a stack: a restored
+/// node is started over the same slots and markers
+/// ([`WorkStack::on_restored_with_workspace`]).
+///
+/// What is real and what is not. The slot directories and the markers are
+/// real files, so reserve, wipe and check act on them through the real
+/// code. Each slot's filesystem facts (mounted, ext4, owner, size) are
+/// what its facts file says: nothing here is a mount. The wipe and check
+/// containers run as the test's own user, not 65532.
+#[derive(Debug)]
+pub(crate) struct Workspace {
+    slots: Vec<String>,
+    dir: TempDir,
+}
+
+impl Workspace {
+    /// A workspace root with `slots` (names such as `slot0`), each empty,
+    /// unmarked and healthy.
+    pub(crate) fn new(slots: &[&str]) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("ws")
+            .tempdir()
+            .expect("temp dir");
+        let workspace = Self {
+            slots: slots.iter().map(|slot| (*slot).to_owned()).collect(),
+            dir,
+        };
+        let private = std::fs::Permissions::from_mode(0o700);
+        for dir in [workspace.root(), workspace.facts_dir()] {
+            std::fs::create_dir(&dir).expect("create dir");
+        }
+        // The runner refuses to start unless `markers/` is its own, 0700.
+        let markers = workspace.root().join("markers");
+        std::fs::create_dir(&markers).expect("markers");
+        std::fs::set_permissions(&markers, private.clone()).expect("markers mode");
+        for slot in &workspace.slots {
+            let dir = workspace.slot_dir(slot);
+            std::fs::create_dir(&dir).expect("slot directory");
+            std::fs::set_permissions(&dir, private.clone()).expect("slot mode");
+            workspace.set_facts(slot, &Self::healthy_facts(slot));
+        }
+        workspace
+    }
+
+    /// The facts of a mounted ext4 slot of the fixed size, owned by the
+    /// job user, with an identity of its own.
+    pub(crate) fn healthy_facts(slot: &str) -> Value {
+        let digest = Sha256::digest(format!("stratum-e2e slot {slot}").as_bytes());
+        json!({
+            "mount_point": true,
+            "ext4": true,
+            "root_uid": SLOT_OWNER_UID,
+            "total_bytes": SLOT_TOTAL_BYTES,
+            "avail_bytes": SLOT_USABLE_BYTES,
+            "fsid": hex::encode(&digest[..8]),
+        })
+    }
+
+    /// The configured slots, as given.
+    pub(crate) fn slots(&self) -> &[String] {
+        &self.slots
+    }
+
+    /// The workspace root: the runner's `--workspace-root`, and its
+    /// `--workspace-source` too, since the fake engine resolves bind
+    /// sources on this same filesystem.
+    pub(crate) fn root(&self) -> PathBuf {
+        self.dir.path().join("root")
+    }
+
+    /// The slot's directory, which a job or a wipe container is given as
+    /// `--workspace-dir`.
+    pub(crate) fn slot_dir(&self, slot: &str) -> PathBuf {
+        self.root().join(slot)
+    }
+
+    /// The slot's marker file, `<root>/markers/<slot>`; the runner writes
+    /// it.
+    pub(crate) fn marker_path(&self, slot: &str) -> PathBuf {
+        self.root().join("markers").join(slot)
+    }
+
+    /// The slot's marker as JSON, `None` when the slot has none.
+    pub(crate) fn marker(&self, slot: &str) -> Option<Value> {
+        let bytes = std::fs::read(self.marker_path(slot)).ok()?;
+        Some(serde_json::from_slice(&bytes).expect("a marker is JSON"))
+    }
+
+    /// The directory of facts files: the runner's `--fake-slot-facts`.
+    pub(crate) fn facts_dir(&self) -> PathBuf {
+        self.dir.path().join("facts")
+    }
+
+    /// The slot's facts, as the runner reads them now.
+    pub(crate) fn facts(&self, slot: &str) -> Value {
+        let path = self.facts_dir().join(format!("{slot}.json"));
+        serde_json::from_slice(&std::fs::read(&path).expect("facts file")).expect("facts are JSON")
+    }
+
+    /// Replaces the slot's facts. The file is replaced whole by a rename,
+    /// so the running runner reads the old facts or the new ones.
+    pub(crate) fn set_facts(&self, slot: &str, facts: &Value) {
+        let path = self.facts_dir().join(format!("{slot}.json"));
+        let temporary = self.facts_dir().join(format!(".{slot}.{}", random_hex16()));
+        write_file(&temporary, facts.to_string().as_bytes());
+        std::fs::rename(&temporary, &path).expect("replace the facts file");
+    }
+
+    /// Changes one member of the slot's facts: `("mount_point", false)`
+    /// unmounts it, `("total_bytes", n)` resizes it.
+    pub(crate) fn set_fact(&self, slot: &str, member: &str, value: Value) {
+        let mut facts = self.facts(slot);
+        facts[member] = value;
+        self.set_facts(slot, &facts);
+    }
+
+    /// The slot flags of `stratum-runner-fake-slots serve`.
+    fn runner_args(&self) -> Vec<OsString> {
+        let root = self.root().into_os_string();
+        vec![
+            format!("--slots={}", self.slots.join(",")).into(),
+            "--workspace-root".into(),
+            root.clone(),
+            "--workspace-source".into(),
+            root,
+            "--wipe-image".into(),
+            image_id(WIPE_IMAGE).into(),
+            "--fake-slot-facts".into(),
+            self.facts_dir().into_os_string(),
+        ]
+    }
+}
+
 /// A manifest for the report application on `image`, granting `Read` on
 /// `reports-input/` and `Read`, `Write` on `reports/`.
 pub(crate) fn report_manifest(image: &str) -> Value {
@@ -703,6 +899,9 @@ pub(crate) struct WorkStack {
     transcript: std::cell::RefCell<Vec<String>>,
     /// The node: signer, controller, pod server and gate.
     pub(crate) node: Stack,
+    /// The workspace slots, when the stack has any. With slots the runner
+    /// is `stratum-runner-fake-slots`.
+    workspace: Option<Workspace>,
     // Last, so every process above is gone before the directories.
     pub(crate) dirs: WorkDirs,
 }
@@ -744,12 +943,122 @@ impl WorkStack {
             proxy_gate: None,
             transcript: std::cell::RefCell::default(),
             node,
+            workspace: None,
             dirs,
         };
         stack.start(Part::Runner);
         stack.start(Part::Proxy);
         stack.node.claim_fresh(sets);
         stack
+    }
+
+    /// A claimed node with `sets`, workspace slots `slots` (each empty,
+    /// unmarked and healthy, see [`Workspace`]), the fake engine holding
+    /// `images` and the wipe image, the fake-slots runner and the proxy.
+    ///
+    /// `sets` should bring `limits.workspace_bytes_per_tenant` down to at
+    /// most [`SLOT_USABLE_BYTES`] (`limits.workspace_bytes_per_tenant=1073741824`),
+    /// or no slot is large enough to reserve. With `initial_clock`,
+    /// `stratumd` runs on the file-backed test clock, as
+    /// [`WorkStack::fresh_with_clock`] does.
+    pub(crate) fn fresh_with_slots(
+        images: Vec<JobImage>,
+        slots: &[&str],
+        sets: &[&str],
+        initial_clock: Option<&str>,
+    ) -> Self {
+        let dirs = WorkDirs::new();
+        let args = Self::controller_args(&dirs, initial_clock);
+        let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, Self::with_wipe_image(images));
+        let node = Stack::start_unclaimed_with_controller_args(args);
+        let mut stack = Self {
+            fake,
+            runner: Service::new("runner", &dirs.logs),
+            proxy: Service::new("proxy", &dirs.logs),
+            proxy_gate: None,
+            transcript: std::cell::RefCell::default(),
+            node,
+            workspace: Some(Workspace::new(slots)),
+            dirs,
+        };
+        stack.start(Part::Runner);
+        stack.start(Part::Proxy);
+        stack.node.claim_fresh(sets);
+        stack
+    }
+
+    /// As [`WorkStack::on_restored`], over `workspace`: the slots, their
+    /// contents and their markers as an earlier stack left them
+    /// ([`WorkStack::take_workspace`]), on a fresh fake engine holding
+    /// `images` and the wipe image. The store is the restored one; the
+    /// markers are not restored with it.
+    #[expect(
+        dead_code,
+        reason = "for the Step 3b-3 restore scenarios (step3b3_restore.rs), written in wave 2; delete this attribute with the first caller"
+    )]
+    pub(crate) fn on_restored_with_workspace(
+        node_dirs: super::stack::Dirs,
+        admin_key: PathBuf,
+        images: Vec<JobImage>,
+        initial_clock: Option<&str>,
+        workspace: Workspace,
+    ) -> Self {
+        let dirs = WorkDirs::new();
+        let args = Self::controller_args(&dirs, initial_clock);
+        let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, Self::with_wipe_image(images));
+        let mut node = Stack::on_with_controller_args(node_dirs, admin_key, args);
+        node.start_all();
+        let mut stack = Self {
+            fake,
+            runner: Service::new("runner", &dirs.logs),
+            proxy: Service::new("proxy", &dirs.logs),
+            proxy_gate: None,
+            transcript: std::cell::RefCell::default(),
+            node,
+            workspace: Some(workspace),
+            dirs,
+        };
+        stack.start(Part::Runner);
+        stack.start(Part::Proxy);
+        stack
+    }
+
+    /// The controller's work flags, with the test clock when one is given.
+    fn controller_args(dirs: &WorkDirs, initial_clock: Option<&str>) -> Vec<OsString> {
+        if let Some(clock) = initial_clock {
+            write_clock_atomic(&dirs.clock_file(), clock);
+            dirs.controller_args_with_clock()
+        } else {
+            dirs.controller_args()
+        }
+    }
+
+    /// `images` and the wipe image, once.
+    fn with_wipe_image(mut images: Vec<JobImage>) -> Vec<JobImage> {
+        if !images.iter().any(|image| image.name == WIPE_IMAGE) {
+            images.push(JobImage::wipe());
+        }
+        images
+    }
+
+    /// The stack's workspace slots. Panics for a stack made without any.
+    pub(crate) fn workspace(&self) -> &Workspace {
+        self.workspace
+            .as_ref()
+            .expect("this stack was made with workspace slots")
+    }
+
+    /// Takes the workspace out of a stack whose processes are stopped
+    /// ([`WorkStack::stop_all`]), to start a restored node over the same
+    /// slots and markers.
+    pub(crate) fn take_workspace(&mut self) -> Workspace {
+        assert!(
+            !self.runner.running(),
+            "stop the stack before taking its workspace"
+        );
+        self.workspace
+            .take()
+            .expect("this stack was made with workspace slots")
     }
 
     /// Starts a complete work stack over restored node directories (`dirs`,
@@ -778,6 +1087,7 @@ impl WorkStack {
             proxy_gate: None,
             transcript: std::cell::RefCell::default(),
             node,
+            workspace: None,
             dirs,
         };
         stack.start(Part::Runner);
@@ -817,6 +1127,7 @@ impl WorkStack {
             proxy_gate: None,
             transcript: std::cell::RefCell::default(),
             node,
+            workspace: None,
             dirs,
         };
         stack.start(Part::Runner);
@@ -852,7 +1163,15 @@ impl WorkStack {
             }
             Part::Fake => self.fake.restart(),
             Part::Runner => {
-                let command = runner_command(&self.dirs, &self.fake.socket, &self.node.node_did);
+                let command = match &self.workspace {
+                    Some(workspace) => slots_runner_command(
+                        &self.dirs,
+                        &self.fake.socket,
+                        &self.node.node_did,
+                        workspace,
+                    ),
+                    None => runner_command(&self.dirs, &self.fake.socket, &self.node.node_did),
+                };
                 self.runner.start(command);
                 let client = self.runner_client();
                 eventually("the runner to answer /v1/info", START, || {
@@ -1643,7 +1962,26 @@ pub(crate) fn result_of(json: &Value) -> Value {
 /// `docker_socket`, with the work directories' socket, lease bridge and
 /// cgroup root, and the default ceilings.
 pub(crate) fn runner_command(dirs: &WorkDirs, docker_socket: &Path, node: &str) -> Command {
-    let mut command = Command::new(work_binaries().runner());
+    serve_command(work_binaries().runner(), dirs, docker_socket, node)
+}
+
+/// `stratum-runner-fake-slots serve`: as [`runner_command`], with
+/// `workspace`'s slots, its root as both the runner's view and the
+/// daemon's, the wipe image, and slot facts read from its facts files.
+pub(crate) fn slots_runner_command(
+    dirs: &WorkDirs,
+    docker_socket: &Path,
+    node: &str,
+    workspace: &Workspace,
+) -> Command {
+    let mut command = serve_command(fake_slots_runner(), dirs, docker_socket, node);
+    command.args(workspace.runner_args());
+    command
+}
+
+/// `<binary> serve` with the flags every runner of the work stack has.
+fn serve_command(binary: &Path, dirs: &WorkDirs, docker_socket: &Path, node: &str) -> Command {
+    let mut command = Command::new(binary);
     command
         .arg("serve")
         .arg("--socket")
@@ -1690,7 +2028,11 @@ fn read_logs(dir: &Path, prefix: &str) -> String {
 mod tests {
     use stratum_node_core::{DidNostr, InstallationId, NostrSecretKey, PodPath, UnixTime};
     use stratum_work_wire::lease::{not_after, LeaseId, LeaseSecret};
-    use stratum_work_wire::runner::{CreateRequest, JobEnv, RunLimits};
+    use stratum_work_wire::runner::{
+        slot_container_name, CreateRequest, JobEnv, ReserveRequest, RunLimits, SlotProblem,
+        SlotRole, LABEL_NODE, LABEL_PROFILE, LABEL_ROLE, LABEL_SLOT, WIPE_PROFILE_VERSION,
+        WIPE_REPORT_TARGET, WORKSPACE_TARGET,
+    };
 
     use super::*;
 
@@ -2159,6 +2501,410 @@ mod tests {
         assert!(
             !stack.reached(Point::LeaseSocket(Some(&"0".repeat(32)))),
             "no such lease"
+        );
+    }
+
+    /// Runs one wipe or check container on `slot` as the runner does: its
+    /// name, labels, command and two bind mounts, at the targets the wire
+    /// crate names. Returns the container's exit code and the report
+    /// file's content.
+    fn run_slot_container(
+        fake: &FakeDocker,
+        workspace: &Workspace,
+        node: &DidNostr,
+        role: SlotRole,
+        slot: &str,
+    ) -> (i64, Vec<u8>) {
+        let reports = workspace.root().join("markers").join("reports");
+        std::fs::create_dir_all(&reports).expect("reports directory");
+        let report = reports.join(format!("{slot}.json"));
+        // Fresh for every container, as the runner makes it.
+        write_file(&report, b"");
+        let name = slot_container_name(node, role, slot);
+        let body = json!({
+            "Image": image_id(WIPE_IMAGE),
+            "User": "65532:65532",
+            "Cmd": [format!("{}-slot", role.as_str())],
+            "Labels": {
+                LABEL_NODE: node.to_string(),
+                LABEL_ROLE: role.as_str(),
+                LABEL_SLOT: slot,
+                LABEL_PROFILE: WIPE_PROFILE_VERSION,
+            },
+            "HostConfig": {
+                "Mounts": [
+                    { "Type": "bind", "Source": workspace.slot_dir(slot), "Target": WORKSPACE_TARGET, "ReadOnly": false },
+                    { "Type": "bind", "Source": report, "Target": WIPE_REPORT_TARGET, "ReadOnly": false },
+                ],
+                "NetworkMode": "none",
+                "LogConfig": { "Type": "none", "Config": {} },
+            },
+        });
+        let (status, created) = fake
+            .call(
+                "POST",
+                &format!("/v1.47/containers/create?name={name}&platform="),
+                Some(&body),
+            )
+            .expect("create answered");
+        assert_eq!(status, 201, "created {name}: {created}");
+        let (status, started) = fake
+            .call("POST", &format!("/v1.47/containers/{name}/start"), None)
+            .expect("start answered");
+        assert_eq!(status, 204, "started {name}: {started}");
+        let exit = eventually("the slot container to exit", START, || {
+            fake.containers()
+                .iter()
+                .find(|c| c["name"] == name.as_str() && c["state"] == "exited")
+                .and_then(|c| c["exit_code"].as_i64())
+        });
+        let (status, _) = fake
+            .call(
+                "DELETE",
+                &format!("/v1.47/containers/{name}?force=true"),
+                None,
+            )
+            .expect("remove answered");
+        assert_eq!(status, 204, "removed {name}");
+        (exit, std::fs::read(&report).expect("read the report file"))
+    }
+
+    /// The fake engine runs the runner's real `check-slot` and `wipe-slot`
+    /// as one-off containers on a temporary slot: the two bind sources
+    /// reach the binary as its flags (so the fake's target literals match
+    /// the wire crate's), the report file comes back, a link out of the
+    /// slot is removed and its target kept, and an injected stop leaves a
+    /// half-wiped slot that the next wipe container empties.
+    #[test]
+    fn e3b_29_the_fake_engine_runs_the_real_wipe_and_check_on_a_temporary_slot() {
+        let dirs = WorkDirs::new();
+        let workspace = Workspace::new(&["slot0", "slot1"]);
+        let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, vec![JobImage::wipe()]);
+        let node = NostrSecretKey::from_bytes(&[7; 32]).expect("key").public();
+        let report_of = |bytes: &[u8]| -> Value {
+            serde_json::from_slice(bytes)
+                .unwrap_or_else(|err| panic!("a report: {err}\n{}", fake.job_output()))
+        };
+
+        // Empty to begin with.
+        let (exit, report) = run_slot_container(&fake, &workspace, &node, SlotRole::Check, "slot0");
+        assert_eq!(exit, 0, "check exits 0:\n{}", fake.job_output());
+        let report = report_of(&report);
+        assert_eq!(report["mode"], "check", "{report}");
+        assert_eq!(report["entries"], 0, "an empty slot: {report}");
+
+        // Plant five entries, one of them a link out of the slot, and
+        // something in the other slot.
+        let slot = workspace.slot_dir("slot0");
+        let outside = dirs.root().join("outside-target");
+        write_file(&outside, b"not in the slot");
+        std::fs::create_dir(slot.join("dir")).expect("dir");
+        write_file(&slot.join("dir/inner"), b"1");
+        write_file(&slot.join("one"), b"2");
+        write_file(&slot.join("two"), b"3");
+        std::os::unix::fs::symlink(&outside, slot.join("link")).expect("link");
+        let other = workspace.slot_dir("slot1").join("other-slot");
+        write_file(&other, b"another slot's data");
+        let (exit, report) = run_slot_container(&fake, &workspace, &node, SlotRole::Check, "slot0");
+        assert_eq!(exit, 0, "check exits 0");
+        let report = report_of(&report);
+        assert_eq!(report["entries"], 4, "dir, one, two and link: {report}");
+        assert!(slot.join("dir/inner").is_file(), "a check removes nothing");
+
+        // A wipe stopped after two removals: exit 137, no report, and the
+        // slot neither full nor empty.
+        fake.inject_env("-wipe-", &["STRATUM_WIPE_STOP_AFTER=2"]);
+        let (exit, report) = run_slot_container(&fake, &workspace, &node, SlotRole::Wipe, "slot0");
+        assert_eq!(exit, 137, "stopped as a killed container exits");
+        assert!(report.is_empty(), "no report from a stopped wipe");
+        let left = |dir: &Path| std::fs::read_dir(dir).expect("list").count();
+        let remaining = left(&slot) + usize::from(slot.join("dir/inner").exists());
+        assert_eq!(remaining, 3, "two of the five entries are gone");
+
+        // The rerun, with nothing injected, finishes and says what it
+        // removed itself.
+        let (exit, report) = run_slot_container(&fake, &workspace, &node, SlotRole::Wipe, "slot0");
+        assert_eq!(exit, 0, "wipe exits 0:\n{}", fake.job_output());
+        let report = report_of(&report);
+        assert_eq!(
+            report,
+            json!({ "mode": "wipe", "version": 1, "outcome": "emptied", "entries_removed": 3, "blocked": [] }),
+            "emptied by the rerun"
+        );
+        assert_eq!(left(&slot), 0, "the slot is empty");
+        assert_eq!(
+            std::fs::read(&outside).expect("the link's target"),
+            b"not in the slot",
+            "the link's target is untouched"
+        );
+        assert_eq!(
+            std::fs::read(&other).expect("the other slot's file"),
+            b"another slot's data",
+            "the other slot is untouched"
+        );
+    }
+
+    /// A workspace is what the runner's start checks ask for, and its
+    /// facts files are the shape the fake probe reads.
+    #[test]
+    fn e3b_28_a_workspace_holds_the_slots_markers_and_facts_the_runner_is_started_on() {
+        let workspace = Workspace::new(&["slot0", "slot7"]);
+        assert_eq!(workspace.slots(), ["slot0", "slot7"], "the slots as given");
+        let markers = workspace.root().join("markers");
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&markers), 0o700, "markers/ is the runner's alone");
+        for slot in workspace.slots() {
+            assert!(workspace.slot_dir(slot).is_dir(), "{slot} is a directory");
+            assert_eq!(mode(&workspace.slot_dir(slot)), 0o700, "{slot}'s mode");
+            assert_eq!(workspace.marker(slot), None, "{slot} is unmarked");
+            assert_eq!(
+                workspace.marker_path(slot),
+                markers.join(slot),
+                "{slot}'s marker path"
+            );
+            assert_eq!(
+                workspace.facts(slot),
+                Workspace::healthy_facts(slot),
+                "{slot} starts healthy"
+            );
+        }
+        let facts = workspace.facts("slot0");
+        assert_eq!(
+            facts,
+            json!({
+                "mount_point": true, "ext4": true, "root_uid": 65532,
+                "total_bytes": SLOT_TOTAL_BYTES, "avail_bytes": SLOT_USABLE_BYTES,
+                "fsid": facts["fsid"],
+            }),
+            "the members of the runner's SlotFacts, and no other"
+        );
+        let fsid = facts["fsid"].as_str().expect("an identity");
+        assert_eq!(fsid.len(), 16, "16 hex digits: {fsid}");
+        assert_ne!(
+            workspace.facts("slot7")["fsid"],
+            facts["fsid"],
+            "each slot is a filesystem of its own"
+        );
+
+        workspace.set_fact("slot7", "mount_point", json!(false));
+        assert_eq!(workspace.facts("slot7")["mount_point"], false, "unmounted");
+        assert_eq!(
+            workspace.facts("slot0")["mount_point"],
+            true,
+            "the other is not"
+        );
+        write_file(&workspace.marker_path("slot0"), br#"{"version":1}"#);
+        assert_eq!(
+            workspace.marker("slot0"),
+            Some(json!({ "version": 1 })),
+            "a marker is read back"
+        );
+    }
+
+    /// Starts the fake-slots runner for `node` on `workspace` against
+    /// `fake`; the service, a client of its socket, and its first
+    /// `/v1/info`.
+    fn start_slots_runner(
+        dirs: &WorkDirs,
+        fake: &FakeDocker,
+        workspace: &Workspace,
+        node: &DidNostr,
+    ) -> (Service, RunnerClient, stratum_work_wire::runner::Info) {
+        let mut runner = Service::new("runner", &dirs.logs);
+        runner.start(slots_runner_command(
+            dirs,
+            &fake.socket,
+            &node.to_string(),
+            workspace,
+        ));
+        let client = RunnerClient::new(dirs.runner_socket());
+        let info = eventually("the runner to answer", START, || {
+            assert!(runner.running(), "the runner exited:\n{}", runner.log());
+            client.info().ok()
+        });
+        (runner, client, info)
+    }
+
+    /// The fake-slots runner starts on a workspace and lists its slots
+    /// from the facts files, read again at every request.
+    #[test]
+    fn e3b_28_the_fake_slots_runner_lists_a_workspaces_slots_from_its_facts_files() {
+        let dirs = WorkDirs::new();
+        let workspace = Workspace::new(&["slot0", "slot1"]);
+        let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, vec![JobImage::wipe()]);
+        let node = NostrSecretKey::from_bytes(&[7; 32]).expect("key").public();
+        let (mut runner, client, info) = start_slots_runner(&dirs, &fake, &workspace, &node);
+        let listed: Vec<_> = info
+            .slots
+            .iter()
+            .map(|slot| {
+                (
+                    slot.slot.as_str(),
+                    slot.total_bytes,
+                    slot.usable_bytes,
+                    slot.marker.is_some(),
+                    slot.wiping,
+                    slot.problem,
+                )
+            })
+            .collect();
+        let healthy = |slot| {
+            (
+                slot,
+                SLOT_TOTAL_BYTES,
+                Some(SLOT_USABLE_BYTES),
+                false,
+                false,
+                None,
+            )
+        };
+        assert_eq!(
+            listed,
+            [healthy("slot0"), healthy("slot1")],
+            "both slots, unmarked and healthy:\n{}",
+            runner.log()
+        );
+
+        // A facts file edited under the running runner is read at the
+        // next request.
+        workspace.set_fact("slot1", "mount_point", json!(false));
+        let info = client.info().expect("info");
+        assert_eq!(
+            info.slots[1].problem,
+            Some(SlotProblem::NotMounted),
+            "the unmounted slot is reported"
+        );
+        runner.stop();
+    }
+
+    /// A reserve through the fake-slots runner runs the real `check-slot`
+    /// as a container of the fake engine, on the slot's own directory,
+    /// before the marker is written; a slot holding an entry gets none.
+    #[test]
+    fn e3b_28_a_reserve_runs_the_real_check_through_the_fake_engine() {
+        let dirs = WorkDirs::new();
+        let workspace = Workspace::new(&["slot0", "slot1"]);
+        let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, vec![JobImage::wipe()]);
+        let node = NostrSecretKey::from_bytes(&[7; 32]).expect("key").public();
+        let owner = NostrSecretKey::from_bytes(&[9; 32]).expect("key").public();
+        let (mut runner, client, _) = start_slots_runner(&dirs, &fake, &workspace, &node);
+
+        // Reserve: the check container is the real check-slot on the
+        // slot's directory.
+        let request = ReserveRequest {
+            owner,
+            generation: 3,
+            min_usable_bytes: 1 << 30,
+        };
+        let reserved = client.reserve("slot0", &request).unwrap_or_else(|err| {
+            panic!("reserved: {err:?}\n{}\n{}", runner.log(), fake.job_output())
+        });
+        assert_eq!(reserved.slot, "slot0", "the slot");
+        assert_eq!(reserved.usable_bytes, SLOT_USABLE_BYTES, "its usable size");
+        let check = slot_container_name(&node, SlotRole::Check, "slot0");
+        let create = fake
+            .requests()
+            .into_iter()
+            .find(|r| {
+                r["route"] == "/containers/create"
+                    && r["query"]
+                        .as_array()
+                        .is_some_and(|q| q.iter().any(|pair| pair[1] == check.as_str()))
+            })
+            .unwrap_or_else(|| panic!("a create of {check}:\n{}", fake.log()));
+        assert_eq!(create["body"]["Cmd"], json!(["check-slot"]), "its command");
+        assert_eq!(
+            create["body"]["Image"],
+            image_id(WIPE_IMAGE),
+            "from the wipe image"
+        );
+        let marker = workspace.marker("slot0").expect("a marker was written");
+        assert_eq!(
+            marker["owner"],
+            owner.to_hex(),
+            "the marker's owner: {marker}"
+        );
+        assert_eq!(marker["generation"], 3, "its generation: {marker}");
+        assert_eq!(
+            workspace.marker("slot1"),
+            None,
+            "the other slot is unmarked"
+        );
+
+        // A slot holding an entry is not empty: no marker.
+        write_file(&workspace.slot_dir("slot1").join("left-behind"), b"data");
+        let other = ReserveRequest {
+            owner: node,
+            generation: 1,
+            min_usable_bytes: 1 << 30,
+        };
+        let refused = client
+            .reserve("slot1", &other)
+            .expect_err("a slot holding data is not reserved");
+        assert_eq!(refused.code(), Some("workspace_mismatch"), "{refused:?}");
+        assert_eq!(refused.field(), Some("not_empty"), "{refused:?}");
+        assert_eq!(workspace.marker("slot1"), None, "no marker was written");
+        runner.stop();
+    }
+
+    /// The whole stack with slots: the node's runner is the fake-slots
+    /// one, on the stack's own workspace, and the workspace can be taken
+    /// out once the stack is stopped.
+    #[test]
+    fn e3b_28_a_work_stack_with_slots_runs_the_fake_slots_runner_on_its_workspace() {
+        let mut stack = WorkStack::fresh_with_slots(
+            vec![JobImage::report()],
+            &["slot0", "slot1"],
+            &["limits.workspace_bytes_per_tenant=1073741824"],
+            None,
+        );
+        let info = stack.runner_client().info().expect("runner info");
+        assert_eq!(
+            info.node.to_string(),
+            stack.node.node_did,
+            "the runner serves this node"
+        );
+        assert_eq!(
+            info.slots
+                .iter()
+                .map(|slot| slot.slot.as_str())
+                .collect::<Vec<_>>(),
+            ["slot0", "slot1"],
+            "the stack's slots"
+        );
+        let mut images: Vec<String> = info.images.iter().map(ToString::to_string).collect();
+        images.sort();
+        let mut expected = vec![image_id("report"), image_id(WIPE_IMAGE)];
+        expected.sort();
+        assert_eq!(images, expected, "the wipe image was added to the engine's");
+        let root = stack.workspace().root();
+        assert!(
+            root.join("markers/reports").is_dir(),
+            "the runner made its report directory in the workspace"
+        );
+        stack.restart(Part::Runner);
+        assert_eq!(
+            stack
+                .runner_client()
+                .info()
+                .expect("runner info")
+                .slots
+                .len(),
+            2,
+            "a restarted runner is the fake-slots one again"
+        );
+        stack.stop_all();
+        let workspace = stack.take_workspace();
+        assert_eq!(workspace.root(), root, "the same workspace, kept");
+        assert!(
+            workspace.slot_dir("slot0").is_dir(),
+            "its slots survive the stack"
         );
     }
 }

@@ -43,6 +43,21 @@
 //!
 //! `HostConfig.Binds` and `HostConfig.StorageOpt` are never sent.
 //!
+//! A job with a workspace has a second mount,
+//! `{ "Target": "/workspace", "Source": "<workspace source>/<slot>", "Type": "bind", "ReadOnly": <mode is read> }`,
+//! and the label `"org.stratum.slot": "<slot>"`.
+//!
+//! **A one-off container's create body** (a wipe or a check on one slot)
+//! differs from a job's in these members only: `"Cmd": ["wipe-slot"]` or
+//! `["check-slot"]` (a job's body has no `Cmd`); `"Env": []`; the labels
+//! `org.stratum.node`, `org.stratum.role` (`wipe` or `check`),
+//! `org.stratum.slot` and `"org.stratum.profile": "wipe/1"`, and no owner,
+//! generation, installation or lease label; exactly two mounts, both
+//! read-write, `<workspace source>/<slot>` at `/workspace` and
+//! `<workspace source>/markers/reports/<slot>.json` at
+//! `/run/stratum-wipe/report.json`; `"Tmpfs": {}`; and fixed limits (1 CPU,
+//! 256 MiB with no swap, 64 processes).
+//!
 //! **The inspect answer** is read for `Id`, `Name` (a leading `/` is
 //! dropped), `Image`, `State.Status` (`created`; `running`, `paused`,
 //! `restarting`, `stopping`; `exited`, `stopped`, `dead`, `removing`), `State.ExitCode`,
@@ -222,6 +237,9 @@ fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
                 .collect(),
         ),
         image: Some(spec.image.as_str().to_owned()),
+        // Sent only for a one-off container: without it the image's own
+        // command runs, as a job's must.
+        cmd: (!spec.cmd.is_empty()).then(|| spec.cmd.clone()),
         labels: Some(
             spec.labels
                 .iter()
@@ -473,6 +491,7 @@ mod tests {
                 .expect("an image id"),
             labels: BTreeMap::from([("org.stratum.lease".to_owned(), "1".to_owned())]),
             env: SpecEnv::new(vec![zeroize::Zeroizing::new("STRATUM_PERIOD=1".to_owned())]),
+            cmd: Vec::new(),
             user: "65532:65532".to_owned(),
             readonly_rootfs: true,
             cap_drop: vec!["ALL".to_owned()],
@@ -518,6 +537,27 @@ mod tests {
             body["Healthcheck"]["Test"],
             serde_json::json!(["NONE"]),
             "image healthcheck disabled so lease secret cannot leak into inspect history"
+        );
+    }
+
+    #[test]
+    fn e3b_29_the_create_body_names_a_command_only_for_a_one_off_container() {
+        let job = serde_json::to_value(create_body(&spec())).expect("serialises");
+        assert!(
+            job.get("Cmd").is_none(),
+            "a job's body has no Cmd, so the image's own command runs: {job}"
+        );
+        let mut oneoff = spec();
+        oneoff.cmd = vec!["wipe-slot".to_owned()];
+        let body = serde_json::to_value(create_body(&oneoff)).expect("serialises");
+        assert_eq!(
+            body["Cmd"],
+            serde_json::json!(["wipe-slot"]),
+            "a one-off container runs the runner's subcommand"
+        );
+        assert!(
+            body.get("Entrypoint").is_none(),
+            "the image's entry point is never replaced"
         );
     }
 }

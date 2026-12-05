@@ -1,4 +1,4 @@
-# Stratum, Step 3b-2: the tenant project, one service, the runner. It runs on
+# Stratum, Step 3b: the tenant project, one service, the runner. It runs on
 # the tenant daemon (rootless Docker, its own user), started as that user,
 # never on the node's daemon. See deploy/README.md, "The tenant project".
 #
@@ -24,6 +24,13 @@
 # The ceilings default to the contract's and should equal the node's
 # configured limits.job_max_* (the controller checks against those).
 #
+# Workspace slots (Step 3b-3) are not in this file. A node whose host has
+# slots (deploy/host/README.md, item 7) adds the override, which mounts the
+# workspace root and names the slots:
+#   docker compose -f deploy/tenant-compose.yml \
+#     -f deploy/tenant-compose.workspace.yml --env-file <env file> up -d
+# Without it the runner has no slots and runs exactly as in Step 3b-2.
+#
 # A trial project beside the operator's takes its own project name and its
 # own bridges:
 #   COMPOSE_PROJECT_NAME=<trial>-tenant docker compose -f deploy/tenant-compose.yml \
@@ -42,6 +49,11 @@ services:
       target: runner
     image: stratum-runner:0.1.0-alpha.4
     restart: unless-stopped
+    # How the runner finds its own container, and so its own image: the wipe
+    # and emptiness checks of a workspace slot run from that image. Unused
+    # without slots; set here so adding the override later changes no label.
+    labels:
+      org.stratum.runner: ${STRATUM_NODE_DID:?set STRATUM_NODE_DID to the node's did:nostr}
     # Container UID 0 is the tenant daemon user on the host, the only
     # identity the daemon's socket admits (container UID 65532 is refused).
     user: "0:0"

@@ -19,8 +19,15 @@ use crate::docker::DockerBackend;
 use crate::profile::normalise;
 use crate::server::{bind_socket, serve};
 use crate::service::{Runner, RunnerConfig};
-use crate::slots::{SlotsConfig, DEFAULT_WORKSPACE_ROOT};
+use crate::slots::ops::own_image;
+#[cfg(any(test, feature = "fake"))]
+use crate::slots::FakeSlotProbe;
+use crate::slots::{FsSlotProbe, SlotProbe, SlotStore, SlotsConfig, DEFAULT_WORKSPACE_ROOT};
 use crate::validate::Ceilings;
+
+/// The file the container runtime writes the container's own ID prefix
+/// to, as its hostname.
+const HOSTNAME_FILE: &str = "/etc/hostname";
 
 /// The flags of `serve`.
 #[derive(Debug, Clone, clap::Args)]
@@ -204,20 +211,49 @@ fn check_probe(probe: &ProbeKind) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The probe `serve` reads slot facts with.
+fn open_probe(kind: &ProbeKind, slots: &SlotsConfig) -> anyhow::Result<Box<dyn SlotProbe>> {
+    match kind {
+        ProbeKind::Filesystem => {
+            let probe = FsSlotProbe::open(slots.workspace_root()).with_context(|| {
+                format!(
+                    "the workspace root {} is not a directory",
+                    slots.workspace_root().display()
+                )
+            })?;
+            Ok(Box::new(probe))
+        }
+        #[cfg(any(test, feature = "fake"))]
+        ProbeKind::FakeFacts(dir) => Ok(Box::new(FakeSlotProbe::new(dir))),
+    }
+}
+
+/// Opens the slots of a runner started with any: the image of one-off
+/// containers (`--wipe-image`, or the runner's own, found through its
+/// hostname) and the workspace root's start checks.
+async fn open_slots(
+    slots: SlotsConfig,
+    probe: &ProbeKind,
+    backend: &DockerBackend,
+    node: &DidNostr,
+) -> anyhow::Result<SlotStore> {
+    let probe = open_probe(probe, &slots)?;
+    let image = if let Some(image) = slots.wipe_image() {
+        image.clone()
+    } else {
+        let hostname = std::fs::read_to_string(HOSTNAME_FILE)
+            .with_context(|| format!("read {HOSTNAME_FILE} to find the runner's own image"))?;
+        own_image(backend, node, &hostname)
+            .await
+            .context("the runner's own image is needed for wipe and check containers")?
+    };
+    SlotStore::open(slots, probe, image).context("the workspace slots are refused")
+}
+
 async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     let ceilings = args.ceilings()?;
     let slots = args.slots_config()?;
     check_probe(&probe)?;
-    if !slots.is_empty() {
-        // Step 3b-3 wave 1 builds the slot service. Until it lands a
-        // runner told to serve slots refuses to start: starting without
-        // them would report no slot while the operator believes it has
-        // some.
-        bail!(
-            "workspace slots are not built in this runner yet; start it without --slots (asked for: {})",
-            slots.slots().join(",")
-        );
-    }
     if !args.cgroup_root.is_dir() {
         bail!(
             "the cgroup slice mount {} is not a directory",
@@ -231,9 +267,14 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         lease_bridge: args.lease_bridge,
         ceilings,
     };
-    let runner = Runner::start(config, backend, FsCgroupReader::new(args.cgroup_root))
-        .await
-        .context("the runner refuses to start")?;
+    let cgroup = FsCgroupReader::new(args.cgroup_root);
+    let runner = if slots.is_empty() {
+        Runner::start(config, backend, cgroup).await
+    } else {
+        let store = open_slots(slots, &probe, &backend, &config.node).await?;
+        Runner::start_with_slots(config, backend, cgroup, store).await
+    }
+    .context("the runner refuses to start")?;
     let runner = Arc::new(runner);
     let listener =
         bind_socket(&args.socket).with_context(|| format!("bind {}", args.socket.display()))?;
@@ -241,6 +282,7 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         node = %runner.node(),
         boot = %runner.boot(),
         socket = %args.socket.display(),
+        slots = %args.slots,
         "runner serving"
     );
     serve(listener, runner, shutdown())

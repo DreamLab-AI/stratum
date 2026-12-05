@@ -109,7 +109,9 @@ impl Session {
     /// [`CliError::Usage`] for a lifetime over 30 days or under one second,
     /// [`CliError::Refused`] when the response names another subject or
     /// node, and key, transport, protocol and server errors
-    /// (`invitations_disabled` among them).
+    /// (`invitations_disabled` among them; `pod_data_present` and
+    /// `workspace_present` for a key whose earlier pod data has not been
+    /// purged, or whose earlier workspace slot has not been wiped).
     pub fn invite_create(&self, options: &InviteOptions) -> Result<u8, CliError> {
         if let Some(lifetime) = options.expires_in {
             if lifetime > MAX_INVITATION_LIFETIME || lifetime.is_zero() {

@@ -1,9 +1,12 @@
 //! The fixed job profile, and its normalised, versioned form (`job/1`).
 //!
-//! [`build_spec`] is the only constructor of a [`ContainerSpec`]: the
-//! profile lives here, in code, and no request field can change it. The
-//! controller supplies only the lease, owner, generation, installation,
-//! image, limits and the job's fixed environment.
+//! [`build_spec`] and [`oneoff_spec`] are the only constructors of a
+//! [`ContainerSpec`]: the profiles live here, in code, and no request
+//! field can change them. For a job the controller supplies only the
+//! lease, owner, generation, installation, image, limits, the job's fixed
+//! environment and, through [`mount_workspace`], the owner's slot and its
+//! mode. A one-off container ([`oneoff_spec`], profile `wipe/1`) takes
+//! nothing from a request but the slot's name.
 //!
 //! [`expected`] turns a spec into the [`NormalisedProfile`] a correct
 //! daemon should report, and [`normalise`] turns a daemon's inspect output
@@ -18,10 +21,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use stratum_node_core::DidNostr;
+use stratum_node_core::{DidNostr, ImageId, WorkspaceMode};
 use stratum_work_wire::runner::{
-    container_name, CreateRequest, LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE,
-    LABEL_OWNER, LABEL_PROFILE, PROFILE_VERSION,
+    container_name, slot_container_name, CreateRequest, SlotRole, LABEL_GENERATION,
+    LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE,
+    LABEL_SLOT, PROFILE_VERSION, WIPE_PROFILE_VERSION, WIPE_REPORT_TARGET, WORKSPACE_TARGET,
 };
 
 use crate::backend::{BindMount, ContainerSpec, SpecEnv};
@@ -85,6 +89,7 @@ pub fn build_spec(node: &DidNostr, lease_bridge: &str, request: &CreateRequest) 
         image: request.image_id.clone(),
         labels,
         env: SpecEnv::new(request.env.to_env()),
+        cmd: Vec::new(),
         user: JOB_USER.to_owned(),
         readonly_rootfs: true,
         cap_drop: vec!["ALL".to_owned()],
@@ -103,6 +108,115 @@ pub fn build_spec(node: &DidNostr, lease_bridge: &str, request: &CreateRequest) 
         memory_swap: memory,
         pids_limit: signed(limits.pids),
         nano_cpus: signed(stratum_node_core::MilliCpus::new(limits.cpus_milli).nano_cpus()),
+        log_driver: "none".to_owned(),
+        restart_policy: "no".to_owned(),
+    }
+}
+
+/// Adds a workspace slot to a job's spec: one more bind mount,
+/// `slot_source` at `/workspace`, read-only unless `mode` is
+/// [`WorkspaceMode::Write`], and the label `org.stratum.slot`.
+///
+/// `slot_source` is the slot's directory as the tenant daemon resolves it
+/// ([`crate::slots::SlotsConfig::slot_source`]). Call it only after the
+/// slot's marker and filesystem have been checked for this job's owner and
+/// generation: this function checks nothing.
+pub fn mount_workspace(
+    spec: &mut ContainerSpec,
+    slot: &str,
+    slot_source: &str,
+    mode: WorkspaceMode,
+) {
+    spec.mounts.push(BindMount {
+        source: slot_source.to_owned(),
+        target: WORKSPACE_TARGET.to_owned(),
+        read_only: mode != WorkspaceMode::Write,
+    });
+    spec.labels.insert(LABEL_SLOT.to_owned(), slot.to_owned());
+}
+
+/// The memory of a one-off container: 256 MiB, with no swap.
+const ONEOFF_MEMORY_BYTES: i64 = 256 * 1024 * 1024;
+/// The process limit of a one-off container.
+const ONEOFF_PIDS: i64 = 64;
+/// The CPU limit of a one-off container: one CPU.
+const ONEOFF_NANO_CPUS: i64 = 1_000_000_000;
+
+/// The bind sources of a one-off container, as the tenant daemon resolves
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OneOffSources<'a> {
+    /// The slot's directory ([`crate::slots::SlotsConfig::slot_source`]).
+    pub slot: &'a str,
+    /// The slot's report file
+    /// ([`crate::slots::SlotsConfig::report_source`]).
+    pub report: &'a str,
+}
+
+/// Builds the spec of a wipe or check container on one slot (profile
+/// `wipe/1`).
+///
+/// It runs `image` (the runner's own) with the command `wipe-slot` or
+/// `check-slot`, as the job user, with the job profile's confinement:
+/// read-only root, every capability dropped, `no-new-privileges`, no
+/// network, private namespaces, logging off, no restart. Its only mounts
+/// are the slot at `/workspace` and the report file at
+/// `/run/stratum-wipe/report.json`, both read-write. It carries the node,
+/// role, slot and profile labels and no owner, generation, installation or
+/// lease label, so no owner stop, list or reconcile acts on it.
+///
+/// The limits (1 CPU, 256 MiB, 64 processes) are hygiene, not a boundary:
+/// the code is the runner's own and the container holds no secret.
+pub fn oneoff_spec(
+    node: &DidNostr,
+    role: SlotRole,
+    slot: &str,
+    image: &ImageId,
+    sources: OneOffSources<'_>,
+) -> ContainerSpec {
+    let command = match role {
+        SlotRole::Check => "check-slot",
+        // `SlotRole` is another crate's open enum; every role that is not
+        // the read-only check is the wipe.
+        _ => "wipe-slot",
+    };
+    let labels = BTreeMap::from([
+        (LABEL_NODE.to_owned(), node.to_string()),
+        (LABEL_ROLE.to_owned(), role.as_str().to_owned()),
+        (LABEL_SLOT.to_owned(), slot.to_owned()),
+        (LABEL_PROFILE.to_owned(), WIPE_PROFILE_VERSION.to_owned()),
+    ]);
+    ContainerSpec {
+        name: slot_container_name(node, role, slot),
+        image: image.clone(),
+        labels,
+        env: SpecEnv::default(),
+        cmd: vec![command.to_owned()],
+        user: JOB_USER.to_owned(),
+        readonly_rootfs: true,
+        cap_drop: vec!["ALL".to_owned()],
+        security_opt: vec!["no-new-privileges".to_owned()],
+        network_mode: "none".to_owned(),
+        ipc_mode: "private".to_owned(),
+        pid_mode: String::new(),
+        cgroupns_mode: "private".to_owned(),
+        mounts: vec![
+            BindMount {
+                source: sources.slot.to_owned(),
+                target: WORKSPACE_TARGET.to_owned(),
+                read_only: false,
+            },
+            BindMount {
+                source: sources.report.to_owned(),
+                target: WIPE_REPORT_TARGET.to_owned(),
+                read_only: false,
+            },
+        ],
+        tmpfs: BTreeMap::new(),
+        memory: ONEOFF_MEMORY_BYTES,
+        memory_swap: ONEOFF_MEMORY_BYTES,
+        pids_limit: ONEOFF_PIDS,
+        nano_cpus: ONEOFF_NANO_CPUS,
         log_driver: "none".to_owned(),
         restart_policy: "no".to_owned(),
     }

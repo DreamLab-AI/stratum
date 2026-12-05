@@ -756,7 +756,7 @@ slot_status() { # NAME -> 0 healthy; S_MSG describes it
     own=$(stat -c '%u:%g %a' -- "$mnt")
     [[ $own == "$TMU:$TMG 700" ]] || { S_MSG="$n: filesystem root is $own, expected $TMU:$TMG 700"; return 1; }
     usable=$(usable_bytes "$mnt")
-    S_MSG="$n: file $size bytes ($(mib "$size")), usable $usable bytes ($(mib "$usable")), overhead $(pct1 $((size - usable)) "$size")%"
+    S_MSG="$n: file $size bytes ($(mib "$size")), usable $usable bytes ($(mib "$usable")), overhead $((size - usable)) bytes ($(pct1 $((size - usable)) "$size")%)"
     if [[ -n $USABLE ]] && ((usable < USABLE)); then S_MSG="$S_MSG, BELOW the requested $USABLE"; return 1; fi
     return 0
 }
@@ -1301,6 +1301,7 @@ do_add_slots() {
     if ((count >= SLOTS)); then
         ((count > SLOTS)) && out "note: $count slots exist, more than the $SLOTS requested; none is removed."
         if ((CHANGED == 0)); then out "add-slots: nothing to do; $count slot(s) present. Nothing was changed."; fi
+        slots_next_steps
         return 0
     fi
     i=0
@@ -1314,7 +1315,24 @@ do_add_slots() {
         i=$((i + 1))
     done
     if [[ $DRY_RUN == 1 ]]; then out "add-slots (dry run): the slots above marked 'would' would be created."
-    else out "add-slots: done; $count slot(s) present. Members are told the usable size, never the file size."; fi
+    else
+        out "add-slots: done; $count slot(s) present. Members are told the usable size, never the file size."
+        slots_next_steps
+    fi
+}
+
+# What the operator sets after add-slots: the runner learns its slots from
+# the tenant project's env file, not from this script.
+slots_next_steps() {
+    local n list=''
+    for n in $(existing_slots); do list=${list:+$list,}$n; done
+    [[ -n $list ]] || return 0
+    out "next, in the tenant project's env file (deploy/tenant-compose.workspace.yml reads it):"
+    detail "STRATUM_WORKSPACE_ROOT=$WS_ROOT"
+    detail "STRATUM_SLOTS=$list"
+    out "then restart the tenant project with the workspace override (as the tenant daemon user):"
+    detail "docker compose -f deploy/tenant-compose.yml -f deploy/tenant-compose.workspace.yml --env-file <tenant env file> up -d"
+    out "the node's limits.workspace_bytes_per_tenant must be $USABLE, the --usable-size given here: a slot below it is never reserved."
 }
 
 # ---------------------------------------------------------------------------
@@ -1339,6 +1357,29 @@ expected_dir() { # SCOPE KIND -> the path this record must have, from the argume
     esac
 }
 
+# The runner keeps scratch in markers/: reports/<slot>.json, written by a
+# wipe or check container, and .tmp-* files left by an interrupted marker
+# write. undo clears them so markers/ can be removed, but only when nothing
+# else is there: a marker names an owner whose data may still exist, and is
+# removed only with its slot (undo_slot).
+clear_runner_scratch() { # ITEM NAME MARKERS_DIR
+    local item=$1 name=$2 m=$3 reports=$3/reports
+    [[ -z $(find "$m" -mindepth 1 -maxdepth 1 ! -name reports ! -name '.tmp-*' -print -quit) ]] || return 0
+    if [[ -e $reports || -L $reports ]]; then
+        [[ -d $reports && ! -L $reports ]] || return 0
+        [[ -z $(find "$reports" -mindepth 1 -maxdepth 1 \( ! -name '*.json' -o -type d \) -print -quit) ]] || return 0
+    fi
+    [[ -n $(find "$m" -mindepth 1 -maxdepth 1 -print -quit) ]] || return 0
+    if [[ -d $reports ]]; then
+        run find "$reports" -mindepth 1 -maxdepth 1 -name '*.json' ! -type d -delete ||
+            { undo_fail "$item" "$name" "cannot clear $reports"; return 0; }
+        run rmdir -- "$reports" || { undo_fail "$item" "$name" "rmdir $reports failed"; return 0; }
+    fi
+    run find "$m" -mindepth 1 -maxdepth 1 -name '.tmp-*' ! -type d -delete ||
+        { undo_fail "$item" "$name" "cannot clear $m"; return 0; }
+    undo_line "$item" "$name" "$(verb clear cleared) the runner's scratch in $m (report files and unfinished marker writes; no marker)"
+}
+
 undo_dir_record() { # ITEM NAME SCOPE KIND PATH
     local item=$1 name=$2 scope=$3 kind=$4 p=$5 want
     want=$(expected_dir "$scope" "$kind" || true)
@@ -1348,6 +1389,7 @@ undo_dir_record() { # ITEM NAME SCOPE KIND PATH
     fi
     if [[ ! -e $p ]]; then state_del "dir $scope $kind $p"; undo_line "$item" "$name" "already gone: $p"; return 0; fi
     [[ -d $p && ! -L $p ]] || { undo_fail "$item" "$name" "$p is not a directory; left in place"; return 0; }
+    if [[ $kind == markers ]]; then clear_runner_scratch "$item" "$name" "$p"; fi
     if [[ -n $(find "$p" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
         if [[ $DRY_RUN == 1 ]]; then
             undo_line "$item" "$name" "would remove $p if the steps above leave it empty (it is not empty now)"

@@ -1,8 +1,10 @@
 //! E3b.33, with E3b.4's process identity: `deploy/compose.yml` (the node
 //! project) and `deploy/tenant-compose.yml` (the tenant project, 3b-2) read
 //! as YAML and checked against the Step 3b-2 table of services, networks,
-//! mounts and process identity; `deploy/Dockerfile` read for the volumes
-//! each image declares and for the binaries each stage runs; and
+//! mounts and process identity; `deploy/tenant-compose.workspace.yml` (the
+//! workspace override, 3b-3) checked against the base file it extends;
+//! `deploy/Dockerfile` read for the volumes each image declares, for the
+//! binaries each stage runs and for build lines that turn a feature on; and
 //! `deploy/registry-workspace.sh` read for the crates the image workspace
 //! holds.
 //!
@@ -176,6 +178,8 @@ struct BindForm {
     long: bool,
     /// `bind.create_host_path`, if written.
     create_host_path: Option<bool>,
+    /// `bind.propagation`, if written.
+    propagation: Option<String>,
 }
 
 /// Parses one entry of a service's `volumes:` list.
@@ -280,6 +284,9 @@ struct Service {
     profiles: Vec<String>,
     entrypoint: Vec<String>,
     command: Vec<String>,
+    /// Labels, from the mapping form or the `key=value` list form; a value
+    /// that is a variable is reduced by [`variable_name`].
+    labels: BTreeMap<String, String>,
 }
 
 /// The parsed project.
@@ -344,6 +351,35 @@ fn parse_service(node: &Yaml, problems: &mut Vec<String>, name: &str) -> Service
     svc.command = strings(&node["command"])
         .map(|r| note(problems, name, "command", r))
         .unwrap_or_default();
+    match &node["labels"] {
+        Yaml::BadValue => {}
+        Yaml::Hash(map) => {
+            for (key, value) in map {
+                match (key.as_str(), value.as_str()) {
+                    (Some(key), Some(value)) => {
+                        svc.labels.insert(key.to_owned(), variable_name(value));
+                    }
+                    _ => problems.push(format!("{name}: label {key:?}: {value:?}")),
+                }
+            }
+        }
+        Yaml::Array(_) => {
+            for entry in note(
+                problems,
+                name,
+                "labels",
+                strings(&node["labels"]).expect("present"),
+            ) {
+                match entry.split_once('=') {
+                    Some((key, value)) => {
+                        svc.labels.insert(key.to_owned(), variable_name(value));
+                    }
+                    None => problems.push(format!("{name}: label `{entry}` has no value")),
+                }
+            }
+        }
+        other => problems.push(format!("{name}: labels is {other:?}")),
+    }
     match &node["networks"] {
         Yaml::BadValue => {}
         Yaml::Array(_) => {
@@ -390,6 +426,9 @@ fn parse_service(node: &Yaml, problems: &mut Vec<String>, name: &str) -> Service
                                 },
                                 long: matches!(item, Yaml::Hash(_)),
                                 create_host_path: item["bind"]["create_host_path"].as_bool(),
+                                propagation: item["bind"]["propagation"]
+                                    .as_str()
+                                    .map(str::to_owned),
                             });
                         }
                         svc.mounts.insert(mount);
@@ -1109,6 +1148,7 @@ const TENANT_ALLOWED_KEYS: &[&str] = &[
     "build",
     "image",
     "restart",
+    "labels",
     "command",
     "volumes",
     "network_mode",
@@ -1260,6 +1300,33 @@ fn check_tenant(tenant: &str, compose: &str, dockerfile: &str) -> Vec<String> {
             problems.push(format!("runner: {flag} {value:?}, expected {want}"));
         }
     }
+    // The one label: how a runner with slots finds its own container, and
+    // so the image its wipe and check containers run from (3b-3). It names
+    // the node, as `--node` does.
+    if runner.labels != runner_labels() {
+        problems.push(format!(
+            "runner: labels {:?}, expected {:?}",
+            runner.labels,
+            runner_labels()
+        ));
+    }
+    // Without the override the runner is 3b-2's: no slot flag, and no bind
+    // that propagates mounts.
+    for arg in &runner.command {
+        if WORKSPACE_FLAGS.iter().any(|flag| arg.starts_with(flag)) {
+            problems.push(format!(
+                "runner: {arg} belongs to the workspace override, not the base file"
+            ));
+        }
+    }
+    for bind in &runner.binds {
+        if bind.propagation.is_some() {
+            problems.push(format!(
+                "runner: bind at {} sets propagation {:?} in the base file",
+                bind.target, bind.propagation
+            ));
+        }
+    }
     // The two projects name the same bridges: the lease bridge the runner
     // gives the daemon is the one the proxy makes sockets in, and the
     // runner bridge it binds is the one the controller mounts.
@@ -1292,6 +1359,214 @@ fn check_tenant(tenant: &str, compose: &str, dockerfile: &str) -> Vec<String> {
         }
     } else {
         problems.push("node project does not parse".to_owned());
+    }
+    problems
+}
+
+/// The workspace root, as the tenant daemon resolves it.
+const WORKSPACE_ROOT: &str = "${STRATUM_WORKSPACE_ROOT}";
+/// Where the runner sees the workspace root.
+const WORKSPACE_TARGET: &str = "/run/workspaces";
+/// The flags only the workspace override gives the runner.
+const WORKSPACE_FLAGS: &[&str] = &[
+    "--workspace-root",
+    "--workspace-source",
+    "--slots",
+    "--wipe-image",
+];
+/// The keys the override's runner may carry: Compose replaces `command`
+/// and merges the other two into the base file's.
+const OVERRIDE_ALLOWED_KEYS: &[&str] = &["labels", "command", "volumes"];
+
+/// The runner's one label.
+fn runner_labels() -> BTreeMap<String, String> {
+    BTreeMap::from([(
+        "org.stratum.runner".to_owned(),
+        "${STRATUM_NODE_DID}".to_owned(),
+    )])
+}
+
+/// A command word with its variable reduced to its name, also after a
+/// `--flag=` prefix: `--slots=${STRATUM_SLOTS:?…}` is `--slots=${STRATUM_SLOTS}`.
+fn command_word(word: &str) -> String {
+    match word.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => {
+            format!("{flag}={}", variable_name(value))
+        }
+        _ => variable_name(word),
+    }
+}
+
+/// Checks `deploy/tenant-compose.workspace.yml` (3b-3, plan 3.9) against
+/// the base tenant file it is layered on and against the node project.
+/// Returns every violation found.
+///
+/// Compose replaces `command` and merges `volumes` by target, so the
+/// override must restate the base command exactly and then add its own
+/// flags, and must add exactly one mount.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the whole override table, rule by rule, so each violation is reported"
+)]
+fn check_workspace_override(overlay: &str, tenant: &str, compose: &str) -> Vec<String> {
+    let (project, mut problems) = match parse_project(overlay) {
+        Ok(parsed) => parsed,
+        Err(err) => return vec![err],
+    };
+    let base = match parse_project(tenant) {
+        Ok((base, _)) => base,
+        Err(err) => return vec![format!("base tenant file: {err}")],
+    };
+    let Some(base_runner) = base.services.get("runner") else {
+        return vec!["base tenant file has no runner".to_owned()];
+    };
+    // The override renames nothing and defines nothing of its own.
+    if project.name.is_some() {
+        problems.push(format!(
+            "override sets the project name {:?}; the base file's stands",
+            project.name
+        ));
+    }
+    if !project.networks.is_empty() || !project.volumes.is_empty() {
+        problems.push(format!(
+            "override defines networks {:?} or volumes {:?}",
+            project.networks.keys().collect::<Vec<_>>(),
+            project.volumes.keys().collect::<Vec<_>>()
+        ));
+    }
+    let names: Vec<&str> = project.services.keys().map(String::as_str).collect();
+    if names != ["runner"] {
+        problems.push(format!(
+            "override services {names:?}, expected [\"runner\"]"
+        ));
+    }
+    let Some(runner) = project.services.get("runner") else {
+        return problems;
+    };
+    for key in &runner.keys {
+        if !OVERRIDE_ALLOWED_KEYS.contains(&key.as_str()) {
+            problems.push(format!("override runner: unexpected key `{key}`"));
+        }
+    }
+    if runner.labels != runner_labels() {
+        problems.push(format!(
+            "override runner: labels {:?}, expected {:?}",
+            runner.labels,
+            runner_labels()
+        ));
+    }
+    // The command: the base file's, word for word, then exactly the three
+    // workspace flags.
+    let base_len = base_runner.command.len();
+    if runner.command.len() < base_len || runner.command[..base_len] != base_runner.command[..] {
+        problems.push(format!(
+            "override runner: command does not begin with the base command, word for word; \
+             base {:?}; override {:?}",
+            base_runner.command, runner.command
+        ));
+    } else {
+        let added: Vec<String> = runner.command[base_len..]
+            .iter()
+            .map(|word| command_word(word))
+            .collect();
+        let want = [
+            "--workspace-root",
+            WORKSPACE_TARGET,
+            "--workspace-source",
+            WORKSPACE_ROOT,
+            "--slots=${STRATUM_SLOTS}",
+        ];
+        if added != want {
+            problems.push(format!(
+                "override runner: flags added to the base command {added:?}, expected {want:?}"
+            ));
+        }
+        // An unset variable must stop Compose, never start a runner with an
+        // empty slot list or an empty source.
+        for word in &runner.command[base_len..] {
+            if word.contains("${") && !word.contains(":?") {
+                problems.push(format!(
+                    "override runner: `{word}` does not use the `:?` form, so an unset value would pass"
+                ));
+            }
+        }
+    }
+    // The one mount it adds: the workspace root, read-write, long form,
+    // never created, and following later mounts on the host.
+    let want: BTreeSet<Mount> = BTreeSet::from([Mount {
+        kind: Kind::Bind,
+        source: WORKSPACE_ROOT.to_owned(),
+        target: WORKSPACE_TARGET.to_owned(),
+        read_only: false,
+    }]);
+    if runner.mounts != want {
+        let extra: Vec<&Mount> = runner.mounts.difference(&want).collect();
+        let missing: Vec<&Mount> = want.difference(&runner.mounts).collect();
+        problems.push(format!(
+            "override runner: mounts differ; extra {extra:?}; missing {missing:?}"
+        ));
+    }
+    problems.extend(bind_form_problems("override runner", runner));
+    for bind in &runner.binds {
+        if bind.target == WORKSPACE_TARGET && bind.propagation.as_deref() != Some("rslave") {
+            problems.push(format!(
+                "override runner: bind at {WORKSPACE_TARGET} has propagation {:?}, not rslave",
+                bind.propagation
+            ));
+        }
+    }
+    // The base file keeps its own mounts: the override's target is new.
+    if base_runner
+        .mounts
+        .iter()
+        .any(|m| m.target == WORKSPACE_TARGET)
+    {
+        problems.push(format!(
+            "base runner already mounts {WORKSPACE_TARGET}; the override must add it"
+        ));
+    }
+    // No service of the node project mounts the workspace root or names it.
+    match parse_project(compose) {
+        Ok((node_project, _)) => {
+            for (name, svc) in &node_project.services {
+                for mount in &svc.mounts {
+                    if mount.source == WORKSPACE_ROOT || mount.target == WORKSPACE_TARGET {
+                        problems.push(format!(
+                            "node project: {name} mounts the workspace root ({mount:?})"
+                        ));
+                    }
+                }
+            }
+            if compose.contains("STRATUM_WORKSPACE_ROOT") {
+                problems.push("node project names STRATUM_WORKSPACE_ROOT".to_owned());
+            }
+        }
+        Err(err) => problems.push(format!("node project does not parse: {err}")),
+    }
+    problems
+}
+
+/// Every `RUN` instruction that calls cargo with a feature flag. The image
+/// build names packages and binaries only: the runner's `fake` feature
+/// (the wipe's stop hook and the fake slot probe) must never reach a
+/// shipped binary (3b-3, plan 3.9 and risk 5).
+fn cargo_feature_flags(dockerfile: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (stage, instructions) in dockerfile_stages(dockerfile) {
+        for instruction in instructions {
+            let mut words = instruction.split_whitespace();
+            if words.next() != Some("RUN") || !instruction.contains("cargo") {
+                continue;
+            }
+            for word in words {
+                let flag = word.split('=').next().unwrap_or(word);
+                if matches!(flag, "--features" | "--all-features" | "-F") {
+                    problems.push(format!(
+                        "stage {stage}: a cargo line carries {word}: {instruction}"
+                    ));
+                }
+            }
+        }
     }
     problems
 }
@@ -1978,6 +2253,263 @@ fn e3b_33_check_refuses_runner_lease_bridge_mismatch() {
         "      - ${STRATUM_OTHER_LEASE_BRIDGE:?x}\n",
     );
     assert_refused(&problems, "is not the proxy's lease bridge");
+}
+
+/// The runner without its label is refused: with slots it could not find
+/// its own image.
+#[test]
+fn e3b_33_check_refuses_runner_without_its_label() {
+    let problems = tenant_violations_after(
+        "      org.stratum.runner: ${STRATUM_NODE_DID:?set STRATUM_NODE_DID to the node's did:nostr}\n",
+        "      org.stratum.other: x\n",
+    );
+    assert_refused(&problems, "runner: labels");
+}
+
+/// A slot flag in the base file is refused: slots come with the override.
+#[test]
+fn e3b_33_check_refuses_a_slot_flag_in_the_base_file() {
+    let problems = tenant_violations_after(
+        "      - ${STRATUM_RUNNER_MAX_TMP_BYTES:-1073741824}\n",
+        "      - ${STRATUM_RUNNER_MAX_TMP_BYTES:-1073741824}\n      - --slots=slot0\n",
+    );
+    assert_refused(&problems, "--slots=slot0 belongs to the workspace override");
+}
+
+/// E3b.33 (runner, 3b-3): the real `deploy/tenant-compose.workspace.yml`
+/// restates the base command and adds the three workspace flags, adds the
+/// workspace root as the runner's one new mount (long form, never created,
+/// `rslave`), and no service of the node project mounts it.
+#[test]
+fn e3b_33_workspace_override_adds_only_the_workspace_root_and_its_flags() {
+    let problems = check_workspace_override(
+        &deploy_file("tenant-compose.workspace.yml"),
+        &deploy_file("tenant-compose.yml"),
+        &deploy_file("compose.yml"),
+    );
+    assert!(
+        problems.is_empty(),
+        "deploy/tenant-compose.workspace.yml breaks the override table:\n{}",
+        problems.join("\n")
+    );
+}
+
+/// E3b.33 (runner, 3b-3): layered as Compose layers them, the runner has
+/// the base file's three mounts and the workspace root, and nothing else.
+#[test]
+fn e3b_33_the_runner_with_the_override_has_exactly_four_mounts() {
+    let (base, _) = parse_project(&deploy_file("tenant-compose.yml")).expect("base");
+    let (overlay, _) =
+        parse_project(&deploy_file("tenant-compose.workspace.yml")).expect("override");
+    let mut targets: Vec<String> = base.services["runner"]
+        .mounts
+        .iter()
+        .chain(&overlay.services["runner"].mounts)
+        .map(|mount| format!("{:?} {} at {}", mount.kind, mount.source, mount.target))
+        .collect();
+    targets.sort();
+    assert_eq!(
+        targets,
+        [
+            "Bind ${STRATUM_RUNNER_BRIDGE} at /run/runner",
+            "Bind ${STRATUM_TENANT_CGROUP_SLICE} at /run/cgroup-tenant",
+            "Bind ${STRATUM_TENANT_DOCKER_SOCKET} at /var/run/docker.sock",
+            "Bind ${STRATUM_WORKSPACE_ROOT} at /run/workspaces",
+        ]
+    );
+}
+
+/// Applies `from` -> `to` once to the real workspace override.
+fn override_violations_after(from: &str, to: &str) -> Vec<String> {
+    let overlay = deploy_file("tenant-compose.workspace.yml");
+    assert_eq!(
+        overlay.matches(from).count(),
+        1,
+        "the change must apply exactly once: {from:?}"
+    );
+    check_workspace_override(
+        &overlay.replacen(from, to, 1),
+        &deploy_file("tenant-compose.yml"),
+        &deploy_file("compose.yml"),
+    )
+}
+
+/// An override whose command has drifted from the base command is refused.
+#[test]
+fn e3b_33_check_refuses_an_override_command_that_drifted_from_the_base() {
+    let problems = override_violations_after(
+        "      - ${STRATUM_RUNNER_MAX_PIDS:-512}\n",
+        "      - ${STRATUM_RUNNER_MAX_PIDS:-1024}\n",
+    );
+    assert_refused(&problems, "does not begin with the base command");
+}
+
+/// A flag beyond the three, or one missing, is refused.
+#[test]
+fn e3b_33_check_refuses_an_override_with_other_flags() {
+    let problems = override_violations_after(
+        "      - --workspace-root\n      - /run/workspaces\n",
+        "      - --workspace-root\n      - /run/workspaces\n      - --wipe-image\n      - sha256:00\n",
+    );
+    assert_refused(&problems, "flags added to the base command");
+    let problems = override_violations_after(
+        "      - --slots=${STRATUM_SLOTS:?set STRATUM_SLOTS to the slot names, such as slot0,slot1}\n",
+        "",
+    );
+    assert_refused(&problems, "flags added to the base command");
+}
+
+/// A slot list that may be empty, or written into the file, is refused.
+#[test]
+fn e3b_33_check_refuses_an_override_whose_slots_may_be_unset() {
+    let problems = override_violations_after(
+        "      - --slots=${STRATUM_SLOTS:?set STRATUM_SLOTS to the slot names, such as slot0,slot1}\n",
+        "      - --slots=${STRATUM_SLOTS:-}\n",
+    );
+    assert_refused(&problems, "does not use the `:?` form");
+    let problems = override_violations_after(
+        "      - --slots=${STRATUM_SLOTS:?set STRATUM_SLOTS to the slot names, such as slot0,slot1}\n",
+        "      - --slots=slot0,slot1\n",
+    );
+    assert_refused(&problems, "flags added to the base command");
+}
+
+/// A workspace bind without `rslave` is refused: a slot mounted after the
+/// runner started would not be seen.
+#[test]
+fn e3b_33_check_refuses_a_workspace_bind_without_rslave() {
+    let problems = override_violations_after("          propagation: rslave\n", "");
+    assert_refused(&problems, "has propagation None, not rslave");
+    let problems = override_violations_after(
+        "          propagation: rslave\n",
+        "          propagation: rprivate\n",
+    );
+    assert_refused(&problems, "has propagation Some(\"rprivate\"), not rslave");
+}
+
+/// A workspace bind that would create a missing root, in either form, is
+/// refused.
+#[test]
+fn e3b_33_check_refuses_a_workspace_bind_creating_the_host_path() {
+    let problems = override_violations_after(
+        "          create_host_path: false\n",
+        "          create_host_path: true\n",
+    );
+    assert_refused(
+        &problems,
+        "bind at /run/workspaces has create_host_path Some(true), not false",
+    );
+    let problems = override_violations_after(
+        "      - type: bind\n        source: ${STRATUM_WORKSPACE_ROOT:?set STRATUM_WORKSPACE_ROOT to the host script's --workspace-root}\n        target: /run/workspaces\n        bind:\n          create_host_path: false\n          propagation: rslave\n",
+        "      - ${STRATUM_WORKSPACE_ROOT:?x}:/run/workspaces\n",
+    );
+    assert_refused(&problems, "bind at /run/workspaces uses the short form");
+}
+
+/// A workspace root written into the file, a read-only one, and a source
+/// that is not the one the runner is told, are each refused.
+#[test]
+fn e3b_33_check_refuses_a_workspace_bind_that_is_not_the_named_root() {
+    let source = "        source: ${STRATUM_WORKSPACE_ROOT:?set STRATUM_WORKSPACE_ROOT to the host script's --workspace-root}\n";
+    let problems = override_violations_after(source, "        source: /srv/workspaces\n");
+    assert_refused(&problems, "names a host path literally");
+    let problems = override_violations_after(source, "        source: ${STRATUM_OTHER_ROOT:?x}\n");
+    assert_refused(&problems, "override runner: mounts differ");
+    let problems = override_violations_after(
+        "        target: /run/workspaces\n",
+        "        target: /run/workspaces\n        read_only: true\n",
+    );
+    assert_refused(&problems, "override runner: mounts differ");
+}
+
+/// An override that adds a second mount, another key or another service is
+/// refused.
+#[test]
+fn e3b_33_check_refuses_an_override_that_adds_anything_else() {
+    let problems = override_violations_after(
+        "    volumes:\n",
+        "    volumes:\n      - type: bind\n        source: ${STRATUM_OTHER:?x}\n        target: /run/other\n        bind:\n          create_host_path: false\n",
+    );
+    assert_refused(&problems, "override runner: mounts differ");
+    let problems = override_violations_after(
+        "  runner:\n    labels:\n",
+        "  runner:\n    privileged: true\n    labels:\n",
+    );
+    assert_refused(&problems, "override runner: unexpected key `privileged`");
+    let problems = override_violations_after(
+        "services:\n  runner:\n",
+        "services:\n  helper:\n    image: busybox\n  runner:\n",
+    );
+    assert_refused(&problems, "override services [\"helper\", \"runner\"]");
+}
+
+/// A node service that mounts the workspace root is refused.
+#[test]
+fn e3b_33_check_refuses_a_node_service_mounting_the_workspace_root() {
+    let compose = deploy_file("compose.yml");
+    let from = "  proxy:\n";
+    assert_eq!(compose.matches(from).count(), 1, "one proxy service");
+    let problems = check_workspace_override(
+        &deploy_file("tenant-compose.workspace.yml"),
+        &deploy_file("tenant-compose.yml"),
+        &format!(
+            "{compose}\n  extra:\n    image: busybox\n    volumes:\n      - type: bind\n        source: ${{STRATUM_WORKSPACE_ROOT:?x}}\n        target: /data\n        bind:\n          create_host_path: false\n"
+        ),
+    );
+    // Appended after the last top-level key, the service lands outside
+    // `services:`; the text rule still refuses the variable's name.
+    assert_refused(&problems, "node project names STRATUM_WORKSPACE_ROOT");
+    let problems = check_workspace_override(
+        &deploy_file("tenant-compose.workspace.yml"),
+        &deploy_file("tenant-compose.yml"),
+        &compose.replacen(
+            from,
+            "  extra:\n    image: busybox\n    volumes:\n      - type: bind\n        source: ${STRATUM_ELSEWHERE:?x}\n        target: /run/workspaces\n        bind:\n          create_host_path: false\n  proxy:\n",
+            1,
+        ),
+    );
+    assert_refused(&problems, "node project: extra mounts the workspace root");
+}
+
+/// E3b.29 (3b-3, risk 5): no cargo line in the real Dockerfile turns a
+/// feature on, so the runner's `fake` feature is in no shipped binary.
+#[test]
+fn e3b_29_no_dockerfile_build_line_turns_a_feature_on() {
+    let problems = cargo_feature_flags(&deploy_file("Dockerfile"));
+    assert!(
+        problems.is_empty(),
+        "deploy/Dockerfile builds with a feature:\n{}",
+        problems.join("\n")
+    );
+}
+
+/// A build line with `--features`, `--features=…`, `-F` or `--all-features`
+/// is refused, whichever cargo command carries it.
+#[test]
+fn e3b_29_check_refuses_a_build_line_with_a_feature() {
+    let dockerfile = deploy_file("Dockerfile");
+    let from = "cargo auditable build --release --locked";
+    assert!(dockerfile.contains(from), "the build line is as expected");
+    for flag in [
+        "--features fake",
+        "--features=fake",
+        "-F fake",
+        "--all-features",
+    ] {
+        let changed = dockerfile.replacen(from, &format!("{from} {flag}"), 1);
+        let problems = cargo_feature_flags(&changed);
+        assert_eq!(problems.len(), 1, "{flag}: {problems:?}");
+        assert!(
+            problems[0].contains("a cargo line carries"),
+            "{flag}: {problems:?}"
+        );
+    }
+    let changed = dockerfile.replacen(
+        "cargo auditable install stratum-node-cli",
+        "cargo auditable install --all-features stratum-node-cli",
+        1,
+    );
+    assert_eq!(cargo_feature_flags(&changed).len(), 1);
 }
 
 /// A second service in the tenant project is refused.

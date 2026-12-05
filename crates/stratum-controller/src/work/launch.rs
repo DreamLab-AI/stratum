@@ -22,6 +22,13 @@
 //!    show what happened.
 //!    - 409 `create_expired`: the runner never began it; the lease expires
 //!      without counting.
+//!    - 409 `workspace_mismatch`: the runner will not mount the slot (its
+//!      marker or filesystem disagrees). The slot is quarantined under the
+//!      slot lock and the lease expires `workspace_refused`: the attempt
+//!      is not counted and the job fails `workspace_unavailable`.
+//!    - 409 `conflict`: the runner is reserving the slot and began
+//!      nothing; the lease expires without counting, the job is tried
+//!      again, and the slot is left as it is.
 //!    - another 4xx (`image_absent`, `image_has_volumes`,
 //!      `container_identity_conflict`, `bad_request`): no container of this
 //!      lease runs and another attempt with the same inputs cannot succeed;
@@ -46,12 +53,15 @@ use std::time::Duration;
 use stratum_node_core::{
     DidNostr, ErrorCode, ImageId, InstallationId, JobLimits, PodPath, UnixTime,
 };
-use stratum_store::ExpiryCause;
+use stratum_store::{Actor, ExpiryCause, OwnerRecord, Quarantine, QuarantineCause, SlotState};
 use stratum_work_wire::lease::{not_after, LeaseId, LeaseSecret, MonoNanos};
-use stratum_work_wire::runner::{ClientError, CreateRequest, JobEnv, RunLimits};
+use stratum_work_wire::runner::{
+    codes, CreateRequest, JobEnv, RunLimits, SlotInfo, SlotProblem, WorkspaceMount,
+};
 
 use super::owners::OwnerGuard;
 use super::runner::{expire, outcome_unknown, state, with_store};
+use super::slots;
 use super::wake::WakeCause;
 use crate::runner_client::{RunnerError, RunnerHandle};
 use crate::server::App;
@@ -82,6 +92,9 @@ pub(crate) struct Launch {
     pub(crate) period: u64,
     /// The period's bounds, for a scheduled installation.
     pub(crate) bounds: Option<(UnixTime, UnixTime)>,
+    /// The owner's assigned slot and the installation's mode, when the
+    /// installation has a workspace.
+    pub(crate) workspace: Option<WorkspaceMount>,
     /// The lease deadline: claim time + timeout.
     pub(crate) deadline: UnixTime,
 }
@@ -137,29 +150,20 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
     let deadline = launch.deadline;
     let app_pk = launch.app_pk;
     let owner = launch.owner;
+    let generation = launch.generation;
+    let slot = launch.workspace.as_ref().map(|mount| mount.slot.clone());
     let limit = not_after();
     let request = create_request(launch, limit);
+    let attempt = Attempt {
+        lease,
+        owner,
+        generation,
+        slot,
+        limit,
+    };
     let created = match runner.create(request).await {
         Ok(created) => created,
-        Err(err) if outcome_unknown(&err) => {
-            guard.record_unknown_create(lease, limit);
-            tracing::warn!(lease = %lease, error = %err, "a create's outcome is unknown");
-            return Ended::Unknown;
-        }
-        Err(err) => {
-            let counted = refusal_counts(&err);
-            tracing::warn!(lease = %lease, error = %err, counted, "the runner refused a create");
-            expire(
-                app,
-                lease,
-                owner,
-                ExpiryCause::ClaimLost {
-                    container_started: counted,
-                },
-            )
-            .await;
-            return Ended::Refused;
-        }
+        Err(err) => return create_failed(app, runner, &mut guard, attempt, &err).await,
     };
     if !created.limits_verified {
         tracing::warn!(lease = %lease, "limits not applied: the attempt fails");
@@ -220,6 +224,70 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
     }
 }
 
+/// What a create was sent for, kept for judging its failure.
+#[derive(Debug)]
+struct Attempt {
+    lease: LeaseId,
+    owner: DidNostr,
+    generation: u64,
+    /// The slot the create asked to mount, if any.
+    slot: Option<String>,
+    /// The create's `not_after`.
+    limit: MonoNanos,
+}
+
+/// Judges a failed create (step 3 of the module documentation), under
+/// the owner's lock: an unknown outcome is recorded for the reconcile; a
+/// refused workspace quarantines the slot and fails the job uncounted;
+/// any other refusal expires the lease, counted unless the runner never
+/// began the create.
+async fn create_failed(
+    app: &App,
+    runner: &RunnerHandle,
+    guard: &mut OwnerGuard,
+    attempt: Attempt,
+    err: &RunnerError,
+) -> Ended {
+    let Attempt {
+        lease,
+        owner,
+        generation,
+        slot,
+        limit,
+    } = attempt;
+    if outcome_unknown(err) {
+        guard.record_unknown_create(lease, limit);
+        tracing::warn!(lease = %lease, error = %err, "a create's outcome is unknown");
+        return Ended::Unknown;
+    }
+    if err.code() == Some(slots::mismatch_code()) {
+        tracing::warn!(lease = %lease, error = %err, "the runner refused to mount the workspace slot");
+        if let Some(slot) = slot {
+            let refused = RefusedSlot {
+                slot,
+                owner,
+                generation,
+                field: err_field(err),
+            };
+            quarantine_refused(app, runner, refused).await;
+        }
+        expire(app, lease, owner, ExpiryCause::WorkspaceRefused).await;
+        return Ended::Refused;
+    }
+    let counted = refusal_counts(err);
+    tracing::warn!(lease = %lease, error = %err, counted, "the runner refused a create");
+    expire(
+        app,
+        lease,
+        owner,
+        ExpiryCause::ClaimLost {
+            container_started: counted,
+        },
+    )
+    .await;
+    Ended::Refused
+}
+
 /// The create request for `launch`, the secret moved into it.
 fn create_request(launch: Launch, limit: MonoNanos) -> CreateRequest {
     CreateRequest {
@@ -238,19 +306,118 @@ fn create_request(launch: Launch, limit: MonoNanos) -> CreateRequest {
             period_start: launch.bounds.map(|(start, _)| start),
             period_end: launch.bounds.map(|(_, end)| end),
         },
-        workspace: None,
+        workspace: launch.workspace,
         not_after: limit,
     }
 }
 
 /// Whether a known refusal counts the attempt: every 4xx except
-/// `create_expired` (the runner never began it).
+/// `create_expired` (the runner never began it), `conflict` (the runner
+/// is reserving the slot the create asked for and began nothing; the job
+/// is tried again and the slot is never quarantined for it) and
+/// `workspace_mismatch` (the slot's fault, not the job's; handled before
+/// this is asked).
 fn refusal_counts(err: &RunnerError) -> bool {
     !matches!(
-        err,
-        RunnerError::Client(ClientError::Refused { code, .. })
-            if code == ErrorCode::CREATE_EXPIRED.as_str()
+        err.code(),
+        Some(code) if code == ErrorCode::CREATE_EXPIRED.as_str()
+            || code == codes::CONFLICT
+            || code == slots::mismatch_code()
     )
+}
+
+/// The `field` of the runner's refusal, if it gave one.
+fn err_field(err: &RunnerError) -> Option<String> {
+    match err {
+        RunnerError::Client(client) => client.field().map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// A slot whose mount the runner refused for a create.
+#[derive(Debug)]
+struct RefusedSlot {
+    slot: String,
+    owner: DidNostr,
+    generation: u64,
+    /// The refusal's `field`: `marker`, or a slot problem's name.
+    field: Option<String>,
+}
+
+/// Whether a refused slot keeps its owner in quarantine, and why it is
+/// quarantined. The owner is kept only when the refusal names a
+/// filesystem problem **and** the runner, asked again, shows a marker
+/// naming this owner and generation: then the data is shown to be the
+/// owner's and only the filesystem beneath it is at fault. A runner that
+/// does not answer shows nothing, so the owner is cleared.
+fn refused_quarantine(refused: &RefusedSlot, seen: Option<&SlotInfo>) -> (Quarantine, OwnerRecord) {
+    let marker = seen.and_then(|s| s.marker).map(slots::identity);
+    let matches = seen.is_some_and(|s| !s.wiping)
+        && marker.is_some_and(|m| m.owner == refused.owner && m.generation == refused.generation);
+    let problem = refused.field.as_deref().and_then(SlotProblem::from_name);
+    match problem {
+        Some(problem) if problem.is_filesystem() && matches => (
+            Quarantine {
+                cause: slots::cause_of_problem(problem),
+                marker,
+            },
+            OwnerRecord::Keep,
+        ),
+        Some(problem) if !problem.is_filesystem() => (
+            Quarantine {
+                cause: slots::cause_of_problem(problem),
+                marker,
+            },
+            OwnerRecord::Clear,
+        ),
+        _ => (
+            Quarantine {
+                cause: QuarantineCause::MarkerMismatch,
+                marker,
+            },
+            OwnerRecord::Clear,
+        ),
+    }
+}
+
+/// Quarantines the slot a create was refused for, under the slot lock
+/// (the caller holds the owner's lock: owner lock, then slot lock). The
+/// runner is asked again first, with no `Core` held, to decide whether
+/// the owner is kept. Only the owner's own `assigned` row for that slot
+/// is touched.
+async fn quarantine_refused(app: &App, runner: &RunnerHandle, refused: RefusedSlot) {
+    let _slot = app.slot_lock().lock().await;
+    let info = match runner.info().await {
+        Ok(info) if info.node == app.node_did => {
+            app.slots().update(&info);
+            Some(info)
+        }
+        _ => None,
+    };
+    let seen = info
+        .as_ref()
+        .and_then(|info| info.slots.iter().find(|s| s.slot == refused.slot));
+    let (quarantine, owner_record) = refused_quarantine(&refused, seen);
+    let cause = quarantine.cause;
+    let slot = refused.slot.clone();
+    let done = with_store(app, move |store, now| {
+        let row = store.workspace_slot(&refused.slot).ok().flatten()?;
+        let own = row.state() == SlotState::Assigned
+            && row.owner() == Some(refused.owner)
+            && row.generation() == Some(refused.generation);
+        own.then(|| slots::quarantine(store, &row, quarantine, owner_record, Actor::System, now))
+    })
+    .await
+    .flatten();
+    match done {
+        Some(Ok(_)) => {
+            tracing::warn!(slot, cause = %cause, "a slot the runner refused to mount is quarantined");
+        }
+        Some(Err(err)) => {
+            tracing::warn!(slot, error = %err, "a refused slot could not be quarantined");
+        }
+        None => {}
+    }
 }
 
 /// Waits, holding no lock, until the proxy holds the lease. `false` when
@@ -334,5 +501,141 @@ async fn open_window(
         if !launchable(app, lease).await {
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stratum_node_core::{DidNostr, NostrSecretKey};
+    use stratum_store::{OwnerRecord, QuarantineCause};
+    use stratum_work_wire::runner::{ClientError, SlotInfo, SlotMarker, SlotProblem};
+
+    use super::{refusal_counts, refused_quarantine, RefusedSlot};
+    use crate::runner_client::RunnerError;
+
+    fn owner(byte: u8) -> DidNostr {
+        NostrSecretKey::from_hex(&format!("{byte:02x}").repeat(32))
+            .expect("fixed test key")
+            .public()
+    }
+
+    fn refused(field: Option<&str>) -> RefusedSlot {
+        RefusedSlot {
+            slot: "slot0".to_owned(),
+            owner: owner(2),
+            generation: 3,
+            field: field.map(str::to_owned),
+        }
+    }
+
+    fn seen(marker: Option<(u8, u64)>, problem: Option<SlotProblem>) -> SlotInfo {
+        SlotInfo {
+            slot: "slot0".to_owned(),
+            total_bytes: 1 << 30,
+            usable_bytes: Some(1 << 29),
+            marker: marker.map(|(k, generation)| SlotMarker {
+                owner: owner(k),
+                generation,
+            }),
+            wiping: false,
+            problem,
+        }
+    }
+
+    /// `seen`, reporting a wipe begun.
+    fn wiping(mut seen: SlotInfo) -> SlotInfo {
+        seen.wiping = true;
+        seen
+    }
+
+    #[test]
+    fn e3b_28_a_refused_slot_keeps_its_owner_only_for_a_filesystem_fault_under_its_own_marker() {
+        let own = seen(Some((2, 3)), Some(SlotProblem::NotMounted));
+        let (quarantine, record) = refused_quarantine(&refused(Some("not_mounted")), Some(&own));
+        assert_eq!(
+            (quarantine.cause, record),
+            (QuarantineCause::NotMounted, OwnerRecord::Keep),
+            "the marker names the owner and the filesystem is at fault"
+        );
+        assert_eq!(
+            quarantine.marker.map(|m| (m.owner, m.generation)),
+            Some((owner(2), 3)),
+            "the marker is kept in the reason"
+        );
+
+        for (field, reading, cause) in [
+            // The runner did not answer again: nothing shows whose data it is.
+            (Some("not_mounted"), None, QuarantineCause::MarkerMismatch),
+            // Another owner's marker, another generation, no marker, a wipe begun.
+            (
+                Some("not_mounted"),
+                Some(seen(Some((4, 3)), None)),
+                QuarantineCause::MarkerMismatch,
+            ),
+            (
+                Some("size_changed"),
+                Some(seen(Some((2, 4)), None)),
+                QuarantineCause::MarkerMismatch,
+            ),
+            (
+                Some("not_ext4"),
+                Some(seen(None, None)),
+                QuarantineCause::MarkerMismatch,
+            ),
+            (
+                Some("wrong_owner"),
+                Some(wiping(seen(Some((2, 3)), None))),
+                QuarantineCause::MarkerMismatch,
+            ),
+            // The refusal is about the marker itself.
+            (
+                Some("marker"),
+                Some(seen(Some((2, 3)), None)),
+                QuarantineCause::MarkerMismatch,
+            ),
+            (
+                Some("marker_unreadable"),
+                Some(seen(Some((2, 3)), None)),
+                QuarantineCause::MarkerUnreadable,
+            ),
+            (
+                Some("marker_other_node"),
+                Some(seen(None, None)),
+                QuarantineCause::MarkerOtherNode,
+            ),
+            (
+                None,
+                Some(seen(Some((2, 3)), None)),
+                QuarantineCause::MarkerMismatch,
+            ),
+        ] {
+            let (quarantine, record) = refused_quarantine(&refused(field), reading.as_ref());
+            assert_eq!(
+                (quarantine.cause, record),
+                (cause, OwnerRecord::Clear),
+                "{field:?} with {reading:?}: the owner is cleared"
+            );
+        }
+    }
+
+    #[test]
+    fn e3b_28_a_refused_workspace_never_counts_the_attempt() {
+        let refusal = |code: &str| {
+            RunnerError::Client(ClientError::Refused {
+                status: 409,
+                code: code.to_owned(),
+                message: String::new(),
+                field: None,
+            })
+        };
+        assert!(!refusal_counts(&refusal("workspace_mismatch")));
+        assert!(!refusal_counts(&refusal("create_expired")));
+        assert!(
+            !refusal_counts(&refusal("conflict")),
+            "a create during a reserve of its slot is tried again"
+        );
+        assert!(refusal_counts(&refusal("container_identity_conflict")));
+        assert!(refusal_counts(&refusal("image_absent")));
+        assert!(refusal_counts(&refusal("bad_request")));
     }
 }

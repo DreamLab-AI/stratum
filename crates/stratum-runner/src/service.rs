@@ -27,6 +27,15 @@
 //! The runner acts only on containers whose `org.stratum.node` label is its
 //! own node DID. A container of another node is never reported, stopped or
 //! removed, even if the daemon's list filter were ignored.
+//!
+//! # Workspace slots
+//!
+//! A runner started with [`Runner::start_with_slots`] also serves the two
+//! slot routes, lists its slots in `/v1/info`, and mounts a slot into a
+//! job. That behaviour is in [`crate::slots::ops`]. A create that asks for
+//! a workspace is checked there once its owner's lock is held, against the
+//! slot's marker and filesystem; the wipe and check containers the runner
+//! starts on a slot carry `org.stratum.role` and are never listed.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,7 +45,8 @@ use stratum_work_wire::lease::{LeaseId, MonoNanos};
 use stratum_work_wire::runner::{
     container_name, ContainerEntry, ContainerList, ContainerState, CreateRequest, Created,
     DaemonInfo, ImageFacts, Info, OwnerStopped, RemainingContainer, Removed, RunLimits, Stopped,
-    LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER,
+    LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER, LABEL_ROLE,
+    LABEL_SLOT,
 };
 use stratum_work_wire::BootId;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -44,8 +54,9 @@ use tokio::task::JoinSet;
 
 use crate::backend::{ContainerFacts, ContainerId, RuntimeBackend};
 use crate::cgroup::{CgroupLimits, CgroupReader};
-use crate::profile::{build_spec, expected, STOP_GRACE};
+use crate::profile::{build_spec, expected, mount_workspace, STOP_GRACE};
 use crate::refusal::Refusal;
+use crate::slots::{SlotStore, SlotsConfig, SlotsStartError};
 use crate::validate::{validate, Ceilings};
 
 /// What the runner is started with.
@@ -82,6 +93,10 @@ pub enum StartError {
     /// No boot identifier could be drawn.
     #[error("the operating system's random source is unavailable")]
     NoRandom,
+    /// The workspace slots or the wipe image are not as the runner
+    /// requires.
+    #[error("the workspace slots are refused")]
+    Slots(#[source] SlotsStartError),
 }
 
 /// Checks the daemon's facts against what the runner requires.
@@ -192,7 +207,7 @@ impl Drop for PendingGuard {
 /// The lock one owner's call holds. Dropping it releases the lock and prunes
 /// the owner's entry when no other caller waits on it.
 #[derive(Debug)]
-struct OwnerTurn {
+pub(crate) struct OwnerTurn {
     guard: Option<OwnedMutexGuard<()>>,
     locks: Arc<OwnerLocks>,
     owner: DidNostr,
@@ -211,15 +226,19 @@ impl Drop for OwnerTurn {
 /// The runner: the tenant daemon behind the fixed profile.
 #[derive(Debug)]
 pub struct Runner<B, C> {
-    node: DidNostr,
+    pub(crate) node: DidNostr,
     node_label: String,
     lease_bridge: String,
     ceilings: Ceilings,
     boot: BootId,
-    backend: B,
+    pub(crate) backend: B,
     cgroup: C,
     locks: Arc<OwnerLocks>,
     pending: Arc<Pending>,
+    /// The slot flags; no slot for a runner started without slots.
+    slots_config: SlotsConfig,
+    /// The slots, for a runner started with any.
+    pub(crate) slots: Option<SlotStore>,
 }
 
 impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
@@ -247,7 +266,41 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             cgroup,
             locks: Arc::default(),
             pending: Arc::default(),
+            slots_config: SlotsConfig::none(),
+            slots: None,
         })
+    }
+
+    /// [`Runner::start`] for a runner with workspace slots. `slots` was
+    /// opened by [`SlotStore::open`], which checked the workspace root;
+    /// this also refuses to start unless the image of one-off containers
+    /// is on the daemon and declares no volume.
+    ///
+    /// # Errors
+    ///
+    /// A [`StartError`]; [`StartError::Slots`] for the wipe image.
+    pub async fn start_with_slots(
+        config: RunnerConfig,
+        backend: B,
+        cgroup: C,
+        slots: SlotStore,
+    ) -> Result<Self, StartError> {
+        let mut runner = Self::start(config, backend, cgroup).await?;
+        let image = runner
+            .backend
+            .image(slots.wipe_image())
+            .await
+            .map_err(|_| StartError::DaemonUnavailable)?;
+        match image {
+            None => return Err(StartError::Slots(SlotsStartError::WipeImageAbsent)),
+            Some(facts) if !facts.volumes.is_empty() => {
+                return Err(StartError::Slots(SlotsStartError::WipeImageHasVolumes))
+            }
+            Some(_) => {}
+        }
+        runner.slots_config = slots.config().clone();
+        runner.slots = Some(slots);
+        Ok(runner)
     }
 
     /// The node DID.
@@ -265,7 +318,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         &self.backend
     }
 
-    async fn owner_turn(&self, owner: DidNostr) -> OwnerTurn {
+    pub(crate) async fn owner_turn(&self, owner: DidNostr) -> OwnerTurn {
         let lock = self.locks.get(owner);
         let guard = Arc::clone(&lock).lock_owned().await;
         OwnerTurn {
@@ -276,7 +329,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         }
     }
 
-    fn ours(&self, facts: &ContainerFacts) -> bool {
+    pub(crate) fn ours(&self, facts: &ContainerFacts) -> bool {
         facts.labels.get(LABEL_NODE) == Some(&self.node_label)
     }
 
@@ -301,7 +354,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             node: self.node,
             daemon,
             images,
-            slots: Vec::new(),
+            slots: self.slot_infos(),
         })
     }
 
@@ -325,10 +378,13 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// # Errors
     ///
     /// 400 `bad_request` (validation); 409 `create_expired`,
-    /// `container_identity_conflict`, `image_absent`, `image_has_volumes`;
-    /// 503 or 502 for the daemon, when the outcome may be unknown.
+    /// `container_identity_conflict`, `image_absent`, `image_has_volumes`,
+    /// `workspace_mismatch` (the slot's marker or filesystem is not this
+    /// owner's; `field` says which) or `conflict` (a reserve of the slot is
+    /// running); 503 or 502 for the daemon, when the outcome may be
+    /// unknown.
     pub async fn create(self: &Arc<Self>, request: CreateRequest) -> Result<Created, Refusal> {
-        validate(&request, &self.ceilings)?;
+        validate(&request, &self.ceilings, &self.slots_config)?;
         let pending = PendingGuard::register(&self.pending, request.lease, request.owner);
         let turn = self.owner_turn(request.owner).await;
         // The create is begun here, and not before.
@@ -355,7 +411,12 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     }
 
     async fn create_begun(&self, request: &CreateRequest) -> Result<Created, Refusal> {
-        let spec = build_spec(&self.node, &self.lease_bridge, request);
+        let mut spec = build_spec(&self.node, &self.lease_bridge, request);
+        // Under the owner's turn: a wipe of this owner's slot waits for
+        // this create, and then finds its container.
+        if let Some((workspace, source)) = self.workspace_for(request)? {
+            mount_workspace(&mut spec, &workspace.slot, &source, workspace.mode);
+        }
         let profile = expected(&spec);
         if let Some(existing) = self.backend.inspect(&spec.name).await? {
             let labels_match = spec
@@ -477,7 +538,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
 
     /// Best effort after a failed create: remove whatever the daemon made
     /// under this name, if it is this node's.
-    async fn discard_named(&self, name: &str) {
+    pub(crate) async fn discard_named(&self, name: &str) {
         if let Ok(Some(facts)) = self.backend.inspect(name).await {
             if self.ours(&facts) {
                 self.discard(&facts.id).await;
@@ -485,7 +546,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         }
     }
 
-    async fn discard(&self, id: &ContainerId) {
+    pub(crate) async fn discard(&self, id: &ContainerId) {
         if let Err(err) = self.backend.kill(id).await {
             tracing::warn!(%id, error = %err, "kill after a failed create failed");
         }
@@ -629,6 +690,9 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         };
         let containers = facts
             .iter()
+            // A wipe or check container is the runner's own work on a
+            // slot, not a job: never listed, and not malformed.
+            .filter(|facts| !facts.labels.contains_key(LABEL_ROLE))
             .filter_map(|facts| {
                 let entry = entry(facts);
                 if entry.is_none() {
@@ -674,6 +738,6 @@ fn entry(facts: &ContainerFacts) -> Option<ContainerEntry> {
         state: facts.state,
         started_at: facts.started_at,
         exit_code: facts.exit_code,
-        slot: None,
+        slot: label(LABEL_SLOT).map(str::to_owned),
     })
 }

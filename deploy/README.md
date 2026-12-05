@@ -3,7 +3,7 @@
 Two Compose projects on two Docker daemons:
 
 - **The node project** (`deploy/compose.yml`, on the node's daemon): five long-running services (`node`, `signer`, `gate`, `pod`, `proxy`) and four profile-gated one-off services (`restore`, `purge`, `signer-recipients`, `keymove`).
-- **The tenant project** (`deploy/tenant-compose.yml`, on the tenant daemon, a rootless Docker of its own user): one service, `runner`, which starts every job container. See [The tenant project](#the-tenant-project-3b-2).
+- **The tenant project** (`deploy/tenant-compose.yml`, on the tenant daemon, a rootless Docker of its own user): one service, `runner`, which starts every job container. See [The tenant project](#the-tenant-project-3b-2). On a host with workspace slots it is started with one more file, `deploy/tenant-compose.workspace.yml`: see [Workspace slots](#workspace-slots-3b-3).
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
@@ -180,6 +180,81 @@ stratum --key-file ./operator.nsec application add <manifest out>
 
 The probe, run with no command (as the runner runs every job), reads `reports-input/probe-plan.json` from the owner's pod, a JSON list of probe argument lists such as `[["mountinfo"], ["net"], ["refusals"], ["exit-with", "0"]]`, and writes each outcome to `probe/<installation>-<period>-<n>.json`, because a job container's output is not kept (logging is off). The report pauses between its read and its write while `reports-input/stratum-report.pause` exists (for the withdrawal tests), and between its write and its result report while `reports-input/stratum-report.pause-result` exists (for the crash after the result write).
 
+## Workspace slots (3b-3)
+
+A workspace is a directory a member's jobs keep between runs: one slot per member, of a fixed usable size, mounted into that member's job containers at `/workspace` and into nobody else's. A node has none until root makes them. Without slots everything above runs unchanged, and an installation that asks for a workspace is refused with `workspace_unavailable`.
+
+Workspaces are not in any backup, and the operator, who has root on the host, can read them. The client says so before a member agrees.
+
+**1. Make the slots (root, once).** `deploy/host/stratum-host.sh add-slots` makes each slot a preallocated ext4 image of its own, so a member who fills theirs cannot take space from another or from the host. [`deploy/host/README.md`](host/README.md#slot-creation-item-7) has the arguments.
+
+```sh
+sudo -E deploy/host/stratum-host.sh add-slots \
+    --slot-dir <slot-dir> --workspace-root <workspace-root> --slots <count> --usable-size <size>
+```
+
+It ends by printing the two values the next step needs.
+
+**2. Set the size on the node.** `limits.workspace_bytes_per_tenant` is the usable size every slot must show when empty. It must be the `--usable-size` the slots were made with, in bytes: a slot that shows less is never given to anyone. The default is 10 GiB.
+
+```sh
+stratum --key-file ./operator.nsec config apply --set limits.workspace_bytes_per_tenant=<bytes>
+```
+
+**3. Tell the runner.** Two more lines in the tenant project's env file:
+
+```sh
+STRATUM_WORKSPACE_ROOT=<workspace-root>   # the --workspace-root given to the host script
+STRATUM_SLOTS=slot0,slot1,slot2           # the slot names, as add-slots printed them
+```
+
+`STRATUM_SLOTS` here is the list of names. The host script's variable of the same name is a count, and belongs to the host env file only.
+
+**4. Restart the tenant project with the override**, as the tenant daemon user:
+
+```sh
+docker compose -f deploy/tenant-compose.yml -f deploy/tenant-compose.workspace.yml \
+    --env-file <tenant env file> up -d
+```
+
+The override gives the runner the workspace root as one more mount and the three flags that name the slots. Always give both files, in this order: with the base file alone the runner starts without slots. After adding slots later, set `STRATUM_SLOTS` to the longer list and run the same command again. No service of the node project mounts the workspace root.
+
+**5. Check.** Within about 30 seconds the node records the slots:
+
+```sh
+stratum --key-file ./operator.nsec workspace list
+```
+
+Each slot is one line: its state (`free`, `reserved`, `assigned`, `wipe_pending`, `quarantined`), its owner and generation, its usable size, and what the runner last reported about it.
+
+### What a member sees
+
+`stratum app install <application> --workspace read|write` shows, before it asks, the least usable size the node gives and that workspaces are not backed up. After consent it prints the slot and its exact usable size. If the runner could not be reached at that moment the command exits 45 and says whether the consent was recorded; running the same command again with the `--operation-id` it printed finishes it.
+
+### A quarantined slot
+
+The runner writes a marker beside each slot, naming the owner it belongs to. The node compares every marker with its own record every 30 seconds, and quarantines a slot when the two disagree or the slot's filesystem is not what it was: not mounted, not ext4, another owner, another size. This is what happens to a slot that was not mounted at boot, and to a slot whose owner a restored backup does not know. A quarantined slot is mounted into nobody. Nothing is deleted, and nothing happens to it until the administrator decides:
+
+```sh
+stratum --key-file ./operator.nsec workspace list            # the cause, and whom the marker names
+stratum --key-file ./operator.nsec workspace reinstate <slot>   # give it back, contents unchanged
+stratum --key-file ./operator.nsec member wipe-workspace --slot <slot> --quarantined   # or empty it
+```
+
+`reinstate` is for a host fault that has been put right, such as a slot root has mounted again. The node agrees only when the marker still names the owner the slot was quarantined with and the runner reports no problem; otherwise it answers `workspace_mismatch` (exit 50).
+
+### Wiping a workspace
+
+A member's slot outlives their membership. After [remove and purge](#suspend-remove-and-purge-a-member) it waits for a wipe, and until then the same key cannot be invited again (`workspace_present`, exit 47):
+
+```sh
+stratum --key-file ./operator.nsec member wipe-workspace did:nostr:<member>
+```
+
+The wipe deletes everything in the slot and frees it. It cannot be undone. It runs as a one-off container on the tenant daemon with the job's own identity and only that slot mounted, so it cannot follow a link out of the slot or cross into another. The node refuses it while any container of that member, or any container that mounts the slot, still exists (`workspace_in_use`, exit 48): finished containers are removed within about 30 seconds, then send the same request again. If the wipe meets an entry it cannot remove, such as a filesystem mounted inside the slot, it stops and names the entry (`workspace_wipe_incomplete`, exit 49); what was already deleted stays deleted, and the same command continues once the cause is cleared.
+
+A wipe of many files can take minutes; the client waits up to 40. If the answer is lost, the same command with the same `--operation-id` attaches to the wipe that is running.
+
 ## Start order (3b-2)
 
 No `depends_on` in either project: each process waits for what it needs. The order that brings everything up without a refusal:
@@ -274,7 +349,7 @@ docker compose -f deploy/compose.yml up -d
 
 Purge prints the archive reference or the waiver first, then every name it deletes. It refuses while the node holds the state lock, for a member who is not removed or cancelled, and before the grace has passed. If it is interrupted, run it again: it finishes the job. It deletes the live copy only; backups and archives still hold the data until you delete them.
 
-A key whose data has been purged can be invited again, and joins with an empty pod.
+A key whose data has been purged can be invited again, and joins with an empty pod. If the member had a workspace slot it must be wiped first: see [Wiping a workspace](#wiping-a-workspace).
 
 ## Back up
 

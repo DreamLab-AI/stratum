@@ -40,14 +40,18 @@
 //! | 35 | Server error `archive_required` (`member remove` needs an archive from the current suspension) |
 //! | 36 | Server error `pod_data_present` (the key's earlier pod data has not been purged) |
 //! | 38 | Server error `pod_unavailable` (the pod server cannot be reached, or the node has no pods) |
-//! | 39 | Server error `workspace_unavailable` (an installation asked for a workspace and no slot is available) |
+//! | 39 | Server error `workspace_unavailable` (an installation asked for a workspace and the node has no slots, or none free) |
 //! | 40 | Server error `application_unavailable` (the application is not `approved`) |
 //! | 41 | Server error `image_absent` or `image_has_volumes` (approval found the image missing from the tenant daemon, or declaring a volume) |
 //! | 42 | `app install`: a container's ACL did not read back as written, or consent was refused (by the node, or because the installation stopped being `pending_consent`); consent was not sent or not recorded, and what was written was removed |
 //! | 43 | `app withdraw` or `app cleanup`: the grant's ACL cleanup is still pending for at least one container |
 //! | 44 | An ACL the client would have to rewrite holds a statement it does not evaluate; nothing was written to that ACL |
-//! | 45 | Server error `runner_unavailable` (the node's runner could not be reached or refused; an application's approval stored nothing) |
+//! | 45 | Server error `runner_unavailable`: the node's runner could not be reached or refused. An approval stored nothing; a consent may have been recorded, and the client says which. |
 //! | 46 | Server error `signer_unavailable` (the node committed an installation's create or consent, but the signer has not yet made or enabled its key; a rerun of the install, or `app list`, finishes a create, and the node itself finishes a consent) |
+//! | 47 | Server error `workspace_present` (the key's earlier workspace has not been wiped) |
+//! | 48 | Server error `workspace_in_use` (a container of the slot's owner, or one mounting the slot, still exists) |
+//! | 49 | Server error `workspace_wipe_incomplete` (the wipe stopped at an entry it could not remove; each blocked entry is printed) |
+//! | 50 | Server error `workspace_mismatch` (a slot's marker or filesystem is not what the request expects; the slot is quarantined) |
 //! | 64 | Invalid command line |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
@@ -168,8 +172,8 @@ pub const POD_DATA_PRESENT: u8 = 36;
 /// has no canonical origin yet (from the controller).
 pub const POD_UNAVAILABLE: u8 = 38;
 /// Server error `workspace_unavailable` (HTTP 409): the installation asked
-/// for a workspace and the node has no slot for it. In Step 3b-2 every
-/// workspace mode other than `none` gets this answer.
+/// for a workspace and the node has no slot for it: it has no slots at all,
+/// or none is free.
 pub const WORKSPACE_UNAVAILABLE: u8 = 39;
 /// Server error `application_unavailable` (HTTP 409): the application is
 /// withdrawn or disabled, so it cannot be installed.
@@ -193,10 +197,11 @@ pub const CLEANUP_PENDING: u8 = 43;
 /// `foaf:Agent`, an unknown predicate or type, an ACL that is not Turtle);
 /// nothing was written to that ACL.
 pub const ACL_NOT_EVALUATED: u8 = 44;
-/// Server error `runner_unavailable` (HTTP 503): an application's approval
-/// needs the node's runner to read the image, and the runner is not
-/// configured, did not answer, or refused. Nothing was stored; approve
-/// again once the runner answers.
+/// Server error `runner_unavailable` (HTTP 503): the node's runner could
+/// not be reached or refused. An approval stored nothing. A consent that
+/// asks for a workspace may have been recorded before the runner was
+/// needed: `app install` reads the installation and says which. A wipe may
+/// still be running: send the same request again.
 pub const RUNNER_UNAVAILABLE: u8 = 45;
 /// Server error `signer_unavailable` (HTTP 503): the node committed an
 /// installation's create or consent, but the signer did not finish its step
@@ -206,6 +211,60 @@ pub const RUNNER_UNAVAILABLE: u8 = 45;
 /// next start); after a consent the node's key sync keeps trying, and
 /// `app show` reports when the installation is `active`.
 pub const SIGNER_UNAVAILABLE: u8 = 46;
+/// Server error `workspace_present` (HTTP 409): an invitation or redemption
+/// for a key whose earlier workspace slot has not been wiped yet.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("workspace_present"), exit::WORKSPACE_PRESENT);
+/// assert_eq!(exit::WORKSPACE_PRESENT, 47);
+/// ```
+pub const WORKSPACE_PRESENT: u8 = 47;
+/// Server error `workspace_in_use` (HTTP 409): a wipe was refused because a
+/// container of the slot's owner, or a container mounting the slot, still
+/// exists. Nothing was deleted.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("workspace_in_use"), exit::WORKSPACE_IN_USE);
+/// assert_eq!(exit::WORKSPACE_IN_USE, 48);
+/// ```
+pub const WORKSPACE_IN_USE: u8 = 48;
+/// Server error `workspace_wipe_incomplete` (HTTP 409): the wipe stopped at
+/// an entry it could not remove. The slot keeps its state; the error's
+/// details name each blocked entry as `path: reason`.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(
+///     exit::for_server_code("workspace_wipe_incomplete"),
+///     exit::WORKSPACE_WIPE_INCOMPLETE
+/// );
+/// assert_eq!(exit::WORKSPACE_WIPE_INCOMPLETE, 49);
+/// ```
+pub const WORKSPACE_WIPE_INCOMPLETE: u8 = 49;
+/// Server error `workspace_mismatch` (HTTP 409): a slot's marker or
+/// filesystem is not what the request expects. The node quarantines the
+/// slot; `stratum workspace list` shows why.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("workspace_mismatch"), exit::WORKSPACE_MISMATCH);
+/// assert_eq!(exit::WORKSPACE_MISMATCH, 50);
+/// ```
+pub const WORKSPACE_MISMATCH: u8 = 50;
 /// The command line could not be parsed.
 pub const USAGE: u8 = 64;
 
@@ -261,6 +320,13 @@ pub const JOB_ONLY_CODES: [&str; 12] = [
 /// assert_eq!(exit::for_server_code("image_has_volumes"), exit::IMAGE_REFUSED);
 /// assert_eq!(exit::for_server_code("runner_unavailable"), exit::RUNNER_UNAVAILABLE);
 /// assert_eq!(exit::for_server_code("signer_unavailable"), exit::SIGNER_UNAVAILABLE);
+/// assert_eq!(exit::for_server_code("workspace_present"), exit::WORKSPACE_PRESENT);
+/// assert_eq!(exit::for_server_code("workspace_in_use"), exit::WORKSPACE_IN_USE);
+/// assert_eq!(
+///     exit::for_server_code("workspace_wipe_incomplete"),
+///     exit::WORKSPACE_WIPE_INCOMPLETE
+/// );
+/// assert_eq!(exit::for_server_code("workspace_mismatch"), exit::WORKSPACE_MISMATCH);
 /// assert_eq!(exit::for_server_code("something_new"), exit::UNKNOWN_SERVER_ERROR);
 /// // `lease_expired` is the pod proxy's answer to a job; no person meets it.
 /// assert_eq!(exit::for_server_code("lease_expired"), exit::UNKNOWN_SERVER_ERROR);
@@ -299,6 +365,10 @@ pub fn for_server_code(code: &str) -> u8 {
         "image_absent" | "image_has_volumes" => IMAGE_REFUSED,
         "runner_unavailable" => RUNNER_UNAVAILABLE,
         "signer_unavailable" => SIGNER_UNAVAILABLE,
+        "workspace_present" => WORKSPACE_PRESENT,
+        "workspace_in_use" => WORKSPACE_IN_USE,
+        "workspace_wipe_incomplete" => WORKSPACE_WIPE_INCOMPLETE,
+        "workspace_mismatch" => WORKSPACE_MISMATCH,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

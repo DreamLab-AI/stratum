@@ -26,6 +26,17 @@ use crate::options::ImageSpec;
 /// as `--lease-dir`.
 pub(crate) const LEASE_TARGET: &str = "/run/stratum";
 
+/// Where a bind mount must target for its source to be passed to the
+/// process as `--workspace-dir`: the workspace slot. The runner's name for
+/// it is `stratum_work_wire::runner::WORKSPACE_TARGET`; this crate does not
+/// depend on that one, so the text is repeated here.
+pub(crate) const WORKSPACE_TARGET: &str = "/workspace";
+
+/// Where a bind mount must target for its source to be passed to the
+/// process as `--report`: a wipe or check container's report file
+/// (`stratum_work_wire::runner::WIPE_REPORT_TARGET`).
+pub(crate) const REPORT_TARGET: &str = "/run/stratum-wipe/report.json";
+
 /// The name of the file, in a container's directory, recording its
 /// process group while it runs.
 pub(crate) const PGID_FILE: &str = "pgid";
@@ -122,6 +133,77 @@ pub(crate) enum Release {
     Abort,
 }
 
+/// The bind sources a container's process is told about, by the target
+/// each is mounted at. A host process sees no mount, so it gets the source
+/// path as an argument where a real container finds the target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BindSources {
+    /// The source of the bind at [`LEASE_TARGET`]: `--lease-dir`.
+    pub(crate) lease_dir: Option<PathBuf>,
+    /// The source of the bind at [`WORKSPACE_TARGET`]: `--workspace-dir`.
+    pub(crate) workspace_dir: Option<PathBuf>,
+    /// The source of the bind at [`REPORT_TARGET`]: `--report`.
+    pub(crate) report: Option<PathBuf>,
+}
+
+impl BindSources {
+    /// Notes `source` if `target` is one a process is told about.
+    pub(crate) fn note(&mut self, target: &str, source: &str) {
+        let slot = match target {
+            LEASE_TARGET => &mut self.lease_dir,
+            WORKSPACE_TARGET => &mut self.workspace_dir,
+            REPORT_TARGET => &mut self.report,
+            _ => return,
+        };
+        *slot = Some(PathBuf::from(source));
+    }
+
+    /// The arguments appended to the process's own, in a fixed order.
+    fn args(&self) -> Vec<String> {
+        [
+            ("--lease-dir", &self.lease_dir),
+            ("--workspace-dir", &self.workspace_dir),
+            ("--report", &self.report),
+        ]
+        .into_iter()
+        .filter_map(|(flag, source)| Some((flag, source.as_ref()?)))
+        .flat_map(|(flag, source)| [flag.to_owned(), source.to_string_lossy().into_owned()])
+        .collect()
+    }
+}
+
+/// Environment entries waiting for the next create whose name contains a
+/// string (`POST /_fake/v1/inject-env`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Injection {
+    /// The part of a container name the create must have.
+    pub(crate) name_contains: String,
+    /// `NAME=value` entries, added to that container's environment.
+    pub(crate) env: Vec<String>,
+}
+
+impl Injection {
+    /// Why this injection can never apply, if it cannot.
+    pub(crate) fn problem(&self) -> Option<&'static str> {
+        if self.name_contains.is_empty() {
+            return Some("name_contains is empty: it would match every create");
+        }
+        if self.env.is_empty() {
+            return Some("env is empty");
+        }
+        let named = |entry: &String| {
+            entry
+                .split_once('=')
+                .is_some_and(|(name, _)| !name.is_empty())
+        };
+        if !self.env.iter().all(named) {
+            return Some("every env entry is NAME=value");
+        }
+        None
+    }
+}
+
 /// A request waiting at a hold point.
 #[derive(Debug)]
 struct Held {
@@ -189,7 +271,11 @@ pub(crate) struct Container {
     pub(crate) host_config: Value,
     pub(crate) labels: BTreeMap<String, String>,
     pub(crate) mounts: Vec<Value>,
-    pub(crate) lease_dir: Option<PathBuf>,
+    pub(crate) sources: BindSources,
+    /// Environment entries a test injected into this create. They reach
+    /// the process and are not part of the create the runner sent, so
+    /// `inspect` does not show them.
+    pub(crate) injected_env: Vec<String>,
     pub(crate) dir: PathBuf,
     pub(crate) phase: Phase,
     pub(crate) pid: Option<u32>,
@@ -219,6 +305,8 @@ pub(crate) struct State {
     next_seq: u64,
     next_hold: u64,
     held: Vec<Held>,
+    /// Waiting injections, oldest first.
+    injections: Vec<Injection>,
 }
 
 impl State {
@@ -376,14 +464,16 @@ pub(crate) fn cgroup_files(host_config: &Value, mode: LimitsMode) -> Vec<(&'stat
     ]
 }
 
-/// A container's environment from its create body: `NAME=value` entries.
-fn env_pairs(config: &Map<String, Value>) -> Vec<(String, String)> {
+/// A container's environment: the `NAME=value` entries of its create
+/// body, then the injected ones (which win for a name given twice).
+fn env_pairs(config: &Map<String, Value>, injected: &[String]) -> Vec<(String, String)> {
     config
         .get("Env")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .chain(injected.iter().map(String::as_str))
         .filter_map(|entry| entry.split_once('='))
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect()
@@ -450,6 +540,7 @@ impl Engine {
                 next_seq: 1,
                 next_hold: 1,
                 held: Vec::new(),
+                injections: Vec::new(),
             }),
         }
     }
@@ -549,15 +640,24 @@ impl Engine {
         count
     }
 
+    /// Queues `injection` for the next create whose name contains its
+    /// string. Returns how many injections are waiting.
+    pub(crate) fn inject_env(&self, injection: Injection) -> usize {
+        let mut state = self.lock();
+        state.injections.push(injection);
+        state.injections.len()
+    }
+
     /// Creates container `name` from a validated request. The caller has
-    /// checked the image, the mounts and the name's format.
+    /// checked the image, the mounts and the name's format. The oldest
+    /// waiting injection whose string the name contains is used up by it.
     pub(crate) fn insert(
         &self,
         name: &str,
         image: &ImageSpec,
         body: &Map<String, Value>,
         mounts: Vec<Value>,
-        lease_dir: Option<PathBuf>,
+        sources: BindSources,
     ) -> Result<String, String> {
         let mut state = self.lock();
         if let Some(existing) = state.containers.iter().find(|c| c.name == name) {
@@ -582,6 +682,12 @@ impl Engine {
             .flatten()
             .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
             .collect();
+        let injected_env = state
+            .injections
+            .iter()
+            .position(|injection| name.contains(&injection.name_contains))
+            .map(|index| state.injections.remove(index).env)
+            .unwrap_or_default();
         state.containers.push(Container {
             id: id.clone(),
             name: name.to_owned(),
@@ -596,7 +702,8 @@ impl Engine {
             host_config,
             labels,
             mounts,
-            lease_dir,
+            sources,
+            injected_env,
             dir,
             phase: Phase::Created,
             pid: None,
@@ -641,10 +748,7 @@ impl Engine {
                 .collect(),
             None => image.args.clone(),
         };
-        if let Some(lease_dir) = &container.lease_dir {
-            args.push("--lease-dir".to_owned());
-            args.push(lease_dir.to_string_lossy().into_owned());
-        }
+        args.extend(container.sources.args());
         let open = |name: &str| {
             File::options()
                 .create(true)
@@ -661,7 +765,7 @@ impl Engine {
         command
             .args(&args)
             .env_clear()
-            .envs(env_pairs(&container.config))
+            .envs(env_pairs(&container.config, &container.injected_env))
             .current_dir(&container.dir)
             .stdin(Stdio::null())
             .stdout(stdout)
@@ -877,7 +981,10 @@ impl Engine {
                         "pid": c.pid,
                         "exit_code": c.exit_code,
                         "labels": c.labels,
-                        "lease_dir": c.lease_dir,
+                        "lease_dir": c.sources.lease_dir,
+                        "workspace_dir": c.sources.workspace_dir,
+                        "report": c.sources.report,
+                        "injected_env": c.injected_env,
                         "dir": c.dir,
                         "stdout": c.dir.join("stdout"),
                         "stderr": c.dir.join("stderr"),
@@ -961,6 +1068,60 @@ mod tests {
             "only the secret's value is replaced"
         );
         assert!(!recorded.to_string().contains("canary-0123"), "no secret");
+    }
+
+    #[test]
+    fn e3b_29_bind_sources_become_arguments_in_a_fixed_order() {
+        let mut sources = BindSources::default();
+        assert!(sources.args().is_empty(), "no bind, no argument");
+        // Noted out of order, and one target nobody is told about.
+        sources.note(REPORT_TARGET, "/r/slot0.json");
+        sources.note("/data", "/elsewhere");
+        sources.note(WORKSPACE_TARGET, "/w/slot0");
+        assert_eq!(
+            sources.args(),
+            ["--workspace-dir", "/w/slot0", "--report", "/r/slot0.json"],
+            "a wipe container's two binds"
+        );
+        sources.note(LEASE_TARGET, "/l/0123");
+        assert_eq!(
+            sources.args(),
+            [
+                "--lease-dir",
+                "/l/0123",
+                "--workspace-dir",
+                "/w/slot0",
+                "--report",
+                "/r/slot0.json"
+            ],
+            "the lease directory stays first"
+        );
+    }
+
+    #[test]
+    fn e3b_29_an_injection_that_could_never_apply_is_refused() {
+        let injection = |name: &str, env: &[&str]| Injection {
+            name_contains: name.to_owned(),
+            env: env.iter().map(|entry| (*entry).to_owned()).collect(),
+        };
+        assert_eq!(injection("-wipe-", &["A=1", "B="]).problem(), None, "valid");
+        assert!(injection("", &["A=1"]).problem().is_some(), "no name part");
+        assert!(injection("-wipe-", &[]).problem().is_some(), "no entry");
+        assert!(injection("-wipe-", &["A"]).problem().is_some(), "no value");
+        assert!(injection("-wipe-", &["=1"]).problem().is_some(), "no name");
+    }
+
+    #[test]
+    fn e3b_29_injected_environment_follows_the_creates_own_and_wins() {
+        let config = json!({ "Env": ["A=1", "B=2"] });
+        let config = config.as_object().expect("an object");
+        let pairs = env_pairs(config, &["B=3".to_owned(), "C=x=y".to_owned()]);
+        let expected: Vec<(String, String)> = [("A", "1"), ("B", "2"), ("B", "3"), ("C", "x=y")]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        // `Command::envs` keeps the last value given for a name.
+        assert_eq!(pairs, expected, "the injected entries come last");
     }
 
     #[test]

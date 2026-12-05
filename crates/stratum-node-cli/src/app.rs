@@ -13,7 +13,8 @@ use stratum_node_core::{
     CleanupResponse, ConsentRequest, ConsentResponse, ContainerPath, CreateInstallationRequest,
     CreateInstallationResponse, DidNostr, GrantState, InstallationActionRequest, InstallationId,
     InstallationList, InstallationState, InstallationView, JobList, NostrSecretKey, OfferedGrant,
-    PodPath, ResumeInstallationResponse, RunRequest, RunResponse, WithdrawResponse, WorkspaceMode,
+    OperationId, PodPath, ResumeInstallationResponse, RunRequest, RunResponse, Sha256Digest,
+    WithdrawResponse, WorkspaceMode,
 };
 
 use crate::acl::{self, AclDocument, Authorisation, Governing};
@@ -49,6 +50,22 @@ pub const OPERATOR_STATEMENT: &str = "The node's operator has root on the host: 
      workspaces, the tenant daemon's data (where this application's containers run) and backups, \
      which hold your pod. Stratum states this; it does not prevent it.";
 
+/// What `app install` prints, with the least usable size, before it asks
+/// about an installation that is given a workspace.
+///
+/// # Examples
+///
+/// ```
+/// assert!(stratum_node_cli::WORKSPACE_STATEMENT.contains("not backed up"));
+/// ```
+pub const WORKSPACE_STATEMENT: &str = "the exact size is given after consent. Workspaces are not \
+     backed up, and the operator can read them.";
+
+/// What `app install` prints when the node recorded the consent but could
+/// prepare no workspace slot.
+const NO_SLOT_NOTICE: &str = "no workspace slot could be prepared now; the node assigns one when \
+     a slot is free, and jobs that need it fail until then";
+
 /// Options for [`Session::app_install`].
 ///
 /// # Examples
@@ -78,11 +95,15 @@ pub struct InstallOptions {
     /// 300 to 604800.
     pub schedule_secs: u64,
     /// The workspace asked for; no more than the manifest allows. Every mode
-    /// other than `none` is refused by a node without workspace slots.
+    /// other than `none` is refused by a node without workspace slots, or
+    /// with none free.
     pub workspace: WorkspaceMode,
     /// The operation ID of the create request; random when `None`. Pass the
     /// one a previous run printed, with the same application, schedule and
     /// workspace, to continue that installation rather than create another.
+    /// The consent's operation ID is derived from it, so a continued run
+    /// sends the same consent again and the node answers the one it
+    /// recorded.
     pub operation_id: Option<String>,
     /// Whether to ask before writing the grant.
     pub confirmation: Confirmation,
@@ -205,6 +226,24 @@ impl Session {
     /// The operation ID of the create request is printed first; declining
     /// leaves the installation `pending_consent` with nothing written.
     ///
+    /// **Workspaces.** For a workspace other than `none`, the preview
+    /// states the mode, the least usable size the node gives
+    /// (`workspace_min_usable_bytes` of the create answer) and
+    /// [`WORKSPACE_STATEMENT`]. After consent the client prints the slot and
+    /// its exact usable size, or, when the node could prepare no slot, that
+    /// it assigns one when a slot is free; both exit 0.
+    ///
+    /// **A 503 at consent.** The node records a consent before its runner
+    /// prepares the workspace and its signer enables the key, so
+    /// `runner_unavailable` or `signer_unavailable` does not say whether the
+    /// consent stands. The client then reads the installation and never
+    /// removes the ACLs: `active` means the consent is recorded,
+    /// `pending_consent` that nothing was committed. Either way the error
+    /// says which, and running `install` again with the same
+    /// `--operation-id` finishes it: a run that finds the installation
+    /// already `active` writes nothing and sends the same consent again.
+    /// Only a 4xx refusal of consent removes what was written.
+    ///
     /// # Errors
     ///
     /// [`CliError::Usage`] for a schedule out of range, a workspace above
@@ -215,7 +254,8 @@ impl Session {
     /// [`CliError::ReadBackMismatch`]; [`CliError::ConsentRefused`]; and
     /// key, transport, protocol and server errors (`workspace_unavailable`,
     /// `application_unavailable`, `precondition_failed` when a container
-    /// kept changing).
+    /// kept changing, and `runner_unavailable` or `signer_unavailable` at
+    /// consent, whose message says whether the consent was recorded).
     pub fn app_install(
         &self,
         target: &GateTarget,
@@ -888,6 +928,39 @@ impl Tenant<'_> {
             )));
         }
         let grant: OfferedGrant = created.grant;
+        let flags = format!("{schedule_flag}{workspace_flag}");
+
+        // A run continued with an earlier run's operation ID may find that
+        // run's consent recorded: nothing is written, and the same consent
+        // is sent again for the node's answer.
+        if options.operation_id.is_some() {
+            let (view, _raw) = self.installation(&installation)?;
+            if view.state == InstallationState::Active {
+                output.note(&format!(
+                    "installation {installation} is already active: an earlier run's consent \
+                     was recorded. Nothing is written; asking the node for its answer again"
+                ))?;
+                let consent =
+                    self.consent(options, operation, &installation, &grant, &flags, &[])?;
+                output.json(&json!({
+                    "operation_id": operation.as_str(),
+                    "installation": installation,
+                    "application": entry.application,
+                    "owner": self.owner,
+                    "app_did": app,
+                    "grant_sha256": grant.sha256,
+                    "continued": true,
+                    "consented": true,
+                    "state": consent.state,
+                    "workspace_mode": options.workspace,
+                    "workspace": consent.workspace,
+                }))?;
+                output.line(&format!(
+                    "installation {installation}: active; consent was already recorded"
+                ))?;
+                return self.finish_workspace(options, &consent);
+            }
+        }
 
         // Plan every container before asking, in manifest order; a granted
         // container nested in another sees that one's planned ACL.
@@ -919,7 +992,7 @@ impl Tenant<'_> {
                     format!("every {} s", options.schedule_secs)
                 }
             ),
-            format!("workspace: {}", options.workspace),
+            workspace_preview(options.workspace, created.workspace_min_usable_bytes),
             format!("grant sha256: {}", grant.sha256),
         ];
         for plan in &plans {
@@ -940,6 +1013,13 @@ impl Tenant<'_> {
             "app_did": app,
             "grant_sha256": grant.sha256,
             "statement": OPERATOR_STATEMENT,
+            "workspace_mode": options.workspace,
+            "workspace_min_usable_bytes": created.workspace_min_usable_bytes,
+            "workspace_statement": if options.workspace == WorkspaceMode::None {
+                Json::Null
+            } else {
+                Json::from(WORKSPACE_STATEMENT)
+            },
             "containers": plans.iter().map(|plan| json!({
                 "path": plan.container,
                 "acl": plan.acl,
@@ -987,8 +1067,39 @@ impl Tenant<'_> {
             }
         }
 
+        let consent = self.consent(options, operation, &installation, &grant, &flags, &written)?;
+        report["consented"] = Json::Bool(true);
+        report["state"] = json!(consent.state);
+        report["workspace"] = json!(consent.workspace);
+        output.json(&report)?;
+        output.line(&format!(
+            "installation {installation}: active; {} container ACL(s) written and read back",
+            written.len()
+        ))?;
+        self.finish_workspace(options, &consent)
+    }
+
+    /// Sends the consent and reads its answer, which must be `active`.
+    ///
+    /// The consent's operation ID is derived from the create's, so a
+    /// continued run sends the same bytes and the node answers the consent
+    /// it recorded. A definite refusal removes `written`. After a 503
+    /// `runner_unavailable` or `signer_unavailable` the installation is
+    /// read, the ACLs stay, and the error says whether the consent was
+    /// recorded. Any other failure leaves the outcome unknown and the ACLs
+    /// in place.
+    fn consent(
+        &self,
+        options: &InstallOptions,
+        operation: &OperationId,
+        installation: &InstallationId,
+        grant: &OfferedGrant,
+        flags: &str,
+        written: &[Written],
+    ) -> Result<ConsentResponse, CliError> {
+        let output = self.session.output();
         let body = to_body(&ConsentRequest {
-            operation_id: operation_id(None)?,
+            operation_id: consent_operation_id(operation)?,
             grant_sha256: grant.sha256,
             read_back: true,
         })?;
@@ -997,7 +1108,7 @@ impl Tenant<'_> {
         let consent = match consent {
             Ok((answer, _raw)) => answer,
             Err(err) if is_definite_refusal(&err) => {
-                let left = self.remove_written(&written);
+                let left = self.remove_written(written);
                 return Err(with_removal(
                     CliError::ConsentRefused(format!(
                         "the node refused consent to installation {installation}: {err}"
@@ -1005,9 +1116,23 @@ impl Tenant<'_> {
                     &left,
                 ));
             }
-            // A lost answer, or a 5xx from behind the gate: the consent may
-            // have been recorded, so the ACLs stay, and the person is told
-            // how to find out.
+            Err(CliError::Server {
+                status: 503,
+                code,
+                message,
+                details,
+            }) if code == "runner_unavailable" || code == "signer_unavailable" => {
+                let found = self.consent_after_503(options, operation, installation, &code, flags);
+                return Err(CliError::Server {
+                    status: 503,
+                    code,
+                    message: format!("{message}; {found}"),
+                    details,
+                });
+            }
+            // A lost answer, or another 5xx from behind the gate: the
+            // consent may have been recorded, so the ACLs stay, and the
+            // person is told how to find out.
             Err(err) => {
                 output.note(&format!(
                     "the consent's outcome is unknown; the ACLs were left in place. `stratum app \
@@ -1023,14 +1148,70 @@ impl Tenant<'_> {
                 consent.state
             )));
         }
-        report["consented"] = Json::Bool(true);
-        report["state"] = json!(consent.state);
-        report["workspace"] = json!(consent.workspace);
-        output.json(&report)?;
-        output.line(&format!(
-            "installation {installation}: active; {} container ACL(s) written and read back",
-            written.len()
-        ))?;
+        Ok(consent)
+    }
+
+    /// After a 503 at consent, reads the installation and says what stands.
+    /// Nothing is removed: `active` means the consent is recorded,
+    /// `pending_consent` that nothing was committed, and in both the rerun
+    /// needs the ACLs as they are.
+    fn consent_after_503(
+        &self,
+        options: &InstallOptions,
+        operation: &OperationId,
+        installation: &InstallationId,
+        code: &str,
+        flags: &str,
+    ) -> String {
+        let preparing = if code == "runner_unavailable" {
+            "the workspace"
+        } else {
+            "the application key"
+        };
+        let rerun = format!(
+            "run `stratum app install {}` again with --operation-id {operation}{flags}",
+            options.application
+        );
+        match self.installation(installation) {
+            Ok((view, _raw)) if view.state == InstallationState::Active => format!(
+                "consent recorded; the node is still preparing {preparing}. The ACLs were kept: \
+                 {rerun} to finish"
+            ),
+            Ok((view, _raw)) if view.state == InstallationState::PendingConsent => format!(
+                "the consent was not recorded and nothing was committed. The ACLs were kept: \
+                 {rerun} to send the consent again"
+            ),
+            Ok((view, _raw)) => format!(
+                "the installation is now {}. The ACLs were left in place: `stratum app withdraw \
+                 {installation}` removes them",
+                view.state
+            ),
+            Err(read) => format!(
+                "whether the consent was recorded could not be read ({read}). The ACLs were left \
+                 in place: `stratum app show {installation}` reports whether it is active, and \
+                 {rerun} to continue"
+            ),
+        }
+    }
+
+    /// Prints what the consent's answer says about the workspace: the slot
+    /// and its exact usable size, or that no slot could be prepared yet.
+    /// Both are success: the installation is active.
+    fn finish_workspace(
+        &self,
+        options: &InstallOptions,
+        consent: &ConsentResponse,
+    ) -> Result<u8, CliError> {
+        let output = self.session.output();
+        match &consent.workspace {
+            Some(grant) => output.line(&format!(
+                "workspace {}: {} bytes usable",
+                sanitize(&grant.slot),
+                grant.usable_bytes
+            ))?,
+            None if options.workspace != WorkspaceMode::None => output.line(NO_SLOT_NOTICE)?,
+            None => {}
+        }
         Ok(exit::OK)
     }
 
@@ -1338,6 +1519,38 @@ fn is_definite_refusal(err: &CliError) -> bool {
     }
 }
 
+/// The operation ID of the consent that belongs to the create `operation`:
+/// `consent-` and 32 hex digits of a SHA-256 over the create's ID.
+///
+/// The node answers a consent sent again only when it carries the same
+/// operation ID and bytes, so the ID cannot be random: a run continued with
+/// `--operation-id` must arrive at the one the first run sent. It differs
+/// from the create's own ID, which the node has bound to the create.
+fn consent_operation_id(operation: &OperationId) -> Result<OperationId, CliError> {
+    let digest =
+        Sha256Digest::of(format!("stratum app install consent\n{}", operation.as_str()).as_bytes())
+            .to_hex();
+    format!("consent-{}", &digest[..32])
+        .parse()
+        .map_err(|err| CliError::Local(format!("derived consent operation id: {err}")))
+}
+
+/// The preview's workspace line: the mode alone for `none`, otherwise the
+/// mode, the least usable size the node gives and [`WORKSPACE_STATEMENT`].
+fn workspace_preview(mode: WorkspaceMode, min_usable_bytes: Option<u64>) -> String {
+    if mode == WorkspaceMode::None {
+        return format!("workspace: {mode}");
+    }
+    match min_usable_bytes {
+        Some(bytes) => {
+            format!("workspace: {mode}, at least {bytes} bytes usable; {WORKSPACE_STATEMENT}")
+        }
+        None => {
+            format!("workspace: {mode}, of a size the node did not state; {WORKSPACE_STATEMENT}")
+        }
+    }
+}
+
 /// Adds what could not be removed to an install failure.
 fn with_removal(err: CliError, left: &[String]) -> CliError {
     if left.is_empty() {
@@ -1483,4 +1696,67 @@ fn describe_view(view: &InstallationView) -> Vec<String> {
         view.jobs.skipped
     ));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(text: &str) -> OperationId {
+        text.parse().expect("operation id")
+    }
+
+    #[test]
+    fn e3b_28_the_consent_operation_id_is_derived_from_the_creates() {
+        let create = id("inst-1");
+        let consent = consent_operation_id(&create).expect("derived");
+        assert_eq!(
+            consent,
+            consent_operation_id(&create).expect("derived"),
+            "a continued run arrives at the same consent"
+        );
+        assert_ne!(
+            consent, create,
+            "the node bound the create's ID to the create"
+        );
+        assert_ne!(
+            consent,
+            consent_operation_id(&id("inst-2")).expect("derived")
+        );
+        let text = consent.as_str();
+        assert_eq!(text.len(), 40);
+        let digits = text.strip_prefix("consent-").expect("prefix");
+        assert!(digits
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        // The longest create ID still gives a valid consent ID.
+        let longest = id(&"x".repeat(stratum_node_core::OPERATION_ID_MAX_LEN));
+        assert_eq!(
+            consent_operation_id(&longest)
+                .expect("derived")
+                .as_str()
+                .len(),
+            40
+        );
+    }
+
+    #[test]
+    fn e3b_28_the_workspace_preview_states_the_size_and_that_it_is_not_backed_up() {
+        assert_eq!(
+            workspace_preview(WorkspaceMode::None, Some(1)),
+            "workspace: none"
+        );
+        assert_eq!(
+            workspace_preview(WorkspaceMode::None, None),
+            "workspace: none"
+        );
+        assert_eq!(
+            workspace_preview(WorkspaceMode::Write, Some(10_737_418_240)),
+            "workspace: write, at least 10737418240 bytes usable; the exact size is given after \
+             consent. Workspaces are not backed up, and the operator can read them."
+        );
+        let unstated = workspace_preview(WorkspaceMode::Read, None);
+        assert!(unstated.starts_with("workspace: read, of a size the node did not state; "));
+        assert!(unstated.ends_with(WORKSPACE_STATEMENT));
+    }
 }

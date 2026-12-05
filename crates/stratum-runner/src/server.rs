@@ -1,8 +1,9 @@
 //! `runner.sock`: the HTTP/1.1 server in front of [`Runner`].
 //!
 //! The routes and bodies are `stratum_work_wire::runner`'s. Every error is
-//! `{"error":{"code","message","field"?}}` with fixed text. A request body
-//! is never logged and never echoed.
+//! `{"error":{"code","message","field"?}}` with fixed text; a wipe that
+//! stopped also lists the entry it stopped at in `error.blocked`. A request
+//! body is never logged and never echoed.
 //!
 //! The socket is bound by [`bind_socket`]: a stale socket at the path is
 //! replaced, any other file refuses, and the mode is set to 0660 after
@@ -23,9 +24,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 use stratum_node_core::{DidNostr, ImageId};
 use stratum_work_wire::lease::LeaseId;
+use stratum_work_wire::runner::{ReserveRequest, WipeRequest};
 use tokio::net::UnixListener;
 use zeroize::Zeroizing;
 
@@ -33,7 +36,12 @@ use crate::backend::RuntimeBackend;
 use crate::cgroup::CgroupReader;
 use crate::refusal::Refusal;
 use crate::service::Runner;
+use crate::slots::ops::SlotRefusal;
 use crate::validate::{parse_create, MAX_CREATE_BYTES};
+
+/// The largest body of a slot route the runner reads. A reserve or wipe
+/// body is under 200 bytes.
+pub const MAX_SLOT_BODY_BYTES: usize = 4096;
 
 /// The socket's mode after `bind()`: the tenant daemon user and the
 /// node-mapped 65532 (through the bridge's default ACL) may connect.
@@ -43,6 +51,69 @@ impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         (status, Json(self.to_wire())).into_response()
+    }
+}
+
+impl IntoResponse for SlotRefusal {
+    fn into_response(self) -> Response {
+        let status =
+            StatusCode::from_u16(self.refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = self.refusal.to_wire().with_blocked(self.blocked);
+        (status, Json(body)).into_response()
+    }
+}
+
+/// Reads the body of a slot route. A body that is too large or is not
+/// exactly the route's request is 400 `bad_request`, `field` `body`, with
+/// fixed text.
+async fn slot_body<T: DeserializeOwned>(body: Body) -> Result<T, Refusal> {
+    let bytes = to_bytes(body, MAX_SLOT_BODY_BYTES)
+        .await
+        .map_err(|_| Refusal::bad_request("body", "the body is too large or unreadable"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| Refusal::bad_request("body", "the body is not this route's request"))
+}
+
+async fn reserve<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    UrlPath(slot): UrlPath<String>,
+    body: Body,
+) -> Response {
+    let request: ReserveRequest = match slot_body(body).await {
+        Ok(request) => request,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let result = runner.reserve(&slot, &request).await;
+    if let Err(refusal) = &result {
+        tracing::info!(
+            code = refusal.code,
+            field = refusal.field,
+            "reserve refused"
+        );
+    }
+    answer(result)
+}
+
+async fn wipe<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    UrlPath(slot): UrlPath<String>,
+    body: Body,
+) -> Response {
+    let request: WipeRequest = match slot_body(body).await {
+        Ok(request) => request,
+        Err(refusal) => return refusal.into_response(),
+    };
+    match runner.wipe(&slot, &request).await {
+        Ok(wiped) => (StatusCode::OK, Json(wiped)).into_response(),
+        Err(refused) => {
+            // The blocked entries are a tenant's file names: not logged.
+            tracing::info!(
+                code = refused.refusal.code,
+                field = refused.refusal.field,
+                "wipe refused"
+            );
+            refused.into_response()
+        }
     }
 }
 
@@ -180,6 +251,8 @@ pub fn router<B: RuntimeBackend, C: CgroupReader>(runner: Arc<Runner<B, C>>) -> 
             axum::routing::delete(remove::<B, C>),
         )
         .route("/v1/owners/{pk}/stop", post(stop_owner::<B, C>))
+        .route("/v1/slots/{slot}/reserve", post(reserve::<B, C>))
+        .route("/v1/slots/{slot}/wipe", post(wipe::<B, C>))
         .fallback(no_route)
         .method_not_allowed_fallback(wrong_method)
         .with_state(runner)

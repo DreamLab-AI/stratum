@@ -7,17 +7,19 @@
 //! it names the member that failed, never its value, and never passes on
 //! serde's message (which can quote the input). [`validate`] then checks
 //! what types cannot: zero and over-ceiling limits, `tmp_bytes` below
-//! `memory_bytes`, a workspace slot (none is in the list in Step 3b-2),
-//! and an environment that agrees with the request.
+//! `memory_bytes`, a workspace slot the runner is not configured with or
+//! a workspace without a mode, and an environment that agrees with the
+//! request.
 
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
-use stratum_node_core::{DidNostr, ImageId, InstallationId, PodPath, UnixTime};
+use stratum_node_core::{DidNostr, ImageId, InstallationId, PodPath, UnixTime, WorkspaceMode};
 use stratum_work_wire::lease::{LeaseId, LeaseSecret, MonoNanos};
 use stratum_work_wire::runner::{CreateRequest, RunLimits, WorkspaceMount};
 use zeroize::Zeroize;
 
 use crate::refusal::Refusal;
+use crate::slots::SlotsConfig;
 
 /// The largest create body the runner reads.
 pub const MAX_CREATE_BYTES: usize = 64 * 1024;
@@ -264,11 +266,19 @@ fn diagnose_env(item: &Value) -> Option<Refusal> {
 ///
 /// 400 `bad_request` naming the member: a limit that is zero or above its
 /// ceiling (`limits.<name>`), `tmp_bytes` at or above `memory_bytes`
-/// (`limits.tmp_bytes`), any workspace slot (`workspace`: no slot is in the
-/// runner's list in Step 3b-2), or an environment whose installation or
-/// pod disagrees with the request (`env.STRATUM_INSTALLATION`,
-/// `env.STRATUM_POD`).
-pub fn validate(request: &CreateRequest, ceilings: &Ceilings) -> Result<(), Refusal> {
+/// (`limits.tmp_bytes`), a workspace whose slot is not one of `slots` or
+/// whose mode is neither `read` nor `write` (`workspace`), or an
+/// environment whose installation or pod disagrees with the request
+/// (`env.STRATUM_INSTALLATION`, `env.STRATUM_POD`).
+///
+/// A workspace that passes here is only well-formed: whether the slot is
+/// this owner's is decided when the create is begun, against the slot's
+/// marker and filesystem (409 `workspace_mismatch`).
+pub fn validate(
+    request: &CreateRequest,
+    ceilings: &Ceilings,
+    slots: &SlotsConfig,
+) -> Result<(), Refusal> {
     let limits = &request.limits;
     let bounded = [
         (
@@ -301,11 +311,19 @@ pub fn validate(request: &CreateRequest, ceilings: &Ceilings) -> Result<(), Refu
             "tmp_bytes must be below memory_bytes",
         ));
     }
-    if request.workspace.is_some() {
-        return Err(Refusal::bad_request(
-            "workspace",
-            "the slot is not in the runner's list",
-        ));
+    if let Some(workspace) = &request.workspace {
+        if !slots.has(&workspace.slot) {
+            return Err(Refusal::bad_request(
+                "workspace",
+                "the slot is not in the runner's list",
+            ));
+        }
+        if !matches!(workspace.mode, WorkspaceMode::Read | WorkspaceMode::Write) {
+            return Err(Refusal::bad_request(
+                "workspace",
+                "a workspace is mounted read or write",
+            ));
+        }
     }
     if request.env.installation != request.installation {
         return Err(Refusal::bad_request(

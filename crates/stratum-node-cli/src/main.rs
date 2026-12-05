@@ -13,7 +13,8 @@ use stratum_node_cli::{
     exit, parse_duration, ApplicationAction, ApplyOptions, CanonicalOrigin, CliError, Confirmation,
     ConnectAddress, ExportOptions, GateTarget, InstallOptions, InviteOptions, JoinOptions,
     LoopbackUrl, Output, OutputFormat, ProfileInitOptions, PutOptions, RemoveOptions, Session,
-    SetupOptions, SuspendOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    SetupOptions, SuspendOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT,
+    DEFAULT_URL,
 };
 use stratum_node_core::{ApplicationId, DidNostr, InstallationId, InvitationId, WorkspaceMode};
 
@@ -50,7 +51,13 @@ Exit codes:
       (what was written is removed)
   43  app withdraw/cleanup: the ACL cleanup is still pending
   44  an ACL holds a statement the client does not evaluate (nothing written)
-  45  runner_unavailable     46  signer_unavailable
+  45  runner_unavailable: the runner could not be reached or refused. An
+      approval stored nothing; a consent may have been recorded, and the
+      client says which
+  46  signer_unavailable
+  47  workspace_present (the key's earlier workspace has not been wiped)
+  48  workspace_in_use       49  workspace_wipe_incomplete (each blocked
+      entry is printed)      50  workspace_mismatch
   64  invalid command line
 
 Server errors are printed as `code: message`.";
@@ -142,10 +149,20 @@ enum Command {
         command: InviteCommand,
     },
     /// List, show, repair, cancel, suspend, resume, archive and remove
-    /// members (administrator).
+    /// members, and wipe a member's workspace (administrator).
     Member {
         #[command(subcommand)]
         command: MemberCommand,
+    },
+    /// List workspace slots and reinstate a quarantined one (administrator).
+    ///
+    /// A slot is quarantined when the marker beside it, or its filesystem,
+    /// disagrees with what the node recorded; nothing mounts it until the
+    /// administrator reinstates it or wipes it (`member wipe-workspace
+    /// --slot <slot> --quarantined`).
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommand,
     },
     /// Redeem an invitation with this key and activate the pod (tenant).
     ///
@@ -251,12 +268,15 @@ struct InstallArgs {
     schedule_secs: u64,
 
     /// The workspace to grant: none (default), read or write; no more than
-    /// the manifest allows.
+    /// the manifest allows. Before asking, install shows the least usable
+    /// size and that workspaces are not backed up; after consent, the slot
+    /// and its exact size.
     #[arg(long, value_name = "MODE", default_value = "none")]
     workspace: WorkspaceMode,
 
     /// Operation ID of the create request, to continue an installation an
-    /// earlier run created (repeat its --schedule and --workspace).
+    /// earlier run created (repeat its --schedule and --workspace). After
+    /// exit 45 or 46 at consent, this is how the consent is sent again.
     #[arg(long, value_name = "ID")]
     operation_id: Option<String>,
 
@@ -437,7 +457,7 @@ enum MemberCommand {
     /// List members, their state and pod, and the capacity in use.
     List,
     /// Show one member now: state, generation, suspension, enforcement,
-    /// quota, last measurement, purge time and archive.
+    /// quota, last measurement, purge time, archive and workspace slot.
     Show {
         /// The member's did:nostr.
         did: DidNostr,
@@ -463,6 +483,64 @@ enum MemberCommand {
     /// Requires an archive taken during this suspension unless
     /// --no-archive. Other members' ACLs naming the key are not changed.
     Remove(RemoveArgs),
+    /// Delete everything in a workspace slot and free it. Cannot be undone;
+    /// workspaces are in no backup.
+    ///
+    /// With DID alone: the slot that member left waiting for a wipe when
+    /// they were removed and purged. With --slot SLOT --quarantined: a
+    /// quarantined slot, whoever its marker names (add DID to require that
+    /// the slot names that member). The node refuses while a container of
+    /// the owner, or one mounting the slot, exists (exit 48), and names the
+    /// entry a wipe could not remove (exit 49). A wipe may take up to 30
+    /// minutes; a rerun with the same --operation-id attaches to it.
+    WipeWorkspace(WipeWorkspaceArgs),
+}
+
+#[derive(Debug, Args)]
+struct WipeWorkspaceArgs {
+    /// The member's did:nostr; may be omitted with --slot and --quarantined.
+    did: Option<DidNostr>,
+
+    /// The slot, such as slot1 (`stratum workspace list` shows them).
+    #[arg(long, value_name = "SLOT")]
+    slot: Option<String>,
+
+    /// Wipe a quarantined slot rather than one waiting for a wipe; needs
+    /// --slot.
+    #[arg(long, requires = "slot")]
+    quarantined: bool,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    /// Wipe without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkspaceCommand {
+    /// List every slot: state, owner, generation, usable size, why it is
+    /// quarantined, what the runner last reported, and an unfinished wipe.
+    List,
+    /// Return a quarantined slot to the owner its marker names, contents
+    /// unchanged; refused (exit 50) unless marker and filesystem match.
+    Reinstate(ReinstateArgs),
+}
+
+#[derive(Debug, Args)]
+struct ReinstateArgs {
+    /// The slot, such as slot1.
+    slot: String,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
 }
 
 // `--wait`'s default below is written as text; keep it equal to the library's.
@@ -814,6 +892,18 @@ impl YesFlag for MemberArgs {
     }
 }
 
+impl YesFlag for WipeWorkspaceArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for ReinstateArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
 impl YesFlag for JoinArgs {
     fn yes(&self) -> bool {
         self.yes
@@ -924,6 +1014,7 @@ fn main() -> ExitCode {
         } => session.backup(operation_id.as_deref(), expect_node.as_ref()),
         Command::Invite { command } => run_invite(&session, command),
         Command::Member { command } => run_member(&session, command),
+        Command::Workspace { command } => run_workspace(&session, command),
         Command::Join(args) => {
             let confirmation = args.confirmation();
             args.gate.target().and_then(|target| {
@@ -1015,6 +1106,27 @@ fn run_member(session: &Session, command: MemberCommand) -> Result<u8, CliError>
         MemberCommand::Cancel(args) => {
             session.member_cancel(&args.did, args.operation_id.as_deref(), args.confirmation())
         }
+        MemberCommand::WipeWorkspace(args) => {
+            session.member_wipe_workspace(&WipeWorkspaceOptions {
+                confirmation: args.confirmation(),
+                member: args.did,
+                slot: args.slot,
+                quarantined: args.quarantined,
+                operation_id: args.operation_id,
+            })
+        }
+    }
+}
+
+/// Runs a `workspace` command.
+fn run_workspace(session: &Session, command: WorkspaceCommand) -> Result<u8, CliError> {
+    match command {
+        WorkspaceCommand::List => session.workspace_list(),
+        WorkspaceCommand::Reinstate(args) => session.workspace_reinstate(
+            &args.slot,
+            args.operation_id.as_deref(),
+            args.confirmation(),
+        ),
     }
 }
 

@@ -69,6 +69,7 @@ The Compose files and the runner's configuration must use these paths:
 | Slot image | `<slot-dir>/slot<N>.img` | root, 0600, preallocated |
 | Slot mount point | `<workspace-root>/slot<N>` | filesystem root: tenant-mapped 65532, 0700 |
 | Markers | `<workspace-root>/markers` | tenant daemon user, 0700 |
+| Runner scratch | `<workspace-root>/markers/reports/` and `<workspace-root>/markers/.tmp-*` | made by the runner, not by the script: a report file per wipe or check, and unfinished marker writes |
 | Mount unit | `/etc/systemd/system/<systemd-escape of the mount point>.mount` | first line `# Managed by stratum-host.sh: project=<project> slot=slot<N>` |
 
 Slots are numbered from 0. Mapped 65532 is the subordinate range start plus
@@ -119,9 +120,38 @@ For each missing slot, `add-slots`:
 5. sets the filesystem root to tenant-mapped 65532, mode 0700, and unmounts;
 6. writes the mount unit (`Before=` and `WantedBy=` `user@<uid>.service`, plus
    `WantedBy=multi-user.target`) and runs `systemctl enable --now`;
-7. checks the result and prints the file size, the usable size and the overhead.
+7. checks the result and prints the file size, the usable size and the
+   overhead, in bytes and as a percentage of the file size.
 
 Tell members the usable size, never the file size.
+
+### After `add-slots`: tell the runner and the node
+
+The script makes the slots; it does not configure Stratum. `add-slots` ends by
+printing what to set, and `check` with the slot arguments prints each slot's
+sizes again:
+
+- In the **tenant project's env file**: `STRATUM_WORKSPACE_ROOT`, the same
+  path as `--workspace-root`, and `STRATUM_SLOTS`, the slot names separated by
+  commas (`slot0,slot1,slot2`). That `STRATUM_SLOTS` is a list of names read by
+  `deploy/tenant-compose.workspace.yml`. The `STRATUM_SLOTS` this script reads
+  is a count. Keep the two in their own env files.
+- **Restart the tenant project with the workspace override**, as the tenant
+  daemon user. The runner reads its slots only at start:
+
+  ```sh
+  docker compose -f deploy/tenant-compose.yml -f deploy/tenant-compose.workspace.yml \
+      --env-file <tenant env file> up -d
+  ```
+
+- On the **node**, `limits.workspace_bytes_per_tenant` must equal
+  `--usable-size`, in bytes. Nothing in the script checks this. The runner
+  measures each empty slot when it is first given to a member, and refuses one
+  that shows less than the node's value, so a mismatch shows as members whose
+  installations get no workspace.
+
+[`deploy/README.md`](../README.md#workspace-slots-3b-3) has the rest: listing
+slots, quarantine, and wiping.
 
 ### Slots holding data
 
@@ -134,6 +164,22 @@ Tell members the usable size, never the file size.
 Such a slot is left in place, and the run reports it and exits 1. Only
 `--delete-slots-with-tenant-data` deletes it, together with its marker.
 Deleting it is not reversible.
+
+Wipe a slot with `stratum member wipe-workspace` before `undo`, with the
+runner still up: the wipe empties it and removes its marker, and `undo` then
+treats it as empty.
+
+### The runner's scratch in `markers/`
+
+The runner keeps two kinds of file in `markers/` beside the markers: one
+report file per slot in `markers/reports/`, written by its wipe and check
+containers, and `.tmp-*` files, which are marker writes that were interrupted.
+Neither holds tenant data. Once every slot of the project is gone, `undo`
+deletes them and removes `markers/reports/` before it removes `markers/`.
+
+It does this only when nothing else is in `markers/`. While a marker remains,
+or any file the runner would not have made, `undo` deletes nothing there,
+reports `markers/` as not empty and exits 1.
 
 ## The state file
 
@@ -163,8 +209,12 @@ remain.
 3. `check` again: every item from 1 to 6 should pass.
 4. Start the tenant project.
 5. For 3b-3: `add-slots --dry-run`, then `add-slots`. Record its output as
-   E3b.36a's evidence. Then run `check` with the slot arguments.
-6. To remove a trial project: stop its Compose projects, then `undo --project <trial>`.
+   E3b.36a's evidence. Then run `check` with the slot arguments, set the two
+   tenant variables and the node's `limits.workspace_bytes_per_tenant`, and
+   restart the tenant project with the workspace override (see "After
+   `add-slots`").
+6. To remove a trial project: wipe its slots, stop its Compose projects, then
+   `undo --project <trial>`.
 
 `prepare` checks item 5's checksums on every run, so it needs
 `--rootless-extras`, `--slirp4netns` and their SHA-256 even when the daemon is
@@ -236,4 +286,10 @@ These points need checking on the host the first time it runs:
   requested usable size, and "at most three times" as three formats in total;
 - `lost+found` in each slot, owned by root, which the runner's emptiness check
   and its wipe (as 65532) must ignore;
+- that the rootless tenant daemon accepts `propagation: rslave` on the
+  workspace root's bind (`deploy/tenant-compose.workspace.yml`). If it refuses,
+  the runner does not start with the override; the fallback is to drop that
+  line and restart the runner after any slot is mounted or remounted;
+- `undo`'s clearing of the runner's scratch in `markers/`, which was exercised
+  on a temporary directory only;
 - that the extras match the engine: this is checked by archive name only.

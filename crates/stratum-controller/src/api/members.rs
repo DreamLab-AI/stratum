@@ -126,7 +126,52 @@ fn invitation_error(err: InvitationError) -> ApiError {
             ApiError::conflict("operation id was used for a different request")
         }
         InvitationError::PodDataPresent => ApiError::pod_data_present(),
+        InvitationError::WorkspacePresent => workspace_present(),
         other => ApiError::internal(&other),
+    }
+}
+
+/// 409 `workspace_present`: a slot row or a slot marker still names the
+/// key (E3b.29).
+pub(super) fn workspace_present() -> ApiError {
+    ApiError::coded(
+        stratum_node_core::ErrorCode::WORKSPACE_PRESENT,
+        "the key's earlier workspace has not been wiped",
+    )
+}
+
+/// Whether a slot marker names `key`, from the controller's last reading
+/// of the runner since this process started (plan §3.6.6). The store adds
+/// its own rows to this at issue and at redemption.
+///
+/// With no reading yet the markers are unknown. A node whose store holds
+/// no slot row has never had a slot recorded, so nothing can name the key
+/// and the answer is `Absent`; a node that holds slot rows refuses with
+/// 503 `runner_unavailable` until the runner has been read, because a
+/// marker the store does not know (a restore) may name the key.
+pub(super) fn workspace_evidence(
+    app: &App,
+    store: &stratum_store::Store,
+    key: DidNostr,
+) -> Result<stratum_store::WorkspaceEvidence, ApiError> {
+    use crate::work::slots::Evidence;
+    match app.slots().evidence_for(key) {
+        Evidence::Present => Ok(stratum_store::WorkspaceEvidence::Present),
+        Evidence::Absent => Ok(stratum_store::WorkspaceEvidence::Absent),
+        Evidence::Unknown => {
+            let rows = store
+                .workspace_slots()
+                .map_err(|e| ApiError::internal(&e))?;
+            if rows.is_empty() {
+                Ok(stratum_store::WorkspaceEvidence::Absent)
+            } else {
+                Err(ApiError::coded(
+                    stratum_node_core::ErrorCode::RUNNER_UNAVAILABLE,
+                    "the runner's workspace slots have not been read since this node started; \
+                     nothing was stored: send the request again",
+                ))
+            }
+        }
     }
 }
 
@@ -241,6 +286,7 @@ pub(super) fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
         ));
     }
     let origin = config.canonical_origin().unwrap_or_default().to_owned();
+    let workspace = workspace_evidence(app, &core.store, request.subject)?;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|_| ApiError::internal(&"random source failed"))?;
     let new = NewInvitation {
@@ -250,7 +296,7 @@ pub(super) fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
         pod_data: app.pods.as_ref().map_or(PodData::Absent, |pods| {
             crate::poddata::presence(&pods.pod_data_dir, &request.subject)
         }),
-        workspace: stratum_store::WorkspaceEvidence::Absent,
+        workspace,
     };
     let mutation = Mutation::from_verified(&verified, now).with_operation_id(request.operation_id);
     let node = app.node_did;

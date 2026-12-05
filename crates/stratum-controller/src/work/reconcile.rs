@@ -119,8 +119,16 @@ enum PassScope {
 
 /// Runs the worker until shutdown. Spawned once at server start, on every
 /// node; returns at once when the node has no runner configured
-/// ([`App::runner`] is `None`).
+/// ([`App::runner`] is `None`). Before it returns it waits for the slot
+/// pass it started last (Step 3b-3), so that pass is over when the
+/// server's background tasks are.
 pub(crate) async fn run(app: App) {
+    worker(&app).await;
+    super::slots::settle(&app).await;
+}
+
+/// The worker's loop, until shutdown.
+async fn worker(app: &App) {
     let Some(runner) = app.runner().cloned() else {
         return;
     };
@@ -139,9 +147,9 @@ pub(crate) async fn run(app: App) {
         } else {
             PassScope::ActiveOwners
         };
-        if scope == PassScope::Full || any_current(&app).await {
+        if scope == PassScope::Full || any_current(app).await {
             let ran = tokio::select! {
-                ok = pass(&app, &runner, &mut windows_reopened, scope) => ok,
+                ok = pass(app, &runner, &mut windows_reopened, scope) => ok,
                 _ = shutdown.wait_for(|stopping| *stopping) => return,
             };
             if scope == PassScope::Full && ran {
@@ -176,8 +184,13 @@ async fn pass(
     // expired after checking the runner list so a container that started before
     // a crash is counted before removal.
     expire_past_deadline(app, ExpireFilter::StartedOnly).await;
-    if check_node(app, runner).await.is_err() {
+    let Ok(info) = check_node(app, runner).await else {
         return false;
+    };
+    if scope == PassScope::Full {
+        // The slot reconcile (Step 3b-3) does its work on its own blocking
+        // thread: this pass never waits on it.
+        super::slots::reconcile(app, runner, &info);
     }
     if !*windows_reopened {
         *windows_reopened = reopen_windows(app).await;

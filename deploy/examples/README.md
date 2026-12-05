@@ -9,7 +9,7 @@ keep it there.
 |---|---|---|
 | [host.env.example](host.env.example) | `deploy/host/stratum-host.sh` (`check`, `prepare`, `undo`) | root, once |
 | [node.env.example](node.env.example) | `docker compose -f deploy/compose.yml --env-file …` | the node daemon user |
-| [tenant.env.example](tenant.env.example) | `docker compose -f deploy/tenant-compose.yml --env-file …` | the tenant daemon user |
+| [tenant.env.example](tenant.env.example) | `docker compose -f deploy/tenant-compose.yml --env-file …`, with `-f deploy/tenant-compose.workspace.yml` as well on a host with workspace slots | the tenant daemon user |
 
 The repository [README](../../README.md#quick-start) uses them in order, and
 [deploy/README.md](../README.md) and [deploy/host/README.md](../host/README.md)
@@ -39,6 +39,21 @@ with identifiers shortened and host details removed.
 5. An application is approved, installed with the tenant's consent, and run.
 
    ![Approve, install and run an application](../../assets/setup/05-app.svg)
+
+## Workspace slots
+
+A node has no workspace slots until root makes them with
+`deploy/host/stratum-host.sh add-slots`. That command ends by printing two
+values for the tenant's env file, both commented out in
+[tenant.env.example](tenant.env.example):
+
+- `STRATUM_WORKSPACE_ROOT`: the `--workspace-root` given to the host script;
+- `STRATUM_SLOTS`: the slot names, comma-separated. The host script reads a
+  variable of the same name as a count, so keep the two files apart.
+
+Then start the tenant project with both Compose files, and set the node's
+`limits.workspace_bytes_per_tenant` to the `--usable-size` the slots were made
+with. [deploy/README.md](../README.md#workspace-slots-3b-3) has the steps.
 
 ## Two nodes on one host
 

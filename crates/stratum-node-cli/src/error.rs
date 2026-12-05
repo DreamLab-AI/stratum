@@ -85,7 +85,8 @@ pub enum CliError {
         code: String,
         /// The `error.message` member.
         message: String,
-        /// Validation errors sent with an `invalid` error, as `path: message`.
+        /// Validation errors sent with an `invalid` error, as `path: message`,
+        /// or the entries that blocked a wipe, as `path: reason`.
         details: Vec<String>,
     },
     /// A local check refused what the node sent: a claim body naming
@@ -254,7 +255,25 @@ impl CliError {
                 ),
                 _ => return None,
             };
-        let hint = match code {
+        server_hint(code)
+    }
+
+    /// Returns the lines attached to a failure: the validation errors of an
+    /// `invalid` failure as `path: message`, or the entries that blocked a
+    /// wipe (`workspace_wipe_incomplete`) as `path: reason`. Empty for every
+    /// other failure.
+    pub fn details(&self) -> &[String] {
+        match self {
+            Self::Server { details, .. } | Self::InvalidPreview { details } => details,
+            _ => &[],
+        }
+    }
+}
+
+/// The advice for a server error code a person can meet, or `None`.
+fn server_hint(code: &str) -> Option<&'static str> {
+    let hint = {
+        match code {
             "suspended" => {
                 "the node's administrator has suspended a membership this request depends on: \
                  yours, or that of the pod's owner. Signed requests by or to a suspended member \
@@ -297,8 +316,30 @@ impl CliError {
                  or node rate limit is exhausted; wait for Retry-After seconds and try again"
             }
             "workspace_unavailable" => {
-                "this node has no workspace slot for the installation (in this release no slot \
-                 exists at all): install again with --workspace none"
+                "this node has no workspace slot for the installation: it has no slots, or none \
+                 is free. Install again with --workspace none, or ask the administrator, who \
+                 sees the slots with `stratum workspace list`"
+            }
+            "workspace_present" => {
+                "this key's workspace slot from an earlier membership has not been wiped: the \
+                 administrator runs `stratum member wipe-workspace <did>` (after `stratumd purge \
+                 --member <did>`), and then issues a new invitation"
+            }
+            "workspace_in_use" => {
+                "a container of the slot's owner, or one that mounts the slot, still exists, so \
+                 nothing was deleted; the node removes finished containers within about 30 s. \
+                 Send the same request again with the same --operation-id"
+            }
+            "workspace_wipe_incomplete" => {
+                "the wipe stopped at the entry named above and the slot keeps its state; what \
+                 was already deleted stays deleted. Clear what blocks it from the host shell (a \
+                 mount inside the slot is unmounted by root), then send the same request again"
+            }
+            "workspace_mismatch" => {
+                "the slot's marker or filesystem is not what the request expects, and the node \
+                 has quarantined the slot. `stratum workspace list` shows the cause and whom the \
+                 marker names; then `stratum workspace reinstate <slot>` returns it to its \
+                 owner, or `stratum member wipe-workspace --slot <slot> --quarantined` empties it"
             }
             "application_unavailable" => {
                 "the application is withdrawn or disabled and cannot be installed now; \
@@ -313,9 +354,11 @@ impl CliError {
                  volume: rebuild the image without VOLUME and approve the new image ID"
             }
             "runner_unavailable" => {
-                "the node's runner could not be reached or refused, so the image could not be \
-                 checked and nothing was stored; approve again shortly, and if it persists the \
-                 operator should check the stratum-runner service"
+                "the node's runner could not be reached or refused. An approval stored nothing: \
+                 approve again shortly. A consent may have been recorded, and the message says \
+                 which; a wipe may still be running. In each case send the same request again \
+                 with the same --operation-id; if it persists the operator should check the \
+                 stratum-runner service"
             }
             "signer_unavailable" => {
                 "the node recorded the request, but its signer has not yet made or enabled the \
@@ -324,16 +367,7 @@ impl CliError {
                  node keeps trying, and `stratum app show` reports when it is active"
             }
             _ => return None,
-        };
-        Some(hint)
-    }
-
-    /// Returns the validation errors attached to an `invalid` failure, as
-    /// `path: message` lines; empty for every other failure.
-    pub fn details(&self) -> &[String] {
-        match self {
-            Self::Server { details, .. } | Self::InvalidPreview { details } => details,
-            _ => &[],
         }
-    }
+    };
+    Some(hint)
 }

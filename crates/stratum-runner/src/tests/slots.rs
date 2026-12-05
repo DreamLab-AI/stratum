@@ -1,3 +1,3080 @@
 //! Step 3b-3: the runner's slot service against the in-process fake
 //! daemon: reserve, wipe orchestration, create with a slot, and info
 //! (E3b.28 and E3b.29, runner half; E3b.13 with a slot).
+//!
+//! The fake daemon runs nothing, so each test gives it a *program*: what a
+//! started wipe or check container does. The program writes the report
+//! file the runner bind-mounted, through the mount's source path; the
+//! workspace source and the workspace root are the same temporary
+//! directory here, so that path is the file the runner reads. The slots'
+//! filesystem facts come from `FakeSlotProbe` files, which a test edits to
+//! unmount, resize or replace a slot. No test touches anything outside its
+//! own temporary directory.
+
+#![expect(
+    clippy::too_many_lines,
+    reason = "one scenario per expectation, step by step"
+)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use stratum_node_core::{DidNostr, ImageId, WorkspaceMode};
+use stratum_work_wire::lease::LeaseId;
+use stratum_work_wire::runner::{
+    slot_container_name, BlockedEntry, ClientError, ContainerState, CreateRequest, ReserveRequest,
+    Reserved, RunnerClient, SlotMarker, SlotProblem, SlotRole, WipeRequest, Wiped, WorkspaceMount,
+    LABEL_NODE, LABEL_PROFILE, LABEL_ROLE, LABEL_RUNNER, LABEL_SLOT, WIPE_REPORT_TARGET,
+    WORKSPACE_TARGET,
+};
+use tokio::sync::oneshot;
+
+use super::{blocking, capture_logs, daemon, did, image, lease, logs, node, raw, request, BRIDGE};
+use crate::backend::ContainerSpec;
+use crate::fake::{FakeBackend, FakeCgroup};
+use crate::profile::{build_spec, expected, mount_workspace, JOB_USER};
+use crate::refusal::Refusal;
+use crate::server::{bind_socket, serve};
+use crate::service::{Runner, RunnerConfig, StartError};
+use crate::slots::marker::{
+    Marker, MarkerDir, MarkerRead, ReportReadError, WriteStage, MARKER_VERSION,
+};
+use crate::slots::ops::own_image;
+use crate::slots::{
+    daemon_view_agrees, FakeSlotProbe, SlotFacts, SlotProbe, SlotProbeError, SlotStore,
+    SlotTimings, SlotsConfig, SlotsStartError, EXT4_MAGIC, SLOT_OWNER_UID,
+};
+use crate::validate::Ceilings;
+use crate::wipe::{CheckReport, Report, ReportError, WipeReport, REPORT_MAX_BYTES, REPORT_VERSION};
+
+const TOTAL: u64 = 1_182_793_728;
+const AVAIL: u64 = 1_077_936_128;
+const FSID: &str = "0123456789abcdef";
+const ASSIGNED_AT: u64 = 1_800_000_000;
+
+type TestRunner = Arc<Runner<FakeBackend, FakeCgroup>>;
+
+/// A named change to a JSON document.
+type JsonChange<'a> = (&'a str, &'a dyn Fn(&mut serde_json::Value));
+
+/// A named change to a container spec.
+type SpecChange<'a> = (&'a str, &'a dyn Fn(&mut ContainerSpec));
+
+/// The image of wipe and check containers in these tests.
+fn wipe_image() -> ImageId {
+    image(9)
+}
+
+fn healthy() -> SlotFacts {
+    SlotFacts {
+        mount_point: true,
+        ext4: true,
+        root_uid: SLOT_OWNER_UID,
+        total_bytes: TOTAL,
+        avail_bytes: AVAIL,
+        fsid: Some(FSID.to_owned()),
+    }
+}
+
+fn check_report(entries: Option<u64>) -> CheckReport {
+    CheckReport {
+        version: REPORT_VERSION,
+        entries,
+        root_uid: SLOT_OWNER_UID,
+        root_mode: 0o700,
+        f_type: EXT4_MAGIC,
+        total_bytes: TOTAL,
+        avail_bytes: AVAIL,
+        fsid: Some(FSID.to_owned()),
+    }
+}
+
+/// What a started one-off container does.
+#[derive(Debug, Clone)]
+enum Act {
+    /// Writes `report` (if any) to its report file and exits with `code`.
+    Exit { code: i64, report: Option<Vec<u8>> },
+    /// Keeps running.
+    Hang,
+}
+
+impl Act {
+    fn report(report: &Report) -> Self {
+        Self::Exit {
+            code: 0,
+            report: Some(report.to_json()),
+        }
+    }
+
+    fn check(entries: Option<u64>) -> Self {
+        Self::report(&Report::Check(check_report(entries)))
+    }
+
+    fn emptied(entries_removed: u64) -> Self {
+        Self::report(&Report::Wipe(WipeReport::emptied(entries_removed)))
+    }
+}
+
+/// One start of a one-off container, as the program saw it.
+#[derive(Debug, Clone)]
+struct Started {
+    command: String,
+    slot: String,
+    /// The slot's marker file at that moment.
+    marker: Option<Vec<u8>>,
+    /// The report file's length and mode at that moment.
+    report_len: u64,
+    report_mode: u32,
+}
+
+#[derive(Debug)]
+struct Script {
+    check: Act,
+    wipe: Act,
+    started: Vec<Started>,
+}
+
+/// A workspace root in a temporary directory with two slots, the facts
+/// files of both, and a fake daemon holding the job image and the wipe
+/// image.
+struct Site {
+    dir: tempfile::TempDir,
+    backend: FakeBackend,
+    script: Arc<Mutex<Script>>,
+}
+
+impl Site {
+    fn new() -> Self {
+        capture_logs();
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().join("ws");
+        fs::create_dir(&root).expect("root");
+        fs::create_dir(root.join("markers")).expect("markers");
+        fs::set_permissions(root.join("markers"), fs::Permissions::from_mode(0o700)).expect("mode");
+        fs::create_dir(dir.path().join("facts")).expect("facts");
+        let backend = daemon();
+        backend.add_image(&wipe_image(), &[]);
+        let script = Arc::new(Mutex::new(Script {
+            check: Act::check(Some(0)),
+            wipe: Act::emptied(5),
+            started: Vec::new(),
+        }));
+        let site = Self {
+            dir,
+            backend,
+            script,
+        };
+        for slot in ["slot0", "slot1"] {
+            fs::create_dir(site.root().join(slot)).expect("slot");
+            site.set_facts(slot, &healthy());
+        }
+        let script = Arc::clone(&site.script);
+        let markers = site.root().join("markers");
+        site.backend.set_program(move |spec: &ContainerSpec| {
+            // A job has no command of the runner's: it keeps running.
+            let command = spec.cmd.first()?.clone();
+            let slot = spec.labels.get(LABEL_SLOT)?.clone();
+            let report = spec
+                .mounts
+                .iter()
+                .find(|mount| mount.target == WIPE_REPORT_TARGET)?
+                .source
+                .clone();
+            let meta = fs::metadata(&report).expect("the report file exists before the start");
+            let mut script = script.lock().unwrap_or_else(PoisonError::into_inner);
+            script.started.push(Started {
+                command: command.clone(),
+                marker: fs::read(markers.join(&slot)).ok(),
+                slot,
+                report_len: meta.len(),
+                report_mode: meta.permissions().mode() & 0o7777,
+            });
+            let act = if command == "check-slot" {
+                script.check.clone()
+            } else {
+                script.wipe.clone()
+            };
+            match act {
+                Act::Hang => None,
+                Act::Exit {
+                    code,
+                    report: bytes,
+                } => {
+                    if let Some(bytes) = bytes {
+                        fs::write(&report, bytes).expect("the container writes its report");
+                    }
+                    Some(code)
+                }
+            }
+        });
+        site
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().join("ws")
+    }
+
+    fn facts_dir(&self) -> PathBuf {
+        self.dir.path().join("facts")
+    }
+
+    /// The slot's bind source: the workspace source is the root itself.
+    fn source(&self, slot: &str) -> String {
+        format!("{}/{slot}", self.root().display())
+    }
+
+    fn config(&self) -> SlotsConfig {
+        let root = self.root();
+        SlotsConfig::from_flags(
+            "slot0,slot1",
+            &root,
+            Some(root.to_str().expect("a UTF-8 path")),
+            Some(wipe_image()),
+        )
+        .expect("valid flags")
+    }
+
+    fn timings() -> SlotTimings {
+        SlotTimings {
+            poll: Duration::from_millis(5),
+            check_wait: Duration::from_millis(300),
+            wipe_wait: Duration::from_millis(300),
+        }
+    }
+
+    async fn runner_with(&self, probe: Box<dyn SlotProbe>) -> TestRunner {
+        let store = SlotStore::open(self.config(), probe, wipe_image())
+            .expect("the workspace root passes the start checks")
+            .with_timings(Self::timings());
+        let config = RunnerConfig {
+            node: node(),
+            lease_bridge: BRIDGE.to_owned(),
+            ceilings: Ceilings::DEFAULT,
+        };
+        let cgroup = FakeCgroup::new(&self.backend);
+        Arc::new(
+            Runner::start_with_slots(config, self.backend.clone(), cgroup, store)
+                .await
+                .expect("the runner starts"),
+        )
+    }
+
+    async fn runner(&self) -> TestRunner {
+        self.runner_with(Box::new(FakeSlotProbe::new(self.facts_dir())))
+            .await
+    }
+
+    fn set_facts(&self, slot: &str, facts: &SlotFacts) {
+        fs::write(
+            self.facts_dir().join(format!("{slot}.json")),
+            serde_json::to_vec(facts).expect("serialises"),
+        )
+        .expect("facts");
+    }
+
+    fn edit_facts(&self, slot: &str, change: impl FnOnce(&mut SlotFacts)) {
+        let mut facts = healthy();
+        change(&mut facts);
+        self.set_facts(slot, &facts);
+    }
+
+    fn marker_path(&self, slot: &str) -> PathBuf {
+        self.root().join("markers").join(slot)
+    }
+
+    fn marker_bytes(&self, slot: &str) -> Option<Vec<u8>> {
+        fs::read(self.marker_path(slot)).ok()
+    }
+
+    fn marker(&self, slot: &str) -> Option<Marker> {
+        self.marker_bytes(slot)
+            .map(|bytes| serde_json::from_slice(&bytes).expect("the marker file is a marker"))
+    }
+
+    fn plant_marker(&self, marker: &Marker) {
+        fs::write(
+            self.marker_path(&marker.slot),
+            serde_json::to_vec(marker).expect("serialises"),
+        )
+        .expect("marker");
+    }
+
+    fn set_check(&self, act: Act) {
+        self.script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check = act;
+    }
+
+    fn set_wipe(&self, act: Act) {
+        self.script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wipe = act;
+    }
+
+    fn started(&self) -> Vec<Started> {
+        self.script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .started
+            .clone()
+    }
+
+    fn creates(&self) -> usize {
+        self.backend.created_specs().len()
+    }
+
+    /// Puts a job container of `owner` in place, as an earlier create
+    /// would have left it.
+    fn job(&self, owner: DidNostr, lease: LeaseId, state: ContainerState) -> String {
+        let spec = build_spec(&node(), BRIDGE, &request(owner, lease));
+        let name = spec.name.clone();
+        self.backend.adopt(spec, state);
+        name
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs()
+}
+
+/// One raw request, made off the async runtime so the served runner can
+/// answer it.
+async fn post(socket: &Path, target: &str, body: &[u8]) -> (u16, String) {
+    let (socket, target, body) = (socket.to_path_buf(), target.to_owned(), body.to_vec());
+    blocking(move || raw(&socket, "POST", &target, Some(&body))).await
+}
+
+/// A marker of this node for `owner` and `generation` on `slot`.
+fn marker_for(slot: &str, owner: DidNostr, generation: u64) -> Marker {
+    Marker {
+        version: MARKER_VERSION,
+        node: node(),
+        slot: slot.to_owned(),
+        owner: Some(owner),
+        generation: Some(generation),
+        total_bytes: TOTAL,
+        usable_bytes: AVAIL,
+        assigned_at: ASSIGNED_AT,
+        wipe_begun_at: None,
+        fsid: Some(FSID.to_owned()),
+    }
+}
+
+fn reserve_for(owner: DidNostr, generation: u64) -> ReserveRequest {
+    ReserveRequest {
+        owner,
+        generation,
+        min_usable_bytes: 1_073_741_824,
+    }
+}
+
+fn expect(owner: DidNostr, generation: u64) -> WipeRequest {
+    WipeRequest {
+        expect: Some(SlotMarker { owner, generation }),
+        quarantined: false,
+    }
+}
+
+const QUARANTINED: WipeRequest = WipeRequest {
+    expect: None,
+    quarantined: true,
+};
+
+/// A create for `owner` in generation 1 (the test request's) mounting
+/// `slot`.
+fn create_with(owner: DidNostr, lease: LeaseId, slot: &str, mode: WorkspaceMode) -> CreateRequest {
+    let mut request = request(owner, lease);
+    request.workspace = Some(WorkspaceMount {
+        slot: slot.to_owned(),
+        mode,
+    });
+    request
+}
+
+#[track_caller]
+fn assert_refused(refusal: &Refusal, status: u16, code: &str, field: Option<&str>) {
+    assert_eq!(
+        (refusal.status, refusal.code, refusal.field),
+        (status, code, field),
+        "{refusal:?}"
+    );
+}
+
+#[track_caller]
+fn assert_mismatch(refusal: &Refusal, field: &str) {
+    assert_refused(refusal, 409, "workspace_mismatch", Some(field));
+}
+
+// ---------------------------------------------------------------------
+// E3b.28: reserve
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn e3b_28_reserve_checks_mount_ext4_owner_and_emptiness_then_writes_the_marker() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    let ask = reserve_for(did(2), 3);
+
+    // The filesystem checks come first: a slot that fails one is refused
+    // before any container is made, so nothing ever binds the directory
+    // beneath an unmounted slot.
+    let unmounted: fn(&mut SlotFacts) = |facts| facts.mount_point = false;
+    let other_type: fn(&mut SlotFacts) = |facts| facts.ext4 = false;
+    let other_owner: fn(&mut SlotFacts) = |facts| facts.root_uid = 0;
+    for (change, field) in [
+        (unmounted, "not_mounted"),
+        (other_type, "not_ext4"),
+        (other_owner, "wrong_owner"),
+    ] {
+        site.edit_facts("slot0", change);
+        let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+        assert_mismatch(&refusal, field);
+        assert_eq!(site.creates(), 0, "{field}: no container was made");
+        assert_eq!(site.marker_bytes("slot0"), None, "{field}: no marker");
+    }
+    fs::remove_file(site.facts_dir().join("slot0.json")).expect("remove the facts");
+    let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+    assert_mismatch(&refusal, "unreadable");
+    assert_eq!(
+        site.creates(),
+        0,
+        "a slot that cannot be examined is not checked further"
+    );
+    site.set_facts("slot0", &healthy());
+
+    // Then emptiness, as a container of the job user sees the slot.
+    for (entries, what) in [
+        (Some(3), "three entries"),
+        (Some(1), "one entry"),
+        (None, "an unreadable root"),
+    ] {
+        site.set_check(Act::check(entries));
+        let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+        assert_mismatch(&refusal, "not_empty");
+        assert_eq!(site.marker_bytes("slot0"), None, "{what}: no marker");
+    }
+    let checks_so_far = site.creates();
+    assert_eq!(checks_so_far, 3, "one check container per attempt");
+    assert_eq!(
+        site.backend.container_count(),
+        0,
+        "every check container was removed"
+    );
+
+    // A healthy, empty slot is reserved.
+    site.set_check(Act::check(Some(0)));
+    let started_at = unix_now();
+    let reserved = runner.reserve("slot0", &ask).await.expect("reserved");
+    assert_eq!(
+        reserved,
+        Reserved {
+            slot: "slot0".to_owned(),
+            total_bytes: TOTAL,
+            usable_bytes: AVAIL,
+        },
+        "the sizes measured with the slot empty"
+    );
+    let marker = site.marker("slot0").expect("the marker was written");
+    assert_eq!(marker.version, MARKER_VERSION, "version");
+    assert_eq!(marker.node, node(), "this node");
+    assert_eq!(marker.slot, "slot0", "the slot");
+    assert_eq!(
+        marker.identity(),
+        Some(SlotMarker {
+            owner: did(2),
+            generation: 3
+        }),
+        "the owner and generation asked for"
+    );
+    assert_eq!(
+        (marker.total_bytes, marker.usable_bytes),
+        (TOTAL, AVAIL),
+        "sizes"
+    );
+    assert_eq!(
+        marker.fsid.as_deref(),
+        Some(FSID),
+        "the filesystem's identity"
+    );
+    assert_eq!(marker.wipe_begun_at, None, "no wipe");
+    assert!(
+        marker.assigned_at >= started_at && marker.assigned_at <= unix_now(),
+        "written now: {marker:?}"
+    );
+    let mode = fs::metadata(site.marker_path("slot0"))
+        .expect("marker")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(mode, 0o600, "the marker is the runner's alone");
+    let text = String::from_utf8(site.marker_bytes("slot0").expect("marker")).expect("UTF-8");
+    assert!(
+        text.contains(&format!("\"node\":\"{}\"", node()))
+            && text.contains(&format!("\"owner\":\"{}\"", did(2).to_hex())),
+        "the node is a DID and the owner 64 hex digits: {text}"
+    );
+
+    let check = site.started().pop().expect("a check ran");
+    assert_eq!(check.command, "check-slot", "the check, never the wipe");
+    assert_eq!(check.slot, "slot0", "on the slot asked for");
+    assert_eq!(
+        check.marker, None,
+        "the marker is written only after the check"
+    );
+    assert_eq!(
+        site.marker_bytes("slot1"),
+        None,
+        "the other slot is untouched"
+    );
+    assert_eq!(
+        site.backend.container_count(),
+        0,
+        "the check container was removed"
+    );
+
+    // A slot that is not the runner's.
+    for slot in ["slot2", "markers", "reports", "../slot0", ""] {
+        let refusal = runner.reserve(slot, &ask).await.expect_err("refused");
+        assert_refused(&refusal, 404, "not_found", None);
+    }
+}
+
+#[tokio::test]
+async fn e3b_28_reserve_is_idempotent_for_the_same_owner_and_generation() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    let ask = reserve_for(did(2), 3);
+    let first = runner.reserve("slot0", &ask).await.expect("reserved");
+    let written = site.marker_bytes("slot0").expect("marker");
+    let creates = site.creates();
+
+    // The owner has since written to the slot: less is available, and it
+    // is no longer empty. The answer is still the marker's.
+    site.edit_facts("slot0", |facts| facts.avail_bytes = 4096);
+    site.set_check(Act::check(Some(40)));
+    let again = runner
+        .reserve("slot0", &ask)
+        .await
+        .expect("the same answer");
+    assert_eq!(again, first, "the sizes recorded at the reservation");
+    assert_eq!(site.creates(), creates, "no second check container");
+    assert_eq!(
+        site.marker_bytes("slot0").as_ref(),
+        Some(&written),
+        "the marker is not rewritten"
+    );
+    // Even a larger minimum: the slot is already this owner's.
+    let larger = ReserveRequest {
+        min_usable_bytes: u64::MAX,
+        ..ask
+    };
+    assert_eq!(
+        runner.reserve("slot0", &larger).await.expect("answered"),
+        first,
+        "the minimum is checked when the marker is written, not after"
+    );
+
+    // But the filesystem is checked again, against the marker's record.
+    let unmounted: fn(&mut SlotFacts) = |facts| facts.mount_point = false;
+    let resized: fn(&mut SlotFacts) = |facts| facts.total_bytes += 4096;
+    let replaced: fn(&mut SlotFacts) = |facts| facts.fsid = Some("ffffffffffffffff".to_owned());
+    let anonymous: fn(&mut SlotFacts) = |facts| facts.fsid = None;
+    for (change, field) in [
+        (unmounted, "not_mounted"),
+        (resized, "size_changed"),
+        (replaced, "filesystem_changed"),
+        (anonymous, "filesystem_changed"),
+    ] {
+        site.edit_facts("slot0", change);
+        let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+        assert_mismatch(&refusal, field);
+        assert_eq!(
+            site.marker_bytes("slot0").as_ref(),
+            Some(&written),
+            "{field}: the marker stays"
+        );
+    }
+    assert_eq!(site.creates(), creates, "and no container was made");
+}
+
+#[tokio::test]
+async fn e3b_28_reserve_refuses_another_owners_marker() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    let ask = reserve_for(did(2), 3);
+
+    let mut wipe_begun = marker_for("slot0", did(2), 3);
+    wipe_begun.wipe_begun_at = Some(ASSIGNED_AT + 1);
+    let mut wipe_only = marker_for("slot0", did(2), 3);
+    wipe_only.owner = None;
+    wipe_only.generation = None;
+    wipe_only.wipe_begun_at = Some(ASSIGNED_AT + 1);
+    let mut other_node = marker_for("slot0", did(2), 3);
+    other_node.node = did(4);
+    for (marker, field, what) in [
+        (marker_for("slot0", did(3), 3), "marker", "another owner"),
+        (
+            marker_for("slot0", did(2), 2),
+            "marker",
+            "an earlier generation",
+        ),
+        (
+            marker_for("slot0", did(2), 4),
+            "marker",
+            "a later generation",
+        ),
+        (wipe_begun, "marker", "the same owner with a wipe begun"),
+        (wipe_only, "marker", "a wipe-only marker"),
+        (other_node, "marker_other_node", "another node's marker"),
+    ] {
+        site.plant_marker(&marker);
+        let before = site.marker_bytes("slot0");
+        let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+        assert_mismatch(&refusal, field);
+        assert_eq!(
+            site.marker_bytes("slot0"),
+            before,
+            "{what}: the marker is not replaced"
+        );
+    }
+
+    // Anything at the marker's name that is not a marker is never read as
+    // "no marker".
+    for (content, what) in [
+        (b"".to_vec(), "an empty file"),
+        (b"{\"version\":1".to_vec(), "a torn file"),
+        (vec![b' '; 5000], "a file over 4096 bytes"),
+    ] {
+        fs::write(site.marker_path("slot0"), &content).expect("plant");
+        let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+        assert_mismatch(&refusal, "marker_unreadable");
+        assert_eq!(
+            site.marker_bytes("slot0"),
+            Some(content),
+            "{what}: left as it was"
+        );
+    }
+    fs::remove_file(site.marker_path("slot0")).expect("remove");
+    let elsewhere = site.dir.path().join("elsewhere");
+    fs::write(
+        &elsewhere,
+        serde_json::to_vec(&marker_for("slot0", did(2), 3)).expect("serialises"),
+    )
+    .expect("a marker outside the markers directory");
+    std::os::unix::fs::symlink(&elsewhere, site.marker_path("slot0")).expect("link");
+    let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+    assert_mismatch(&refusal, "marker_unreadable");
+    assert!(
+        fs::symlink_metadata(site.marker_path("slot0"))
+            .expect("link")
+            .file_type()
+            .is_symlink(),
+        "a link at the marker's name is not followed, even to a marker that would match"
+    );
+    fs::remove_file(site.marker_path("slot0")).expect("remove");
+    fs::create_dir(site.marker_path("slot0")).expect("a directory at the marker's name");
+    let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+    assert_mismatch(&refusal, "marker_unreadable");
+
+    assert_eq!(site.creates(), 0, "no refusal made a container");
+}
+
+#[tokio::test]
+async fn e3b_28_a_slot_below_the_minimum_is_refused_without_a_marker() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    let ask = ReserveRequest {
+        owner: did(2),
+        generation: 3,
+        min_usable_bytes: AVAIL + 1,
+    };
+    let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+    assert_refused(&refusal, 409, "slot_too_small", None);
+    assert_eq!(site.marker_bytes("slot0"), None, "no marker was written");
+    assert_eq!(
+        site.backend.container_count(),
+        0,
+        "the check container was removed"
+    );
+
+    // The usable size is read after the check, not before it.
+    site.edit_facts("slot0", |facts| facts.avail_bytes = AVAIL + 1);
+    let reserved = runner
+        .reserve("slot0", &ask)
+        .await
+        .expect("exactly the minimum");
+    assert_eq!(reserved.usable_bytes, AVAIL + 1, "the size now");
+    assert_eq!(
+        site.marker("slot0").expect("marker").usable_bytes,
+        AVAIL + 1,
+        "and it is what the marker records"
+    );
+}
+
+/// A probe that reads the facts files and compares the daemon's view for
+/// real, as the shipped probe does.
+#[derive(Debug)]
+struct ComparingProbe(FakeSlotProbe);
+
+impl SlotProbe for ComparingProbe {
+    fn inspect(&self, slot: &str) -> Result<SlotFacts, SlotProbeError> {
+        self.0.inspect(slot)
+    }
+
+    fn daemon_view_agrees(&self, facts: &SlotFacts, report: &CheckReport) -> bool {
+        daemon_view_agrees(facts, report)
+    }
+}
+
+#[tokio::test]
+async fn e3b_28_a_daemon_view_that_differs_refuses_the_reservation() {
+    let site = Site::new();
+    let probe = ComparingProbe(FakeSlotProbe::new(site.facts_dir()));
+    let runner = site.runner_with(Box::new(probe)).await;
+    let ask = reserve_for(did(2), 3);
+
+    // The container saw an empty directory, but not the filesystem the
+    // runner checked: the daemon resolved the slot's path to something
+    // else (the directory beneath an unmounted slot, say).
+    let tmpfs: fn(&mut CheckReport) = |report| report.f_type = 0x0102_1994;
+    let other_size: fn(&mut CheckReport) = |report| report.total_bytes = TOTAL - 4096;
+    let other_fs: fn(&mut CheckReport) = |report| report.fsid = Some("ffffffffffffffff".to_owned());
+    for (change, what) in [
+        (tmpfs, "another filesystem type"),
+        (other_size, "another size"),
+        (other_fs, "another filesystem of the same size"),
+    ] {
+        let mut report = check_report(Some(0));
+        change(&mut report);
+        site.set_check(Act::report(&Report::Check(report)));
+        let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+        assert_mismatch(&refusal, "daemon_view_differs");
+        assert_eq!(site.marker_bytes("slot0"), None, "{what}: no marker");
+    }
+
+    // The slot changed under the check itself.
+    site.set_check(Act::check(Some(0)));
+    let script = Arc::clone(&site.script);
+    let facts = site.facts_dir().join("slot0.json");
+    let resized = serde_json::to_vec(&SlotFacts {
+        total_bytes: TOTAL + 4096,
+        ..healthy()
+    })
+    .expect("serialises");
+    site.backend.set_program(move |spec: &ContainerSpec| {
+        let report = &spec
+            .mounts
+            .iter()
+            .find(|m| m.target == WIPE_REPORT_TARGET)?
+            .source;
+        fs::write(&facts, &resized).expect("resize the slot during the check");
+        let act = script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check
+            .clone();
+        let Act::Exit {
+            code,
+            report: Some(bytes),
+        } = act
+        else {
+            return None;
+        };
+        fs::write(report, bytes).expect("report");
+        Some(code)
+    });
+    let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+    assert_mismatch(&refusal, "size_changed");
+    assert_eq!(
+        site.marker_bytes("slot0"),
+        None,
+        "no marker for a slot that changed"
+    );
+}
+
+#[tokio::test]
+async fn e3b_28_a_check_container_without_a_report_reserves_nothing() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    let ask = reserve_for(did(2), 3);
+    let emptied = Report::Wipe(WipeReport::emptied(0)).to_json();
+    let good = Report::Check(check_report(Some(0))).to_json();
+    for (act, what) in [
+        (
+            Act::Exit {
+                code: 2,
+                report: None,
+            },
+            "exit 2 and no report",
+        ),
+        (
+            Act::Exit {
+                code: 0,
+                report: None,
+            },
+            "exit 0 and an empty file",
+        ),
+        (
+            Act::Exit {
+                code: 0,
+                report: Some(b"{\"mode\":\"check\"".to_vec()),
+            },
+            "a torn report",
+        ),
+        (
+            Act::Exit {
+                code: 0,
+                report: Some(emptied),
+            },
+            "a wipe's report",
+        ),
+        (
+            Act::Exit {
+                code: 137,
+                report: Some(good),
+            },
+            "a killed container, whatever its file holds",
+        ),
+    ] {
+        site.set_check(act);
+        let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+        assert_refused(&refusal, 502, "daemon_error", None);
+        assert_eq!(site.marker_bytes("slot0"), None, "{what}: no marker");
+        assert_eq!(
+            site.backend.container_count(),
+            0,
+            "{what}: the container is removed"
+        );
+    }
+
+    // One that never finishes is killed and removed when the wait ends.
+    site.set_check(Act::Hang);
+    let refusal = runner.reserve("slot0", &ask).await.expect_err("refused");
+    assert_refused(&refusal, 502, "daemon_error", None);
+    assert_eq!(site.marker_bytes("slot0"), None, "no marker");
+    assert_eq!(
+        site.backend.container_count(),
+        0,
+        "the check container was killed and removed"
+    );
+    assert_eq!(
+        fs::read_dir(site.root().join("markers/reports"))
+            .expect("reports")
+            .count(),
+        1,
+        "only the unfinished check's report file is left, for the next run to replace"
+    );
+
+    // The slot is free again for a reserve that works.
+    site.set_check(Act::check(Some(0)));
+    runner.reserve("slot0", &ask).await.expect("reserved");
+}
+
+// ---------------------------------------------------------------------
+// E3b.28: create with a slot
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn e3b_28_create_mounts_the_slot_only_when_the_marker_matches() {
+    let site = Site::new();
+    let runner = site.runner().await;
+
+    // No marker: the slot is nobody's.
+    let refusal = runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refusal, "marker");
+
+    // The test request is generation 1.
+    let mut wipe_begun = marker_for("slot0", did(2), 1);
+    wipe_begun.wipe_begun_at = Some(ASSIGNED_AT);
+    let mut wipe_only = wipe_begun.clone();
+    wipe_only.owner = None;
+    wipe_only.generation = None;
+    let mut other_node = marker_for("slot0", did(2), 1);
+    other_node.node = did(4);
+    for (marker, field, what) in [
+        (
+            marker_for("slot0", did(3), 1),
+            "marker",
+            "another owner's slot",
+        ),
+        (
+            marker_for("slot0", did(2), 2),
+            "marker",
+            "the owner's next generation",
+        ),
+        (
+            marker_for("slot0", did(2), 0),
+            "marker",
+            "the owner's earlier generation",
+        ),
+        (wipe_begun, "marker", "a slot being wiped"),
+        (wipe_only, "marker", "a wipe-only marker"),
+        (other_node, "marker_other_node", "another node's marker"),
+    ] {
+        site.plant_marker(&marker);
+        let refusal = runner
+            .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+            .await
+            .expect_err("refused");
+        assert_mismatch(&refusal, field);
+        assert_eq!(site.creates(), 0, "{what}: no container was made");
+    }
+    fs::write(site.marker_path("slot0"), b"not a marker").expect("plant");
+    let refusal = runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refusal, "marker_unreadable");
+
+    // A slot the runner does not have, or a workspace without a mode, is
+    // a malformed request, not a mismatch.
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    for (slot, mode) in [
+        ("slot2", WorkspaceMode::Write),
+        ("markers", WorkspaceMode::Write),
+        ("slot0", WorkspaceMode::None),
+    ] {
+        let refusal = runner
+            .create(create_with(did(2), lease(1), slot, mode))
+            .await
+            .expect_err("refused");
+        assert_refused(&refusal, 400, "bad_request", Some("workspace"));
+    }
+    // The marker is for slot0 only.
+    let refusal = runner
+        .create(create_with(did(2), lease(1), "slot1", WorkspaceMode::Write))
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refusal, "marker");
+    assert_eq!(site.creates(), 0, "nothing was created by any refusal");
+
+    // The owner's own slot, in the owner's generation.
+    let created = runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect("created");
+    assert_eq!(created.state, ContainerState::Running, "running");
+    assert!(created.limits_verified, "limits verified as for any job");
+    let spec = site.backend.created_specs().pop().expect("one create");
+    let workspace: Vec<_> = spec
+        .mounts
+        .iter()
+        .filter(|mount| mount.target == WORKSPACE_TARGET)
+        .collect();
+    assert_eq!(workspace.len(), 1, "one workspace mount: {:?}", spec.mounts);
+    assert_eq!(
+        workspace[0].source,
+        site.source("slot0"),
+        "the owner's slot"
+    );
+    assert_eq!(
+        spec.labels.get(LABEL_SLOT).map(String::as_str),
+        Some("slot0"),
+        "labelled with the slot"
+    );
+    assert!(
+        !spec
+            .mounts
+            .iter()
+            .any(|mount| mount.source.contains("markers")),
+        "the markers directory is never mounted: {:?}",
+        spec.mounts
+    );
+    let listed = runner.list(Some(&did(2))).await.expect("listed");
+    assert_eq!(
+        listed.containers[0].slot.as_deref(),
+        Some("slot0"),
+        "the container list names the slot"
+    );
+
+    // The same create again is the same container; another slot under
+    // the same lease is another identity.
+    let again = runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect("the same container");
+    assert_eq!(again.id, created.id, "idempotent");
+    let refusal = runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Read))
+        .await
+        .expect_err("refused");
+    assert_refused(&refusal, 409, "container_identity_conflict", None);
+    let refusal = runner
+        .create(request(did(2), lease(1)))
+        .await
+        .expect_err("refused");
+    assert_refused(&refusal, 409, "container_identity_conflict", None);
+
+    // A job without a workspace has neither the mount nor the label.
+    runner
+        .create(request(did(3), lease(2)))
+        .await
+        .expect("created");
+    let plain = site.backend.created_specs().pop().expect("a create");
+    assert_eq!(plain.mounts.len(), 1, "the lease directory alone");
+    assert!(!plain.labels.contains_key(LABEL_SLOT), "no slot label");
+    let listed = runner.list(Some(&did(3))).await.expect("listed");
+    assert_eq!(listed.containers[0].slot, None, "no slot listed");
+}
+
+#[tokio::test]
+async fn e3b_28_create_refuses_an_unmounted_non_ext4_or_resized_slot() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+
+    let unmounted: fn(&mut SlotFacts) = |facts| facts.mount_point = false;
+    let other_type: fn(&mut SlotFacts) = |facts| facts.ext4 = false;
+    let other_owner: fn(&mut SlotFacts) = |facts| facts.root_uid = 1000;
+    let resized: fn(&mut SlotFacts) = |facts| facts.total_bytes -= 4096;
+    let replaced: fn(&mut SlotFacts) = |facts| facts.fsid = Some("ffffffffffffffff".to_owned());
+    for (change, field) in [
+        (unmounted, "not_mounted"),
+        (other_type, "not_ext4"),
+        (other_owner, "wrong_owner"),
+        (resized, "size_changed"),
+        (replaced, "filesystem_changed"),
+    ] {
+        site.edit_facts("slot0", change);
+        let refusal = runner
+            .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+            .await
+            .expect_err("refused");
+        assert_mismatch(&refusal, field);
+        assert_eq!(
+            SlotProblem::from_name(field).map(SlotProblem::is_filesystem),
+            Some(true),
+            "{field} is a filesystem problem, which the controller reads from the field"
+        );
+    }
+    fs::remove_file(site.facts_dir().join("slot0.json")).expect("remove the facts");
+    let refusal = runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refusal, "unreadable");
+    assert_eq!(
+        site.creates(),
+        0,
+        "no job was started on a slot that is not the marker's filesystem"
+    );
+    assert_eq!(
+        site.marker("slot0"),
+        Some(marker_for("slot0", did(2), 1)),
+        "the marker is left for the administrator"
+    );
+
+    // The slot is checked at every create: once it is back, the job runs.
+    site.set_facts("slot0", &healthy());
+    runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect("created");
+}
+
+#[tokio::test]
+async fn e3b_28_the_slot_is_read_only_unless_the_mode_is_write() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    for (mode, lease, read_only) in [
+        (WorkspaceMode::Read, lease(1), true),
+        (WorkspaceMode::Write, lease(2), false),
+    ] {
+        runner
+            .create(create_with(did(2), lease, "slot0", mode))
+            .await
+            .expect("created");
+        let spec = site.backend.created_specs().pop().expect("a create");
+        let mount = spec
+            .mounts
+            .iter()
+            .find(|mount| mount.target == WORKSPACE_TARGET)
+            .expect("the workspace mount");
+        assert_eq!(mount.read_only, read_only, "{mode:?}");
+        let profile = expected(&spec);
+        let made = profile
+            .effective_mounts
+            .iter()
+            .find(|mount| mount.target == WORKSPACE_TARGET)
+            .expect("in the profile");
+        assert_eq!(
+            made.read_only, read_only,
+            "{mode:?} in the normalised profile"
+        );
+    }
+}
+
+#[test]
+fn e3b_13_the_slot_is_the_only_added_bind_mount() {
+    let plain = build_spec(&node(), BRIDGE, &request(did(2), lease(1)));
+    let mut with_slot = plain.clone();
+    mount_workspace(
+        &mut with_slot,
+        "slot1",
+        "/srv/stratum/workspaces/slot1",
+        WorkspaceMode::Read,
+    );
+
+    let added: Vec<_> = with_slot
+        .mounts
+        .iter()
+        .filter(|mount| !plain.mounts.contains(mount))
+        .collect();
+    assert_eq!(added.len(), 1, "one mount added: {added:?}");
+    assert_eq!(added[0].source, "/srv/stratum/workspaces/slot1", "the slot");
+    assert_eq!(added[0].target, "/workspace", "at /workspace");
+    assert!(added[0].read_only, "read-only for mode read");
+    assert_eq!(
+        with_slot.mounts.len(),
+        2,
+        "the lease directory and the slot"
+    );
+    assert_eq!(
+        with_slot.mounts[0], plain.mounts[0],
+        "the lease mount is unchanged"
+    );
+
+    assert_eq!(
+        expected(&plain).differences(&expected(&with_slot)),
+        vec!["mounts", "effective_mounts"],
+        "nothing else in the profile changes: same user, capabilities, network, tmpfs, limits"
+    );
+    let mut labels = with_slot.labels.clone();
+    assert_eq!(
+        labels.remove(LABEL_SLOT).as_deref(),
+        Some("slot1"),
+        "the slot label is added"
+    );
+    assert_eq!(labels, plain.labels, "and no other label changes");
+    assert!(
+        with_slot.cmd.is_empty(),
+        "a job runs its image's own command"
+    );
+    assert_eq!(
+        with_slot.env.names(),
+        plain.env.names(),
+        "the same environment"
+    );
+    assert_eq!(
+        with_slot.labels.get(LABEL_PROFILE).map(String::as_str),
+        Some("job/1"),
+        "still the job profile"
+    );
+}
+
+// ---------------------------------------------------------------------
+// E3b.28: info
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn e3b_28_info_reports_markers_problems_and_wiping() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    let slot = |name: &str| {
+        let runner = Arc::clone(&runner);
+        let name = name.to_owned();
+        async move {
+            let info = runner.info().await.expect("info");
+            assert_eq!(
+                info.slots
+                    .iter()
+                    .map(|s| s.slot.as_str())
+                    .collect::<Vec<_>>(),
+                ["slot0", "slot1"],
+                "every configured slot, by name"
+            );
+            info.slots
+                .into_iter()
+                .find(|slot| slot.slot == name)
+                .expect("listed")
+        }
+    };
+
+    // Unmarked and healthy: a candidate, with its usable size now.
+    let fresh = slot("slot1").await;
+    assert_eq!(fresh.total_bytes, TOTAL, "total");
+    assert_eq!(fresh.usable_bytes, Some(AVAIL), "usable now");
+    assert_eq!(fresh.marker, None, "no marker");
+    assert!(!fresh.wiping, "not wiping");
+    assert_eq!(fresh.problem, None, "no problem");
+
+    // Reserved: the marker, and the usable size it recorded.
+    runner
+        .reserve("slot0", &reserve_for(did(2), 3))
+        .await
+        .expect("reserved");
+    site.edit_facts("slot0", |facts| facts.avail_bytes = 4096);
+    let reserved = slot("slot0").await;
+    assert_eq!(
+        reserved.marker,
+        Some(SlotMarker {
+            owner: did(2),
+            generation: 3
+        }),
+        "the marker's owner and generation"
+    );
+    assert_eq!(
+        reserved.usable_bytes,
+        Some(AVAIL),
+        "the size measured at the reservation, not what is left"
+    );
+    assert_eq!(reserved.problem, None, "no problem");
+
+    // Filesystem problems, against the marker's record.
+    site.edit_facts("slot0", |facts| facts.total_bytes += 1);
+    let resized = slot("slot0").await;
+    assert_eq!(resized.problem, Some(SlotProblem::SizeChanged), "resized");
+    assert!(resized.marker.is_some(), "the marker is still reported");
+    site.edit_facts("slot0", |facts| {
+        facts.fsid = Some("ffffffffffffffff".to_owned());
+    });
+    assert_eq!(
+        slot("slot0").await.problem,
+        Some(SlotProblem::FilesystemChanged),
+        "another filesystem of the same size"
+    );
+    site.edit_facts("slot1", |facts| facts.mount_point = false);
+    let unmounted = slot("slot1").await;
+    assert_eq!(
+        unmounted.problem,
+        Some(SlotProblem::NotMounted),
+        "unmounted"
+    );
+    assert_eq!(unmounted.usable_bytes, None, "never offered as a candidate");
+    site.edit_facts("slot1", |facts| facts.ext4 = false);
+    assert_eq!(
+        slot("slot1").await.problem,
+        Some(SlotProblem::NotExt4),
+        "not ext4"
+    );
+    site.edit_facts("slot1", |facts| facts.root_uid = 0);
+    assert_eq!(
+        slot("slot1").await.problem,
+        Some(SlotProblem::WrongOwner),
+        "owner"
+    );
+    fs::remove_file(site.facts_dir().join("slot1.json")).expect("remove the facts");
+    let unreadable = slot("slot1").await;
+    assert_eq!(
+        unreadable.problem,
+        Some(SlotProblem::Unreadable),
+        "unreadable"
+    );
+    assert_eq!(unreadable.total_bytes, 0, "no size");
+    assert_eq!(unreadable.usable_bytes, None, "no usable size");
+    site.set_facts("slot0", &healthy());
+    site.set_facts("slot1", &healthy());
+
+    // Marker problems.
+    fs::write(site.marker_path("slot1"), b"{").expect("plant");
+    let torn = slot("slot1").await;
+    assert_eq!(
+        torn.problem,
+        Some(SlotProblem::MarkerUnreadable),
+        "a torn marker"
+    );
+    assert_eq!(torn.marker, None, "names nobody");
+    assert_eq!(torn.usable_bytes, None, "not a candidate");
+    let mut foreign = marker_for("slot1", did(2), 3);
+    foreign.node = did(4);
+    site.plant_marker(&foreign);
+    let other = slot("slot1").await;
+    assert_eq!(
+        other.problem,
+        Some(SlotProblem::MarkerOtherNode),
+        "another node"
+    );
+    assert_eq!(
+        other.marker, None,
+        "another node's owner is not reported as ours"
+    );
+    // An unmounted slot with a bad marker: the filesystem comes first.
+    site.edit_facts("slot1", |facts| facts.mount_point = false);
+    assert_eq!(
+        slot("slot1").await.problem,
+        Some(SlotProblem::NotMounted),
+        "order"
+    );
+    site.set_facts("slot1", &healthy());
+
+    // A wipe begun: the marker still names its owner, so the key's
+    // re-admission stays refused.
+    let mut begun = marker_for("slot1", did(3), 7);
+    begun.wipe_begun_at = Some(ASSIGNED_AT);
+    site.plant_marker(&begun);
+    let wiping = slot("slot1").await;
+    assert!(wiping.wiping, "a wipe begun");
+    assert_eq!(
+        wiping.marker,
+        Some(SlotMarker {
+            owner: did(3),
+            generation: 7
+        }),
+        "the owner is still named"
+    );
+    // A wipe-only marker names nobody and is still wiping.
+    begun.owner = None;
+    begun.generation = None;
+    site.plant_marker(&begun);
+    let anonymous = slot("slot1").await;
+    assert!(anonymous.wiping, "wiping");
+    assert_eq!(anonymous.marker, None, "nobody named");
+    assert_eq!(anonymous.usable_bytes, None, "not a candidate");
+    assert_eq!(anonymous.problem, None, "and not a problem");
+
+    // A wipe that is running is reported while it runs.
+    site.set_wipe(Act::Hang);
+    let waiting = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.wipe("slot0", &expect(did(2), 3)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let running = slot("slot0").await;
+    assert!(running.wiping, "the running wipe");
+    assert!(running.marker.is_some(), "its owner still named");
+    let refused = waiting
+        .await
+        .expect("joined")
+        .expect_err("the wait ran out");
+    assert_eq!(refused.refusal.code, "wipe_running", "{refused:?}");
+    assert!(
+        slot("slot0").await.wiping,
+        "and after the call gave up waiting"
+    );
+}
+
+#[tokio::test]
+async fn e3b_28_a_runner_without_slots_lists_none_and_refuses_every_slot_call() {
+    let backend = daemon();
+    let runner = super::runner_on(node(), &backend).await;
+    assert!(
+        runner.info().await.expect("info").slots.is_empty(),
+        "no slots, as before Step 3b-3"
+    );
+    let refusal = runner
+        .reserve("slot0", &reserve_for(did(2), 3))
+        .await
+        .expect_err("refused");
+    assert_refused(&refusal, 404, "not_found", None);
+    let refused = runner
+        .wipe("slot0", &QUARANTINED)
+        .await
+        .expect_err("refused");
+    assert_refused(&refused.refusal, 404, "not_found", None);
+    let refusal = runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect_err("refused");
+    assert_refused(&refusal, 400, "bad_request", Some("workspace"));
+    assert_eq!(backend.created_specs().len(), 0, "nothing was created");
+}
+
+// ---------------------------------------------------------------------
+// E3b.28: the marker file
+// ---------------------------------------------------------------------
+
+/// A markers directory in a temporary directory.
+fn marker_dir() -> (tempfile::TempDir, MarkerDir) {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    fs::create_dir(dir.path().join("markers")).expect("markers");
+    let root = fs::File::open(dir.path()).expect("the root");
+    let markers = MarkerDir::open(&root).expect("opens");
+    (dir, markers)
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("listed")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn e3b_28_a_marker_is_never_torn_by_a_crash_mid_write() {
+    let (dir, markers) = marker_dir();
+    let path = dir.path().join("markers");
+    let old = marker_for("slot0", did(2), 3);
+    let new = marker_for("slot0", did(3), 9);
+    markers.write(&old).expect("written");
+    let old_bytes = fs::read(path.join("slot0")).expect("marker");
+    assert_eq!(
+        names_in(&path),
+        ["reports", "slot0"],
+        "no temporary file is left by a write"
+    );
+
+    // A crash before the rename leaves the old marker, whole.
+    for (at, stage) in [
+        WriteStage::Created,
+        WriteStage::HalfWritten,
+        WriteStage::Synced,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let crashed = markers.write_observed(&new, &mut |reached| {
+            if reached == stage {
+                Err(std::io::Error::other("the process died here"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(crashed.is_err(), "{stage:?}: the write did not finish");
+        assert_eq!(
+            markers.read("slot0", &node()),
+            MarkerRead::Present(old.clone()),
+            "{stage:?}: the old marker is read"
+        );
+        assert_eq!(
+            fs::read(path.join("slot0")).expect("marker"),
+            old_bytes,
+            "{stage:?}: byte for byte"
+        );
+        let left: Vec<String> = names_in(&path)
+            .into_iter()
+            .filter(|name| name.starts_with(".tmp-slot0-"))
+            .collect();
+        assert_eq!(
+            left.len(),
+            at + 1,
+            "{stage:?}: the crash left its temporary file: {left:?}"
+        );
+    }
+    let half = names_in(&path)
+        .into_iter()
+        .filter(|name| name.starts_with(".tmp-"))
+        .map(|name| fs::read(path.join(name)).expect("temporary"))
+        .find(|bytes| !bytes.is_empty() && bytes.len() < old_bytes.len());
+    assert!(
+        half.is_some_and(|bytes| serde_json::from_slice::<Marker>(&bytes).is_err()),
+        "the half-written bytes exist only under a temporary name"
+    );
+
+    // A crash after the rename leaves the new marker, whole.
+    let crashed = markers.write_observed(&new, &mut |reached| {
+        if reached == WriteStage::Renamed {
+            Err(std::io::Error::other("the process died here"))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(crashed.is_err(), "the directory was not synchronised");
+    assert_eq!(
+        markers.read("slot0", &node()),
+        MarkerRead::Present(new.clone()),
+        "the new marker is read"
+    );
+
+    // The next start removes the temporaries and nothing else.
+    fs::write(path.join("slot1"), b"{").expect("another slot's damaged marker");
+    markers.clear_scratch().expect("cleared");
+    assert_eq!(
+        names_in(&path),
+        ["reports", "slot0", "slot1"],
+        "temporaries removed; markers, even damaged ones, kept"
+    );
+    assert_eq!(
+        markers.read("slot0", &node()),
+        MarkerRead::Present(new),
+        "kept"
+    );
+
+    // A write that cannot happen leaves nothing behind.
+    let mut too_long = marker_for("slot1", did(2), 3);
+    too_long.fsid = Some("f".repeat(5000));
+    assert!(markers.write(&too_long).is_err(), "over 4096 bytes");
+    let mut bad_name = marker_for("slot1", did(2), 3);
+    "../slot1".clone_into(&mut bad_name.slot);
+    assert!(markers.write(&bad_name).is_err(), "not a slot name");
+    assert_eq!(
+        names_in(&path),
+        ["reports", "slot0", "slot1"],
+        "nothing new"
+    );
+    assert_eq!(
+        names_in(dir.path()),
+        ["markers"],
+        "and nothing outside the directory"
+    );
+
+    // Delete is idempotent and refuses other names.
+    markers.delete("slot0").expect("deleted");
+    markers.delete("slot0").expect("already gone");
+    assert_eq!(markers.read("slot0", &node()), MarkerRead::Absent, "gone");
+    assert!(
+        markers.delete("reports").is_err(),
+        "only a slot's marker is deleted"
+    );
+    assert!(
+        path.join("reports").is_dir(),
+        "the reports directory is untouched"
+    );
+}
+
+#[test]
+fn e3b_28_a_marker_that_is_not_coherent_is_unreadable_never_absent() {
+    let (dir, markers) = marker_dir();
+    let path = dir.path().join("markers").join("slot0");
+    let good = marker_for("slot0", did(2), 3);
+    let plant = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut value = serde_json::to_value(&good).expect("serialises");
+        change(&mut value);
+        fs::write(&path, serde_json::to_vec(&value).expect("serialises")).expect("plant");
+        markers.read("slot0", &node())
+    };
+
+    assert_eq!(
+        markers.read("slot0", &node()),
+        MarkerRead::Absent,
+        "nothing there"
+    );
+    assert_eq!(
+        plant(&|_| {}),
+        MarkerRead::Present(good.clone()),
+        "the marker as written"
+    );
+    assert_eq!(
+        markers.read("slot0", &did(4)),
+        MarkerRead::OtherNode,
+        "read by another node's runner"
+    );
+    let unreadable: [JsonChange<'_>; 9] = [
+        ("another version", &|v| v["version"] = 2.into()),
+        ("another slot's marker", &|v| v["slot"] = "slot1".into()),
+        ("an owner without a generation", &|v| {
+            v["generation"] = serde_json::Value::Null;
+        }),
+        ("a generation without an owner", &|v| {
+            v["owner"] = serde_json::Value::Null;
+        }),
+        ("nobody named and no wipe begun", &|v| {
+            v["owner"] = serde_json::Value::Null;
+            v["generation"] = serde_json::Value::Null;
+        }),
+        ("an owner written as a DID", &|v| {
+            v["owner"] = did(2).to_string().into();
+        }),
+        ("an unknown member", &|v| v["mode"] = "write".into()),
+        ("a missing member", &|v| {
+            v.as_object_mut().expect("object").remove("total_bytes");
+        }),
+        ("a negative size", &|v| v["usable_bytes"] = (-1).into()),
+    ];
+    for (what, change) in unreadable {
+        assert_eq!(plant(change), MarkerRead::Unreadable, "{what}");
+    }
+    let wipe_only = plant(&|v| {
+        v["owner"] = serde_json::Value::Null;
+        v["generation"] = serde_json::Value::Null;
+        v["wipe_begun_at"] = 5.into();
+    });
+    assert_eq!(
+        wipe_only.marker().map(Marker::identity),
+        Some(None),
+        "a wipe-only marker is a marker that names nobody"
+    );
+    assert_eq!(
+        wipe_only.marker().and_then(Marker::recorded),
+        None,
+        "and records no reservation"
+    );
+    let without_fsid = plant(&|v| {
+        v.as_object_mut().expect("object").remove("fsid");
+    });
+    assert_eq!(
+        without_fsid
+            .marker()
+            .and_then(Marker::recorded)
+            .map(|r| r.fsid),
+        Some(None),
+        "a marker without an identity compares the size alone"
+    );
+    for name in ["../slot0", "reports", "slot0/x", ""] {
+        assert_eq!(
+            markers.read(name, &node()),
+            MarkerRead::Unreadable,
+            "{name:?} is not a slot and is never opened"
+        );
+    }
+}
+
+#[test]
+fn e3b_28_a_report_file_is_made_fresh_read_once_and_never_followed() {
+    let (dir, markers) = marker_dir();
+    let reports = dir.path().join("markers/reports");
+    let file = reports.join("slot0.json");
+    let mode = fs::metadata(&reports)
+        .expect("reports")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(
+        mode & 0o077,
+        0,
+        "the reports directory is the runner's alone: {mode:o}"
+    );
+
+    markers.prepare_report("slot0").expect("prepared");
+    let meta = fs::metadata(&file).expect("the report file");
+    assert_eq!(meta.len(), 0, "empty");
+    assert_eq!(
+        meta.permissions().mode() & 0o7777,
+        0o666,
+        "writable by the job user, whatever the umask"
+    );
+    assert!(
+        matches!(
+            markers.take_report("slot0"),
+            Err(ReportReadError::Invalid(ReportError::Empty))
+        ),
+        "a container that wrote nothing left no report"
+    );
+    assert!(!file.exists(), "the file is removed once read");
+    assert!(
+        matches!(markers.take_report("slot0"), Err(ReportReadError::Io(_))),
+        "and cannot be read twice"
+    );
+
+    let emptied = Report::Wipe(WipeReport::emptied(12));
+    markers.prepare_report("slot0").expect("prepared");
+    fs::write(&file, emptied.to_json()).expect("the container writes");
+    assert_eq!(
+        markers.take_report("slot0").expect("read"),
+        emptied,
+        "the report"
+    );
+
+    // A new run never reads an old run's report.
+    fs::write(&file, emptied.to_json()).expect("an old report");
+    markers.prepare_report("slot0").expect("prepared");
+    assert_eq!(
+        fs::metadata(&file).expect("file").len(),
+        0,
+        "replaced by an empty file"
+    );
+    markers.take_report("slot0").expect_err("empty");
+
+    // Too long: never read whole.
+    fs::write(&file, vec![b' '; REPORT_MAX_BYTES + 10]).expect("a long file");
+    assert!(
+        matches!(
+            markers.take_report("slot0"),
+            Err(ReportReadError::Invalid(ReportError::TooLong))
+        ),
+        "over 64 KiB"
+    );
+
+    // A link at the report's name is removed, not followed.
+    let target = dir.path().join("target.json");
+    fs::write(&target, emptied.to_json()).expect("a report outside");
+    std::os::unix::fs::symlink(&target, &file).expect("link");
+    assert!(
+        matches!(markers.take_report("slot0"), Err(ReportReadError::Io(_))),
+        "the link is not followed, even to a report that says emptied"
+    );
+    assert!(fs::symlink_metadata(&file).is_err(), "the link is gone");
+    assert_eq!(
+        fs::read(&target).expect("target"),
+        emptied.to_json(),
+        "its target is intact"
+    );
+    std::os::unix::fs::symlink(&target, &file).expect("link");
+    markers
+        .prepare_report("slot0")
+        .expect("prepared over a link");
+    assert!(
+        fs::symlink_metadata(&file)
+            .expect("file")
+            .file_type()
+            .is_file(),
+        "a fresh regular file replaced the link"
+    );
+    assert_eq!(
+        fs::read(&target).expect("target"),
+        emptied.to_json(),
+        "the target was not written"
+    );
+
+    for name in ["../slot0", "slot0.json", "reports", ""] {
+        assert!(
+            markers.prepare_report(name).is_err(),
+            "{name:?} is not a slot"
+        );
+        assert!(markers.take_report(name).is_err(), "{name:?} is not a slot");
+    }
+}
+
+#[test]
+fn e3b_28_the_real_probe_and_check_slot_agree_about_one_filesystem() {
+    // The runner's view (the probe) and the daemon's view (the report a
+    // check container writes) of one directory must compare equal, or no
+    // slot could ever be reserved: both sides must write the size and the
+    // filesystem's identity the same way.
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let slot = dir.path().join("slot0");
+    fs::create_dir(&slot).expect("slot");
+    let report = dir.path().join("report.json");
+    fs::write(&report, b"").expect("the report file, as the runner makes it");
+    let code = crate::wipe::check_main(&crate::wipe::SlotArgs {
+        workspace_dir: slot,
+        report: report.clone(),
+    });
+    assert_eq!(
+        format!("{code:?}"),
+        format!("{:?}", std::process::ExitCode::SUCCESS),
+        "check-slot wrote a report"
+    );
+    let Report::Check(seen) = Report::parse(&fs::read(&report).expect("report")).expect("a report")
+    else {
+        panic!("check-slot writes a check report");
+    };
+    let facts = crate::slots::FsSlotProbe::open(dir.path())
+        .expect("the root opens")
+        .inspect("slot0")
+        .expect("examined");
+    assert_eq!(seen.entries, Some(0), "an empty directory");
+    assert_eq!(seen.total_bytes, facts.total_bytes, "the same size");
+    assert!(facts.fsid.is_some(), "the probe gives an identity");
+    assert_eq!(
+        seen.fsid, facts.fsid,
+        "the same identity, written the same way"
+    );
+    assert_eq!(seen.root_uid, facts.root_uid, "the same owner");
+    assert_eq!(
+        seen.f_type == EXT4_MAGIC,
+        facts.ext4,
+        "the same answer about ext4"
+    );
+    // The comparison itself: everything but the type agrees here, and the
+    // type is the temporary directory's, so make the report say ext4 as a
+    // slot's would.
+    let as_ext4 = CheckReport {
+        f_type: EXT4_MAGIC,
+        ..seen
+    };
+    assert!(daemon_view_agrees(&facts, &as_ext4), "the two views agree");
+}
+
+// ---------------------------------------------------------------------
+// E3b.28: start
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn e3b_28_the_runner_refuses_to_start_on_a_workspace_root_it_cannot_trust() {
+    let site = Site::new();
+    let root = site.root();
+    let markers = root.join("markers");
+    let open = || {
+        SlotStore::open(
+            site.config(),
+            Box::new(FakeSlotProbe::new(site.facts_dir())),
+            wipe_image(),
+        )
+        .map(|_| ())
+    };
+    let restore_markers = || {
+        let _ = fs::remove_file(&markers);
+        let _ = fs::create_dir(&markers);
+        fs::set_permissions(&markers, fs::Permissions::from_mode(0o700)).expect("mode");
+    };
+
+    // What a stopped runner left behind is cleared; markers are kept.
+    fs::create_dir(markers.join("reports")).expect("reports");
+    fs::write(markers.join(".tmp-slot0-0123456789abcdef"), b"{").expect("a temporary");
+    fs::write(markers.join("reports/slot0.json"), b"{}").expect("a stale report");
+    fs::write(markers.join("reports/notes.txt"), b"kept").expect("another file");
+    site.plant_marker(&marker_for("slot0", did(2), 3));
+    assert_eq!(open(), Ok(()), "a sound root");
+    assert_eq!(
+        names_in(&markers),
+        ["reports", "slot0"],
+        "the temporary is gone, the marker kept"
+    );
+    assert_eq!(
+        names_in(&markers.join("reports")),
+        ["notes.txt"],
+        "stale reports are gone"
+    );
+    fs::remove_file(markers.join("reports/notes.txt")).expect("remove");
+    fs::remove_dir(markers.join("reports")).expect("remove");
+    fs::remove_file(markers.join("slot0")).expect("remove");
+    assert_eq!(open(), Ok(()), "reports/ is made when missing");
+    let mode = fs::metadata(markers.join("reports"))
+        .expect("reports")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "with mode 0700");
+
+    // An unmounted slot is a problem to report, not a reason to stop.
+    site.edit_facts("slot0", |facts| facts.mount_point = false);
+    assert_eq!(open(), Ok(()), "an unmounted slot still starts");
+
+    // markers/ must be a real directory of the runner's, mode 0700.
+    fs::set_permissions(&markers, fs::Permissions::from_mode(0o750)).expect("mode");
+    assert_eq!(
+        open(),
+        Err(SlotsStartError::Markers("its mode is not 0700")),
+        "group-readable"
+    );
+    fs::set_permissions(&markers, fs::Permissions::from_mode(0o700)).expect("mode");
+    fs::remove_dir_all(&markers).expect("remove");
+    assert_eq!(
+        open(),
+        Err(SlotsStartError::Markers("it is missing")),
+        "missing"
+    );
+    let elsewhere = site.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).expect("a directory outside the root");
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).expect("mode");
+    std::os::unix::fs::symlink(&elsewhere, &markers).expect("link");
+    assert_eq!(
+        open(),
+        Err(SlotsStartError::Markers("it is not a directory")),
+        "a link to a directory is not followed"
+    );
+    assert_eq!(
+        names_in(&elsewhere),
+        Vec::<String>::new(),
+        "nothing was made through the link"
+    );
+    restore_markers();
+    fs::remove_file(&markers).ok();
+    fs::remove_dir(&markers).expect("remove");
+    fs::write(&markers, b"").expect("a file");
+    assert_eq!(
+        open(),
+        Err(SlotsStartError::Markers("it is not a directory")),
+        "a file"
+    );
+    restore_markers();
+
+    // Every configured slot must be a directory, not a link.
+    fs::remove_dir(root.join("slot1")).expect("remove");
+    assert_eq!(
+        open(),
+        Err(SlotsStartError::SlotNotDirectory("slot1".to_owned())),
+        "a missing slot"
+    );
+    std::os::unix::fs::symlink(root.join("slot0"), root.join("slot1")).expect("link");
+    assert_eq!(
+        open(),
+        Err(SlotsStartError::SlotNotDirectory("slot1".to_owned())),
+        "a slot that is a link to another slot"
+    );
+    fs::remove_file(root.join("slot1")).expect("remove");
+    fs::write(root.join("slot1"), b"").expect("a file");
+    assert_eq!(
+        open(),
+        Err(SlotsStartError::SlotNotDirectory("slot1".to_owned())),
+        "a file"
+    );
+    fs::remove_file(root.join("slot1")).expect("remove");
+    fs::create_dir(root.join("slot1")).expect("slot");
+    assert_eq!(open(), Ok(()), "put right");
+
+    // The root itself.
+    let moved = site.dir.path().join("moved");
+    fs::rename(&root, &moved).expect("move the root away");
+    assert_eq!(
+        open(),
+        Err(SlotsStartError::RootNotDirectory),
+        "a missing root"
+    );
+    std::os::unix::fs::symlink(&moved, &root).expect("link");
+    assert_eq!(
+        open(),
+        Err(SlotsStartError::RootNotDirectory),
+        "a link is not followed"
+    );
+    fs::remove_file(&root).expect("remove");
+    fs::rename(&moved, &root).expect("move it back");
+
+    // The wipe image must be on the daemon and declare no volume.
+    let start = |image: ImageId| {
+        let store = SlotStore::open(
+            site.config(),
+            Box::new(FakeSlotProbe::new(site.facts_dir())),
+            image,
+        )
+        .expect("the root is sound");
+        let config = RunnerConfig {
+            node: node(),
+            lease_bridge: BRIDGE.to_owned(),
+            ceilings: Ceilings::DEFAULT,
+        };
+        let backend = site.backend.clone();
+        async move {
+            let cgroup = FakeCgroup::new(&backend);
+            Runner::start_with_slots(config, backend, cgroup, store)
+                .await
+                .map(|_| ())
+        }
+    };
+    assert_eq!(
+        start(image(7)).await,
+        Err(StartError::Slots(SlotsStartError::WipeImageAbsent)),
+        "an image the daemon does not have"
+    );
+    assert_eq!(
+        start(image(2)).await,
+        Err(StartError::Slots(SlotsStartError::WipeImageHasVolumes)),
+        "an image that declares a volume"
+    );
+    assert_eq!(start(wipe_image()).await, Ok(()), "the wipe image");
+    site.backend.go_down();
+    assert_eq!(
+        start(wipe_image()).await,
+        Err(StartError::DaemonUnavailable),
+        "no daemon, no start"
+    );
+}
+
+#[tokio::test]
+async fn e3b_28_the_runner_finds_its_own_image_by_hostname_and_label() {
+    let backend = daemon();
+    backend.add_image(&wipe_image(), &[]);
+    // The runner's own container, as Compose makes it: it carries
+    // `org.stratum.runner` with the node's DID.
+    let mut own = build_spec(&node(), BRIDGE, &request(did(2), lease(1)));
+    own.name = "tenant-runner-1".to_owned();
+    own.image = wipe_image();
+    own.labels = std::collections::BTreeMap::from([(LABEL_RUNNER.to_owned(), node().to_string())]);
+    let id = backend.adopt(own.clone(), ContainerState::Running);
+    let hostname = format!("{}\n", &id.as_str()[..12]);
+
+    assert_eq!(
+        own_image(&backend, &node(), &hostname).await,
+        Ok(wipe_image()),
+        "the image of the container whose ID the hostname starts"
+    );
+    assert_eq!(
+        own_image(&backend, &node(), id.as_str()).await,
+        Ok(wipe_image()),
+        "the full ID works too"
+    );
+
+    let refused = |result: Result<ImageId, SlotsStartError>| {
+        assert!(
+            matches!(result, Err(SlotsStartError::OwnImage(_))),
+            "refused: {result:?}"
+        );
+    };
+    // The label must name this node.
+    refused(own_image(&backend, &did(4), &hostname).await);
+    // A hostname that is not a container ID never reaches the daemon.
+    let inspects = backend.calls().len();
+    for name in [
+        "runner",
+        "tenant-runner-1",
+        "",
+        "0123456789a",
+        "../etc/passwd",
+        "0123456789AB",
+    ] {
+        refused(own_image(&backend, &node(), name).await);
+    }
+    assert_eq!(backend.calls().len(), inspects, "no inspect was sent");
+    // No such container.
+    refused(own_image(&backend, &node(), "ffffffffffff").await);
+
+    // A container without the label is not the runner, whatever it runs.
+    let other = daemon();
+    other.add_image(&wipe_image(), &[]);
+    let mut unlabelled = own.clone();
+    unlabelled.labels.clear();
+    let id = other.adopt(unlabelled, ContainerState::Running);
+    refused(own_image(&other, &node(), &id.as_str()[..12]).await);
+    // An ambiguous prefix is nobody.
+    other.adopt(own, ContainerState::Running);
+    refused(own_image(&other, &node(), "000000000000").await);
+
+    backend.go_down();
+    refused(own_image(&backend, &node(), &hostname).await);
+}
+
+// ---------------------------------------------------------------------
+// E3b.29: wipe
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn e3b_29_wipe_is_refused_while_any_container_of_the_owner_exists_even_exited() {
+    for state in [
+        ContainerState::Running,
+        ContainerState::Exited,
+        ContainerState::Created,
+    ] {
+        let site = Site::new();
+        let runner = site.runner().await;
+        site.plant_marker(&marker_for("slot0", did(2), 3));
+        let before = site.marker_bytes("slot0");
+        // A job of the owner that does not even mount the slot.
+        let name = site.job(did(2), lease(1), state);
+
+        let refused = runner
+            .wipe("slot0", &expect(did(2), 3))
+            .await
+            .expect_err("refused");
+        assert_refused(&refused.refusal, 409, "workspace_in_use", None);
+        assert!(refused.blocked.is_empty(), "no entries named");
+        assert_eq!(site.creates(), 0, "{state:?}: no wipe container was made");
+        assert_eq!(
+            site.marker_bytes("slot0"),
+            before,
+            "{state:?}: the marker records no wipe"
+        );
+        assert_eq!(
+            site.backend.state_of(&name),
+            Some(state),
+            "{state:?}: the wipe did not touch the owner's container"
+        );
+        // The administrator's quarantine option does not waive it.
+        let refused = runner
+            .wipe("slot0", &QUARANTINED)
+            .await
+            .expect_err("refused");
+        assert_refused(&refused.refusal, 409, "workspace_in_use", None);
+
+        // Another owner's job, and another node's job of this owner, do
+        // not count. Once the owner's container is gone the wipe runs.
+        site.job(did(3), lease(2), ContainerState::Running);
+        let foreign = build_spec(&did(4), BRIDGE, &request(did(2), lease(3)));
+        site.backend.adopt(foreign, ContainerState::Running);
+        if state == ContainerState::Running {
+            runner.stop(&lease(1)).await.expect("stopped");
+        }
+        runner.remove(&lease(1)).await.expect("removed");
+        let wiped = runner
+            .wipe("slot0", &expect(did(2), 3))
+            .await
+            .expect("wiped");
+        assert_eq!(
+            wiped,
+            Wiped {
+                slot: "slot0".to_owned(),
+                entries_removed: 5
+            },
+            "{state:?}: the wipe ran"
+        );
+    }
+
+    // The expected owner counts too, when the marker is already gone.
+    let site = Site::new();
+    let runner = site.runner().await;
+    site.job(did(2), lease(1), ContainerState::Exited);
+    let refused = runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect_err("refused");
+    assert_refused(&refused.refusal, 409, "workspace_in_use", None);
+    assert_eq!(
+        site.marker_bytes("slot0"),
+        None,
+        "no wipe-only marker was written"
+    );
+    assert_eq!(site.creates(), 0, "no container was made");
+}
+
+#[tokio::test]
+async fn e3b_29_wipe_is_refused_while_a_container_mounts_the_slot() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    site.plant_marker(&marker_for("slot0", did(2), 3));
+    let before = site.marker_bytes("slot0");
+    let job_of_another = |lease: LeaseId, change: &dyn Fn(&mut ContainerSpec)| {
+        let mut spec = build_spec(&node(), BRIDGE, &request(did(3), lease));
+        change(&mut spec);
+        let name = spec.name.clone();
+        let id = site.backend.adopt(spec, ContainerState::Exited);
+        (name, id)
+    };
+    let source = site.source("slot0");
+
+    let mounting: [SpecChange<'_>; 3] = [
+        ("mounted and labelled, as a job is", &|spec| {
+            mount_workspace(spec, "slot0", &source, WorkspaceMode::Read);
+        }),
+        ("mounted without the label", &|spec| {
+            mount_workspace(spec, "slot0", &source, WorkspaceMode::Write);
+            spec.labels.remove(LABEL_SLOT);
+        }),
+        ("labelled without the mount", &|spec| {
+            spec.labels
+                .insert(LABEL_SLOT.to_owned(), "slot0".to_owned());
+        }),
+    ];
+    for (what, change) in mounting {
+        let (_, id) = job_of_another(lease(1), change);
+        for request in [expect(did(2), 3), QUARANTINED] {
+            let refused = runner.wipe("slot0", &request).await.expect_err("refused");
+            assert_refused(&refused.refusal, 409, "workspace_in_use", None);
+        }
+        assert_eq!(
+            site.marker_bytes("slot0"),
+            before,
+            "{what}: the marker records no wipe"
+        );
+        assert_eq!(site.creates(), 0, "{what}: no wipe container was made");
+        crate::backend::RuntimeBackend::remove(&site.backend, &id)
+            .await
+            .expect("removed");
+    }
+
+    // A container on another slot is not in the way.
+    let other = site.source("slot1");
+    job_of_another(lease(2), &|spec| {
+        mount_workspace(spec, "slot1", &other, WorkspaceMode::Write);
+    });
+    runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect("wiped");
+    // But it is for its own slot, whatever the marker says.
+    let refused = runner
+        .wipe("slot1", &QUARANTINED)
+        .await
+        .expect_err("refused");
+    assert_refused(&refused.refusal, 409, "workspace_in_use", None);
+}
+
+#[tokio::test]
+async fn e3b_29_the_wipe_container_runs_as_65532_with_only_the_slot_and_report_mounted() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    runner
+        .reserve("slot1", &reserve_for(did(2), 3))
+        .await
+        .expect("reserved");
+    // A job of another owner is running, so the list below is not empty.
+    site.job(did(3), lease(1), ContainerState::Running);
+    site.set_wipe(Act::Hang);
+    let refused = runner
+        .wipe("slot1", &expect(did(2), 3))
+        .await
+        .expect_err("the wait ran out");
+    assert_eq!(refused.refusal.code, "wipe_running", "{refused:?}");
+
+    let specs = site.backend.created_specs();
+    assert_eq!(specs.len(), 2, "one check container and one wipe container");
+    for (spec, role, command) in [
+        (&specs[0], SlotRole::Check, "check-slot"),
+        (&specs[1], SlotRole::Wipe, "wipe-slot"),
+    ] {
+        assert_eq!(
+            spec.name,
+            slot_container_name(&node(), role, "slot1"),
+            "the fixed name"
+        );
+        assert_eq!(spec.image, wipe_image(), "the runner's own image");
+        assert_eq!(
+            spec.cmd,
+            [command],
+            "the runner's subcommand, with its default paths"
+        );
+        assert_eq!(spec.user, JOB_USER, "the job user, 65532:65532");
+        assert!(spec.readonly_rootfs, "read-only root");
+        assert_eq!(spec.cap_drop, ["ALL"], "every capability dropped");
+        assert_eq!(
+            spec.security_opt,
+            ["no-new-privileges"],
+            "no new privileges"
+        );
+        assert_eq!(spec.network_mode, "none", "no network");
+        assert_eq!(spec.ipc_mode, "private", "private IPC");
+        assert_eq!(spec.pid_mode, "", "a private PID namespace");
+        assert_eq!(spec.cgroupns_mode, "private", "private cgroup namespace");
+        assert_eq!(spec.log_driver, "none", "logging off");
+        assert_eq!(spec.restart_policy, "no", "never restarted");
+        assert!(spec.tmpfs.is_empty(), "no tmpfs");
+        assert!(spec.env.names().is_empty(), "no environment");
+        assert_eq!(spec.memory, 256 * 1024 * 1024, "256 MiB");
+        assert_eq!(spec.memory_swap, spec.memory, "no swap");
+        assert_eq!(spec.pids_limit, 64, "64 processes");
+        assert_eq!(spec.nano_cpus, 1_000_000_000, "one CPU");
+
+        assert_eq!(
+            spec.mounts.len(),
+            2,
+            "two mounts and no more: {:?}",
+            spec.mounts
+        );
+        assert_eq!(spec.mounts[0].source, site.source("slot1"), "that slot");
+        assert_eq!(spec.mounts[0].target, "/workspace", "at /workspace");
+        assert!(!spec.mounts[0].read_only, "read-write");
+        assert_eq!(
+            spec.mounts[1].source,
+            format!("{}/markers/reports/slot1.json", site.root().display()),
+            "its own report file"
+        );
+        assert_eq!(
+            spec.mounts[1].target, "/run/stratum-wipe/report.json",
+            "the report"
+        );
+        assert!(!spec.mounts[1].read_only, "read-write");
+        assert!(
+            !spec
+                .mounts
+                .iter()
+                .any(|mount| mount.source.ends_with("slot0")
+                    || mount.source.ends_with("markers")
+                    || mount.source.ends_with("reports")
+                    || mount.source.starts_with(BRIDGE)),
+            "no other slot, no markers directory, no lease directory"
+        );
+
+        let labels: Vec<(&str, &str)> = spec
+            .labels
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        let node_did = node().to_string();
+        assert_eq!(
+            labels,
+            [
+                (LABEL_NODE, node_did.as_str()),
+                (LABEL_PROFILE, "wipe/1"),
+                (LABEL_ROLE, role.as_str()),
+                (LABEL_SLOT, "slot1"),
+            ],
+            "node, profile, role and slot; no owner, generation, installation or lease"
+        );
+
+        // The profile a correct daemon reports for it.
+        let profile = expected(spec);
+        assert_eq!(profile.version, "wipe/1", "versioned apart from a job");
+        assert!(!profile.privileged, "not privileged");
+        assert!(
+            profile.devices.is_empty() && profile.cap_add.is_empty(),
+            "nothing added"
+        );
+        assert!(profile.binds.is_empty(), "HostConfig.Binds is never used");
+    }
+
+    // The report file each container was given: fresh, empty, writable by
+    // the job user.
+    for started in site.started() {
+        assert_eq!(started.slot, "slot1", "{started:?}");
+        assert_eq!(started.report_len, 0, "an empty report file: {started:?}");
+        assert_eq!(
+            started.report_mode, 0o666,
+            "writable by the job user: {started:?}"
+        );
+    }
+
+    // The wipe container is running. It is the runner's own work on a
+    // slot: no list shows it, no owner stop reaches it, and it is not a
+    // malformed job.
+    let wipe = slot_container_name(&node(), SlotRole::Wipe, "slot1");
+    assert_eq!(
+        site.backend.state_of(&wipe),
+        Some(ContainerState::Running),
+        "running"
+    );
+    let listed = runner.list(None).await.expect("listed");
+    assert_eq!(listed.containers.len(), 1, "only the job: {listed:?}");
+    assert_eq!(listed.containers[0].owner, did(3), "the other owner's job");
+    for owner in [did(2), did(3)] {
+        runner.stop_owner(&owner).await.expect("stopped");
+    }
+    assert_eq!(
+        site.backend.state_of(&wipe),
+        Some(ContainerState::Running),
+        "an owner stop never ends a wipe"
+    );
+    assert!(
+        runner
+            .list(Some(&did(2)))
+            .await
+            .expect("listed")
+            .containers
+            .is_empty(),
+        "nor is it listed for the slot's owner"
+    );
+    assert!(
+        !logs().contains(&wipe),
+        "the wipe container is not reported as a container with malformed labels"
+    );
+}
+
+#[tokio::test]
+async fn e3b_29_the_marker_records_the_wipe_before_anything_is_deleted() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    runner
+        .reserve("slot0", &reserve_for(did(2), 1))
+        .await
+        .expect("reserved");
+    let reserved = site.marker("slot0").expect("marker");
+
+    // The wipe container starts and never finishes.
+    site.set_wipe(Act::Hang);
+    let refused = runner
+        .wipe("slot0", &expect(did(2), 1))
+        .await
+        .expect_err("the wait ran out");
+    assert_refused(&refused.refusal, 409, "wipe_running", None);
+
+    // What the container saw when it started: the wipe already recorded.
+    let at_start = site.started().pop().expect("the wipe started");
+    assert_eq!(at_start.command, "wipe-slot", "the wipe");
+    let seen: Marker =
+        serde_json::from_slice(&at_start.marker.expect("a marker at the start")).expect("a marker");
+    assert!(
+        seen.wipe_begun_at.is_some(),
+        "recorded before the container started"
+    );
+    assert_eq!(
+        seen.identity(),
+        reserved.identity(),
+        "the owner is still named"
+    );
+    assert_eq!(
+        Marker {
+            wipe_begun_at: None,
+            ..seen.clone()
+        },
+        reserved,
+        "nothing else in the marker changed"
+    );
+    assert_eq!(
+        site.marker("slot0"),
+        Some(seen.clone()),
+        "and it stays while the wipe runs"
+    );
+
+    // A slot whose wipe has not finished is never mounted or reserved,
+    // for its owner or anyone.
+    let refusal = runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refusal, "marker");
+    for owner in [did(2), did(3)] {
+        let refusal = runner
+            .reserve("slot0", &reserve_for(owner, 1))
+            .await
+            .expect_err("refused");
+        assert_mismatch(&refusal, "marker");
+    }
+
+    // The same request again waits for the running container, then wipes
+    // again; the time of the first beginning is kept.
+    site.set_wipe(Act::emptied(7));
+    let wipe = slot_container_name(&node(), SlotRole::Wipe, "slot0");
+    let killer = {
+        let backend = site.backend.clone();
+        let wipe = wipe.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(
+                backend.exit(&wipe, 137),
+                "the first wipe container is killed"
+            );
+        })
+    };
+    let wiped = runner
+        .wipe("slot0", &expect(did(2), 1))
+        .await
+        .expect("the second call finishes the wipe");
+    killer.await.expect("joined");
+    assert_eq!(
+        wiped.entries_removed, 7,
+        "the entries the finishing run removed"
+    );
+    let runs: Vec<Started> = site
+        .started()
+        .into_iter()
+        .filter(|started| started.command == "wipe-slot")
+        .collect();
+    assert_eq!(runs.len(), 2, "the killed run and the one that finished");
+    assert_eq!(
+        runs[1]
+            .marker
+            .as_deref()
+            .map(serde_json::from_slice::<Marker>)
+            .map(Result::ok),
+        Some(Some(seen)),
+        "the second run found the first run's marker, unchanged"
+    );
+    assert_eq!(
+        site.marker_bytes("slot0"),
+        None,
+        "the marker is deleted once emptied"
+    );
+    assert_eq!(
+        site.backend.container_count(),
+        0,
+        "both wipe containers are gone"
+    );
+    assert!(
+        !runner.info().await.expect("info").slots[0].wiping,
+        "the slot is no longer wiping"
+    );
+
+    // A wipe of a slot with no marker writes a wipe-only marker first.
+    let wiped = runner.wipe("slot1", &QUARANTINED).await.expect("wiped");
+    assert_eq!(wiped.slot, "slot1", "the slot");
+    let at_start = site.started().pop().expect("the wipe started");
+    let seen: Marker =
+        serde_json::from_slice(&at_start.marker.expect("a marker at the start")).expect("a marker");
+    assert_eq!(seen.identity(), None, "it names nobody");
+    assert!(seen.wipe_begun_at.is_some(), "and records the wipe");
+    assert_eq!(seen.node, node(), "this node's");
+    assert_eq!(site.marker_bytes("slot1"), None, "deleted once emptied");
+
+    // A wipe replaces a marker it cannot read, when told the slot is
+    // quarantined, and never before the checks pass.
+    fs::write(site.marker_path("slot1"), b"damaged").expect("plant");
+    let refused = runner
+        .wipe("slot1", &expect(did(2), 1))
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refused.refusal, "marker_unreadable");
+    assert_eq!(
+        site.marker_bytes("slot1").as_deref(),
+        Some(b"damaged".as_slice()),
+        "a refused wipe changes nothing"
+    );
+    site.set_wipe(Act::Exit {
+        code: 137,
+        report: None,
+    });
+    let refused = runner
+        .wipe("slot1", &QUARANTINED)
+        .await
+        .expect_err("killed");
+    assert_refused(&refused.refusal, 500, "wipe_failed", None);
+    assert_eq!(
+        site.marker("slot1")
+            .map(|marker| (marker.identity(), marker.wipe_begun_at.is_some())),
+        Some((None, true)),
+        "the damaged marker was replaced by a wipe-only one before the container ran"
+    );
+}
+
+#[tokio::test]
+async fn e3b_29_a_blocked_wipe_keeps_the_marker_and_names_the_entry() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    site.plant_marker(&marker_for("slot0", did(2), 3));
+    let entry = BlockedEntry {
+        path: "e3b29-canary-dir/inner".to_owned(),
+        reason: "mount_point".to_owned(),
+    };
+    site.set_wipe(Act::report(&Report::Wipe(WipeReport::blocked(
+        17,
+        entry.clone(),
+    ))));
+
+    let refused = runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect_err("blocked");
+    assert_refused(&refused.refusal, 409, "workspace_wipe_incomplete", None);
+    assert_eq!(refused.blocked, [entry], "the entry the wipe stopped at");
+    let kept = site.marker("slot0").expect("the marker is kept");
+    assert_eq!(
+        kept.identity(),
+        Some(SlotMarker {
+            owner: did(2),
+            generation: 3
+        }),
+        "still the owner's"
+    );
+    let begun = kept.wipe_begun_at.expect("and records the wipe");
+    assert_eq!(
+        site.backend.container_count(),
+        0,
+        "the wipe container was removed"
+    );
+    assert!(
+        !logs().contains("e3b29-canary-dir"),
+        "a tenant's file name is never logged"
+    );
+
+    // Anything that is not a valid wipe report from a container that
+    // exited 0 is a failed wipe: the marker stays, the slot is not free.
+    let emptied = Report::Wipe(WipeReport::emptied(3)).to_json();
+    let contradictory =
+        br#"{"mode":"wipe","version":1,"outcome":"emptied","entries_removed":1,"blocked":[{"path":"a","reason":"changed"}]}"#;
+    for (act, what) in [
+        (
+            Act::Exit {
+                code: 2,
+                report: None,
+            },
+            "exit 2 and no report",
+        ),
+        (
+            Act::Exit {
+                code: 0,
+                report: None,
+            },
+            "exit 0 and an empty file",
+        ),
+        (
+            Act::Exit {
+                code: 137,
+                report: None,
+            },
+            "killed",
+        ),
+        (
+            Act::Exit {
+                code: 137,
+                report: Some(emptied.clone()),
+            },
+            "killed, with a file that says emptied",
+        ),
+        (
+            Act::Exit {
+                code: 1,
+                report: Some(emptied.clone()),
+            },
+            "exit 1, with a file that says emptied",
+        ),
+        (
+            Act::Exit {
+                code: 0,
+                report: Some(emptied[..emptied.len() - 1].to_vec()),
+            },
+            "a torn report",
+        ),
+        (
+            Act::Exit {
+                code: 0,
+                report: Some(contradictory.to_vec()),
+            },
+            "a report that contradicts itself",
+        ),
+        (Act::check(Some(0)), "a check's report"),
+        (
+            Act::Exit {
+                code: 0,
+                report: Some(vec![b' '; REPORT_MAX_BYTES + 1]),
+            },
+            "a report over 64 KiB",
+        ),
+    ] {
+        site.set_wipe(act);
+        let refused = runner
+            .wipe("slot0", &expect(did(2), 3))
+            .await
+            .expect_err("failed");
+        assert_refused(&refused.refusal, 500, "wipe_failed", None);
+        assert!(refused.blocked.is_empty(), "{what}: nothing named");
+        let marker = site.marker("slot0").expect("the marker is kept");
+        assert_eq!(
+            marker.wipe_begun_at,
+            Some(begun),
+            "{what}: the wipe's beginning is recorded once"
+        );
+        assert_eq!(
+            site.backend.container_count(),
+            0,
+            "{what}: the container was removed"
+        );
+    }
+
+    // The rerun that empties the slot ends it.
+    site.set_wipe(Act::emptied(2));
+    let wiped = runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect("wiped");
+    assert_eq!(wiped.entries_removed, 2, "what the last run removed");
+    assert_eq!(site.marker_bytes("slot0"), None, "the marker is gone");
+    // And a repeat of the finished wipe wipes an empty slot again.
+    site.set_wipe(Act::emptied(0));
+    let again = runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect("an absent marker is accepted");
+    assert_eq!(again.entries_removed, 0, "nothing left to remove");
+    assert_eq!(site.marker_bytes("slot0"), None, "still no marker");
+}
+
+#[tokio::test]
+async fn e3b_29_a_wipe_aimed_at_another_owners_marker_is_refused() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    site.plant_marker(&marker_for("slot0", did(2), 3));
+    let before = site.marker_bytes("slot0");
+
+    let none = WipeRequest {
+        expect: None,
+        quarantined: false,
+    };
+    for (request, what) in [
+        (expect(did(3), 3), "another owner"),
+        (expect(did(2), 2), "the owner's earlier generation"),
+        (expect(did(2), 4), "the owner's later generation"),
+        (none, "nobody expected"),
+    ] {
+        let refused = runner.wipe("slot0", &request).await.expect_err("refused");
+        assert_mismatch(&refused.refusal, "marker");
+        assert_eq!(
+            site.marker_bytes("slot0"),
+            before,
+            "{what}: the marker is untouched"
+        );
+        assert_eq!(site.creates(), 0, "{what}: no wipe container was made");
+    }
+    let mut foreign = marker_for("slot1", did(2), 3);
+    foreign.node = did(4);
+    site.plant_marker(&foreign);
+    let refused = runner
+        .wipe("slot1", &expect(did(2), 3))
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refused.refusal, "marker_other_node");
+
+    // A wipe never runs on a slot that is not mounted as it should be:
+    // it would delete in the directory beneath. Not even a quarantined
+    // one.
+    let unmounted: fn(&mut SlotFacts) = |facts| facts.mount_point = false;
+    let other_type: fn(&mut SlotFacts) = |facts| facts.ext4 = false;
+    let other_owner: fn(&mut SlotFacts) = |facts| facts.root_uid = 0;
+    for (change, field) in [
+        (unmounted, "not_mounted"),
+        (other_type, "not_ext4"),
+        (other_owner, "wrong_owner"),
+    ] {
+        site.edit_facts("slot0", change);
+        for request in [expect(did(2), 3), QUARANTINED] {
+            let refused = runner.wipe("slot0", &request).await.expect_err("refused");
+            assert_mismatch(&refused.refusal, field);
+        }
+        assert_eq!(
+            site.marker_bytes("slot0"),
+            before,
+            "{field}: the marker is untouched"
+        );
+    }
+    fs::remove_file(site.facts_dir().join("slot0.json")).expect("remove the facts");
+    let refused = runner
+        .wipe("slot0", &QUARANTINED)
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refused.refusal, "unreadable");
+
+    // A wipe aimed at an owner's data requires the filesystem that
+    // owner's marker recorded: another one mounted in its place is not
+    // that owner's data.
+    site.edit_facts("slot0", |facts| {
+        facts.fsid = Some("ffffffffffffffff".to_owned());
+    });
+    let refused = runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refused.refusal, "filesystem_changed");
+    site.edit_facts("slot0", |facts| facts.total_bytes += 4096);
+    let refused = runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refused.refusal, "size_changed");
+    assert_eq!(
+        site.marker_bytes("slot0"),
+        before,
+        "the marker is untouched"
+    );
+    assert_eq!(site.creates(), 0, "no refusal made a container");
+
+    // The administrator's quarantine option wipes the slot as it is,
+    // whoever the marker names.
+    let wiped = runner.wipe("slot0", &QUARANTINED).await.expect("wiped");
+    assert_eq!(wiped.entries_removed, 5, "wiped");
+    assert_eq!(site.marker_bytes("slot0"), None, "the marker is gone");
+    site.set_facts("slot1", &healthy());
+    runner
+        .wipe("slot1", &QUARANTINED)
+        .await
+        .expect("another node's marker, with the option");
+    assert_eq!(site.marker_bytes("slot1"), None, "replaced, then deleted");
+
+    // The expected owner's own marker is accepted with a wipe begun, and
+    // a wipe-only marker by any request: it names nobody.
+    let mut begun = marker_for("slot0", did(2), 3);
+    begun.wipe_begun_at = Some(ASSIGNED_AT);
+    site.set_facts("slot0", &healthy());
+    site.plant_marker(&begun);
+    runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect("a wipe begun earlier is finished");
+    begun.owner = None;
+    begun.generation = None;
+    for request in [expect(did(3), 9), none] {
+        site.plant_marker(&begun);
+        runner
+            .wipe("slot0", &request)
+            .await
+            .expect("a wipe-only marker is anyone's to finish");
+        assert_eq!(site.marker_bytes("slot0"), None, "finished");
+    }
+}
+
+#[tokio::test]
+async fn e3b_29_a_busy_slot_is_not_reserved_wiped_or_mounted() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+
+    // A wipe is running on slot0.
+    site.set_wipe(Act::Hang);
+    let waiting = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.wipe("slot0", &expect(did(2), 1)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let refused = runner
+        .wipe("slot0", &expect(did(2), 1))
+        .await
+        .expect_err("refused");
+    assert_refused(&refused.refusal, 409, "conflict", None);
+    let refusal = runner
+        .reserve("slot0", &reserve_for(did(2), 1))
+        .await
+        .expect_err("refused");
+    assert_refused(&refusal, 409, "conflict", None);
+    let refusal = runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect_err("refused");
+    assert_mismatch(&refusal, "marker");
+    // The other slot is not held up, and neither is the owner: a wipe
+    // holds no owner's turn while its container runs.
+    runner
+        .reserve("slot1", &reserve_for(did(3), 1))
+        .await
+        .expect("another slot is reserved meanwhile");
+    runner
+        .stop_owner(&did(2))
+        .await
+        .expect("an owner stop is not delayed");
+    runner.list(Some(&did(2))).await.expect("nor a list");
+    let refused = waiting
+        .await
+        .expect("joined")
+        .expect_err("the wait ran out");
+    assert_eq!(refused.refusal.code, "wipe_running", "{refused:?}");
+
+    // A reserve is checking slot1's twin: a create for it is told to come
+    // back, not that the slot is wrong.
+    let site = Site::new();
+    let runner = site.runner().await;
+    site.set_check(Act::Hang);
+    let waiting = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.reserve("slot0", &reserve_for(did(2), 1)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let refusal = runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect_err("refused");
+    assert_refused(&refusal, 409, "conflict", None);
+    let refusal = runner
+        .reserve("slot0", &reserve_for(did(3), 1))
+        .await
+        .expect_err("refused");
+    assert_refused(&refusal, 409, "conflict", None);
+    let refused = runner
+        .wipe("slot0", &QUARANTINED)
+        .await
+        .expect_err("refused");
+    assert_refused(&refused.refusal, 409, "conflict", None);
+    assert_eq!(
+        site.marker_bytes("slot0"),
+        None,
+        "nothing was written meanwhile"
+    );
+    waiting
+        .await
+        .expect("joined")
+        .expect_err("the check never finished");
+    // The flag is cleared when the call ends.
+    site.set_check(Act::check(Some(0)));
+    runner
+        .reserve("slot0", &reserve_for(did(3), 1))
+        .await
+        .expect("free again");
+}
+
+#[tokio::test]
+async fn e3b_29_a_name_held_by_a_container_that_is_not_the_runners_is_never_removed() {
+    let site = Site::new();
+    let runner = site.runner().await;
+    // Something else holds the wipe container's name: a job-shaped
+    // container of this node with no role label.
+    let mut squatter = build_spec(&node(), BRIDGE, &request(did(3), lease(1)));
+    squatter.name = slot_container_name(&node(), SlotRole::Wipe, "slot0");
+    let name = squatter.name.clone();
+    site.backend.adopt(squatter, ContainerState::Exited);
+
+    let refused = runner
+        .wipe("slot0", &QUARANTINED)
+        .await
+        .expect_err("refused");
+    assert_refused(&refused.refusal, 409, "conflict", None);
+    let refusal = runner
+        .reserve("slot0", &reserve_for(did(2), 3))
+        .await
+        .expect_err("refused");
+    assert_refused(&refusal, 409, "conflict", None);
+    assert_eq!(
+        site.backend.state_of(&name),
+        Some(ContainerState::Exited),
+        "the container was not removed"
+    );
+    assert_eq!(site.creates(), 0, "and nothing was created over it");
+}
+
+// ---------------------------------------------------------------------
+// The two routes on the socket
+// ---------------------------------------------------------------------
+
+struct ServedSlots {
+    site: Site,
+    socket: PathBuf,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl ServedSlots {
+    async fn start() -> Self {
+        let site = Site::new();
+        let runner = site.runner().await;
+        let socket = site.dir.path().join("runner.sock");
+        let listener = bind_socket(&socket).expect("binds");
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = serve(listener, runner, async {
+                let _ = stopped.await;
+            })
+            .await;
+        });
+        Self {
+            site,
+            socket,
+            stop: Some(stop),
+        }
+    }
+
+    fn client(&self) -> RunnerClient {
+        RunnerClient::new(&self.socket).with_timeout(Duration::from_secs(10))
+    }
+}
+
+impl Drop for ServedSlots {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+#[tokio::test]
+async fn e3b_28_the_reserve_route_answers_on_the_socket() {
+    let served = ServedSlots::start().await;
+    let client = served.client();
+    let ask = reserve_for(did(2), 3);
+
+    let reserved = {
+        let client = client.clone();
+        blocking(move || client.reserve("slot0", &ask)).await
+    }
+    .expect("reserved");
+    assert_eq!(reserved.usable_bytes, AVAIL, "{reserved:?}");
+    let info = {
+        let client = client.clone();
+        blocking(move || client.info()).await
+    }
+    .expect("info");
+    assert_eq!(info.slots.len(), 2, "both slots listed: {info:?}");
+    assert_eq!(
+        info.slots[0].marker,
+        Some(SlotMarker {
+            owner: did(2),
+            generation: 3
+        }),
+        "the marker is reported"
+    );
+
+    let refused = {
+        let client = client.clone();
+        blocking(move || client.reserve("slot0", &reserve_for(did(3), 3))).await
+    }
+    .expect_err("another owner");
+    assert!(
+        matches!(
+            &refused,
+            ClientError::Refused { status: 409, code, field: Some(field), .. }
+                if code == "workspace_mismatch" && field == "marker"
+        ),
+        "{refused:?}"
+    );
+    let refused = {
+        let client = client.clone();
+        blocking(move || client.reserve("slot7", &reserve_for(did(3), 3))).await
+    }
+    .expect_err("no such slot");
+    assert!(
+        matches!(&refused, ClientError::Refused { status: 404, code, .. } if code == "not_found"),
+        "{refused:?}"
+    );
+
+    // Bodies that are not exactly the route's request never act.
+    let socket = served.socket.clone();
+    let creates = served.site.creates();
+    let bodies: [&[u8]; 5] = [
+        b"",
+        b"{}",
+        b"[1]",
+        br#"{"owner":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","generation":1,"min_usable_bytes":1}"#,
+        br#"{"owner":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","generation":1,"min_usable_bytes":1,"force":true}"#,
+    ];
+    for body in bodies {
+        let (status, text) = post(&socket, "/v1/slots/slot1/reserve", body).await;
+        assert_eq!(status, 400, "{text}");
+        assert!(
+            text.contains("\"code\":\"bad_request\"") && text.contains("\"field\":\"body\""),
+            "{text}"
+        );
+    }
+    let long = vec![b' '; 8192];
+    let (status, _) = post(&socket, "/v1/slots/slot1/reserve", &long).await;
+    assert_eq!(status, 400, "a body over the limit");
+    let (status, _) = {
+        let socket = socket.clone();
+        blocking(move || raw(&socket, "GET", "/v1/slots/slot1/reserve", None)).await
+    };
+    assert_eq!(status, 405, "only POST");
+    let (status, _) = post(&socket, "/v1/slots/slot1", b"{}").await;
+    assert_eq!(status, 404, "no such route");
+    assert_eq!(
+        served.site.creates(),
+        creates,
+        "none of them made a container"
+    );
+    assert_eq!(served.site.marker_bytes("slot1"), None, "or a marker");
+}
+
+#[tokio::test]
+async fn e3b_29_the_wipe_route_answers_on_the_socket_with_the_blocked_entries() {
+    let served = ServedSlots::start().await;
+    let client = served.client();
+    served.site.plant_marker(&marker_for("slot0", did(2), 3));
+    let entry = BlockedEntry {
+        path: "a/b".to_owned(),
+        reason: "not_owned".to_owned(),
+    };
+    served
+        .site
+        .set_wipe(Act::report(&Report::Wipe(WipeReport::blocked(
+            4,
+            entry.clone(),
+        ))));
+
+    let blocked = {
+        let client = client.clone();
+        blocking(move || client.wipe("slot0", &expect(did(2), 3))).await
+    }
+    .expect_err("blocked");
+    assert!(
+        matches!(
+            &blocked,
+            ClientError::Blocked { status: 409, code, blocked, .. }
+                if code == "workspace_wipe_incomplete" && blocked == std::slice::from_ref(&entry)
+        ),
+        "{blocked:?}"
+    );
+    let body = serde_json::to_vec(&expect(did(2), 3)).expect("serialises");
+    let (status, text) = post(&served.socket, "/v1/slots/slot0/wipe", &body).await;
+    assert_eq!(status, 409, "{text}");
+    assert!(
+        text.contains(r#""blocked":[{"path":"a/b","reason":"not_owned"}]"#),
+        "the entries are in error.blocked: {text}"
+    );
+
+    let refused = {
+        let client = client.clone();
+        blocking(move || client.wipe("slot0", &expect(did(3), 3))).await
+    }
+    .expect_err("another owner");
+    assert!(
+        matches!(
+            &refused,
+            ClientError::Refused { status: 409, code, field: Some(field), .. }
+                if code == "workspace_mismatch" && field == "marker"
+        ),
+        "{refused:?}"
+    );
+    let body = serde_json::to_vec(&expect(did(3), 3)).expect("serialises");
+    let (_, text) = post(&served.socket, "/v1/slots/slot0/wipe", &body).await;
+    assert!(
+        !text.contains("blocked"),
+        "no blocked member without entries: {text}"
+    );
+
+    served.site.set_wipe(Act::emptied(9));
+    let wiped = {
+        let client = client.clone();
+        blocking(move || client.wipe("slot0", &expect(did(2), 3))).await
+    }
+    .expect("wiped");
+    assert_eq!(
+        wiped,
+        Wiped {
+            slot: "slot0".to_owned(),
+            entries_removed: 9
+        },
+        "the answer"
+    );
+
+    // The body must name `expect`, and nothing unknown.
+    let creates = served.site.creates();
+    let bodies: [&[u8]; 4] = [
+        b"",
+        b"{}",
+        br#"{"quarantined":true}"#,
+        br#"{"expect":null,"quarantined":true,"force":true}"#,
+    ];
+    for body in bodies {
+        let (status, text) = post(&served.socket, "/v1/slots/slot1/wipe", body).await;
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("\"field\":\"body\""), "{text}");
+    }
+    assert_eq!(
+        served.site.creates(),
+        creates,
+        "a malformed wipe never starts a container"
+    );
+    let (status, text) = post(
+        &served.socket,
+        "/v1/slots/slot9/wipe",
+        br#"{"expect":null,"quarantined":true}"#,
+    )
+    .await;
+    assert_eq!(status, 404, "a slot the runner does not have: {text}");
+}

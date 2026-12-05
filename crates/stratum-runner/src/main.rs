@@ -4,7 +4,9 @@
 //!
 //! - `stratum-runner serve`: checks the daemon (live-restore off, cgroup
 //!   v2 with the systemd driver, seccomp) and refuses to start otherwise,
-//!   then serves the runner socket until SIGTERM or SIGINT.
+//!   then serves the runner socket until SIGTERM or SIGINT. With
+//!   `--slots` it also checks the workspace root and the image of its
+//!   wipe and check containers, and serves the workspace slots.
 //! - `stratum-runner normalise-profile`: reads `docker inspect` JSON on
 //!   standard input and prints the normalised profile (`job/1`), which
 //!   never includes `Config.Env`. The host trial uses it so that no

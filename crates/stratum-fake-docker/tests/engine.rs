@@ -1024,3 +1024,246 @@ fn the_socket_refuses_a_path_that_is_not_a_socket() {
     );
     let _: &Path = root.path();
 }
+
+/// A create body for a container that mounts a slot directory at
+/// `/workspace` and a report file at `/run/stratum-wipe/report.json`, as
+/// the runner's one-off containers do, recording under `record`.
+fn slot_body(fake: &Fake, record: &str, cmd: &[&str], slot: &Path, report: &Path) -> Value {
+    json!({
+        "Image": REPORT,
+        "User": "65532:65532",
+        "Cmd": cmd,
+        "Env": [
+            format!("PATH={}", std::env::var("PATH").unwrap_or_default()),
+            format!("RECORD={}", fake.record(record).display()),
+            "MODE=exit",
+            "CODE=0",
+        ],
+        "Labels": { "org.stratum.node": NODE_A, "org.stratum.role": "wipe", "org.stratum.slot": "slot0" },
+        "HostConfig": {
+            "Mounts": [
+                { "Type": "bind", "Source": slot, "Target": "/workspace", "ReadOnly": false },
+                { "Type": "bind", "Source": report, "Target": "/run/stratum-wipe/report.json", "ReadOnly": false },
+            ],
+            "NetworkMode": "none",
+        },
+    })
+}
+
+/// The lines a started container's process recorded in `<record>.<what>`.
+fn recorded(fake: &Fake, record: &str, what: &str) -> Vec<String> {
+    let path = fake.record(record).with_extension(what);
+    eventually("the process's record", || {
+        std::fs::read_to_string(&path)
+            .ok()
+            .filter(|text| !text.is_empty())
+    })
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn start(fake: &Fake, name: &str) {
+    let started = fake.call("POST", &format!("/v1.47/containers/{name}/start"), None);
+    assert_eq!(started.status, 204, "{name} started: {:?}", started.body);
+}
+
+#[test]
+fn e3b_29_a_slot_and_a_report_bind_are_passed_to_the_process_after_the_lease_dir() {
+    let fake = Fake::start();
+    let slot = fake.root.path().join("slot0");
+    std::fs::create_dir(&slot).expect("slot directory");
+    let report = fake.root.path().join("slot0.json");
+    std::fs::write(&report, b"").expect("report file");
+    let slot_text = slot.to_str().expect("utf-8");
+    let report_text = report.to_str().expect("utf-8");
+
+    // A one-off container: the command, then the two sources.
+    let body = slot_body(&fake, "wipe", &["wipe-slot"], &slot, &report);
+    let created = fake.create("n-wipe-slot0", &body);
+    assert_eq!(created.status, 201, "created: {:?}", created.body);
+    start(&fake, "n-wipe-slot0");
+    assert_eq!(
+        recorded(&fake, "wipe", "args"),
+        [
+            "wipe-slot",
+            "--workspace-dir",
+            slot_text,
+            "--report",
+            report_text
+        ],
+        "the command, the slot and the report file"
+    );
+    let inspected = fake.inspect("n-wipe-slot0").body;
+    assert_eq!(
+        inspected["Mounts"],
+        json!([
+            { "Type": "bind", "Source": slot, "Destination": "/workspace", "Mode": "", "RW": true, "Propagation": "rprivate" },
+            { "Type": "bind", "Source": report, "Destination": "/run/stratum-wipe/report.json", "Mode": "", "RW": true, "Propagation": "rprivate" },
+        ]),
+        "both binds as inspect shows them"
+    );
+    // E3b.13: the create is recorded as sent, the slot bind included.
+    let recorded_create = fake
+        .requests()
+        .into_iter()
+        .find(|r| r["route"] == "/containers/create")
+        .expect("the create was recorded");
+    assert_eq!(
+        recorded_create["body"]["HostConfig"]["Mounts"], body["HostConfig"]["Mounts"],
+        "the recorded create holds the slot and report binds as sent"
+    );
+    let views = fake.call("GET", "/_fake/v1/containers", None).body;
+    let view = &views["containers"][0];
+    assert_eq!(view["workspace_dir"], json!(slot), "the slot in the view");
+    assert_eq!(view["report"], json!(report), "the report in the view");
+    assert_eq!(view["lease_dir"], Value::Null, "no lease directory");
+
+    // A job that mounts a slot read-only: the lease directory first, then
+    // the slot; no report.
+    let lease = fake.lease_dir("lease-slot");
+    let mut job = slot_body(&fake, "job", &[], &slot, &report);
+    job["Cmd"] = Value::Null;
+    job["HostConfig"]["Mounts"] = json!([
+        { "Type": "bind", "Source": slot, "Target": "/workspace", "ReadOnly": true },
+        { "Type": "bind", "Source": lease, "Target": "/run/stratum", "ReadOnly": true },
+    ]);
+    let created = fake.create("n-job", &job);
+    assert_eq!(created.status, 201, "created: {:?}", created.body);
+    start(&fake, "n-job");
+    assert_eq!(
+        recorded(&fake, "job", "args"),
+        [
+            "--lease-dir",
+            lease.to_str().expect("utf-8"),
+            "--workspace-dir",
+            slot_text
+        ],
+        "the lease directory stays first, whatever the order of the mounts"
+    );
+    assert_eq!(
+        fake.inspect("n-job").body["Mounts"][0]["RW"],
+        json!(false),
+        "a read-only slot is shown read-only"
+    );
+}
+
+#[test]
+fn e3b_29_a_bind_source_that_is_a_file_is_accepted_and_a_missing_one_refused() {
+    let fake = Fake::start();
+    let slot = fake.root.path().join("slot0");
+    std::fs::create_dir(&slot).expect("slot directory");
+    let report = fake.root.path().join("slot0.json");
+
+    // Missing: refused as a missing directory is, and not created.
+    let body = slot_body(&fake, "missing", &["check-slot"], &slot, &report);
+    let refused = fake.create("n-check-slot0", &body);
+    assert_eq!(refused.status, 400, "a missing file is refused");
+    assert!(
+        refused.body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("bind source path does not exist")),
+        "the daemon's message: {:?}",
+        refused.body
+    );
+    assert!(!report.exists(), "the file is not created");
+    assert_eq!(fake.inspect("n-check-slot0").status, 404, "no container");
+
+    // Present: accepted.
+    std::fs::write(&report, b"").expect("report file");
+    let created = fake.create("n-check-slot0", &body);
+    assert_eq!(
+        created.status, 201,
+        "a file is accepted: {:?}",
+        created.body
+    );
+
+    // Gone again before the start: the start is refused, as for a
+    // directory.
+    std::fs::remove_file(&report).expect("remove the report file");
+    let started = fake.call("POST", "/v1.47/containers/n-check-slot0/start", None);
+    assert_eq!(started.status, 400, "the start is refused");
+    assert!(!report.exists(), "still not created");
+}
+
+#[test]
+fn e3b_29_injected_environment_reaches_only_the_next_create_whose_name_contains_the_string() {
+    let fake = Fake::start();
+    let slot = fake.root.path().join("slot0");
+    std::fs::create_dir(&slot).expect("slot directory");
+    let report = fake.root.path().join("slot0.json");
+    std::fs::write(&report, b"").expect("report file");
+    let inject =
+        json!({ "name_contains": "-wipe-", "env": ["STRATUM_WIPE_STOP_AFTER=2", "CODE=0"] });
+    let queued = fake.call("POST", "/_fake/v1/inject-env", Some(&inject));
+    assert_eq!(queued.status, 200, "queued: {:?}", queued.body);
+    assert_eq!(queued.body["waiting"], json!(1), "one waiting");
+    let has_stop = |record: &str| {
+        recorded(&fake, record, "env")
+            .iter()
+            .any(|line| line == "STRATUM_WIPE_STOP_AFTER=2")
+    };
+
+    // A create whose name does not contain the string is left alone, and
+    // does not use the injection up.
+    let check = slot_body(&fake, "check", &["check-slot"], &slot, &report);
+    assert_eq!(fake.create("n-check-slot0", &check).status, 201, "created");
+    start(&fake, "n-check-slot0");
+    assert!(
+        !has_stop("check"),
+        "the check container's environment is its own"
+    );
+
+    // The next one that does gets the entries.
+    let wipe = slot_body(&fake, "wipe1", &["wipe-slot"], &slot, &report);
+    assert_eq!(fake.create("n-wipe-slot0", &wipe).status, 201, "created");
+    start(&fake, "n-wipe-slot0");
+    assert!(has_stop("wipe1"), "the wipe container got the entry");
+    let inspected = fake.inspect("n-wipe-slot0").body;
+    assert!(
+        !inspected["Config"]["Env"]
+            .to_string()
+            .contains("STRATUM_WIPE_STOP_AFTER"),
+        "inspect shows the create as the runner sent it: {}",
+        inspected["Config"]["Env"]
+    );
+    assert!(
+        !json!(fake.requests())
+            .to_string()
+            .contains("STRATUM_WIPE_STOP_AFTER"),
+        "the recorded create is as sent"
+    );
+    let views = fake.call("GET", "/_fake/v1/containers", None).body;
+    let injected: Vec<&Value> = views["containers"]
+        .as_array()
+        .expect("containers")
+        .iter()
+        .filter(|view| view["injected_env"] != json!([]))
+        .collect();
+    assert_eq!(injected.len(), 1, "one container was injected: {views}");
+    assert_eq!(injected[0]["name"], "n-wipe-slot0", "the wipe container");
+    assert_eq!(
+        injected[0]["injected_env"],
+        json!(["STRATUM_WIPE_STOP_AFTER=2", "CODE=0"]),
+        "the view says what was injected"
+    );
+
+    // Once: a second wipe container is not injected.
+    let again = slot_body(&fake, "wipe2", &["wipe-slot"], &slot, &report);
+    assert_eq!(fake.create("n-wipe-slot1", &again).status, 201, "created");
+    start(&fake, "n-wipe-slot1");
+    assert!(!has_stop("wipe2"), "the injection was used up");
+
+    // An injection that could never apply, or matches everything, is
+    // refused.
+    for bad in [
+        json!({ "name_contains": "", "env": ["A=1"] }),
+        json!({ "name_contains": "-wipe-", "env": [] }),
+        json!({ "name_contains": "-wipe-", "env": ["A"] }),
+        json!({ "name_contains": "-wipe-" }),
+        json!({ "name_contains": "-wipe-", "env": ["A=1"], "extra": true }),
+    ] {
+        let refused = fake.call("POST", "/_fake/v1/inject-env", Some(&bad));
+        assert_eq!(refused.status, 400, "{bad} is refused: {:?}", refused.body);
+    }
+}

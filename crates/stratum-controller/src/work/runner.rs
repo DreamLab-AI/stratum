@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use stratum_node_core::{DidNostr, UnixTime};
 use stratum_store::{ExpiryCause, Store};
 use stratum_work_wire::lease::LeaseId;
-use stratum_work_wire::runner::{codes, ClientError, RunnerClient, Stopped};
+use stratum_work_wire::runner::{codes, ClientError, Info, RunnerClient, Stopped};
 
 use super::parts::STOP_TIMEOUT;
 use super::wake::WakeCause;
@@ -93,9 +93,9 @@ pub(crate) fn state(app: &App) -> Arc<WorkState> {
 /// `internal`). Only a 4xx refusal is a known outcome.
 pub(crate) fn outcome_unknown(err: &RunnerError) -> bool {
     match err {
-        RunnerError::Client(ClientError::Refused { status, code, .. }) => {
-            *status >= 500 || code == codes::DAEMON_UNAVAILABLE || code == codes::DAEMON_ERROR
-        }
+        RunnerError::Client(
+            ClientError::Refused { status, code, .. } | ClientError::Blocked { status, code, .. },
+        ) => *status >= 500 || code == codes::DAEMON_UNAVAILABLE || code == codes::DAEMON_ERROR,
         _ => true,
     }
 }
@@ -111,13 +111,18 @@ pub(crate) enum NodeCheck {
 
 /// Checks that the runner answers for this node (plan §2.3). A runner for
 /// another node is refused and reported in the log (and by `/readyz`).
+/// Returns the answer, whose slots are recorded in `App::slots` (every
+/// `info` the controller reads for its own node updates that view).
 ///
 /// # Errors
 ///
 /// [`NodeCheck`] when the runner is unreachable or another node's.
-pub(crate) async fn check_node(app: &App, runner: &RunnerHandle) -> Result<(), NodeCheck> {
+pub(crate) async fn check_node(app: &App, runner: &RunnerHandle) -> Result<Info, NodeCheck> {
     match runner.info().await {
-        Ok(info) if info.node == app.node_did => Ok(()),
+        Ok(info) if info.node == app.node_did => {
+            app.slots().update(&info);
+            Ok(info)
+        }
         Ok(info) => {
             tracing::error!(
                 runner_node = %info.node,
@@ -247,5 +252,14 @@ mod tests {
         assert!(!outcome_unknown(&refused(409, "create_expired")));
         assert!(!outcome_unknown(&refused(409, "image_absent")));
         assert!(!outcome_unknown(&refused(400, "bad_request")));
+        assert!(
+            !outcome_unknown(&RunnerError::Client(ClientError::Blocked {
+                status: 409,
+                code: "workspace_wipe_incomplete".to_owned(),
+                message: String::new(),
+                blocked: Vec::new(),
+            })),
+            "a blocked wipe is a known refusal"
+        );
     }
 }

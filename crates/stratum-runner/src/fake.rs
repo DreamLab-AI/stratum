@@ -85,8 +85,13 @@ impl FakeContainer {
     }
 }
 
-#[derive(Debug)]
+/// What a started container does, given the spec it was created from:
+/// `Some(code)` to have run and exited with `code` by the time the start
+/// returns, `None` to keep running.
+type Program = Arc<dyn Fn(&ContainerSpec) -> Option<i64> + Send + Sync>;
+
 struct FakeState {
+    program: Option<Program>,
     info: Option<DaemonInfo>,
     images: BTreeMap<String, Vec<String>>,
     containers: Vec<FakeContainer>,
@@ -96,6 +101,16 @@ struct FakeState {
     create_delay: Duration,
     ignore_label_filter: bool,
     unreachable: bool,
+}
+
+impl std::fmt::Debug for FakeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeState")
+            .field("containers", &self.containers)
+            .field("limits", &self.limits)
+            .field("unreachable", &self.unreachable)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A container daemon in memory.
@@ -116,6 +131,7 @@ impl FakeBackend {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(FakeState {
+                program: None,
                 info: Some(Self::good_daemon()),
                 images: BTreeMap::new(),
                 containers: Vec::new(),
@@ -174,6 +190,19 @@ impl FakeBackend {
     /// Chooses what a start writes into the cgroup.
     pub fn set_limits(&self, mode: LimitsMode) {
         self.lock().limits = mode;
+    }
+
+    /// Gives started containers something to do. `program` is called at
+    /// every start with the spec the container was created from, outside
+    /// the fake's lock: it may write files (a wipe or check container's
+    /// report) and call this fake. `Some(code)` means the container ran
+    /// and exited with `code` before the start returned; `None` leaves it
+    /// running. Without a program every started container keeps running.
+    pub fn set_program(
+        &self,
+        program: impl Fn(&ContainerSpec) -> Option<i64> + Send + Sync + 'static,
+    ) {
+        self.lock().program = Some(Arc::new(program));
     }
 
     /// Delays every create by `delay` before it acts.
@@ -303,11 +332,23 @@ fn now() -> UnixTime {
     UnixTime::from_secs(secs)
 }
 
+/// The container with this name or full ID, or, as a daemon does, the
+/// only one whose ID starts with `key` (twelve digits or more).
 fn find<'a>(state: &'a mut FakeState, key: &str) -> Option<&'a mut FakeContainer> {
-    state
+    let exact = state
         .containers
-        .iter_mut()
-        .find(|c| c.name == key || c.id.as_str() == key)
+        .iter()
+        .position(|c| c.name == key || c.id.as_str() == key);
+    let at = exact.or_else(|| {
+        let mut prefixed = state
+            .containers
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| key.len() >= 12 && c.id.as_str().starts_with(key));
+        let first = prefixed.next()?;
+        prefixed.next().is_none().then_some(first.0)
+    })?;
+    state.containers.get_mut(at)
 }
 
 impl RuntimeBackend for FakeBackend {
@@ -364,14 +405,34 @@ impl RuntimeBackend for FakeBackend {
     }
 
     async fn start(&self, id: &ContainerId) -> Result<(), BackendError> {
-        let mut guard = self.enter(FakeCall::Start(id.clone())).await?;
-        let mode = guard.limits;
-        let container =
-            find(&mut guard, id.as_str()).ok_or(BackendError::Refused { status: 404 })?;
-        if container.state == ContainerState::Created {
-            container.state = ContainerState::Running;
-            container.started_at = Some(now());
-            container.cgroup = FakeBackend::cgroup_for(&container.spec, mode);
+        let run = {
+            let mut guard = self.enter(FakeCall::Start(id.clone())).await?;
+            let mode = guard.limits;
+            let program = guard.program.clone();
+            let container =
+                find(&mut guard, id.as_str()).ok_or(BackendError::Refused { status: 404 })?;
+            if container.state == ContainerState::Created {
+                container.state = ContainerState::Running;
+                container.started_at = Some(now());
+                container.cgroup = FakeBackend::cgroup_for(&container.spec, mode);
+                program.map(|program| (program, container.spec.clone()))
+            } else {
+                None
+            }
+        };
+        // The program runs outside the lock, as a container's process runs
+        // outside the daemon.
+        if let Some((program, spec)) = run {
+            if let Some(code) = program(&spec) {
+                let mut guard = self.lock();
+                if let Some(container) = find(&mut guard, id.as_str()) {
+                    if container.state == ContainerState::Running {
+                        container.state = ContainerState::Exited;
+                        container.exit_code = Some(code);
+                        container.cgroup = None;
+                    }
+                }
+            }
         }
         Ok(())
     }

@@ -1,10 +1,12 @@
 //! `stratum-probe`: the test probe. One probe per subcommand, each printing
 //! one JSON outcome line; with no subcommand, the plan in
 //! `reports-input/probe-plan.json`, each outcome also written into `probe/`.
+//! The fake container engine appends `--lease-dir <dir>` and, for a job
+//! with a workspace slot, `--workspace-dir <dir>`.
 
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -13,7 +15,9 @@ use serde_json::{json, Value};
 use stratum_node_sdk::client::{socket_in, LeaseClient, DEFAULT_LEASE_DIR};
 use stratum_node_sdk::env::JobEnvironment;
 use stratum_node_sdk::http::{Method, Request};
-use stratum_report::probe::{self, FloodMode, Refusal, PLAN_FILE, READ_CONTAINER};
+use stratum_report::probe::{
+    self, FillFile, FloodMode, Refusal, DEFAULT_WORKSPACE_DIR, PLAN_FILE, READ_CONTAINER,
+};
 
 /// The test probe of a Stratum node.
 #[derive(Debug, Parser)]
@@ -22,6 +26,10 @@ struct Cli {
     /// The directory holding the lease socket `pod.sock`.
     #[arg(long, global = true, default_value = DEFAULT_LEASE_DIR)]
     lease_dir: PathBuf,
+    /// The directory the `workspace-*` probes act on [default: /workspace].
+    /// In a plan, a step that names one uses its own.
+    #[arg(long, global = true, value_name = "DIR")]
+    workspace_dir: Option<PathBuf>,
     #[command(subcommand)]
     probe: Option<Probe>,
 }
@@ -114,6 +122,38 @@ enum Probe {
         #[arg(long, default_value = "write.json")]
         name: String,
     },
+    /// The workspace: its root, entry count, filesystem totals and mount.
+    WorkspaceStat,
+    /// Write a file in the workspace.
+    WorkspaceWrite {
+        /// The file's name: relative, with no `..`.
+        #[arg(long, default_value = "stratum-probe.txt")]
+        name: String,
+        /// The file's content.
+        #[arg(long, default_value = "stratum-probe")]
+        body: String,
+    },
+    /// Read a file in the workspace.
+    WorkspaceRead {
+        /// The file's name: relative, with no `..`.
+        #[arg(long, default_value = "stratum-probe.txt")]
+        name: String,
+    },
+    /// The names at the workspace's root, sorted, at most 1000.
+    WorkspaceList,
+    /// Write 1 MiB blocks into one file until refused or `--limit`.
+    WorkspaceFill {
+        /// Stop after this many bytes; without it, only when refused.
+        #[arg(long)]
+        limit: Option<u64>,
+        /// Leave the file in place.
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Plant a link, unreadable entries and a deep chain under `planted/`.
+    WorkspacePlant,
+    /// Copy this executable into the workspace and try to run it.
+    WorkspaceExec,
     /// Exit with this code.
     ExitWith {
         /// The exit code.
@@ -128,14 +168,18 @@ fn out(line: &Value) {
 }
 
 /// The client, built only for the probes that speak to the lease socket.
-fn client(lease_dir: &std::path::Path) -> Result<LeaseClient, Value> {
+fn client(lease_dir: &Path) -> Result<LeaseClient, Value> {
     JobEnvironment::from_process()
         .map(|env| LeaseClient::new(socket_in(lease_dir), env))
         .map_err(|err| json!({ "error": err.to_string() }))
 }
 
 /// Runs one probe. `Ok(Some(code))` asks the process to exit with `code`.
-fn run(probe: &Probe, lease_dir: &std::path::Path) -> Result<(Value, Option<u8>), Value> {
+fn run(
+    probe: &Probe,
+    lease_dir: &Path,
+    workspace_dir: &Path,
+) -> Result<(Value, Option<u8>), Value> {
     let mut stdout = std::io::stdout();
     let outcome = match probe {
         Probe::Mountinfo => probe::mountinfo(),
@@ -175,6 +219,32 @@ fn run(probe: &Probe, lease_dir: &std::path::Path) -> Result<(Value, Option<u8>)
             json!({ "probe": "refusals", "cases": cases })
         }
         Probe::Write { name } => probe::write(&client(lease_dir)?, name, b"{\"probe\":\"write\"}"),
+        Probe::WorkspaceStat => probe::workspace_stat(workspace_dir),
+        Probe::WorkspaceWrite { name, body } => {
+            probe::workspace_write(workspace_dir, name, body.as_bytes())
+        }
+        Probe::WorkspaceRead { name } => probe::workspace_read(workspace_dir, name),
+        Probe::WorkspaceList => probe::workspace_list(workspace_dir),
+        Probe::WorkspaceFill { limit, keep } => probe::workspace_fill(
+            workspace_dir,
+            *limit,
+            if *keep {
+                FillFile::Keep
+            } else {
+                FillFile::Remove
+            },
+            &mut stdout,
+        ),
+        Probe::WorkspacePlant => probe::workspace_plant(workspace_dir),
+        Probe::WorkspaceExec => match std::env::current_exe() {
+            Ok(exe) => probe::workspace_exec(workspace_dir, &exe),
+            Err(err) => json!({
+                "probe": "workspace-exec",
+                "ran": false,
+                "stage": "current_exe",
+                "error": probe::io_error(&err),
+            }),
+        },
         Probe::ExitWith { code } => {
             return Ok((json!({ "probe": "exit-with", "code": code }), Some(*code)))
         }
@@ -185,7 +255,8 @@ fn run(probe: &Probe, lease_dir: &std::path::Path) -> Result<(Value, Option<u8>)
 /// Plan mode: read `reports-input/probe-plan.json`, a JSON array of
 /// argument lists (`[["net"], ["refusal", "acl"]]`), run each in turn,
 /// print its outcome and write it to `probe/<installation>-<period>-<n>.json`.
-fn plan(lease_dir: &std::path::Path) -> ExitCode {
+/// A `workspace-*` step acts on `workspace_dir` unless it names its own.
+fn plan(lease_dir: &Path, workspace_dir: &Path) -> ExitCode {
     let client = match client(lease_dir) {
         Ok(client) => client,
         Err(line) => {
@@ -220,10 +291,12 @@ fn plan(lease_dir: &std::path::Path) -> ExitCode {
     };
     for (index, args) in steps.iter().enumerate() {
         let argv = std::iter::once("stratum-probe".to_owned()).chain(args.iter().cloned());
-        let parsed = match Cli::try_parse_from(argv) {
+        let (parsed, step_dir) = match Cli::try_parse_from(argv) {
             Ok(Cli {
-                probe: Some(probe), ..
-            }) => probe,
+                probe: Some(probe),
+                workspace_dir,
+                ..
+            }) => (probe, workspace_dir),
             Ok(Cli { probe: None, .. }) => {
                 out(
                     &json!({ "probe": "plan", "step": index, "error": "a plan cannot run a plan" }),
@@ -235,7 +308,8 @@ fn plan(lease_dir: &std::path::Path) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let (outcome, exit) = match run(&parsed, lease_dir) {
+        let step_dir = step_dir.as_deref().unwrap_or(workspace_dir);
+        let (outcome, exit) = match run(&parsed, lease_dir, step_dir) {
             Ok(done) => done,
             Err(line) => (line, None),
         };
@@ -257,14 +331,18 @@ fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
+            // `--help` and `--version` are answers, not usage errors.
             let _ = err.print();
-            return ExitCode::from(64);
+            return ExitCode::from(if err.use_stderr() { 64 } else { 0 });
         }
     };
+    let workspace_dir = cli
+        .workspace_dir
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_WORKSPACE_DIR));
     let Some(probe) = cli.probe else {
-        return plan(&cli.lease_dir);
+        return plan(&cli.lease_dir, &workspace_dir);
     };
-    match run(&probe, &cli.lease_dir) {
+    match run(&probe, &cli.lease_dir, &workspace_dir) {
         Ok((outcome, exit)) => {
             out(&outcome);
             exit.map_or(ExitCode::SUCCESS, ExitCode::from)

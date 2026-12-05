@@ -813,7 +813,7 @@ fn no_step_3a_error_code_is_unknown_to_the_client() {
         ErrorCode::ALL.len(),
         "the two lists together cover every code"
     );
-    assert_eq!(person_facing, 11, "suspended, archive_required, pod_data_present, app_forbidden, rate_limited, application_unavailable, image_has_volumes, image_absent, workspace_unavailable, runner_unavailable, signer_unavailable");
+    assert_eq!(person_facing, 15, "suspended, archive_required, pod_data_present, app_forbidden, rate_limited, application_unavailable, image_has_volumes, image_absent, workspace_unavailable, runner_unavailable, signer_unavailable, workspace_present, workspace_in_use, workspace_mismatch, workspace_wipe_incomplete");
 }
 
 /// Runs with `--json`.

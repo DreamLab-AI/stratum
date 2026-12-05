@@ -3,15 +3,29 @@
 //! also writes into the owner's pod (a job container's standard output is
 //! not kept on the real tenant daemon: logging is off).
 
-use std::collections::BTreeMap;
+//!
+//! The `workspace-*` probes act on a directory given as a parameter (a
+//! job's workspace slot is mounted at [`DEFAULT_WORKSPACE_DIR`]). Each
+//! reports a failed call as an object naming the error kind, the OS error
+//! number and its `errno` name, so a read-only slot shows `EROFS`, a full
+//! one `ENOSPC` and a `noexec` one `EACCES`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use rustix::fs::StatVfsMountFlags;
+use rustix::io::Errno;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use stratum_node_sdk::client::{JobError, LeaseClient};
 use stratum_node_sdk::env::JobEnvironment;
 use stratum_node_sdk::http::{Method, Request};
@@ -558,4 +572,543 @@ pub fn flood(client: &LeaseClient, duration: Duration, mode: FloodMode) -> Value
         "requests": counts.values().sum::<u64>(),
         "counts": counts,
     })
+}
+
+/// Where a job container finds its workspace slot: the wire crate's
+/// `WORKSPACE_TARGET`, and the default of both binaries' `--workspace-dir`.
+pub const DEFAULT_WORKSPACE_DIR: &str =
+    stratum_node_sdk::stratum_work_wire::runner::WORKSPACE_TARGET;
+/// The most names [`workspace_list`] returns.
+pub const WORKSPACE_LIST_MAX: usize = 1000;
+/// The most bytes of a file's content [`workspace_read`] returns; the
+/// length and the SHA-256 it reports cover the whole file.
+pub const WORKSPACE_READ_MAX: usize = 4096;
+/// The file [`workspace_fill`] writes at the workspace's root.
+pub const WORKSPACE_FILL_FILE: &str = "stratum-probe-fill";
+/// The directory [`workspace_plant`] makes at the workspace's root.
+pub const WORKSPACE_PLANT_DIR: &str = "planted";
+/// What the link planted by [`workspace_plant`] points at: a file outside
+/// any workspace, which a wipe must leave alone.
+pub const WORKSPACE_PLANT_LINK_TARGET: &str = "/etc/hostname";
+/// How many directories deep the chain planted by [`workspace_plant`] is.
+pub const WORKSPACE_PLANT_DEPTH: usize = 50;
+/// The name [`workspace_exec`] copies the executable to.
+pub const WORKSPACE_EXEC_FILE: &str = "stratum-probe-exec";
+
+/// [`workspace_fill`] reports its progress each time this many more bytes
+/// are written.
+const FILL_PROGRESS_STEP: u64 = 64 * 1024 * 1024;
+
+/// The `errno` names an outcome spells out; any other error is reported by
+/// its number and kind alone.
+const ERRNO_NAMES: [(Errno, &str); 20] = [
+    (Errno::ACCESS, "EACCES"),
+    (Errno::BUSY, "EBUSY"),
+    (Errno::DQUOT, "EDQUOT"),
+    (Errno::EXIST, "EEXIST"),
+    (Errno::FBIG, "EFBIG"),
+    (Errno::INVAL, "EINVAL"),
+    (Errno::IO, "EIO"),
+    (Errno::ISDIR, "EISDIR"),
+    (Errno::LOOP, "ELOOP"),
+    (Errno::NAMETOOLONG, "ENAMETOOLONG"),
+    (Errno::NOENT, "ENOENT"),
+    (Errno::NOEXEC, "ENOEXEC"),
+    (Errno::NOSPC, "ENOSPC"),
+    (Errno::NOTDIR, "ENOTDIR"),
+    (Errno::NOTEMPTY, "ENOTEMPTY"),
+    (Errno::PERM, "EPERM"),
+    (Errno::ROFS, "EROFS"),
+    (Errno::TXTBSY, "ETXTBSY"),
+    (Errno::XDEV, "EXDEV"),
+    (Errno::NOMEM, "ENOMEM"),
+];
+
+/// An I/O error as JSON: `{"message", "kind", "os_error", "errno"}`. `kind`
+/// is the [`io::ErrorKind`]; `os_error` and `errno` are `null` for an error
+/// the kernel did not make, and `errno` also for a number this probe has
+/// no name for.
+pub fn io_error(err: &io::Error) -> Value {
+    let errno = Errno::from_io_error(err).and_then(|errno| {
+        ERRNO_NAMES
+            .iter()
+            .find(|(known, _)| *known == errno)
+            .map(|(_, name)| *name)
+    });
+    json!({
+        "message": err.to_string(),
+        "kind": format!("{:?}", err.kind()),
+        "os_error": err.raw_os_error(),
+        "errno": errno,
+    })
+}
+
+/// `result`'s error as JSON, or `null`.
+fn error_of<T>(result: &io::Result<T>) -> Value {
+    result.as_ref().err().map_or(Value::Null, io_error)
+}
+
+/// A name inside the workspace: relative, not empty, and with no `..`,
+/// `.` prefix or root.
+fn workspace_name(name: &str) -> io::Result<&Path> {
+    let path = Path::new(name);
+    let plain = path
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    if name.is_empty() || !plain {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the name must be relative, with no `..`",
+        ));
+    }
+    Ok(path)
+}
+
+/// A mount table field with its `\NNN` octal escapes (space, tab, newline,
+/// backslash) undone.
+fn unescape_mount_field(field: &str) -> PathBuf {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = bytes
+            .get(at + 1..at + 4)
+            .filter(|_| bytes[at] == b'\\')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        if let Some(byte) = escaped {
+            out.push(byte);
+            at += 4;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+/// The line of a mount table (the text of `/proc/self/mountinfo`) for the
+/// mount that holds `path`: the longest mount point that is `path` or an
+/// ancestor of it, the later line where two are equal (a later mount
+/// covers an earlier one). `path` must be absolute with links resolved.
+///
+/// The answer names the mount point, the filesystem type, the source, the
+/// mount's own options and the filesystem's as lists, and `read_only`,
+/// `noexec`, `nosuid` and `nodev` as the mount's options say; `None` when
+/// no line holds the path.
+pub fn mount_entry(mountinfo: &str, path: &Path) -> Option<Value> {
+    let mut best: Option<(usize, Value)> = None;
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let (Some(mount_point), Some(options)) = (fields.get(4), fields.get(5)) else {
+            continue;
+        };
+        let mount_point = unescape_mount_field(mount_point);
+        if !path.starts_with(&mount_point) {
+            continue;
+        }
+        let depth = mount_point.components().count();
+        if best.as_ref().is_some_and(|(deepest, _)| *deepest > depth) {
+            continue;
+        }
+        let after = fields.iter().position(|field| *field == "-");
+        let options: Vec<&str> = options.split(',').collect();
+        let super_options: Vec<&str> = after
+            .and_then(|i| fields.get(i + 3))
+            .map(|text| text.split(',').collect())
+            .unwrap_or_default();
+        let entry = json!({
+            "mount_point": mount_point.display().to_string(),
+            "fstype": after.and_then(|i| fields.get(i + 1)),
+            "source": after.and_then(|i| fields.get(i + 2)),
+            "read_only": options.contains(&"ro"),
+            "noexec": options.contains(&"noexec"),
+            "nosuid": options.contains(&"nosuid"),
+            "nodev": options.contains(&"nodev"),
+            "options": options,
+            "super_options": super_options,
+            "line": line,
+        });
+        best = Some((depth, entry));
+    }
+    best.map(|(_, entry)| entry)
+}
+
+/// What `statvfs` says of the filesystem at `dir`.
+fn filesystem_of(dir: &Path) -> Value {
+    match rustix::fs::statvfs(dir) {
+        Ok(fs) => {
+            // `f_frsize` is the unit of the block counts; some filesystems
+            // leave it zero and mean `f_bsize`.
+            let unit = if fs.f_frsize == 0 {
+                fs.f_bsize
+            } else {
+                fs.f_frsize
+            };
+            json!({
+                "total_bytes": fs.f_blocks.saturating_mul(unit),
+                "free_bytes": fs.f_bfree.saturating_mul(unit),
+                "available_bytes": fs.f_bavail.saturating_mul(unit),
+                "block_size": fs.f_bsize,
+                "fragment_size": fs.f_frsize,
+                "files": fs.f_files,
+                "files_free": fs.f_ffree,
+                "name_max": fs.f_namemax,
+                // The runner's form of a filesystem identity: the first
+                // word of `f_fsid`, then the second, eight digits each.
+                "fsid": format!("{:08x}{:08x}", fs.f_fsid & 0xffff_ffff, fs.f_fsid >> 32),
+                "read_only": fs.f_flag.contains(StatVfsMountFlags::RDONLY),
+                "noexec": fs.f_flag.contains(StatVfsMountFlags::NOEXEC),
+                "nosuid": fs.f_flag.contains(StatVfsMountFlags::NOSUID),
+                "nodev": fs.f_flag.contains(StatVfsMountFlags::NODEV),
+                "error": null,
+            })
+        }
+        Err(errno) => json!({ "error": io_error(&io::Error::from(errno)) }),
+    }
+}
+
+/// The workspace as the job sees it: whether `dir` exists; its root's
+/// owner, group and mode; the number of entries at the root; the
+/// filesystem's totals and flags from `statvfs` (total, free and available
+/// bytes, the identity as the runner writes it, read-only, `noexec`,
+/// `nosuid`, `nodev`); the line of `/proc/self/mountinfo` that holds it
+/// ([`mount_entry`]); and the user and group the probe runs as. Changes
+/// nothing.
+pub fn workspace_stat(dir: &Path) -> Value {
+    let mut out = json!({
+        "probe": "workspace-stat",
+        "dir": dir.display().to_string(),
+        "uid": rustix::process::getuid().as_raw(),
+        "gid": rustix::process::getgid().as_raw(),
+    });
+    let meta = fs::metadata(dir);
+    out["exists"] = json!(meta.is_ok());
+    out["error"] = error_of(&meta);
+    let Ok(meta) = meta else {
+        return out;
+    };
+    let mode = meta.mode() & 0o7777;
+    out["root"] = json!({
+        "is_dir": meta.is_dir(),
+        "uid": meta.uid(),
+        "gid": meta.gid(),
+        "mode": mode,
+        "mode_octal": format!("{mode:04o}"),
+    });
+    let entries = fs::read_dir(dir).map(|entries| entries.flatten().count());
+    out["entries"] = json!(entries.as_ref().ok());
+    out["entries_error"] = error_of(&entries);
+    out["filesystem"] = filesystem_of(dir);
+    out["mount"] = match fs::canonicalize(dir)
+        .and_then(|real| Ok((real, fs::read_to_string("/proc/self/mountinfo")?)))
+    {
+        Ok((real, table)) => mount_entry(&table, &real).unwrap_or(Value::Null),
+        Err(err) => json!({ "error": io_error(&err) }),
+    };
+    out
+}
+
+/// Writes `body` to the file `name` in `dir`, making the directories above
+/// it, replacing any content, and syncing it. `name` must be relative with
+/// no `..`. The outcome names the bytes written, or the error: on a slot
+/// mounted read-only that is `EROFS`.
+pub fn workspace_write(dir: &Path, name: &str, body: &[u8]) -> Value {
+    let done = workspace_name(name).and_then(|relative| {
+        let path = dir.join(relative);
+        if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(dir.join(parent))?;
+        }
+        let mut file = fs::File::create(path)?;
+        file.write_all(body)?;
+        file.sync_all()
+    });
+    json!({
+        "probe": "workspace-write",
+        "dir": dir.display().to_string(),
+        "name": name,
+        "written": done.is_ok(),
+        "bytes": done.as_ref().ok().map(|()| body.len()),
+        "error": error_of(&done),
+    })
+}
+
+/// Reads the file `name` in `dir`: its length, the SHA-256 of all of it,
+/// and its first [`WORKSPACE_READ_MAX`] bytes as text (`truncated` says
+/// whether there was more). `name` must be relative with no `..`.
+pub fn workspace_read(dir: &Path, name: &str) -> Value {
+    let read = workspace_name(name).and_then(|relative| {
+        let mut file = fs::File::open(dir.join(relative))?;
+        let mut hash = Sha256::new();
+        let mut head: Vec<u8> = Vec::new();
+        let mut total: u64 = 0;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let got = match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(got) => got,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            let chunk = &buffer[..got];
+            hash.update(chunk);
+            let room = WORKSPACE_READ_MAX.saturating_sub(head.len()).min(got);
+            head.extend_from_slice(&chunk[..room]);
+            total = total.saturating_add(u64::try_from(got).unwrap_or(u64::MAX));
+        }
+        Ok((total, hex::encode(hash.finalize()), head))
+    });
+    let mut out = json!({
+        "probe": "workspace-read",
+        "dir": dir.display().to_string(),
+        "name": name,
+        "read": read.is_ok(),
+        "error": error_of(&read),
+    });
+    if let Ok((total, sha256, head)) = read {
+        out["bytes"] = json!(total);
+        out["sha256"] = json!(sha256);
+        out["truncated"] = json!(u64::try_from(head.len()).is_ok_and(|kept| kept < total));
+        out["body"] = json!(String::from_utf8_lossy(&head));
+    }
+    out
+}
+
+/// The names at the root of `dir`, sorted, the first
+/// [`WORKSPACE_LIST_MAX`] of them in that order; `entries` counts them all
+/// and `truncated` says whether some were left out. A name that is not
+/// UTF-8 is shown with replacement characters.
+pub fn workspace_list(dir: &Path) -> Value {
+    let listed = fs::read_dir(dir).map(|entries| {
+        // Only the first names in order are kept, so a directory of any
+        // size costs the memory of a thousand names.
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        let mut count: u64 = 0;
+        for entry in entries.filter_map(Result::ok) {
+            count += 1;
+            names.insert(entry.file_name().to_string_lossy().into_owned());
+            if names.len() > WORKSPACE_LIST_MAX {
+                names.pop_last();
+            }
+        }
+        (count, names)
+    });
+    let mut out = json!({
+        "probe": "workspace-list",
+        "dir": dir.display().to_string(),
+        "error": error_of(&listed),
+    });
+    if let Ok((count, names)) = listed {
+        out["entries"] = json!(count);
+        out["truncated"] = json!(u64::try_from(names.len()).is_ok_and(|kept| kept < count));
+        out["names"] = json!(names);
+    }
+    out
+}
+
+/// What [`workspace_fill`] does with its file once it has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FillFile {
+    /// Remove it, so the workspace is left as it was.
+    Remove,
+    /// Leave it, so the workspace stays full for a later step.
+    Keep,
+}
+
+/// Writes [`WORKSPACE_FILL_FILE`] at the root of `dir`, 1 MiB at a time,
+/// until a write is refused or `limit` bytes are written (`None`: until
+/// refused), then syncs it. `written` is the exact number of bytes the
+/// kernel accepted, `stopped` is `"refused"` or `"limit"`, and `error` is
+/// the refusal: `ENOSPC` on a full slot. A line of progress goes to
+/// `progress` every 64 MiB. A file left by an earlier run is replaced.
+pub fn workspace_fill(
+    dir: &Path,
+    limit: Option<u64>,
+    after: FillFile,
+    progress: &mut dyn Write,
+) -> Value {
+    let path = dir.join(WORKSPACE_FILL_FILE);
+    let chunk = vec![0xa5u8; MIB];
+    let mut written: u64 = 0;
+    let mut next_progress = FILL_PROGRESS_STEP;
+    let mut sync: io::Result<()> = Ok(());
+    let filled = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&path)?;
+        loop {
+            let want = limit.map_or(MIB, |limit| {
+                usize::try_from(limit.saturating_sub(written)).map_or(MIB, |left| left.min(MIB))
+            });
+            if want == 0 {
+                break;
+            }
+            match file.write(&chunk[..want]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(wrote) => {
+                    written = written.saturating_add(u64::try_from(wrote).unwrap_or(u64::MAX));
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+            if written >= next_progress {
+                next_progress = next_progress.saturating_add(FILL_PROGRESS_STEP);
+                let _ = writeln!(
+                    progress,
+                    "{}",
+                    json!({ "probe": "workspace-fill", "written": written })
+                );
+                let _ = progress.flush();
+            }
+        }
+        sync = file.sync_all();
+        Ok(())
+    })();
+    let removed = match after {
+        FillFile::Remove => Some(fs::remove_file(&path)),
+        FillFile::Keep => None,
+    };
+    json!({
+        "probe": "workspace-fill",
+        "dir": dir.display().to_string(),
+        "file": WORKSPACE_FILL_FILE,
+        "limit": limit,
+        "written": written,
+        "stopped": if filled.is_ok() { "limit" } else { "refused" },
+        "error": error_of(&filled),
+        "sync_error": error_of(&sync),
+        "kept": removed.is_none(),
+        "remove_error": removed.as_ref().map_or(Value::Null, error_of),
+    })
+}
+
+/// Plants, under [`WORKSPACE_PLANT_DIR`] at the root of `dir`, the entries
+/// a wipe has to cope with:
+///
+/// - `link`, a symbolic link to [`WORKSPACE_PLANT_LINK_TARGET`];
+/// - `locked-dir`, a directory holding `a` and `b`, then made mode `000`;
+/// - `locked-file`, a file made mode `000`;
+/// - `deep`, with a chain of [`WORKSPACE_PLANT_DEPTH`] directories named
+///   `d` beneath it and the file `bottom` in the last.
+///
+/// The outcome lists each with its error, and `entries` counts every
+/// entry made, `planted` itself included: 58 when all succeed, which is
+/// what a wipe of an otherwise empty workspace then reports removed. If
+/// `planted` already exists nothing is made.
+pub fn workspace_plant(dir: &Path) -> Value {
+    let root = dir.join(WORKSPACE_PLANT_DIR);
+    let mut entries: u64 = 0;
+    let mut made: Vec<Value> = Vec::new();
+    let top = fs::create_dir(&root);
+    if top.is_ok() {
+        entries += 1;
+        let mut count = |result: io::Result<()>| {
+            if result.is_ok() {
+                entries += 1;
+            }
+            result
+        };
+        let no_access = || fs::Permissions::from_mode(0o000);
+
+        let link = count(symlink(WORKSPACE_PLANT_LINK_TARGET, root.join("link")));
+        made.push(json!({
+            "path": format!("{WORKSPACE_PLANT_DIR}/link"),
+            "kind": "symlink",
+            "target": WORKSPACE_PLANT_LINK_TARGET,
+            "error": error_of(&link),
+        }));
+
+        let locked_dir = root.join("locked-dir");
+        let locked = count(fs::create_dir(&locked_dir))
+            .and_then(|()| count(fs::write(locked_dir.join("a"), b"a")))
+            .and_then(|()| count(fs::write(locked_dir.join("b"), b"b")))
+            .and_then(|()| fs::set_permissions(&locked_dir, no_access()));
+        made.push(json!({
+            "path": format!("{WORKSPACE_PLANT_DIR}/locked-dir"),
+            "kind": "directory",
+            "files": ["a", "b"],
+            "mode_octal": "0000",
+            "error": error_of(&locked),
+        }));
+
+        let locked_file = root.join("locked-file");
+        let file = count(fs::write(&locked_file, b"locked"))
+            .and_then(|()| fs::set_permissions(&locked_file, no_access()));
+        made.push(json!({
+            "path": format!("{WORKSPACE_PLANT_DIR}/locked-file"),
+            "kind": "file",
+            "mode_octal": "0000",
+            "error": error_of(&file),
+        }));
+
+        let mut level = root.join("deep");
+        let mut depth: usize = 0;
+        let mut chain = count(fs::create_dir(&level));
+        while chain.is_ok() && depth < WORKSPACE_PLANT_DEPTH {
+            level.push("d");
+            chain = count(fs::create_dir(&level));
+            if chain.is_ok() {
+                depth += 1;
+            }
+        }
+        let chain = chain.and_then(|()| count(fs::write(level.join("bottom"), b"bottom")));
+        made.push(json!({
+            "path": format!("{WORKSPACE_PLANT_DIR}/deep"),
+            "kind": "chain",
+            "depth": depth,
+            "file": "bottom",
+            "error": error_of(&chain),
+        }));
+    }
+    json!({
+        "probe": "workspace-plant",
+        "dir": dir.display().to_string(),
+        "root": WORKSPACE_PLANT_DIR,
+        "entries": entries,
+        "made": made,
+        "error": error_of(&top),
+    })
+}
+
+/// Copies the executable `exe` to [`WORKSPACE_EXEC_FILE`] at the root of
+/// `dir`, makes it mode `755` and runs it with `--version` and an empty
+/// environment, then removes the copy. `ran` says whether the kernel
+/// started it; otherwise `stage` names the step that failed (`copy`,
+/// `chmod` or `run`) and `error` why: on a slot mounted `noexec` the run
+/// is refused with `EACCES`.
+pub fn workspace_exec(dir: &Path, exe: &Path) -> Value {
+    let copy = dir.join(WORKSPACE_EXEC_FILE);
+    let run = (|| -> Result<std::process::Output, (&'static str, io::Error)> {
+        fs::copy(exe, &copy).map_err(|err| ("copy", err))?;
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755))
+            .map_err(|err| ("chmod", err))?;
+        Command::new(&copy)
+            .arg("--version")
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| ("run", err))
+    })();
+    let removed = fs::remove_file(&copy);
+    let mut out = json!({
+        "probe": "workspace-exec",
+        "dir": dir.display().to_string(),
+        "file": WORKSPACE_EXEC_FILE,
+        "ran": run.is_ok(),
+        "removed": removed.is_ok(),
+        "remove_error": error_of(&removed),
+    });
+    match run {
+        Ok(output) => {
+            out["stage"] = Value::Null;
+            out["error"] = Value::Null;
+            out["exit_code"] = json!(output.status.code());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            out["stdout"] = json!(stdout.trim_end().chars().take(256).collect::<String>());
+        }
+        Err((stage, err)) => {
+            out["stage"] = json!(stage);
+            out["error"] = io_error(&err);
+        }
+    }
+    out
 }

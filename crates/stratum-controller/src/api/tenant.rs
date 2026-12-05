@@ -140,6 +140,7 @@ fn redeem_refusal(err: RedeemError) -> ApiError {
         RedeemError::CapacityExhausted { .. } => ApiError::capacity_exhausted(),
         RedeemError::Suspended => ApiError::suspended(),
         RedeemError::PodDataPresent => ApiError::pod_data_present(),
+        RedeemError::WorkspacePresent => super::members::workspace_present(),
         RedeemError::WrongGeneration { .. } => {
             ApiError::invitation_refused("invitation was issued for an earlier membership")
         }
@@ -184,6 +185,7 @@ fn redeem(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
             &admission_notice_v1_sha256(),
         )
         .map_err(claim_refusal)?;
+    let workspace = super::members::workspace_evidence(app, &core.store, verified.signer())?;
     let config = core.runtime.running.config();
     let admission = Admission {
         invitation: claim.invitation(),
@@ -200,7 +202,7 @@ fn redeem(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
         pod_data: app.pods.as_ref().map_or(PodData::Absent, |pods| {
             crate::poddata::presence(&pods.pod_data_dir, &verified.signer())
         }),
-        workspace: stratum_store::WorkspaceEvidence::Absent,
+        workspace,
     };
     let mutation = Mutation::from_verified(&verified, now);
     let outcome = core

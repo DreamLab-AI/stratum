@@ -518,8 +518,10 @@ impl Session {
     /// never stored, so its enforcement is current. Prints the state,
     /// generation, suspension number, the times of each step, enforcement,
     /// whether the pod is over quota, the last measurement (size, when, how
-    /// long it took), `purge_not_before` and the archive reference. Under
-    /// `--json`, prints the node's answer.
+    /// long it took), `purge_not_before`, the archive reference and the
+    /// workspace slot (its name, state and usable size; for a member who has
+    /// left, the slot still waiting for a wipe). Under `--json`, prints the
+    /// node's answer.
     ///
     /// # Errors
     ///
@@ -762,6 +764,21 @@ fn describe_view(view: &MemberView) -> Vec<String> {
             "archive: {}",
             view.archive
                 .map_or_else(|| "-".to_owned(), |id| id.to_hex())
+        ),
+        format!(
+            "workspace: {}",
+            view.workspace.as_ref().map_or_else(
+                || "-".to_owned(),
+                |workspace| format!(
+                    "{}, {}, {}",
+                    sanitize(&workspace.slot),
+                    workspace.state,
+                    workspace.usable_bytes.map_or_else(
+                        || "usable size not measured".to_owned(),
+                        |bytes| format!("{bytes} bytes usable")
+                    )
+                )
+            )
         ),
     ]
 }

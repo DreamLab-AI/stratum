@@ -1,2 +1,692 @@
-//! Step 3b-3: the administrator's workspace slot routes, and invitations
-//! and redemption while a slot names a key (E3b.29, controller half).
+//! Step 3b-3 tests of the administrator's slot routes
+//! (`api/workspace.rs`) and of the workspace evidence at invitation issue
+//! and redemption (`api/members.rs`, `api/tenant.rs`): E3b.29.
+//!
+//! The nodes and helpers are those of [`crate::slots`]. A member's slot
+//! reaches `wipe_pending` the way it does on a node: the member is
+//! suspended and removed through the routes, the clock is moved past the
+//! removal grace, and the purge is recorded through the store, as
+//! `stratumd purge` records it.
+
+use serde_json::{json, Value};
+use stratum_node_core::{DidNostr, NostrSecretKey, UnixTime};
+use stratum_store::{Actor, QuarantineCause, SlotState};
+use stratum_work_wire::runner::{BlockedEntry, SlotProblem, WipeRequest};
+use stratum_work_wire::testing::{RunnerCall, ScriptedRunner, WipeBehaviour};
+
+use crate::common::{
+    admin, invitation, invite, key, op, redeem_req, tenant_a, tenant_b, Node, Resp,
+};
+use crate::slots::{
+    approved, audit_count, change_slot, facts, generation, installed_on, marker, member_action,
+    restarted_with_the_runner_down, row, slot, slot_node, wait_for, wait_kicking, TOTAL, USABLE,
+};
+use crate::support::WorkNode;
+
+// ------------------------------------------------------------- helpers
+
+fn wipes(runner: &ScriptedRunner) -> Vec<(String, WipeRequest)> {
+    runner
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            RunnerCall::Wipe { slot, request } => Some((slot, request)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn post(node: &Node, path: &str, body: &Value) -> Resp {
+    node.admin_post(&admin(), path, body.to_string().as_bytes())
+}
+
+fn member_wipe_path(did: DidNostr) -> String {
+    format!("/api/v1/members/{}/wipe-workspace", did.to_hex())
+}
+
+fn slot_wipe_path(slot: &str) -> String {
+    format!("/api/v1/workspace/slots/{slot}/wipe")
+}
+
+fn listed(node: &Node) -> Value {
+    let r = node.admin_get(&admin(), "/api/v1/workspace/slots");
+    assert_eq!(r.status, 200, "list: {}", r.text());
+    r.json()
+}
+
+/// Suspends, removes (archive waived) and purges `member`, so that its
+/// slot waits for a wipe. Returns the generation that was purged.
+fn purged(node: &Node, member: &NostrSecretKey) -> u64 {
+    let did = member.public();
+    let purged_generation = generation(node, did);
+    let r = member_action(node, member, "suspend");
+    assert_eq!(r.status, 200, "suspend: {}", r.text());
+    let body = json!({"node": node.did.to_string(), "operation_id": op("remove"), "require_archive": false});
+    let r = post(
+        node,
+        &format!("/api/v1/members/{}/remove", did.to_hex()),
+        &body,
+    );
+    assert_eq!(r.status, 200, "remove: {}", r.text());
+    let not_before = r.json()["purge_not_before"]
+        .as_u64()
+        .expect("purge_not_before");
+    node.clock.set(not_before + 1);
+    let now = UnixTime::from_secs(node.now());
+    let mut store = node.store();
+    store
+        .begin_purge(did, now, Actor::Operator)
+        .expect("begin the purge");
+    store
+        .finish_purge(did, purged_generation, now, Actor::Operator)
+        .expect("finish the purge");
+    purged_generation
+}
+
+/// A node with one slot assigned to tenant A, then A removed and purged:
+/// `slot0` waits for A's wipe.
+fn node_with_a_slot_waiting() -> (WorkNode, u64) {
+    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
+    let application = approved(&work, 0xab, "write");
+    installed_on(&work.node, &tenant_a(), &application, "write", "slot0");
+    let purged_generation = purged(&work.node, &tenant_a());
+    assert_eq!(
+        facts(&work.node, "slot0"),
+        (
+            SlotState::WipePending,
+            Some((tenant_a().public(), purged_generation)),
+            None
+        ),
+        "the purge moved the slot to wipe_pending"
+    );
+    (work, purged_generation)
+}
+
+/// A node whose `slot0` is quarantined with no owner because its marker
+/// names `named` in generation 3 while the store says free.
+fn node_with_a_quarantined_slot(named: DidNostr) -> WorkNode {
+    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
+    change_slot(&work.runner, "slot0", |s| s.marker = Some(marker(named, 3)));
+    wait_kicking(&work.node, "the slot to be quarantined", || {
+        facts(&work.node, "slot0").0 == SlotState::Quarantined
+    });
+    work
+}
+
+// --------------------------------------------------------------- tests
+
+/// E3b.29: a wipe is refused unless the slot waits for a wipe. A member
+/// whose slot is assigned has nothing to wipe, by name or without; the
+/// runner is never asked and nothing is recorded. Once the member is
+/// purged the wipe runs, expecting that member's marker, frees the slot,
+/// and a resend gets the same answer without wiping again. Only the
+/// administrator may ask.
+#[test]
+fn e3b_29_wipe_route_refuses_unless_wipe_pending() {
+    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
+    let node = &work.node;
+    let a = tenant_a().public();
+    let application = approved(&work, 0xab, "write");
+    installed_on(node, &tenant_a(), &application, "write", "slot0");
+
+    let audit = node.audit_len();
+    for body in [
+        json!({"operation_id": op("wipe")}),
+        json!({"operation_id": op("wipe"), "slot": "slot0"}),
+        json!({"operation_id": op("wipe"), "slot": "slot1"}),
+    ] {
+        let r = post(node, &member_wipe_path(a), &body);
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (409, "conflict"),
+            "{body}: {}",
+            r.text()
+        );
+    }
+    let r = post(
+        node,
+        &member_wipe_path(a),
+        &json!({"operation_id": op("wipe"), "slot": "not-a-slot"}),
+    );
+    assert_eq!(r.status, 400, "a malformed slot name: {}", r.text());
+    let r = post(
+        node,
+        &member_wipe_path(a),
+        &json!({"operation_id": op("wipe"), "node": node.did.to_string()}),
+    );
+    assert_eq!(r.status, 400, "an unknown member: {}", r.text());
+    assert!(wipes(&work.runner).is_empty(), "the runner was never asked");
+    assert_eq!(node.audit_len(), audit, "nothing was recorded");
+    assert_eq!(facts(node, "slot0").0, SlotState::Assigned);
+
+    let purged_generation = purged(node, &tenant_a());
+    assert_eq!(facts(node, "slot0").0, SlotState::WipePending);
+    // `"slot": null`, as the client writes an unset slot, is the same as
+    // the member absent.
+    let body = json!({"operation_id": op("wipe"), "slot": null, "quarantined": false});
+    let r = node.admin_post(
+        &tenant_b(),
+        &member_wipe_path(a),
+        body.to_string().as_bytes(),
+    );
+    assert_eq!(r.status, 403, "only the administrator: {}", r.text());
+    let r = post(
+        node,
+        &member_wipe_path(tenant_b().public()),
+        &json!({"operation_id": op("wipe"), "slot": "slot0"}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "conflict"),
+        "another member's wipe does not reach A's slot: {}",
+        r.text()
+    );
+    assert!(wipes(&work.runner).is_empty(), "still never asked");
+
+    work.runner.set_wipe(WipeBehaviour::Ok(1234));
+    let r = post(node, &member_wipe_path(a), &body);
+    let answer = json!({"slot": "slot0", "entries_removed": 1234});
+    assert_eq!((r.status, r.json()), (200, answer.clone()), "{}", r.text());
+    assert_eq!(
+        wipes(&work.runner),
+        [(
+            "slot0".to_owned(),
+            WipeRequest {
+                expect: Some(marker(a, purged_generation)),
+                quarantined: false
+            }
+        )],
+        "the runner was told whose marker to expect"
+    );
+    let freed = row(node, "slot0");
+    assert_eq!(
+        (
+            freed.state(),
+            freed.owner(),
+            freed.generation(),
+            freed.wipe_begun_at()
+        ),
+        (SlotState::Free, None, None, None),
+        "the slot is free and names nobody"
+    );
+    let again = post(node, &member_wipe_path(a), &body);
+    assert_eq!((again.status, again.json()), (200, answer), "the resend");
+    assert_eq!(wipes(&work.runner).len(), 1, "wipes nothing again");
+    assert_eq!(audit_count(node, "workspace.wipe.begun"), 1);
+    assert_eq!(audit_count(node, "workspace.wipe.done"), 1);
+    let view = node
+        .admin_get(&admin(), &format!("/api/v1/members/{}", a.to_hex()))
+        .json();
+    assert_eq!(view["workspace"], json!(null), "the member view is clear");
+}
+
+/// E3b.29: a quarantined slot is wiped only when the request says
+/// `quarantined: true`. Without it, by member or by slot, the request is
+/// refused and the runner is not asked. Addressed to a member, the slot
+/// must name that member. With the option the runner is told to accept
+/// whatever marker is there, and the slot is freed.
+#[test]
+fn e3b_29_a_quarantined_slot_needs_the_option() {
+    let d = key(0x64).public();
+    let work = node_with_a_quarantined_slot(d);
+    let node = &work.node;
+    let audit = node.audit_len();
+
+    let r = post(
+        node,
+        &member_wipe_path(d),
+        &json!({"operation_id": op("wipe"), "slot": "slot0"}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "conflict"),
+        "by member, without the option: {}",
+        r.text()
+    );
+    let r = post(
+        node,
+        &slot_wipe_path("slot0"),
+        &json!({"operation_id": op("wipe")}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (400, "bad_request"),
+        "by slot, without the option: {}",
+        r.text()
+    );
+    let r = post(
+        node,
+        &member_wipe_path(d),
+        &json!({"operation_id": op("wipe"), "quarantined": true}),
+    );
+    assert_eq!(
+        r.status,
+        400,
+        "the option needs the slot named: {}",
+        r.text()
+    );
+    let r = post(
+        node,
+        &member_wipe_path(tenant_b().public()),
+        &json!({"operation_id": op("wipe"), "slot": "slot0", "quarantined": true}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "conflict"),
+        "the slot does not name that member: {}",
+        r.text()
+    );
+    let r = post(
+        node,
+        &slot_wipe_path("slot1"),
+        &json!({"operation_id": op("wipe"), "quarantined": true}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "conflict"),
+        "a free slot is not wiped: {}",
+        r.text()
+    );
+    let r = post(
+        node,
+        &slot_wipe_path("slot7"),
+        &json!({"operation_id": op("wipe"), "quarantined": true}),
+    );
+    assert_eq!(r.status, 404, "an unknown slot: {}", r.text());
+    assert!(wipes(&work.runner).is_empty(), "the runner was never asked");
+    assert_eq!(node.audit_len(), audit, "nothing was recorded");
+    assert_eq!(facts(node, "slot0").0, SlotState::Quarantined);
+
+    work.runner.set_wipe(WipeBehaviour::Ok(7));
+    let r = post(
+        node,
+        &member_wipe_path(d),
+        &json!({"operation_id": op("wipe"), "slot": "slot0", "quarantined": true}),
+    );
+    assert_eq!(
+        (r.status, r.json()),
+        (200, json!({"slot": "slot0", "entries_removed": 7})),
+        "{}",
+        r.text()
+    );
+    assert_eq!(
+        wipes(&work.runner),
+        [(
+            "slot0".to_owned(),
+            WipeRequest {
+                expect: None,
+                quarantined: true
+            }
+        )]
+    );
+    assert_eq!(facts(node, "slot0"), (SlotState::Free, None, None));
+}
+
+/// E3b.29: the slot route wipes a quarantined slot whoever its marker
+/// names, here a key the store has never held. The body's `slot` may be
+/// absent, `null` (as the client sends it) or the path's own slot; any
+/// other slot is 400 and nothing is wiped.
+#[test]
+fn e3b_29_the_slot_route_takes_its_slot_from_the_path() {
+    let d = key(0x6c).public();
+    let work = node_with_a_quarantined_slot(d);
+    let r = post(
+        &work.node,
+        &slot_wipe_path("slot0"),
+        &json!({"operation_id": op("wipe"), "quarantined": true}),
+    );
+    assert_eq!(r.status, 200, "slot absent: {}", r.text());
+    assert_eq!(facts(&work.node, "slot0").0, SlotState::Free);
+
+    let work = node_with_a_quarantined_slot(d);
+    let r = post(
+        &work.node,
+        &slot_wipe_path("slot0"),
+        &json!({"operation_id": op("wipe"), "slot": "slot1", "quarantined": true}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (400, "bad_request"),
+        "a body naming another slot: {}",
+        r.text()
+    );
+    let r = post(
+        &work.node,
+        &slot_wipe_path("slot0"),
+        &json!({"operation_id": op("wipe"), "slot": null, "quarantined": true}),
+    );
+    assert_eq!(
+        (r.status, r.json()),
+        (200, json!({"slot": "slot0", "entries_removed": 0})),
+        "slot: null is accepted: {}",
+        r.text()
+    );
+    assert_eq!(facts(&work.node, "slot0").0, SlotState::Free);
+    let work = node_with_a_quarantined_slot(d);
+    let r = post(
+        &work.node,
+        &slot_wipe_path("slot0"),
+        &json!({"operation_id": op("wipe"), "slot": "slot0", "quarantined": true}),
+    );
+    assert_eq!(r.status, 200, "the path's own slot: {}", r.text());
+    assert_eq!(facts(&work.node, "slot0").0, SlotState::Free);
+}
+
+/// E3b.29: a wipe the runner refuses because a container of the owner
+/// still exists is 409 `workspace_in_use`; a wipe that stops at an entry
+/// is 409 `workspace_wipe_incomplete` naming the entry; a wipe still
+/// running is 503 `runner_unavailable`. None changes the slot's state or
+/// owner, and the store records the wipe begun once. The same request
+/// sent again then finishes it.
+#[test]
+fn e3b_29_in_use_is_409_and_changes_nothing() {
+    let (work, purged_generation) = node_with_a_slot_waiting();
+    let node = &work.node;
+    let a = tenant_a().public();
+    let waiting = (SlotState::WipePending, Some((a, purged_generation)), None);
+    let body = json!({"operation_id": op("wipe")});
+
+    work.runner.set_wipe(WipeBehaviour::InUse);
+    let r = post(node, &member_wipe_path(a), &body);
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "workspace_in_use"),
+        "{}",
+        r.text()
+    );
+    assert_eq!(facts(node, "slot0"), waiting, "state and owner unchanged");
+    assert!(
+        row(node, "slot0").wipe_begun_at().is_some(),
+        "the intent is recorded, so the slot is never treated as empty"
+    );
+
+    work.runner
+        .set_wipe(WipeBehaviour::Incomplete(vec![BlockedEntry {
+            path: "a/b".to_owned(),
+            reason: "mount_point".to_owned(),
+        }]));
+    let r = post(node, &member_wipe_path(a), &body);
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "workspace_wipe_incomplete"),
+        "{}",
+        r.text()
+    );
+    assert_eq!(
+        r.json()["error"]["errors"],
+        json!([{"path": "a/b", "reason": "mount_point"}]),
+        "the blocked entry is named"
+    );
+    assert_eq!(facts(node, "slot0"), waiting);
+
+    work.runner.set_wipe(WipeBehaviour::Running);
+    let r = post(node, &member_wipe_path(a), &body);
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (503, "runner_unavailable"),
+        "{}",
+        r.text()
+    );
+    assert_eq!(facts(node, "slot0"), waiting);
+    let entry = &listed(node)["slots"][0];
+    assert_eq!(
+        (
+            &entry["state"],
+            &entry["wipe_begun"],
+            &entry["runner"]["wiping"]
+        ),
+        (&json!("wipe_pending"), &json!(true), &json!(true)),
+        "the list shows the unfinished wipe: {entry}"
+    );
+    assert_eq!(audit_count(node, "workspace.wipe.begun"), 1, "begun once");
+    assert_eq!(audit_count(node, "workspace.wipe.done"), 0);
+
+    // A slot whose wipe has begun is given to nobody.
+    let application = approved(&work, 0xac, "write");
+    installed_on(node, &tenant_b(), &application, "write", "slot1");
+
+    work.runner.set_wipe(WipeBehaviour::Ok(3));
+    let r = post(node, &member_wipe_path(a), &body);
+    assert_eq!(
+        (r.status, r.json()),
+        (200, json!({"slot": "slot0", "entries_removed": 3})),
+        "the same request finishes it: {}",
+        r.text()
+    );
+    assert_eq!(facts(node, "slot0"), (SlotState::Free, None, None));
+    assert_eq!(wipes(&work.runner).len(), 4, "four calls in all");
+}
+
+/// E3b.29: a wipe the runner refuses because the slot's marker is not
+/// the one the wipe expected removes nothing and quarantines the slot
+/// with its owner cleared; the administrator sees 409
+/// `workspace_mismatch`.
+#[test]
+fn e3b_29_a_wrong_marker_quarantines_the_slot() {
+    let (work, _) = node_with_a_slot_waiting();
+    let node = &work.node;
+    let a = tenant_a().public();
+    let other = marker(key(0x65).public(), 2);
+    change_slot(&work.runner, "slot0", |s| s.marker = Some(other));
+
+    work.runner.set_wipe(WipeBehaviour::Mismatch);
+    let body = json!({"operation_id": op("wipe")});
+    let r = post(node, &member_wipe_path(a), &body);
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "workspace_mismatch"),
+        "{}",
+        r.text()
+    );
+    let quarantined = row(node, "slot0");
+    assert_eq!(
+        (quarantined.state(), quarantined.owner()),
+        (SlotState::Quarantined, None),
+        "quarantined, owner cleared"
+    );
+    let quarantine = quarantined.quarantine().expect("a reason");
+    assert_eq!(quarantine.cause, QuarantineCause::MarkerMismatch);
+    assert_eq!(
+        quarantine.marker.map(|m| (m.owner, m.generation)),
+        Some((other.owner, 2)),
+        "the reason keeps the marker the runner reports"
+    );
+    assert!(
+        quarantined.wipe_begun_at().is_some(),
+        "and the slot stays recorded half-wiped"
+    );
+    assert_eq!(audit_count(node, "workspace.wipe.done"), 0);
+
+    // The member's route no longer reaches it; the slot route does.
+    let r = post(node, &member_wipe_path(a), &body);
+    assert_eq!(r.status, 409, "{}", r.text());
+    work.runner.set_wipe(WipeBehaviour::Ok(0));
+    let r = post(
+        node,
+        &slot_wipe_path("slot0"),
+        &json!({"operation_id": op("wipe"), "quarantined": true}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(facts(node, "slot0"), (SlotState::Free, None, None));
+}
+
+/// E3b.29: a key is not admitted while a slot marker names it, in any
+/// generation: the invitation is 409 `workspace_present`, and so is the
+/// redemption of an invitation issued before the marker was seen, which
+/// stays issued. The store's own rows refuse the same way without any
+/// marker. Once the slot is wiped the key is invited and admitted.
+#[test]
+fn e3b_29_invitation_is_workspace_present_while_a_marker_names_the_key() {
+    let d = key(0x66);
+    let x = key(0x67);
+    let y = key(0x68);
+    let work = node_with_a_quarantined_slot(d.public());
+    let node = &work.node;
+
+    // Y is invited while nothing names it.
+    let for_y = invitation(node, &y.public());
+
+    // The marker on the quarantined slot now names X, then Y: only the
+    // runner's report says so; the row still names D.
+    change_slot(&work.runner, "slot0", |s| {
+        s.marker = Some(marker(x.public(), 8));
+    });
+    wait_kicking(node, "the marker to be read", || {
+        listed(node)["slots"][0]["runner"]["marker"]["generation"] == json!(8)
+    });
+    assert_eq!(
+        row(node, "slot0")
+            .quarantine()
+            .and_then(|q| q.marker)
+            .map(|m| m.owner),
+        Some(d.public()),
+        "the row still names D"
+    );
+    let audit = node.audit_len();
+    let r = invite(node, &x.public(), None);
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "workspace_present"),
+        "a marker names X: {}",
+        r.text()
+    );
+    let r = invite(node, &d.public(), None);
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "workspace_present"),
+        "a row names D: {}",
+        r.text()
+    );
+    assert_eq!(node.audit_len(), audit, "a refusal writes nothing");
+
+    change_slot(&work.runner, "slot0", |s| {
+        s.marker = Some(marker(y.public(), 1));
+    });
+    wait_kicking(node, "the marker to be read", || {
+        listed(node)["slots"][0]["runner"]["marker"]["generation"] == json!(1)
+    });
+    let r = node.tenant(&redeem_req(node, &y, for_y));
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "workspace_present"),
+        "redemption is refused too: {}",
+        r.text()
+    );
+    assert!(
+        node.store().member(y.public()).expect("read").is_none(),
+        "Y was not admitted"
+    );
+    let r = invite(node, &x.public(), None);
+    assert_eq!(r.status, 200, "X is no longer named: {}", r.text());
+
+    // The wipe clears the marker and the row.
+    let r = post(
+        node,
+        &slot_wipe_path("slot0"),
+        &json!({"operation_id": op("wipe"), "quarantined": true}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = node.tenant(&redeem_req(node, &y, for_y));
+    assert_eq!(
+        r.status,
+        200,
+        "the same invitation now admits: {}",
+        r.text()
+    );
+    let r = invite(node, &d.public(), None);
+    assert_eq!(r.status, 200, "and D can be invited: {}", r.text());
+}
+
+/// E3b.29: after a start, until the runner has been read, a node whose
+/// store holds slot rows refuses every invitation and redemption with
+/// 503 `runner_unavailable` and stores nothing: a marker the store does
+/// not know may name the key. Once the runner answers they go through.
+#[test]
+fn e3b_29_no_runner_read_with_slot_rows_refuses_invitations_503() {
+    let x = key(0x69);
+    let y = key(0x6a);
+    let work = slot_node(vec![slot("slot0")]);
+    let for_y = invitation(&work.node, &y.public());
+    let (node, runner, _pod, _volume) = restarted_with_the_runner_down(work);
+
+    let audit = node.audit_len();
+    let r = invite(&node, &x.public(), None);
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (503, "runner_unavailable"),
+        "{}",
+        r.text()
+    );
+    let r = node.tenant(&redeem_req(&node, &y, for_y));
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (503, "runner_unavailable"),
+        "{}",
+        r.text()
+    );
+    assert_eq!(node.audit_len(), audit, "nothing was stored");
+    assert_eq!(
+        listed(&node)["slots"][0]["runner"],
+        json!(null),
+        "the list says the runner has not been read"
+    );
+
+    runner.come_up();
+    wait_for("the runner to be read", || {
+        listed(&node)["slots"][0]["runner"] != json!(null)
+    });
+    let r = invite(&node, &x.public(), None);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = node.tenant(&redeem_req(&node, &y, for_y));
+    assert_eq!(r.status, 200, "{}", r.text());
+}
+
+/// E3b.29: the slot list shows every row with its state, owner,
+/// generation, sizes, quarantine and the runner's last report, so the
+/// administrator can read what a marker names before wiping. It is the
+/// administrator's alone.
+#[test]
+fn e3b_29_the_slot_list_joins_each_row_with_the_runners_last_report() {
+    let d = key(0x6b).public();
+    let work = node_with_a_quarantined_slot(d);
+    let node = &work.node;
+    let a = tenant_a().public();
+    let application = approved(&work, 0xab, "write");
+    installed_on(node, &tenant_a(), &application, "write", "slot1");
+    change_slot(&work.runner, "slot1", |s| {
+        s.problem = Some(SlotProblem::NotMounted);
+    });
+    wait_kicking(node, "slot1 to be quarantined", || {
+        facts(node, "slot1").0 == SlotState::Quarantined
+    });
+
+    let d_marker = json!({"owner": d.to_hex(), "generation": 3});
+    let a_marker = json!({"owner": a.to_hex(), "generation": generation(node, a)});
+    assert_eq!(
+        listed(node),
+        json!({"slots": [
+            {
+                "slot": "slot0", "state": "quarantined", "owner": null, "generation": null,
+                "total_bytes": TOTAL, "usable_bytes": USABLE, "wipe_begun": false,
+                "quarantine": {"cause": "marker_on_free_slot", "marker": d_marker},
+                "runner": {"marker": d_marker, "wiping": false, "problem": null}
+            },
+            {
+                "slot": "slot1", "state": "quarantined", "owner": a.to_string(),
+                "generation": generation(node, a),
+                "total_bytes": TOTAL, "usable_bytes": USABLE, "wipe_begun": false,
+                "quarantine": {"cause": "not_mounted", "marker": a_marker},
+                "runner": {"marker": a_marker, "wiping": false, "problem": "not_mounted"}
+            }
+        ]})
+    );
+
+    work.runner.set_slots(vec![slot("slot1")]);
+    wait_kicking(node, "the runner's shorter list to be read", || {
+        listed(node)["slots"][0]["runner"]["problem"] == json!("not_listed")
+    });
+    let r = node.admin_get(&tenant_a(), "/api/v1/workspace/slots");
+    assert_eq!(r.status, 403, "only the administrator: {}", r.text());
+    let r = node.tenant(&node.tenant_req(&tenant_a(), "GET", "/api/v1/workspace/slots", None));
+    assert_eq!(r.status, 404, "never on the tenant socket: {}", r.text());
+}

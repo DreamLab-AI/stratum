@@ -332,8 +332,10 @@ pub(super) fn enforcement_of(app: &App, member: &Member) -> Option<Enforcement> 
 /// `authorisation`, `keys` and `work` parts are filled and `enforcement`
 /// is their conjunction (contract: "`enforced` is their conjunction"), so
 /// `member suspend --wait` waits for every part. Without work the parts
-/// are `null` and `enforcement` is Step 3a's. `workspace` is `null` in
-/// Step 3b-2.
+/// are `null` and `enforcement` is Step 3a's. `workspace` is the member's
+/// slot in its current generation, or else the most recently changed slot
+/// that still names the key (one that waits for a wipe, or a quarantined
+/// one whose marker names it); `null` when no slot names the key.
 fn member_view(
     app: &App,
     store: &stratum_store::Store,
@@ -345,6 +347,20 @@ fn member_view(
         Some(parts) => Some(crate::work::parts::conjunction(*parts)),
         None => enforcement_of(app, member),
     };
+    let slot = match store.workspace_slot_of(member.did(), member.generation())? {
+        Some(row) => Some(row),
+        None => store
+            .workspace_slots_naming(member.did())?
+            .into_iter()
+            .find(|row| row.state() != stratum_store::SlotState::Free),
+    };
+    let workspace = slot.and_then(|row| match crate::convert::workspace_view(&row) {
+        Ok(view) => Some(view),
+        Err(err) => {
+            tracing::error!(error = %err, "a workspace slot's state has no wire form");
+            None
+        }
+    });
     Ok(MemberView {
         did: member.did(),
         state: member.state(),
@@ -360,7 +376,7 @@ fn member_view(
         authorisation: parts.map(|p| p.authorisation),
         keys: parts.map(|p| p.keys),
         work: parts.map(|p| p.work),
-        workspace: None,
+        workspace,
         over_quota: member.over_quota(),
         pod_bytes: measurement.map(|m| m.pod_bytes()),
         measured_at: measurement.map(|m| m.measured_at()),

@@ -34,7 +34,7 @@
 //! | `GET` | `/info` | `info` | 200 `SystemInfo`: `CgroupVersion` `"2"`, `CgroupDriver` `systemd`, `LiveRestoreEnabled` false, `SecurityOptions` with `name=seccomp,profile=builtin` (each switchable) |
 //! | `GET` | `/images/json` | `list_images` | 200 `[ImageSummary]` |
 //! | `GET` | `/images/{id}/json` | `inspect_image` | 200 `ImageInspect` with `Config.Volumes` as an object; 404 |
-//! | `POST` | `/containers/create?name=` | `create_container` | 201 `{Id, Warnings}`; 400 `Binds`, missing bind source, bad name or swap; 404 image; 409 name in use |
+//! | `POST` | `/containers/create?name=` | `create_container` | 201 `{Id, Warnings}`; 400 `Binds`, missing bind source (a directory or a file), bad name or swap; 404 image; 409 name in use |
 //! | `GET` | `/containers/json?all=&limit=&filters=` | `list_containers` | 200 `[ContainerSummary]`; filters `label` (`k` or `k=v`, all must match), `name`, `id`, `status` |
 //! | `GET` | `/containers/{id}/json` | `inspect_container` | 200 `ContainerInspectResponse`, with `HostConfig` echoed from the create, `Config.Env` included as the daemon includes it, and non-empty `ResolvConfPath`, `HostnamePath`, `HostsPath`; 404 |
 //! | `POST` | `/containers/{id}/start` | `start_container` | 204; 304 running; 400 exec or mount failure; 404 |
@@ -52,10 +52,23 @@
 //!
 //! A container of image `<id>` (given as `--image <id>=<binary>…`) runs
 //! `<binary>` with the image's `arg=` values, or the create's `Cmd` if it
-//! has one, then `--lease-dir <source>` when a bind mount targets
-//! `/run/stratum`, so the job finds its lease socket at
-//! `<source>/pod.sock` where a real container finds `/run/stratum/pod.sock`.
-//! The environment is exactly the create's `Env`. The process runs in its
+//! has one, then, in this order, the source of each bind mount the process
+//! must find, since a host process sees no mount:
+//!
+//! | Bind target | Appended | So that |
+//! |---|---|---|
+//! | `/run/stratum` | `--lease-dir <source>` | the job finds its lease socket at `<source>/pod.sock` |
+//! | `/workspace` | `--workspace-dir <source>` | a job, or `stratum-runner wipe-slot` and `check-slot`, acts on the slot's directory |
+//! | `/run/stratum-wipe/report.json` | `--report <source>` | `wipe-slot` and `check-slot` write the report file the runner made |
+//!
+//! A job image whose container mounts a slot must therefore accept
+//! `--workspace-dir`. A bind source may be a directory or a regular file;
+//! either must exist. The two slot targets repeat the runner's
+//! `WORKSPACE_TARGET` and `WIPE_REPORT_TARGET`: this crate does not depend
+//! on the one that defines them.
+//!
+//! The environment is exactly the create's `Env`, plus any entries a test
+//! queued for that create with `inject-env`. The process runs in its
 //! own process group, with output in `<state-dir>/containers/<id>/stdout`
 //! and `stderr` (kept after removal). It is not run as user `65532`, and
 //! no namespace, mount or network isolation is applied: the fake proves
@@ -83,10 +96,11 @@
 //! | `GET` | `/_fake/v1/requests` | — | `{requests: [{seq, method, path, route, query: [[k, v]], body, status}]}`; an `Env` value whose name contains `SECRET` is recorded as `<redacted>` |
 //! | `DELETE` | `/_fake/v1/requests` | — | `{}` |
 //! | `GET`, `PUT` | `/_fake/v1/behaviour` | `{create_delay_ms, start_delay_ms, holds: ["create_before" \| "create_after" \| "start_before" \| "start_after"], limits: "applied" \| "withheld" \| "unlimited", info: {server_version, cgroup_version, cgroup_driver, live_restore, security_options}}`, every member optional, replaced whole | the behaviour |
-//! | `GET` | `/_fake/v1/containers` | — | `{containers: [{id, name, image, state, pid, exit_code, labels, lease_dir, dir, stdout, stderr}]}` |
+//! | `GET` | `/_fake/v1/containers` | — | `{containers: [{id, name, image, state, pid, exit_code, labels, lease_dir, workspace_dir, report, injected_env, dir, stdout, stderr}]}` |
 //! | `GET` | `/_fake/v1/held` | — | `{held: [{seq, point, name}]}` |
 //! | `POST` | `/_fake/v1/release` | `{point?, abort?}` | `{released: n}` |
 //! | `POST` | `/_fake/v1/daemon-restart` | — | `{ended: [id]}`: held requests aborted, every running container killed and left `exited` 137 |
+//! | `POST` | `/_fake/v1/inject-env` | `{name_contains, env: ["NAME=value"]}` | `{waiting: n}`: the entries are added to the environment of the next create whose name contains `name_contains`, once; they reach the process, win over the create's own entry of the same name, and are not shown by `inspect`. 400 for an empty `name_contains` or `env`, or an entry without a name |
 //!
 //! A delayed or held create or start runs in a task of its own, so it takes
 //! effect even after its caller has given up: the dangerous case of a

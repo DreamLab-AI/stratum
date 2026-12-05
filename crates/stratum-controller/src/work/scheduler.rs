@@ -33,14 +33,17 @@ use stratum_node_core::{
     ValidManifest,
 };
 use stratum_store::{
-    Actor, ClaimArgs, JobError, LeaseState, NewJob, Store, WorkspaceMode as StoreWorkspaceMode,
+    Actor, ClaimArgs, JobError, LeaseState, NewJob, SlotState, Store,
+    WorkspaceMode as StoreWorkspaceMode,
 };
 use stratum_work_wire::lease::{LeaseId, LeaseSecret, MonoNanos, NOT_AFTER_MARGIN};
+use stratum_work_wire::runner::WorkspaceMount;
 use tokio::task::JoinSet;
 
 use super::launch::{self, Launch};
 use super::runner::{self as work_runner, check_node, with_store};
 use super::wake::WakeCause;
+use crate::convert::ToWire;
 use crate::server::App;
 
 /// How often the scheduler looks without a wake.
@@ -145,6 +148,9 @@ struct Candidate {
     limits: JobLimits,
     period: u64,
     bounds: Option<(UnixTime, UnixTime)>,
+    /// The owner's assigned slot, in this installation's mode, when the
+    /// installation has a workspace.
+    workspace: Option<WorkspaceMount>,
     /// Earlier leases of the job not yet settled in this process.
     unsettled: Vec<LeaseId>,
 }
@@ -155,8 +161,12 @@ enum Refused {
     /// Its application's manifest asks for a limit above the current
     /// ceiling (named by the manifest field): the job is failed.
     AboveCeiling(String),
-    /// Anything else (a workspace, a store or conversion failure): the job
-    /// stays pending and the refusal is logged.
+    /// Its installation has a workspace and its owner holds no slot that
+    /// can be mounted in the job's generation (none, or one that waits for
+    /// a wipe or is quarantined): the job is failed.
+    Workspace,
+    /// Anything else (a store or conversion failure): the job stays
+    /// pending and the refusal is logged.
     Other(String),
 }
 
@@ -170,8 +180,11 @@ impl From<String> for Refused {
 /// at most `max_current` current leases. A job whose application's
 /// manifest asks for a limit above the current `ceilings` (lowered since
 /// the approval) is failed `limit_above_ceiling`, as the contract has
-/// launch refuse it; a job that cannot be launched for another reason (a
-/// workspace, a conversion failure) is left pending and logged.
+/// launch refuse it; a job whose installation has a workspace and whose
+/// owner holds no mountable slot is failed `workspace_unavailable`, so it
+/// is visible to the owner and does not crowd the bounded window of
+/// eligible jobs; a job that cannot be launched for another reason (a
+/// conversion failure) is left pending and logged.
 fn candidates(
     store: &mut Store,
     now: UnixTime,
@@ -217,6 +230,17 @@ fn candidates(
                     }
                 }
             }
+            Err(Refused::Workspace) => match store.fail_job_workspace_unavailable(job.id(), now) {
+                Ok(_) => {
+                    tracing::warn!(
+                        job = job.id(),
+                        "the owner holds no workspace slot that can be mounted; job failed"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(job = job.id(), error = %err, "a job without a workspace slot could not be failed");
+                }
+            },
             Err(Refused::Other(err)) => {
                 tracing::warn!(job = job.id(), error = %err, "a job cannot be launched");
             }
@@ -238,11 +262,9 @@ fn candidate(
     else {
         return Ok(None);
     };
-    if installation.workspace_mode() != StoreWorkspaceMode::None {
-        return Err(Refused::Other(
-            "a workspace is not offered by this node".to_owned(),
-        ));
-    }
+    let Some(workspace) = workspace_of(store, &installation, job.generation())? else {
+        return Ok(None);
+    };
     let Some(app_pk) = installation.app_pk() else {
         return Ok(None);
     };
@@ -287,8 +309,47 @@ fn candidate(
         limits: manifest.limits(),
         period: job.period(),
         bounds,
+        workspace: workspace.mount,
         unsettled,
     }))
+}
+
+/// The workspace a job of `installation` gets: none for an installation
+/// without one, or the owner's `assigned` slot in the job's generation.
+struct JobWorkspace {
+    mount: Option<WorkspaceMount>,
+}
+
+/// The slot a job of `installation` in `generation` mounts (plan §3.6.4).
+/// `Ok(None)` while the owner's slot is only `reserved`: the job stays
+/// pending until the reservation is finished. No row, or one that waits
+/// for a wipe or is quarantined, is [`Refused::Workspace`]. Only an
+/// `assigned` row is ever sent to the runner, and only the owner's own.
+fn workspace_of(
+    store: &Store,
+    installation: &stratum_store::Installation,
+    generation: u64,
+) -> Result<Option<JobWorkspace>, Refused> {
+    if installation.workspace_mode() == StoreWorkspaceMode::None {
+        return Ok(Some(JobWorkspace { mount: None }));
+    }
+    let mode = installation
+        .workspace_mode()
+        .to_wire()
+        .map_err(|u| u.what.to_owned())?;
+    let row = store
+        .workspace_slot_of(installation.owner(), generation)
+        .map_err(|e| e.to_string())?;
+    match row.as_ref().map(stratum_store::WorkspaceSlot::state) {
+        Some(SlotState::Assigned) => Ok(Some(JobWorkspace {
+            mount: row.map(|row| WorkspaceMount {
+                slot: row.slot().to_owned(),
+                mode,
+            }),
+        })),
+        Some(SlotState::Reserved) => Ok(None),
+        _ => Err(Refused::Workspace),
+    }
 }
 
 /// Claims eligible jobs and spawns their launches.
@@ -402,6 +463,7 @@ async fn claim(
         limits: candidate.limits,
         period: candidate.period,
         bounds: candidate.bounds,
+        workspace: candidate.workspace,
         deadline,
     }))
 }

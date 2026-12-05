@@ -26,10 +26,11 @@
 //!   `config` (`schema`, `show`, `preview`, `apply`), `setup`,
 //!   `sign-challenge`, `audit checkpoint`, `backup`, `invite`
 //!   (`create`, `list`, `revoke`), `member` (`list`, `show`, `repair`,
-//!   `cancel`, `suspend`, `resume`, `archive`, `remove`; see
-//!   [`SuspendOptions`] and [`RemoveOptions`]), `application` (`add`,
-//!   `list`, `withdraw`, `approve`, `disable`; see [`ApplicationAction`])
-//!   and `installations`.
+//!   `cancel`, `suspend`, `resume`, `archive`, `remove`, `wipe-workspace`;
+//!   see [`SuspendOptions`], [`RemoveOptions`] and
+//!   [`WipeWorkspaceOptions`]), `workspace` (`list`, `reinstate`),
+//!   `application` (`add`, `list`, `withdraw`, `approve`, `disable`; see
+//!   [`ApplicationAction`]) and `installations`.
 //!   Every authenticated request is signed with
 //!   [`NostrSecretKey::sign_request_with_nonce`](stratum_node_core::NostrSecretKey::sign_request_with_nonce)
 //!   over the exact URL, method and body bytes sent, with a fresh random
@@ -52,7 +53,10 @@
 //!   evaluate and any `Control` for the application, previews the diffs and
 //!   [`OPERATOR_STATEMENT`], writes each ACL conditionally after rereading
 //!   what governs it, reads it back, and consents only if every read-back
-//!   matches. `withdraw` and `cleanup` edit the installation's
+//!   matches. An installation that asks for a workspace is shown the least
+//!   usable size and that workspaces are not backed up before the member
+//!   agrees, and the slot and its exact size after consent. `withdraw` and
+//!   `cleanup` edit the installation's
 //!   authorisation out of each ACL with `If-Match` and report each
 //!   container as it is cleaned. Turtle is parsed with `oxttl`. Every `app`
 //!   command shows a withdrawn grant whose cleanup is not yet reported.
@@ -113,9 +117,10 @@ mod setup;
 mod token;
 mod url;
 mod wire;
+mod workspace;
 
 pub use admin::{parse_duration, InviteOptions, MAX_INVITATION_LIFETIME};
-pub use app::{InstallOptions, OPERATOR_STATEMENT};
+pub use app::{InstallOptions, OPERATOR_STATEMENT, WORKSPACE_STATEMENT};
 pub use application::ApplicationAction;
 pub use changes::{parse_changes, ParseChangeError};
 pub use error::CliError;
@@ -136,6 +141,7 @@ pub use profile::ProfileInitOptions;
 pub use session::{ApplyOptions, Confirmation, Session, SetupOptions};
 pub use token::{BootstrapToken, TokenFileError};
 pub use url::{LoopbackUrl, ParseUrlError};
+pub use workspace::{WipeWorkspaceOptions, WIPE_REQUEST_TIMEOUT};
 
 /// The default node URL: the loopback address the controller listens on by
 /// default.

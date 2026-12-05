@@ -21,7 +21,7 @@ use stratum_node_core::{
     ApplicationId, ApplicationState, ApplicationView, CatalogueEntry, ContainerPath,
     EnforcementParts, GrantState, ImageId, InstallationId, InstallationState, InstallationView,
     JobCounts, JobId, JobOutcome, JobState, JobView, KeyReason, KeyStatus, LeaseState, Manifest,
-    OfferedContainer, OfferedGrant, Sha256Digest, WorkspaceMode,
+    OfferedContainer, OfferedGrant, Sha256Digest, WorkspaceMode, WorkspaceSlotState, WorkspaceView,
 };
 use stratum_store as store;
 use stratum_work_wire::lease::LeaseId;
@@ -86,6 +86,20 @@ by_name_to_wire!(store::JobState => JobState, "job state");
 by_name_to_wire!(store::LeaseState => LeaseState, "lease state");
 by_name_to_wire!(store::KeyDisableReason => KeyReason, "key reason");
 by_name_to_wire!(store::ResultKind => JobOutcome, "job outcome");
+by_name_to_wire!(store::SlotState => WorkspaceSlotState, "workspace slot state");
+
+/// A slot row as a member's view shows it.
+///
+/// # Errors
+///
+/// [`Unmapped`] when the wire type has no state of the row's name.
+pub(crate) fn workspace_view(row: &store::WorkspaceSlot) -> Result<WorkspaceView, Unmapped> {
+    Ok(WorkspaceView {
+        slot: row.slot().to_owned(),
+        state: row.state().to_wire()?,
+        usable_bytes: row.usable_bytes(),
+    })
+}
 
 /// A request's workspace mode as the store keeps it.
 ///
@@ -458,7 +472,7 @@ pub(crate) fn job_result(report: &ResultReport) -> Result<store::JobResult, Unma
 mod tests {
     use stratum_node_core::{
         ApplicationState, GrantState, InstallationState, JobOutcome, JobState, KeyReason,
-        LeaseState, WorkspaceMode,
+        LeaseState, WorkspaceMode, WorkspaceSlotState,
     };
     use stratum_store as store;
     use stratum_work_wire::proxy::{Outcome, ViewLeaseState};
@@ -522,6 +536,7 @@ mod tests {
             ],
             &WorkspaceMode::ALL,
         );
+        same_names(&store::SlotState::ALL, WorkspaceSlotState::ALL);
         same_names(&store::JobState::ALL, JobState::ALL);
         same_names(&store::LeaseState::ALL, LeaseState::ALL);
         same_names(
