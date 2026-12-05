@@ -132,8 +132,8 @@ struct WorkReadiness {
 /// Without work it answers `ready` as it is. With work it probes the
 /// runner, reads the proxy facts, adds `runner` and `proxy`, and answers
 /// `degraded` with 503 when either is unreachable (or the runner is
-/// another node's). An unreachable proxy does not degrade an
-/// `unconfigured` node, whose controller refuses every poll.
+/// another node's). Neither degrades an `unconfigured` node: see
+/// [`degraded`].
 ///
 /// # Errors
 ///
@@ -154,13 +154,8 @@ pub(crate) fn respond<T: Serialize>(
     };
     let mut body = serde_json::to_value(ready)?;
     let mut status = status;
-    // Before the claim the controller itself refuses the proxy's polls (no
-    // canonical origin to sign for), so an unreachable proxy cannot degrade
-    // an `unconfigured` node: `stratum setup` claims only an unconfigured
-    // one, and a node deployed with the work flags would never be claimed.
-    let unconfigured =
-        body.get("status").and_then(serde_json::Value::as_str) == Some("unconfigured");
-    if work.runner.degrades() || (!work.proxy.reachable && !unconfigured) {
+    let node_status = body.get("status").and_then(serde_json::Value::as_str);
+    if degraded(node_status, &work) {
         status = StatusCode::SERVICE_UNAVAILABLE;
         if let Some(object) = body.as_object_mut() {
             object.insert("status".to_owned(), "degraded".into());
@@ -171,6 +166,20 @@ pub(crate) fn respond<T: Serialize>(
         object.insert("proxy".to_owned(), serde_json::to_value(&work.proxy)?);
     }
     Ok(json_bytes(status, serde_json::to_vec(&body)?))
+}
+
+/// Whether the work services turn the answer into `degraded`.
+///
+/// Never for an `unconfigured` node. `stratum setup` claims only a node
+/// that reports `unconfigured`, and before the claim neither service can
+/// be expected: the controller itself refuses the proxy's polls (it has no
+/// canonical origin to sign for), and the tenant project, which needs the
+/// node's DID, is started after the node project. A node that reported
+/// `degraded` for either could never be claimed in the documented start
+/// order (found in the 3b-2 host trial). Both are still reported in the
+/// body.
+fn degraded(node_status: Option<&str>, work: &WorkReadiness) -> bool {
+    node_status != Some("unconfigured") && (work.runner.degrades() || !work.proxy.reachable)
 }
 
 /// A JSON response, as the API's own helper builds it.
@@ -185,7 +194,7 @@ fn json_bytes(status: StatusCode, body: Vec<u8>) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::RunnerStatus;
+    use super::{degraded, ProxyStatus, RunnerStatus, WorkReadiness};
 
     #[test]
     fn e3b_35a_an_unreachable_runner_or_another_nodes_runner_degrades() {
@@ -210,5 +219,42 @@ mod tests {
             live_restore: None,
         };
         assert!(down.degrades());
+    }
+
+    #[test]
+    fn e3b_35a_an_unconfigured_node_is_never_degraded_by_the_work_services() {
+        let down = WorkReadiness {
+            runner: RunnerStatus {
+                reachable: false,
+                boot: None,
+                node_matches: None,
+                cgroup_version: None,
+                live_restore: None,
+            },
+            proxy: ProxyStatus {
+                reachable: false,
+                pod_auth_refused: None,
+            },
+        };
+        assert!(
+            !degraded(Some("unconfigured"), &down),
+            "it must stay claimable"
+        );
+        assert!(degraded(Some("ready"), &down));
+        let proxy_only = WorkReadiness {
+            runner: RunnerStatus {
+                reachable: true,
+                boot: Some("00".repeat(16)),
+                node_matches: Some(true),
+                cgroup_version: Some(2),
+                live_restore: Some(false),
+            },
+            proxy: ProxyStatus {
+                reachable: false,
+                pod_auth_refused: None,
+            },
+        };
+        assert!(!degraded(Some("unconfigured"), &proxy_only));
+        assert!(degraded(Some("ready"), &proxy_only));
     }
 }

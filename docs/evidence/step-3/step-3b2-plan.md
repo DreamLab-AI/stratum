@@ -226,7 +226,7 @@ Paths inside containers are fixed by the image and the Compose file. Host paths 
 | `runner.sock` | runner | `/run/runner/runner.sock`; unlink a stale socket only, `bind`, then **`chmod 0660`** | 0660 | controller: runner bridge bind, read-only, at `/run/runner` | The bridge ACL (only the tenant daemon user can create it); only the controller mounts the bridge |
 | `<lease>/pod.sock` | proxy | `/run/leases/<lease>/` created with mode **0750**, then `pod.sock` bound and **`chmod 0660`**; recreated at the same path after a proxy restart | 0660 | job: host `<lease bridge>/<lease>` bind (`HostConfig.Mounts`, `type: bind`, read-only) at `/run/stratum`, so `/run/stratum/pod.sock` | The directory mount, plus the lease secret |
 | Tenant daemon socket | tenant daemon | host `<tenant runtime dir>/docker.sock` | daemon's | runner: `/var/run/docker.sock` | Only the runner mounts it |
-| Cgroup slice (read-only) | systemd | host `<tenant user manager's container slice>` | — | runner: `/sys/fs/cgroup-tenant:ro` (flag `--cgroup-root`) | Read-only mount (host spike, X1) |
+| Cgroup slice (read-only) | systemd | host `<tenant user manager's container slice>` | — | runner: `/run/cgroup-tenant:ro` (flag `--cgroup-root`) | Read-only mount (host spike, X1) |
 
 - The `chmod` after `bind()` is a code requirement (contract, "Processes and networks"), and each binary has a unit test that asserts the mode after bind under a restrictive umask (`umask 077`).
 - **Compose must use the long bind syntax with `bind.create_host_path: false`** for both bridges and the cgroup slice. The short `src:dst` form creates a missing host directory, the same fault the contract forbids in the runner's own `Mounts` (host spike, X2).
@@ -236,7 +236,7 @@ Paths inside containers are fixed by the image and the Compose file. Host paths 
 | Binary | Flags (defaults) |
 |---|---|
 | `stratum-pod-proxy` | `--controller-socket /run/proxy/proxy.sock`, `--signer-socket /run/signer-app/signer-app.sock`, `--gate gate-proxy-listener:7462` (resolved at each connect, because a restarted gate can change address), `--lease-dir /run/leases`. Clocks and limits are replaced only through a test constructor, as the gate does (`ratelimit.rs` `PodRateLimits`) |
-| `stratum-runner serve` | `--socket /run/runner/runner.sock`, `--docker-socket /var/run/docker.sock`, `--node <did:nostr>`, `--lease-bridge <host path as the tenant daemon sees it>`, `--cgroup-root /sys/fs/cgroup-tenant`, `--max-cpus 4`, `--max-memory-bytes 4294967296`, `--max-pids 512`, `--max-tmp-bytes 1073741824` ([Q21](#q21)). 3b-3 adds `--workspace-root` and the slots |
+| `stratum-runner serve` | `--socket /run/runner/runner.sock`, `--docker-socket /var/run/docker.sock`, `--node <did:nostr>`, `--lease-bridge <host path as the tenant daemon sees it>`, `--cgroup-root /run/cgroup-tenant`, `--max-cpus 4`, `--max-memory-bytes 4294967296`, `--max-pids 512`, `--max-tmp-bytes 1073741824` ([Q21](#q21)). 3b-3 adds `--workspace-root` and the slots |
 | `stratum-runner normalise-profile` | Reads `docker inspect` JSON on stdin and prints the normalised profile ([§3.13](#313-the-runtime-boundary)), **with `Config.Env` dropped**. The host trial uses it for E3b.13 and E3b.16, so no evidence file can carry a lease secret |
 | `stratumd serve` (gains) | `--proxy-socket-dir /run/proxy`, `--runner-socket /run/runner/runner.sock` |
 | `stratum-report` | none in the image. `--lease-dir <path>` (default `/run/stratum`) for the fake engine, which appends it; the real runner sets no command ([Q4](#q4)) |

@@ -62,7 +62,7 @@ services:
       - --lease-bridge
       - ${STRATUM_LEASE_BRIDGE:?set STRATUM_LEASE_BRIDGE to <bridge-parent>/<project>/lease}
       - --cgroup-root
-      - /sys/fs/cgroup-tenant
+      - /run/cgroup-tenant
       - --max-cpus
       - ${STRATUM_RUNNER_MAX_CPUS:-4}
       - --max-memory-bytes
@@ -90,7 +90,7 @@ services:
       # memory.max, memory.swap.max and pids.max here.
       - type: bind
         source: ${STRATUM_TENANT_CGROUP_SLICE:?set STRATUM_TENANT_CGROUP_SLICE to the tenant user manager's container slice}
-        target: /sys/fs/cgroup-tenant
+        target: /run/cgroup-tenant
         read_only: true
         bind:
           create_host_path: false

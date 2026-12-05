@@ -1205,6 +1205,9 @@ fn check_tenant(tenant: &str, compose: &str, dockerfile: &str) -> Vec<String> {
     // Mounts: the daemon's socket, the runner bridge (rw) and the cgroup
     // slice (ro), each a bind; no named volume, no tmpfs. 3b-3 adds the
     // workspace root.
+    // The slice is mounted under /run, never under /sys: the runtime cannot
+    // create a mount point inside the container's read-only sysfs, and the
+    // runner then fails to start on a real daemon (3b-2 host trial).
     let want: BTreeSet<Mount> = [
         (
             "${STRATUM_TENANT_DOCKER_SOCKET}",
@@ -1212,11 +1215,7 @@ fn check_tenant(tenant: &str, compose: &str, dockerfile: &str) -> Vec<String> {
             false,
         ),
         (RUNNER_BRIDGE, "/run/runner", false),
-        (
-            "${STRATUM_TENANT_CGROUP_SLICE}",
-            "/sys/fs/cgroup-tenant",
-            true,
-        ),
+        ("${STRATUM_TENANT_CGROUP_SLICE}", "/run/cgroup-tenant", true),
     ]
     .into_iter()
     .map(|(source, target, read_only)| Mount {
@@ -1252,7 +1251,7 @@ fn check_tenant(tenant: &str, compose: &str, dockerfile: &str) -> Vec<String> {
     for (flag, want) in [
         ("--socket", "/run/runner/runner.sock"),
         ("--docker-socket", "/var/run/docker.sock"),
-        ("--cgroup-root", "/sys/fs/cgroup-tenant"),
+        ("--cgroup-root", "/run/cgroup-tenant"),
         ("--node", "${STRATUM_NODE_DID}"),
         ("--lease-bridge", LEASE_BRIDGE),
     ] {
@@ -1942,8 +1941,8 @@ fn e3b_33_check_refuses_runner_depends_on() {
 #[test]
 fn e3b_33_check_refuses_writable_cgroup_slice() {
     let problems = tenant_violations_after(
-        "        target: /sys/fs/cgroup-tenant\n        read_only: true\n",
-        "        target: /sys/fs/cgroup-tenant\n",
+        "        target: /run/cgroup-tenant\n        read_only: true\n",
+        "        target: /run/cgroup-tenant\n",
     );
     assert_refused(&problems, "runner: mounts differ");
 }

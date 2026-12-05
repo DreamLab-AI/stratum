@@ -55,7 +55,7 @@ struct ServeArgs {
     #[arg(long)]
     lease_bridge: String,
     /// The read-only mount of the tenant user manager's container slice.
-    #[arg(long, default_value = "/sys/fs/cgroup-tenant")]
+    #[arg(long, default_value = "/run/cgroup-tenant")]
     cgroup_root: PathBuf,
     /// The CPU ceiling, whole CPUs.
     #[arg(long, default_value_t = 4)]

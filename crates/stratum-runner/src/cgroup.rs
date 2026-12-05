@@ -2,7 +2,7 @@
 //! them with what was asked.
 //!
 //! The tenant user manager's container slice is bind-mounted read-only into
-//! the runner (`--cgroup-root`, by default `/sys/fs/cgroup-tenant`). Each
+//! the runner (`--cgroup-root`, by default `/run/cgroup-tenant`). Each
 //! container's scope is `docker-<full container ID>.scope/` under it. The
 //! full ID comes from the create answer, so the files cannot belong to
 //! another container whatever happens to PIDs. `/proc/<pid>/cgroup` is not
