@@ -59,6 +59,9 @@ fn unpack(src: &Path) {
     tar::Archive::new(archive.stdout.as_slice())
         .unpack(&partial)
         .expect("unpack the Step 3a source");
+    // A cache can restore `src` pruned (present, without its lockfile); a
+    // rename onto a directory that is not empty fails, so clear it first.
+    let _ = std::fs::remove_dir_all(src);
     std::fs::rename(&partial, src).expect("move the Step 3a source into place");
 }
 
