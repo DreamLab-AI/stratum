@@ -17,13 +17,13 @@
   <img alt="TLS 1.3 with hybrid ML-KEM key exchange" src="https://img.shields.io/badge/TLS%201.3-hybrid%20ML--KEM-2e86c1?style=flat-square">
   <img alt="Workers: rootless OCI" src="https://img.shields.io/badge/workers-rootless%20OCI-2496ed?style=flat-square&logo=docker&logoColor=white">
   <img alt="Obsidian vault sync, planned" src="https://img.shields.io/badge/Obsidian-vault%20sync%20planned-7c3aed?style=flat-square&logo=obsidian&logoColor=white">
-  <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.3" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.3-b7410e?style=flat-square&logo=rust"></a>
+  <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.4" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.4-b7410e?style=flat-square&logo=rust"></a>
   <img alt="Last commit" src="https://img.shields.io/github/last-commit/DreamLab-AI/stratum?style=flat-square">
   <img alt="Open issues" src="https://img.shields.io/github/issues/DreamLab-AI/stratum?style=flat-square">
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** The current release on crates.io is `0.1.0-alpha.3`, running on loopback only. It covers Steps 1 and 2, **Step 3a** (suspension, archive, removal, purge, quotas, public profiles) and **Step 3b-1** (the isolated `stratum-signer` daemon, keystore v2, application keys confined at the gate, the `proxy-gate` listener, rate limits, schema v4), each passing end to end against the real binaries and each with an independent code review answered. Steps 3a and 3b-1 have also run on the target host: a fresh install, a restore and an upgrade from a Step 2 deployment ([evidence](docs/evidence/step-3/host-trial.md)). Step 3b-2 is implemented on `main`. Its real-daemon host trial is pending.
+> **Stratum is a pre-release.** The current release on crates.io is `0.1.0-alpha.4`, running on loopback only. It covers Steps 1 and 2, **Step 3a** (suspension, archive, removal, purge, quotas, public profiles), **Step 3b-1** (the isolated `stratum-signer` daemon, keystore v2, application keys confined at the gate, the `proxy-gate` listener, rate limits, schema v4) and **Step 3b-2** (approved applications run as locked-down job containers on a separate rootless tenant daemon, reaching a member's pod only through `stratum-pod-proxy`). Each passes end to end against the real binaries and has an independent code review answered. Steps 3a and 3b-1 have run on the target host ([evidence](docs/evidence/step-3/host-trial.md)). Step 3b-2 has so far run against a fake Docker engine only: its trial on the target host, with a real tenant daemon, is pending. Everything beyond that is design: sections below describing later steps reflect what the design commits to building, and interfaces may change.
 
 ## What works today
 
@@ -77,7 +77,7 @@ The first part of the [Step 3b contract](docs/expectations/step-3b.md) (after it
 | **Gate confinement & rate limits** | `stratum-gate` serves `app_keys` on a separate `proxy-gate` listener (`--proxy-listen`, 16 connections, 128 MiB body budget), refuses cross-pod requests and byte-exact `.acl` paths with `403 app_forbidden` even when another member's ACL names the key, and enforces token-bucket signed-pod rate limits (`10/s` burst 20 per principal, `20/s` burst 20 all app keys, `40/s` burst 40 node; `429 Retry-After`) to keep the pod server's replay cache from filling. |
 | **Schema v4 & readiness** | In-place SQLite migration from Steps 1, 2 and 3a creates all Step 3b tables. `/readyz` reports `signer: { reachable, boot }` and marks the node `degraded` if the signer stops, while `stratum-gate` keeps serving member pod traffic unaffected. |
 
-Not here yet: a released and host-proven Step 3b-2 (`stratum-pod-proxy`, `stratum-runner`, rootless tenant daemon and job containers are implemented, independently code-reviewed, and passing end to end on `main`, awaiting the `0.1.0-alpha.4` release and host trial), Step 3b-3 (workspace slots), federation, agent sessions/memory/model routing, Obsidian sync, TLS or any remote access. See the [roadmap](#roadmap).
+Not here yet: a host-proven Step 3b-2 (released in `0.1.0-alpha.4`; its trial against a real tenant daemon is pending), Step 3b-3 (workspace slots), federation, agent sessions/memory/model routing, Obsidian sync, TLS or any remote access. See the [roadmap](#roadmap).
 
 <p align="center">
   <img src="assets/screenshots/setup-page-fresh-node.png" alt="The setup page of a fresh, unconfigured node: its DID, status, and the first configuration fields with their descriptions and defaults." width="720">
@@ -317,7 +317,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 | Pod access | Operator-wide | Per member, by owner-signed grant |
 | Key custody | Operator and agent keys on the box | Member keys stay on member devices |
 | Build | Nix flake | Digest-pinned OCI images and Compose |
-| Status | Running | Steps 1 to 3b-1 released as `0.1.0-alpha.3` |
+| Status | Running | Steps 1 to 3b-2 released as `0.1.0-alpha.4` |
 
 **Federation with Agentbox is deferred.** Stratum's side is designed and will be proved against a fixture peer running Agentbox's unmodified bridge binary. The live exchange waits for changes on the Agentbox side: a peer relay, client mesh mode and an allowlist that can be reloaded at runtime.
 
@@ -343,7 +343,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 - [x] **Step 3a · Suspension and departure.** Suspend, resume, archive and remove a member without their key; a public profile document per pod; a size limit per pod. Released in `0.1.0-alpha.3`: [contract](docs/expectations/step-3a.md), [independent code review](docs/expectations/step-3a-code-review.md) answered, [run on the target host](docs/evidence/step-3/host-trial.md).
 - [ ] **Step 3b · Isolated work and revocation.** Run the same application image for both members on a separate tenant daemon under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and that suspension stops running work. The [contract](docs/expectations/step-3b.md) is settled after an [independent design review](docs/expectations/step-3b-design-review.md) and measurements on the host:
   - **3b-1 · Keys behind the signer:** Released in `0.1.0-alpha.3`, passing end to end against all real binaries (`stratum-signer`, `stratumd`, `stratum-gate`, `solid-pod-rs-server`, `stratum`), with an [independent code review](docs/expectations/step-3b1-code-review.md) answered. [Run on the target host](docs/evidence/step-3/host-trial.md), including the upgrade from a Step 2 deployment.
-  - **3b-2 · Isolated work:** `stratum-pod-proxy`, `stratum-runner`, the installation, job and lease flows and the rootless tenant daemon. The real binaries pass the end-to-end suites against a fake Docker engine, and the [independent review fixes](docs/evidence/step-3/step-3b2-review.md) have landed. The two-daemon host trial is pending. The [trial bridges and tenant daemon](docs/evidence/step-3/step-3b2-host-preflight.md) passed the host installer’s checks.
+  - **3b-2 · Isolated work:** `stratum-pod-proxy`, `stratum-runner`, the installation, job and lease flows and the rootless tenant daemon. Released in `0.1.0-alpha.4`. The real binaries pass the end-to-end suites against a fake Docker engine, and the [independent review fixes](docs/evidence/step-3/step-3b2-review.md) have landed. The two-daemon host trial is pending. The [trial bridges and tenant daemon](docs/evidence/step-3/step-3b2-host-preflight.md) passed the host installer’s checks.
   - **3b-3 · Workspace slots:** Fixed ext4 loopback slots and wipe-workspace — follows 3b-2.
 - [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
 - [ ] **Step 4b · Sessions, instructions and skills.** Per-member agent sessions with `stratum attach` over an authenticated stream.
@@ -357,7 +357,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 
 ## Crates
 
-Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.3`. The others are internal to the node.
+Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.4`. The others are internal to the node.
 
 | Crate | Purpose | |
 |---|---|---|
