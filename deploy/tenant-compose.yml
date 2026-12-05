@@ -40,7 +40,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: runner
-    image: stratum-runner:0.1.0-alpha.3
+    image: stratum-runner:0.1.0-alpha.4
     restart: unless-stopped
     # Container UID 0 is the tenant daemon user on the host, the only
     # identity the daemon's socket admits (container UID 65532 is refused).

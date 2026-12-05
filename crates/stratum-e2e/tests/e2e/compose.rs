@@ -1604,8 +1604,16 @@ fn e3b_33_check_refuses_tmpfs_override() {
 #[test]
 fn e3b_33_check_refuses_signer_on_node_image() {
     let problems = violations_after(
-        "      target: signer\n    image: stratum-signer:0.1.0-alpha.3\n    restart: unless-stopped\n    network_mode: none",
-        "      target: node\n    image: stratum-node:0.1.0-alpha.3\n    restart: unless-stopped\n    network_mode: none",
+        concat!(
+            "      target: signer\n    image: stratum-signer:",
+            env!("CARGO_PKG_VERSION"),
+            "\n    restart: unless-stopped\n    network_mode: none"
+        ),
+        concat!(
+            "      target: node\n    image: stratum-node:",
+            env!("CARGO_PKG_VERSION"),
+            "\n    restart: unless-stopped\n    network_mode: none"
+        ),
     );
     assert_refused(
         &problems,
