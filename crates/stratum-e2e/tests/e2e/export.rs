@@ -225,7 +225,17 @@ fn export_holds_the_owners_bytes_and_nothing_else() {
     // For an ACL written as Turtle that is `application/ld+json`: the pod
     // server labels every `.acl` so, whatever its bytes (recorded, not
     // ours to change).
-    let raw = stack.signed(&a, "GET", &a.root_acl(), None);
+    // The export just read the whole pod as this member, so this read can
+    // meet the member's own rate limit (10 a second): wait it out, since
+    // the limit is not what this test is about.
+    let mut raw = stack.signed(&a, "GET", &a.root_acl(), None);
+    for _ in 0..20 {
+        if raw.status != 429 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        raw = stack.signed(&a, "GET", &a.root_acl(), None);
+    }
     assert_eq!(raw.status, 200, "{}", raw.text());
     let root_entry = entries
         .iter()

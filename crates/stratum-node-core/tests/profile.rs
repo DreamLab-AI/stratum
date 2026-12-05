@@ -132,6 +132,8 @@ proptest! {
             1 => { edited.remove(at); }
             _ => edited[at] = insert,
         }
+        // Replacing a byte with itself is no edit: the path is still valid.
+        prop_assume!(edited != valid);
         if let Some(found) = profile_owner(&edited) {
             prop_assert_eq!(&edited, &path(&found).into_bytes());
             // Only a replacement inside the key can name another key.
