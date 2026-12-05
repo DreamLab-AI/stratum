@@ -407,7 +407,7 @@ Frozen panels keep their heading and body as a record. The successor describes t
 | `crates/stratum-controller/src/proxyview.rs` | [FLOW-07](flows/07-step3b2-system.md), [NODE-09](node/09-work-engine.md) |
 | `crates/stratum-controller/src/purge.rs` | [FLOW-04](flows/04-member-lifecycle.md), [NODE-03](node/03-controller.md) |
 | `crates/stratum-controller/src/quota.rs` | [NODE-03](node/03-controller.md), [PUB-02](published/02-node-config.md) |
-| `crates/stratum-controller/src/readiness_work.rs` | [NODE-09](node/09-work-engine.md) |
+| `crates/stratum-controller/src/readiness_work.rs` | [NODE-03](node/03-controller.md), [NODE-09](node/09-work-engine.md) |
 | `crates/stratum-controller/src/reconcile.rs` | [FLOW-03](flows/03-step2-system.md), [FLOW-04](flows/04-member-lifecycle.md), [NODE-03](node/03-controller.md) |
 | `crates/stratum-controller/src/restore.rs` | [FLOW-02](flows/02-backup-restore.md), [FLOW-03](flows/03-step2-system.md), [FLOW-05](flows/05-key-custody.md), [FLOW-07](flows/07-step3b2-system.md), [NODE-01](node/01-store.md), [NODE-03](node/03-controller.md) |
 | `crates/stratum-controller/src/runner_client.rs` | [NODE-09](node/09-work-engine.md) |
