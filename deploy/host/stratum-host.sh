@@ -1049,10 +1049,20 @@ prep_item5() {
     note_created 5 "tenant daemon" "created: rootless daemon installed, unit enabled, cgroup v2 with systemd, live-restore off, seccomp on"
 }
 
+# Directories a dry run would have created, so that a directory inside one
+# of them is not refused for a parent that is only missing because nothing
+# was created.
+DRY_MADE=()
+
 make_root_dir() { # ITEM NAME PATH MODE SCOPE KIND
-    local p=$3
-    [[ -d $(dirname -- "$p") ]] || stop "$1" "$2" "parent of $p does not exist"
+    local p=$3 parent d would=0
+    parent=$(dirname -- "$p")
+    if [[ $DRY_RUN == 1 ]]; then
+        for d in "${DRY_MADE[@]}"; do [[ $d == "$parent" ]] && would=1; done
+    fi
+    [[ -d $parent || $would == 1 ]] || stop "$1" "$2" "parent of $p does not exist"
     run install -d -o root -g root -m "$4" "$p" || stop "$1" "$2" "cannot create $p"
+    [[ $DRY_RUN == 1 ]] && DRY_MADE+=("$p")
     state_add "dir $5 $6 $p"
 }
 
