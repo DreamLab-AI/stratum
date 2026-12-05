@@ -4,7 +4,7 @@
 
 <p align="center">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-e8a86b?style=for-the-badge">
-  <img alt="Stage: build step 3 of 5" src="https://img.shields.io/badge/stage-build%20step%203%20of%205-f4d9a0?style=for-the-badge">
+  <img alt="Release: 0.1.0-alpha.4" src="https://img.shields.io/badge/release-0.1.0--alpha.4-f4d9a0?style=for-the-badge">
   <a href="LICENSE"><img alt="Licence: AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-3fb8a5?style=for-the-badge"></a>
 </p>
 
@@ -20,6 +20,20 @@
   <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.4" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.4-b7410e?style=flat-square&logo=rust"></a>
   <img alt="Last commit" src="https://img.shields.io/github/last-commit/DreamLab-AI/stratum?style=flat-square">
   <img alt="Open issues" src="https://img.shields.io/github/issues/DreamLab-AI/stratum?style=flat-square">
+</p>
+
+Stratum is a small, self-hosted node that several people share without sharing authority. One administrator runs the host, approves software and admits members by invitation. Each member owns a [Solid](https://solidproject.org/) pod, holds their own keys, and decides which approved applications and agents may read or write their data.
+
+It is the multi-tenant sibling of [Agentbox](https://github.com/DreamLab-AI/agentbox), which gives one operator a sovereign agent container. Agentbox answers "how does one person run their agents on their own terms?" Stratum asks the next question: how do a handful of people do that on one machine, when none of them should have to trust the others, and the operator's power should be stated plainly instead of hidden.
+
+<p align="center">
+  <a href="#what-works-today">What works today</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#security-posture">Security</a> ·
+  <a href="#roadmap">Roadmap</a> ·
+  <a href="#crates">Crates</a> ·
+  <a href="#design-documents">Documents</a>
 </p>
 
 > [!WARNING]
@@ -277,12 +291,6 @@ mkdir -p -m 700 ./keys ./run
 
 The bootstrap token is then at `./state/bootstrap-token` and the client at `./target/release/stratum`. Started this way there is no gate, pod server, proxy or runner: it is enough to claim and configure a node, not to admit members.
 </details>
-
-## What Stratum is
-
-Stratum is a small, self-hosted node that several people share without sharing authority. One administrator runs the host, approves software and admits members by invitation. Each member owns a [Solid](https://solidproject.org/) pod, holds their own keys, and decides which approved applications and agents may read or write their data.
-
-It is the multi-tenant sibling of [Agentbox](https://github.com/DreamLab-AI/agentbox), which gives one operator a sovereign agent container. Agentbox answers "how does one person run their agents on their own terms?" Stratum asks the next question: how do a handful of people do that on one machine, when none of them should have to trust the others, and the operator's power should be stated plainly instead of hidden.
 
 ## The rules the design is built on
 
