@@ -34,7 +34,7 @@ This record covers the choices that shape the first deployable node. The operato
 | Approval and elevation flow | Out of the first release. Tenant consent is the client-signed grant; administrator actions are NIP-98 signed and audited. |
 | Rate limiting | Adopt at `stratum-gate` for challenge, redemption and login routes (R02). |
 | Decline and floor recording | Adopt with the session plane (Step 4b): the node floor tier carries the stop-and-report contract, and a decline is recorded verbatim in the owning tenant's store and shown to that tenant. The administrator sees only their own. |
-| Trajectory capture and learned patterns | Not carried. A later package is opt-in per tenant under the [telemetry contract](agent-runtime.md#telemetry-and-learned-patterns) drawn from Agentbox ADR-2228. |
+| Trajectory capture and learned patterns | Not carried. A later package is opt-in per tenant under the [telemetry contract](agent-runtime.md#telemetry-and-learned-patterns) drawn from Agentbox ADR-2228. Fourteen open questions from the first reading of the repaired corpus (T1 to T14) must be answered before that package is specified. |
 
 **D14 · Cryptographic agility and post-quantum posture.** Decided on 3 December after an unverified warning that classical public-key cryptography may fail soon. The measures below are the ones justified by record-now-decrypt-later whether or not the warning is true: protect confidentiality now, make signatures replaceable.
 
