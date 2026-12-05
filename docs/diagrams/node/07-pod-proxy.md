@@ -22,17 +22,17 @@ sources:
   - crates/stratum-node-core/src/error_code.rs
   - docs/expectations/step-3b.md
   - docs/design/ADR.md
-verified_commit: 7b9c652
+verified_commit: 910c2fa
 ---
 ## For developers
 
 `stratum-pod-proxy` is the unpublished crate and binary that stands between job containers and the gate (`crates/stratum-pod-proxy/Cargo.toml:4`). It listens on one Unix socket per lease, inside a directory the job's container mounts read-only, and on nothing else. A job's request on that socket is checked against the lease, its secret and its grant, signed by the lease's application key through the signer's application socket, and forwarded once to the gate's proxy listener (`crates/stratum-pod-proxy/src/handler.rs:3`). It holds nothing durable: a lease view it renews by long poll on the controller's `proxy.sock`, holding secret hashes and never secrets (`crates/stratum-work-wire/src/proxy.rs:205`).
 
-The proxy reuses the gate's request grammar, upstream exchange and token buckets through the gate's public `wire` module, so a job is parsed exactly as the gate parses a remote caller (`crates/stratum-gate/src/wire.rs:5`, `crates/stratum-pod-proxy/Cargo.toml:24`). Its wire types for `proxy.sock` and the lease secret are in `stratum-work-wire` (`crates/stratum-work-wire/src/proxy.rs:90`, `crates/stratum-work-wire/src/lease.rs:71`).
+The proxy reuses the gate's request grammar, upstream exchange and token buckets through the gate's public `wire` module, so a job is parsed exactly as the gate parses a remote caller (`crates/stratum-gate/src/wire.rs:5`, `crates/stratum-pod-proxy/Cargo.toml:19`). Its wire types for `proxy.sock` and the lease secret are in `stratum-work-wire` (`crates/stratum-work-wire/src/proxy.rs:90`, `crates/stratum-work-wire/src/lease.rs:71`).
 
 Read this topic to learn: what the proxy touches; how the lease view is polled and when an answer renews it; when a lease socket is made and removed; the order a job's pod request is decided in; how signing and forwarding map the signer's and the gate's answers; the result route; and the limits each lease and the whole proxy run under.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host. Not covered here: the controller's side of the view and of results (NODE-09), the gate's proxy listener (NODE-04), the signer's application socket (NODE-02, FLOW-05), the job library that talks to the lease socket (NODE-08), and the whole flow (FLOW-07).
+The Wave 2 suites exercise the real binaries against a fake Docker engine. The real-daemon host trial is pending. Not covered here: the controller's side of the view and of results (NODE-09), the gate's proxy listener (NODE-04), the signer's application socket (NODE-02, FLOW-05), the job library that talks to the lease socket (NODE-08), and the whole flow (FLOW-07).
 
 ## For the business
 
@@ -52,12 +52,12 @@ flowchart TB
         FG["gate gate-proxy-listener port 7462,<br/>resolved at each connection<br/>crates/stratum-pod-proxy/src/main.rs:32"]
         FL["lease dir /run/leases<br/>crates/stratum-pod-proxy/src/main.rs:35"]
     end
-    ST["start: lease dir must be a directory,<br/>boot identifier drawn<br/>crates/stratum-pod-proxy/src/lib.rs:335"]
-    PO["poller spawned, no socket bound yet<br/>crates/stratum-pod-proxy/src/lib.rs:356"]
-    LS["one socket per listed lease,<br/>LEASE/pod.sock<br/>crates/stratum-pod-proxy/src/lib.rs:287"]
-    CT["controller, view and results<br/>crates/stratum-pod-proxy/src/lib.rs:344"]
-    SG["signer, AppClient.sign<br/>crates/stratum-pod-proxy/src/lib.rs:346"]
-    GT["gate proxy listener over TCP<br/>crates/stratum-pod-proxy/src/lib.rs:345"]
+    ST["start: lease dir must be a directory,<br/>boot identifier drawn<br/>crates/stratum-pod-proxy/src/lib.rs:338"]
+    PO["poller spawned, no socket bound yet<br/>crates/stratum-pod-proxy/src/lib.rs:359"]
+    LS["one socket per listed lease,<br/>LEASE/pod.sock<br/>crates/stratum-pod-proxy/src/lib.rs:290"]
+    CT["controller, view and results<br/>crates/stratum-pod-proxy/src/lib.rs:347"]
+    SG["signer, AppClient.sign<br/>crates/stratum-pod-proxy/src/lib.rs:349"]
+    GT["gate proxy listener over TCP<br/>crates/stratum-pod-proxy/src/lib.rs:348"]
     flags --> ST --> PO
     PO --> CT
     PO --> LS
@@ -66,11 +66,11 @@ flowchart TB
     LS --> CT
 ```
 
-**What it shows.** Four flags and no configuration file; clocks and limits are fixed in code (`crates/stratum-pod-proxy/src/main.rs:7`). `start` checks only the lease directory and draws a boot identifier; it binds nothing and contacts nothing until the poller's first answer lists a lease (`crates/stratum-pod-proxy/src/lib.rs:325`). Shutdown aborts the poller and the accept loops and leaves lease directories in place for the next process (`crates/stratum-pod-proxy/src/lib.rs:308`, `crates/stratum-pod-proxy/src/lib.rs:266`).
+**What it shows.** Four flags and no configuration file; clocks and limits are fixed in code (`crates/stratum-pod-proxy/src/main.rs:7`). `start` checks only the lease directory and draws a boot identifier; it binds nothing and contacts nothing until the poller's first answer lists a lease (`crates/stratum-pod-proxy/src/lib.rs:328`). Shutdown aborts the poller and the accept loops and leaves lease directories in place for the next process (`crates/stratum-pod-proxy/src/lib.rs:311`, `crates/stratum-pod-proxy/src/lib.rs:269`).
 
 **Why it is this way.** The contract gives the proxy nothing durable: its lease view, the lease sockets and the application socket's client (`docs/expectations/step-3b.md:88`). The gate address is resolved per connection because the gate's address on `proxy-gate` may change across a gate restart (`crates/stratum-pod-proxy/src/main.rs:32`).
 
-**Debt:** the proxy reports nothing of the signer's or the gate's reachability; `start` checks only the lease directory (`crates/stratum-pod-proxy/src/lib.rs:333`).
+**Debt:** the proxy reports nothing of the signer's or the gate's reachability; `start` checks only the lease directory (`crates/stratum-pod-proxy/src/lib.rs:336`).
 
 ## NODE-07.2 The lease view long poll
 
@@ -92,9 +92,9 @@ sequenceDiagram
     PL->>PL: on failure back off from 100 ms doubling to 5 s (crates/stratum-pod-proxy/src/poller.rs:229)
 ```
 
-**What it shows.** The view lease runs from the moment the poll was sent, on a monotonic clock, and an answer that arrives after the 45 s deadline renews nothing (`crates/stratum-pod-proxy/src/lib.rs:108`, `crates/stratum-pod-proxy/src/poller.rs:90`). An older revision in the same epoch is ignored and renews nothing (`crates/stratum-pod-proxy/src/view.rs:125`). A failed poll keeps the held view, whose lease simply runs down (`crates/stratum-pod-proxy/src/poller.rs:18`). The query reports the revision applied only after every lease it lists has a bound socket (`crates/stratum-pod-proxy/src/poller.rs:197`).
+**What it shows.** The view lease runs from the moment the poll was sent, on a monotonic clock, and an answer that arrives after the 45 s deadline renews nothing (`crates/stratum-pod-proxy/src/lib.rs:109`, `crates/stratum-pod-proxy/src/poller.rs:90`). An older revision in the same epoch is ignored and renews nothing (`crates/stratum-pod-proxy/src/view.rs:125`). A failed poll keeps the held view, whose lease simply runs down (`crates/stratum-pod-proxy/src/poller.rs:18`). The query reports the revision applied only after every lease it lists has a bound socket (`crates/stratum-pod-proxy/src/poller.rs:197`).
 
-**Why it is this way.** The contract makes the view a long poll and a lease, with the gate's numbers: 30 s wait, one deadline covering head and body, a late answer renews nothing, 300 s lease from the send, 5 s backoff cap (`docs/expectations/step-3b.md:350`). Contract revision 2 defines "the proxy holds a lease" as a later poll carrying an applied revision at or above the one that listed it, and has the proxy create the socket before that poll (`docs/expectations/step-3b.md:807`), which the wire type states (`crates/stratum-work-wire/src/proxy.rs:61`). The cumulative `pod_auth_refused` count travels the same way (`crates/stratum-work-wire/src/proxy.rs:64`).
+**Why it is this way.** The contract makes the view a long poll and a lease, with the gate's numbers: 30 s wait, one deadline covering head and body, a late answer renews nothing, 300 s lease from the send, 5 s backoff cap (`docs/expectations/step-3b.md:351`). Contract revision 2 defines "the proxy holds a lease" as a later poll carrying an applied revision at or above the one that listed it, and has the proxy create the socket before that poll (`docs/expectations/step-3b.md:808`), which the wire type states (`crates/stratum-work-wire/src/proxy.rs:61`). The cumulative `pod_auth_refused` count travels the same way (`crates/stratum-work-wire/src/proxy.rs:64`).
 
 **Invariant:** with no view, or with `now` at or past `lease_until`, every lease is expired and every job request on it is 503 `lease_expired` (`crates/stratum-pod-proxy/src/view.rs:136`, `crates/stratum-pod-proxy/src/handler.rs:95`).
 
@@ -125,11 +125,13 @@ flowchart TB
 
 **What it shows.** Directory and socket are both re-moded after creation, because the umask is not trusted (`crates/stratum-pod-proxy/src/sockets.rs:31`, `crates/stratum-pod-proxy/src/sockets.rs:34`, `crates/stratum-pod-proxy/src/sockets.rs:60`). A connection beyond 16 on one socket is closed unread (`crates/stratum-pod-proxy/src/sockets.rs:140`). A lease that leaves the view loses its accept loop, its socket and its directory (`crates/stratum-pod-proxy/src/poller.rs:154`). At start, only directories named by a canonical lease identifier and absent from the first answer are removed (`crates/stratum-pod-proxy/src/sockets.rs:113`); later answers remove only what this process bound (`crates/stratum-pod-proxy/src/poller.rs:107`).
 
-**Why it is this way.** The `chmod` after `bind()` is a contract requirement on the proxy and the runner (`docs/expectations/step-3b.md:119`). Contract revision 2 has the proxy remove a lease directory once the lease has left the view and, at start, only directories absent from its first successful answer, so a container still running across a proxy restart keeps its mount (`docs/expectations/step-3b.md:808`).
+**Why it is this way.** The `chmod` after `bind()` is a contract requirement on the proxy and the runner (`docs/expectations/step-3b.md:119`). Contract revision 2 has the proxy remove a lease directory once the lease has left the view and, at start, only directories absent from its first successful answer, so a container still running across a proxy restart keeps its mount (`docs/expectations/step-3b.md:809`).
 
 **Debt:** the start-up sweep is spent on the first applied answer even when a bind in that answer failed (`crates/stratum-pod-proxy/src/poller.rs:195`).
 
 ## NODE-07.4 The order a job's pod request is decided in
+
+> **Superseded** by NODE-07.9 at 910c2fa (frozen at 7b9c652).
 
 ```mermaid
 flowchart TB
@@ -193,13 +195,15 @@ flowchart TB
 
 **What it shows.** Each connection carries one request; a refusal is written, then the connection is closed after a 500 ms linger (`crates/stratum-pod-proxy/src/handler.rs:69`, `crates/stratum-pod-proxy/src/lib.rs:163`). The lease looked up is the one whose socket the request arrived on, so a secret is compared only with that lease's hash (`crates/stratum-pod-proxy/src/view.rs:4`, `crates/stratum-work-wire/src/lease.rs:126`). The longest matching container grant governs a path (`crates/stratum-pod-proxy/src/handler.rs:188`), and an ACL path or another owner's pod is refused whatever the grant says (`crates/stratum-pod-proxy/src/handler.rs:178`). The lease is checked again after the body, on the view held then (`crates/stratum-pod-proxy/src/handler.rs:225`, `crates/stratum-pod-proxy/src/handler.rs:228`). Every message is fixed text; nothing from the request is echoed (`crates/stratum-pod-proxy/src/respond.rs:3`).
 
-**Why it is this way.** The contract's proxy section fixes the decisions and their codes (`docs/expectations/step-3b.md:335`); revision 2 added the proxy's own 401, 408, 413 and 400 to "What a job sees" and refused any query string on a lease socket's pod route (`docs/expectations/step-3b.md:820`, `docs/expectations/step-3b.md:812`). `max_body_bytes` in the view is already the smaller of the manifest's figure and the node's pod body limit, computed by the controller (`crates/stratum-work-wire/src/proxy.rs:220`).
+**Why it is this way.** The contract's proxy section fixes the decisions and their codes (line 335 of `docs/expectations/step-3b.md` at 7b9c652); revision 2 added the proxy's own 401, 408, 413 and 400 to "What a job sees" and refused any query string on a lease socket's pod route (`docs/expectations/step-3b.md:820`, `docs/expectations/step-3b.md:812`). `max_body_bytes` in the view is already the smaller of the manifest's figure and the node's pod body limit, computed by the controller (`crates/stratum-work-wire/src/proxy.rs:220`).
 
 **Tension (contract vs code):** the contract has the 429 checked when the head arrives, before the body (`docs/expectations/step-3b.md:347`); the code takes the tokens before the reservation, so a request then refused 503 `busy` has spent its tokens (`crates/stratum-pod-proxy/src/handler.rs:214`).
 
 **Drift (doc vs code):** the shared error code's documentation says `lease_expired` also covers a lease whose deadline has passed (`crates/stratum-node-core/src/error_code.rs:112`); the proxy answers a passed deadline with 403 `lease_revoked` (`crates/stratum-pod-proxy/src/handler.rs:163`).
 
 ## NODE-07.5 Signing and forwarding, and what comes back
+
+> **Superseded** by NODE-07.10 at 910c2fa (frozen at 7b9c652).
 
 ```mermaid
 sequenceDiagram
@@ -220,7 +224,7 @@ sequenceDiagram
 
 **Why it is this way.** Revision 1 relays a pod server 401 as a retryable 503, because the pod server's replay guard answers 401 when it is full (`docs/expectations/step-3b.md:796`). The proxy reuses the gate's exchange and its 60 s upstream timeout so it never retries an upstream write (`crates/stratum-pod-proxy/src/lib.rs:31`).
 
-**Tension (contract vs code):** the contract lists `no_window` as a 403 code (`docs/expectations/step-3b.md:558`); the proxy maps the signer's `no_window` to 503 `lease_starting`, retryable (`crates/stratum-pod-proxy/src/handler.rs:315`, `crates/stratum-pod-proxy/src/respond.rs:106`).
+**Tension (contract vs code):** the contract lists `no_window` as a 403 code (line 558 of `docs/expectations/step-3b.md` at 7b9c652); the proxy maps the signer's `no_window` to 503 `lease_starting`, retryable (`crates/stratum-pod-proxy/src/handler.rs:315`, `crates/stratum-pod-proxy/src/respond.rs:106`).
 
 ## NODE-07.6 The result route
 
@@ -242,11 +246,13 @@ sequenceDiagram
 
 **What it shows.** The result carries the job's outcome, one of `created`, `existing`, `conflict`, `insufficient_storage` and `not_granted` (`crates/stratum-work-wire/src/proxy.rs:253`); the proxy adds the lease from the socket the report arrived on, so a job cannot report for another lease (`crates/stratum-pod-proxy/src/handler.rs:423`, `crates/stratum-work-wire/src/proxy.rs:337`). The controller's answer is relayed, not interpreted, and the route is not retried (`crates/stratum-pod-proxy/src/handler.rs:435`).
 
-**Why it is this way.** Contract revision 2 has the view list leases ended in the last 300 s as `ended`, and the proxy serve only the result route on them, so a result resubmitted after a proxy restart still reaches the controller's stored acknowledgement (`docs/expectations/step-3b.md:808`, `crates/stratum-work-wire/src/proxy.rs:193`).
+**Why it is this way.** Contract revision 2 has the view list leases ended in the last 300 s as `ended`, and the proxy serve only the result route on them, so a result resubmitted after a proxy restart still reaches the controller's stored acknowledgement (`docs/expectations/step-3b.md:809`, `crates/stratum-work-wire/src/proxy.rs:193`).
 
 **Debt:** after the body, the result route looks the lease up again but does not compare the secret hash a second time, as the pod route does (`crates/stratum-pod-proxy/src/handler.rs:420`, `crates/stratum-pod-proxy/src/handler.rs:225`).
 
 ## NODE-07.7 Limits per lease and for the whole proxy
+
+> **Superseded** by NODE-07.11 at 910c2fa (frozen at 7b9c652).
 
 ```mermaid
 flowchart TB
@@ -277,10 +283,10 @@ flowchart TB
 flowchart TB
     TS["testing module behind a feature<br/>crates/stratum-work-wire/src/testing.rs:13"]
     SR["ScriptedRunner serves runner.sock<br/>from an in-memory model<br/>crates/stratum-work-wire/src/testing.rs:159"]
-    SP["ScriptedProxy polls proxy.sock as the proxy does<br/>crates/stratum-work-wire/src/testing.rs:708"]
-    AP["remembers each answer's epoch and rev<br/>as applied<br/>crates/stratum-work-wire/src/testing.rs:769"]
-    RP["report posts a ResultReport<br/>crates/stratum-work-wire/src/testing.rs:797"]
-    PL["ProxyLoop keeps polling in the background<br/>crates/stratum-work-wire/src/testing.rs:810"]
+    SP["ScriptedProxy polls proxy.sock as the proxy does<br/>crates/stratum-work-wire/src/testing.rs:719"]
+    AP["remembers each answer's epoch and rev<br/>as applied<br/>crates/stratum-work-wire/src/testing.rs:780"]
+    RP["report posts a ResultReport<br/>crates/stratum-work-wire/src/testing.rs:808"]
+    PL["ProxyLoop keeps polling in the background<br/>crates/stratum-work-wire/src/testing.rs:821"]
     TS --> SR
     TS --> SP --> AP
     SP --> RP
@@ -289,6 +295,124 @@ flowchart TB
 
 **What it shows.** Two doubles on plain threads let the controller's work engine be tested without the real runner or proxy: one answers the runner routes from a model, one polls the lease view and posts results (`crates/stratum-work-wire/src/testing.rs:13`).
 
-**Why it is this way.** The wire crate is shared by the controller, the proxy and the runner, so its doubles test the controller against the same types the real processes speak (`docs/expectations/step-3b.md:815`).
+**Why it is this way.** The wire crate is shared by the controller, the proxy and the runner, so its doubles test the controller against the same types the real processes speak (`docs/expectations/step-3b.md:816`).
 
-**Debt:** the double applies a revision as soon as it is answered, unlike the real proxy, which reports it only after binding every listed socket (`crates/stratum-work-wire/src/testing.rs:769`, `crates/stratum-pod-proxy/src/poller.rs:196`); a test that needs the bind ordering must use the real proxy.
+**Debt:** the double applies a revision as soon as it is answered, unlike the real proxy, which reports it only after binding every listed socket (`crates/stratum-work-wire/src/testing.rs:780`, `crates/stratum-pod-proxy/src/poller.rs:196`); a test that needs the bind ordering must use the real proxy.
+
+## NODE-07.9 The order a job's pod request is decided in
+
+```mermaid
+flowchart TB
+    H{"head within 10 s, strict grammar?<br/>crates/stratum-pod-proxy/src/handler.rs:118"}
+    LU{"lease in a current view?<br/>crates/stratum-pod-proxy/src/handler.rs:129"}
+    SE{"Bearer secret, 64 hex, hash equal<br/>in constant time?<br/>crates/stratum-pod-proxy/src/handler.rs:107"}
+    Q{"no query string?<br/>crates/stratum-pod-proxy/src/handler.rs:137"}
+    RT{"POST result path, or under /pods/?<br/>crates/stratum-pod-proxy/src/handler.rs:143"}
+    RS["result route, NODE-07.6<br/>crates/stratum-pod-proxy/src/handler.rs:401"]
+    ST{"lease started and before its deadline?<br/>crates/stratum-pod-proxy/src/handler.rs:159"}
+    ME{"GET, HEAD, PUT or DELETE?<br/>crates/stratum-pod-proxy/src/handler.rs:201"}
+    GR{"owner's pod, not an ACL,<br/>inside a granted container?<br/>crates/stratum-pod-proxy/src/handler.rs:176"}
+    GM{"method the container declares?<br/>crates/stratum-pod-proxy/src/handler.rs:203"}
+    SZ{"declared length within max_body_bytes?<br/>crates/stratum-pod-proxy/src/handler.rs:207"}
+    TK{"key and all-keys tokens?<br/>crates/stratum-pod-proxy/src/handler.rs:214"}
+    RV{"per-lease, total and body budget reserved?<br/>crates/stratum-pod-proxy/src/handler.rs:212"}
+    BD{"body read, 10 s stall, 60 s whole?<br/>crates/stratum-pod-proxy/src/handler.rs:219"}
+    L2{"same secret hash, still started<br/>and in time on a fresh view?<br/>crates/stratum-pod-proxy/src/handler.rs:224"}
+    SN["sign and forward, NODE-07.10<br/>crates/stratum-pod-proxy/src/handler.rs:230"]
+    F400["400 bad_request<br/>crates/stratum-pod-proxy/src/respond.rs:62"]
+    F503["503 lease_expired<br/>crates/stratum-pod-proxy/src/respond.rs:98"]
+    F403["403 lease_revoked or outside_grant<br/>crates/stratum-node-core/src/error_code.rs:95"]
+    F401["401 unauthorized<br/>crates/stratum-pod-proxy/src/respond.rs:78"]
+    F404["404 not_found<br/>crates/stratum-pod-proxy/src/respond.rs:66"]
+    F405["405<br/>crates/stratum-pod-proxy/src/respond.rs:71"]
+    F413["413<br/>crates/stratum-pod-proxy/src/respond.rs:90"]
+    F429["429 rate_limited, Retry-After<br/>crates/stratum-pod-proxy/src/respond.rs:117"]
+    FBZ["503 busy, Retry-After 1<br/>crates/stratum-pod-proxy/src/respond.rs:114"]
+    F408["408<br/>crates/stratum-pod-proxy/src/respond.rs:83"]
+    H -- "no" --> F400
+    H -- "yes" --> LU
+    LU -- "expired" --> F503
+    LU -- "absent" --> F403
+    LU -- "yes" --> SE
+    SE -- "no" --> F401
+    SE -- "yes" --> Q
+    Q -- "no" --> F400
+    Q -- "yes" --> RT
+    RT -- "result" --> RS
+    RT -- "other" --> F404
+    RT -- "pod" --> ST
+    ST -- "ended or past deadline" --> F403
+    ST -- "claimed" --> FSTART["503 lease_starting<br/>crates/stratum-pod-proxy/src/handler.rs:160"]
+    ST -- "yes" --> ME
+    ME -- "no" --> F405
+    ME -- "yes" --> GR
+    GR -- "no" --> F403
+    GR -- "yes" --> GM
+    GM -- "no" --> F405
+    GM -- "yes" --> SZ
+    SZ -- "no" --> F413
+    SZ -- "yes" --> RV
+    TK -- "no" --> F429
+    TK -- "yes" --> BD
+    RV -- "no" --> FBZ
+    RV -- "yes" --> TK
+    BD -- "no" --> F408
+    BD -- "yes" --> L2
+    L2 -- "no" --> F403
+    L2 -- "yes" --> SN
+```
+
+**What it shows.** Each connection carries one request; a refusal is written, then the connection is closed after a 500 ms linger (`crates/stratum-pod-proxy/src/handler.rs:69`, `crates/stratum-pod-proxy/src/lib.rs:166`). The lease looked up is the one whose socket the request arrived on, so a secret is compared only with that lease's hash (`crates/stratum-pod-proxy/src/view.rs:4`, `crates/stratum-work-wire/src/lease.rs:126`). The longest matching container grant governs a path (`crates/stratum-pod-proxy/src/handler.rs:188`), and an ACL path or another owner's pod is refused whatever the grant says (`crates/stratum-pod-proxy/src/handler.rs:178`). The lease is checked again after the body, on the view held then (`crates/stratum-pod-proxy/src/handler.rs:225`, `crates/stratum-pod-proxy/src/handler.rs:228`). Every message is fixed text; nothing from the request is echoed (`crates/stratum-pod-proxy/src/respond.rs:3`).
+
+**Why it is this way.** The contract's proxy section fixes the decisions and their codes (`docs/expectations/step-3b.md:336`); revision 2 added the proxy's own 401, 408, 413 and 400 to "What a job sees" and refused any query string on a lease socket's pod route (`docs/expectations/step-3b.md:821`, `docs/expectations/step-3b.md:813`). `max_body_bytes` in the view is already the smaller of the manifest's figure and the node's pod body limit, computed by the controller (`crates/stratum-work-wire/src/proxy.rs:220`).
+
+**Invariant:** a request refused for lack of capacity spends no tokens. The proxy reserves capacity before charging either rate bucket (`crates/stratum-pod-proxy/src/handler.rs:212`, `crates/stratum-pod-proxy/src/handler.rs:216`).
+
+## NODE-07.10 Signing and forwarding, and what comes back
+
+```mermaid
+sequenceDiagram
+    participant HD as pod_route<br/>crates/stratum-pod-proxy/src/handler.rs:230
+    participant SG as signer AppClient.sign<br/>crates/stratum-pod-proxy/src/handler.rs:297
+    participant GT as gate proxy listener<br/>crates/stratum-pod-proxy/src/handler.rs:232
+    HD->>HD: URL = canonical origin + path, payload hash only for PUT (crates/stratum-pod-proxy/src/handler.rs:292)
+    HD->>SG: sign with the lease's app key, on a blocking thread (crates/stratum-pod-proxy/src/handler.rs:296)
+    SG-->>HD: signed header or signer refusal (docs/expectations/step-3b.md:518)
+    HD->>HD: map no_window to 503 lease_starting (crates/stratum-pod-proxy/src/handler.rs:315)
+    HD->>HD: request from parsed parts, signer's Authorization, Content-Type, If-Match, If-None-Match (crates/stratum-pod-proxy/src/handler.rs:342)
+    HD->>GT: one exchange, 60 s, no retry (crates/stratum-pod-proxy/src/lib.rs:161)
+    GT-->>HD: answer, or timeout 504, other failure 502 (crates/stratum-pod-proxy/src/handler.rs:362)
+    HD->>HD: 401 with the pod server's challenge and empty body, counted, 503 pod_auth_refused (crates/stratum-pod-proxy/src/handler.rs:236)
+    HD->>HD: relay content-type, content-length, etag, retry-after only, then close (crates/stratum-pod-proxy/src/handler.rs:48)
+```
+
+**What it shows.** The job's own `Authorization` is never forwarded, logged or formatted (`crates/stratum-pod-proxy/src/handler.rs:22`). `Host` is the node's canonical authority (`crates/stratum-pod-proxy/src/handler.rs:357`), and `Content-Length` is generated for a `PUT` only (`crates/stratum-pod-proxy/src/handler.rs:350`). A pod server 401, recognised by its `Nostr realm="Solid"` challenge, becomes a retryable 503 and raises the counter the controller reports in readiness (`crates/stratum-pod-proxy/src/handler.rs:51`, `crates/stratum-pod-proxy/src/handler.rs:238`); the gate's own 401 is relayed unchanged and logged as a fault (`crates/stratum-pod-proxy/src/handler.rs:242`). The reservation is released only after the relay ends (`crates/stratum-pod-proxy/src/handler.rs:394`).
+
+**Why it is this way.** Revision 1 relays a pod server 401 as a retryable 503, because the pod server's replay guard answers 401 when it is full (`docs/expectations/step-3b.md:797`). The proxy reuses the gate's exchange and its 60 s upstream timeout so it never retries an upstream write (`crates/stratum-pod-proxy/src/lib.rs:31`).
+
+The contract specifies how the proxy translates the signer’s closed-window refusal into a retryable response (`docs/expectations/step-3b.md:825`).
+
+## NODE-07.11 Limits per lease and for the whole proxy
+
+```mermaid
+flowchart TB
+    subgraph tokens["token buckets, all or nothing"]
+        K["per application key, 10 a second, burst 20<br/>crates/stratum-pod-proxy/src/limits.rs:46"]
+        A["all keys together, 20 a second, burst 20<br/>crates/stratum-pod-proxy/src/limits.rs:48"]
+    end
+    subgraph res["reservations, released after the relay"]
+        PL["2 in flight per lease<br/>crates/stratum-pod-proxy/src/limits.rs:43"]
+        TT["16 in flight in total<br/>crates/stratum-pod-proxy/src/limits.rs:44"]
+        BB["128 MiB of bodies<br/>crates/stratum-pod-proxy/src/limits.rs:45"]
+    end
+    CS["16 connections per socket<br/>crates/stratum-pod-proxy/src/limits.rs:50"]
+    FG["buckets of keys no longer in the view forgotten<br/>crates/stratum-pod-proxy/src/poller.rs:190"]
+    CS --> res --> tokens
+    FG -.-> tokens
+```
+
+**What it shows.** Neither bucket is charged unless both have a token (`crates/stratum-pod-proxy/src/limits.rs:101`). A reservation holds its lease's slot, a total slot and the declared body length until dropped (`crates/stratum-pod-proxy/src/limits.rs:118`, `crates/stratum-pod-proxy/src/limits.rs:156`). The figures are constants, not flags (`crates/stratum-pod-proxy/src/limits.rs:40`).
+
+**Why it is this way.** Revision 1 moves rate limiting off the signer and onto the gate and the proxy, with the proxy limiting each application key (`docs/expectations/step-3b.md:797`). The proxy's body budget and connection count match the gate's proxy listener ceilings, 16 connections and 128 MiB, so the gate bounds a compromised proxy whatever the proxy does (`crates/stratum-gate/src/lib.rs:234`, `crates/stratum-gate/src/lib.rs:240`).
+
+**Invariant:** a request is never signed before its body has been read in full within the bounds and the lease checked a second time (`crates/stratum-pod-proxy/src/handler.rs:224`, `crates/stratum-pod-proxy/src/handler.rs:230`).
