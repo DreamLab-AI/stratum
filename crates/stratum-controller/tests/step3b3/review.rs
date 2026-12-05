@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use stratum_store::{Actor, JobState, LeaseState, QuarantineCause, ResultKind, SlotState};
 use stratum_work_wire::runner::{ContainerList, Info, SlotProblem};
-use stratum_work_wire::testing::{ReserveBehaviour, WipeBehaviour};
+use stratum_work_wire::testing::{ReserveBehaviour, RunnerCall, WipeBehaviour};
 
 use crate::api::{member_wipe_path, post, purged, slot_wipe_path, wipes};
 use crate::common::{admin, invite, op, send_tcp, tenant_a, tenant_b, Node};
@@ -902,11 +902,16 @@ fn a_request_addressed_to_another_node_is_refused_and_stores_nothing() {
         assert_eq!(r.status, 200, "list: {}", r.text());
         r.json()["applications"].clone()
     };
-    let before = (
-        node.audit_len(),
-        applications(node),
-        work.runner.calls().len(),
-    );
+    // The reconcile reads the runner (`Info`, `List`) on its own timer, so
+    // only the calls a request could cause are counted.
+    let asked = || {
+        work.runner
+            .calls()
+            .iter()
+            .filter(|call| !matches!(call, RunnerCall::Info | RunnerCall::List(_)))
+            .count()
+    };
+    let before = (node.audit_len(), applications(node), asked());
     let requests = [
         (
             "approve an application",
@@ -963,11 +968,7 @@ fn a_request_addressed_to_another_node_is_refused_and_stores_nothing() {
             before.1,
             "{what}: no application changed"
         );
-        assert_eq!(
-            work.runner.calls().len(),
-            before.2,
-            "{what}: the runner was asked nothing"
-        );
+        assert_eq!(asked(), before.2, "{what}: the runner was asked nothing");
         assert!(wipes(&work.runner).is_empty(), "{what}: nothing was wiped");
         assert_eq!(facts(node, "slot0"), quarantined, "{what}: slot0 unchanged");
         assert_eq!(facts(node, "slot1"), waiting, "{what}: slot1 unchanged");
