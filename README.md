@@ -17,13 +17,13 @@
   <img alt="TLS 1.3 with hybrid ML-KEM key exchange" src="https://img.shields.io/badge/TLS%201.3-hybrid%20ML--KEM-2e86c1?style=flat-square">
   <img alt="Workers: rootless OCI" src="https://img.shields.io/badge/workers-rootless%20OCI-2496ed?style=flat-square&logo=docker&logoColor=white">
   <img alt="Obsidian vault sync, planned" src="https://img.shields.io/badge/Obsidian-vault%20sync%20planned-7c3aed?style=flat-square&logo=obsidian&logoColor=white">
-  <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.2" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.2-b7410e?style=flat-square&logo=rust"></a>
+  <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.3" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.3-b7410e?style=flat-square&logo=rust"></a>
   <img alt="Last commit" src="https://img.shields.io/github/last-commit/DreamLab-AI/stratum?style=flat-square">
   <img alt="Open issues" src="https://img.shields.io/github/issues/DreamLab-AI/stratum?style=flat-square">
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** The current release on crates.io is `0.1.0-alpha.2` (Steps 1–2, running on loopback only). On `main`, **Step 3a** (suspension, archive, removal, purge, quotas, public profiles) and **Step 3b-1** (isolated `stratum-signer` daemon, keystore v2, application-key gate confinement, `proxy-gate` listener, signed-pod rate limits, schema v4) are built and passing end to end against the real binaries. Everything beyond that is design: sections below describing later steps reflect what the design commits to building, and interfaces may change.
+> **Stratum is a pre-release.** The current release on crates.io is `0.1.0-alpha.3`, running on loopback only. It covers Steps 1 and 2, **Step 3a** (suspension, archive, removal, purge, quotas, public profiles) and **Step 3b-1** (the isolated `stratum-signer` daemon, keystore v2, application keys confined at the gate, the `proxy-gate` listener, rate limits, schema v4), each passing end to end against the real binaries and each with an independent code review answered. Steps 3a and 3b-1 have not yet run on the target host. Everything beyond that is design: sections below describing later steps reflect what the design commits to building, and interfaces may change.
 
 ## What works today
 
@@ -35,7 +35,7 @@ The first build step: a node you can start, claim, configure, back up and restor
 | **`stratum`** | The operator's and member's command-line client. Generates keys, claims a fresh node with a one-time bootstrap token, previews and applies configuration changes, manages members, backs up the node, and reads/writes/exports pods (retrying `429 Retry-After` with a fresh nonce up to five times). |
 | **Signed requests** | Every administrative and tenant request is signed with NIP-98 (`did:nostr`) and checked by the node or gate. There are no passwords and no sessions. |
 | **Configuration** | Changes are previewed as a diff, applied as numbered revisions, and written back to a commented `stratum.toml` without losing the comments. |
-| **Backup and restore** | A backup is a signed manifest, the database, the configuration, encrypted pod data, and the v2 keystore encrypted by `stratum-signer` to its own post-quantum `age` recipients. Restore is offline and `stratumd verify-restore` challenges the node key and every restored application key before the node is trusted again. |
+| **Backup and restore** | A backup is a signed manifest with the database, the configuration and the pod data each `age`-encrypted to the node's backup recipients, and the v2 keystore encrypted by `stratum-signer` to its own post-quantum `age` recipients. Restore is given both identities. Restore is offline and `stratumd verify-restore` challenges the node key and every restored application key before the node is trusted again. |
 
 ### Members and pods (Step 2)
 
@@ -52,9 +52,9 @@ The second build step: members and their pods, released in `0.1.0-alpha.2`.
 
 What Step 2 must do is in the [Step 2 contract](docs/expectations/step-2.md), with the independent reviews of its [design](docs/expectations/step-2-design-review.md) and its [code](docs/expectations/step-2-code-review.md).
 
-### Suspension, quotas and departure (Step 3a, on `main`)
+### Suspension, quotas and departure (Step 3a)
 
-Built on `main` to the [Step 3a contract](docs/expectations/step-3a.md) and independently [code-reviewed](docs/expectations/step-3a-code-review.md).
+Released in `0.1.0-alpha.3`, built to the [Step 3a contract](docs/expectations/step-3a.md) and independently [code-reviewed](docs/expectations/step-3a-code-review.md).
 
 | | |
 |---|---|
@@ -64,9 +64,9 @@ Built on `main` to the [Step 3a contract](docs/expectations/step-3a.md) and inde
 | **Soft pod quotas** | Background per-pod measurement against `limits.pod_bytes_per_tenant` (default 10 GiB); over-quota pods return `507` on writes while reads and deletes stay available. |
 | **Public profile** | Each member's `/pods/<pk>/profile/card` is served read-only even to unsigned callers and stays readable during suspension. |
 
-### Keys behind the signer (Step 3b-1, on `main`)
+### Keys behind the signer (Step 3b-1)
 
-The first part of the [Step 3b contract](docs/expectations/step-3b.md) (after its [independent design review](docs/expectations/step-3b-design-review.md)), built on `main` and passing end to end against all real binaries.
+The first part of the [Step 3b contract](docs/expectations/step-3b.md) (after its [independent design review](docs/expectations/step-3b-design-review.md)), released in `0.1.0-alpha.3` and passing end to end against all real binaries.
 
 | | |
 |---|---|
@@ -317,7 +317,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 | Pod access | Operator-wide | Per member, by owner-signed grant |
 | Key custody | Operator and agent keys on the box | Member keys stay on member devices |
 | Build | Nix flake | Digest-pinned OCI images and Compose |
-| Status | Running | Step 3a + Step 3b-1 on `main` (`0.1.0-alpha.2` on crates.io) |
+| Status | Running | Steps 1 to 3b-1 released as `0.1.0-alpha.3` |
 
 **Federation with Agentbox is deferred.** Stratum's side is designed and will be proved against a fixture peer running Agentbox's unmodified bridge binary. The live exchange waits for changes on the Agentbox side: a peer relay, client mesh mode and an allowlist that can be reloaded at runtime.
 
@@ -340,10 +340,10 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 - [x] **Step 1 · Fresh install.** Boot an unconfigured, supply-chain-pinned Compose project and configure it only through the setup interface and CLI. Minimal backup and restore.
 - [x] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Released in `0.1.0-alpha.2`: [contract](docs/expectations/step-2.md).
 - [ ] **Public origin.** Serve the canonical name through a tunnel with TLS, and give the client a TLS transport. Until then everything runs on loopback.
-- [ ] **Step 3a · Suspension and departure.** Suspend, resume, archive and remove a member without their key; a public profile document per pod; a size limit per pod. Built on `main` to its [contract](docs/expectations/step-3a.md) and passing end to end against the real binaries, with an [independent code review](docs/expectations/step-3a-code-review.md) answered. Not yet released, and not yet run on the target host.
+- [ ] **Step 3a · Suspension and departure.** Suspend, resume, archive and remove a member without their key; a public profile document per pod; a size limit per pod. Released in `0.1.0-alpha.3`: [contract](docs/expectations/step-3a.md), [independent code review](docs/expectations/step-3a-code-review.md) answered. Not yet run on the target host.
 - [ ] **Step 3b · Isolated work and revocation.** Run the same application image for both members on a separate tenant daemon under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and that suspension stops running work. The [contract](docs/expectations/step-3b.md) is settled after an [independent design review](docs/expectations/step-3b-design-review.md) and measurements on the host:
-  - **3b-1 · Keys behind the signer:** Built on `main` and passing end to end against all real binaries (`stratum-signer`, `stratumd`, `stratum-gate`, `solid-pod-rs-server`, `stratum`). Not yet run on the target host.
-  - **3b-2 · Isolated work:** `stratum-pod-proxy`, `stratum-runner`, installation/job/lease flows and rootless tenant daemon — next, waiting on target host preparation.
+  - **3b-1 · Keys behind the signer:** Released in `0.1.0-alpha.3`, passing end to end against all real binaries (`stratum-signer`, `stratumd`, `stratum-gate`, `solid-pod-rs-server`, `stratum`), with an [independent code review](docs/expectations/step-3b1-code-review.md) answered. Not yet run on the target host.
+  - **3b-2 · Isolated work:** `stratum-pod-proxy`, `stratum-runner`, the installation, job and lease flows and the rootless tenant daemon. Next. The [host preparation script](deploy/host/README.md) is written and its read-only check has run on the target host.
   - **3b-3 · Workspace slots:** Fixed ext4 loopback slots and wipe-workspace — follows 3b-2.
 - [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
 - [ ] **Step 4b · Sessions, instructions and skills.** Per-member agent sessions with `stratum attach` over an authenticated stream.
@@ -355,7 +355,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 
 ## Crates
 
-Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.2`. The others are internal to the node.
+Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.3`. The others are internal to the node.
 
 | Crate | Purpose | |
 |---|---|---|
