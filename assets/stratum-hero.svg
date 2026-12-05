@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-labelledby="t d">
   <title id="t">Stratum: a multi-tenant sovereign node</title>
-  <desc id="d">Five stacked layers labelled tenants, gate, pods, signer and workers, with a request travelling down through them. Pre-release, first build step.</desc>
+  <desc id="d">Five stacked layers labelled tenants, gate, pods, signer and workers, with a request travelling down through them. Pre-release 0.1.0-alpha.4, loopback only. Build steps 1, 2, 3a, 3b-1 and 3b-2 are released and run on the target host; 3b-3, 4 and 5 are to come.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -71,10 +71,23 @@
 
     <!-- pre-release pill -->
     <g class="pill">
-      <rect x="66" y="258" width="430" height="34" rx="17" fill="#e8a86b" fill-opacity=".14" stroke="#e8a86b" stroke-opacity=".8"/>
+      <rect x="66" y="258" width="470" height="34" rx="17" fill="#e8a86b" fill-opacity=".14" stroke="#e8a86b" stroke-opacity=".8"/>
       <circle cx="86" cy="275" r="5" fill="#e8a86b"/>
-      <text x="102" y="280" class="mono" font-size="13.5" font-weight="700" letter-spacing="1.6" fill="#f4d9a0">PRE-RELEASE · FIRST BUILD STEP · ALPHA</text>
+      <text x="102" y="280" class="mono" font-size="13.5" font-weight="700" letter-spacing="1.6" fill="#f4d9a0">PRE-RELEASE · 0.1.0-ALPHA.4 · LOOPBACK ONLY</text>
     </g>
+
+    <!-- build steps: filled = released and run on the target host -->
+    <g class="mono" font-size="12" font-weight="700" text-anchor="middle">
+      <rect x="66" y="310" width="34" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="83" y="326.5" fill="#9fe6d6">1</text>
+      <rect x="108" y="310" width="34" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="125" y="326.5" fill="#9fe6d6">2</text>
+      <rect x="150" y="310" width="42" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="171" y="326.5" fill="#9fe6d6">3a</text>
+      <rect x="200" y="310" width="56" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="228" y="326.5" fill="#9fe6d6">3b-1</text>
+      <rect x="264" y="310" width="56" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="292" y="326.5" fill="#9fe6d6">3b-2</text>
+      <rect x="328" y="310" width="56" height="24" rx="6" fill="#111a30" stroke="#54617f" stroke-dasharray="3 3"/><text x="356" y="326.5" fill="#8291b3">3b-3</text>
+      <rect x="392" y="310" width="34" height="24" rx="6" fill="#111a30" stroke="#54617f" stroke-dasharray="3 3"/><text x="409" y="326.5" fill="#8291b3">4</text>
+      <rect x="434" y="310" width="34" height="24" rx="6" fill="#111a30" stroke="#54617f" stroke-dasharray="3 3"/><text x="451" y="326.5" fill="#8291b3">5</text>
+    </g>
+    <text x="68" y="358" class="mono" font-size="12" fill="#9aa8c7">build steps · filled: released and run on the target host</text>
 
     <!-- the stack -->
     <g transform="translate(850 0)">
@@ -102,8 +115,8 @@
       <text x="1052" y="99">did:nostr keys</text>
       <text x="1052" y="163">NIP-98 · members</text>
       <text x="1052" y="227">Solid · WAC</text>
-      <text x="1052" y="291">app keys only</text>
-      <text x="1052" y="355">rootless OCI</text>
+      <text x="1052" y="291">node + app keys</text>
+      <text x="1052" y="355">rootless job containers</text>
     </g>
 
     <rect x=".5" y=".5" width="1199" height="419" rx="22" fill="none" stroke="#ffffff" stroke-opacity=".10"/>
