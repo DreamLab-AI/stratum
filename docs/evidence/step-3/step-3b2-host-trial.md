@@ -161,15 +161,34 @@ now have a test that needs none.
 
 ## Observed, not changed
 
-- **One lease directory was left in the lease bridge after the projects were
-  stopped**, with its socket, although no job was running. The installer's
-  `undo` removes only empty directories, so it and the runner's socket were
-  removed by hand first. Which lease it belonged to was not established before
-  teardown. To be looked at: whether the proxy removes a lease's directory
-  when the lease ends while the proxy is being replaced.
+- **A lease directory outlives its job when the projects are stopped.** Seen
+  twice: after this trial, and again after the quick-start run below, where
+  exactly one job had run and had succeeded minutes earlier. Its lease's
+  directory and socket were still in the lease bridge after both projects
+  were stopped. The installer's `undo` removes only empty directories, so the
+  directory and the runner's socket had to be removed by hand first. So the
+  proxy does not remove a finished lease's directory promptly, and a stop
+  leaves it. To be fixed: remove it when the lease ends and again at start.
 - **A probe job never reports a result**, so the node counts each run as a
   failed attempt and retries it twice. The probe's outcomes are read from the
   pod. This is the probe's design; it makes the job list noisy during a trial.
 - **Not run on the host**: backup and restore with installations (E3b.4a),
   which pass end to end here against the fake engine, and the timed `HEAD`
   loop, as above.
+
+## The quick start, run as written
+
+Later the same day the repository README's quick start was followed from a
+fresh clone of `main`, start to finish, as its own project beside the
+operator's node, and then removed. Every step worked. What it left out is now
+in the README: the installer always needs the two pinned archives and their
+checksums; `age` and `jq` are prerequisites; and the commands that build, move
+and load the runner and report images are written out. The captures in
+`assets/setup/` are from that run.
+
+Two things the client could say better, noted and not changed:
+
+- `stratum status` reports `degraded` without saying which service is the
+  cause; `/readyz` has it.
+- `stratum invite create` prints a `--connect` hint with the default gate
+  port, whatever port the node's gate is published on.
