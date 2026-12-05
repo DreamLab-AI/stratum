@@ -582,12 +582,13 @@ static FIELDS: &[FieldDescriptor] = &[
         path: "limits.max_pod_body_bytes",
         value_type: ValueType::Integer {
             min: 1024,
-            max: 1_073_741_824,
+            max: 52_428_800,
         },
         default: StaticDefault::Int(16_777_216),
         description: "Largest request body, in bytes, the gate accepts on a pod route: \
             16777216 is 16 MiB. A larger body is refused with 413 before it is forwarded. \
-            At least 1024 and at most 1073741824 (1 GiB).",
+            At least 1024 and at most 52428800 (50 MiB), the largest body the pod server \
+            itself accepts.",
         apply_class: ApplyClass::Live,
         rule: None,
     },

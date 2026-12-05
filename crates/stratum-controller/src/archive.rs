@@ -333,8 +333,8 @@ pub fn verify_archive(
             });
         }
     }
-    let identity =
-        crate::restore::read_identity(identity_file).map_err(VerifyArchiveError::Identity)?;
+    let identity = crate::restore::read_identity(identity_file, "identity file")
+        .map_err(VerifyArchiveError::Identity)?;
     let (file, length) = fsutil::open_regular(
         &archive_dir.join(ARCHIVE_POD_FILE),
         ReadRules {

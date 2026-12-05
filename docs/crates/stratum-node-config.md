@@ -35,7 +35,7 @@ Diagrams and the register of known limits: [PUB-02](../diagrams/published/02-nod
 | `membership.max_tenants` | 8 (1 to 10,000) | live |
 | `membership.invitations_enabled` | `true` | live |
 | `membership.invitation_ttl_secs` | 604800 (60 to 2592000) | live |
-| `limits.max_pod_body_bytes` | 16777216 (up to 1 GiB) | live |
+| `limits.max_pod_body_bytes` | 16777216 (up to 50 MiB) | live |
 | `limits.admission_requests_per_minute` | 30 (1 to 6000) | live |
 | `limits.min_pod_free_bytes` | 1073741824 (0 turns the check off) | live |
 | `membership.removal_grace_days` | 30 (0 to 3650) | live |

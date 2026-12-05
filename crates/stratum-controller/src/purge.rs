@@ -70,8 +70,8 @@ pub enum PurgeError {
     Store(#[source] stratum_store::OpenError),
     /// The store refused to begin or finish the purge: the member's state,
     /// the grace, or a clock behind the audit log.
-    #[error("purge refused: {0}")]
-    Refused(#[source] stratum_store::PurgeError),
+    #[error(transparent)]
+    Refused(stratum_store::PurgeError),
     /// An entry is a mount point; nothing below it was touched.
     #[error("{0} is a mount point; purge does not cross mounts")]
     MountPoint(String),

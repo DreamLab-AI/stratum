@@ -45,7 +45,7 @@ const PROOF_CHALLENGE_BYTES: usize = 32;
 
 /// Why a file in a backup or an identity file was refused.
 #[derive(Debug, thiserror::Error)]
-#[error("{name}: {reason}")]
+#[error("{name}")]
 pub struct FileRefusal {
     /// The file name (from the backup) or the role of the file.
     pub name: String,
@@ -342,14 +342,16 @@ fn io_step(step: &'static str) -> impl FnOnce(io::Error) -> RestoreError {
 }
 
 /// Reads and parses a `0600` identity file holding `AGE-SECRET-KEY-PQ-1…`.
-pub(crate) fn read_identity(path: &Path) -> Result<PqIdentity, RestoreError> {
+/// `role` names the file in a refusal, so the operator can tell the backup
+/// identity from the signer's.
+pub(crate) fn read_identity(path: &Path, role: &'static str) -> Result<PqIdentity, RestoreError> {
     let rules = ReadRules {
         owner_only: true,
         max_len: MAX_IDENTITY_BYTES,
     };
     let bytes = Zeroizing::new(fsutil::read_regular(path, rules).map_err(|reason| {
         RestoreError::IdentityFile(FileRefusal {
-            name: "identity file".to_owned(),
+            name: role.to_owned(),
             reason,
         })
     })?);
@@ -651,8 +653,8 @@ pub fn restore_with_pods(
     if let Some(pods) = pod_data_dir {
         check_pod_destination(pods)?;
     }
-    let identity = read_identity(identity_file)?;
-    let signer_identity = read_identity(signer_identity_file)?;
+    let identity = read_identity(identity_file, "identity file")?;
+    let signer_identity = read_identity(signer_identity_file, "signer identity file")?;
     let listing = check_backup_listing(from)?;
     let has_pod_archive = listing.pod_archive;
     if has_pod_archive && pod_data_dir.is_none() {

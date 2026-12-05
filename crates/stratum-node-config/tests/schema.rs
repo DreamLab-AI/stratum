@@ -168,7 +168,7 @@ fn value_types_match_the_brief() {
         ty("limits.max_pod_body_bytes"),
         ValueType::Integer {
             min: 1024,
-            max: 1_073_741_824
+            max: 52_428_800
         },
         "pod body"
     );

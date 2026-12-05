@@ -541,8 +541,31 @@ impl GateClient {
                 .map_err(|err| CliError::Local(format!("building the request failed: {err}")))?;
             self.agent.run(built)
         };
-        result.map_err(|err| transport_error(&url, &err))
+        result.map_err(|err| match (&err, request.body) {
+            (ureq::Error::Io(io), Some(_)) if closed_mid_body(io.kind()) => CliError::Unreachable {
+                url: url.clone(),
+                message: format!("{}; {CLOSED_MID_BODY_HINT}", io.kind()),
+            },
+            _ => transport_error(&url, &err),
+        })
     }
+}
+
+/// What the client adds when the connection closes while a body is being
+/// sent. The gate decides a body's size from `Content-Length` and answers
+/// 413 without reading it; a large body is then still being written when
+/// the gate closes, and the reset can destroy the 413 before it is read.
+const CLOSED_MID_BODY_HINT: &str = "the connection was closed while the body was being sent: \
+     the gate refuses a body larger than the node allows without reading it \
+     (limits.max_pod_body_bytes, 16 MiB unless the administrator changed it), \
+     so the file is probably too large";
+
+/// Whether an I/O failure means the peer closed while the client wrote.
+fn closed_mid_body(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
 }
 
 /// Reads the headers the client uses.
@@ -630,6 +653,15 @@ fn transport_error(url: &str, err: &ureq::Error) -> CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_peer_close_counts_as_closed_mid_body() {
+        assert!(closed_mid_body(io::ErrorKind::BrokenPipe));
+        assert!(closed_mid_body(io::ErrorKind::ConnectionReset));
+        assert!(!closed_mid_body(io::ErrorKind::TimedOut));
+        assert!(!closed_mid_body(io::ErrorKind::ConnectionRefused));
+        assert!(CLOSED_MID_BODY_HINT.contains("limits.max_pod_body_bytes"));
+    }
 
     #[test]
     fn bare_statuses_are_named_on_pod_routes_only() {

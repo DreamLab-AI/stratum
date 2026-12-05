@@ -433,7 +433,7 @@ struct PutArgs {
     /// written; "" for the pod root).
     path: String,
 
-    /// The file whose bytes are written (at most 1 GiB).
+    /// The file whose bytes are written (at most 1 GiB; the node refuses a body over its `limits.max_pod_body_bytes`, 16 MiB by default).
     file: PathBuf,
 
     /// The content type; guessed from the file name when omitted.

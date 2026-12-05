@@ -235,7 +235,7 @@ fn step_two_integer_ranges_are_inclusive() {
         "[limits]\nmax_pod_body_bytes = 1024\nadmission_requests_per_minute = 1\nmin_pod_free_bytes = 0\n",
     );
     accepts(
-        "[limits]\nmax_pod_body_bytes = 1073741824\nadmission_requests_per_minute = 6000\nmin_pod_free_bytes = 9223372036854775807\n",
+        "[limits]\nmax_pod_body_bytes = 52428800\nadmission_requests_per_minute = 6000\nmin_pod_free_bytes = 9223372036854775807\n",
     );
     let cases = [
         (
@@ -261,12 +261,12 @@ fn step_two_integer_ranges_are_inclusive() {
         (
             "[limits]\nmax_pod_body_bytes = 1023\n",
             "limits.max_pod_body_bytes",
-            "must be between 1024 and 1073741824",
+            "must be between 1024 and 52428800",
         ),
         (
-            "[limits]\nmax_pod_body_bytes = 1073741825\n",
+            "[limits]\nmax_pod_body_bytes = 52428801\n",
             "limits.max_pod_body_bytes",
-            "must be between 1024 and 1073741824",
+            "must be between 1024 and 52428800",
         ),
         (
             "[limits]\nadmission_requests_per_minute = 0\n",

@@ -182,7 +182,7 @@ impl Config {
         self.invitation_ttl_secs
     }
 
-    /// Returns `limits.max_pod_body_bytes`, in `1024..=1073741824`.
+    /// Returns `limits.max_pod_body_bytes`, in `1024..=52428800`.
     pub fn max_pod_body_bytes(&self) -> u32 {
         self.max_pod_body_bytes
     }
