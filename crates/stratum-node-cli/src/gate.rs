@@ -142,7 +142,7 @@ pub(crate) fn error_from(head: &Head, body: &[u8], route: Route) -> CliError {
         .map(|value| format!(" (retry after {})", sanitize(value)))
         .unwrap_or_default();
     if let Ok(envelope) = serde_json::from_slice::<ErrorEnvelope>(body) {
-        let details = envelope
+        let mut details: Vec<String> = envelope
             .error
             .errors
             .iter()
@@ -152,6 +152,9 @@ pub(crate) fn error_from(head: &Head, body: &[u8], route: Route) -> CliError {
                 None => sanitize(&entry.message),
             })
             .collect();
+        if let Some(field) = &envelope.error.field {
+            details.push(sanitize(&format!("field: {field}")));
+        }
         return CliError::Server {
             status: head.status,
             code: sanitize(&envelope.error.code),

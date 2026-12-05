@@ -60,6 +60,13 @@ pub mod codes {
     pub const NOT_FOUND: &str = "not_found";
     /// 409: the container is running and cannot be removed.
     pub const CONFLICT: &str = "conflict";
+    /// 503: the tenant daemon cannot be reached. The outcome of the call
+    /// is unknown; it is never evidence that a container is stopped.
+    pub const DAEMON_UNAVAILABLE: &str = "daemon_unavailable";
+    /// 502: the tenant daemon refused a call, or answered something the
+    /// runner cannot read. As with `daemon_unavailable`, the outcome is
+    /// unknown.
+    pub const DAEMON_ERROR: &str = "daemon_error";
 }
 
 /// Returns the container name for `lease` on the node with key `node`:

@@ -1,0 +1,96 @@
+# Stratum, Step 3b-2: the tenant project, one service, the runner. It runs on
+# the tenant daemon (rootless Docker, its own user), started as that user,
+# never on the node's daemon. See deploy/README.md, "The tenant project".
+#
+#   docker compose -f deploy/tenant-compose.yml --env-file <env file> up -d
+#
+# The runner is the only process that talks to the tenant daemon. It builds
+# every job container itself from a fixed profile, acts only on containers
+# labelled with its node DID, and never relays a Docker API call. It has no
+# network: the controller reaches it over runner.sock in the runner bridge.
+#
+# Host values are variables, never written here (deploy/host/README.md,
+# "Paths the script derives"); Compose refuses to start while one is unset:
+#   STRATUM_NODE_DID              the node's did:nostr (stratum status shows it)
+#   STRATUM_LEASE_BRIDGE          <bridge-parent>/<project>/lease, as the
+#                                 tenant daemon resolves it; the same value
+#                                 the node project's proxy mounts
+#   STRATUM_RUNNER_BRIDGE         <bridge-parent>/<project>/runner; the same
+#                                 value the node project's node mounts
+#   STRATUM_TENANT_DOCKER_SOCKET  the tenant daemon's socket,
+#                                 <tenant runtime dir>/docker.sock
+#   STRATUM_TENANT_CGROUP_SLICE   the tenant user manager's container slice
+#                                 in the cgroup tree
+# The ceilings default to the contract's and should equal the node's
+# configured limits.job_max_* (the controller checks against those).
+#
+# A trial project beside the operator's takes its own project name and its
+# own bridges:
+#   COMPOSE_PROJECT_NAME=<trial>-tenant docker compose -f deploy/tenant-compose.yml \
+#     --env-file <trial env file> up -d
+#
+# There is no depends_on and no published port. restart: unless-stopped
+# brings the runner back after a daemon or user-manager restart.
+
+name: stratum-tenant
+
+services:
+  runner:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runner
+    image: stratum-runner:0.1.0-alpha.3
+    restart: unless-stopped
+    # Container UID 0 is the tenant daemon user on the host, the only
+    # identity the daemon's socket admits (container UID 65532 is refused).
+    user: "0:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    network_mode: none
+    command:
+      - serve
+      - --socket
+      - /run/runner/runner.sock
+      - --docker-socket
+      - /var/run/docker.sock
+      - --node
+      - ${STRATUM_NODE_DID:?set STRATUM_NODE_DID to the node's did:nostr}
+      - --lease-bridge
+      - ${STRATUM_LEASE_BRIDGE:?set STRATUM_LEASE_BRIDGE to <bridge-parent>/<project>/lease}
+      - --cgroup-root
+      - /sys/fs/cgroup-tenant
+      - --max-cpus
+      - ${STRATUM_RUNNER_MAX_CPUS:-4}
+      - --max-memory-bytes
+      - ${STRATUM_RUNNER_MAX_MEMORY_BYTES:-4294967296}
+      - --max-pids
+      - ${STRATUM_RUNNER_MAX_PIDS:-512}
+      - --max-tmp-bytes
+      - ${STRATUM_RUNNER_MAX_TMP_BYTES:-1073741824}
+    volumes:
+      # Each mount is a long-form bind with create_host_path: false: a
+      # missing socket, bridge or slice stops the runner instead of being
+      # created empty.
+      - type: bind
+        source: ${STRATUM_TENANT_DOCKER_SOCKET:?set STRATUM_TENANT_DOCKER_SOCKET to the tenant daemon's socket}
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+      # The runner makes runner.sock here and sets it to mode 0660.
+      - type: bind
+        source: ${STRATUM_RUNNER_BRIDGE:?set STRATUM_RUNNER_BRIDGE to <bridge-parent>/<project>/runner}
+        target: /run/runner
+        bind:
+          create_host_path: false
+      # Read-only: the runner reads each job container's cpu.max,
+      # memory.max, memory.swap.max and pids.max here.
+      - type: bind
+        source: ${STRATUM_TENANT_CGROUP_SLICE:?set STRATUM_TENANT_CGROUP_SLICE to the tenant user manager's container slice}
+        target: /sys/fs/cgroup-tenant
+        read_only: true
+        bind:
+          create_host_path: false

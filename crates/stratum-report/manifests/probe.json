@@ -1,0 +1,13 @@
+{
+  "name": "stratum-probe",
+  "version": "0.1.0-alpha.3",
+  "image_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "profile": "job",
+  "containers": [
+    { "path": "reports-input/", "modes": ["Read"], "operations": ["GET", "HEAD"] },
+    { "path": "probe/", "modes": ["Read", "Write"], "operations": ["GET", "HEAD", "PUT"] }
+  ],
+  "workspace": "none",
+  "max_body_bytes": 65536,
+  "limits": { "cpus": 1, "memory_bytes": 268435456, "pids": 64, "tmp_bytes": 33554432, "timeout_secs": 600 }
+}

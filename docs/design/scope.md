@@ -136,10 +136,26 @@ A read-only SSH check on 3 December reached the HP. It reported Linux x86_64, Do
 | Step 4b · Sessions, instructions & skills | Deliver the per-tenant tmux session plane in the **workspace** worker profile (`stratum-sessions`, `stratum attach` over the controller's authenticated PTY stream, `Activity`, `System`, `Notes`/`Rune`, multi-LLM `opencode --standalone`, decline recording), instruction projection and Tier 0–2 skills on `mcp_local` routing (R11–R12). |
 | Step 4c · Memory & model routing | Add one `stratum-memory` sidecar per tenant and `stratum-model-gateway`, with budgets on gateway routes and an egress allowlist for direct subscription routes (R13–R14). |
 | Step 4d · Optional sidecars | Opt-in, fail-open System One skill picker and Headroom/System One compactors, each accepted on its own (the optional clauses of R12–R13). |
+| Step 4f · Scheduled jobs with egress and secrets | Extend the Step 3 job system, for every member: calendar schedules beside intervals; named secrets held by `stratum-signer` and released to a job per lease; network egress through the allow-listing proxy, to destinations the node administrator has approved for that application (LAN and external are separate classes, both off by default); a distinct, separately consented class for a job that actuates something outside the node. A job with no approved egress still has no network. Acceptance case: the operator's own scheduled estate (heating control, backups, watchers) migrated from cron. Needs Steps 4b and 4c (the egress proxy and secret custody). |
 | Step 5 · Knowledge & full restore | Deliver Obsidian sync, paired VisionClaw isolation (R17) and forum-mediated formal ontology apply with pinned `patch_digest`/`base_revision` in kind `31402` fields (R18), plus full-stack quiesced restore verification (R10) and user history: pod Git marks, Blocktrails verification and owner rollback (R16). |
 
 Agentbox's checked-in and deployed manifests both select standalone with an empty peer relay list. Its schema accepts standalone and client; a historical comment also describes federated, which fails validation. Agentbox's live `nostr-pod-bridge` unwraps NIP-59 kind `1059` for one operator key under a startup-static `AGENTBOX_ALLOWED_PUBKEYS` allowlist and emits no receipt event. Choose the connectivity direction from a working client/subscriber and a reachable relay in Step 0, and verify the configured consumer actually exchanges the selected kind. A pair of TOML entries alone cannot demonstrate federation. The native bridge already distinguishes a relay acknowledgement from authorisation to commit to an inbox. Use that distinction as the interoperability test. **Agentbox-side work, deferred by the operator on 3 December:** add a peer relay and `client` mesh mode, make the bridge allowlist reloadable at runtime, allowlist Stratum's node key, and decide whether Agentbox emits a receipt. Until then the fixture peer stands in for it. [Mesh settings](../../../project/agentbox/agentbox.toml) · [Native admission contract](../../../project/agentbox/services/nostr-pod-bridge/src/admission.rs)
 
 This is a design and host preflight. Subsequent HP iterations cover the DID-scoped agent runtime, paired VisionClaw working graphs and forum-mediated formal ontology described in the PRD. Desktop, GPU, billing, learning and estate-specific services can be considered individually as later extensions.
+
+## Scheduled jobs and guided setup (direction, December 2026)
+
+Two owner decisions extend the scope above. Neither changes Steps 3 to 4e.
+
+**Scheduled jobs for every member.** Stratum is to replace the cron and supervisor jobs that have accumulated beside Agentbox. Jobs are available to every pod user, isolated as Step 3 jobs are, and reach the LAN or the internet only where the node administrator has approved it. This is Step 4f in the table. The setup system must carry it: the egress classes, the per-application destination lists and the secret names are configuration with schema entries, defaults that grant nothing, and an apply class, like every other field.
+
+**Guided setup.** The configuration is large enough that an operator may want a model to walk them through it. The guide is an optional layer over the same setup, never a second path:
+
+- It runs on the operator's machine, in the model harness and subscription of their choice. Stratum embeds no model client and holds no model credential for it.
+- It is given three things the client already has or will gain: the schema as data (`stratum config schema`), a dry run that validates a proposed configuration with the library the node uses at boot, and a plan file the operator reviews and then applies with the ordinary command.
+- It never sees the bootstrap token, a key or a secret value; it proposes field values, and the operator's own command applies them.
+- Everything it can do, a person can do with the documented commands. A node set up without it is identical.
+
+Because the guide is client-side, it does not wait for the node's own model routing (Step 4c). It can ship as soon as the dry run and plan file exist.
 
 [Agent runtime](agent-runtime.md) · [DID, history and governed graphs](knowledge-and-history.md) · [Diagram review](diagram-review.md)

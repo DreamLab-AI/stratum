@@ -1,4 +1,6 @@
-//! Binding the controller's Unix sockets in the run directory.
+//! Binding the controller's Unix sockets: `tenant.sock` and `gate.sock` in
+//! the run directory, and `proxy.sock` (Step 3b-2) alone in the proxy
+//! socket directory.
 //!
 //! A socket is bound under a private temporary name, set to mode `0600`,
 //! and renamed onto its final name, so it never exists under its final name
@@ -20,10 +22,16 @@ pub const TENANT_SOCKET_NAME: &str = "tenant.sock";
 /// File name of the gate socket in the run directory.
 pub const GATE_SOCKET_NAME: &str = "gate.sock";
 
-/// Mode of both sockets.
+/// File name of the proxy socket in the proxy socket directory
+/// (`stratumd serve --proxy-socket-dir`), Step 3b-2. The proxy mounts that
+/// directory read-only; nothing else is in it.
+pub const PROXY_SOCKET_NAME: &str = "proxy.sock";
+
+/// Mode of every controller socket.
 const SOCKET_MODE: u32 = 0o600;
 
-/// Binds `run_dir/name` with mode `0600`.
+/// Binds `run_dir/name` with mode `0600` (also used for `proxy.sock` in its
+/// own directory).
 ///
 /// # Errors
 ///

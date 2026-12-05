@@ -276,7 +276,7 @@ Exit codes: 37 stays unassigned (freed by review). New codes from 39: `workspace
 
 ### 3.12 Controller locks and shared wiring
 
-**Lock order**, never reversed:
+**Lock order**, never reversed. *As built, the owner lock is taken first, then `Core.writer`, then the `Core` mutex (the lead's brief, after the plan's review; see `step-3b2-wave0-wiring.md`, Decisions 1). The numbering below and the "writer, owner" order in §3.6 are superseded by that. The directory reservation is taken inside the `Core` mutex, never before it: `quota.rs`, the lifecycle handlers and `Directory::reserve` all hold `Core` first, and the wave 1 routes follow them (`step-3b2-wave1-api.md`). The full order is owner lock, writer lock, `Core`, reservation.*
 
 1. `Core.writer` (`tokio::Mutex`, `server.rs:379`): key create and destroy, and backup.
 2. **The owner lock**: new `work/owners.rs` holds `OwnerLocks: std::Mutex<HashMap<DidNostr, Arc<tokio::Mutex<OwnerWork>>>>`.

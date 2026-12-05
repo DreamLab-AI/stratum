@@ -125,7 +125,8 @@ pub(super) fn readyz(app: &App, _ctx: &RequestCtx, now: UnixTime) -> Result<Resp
         };
     let public_config_hash =
         (active.get() > 0).then(|| core.runtime.running.public_hash().to_hex());
-    Ok(json(
+    crate::readiness_work::respond(
+        app,
         http_status,
         &ReadyResponse {
             status,
@@ -144,7 +145,9 @@ pub(super) fn readyz(app: &App, _ctx: &RequestCtx, now: UnixTime) -> Result<Resp
                 lock_sha256: BUILD_LOCK_SHA256,
             },
         },
-    ))
+        core,
+    )
+    .map_err(|e| ApiError::internal(&e))
 }
 
 pub(super) fn preview(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {

@@ -322,9 +322,9 @@ async fn proxy_listen_address_must_be_loopback_without_the_private_network_asser
 }
 
 /// S24: an application key on a tenant route path is 403 `app_forbidden`,
-/// on either listener; a member on the same path gets 404 (Step 3b-1
-/// forwards no tenant route); a path that is only lexically like a tenant
-/// route is 404 for the application key too; nothing reaches `tenant.sock`.
+/// on either listener; an active member on the same path is forwarded; a
+/// path that is only lexically like a tenant route is 404 for the
+/// application key too; only the member's requests reach `tenant.sock`.
 #[tokio::test]
 async fn s24_application_key_on_a_tenant_route_is_app_forbidden() {
     let app = key(62);
@@ -352,7 +352,7 @@ async fn s24_application_key_on_a_tenant_route_is_app_forbidden() {
         assert_eq!(r.status, 403, "{target}: application key, proxy listener");
         assert_eq!(r.error_code(), "app_forbidden", "{target}");
         let r = send(h.addr, &signed_get(&h, &h.a, target)).await;
-        assert_eq!(r.status, 404, "{target}: member, not forwarded in 3b-1");
+        assert_eq!(r.status, 200, "{target}: an active member is forwarded");
     }
     for target in [
         "/api/v1/installationsX",
@@ -364,9 +364,10 @@ async fn s24_application_key_on_a_tenant_route_is_app_forbidden() {
         let r = send(h.addr, &signed_get(&h, &app, target)).await;
         assert_eq!(r.status, 404, "{target}: not a tenant route");
     }
-    assert!(
-        h.controller.tenant_requests().is_empty(),
-        "nothing reached tenant.sock"
+    assert_eq!(
+        h.controller.tenant_requests().len(),
+        4,
+        "the member's four requests, and no application key's, reached tenant.sock"
     );
     assert!(
         h.log.text().contains("\"route\":\"tenant\""),

@@ -762,32 +762,56 @@ fn the_new_error_codes_map_to_their_exit_codes_with_a_hint() {
     assert_eq!(value["error"]["hint"], Json::Null, "no hint for not_found");
 }
 
+/// Every `ErrorCode` a person can meet has its own exit code and a hint.
+/// The rest are exactly [`exit::JOB_ONLY_CODES`], the answers only a job (on
+/// its lease socket) or the controller (from the runner) ever receives: they
+/// have no exit code of their own and fall to 21, as plan 3.11 says.
 #[test]
 fn no_step_3a_error_code_is_unknown_to_the_client() {
-    // Step 3b-2's codes reach the client with its `app` commands; until
-    // then the client reports them as an unknown server error (exit 21).
-    let mapped = [
-        ErrorCode::SUSPENDED,
-        ErrorCode::ARCHIVE_REQUIRED,
-        ErrorCode::POD_DATA_PRESENT,
-        ErrorCode::APP_FORBIDDEN,
-        ErrorCode::RATE_LIMITED,
-    ];
-    for code in mapped {
-        assert_ne!(
-            exit::for_server_code(code.as_str()),
-            exit::UNKNOWN_SERVER_ERROR,
-            "{}",
-            code.as_str()
+    let job_only: std::collections::BTreeSet<&str> = exit::JOB_ONLY_CODES.into_iter().collect();
+    assert_eq!(job_only.len(), exit::JOB_ONLY_CODES.len(), "no repeats");
+    for code in &job_only {
+        assert!(
+            ErrorCode::from_code(code).is_some(),
+            "{code} is listed as job-only but is not an ErrorCode"
         );
+    }
+    let mut person_facing = 0;
+    for code in ErrorCode::ALL {
+        let name = code.as_str();
         let err = CliError::Server {
             status: code.status(),
-            code: code.as_str().to_owned(),
+            code: name.to_owned(),
             message: String::new(),
             details: Vec::new(),
         };
-        assert!(err.hint().is_some(), "{} has a hint", code.as_str());
+        if job_only.contains(name) {
+            assert_eq!(
+                exit::for_server_code(name),
+                exit::UNKNOWN_SERVER_ERROR,
+                "{name} is job-only and falls to 21"
+            );
+            assert!(err.hint().is_none(), "{name} is job-only and has no hint");
+        } else {
+            person_facing += 1;
+            assert_ne!(
+                exit::for_server_code(name),
+                exit::UNKNOWN_SERVER_ERROR,
+                "{name} reaches a person and needs an exit code"
+            );
+            let hint = err.hint().unwrap_or_else(|| panic!("{name} has a hint"));
+            assert!(
+                !hint.contains("  ") && !hint.contains('\n'),
+                "{name}: the hint is one line with single spaces: {hint:?}"
+            );
+        }
     }
+    assert_eq!(
+        person_facing + job_only.len(),
+        ErrorCode::ALL.len(),
+        "the two lists together cover every code"
+    );
+    assert_eq!(person_facing, 9, "suspended, archive_required, pod_data_present, app_forbidden, rate_limited, application_unavailable, image_has_volumes, image_absent, workspace_unavailable");
 }
 
 /// Runs with `--json`.

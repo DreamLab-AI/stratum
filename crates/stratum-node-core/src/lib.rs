@@ -150,7 +150,7 @@ pub use manifest::{
     AclMode, ContainerGrant, ContainerPath, ContainerPathError, ImageId, JobCeilings, JobLimits,
     Manifest, ManifestError, ManifestLimits, ManifestProfile, ManifestRule, MilliCpus,
     ParseImageIdError, ParseNameError, PodMethod, ValidManifest, WorkspaceMode, MAX_CONTAINERS,
-    MAX_LABEL_CHARS, MIN_TIMEOUT_SECS,
+    MAX_LABEL_CHARS, MEMORY_STEP_BYTES, MIN_MEMORY_BYTES, MIN_TIMEOUT_SECS,
 };
 pub use members::{
     ArchiveResponse, Enforcement, MemberActionRequest, MemberView, ParseRemovalArchiveError,

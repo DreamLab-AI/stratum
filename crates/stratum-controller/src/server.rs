@@ -22,10 +22,13 @@ use crate::listener::{
     Connection, Limited, MAX_CONNECTIONS, REQUEST_BODY_TIMEOUT, REQUEST_HEAD_TIMEOUT,
 };
 use crate::pod::{FreeSpace, PodClient, StatvfsFreeSpace};
+use crate::proxyview::ProxyView;
 use crate::quota::{Measurer, MEASURE_INTERVAL};
+use crate::runner_client::{RunnerError, RunnerHandle};
 use crate::signer_client::{SignerBridge, SignerBridgeError};
-use crate::sockets::{self, GATE_SOCKET_NAME, TENANT_SOCKET_NAME};
+use crate::sockets::{self, GATE_SOCKET_NAME, PROXY_SOCKET_NAME, TENANT_SOCKET_NAME};
 use crate::statelock::StateLock;
+use crate::work::{OwnerLocks, WorkHandles};
 
 /// Most connections served at once on each controller socket: 64.
 pub const MAX_SOCKET_CONNECTIONS: usize = 64;
@@ -68,6 +71,44 @@ pub enum ProvisionFault {
     AfterPodCall,
 }
 
+/// Where a node runs isolated work (Step 3b-2): the runner's socket and the
+/// directory the controller binds `proxy.sock` in (`stratumd serve
+/// --runner-socket --proxy-socket-dir`). Work needs pods, so these are set
+/// through [`PodOptions::with_work`]; without them the node runs no work,
+/// binds no `proxy.sock`, and its workers return at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkOptions {
+    runner_socket: PathBuf,
+    proxy_socket_dir: PathBuf,
+}
+
+impl WorkOptions {
+    /// Groups the two settings. `runner_socket` is the runner's
+    /// `runner.sock` (in Compose, `/run/runner/runner.sock` on a read-only
+    /// bind); it need not exist at start, and an unreachable runner never
+    /// refuses the start. `proxy_socket_dir` is the directory shared
+    /// read-only with the proxy (in Compose, the `proxy-run` volume at
+    /// `/run/proxy`): `proxy.sock` is bound there alone, with mode `0600`,
+    /// and the start is refused if it is, holds, or lies inside the run
+    /// directory, the control directory or the state directory.
+    pub fn new(runner_socket: impl Into<PathBuf>, proxy_socket_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            runner_socket: runner_socket.into(),
+            proxy_socket_dir: proxy_socket_dir.into(),
+        }
+    }
+
+    /// Returns the runner socket path.
+    pub fn runner_socket(&self) -> &Path {
+        &self.runner_socket
+    }
+
+    /// Returns the directory holding `proxy.sock`.
+    pub fn proxy_socket_dir(&self) -> &Path {
+        &self.proxy_socket_dir
+    }
+}
+
 /// Where a node with pods keeps its sockets, its shared control files and
 /// its view of the pod server (`stratumd serve --run-dir --control-dir
 /// --pod-upstream --pod-data-dir`).
@@ -77,6 +118,7 @@ pub struct PodOptions {
     control_dir: PathBuf,
     pod_upstream: String,
     pod_data_dir: PathBuf,
+    work: Option<WorkOptions>,
 }
 
 impl PodOptions {
@@ -94,7 +136,21 @@ impl PodOptions {
             control_dir: control_dir.into(),
             pod_upstream: pod_upstream.into(),
             pod_data_dir: pod_data_dir.into(),
+            work: None,
         }
+    }
+
+    /// Runs isolated work too (Step 3b-2): the runner client, `proxy.sock`
+    /// and the work workers. Without this the node runs no work.
+    #[must_use]
+    pub fn with_work(mut self, work: WorkOptions) -> Self {
+        self.work = Some(work);
+        self
+    }
+
+    /// Returns the work settings, if the node runs work.
+    pub fn work(&self) -> Option<&WorkOptions> {
+        self.work.as_ref()
     }
 
     /// Returns the run directory holding `tenant.sock` and `gate.sock`.
@@ -414,6 +470,15 @@ pub(crate) struct AppInner {
     pub(crate) signer_retry_base: Duration,
     /// A test's injected stop in the application key fixture.
     pub(crate) app_key_fault: Option<AppKeyFault>,
+    /// The runner client; `None` when the node runs no work (read it
+    /// through `App::runner`).
+    pub(crate) runner: Option<RunnerHandle>,
+    /// The per-owner locks (lock order position 1; see `crate::work`).
+    pub(crate) owners: OwnerLocks,
+    /// The proxy's lease view tracker (engineer E's `proxyview.rs`).
+    pub(crate) proxy_view: ProxyView,
+    /// The three work workers' wake-ups.
+    pub(crate) work: WorkHandles,
     /// Becomes `true` once shutdown starts; background tasks, long polls
     /// and drain waits watch it.
     pub(crate) shutdown: watch::Sender<bool>,
@@ -516,6 +581,39 @@ impl ServerHandle {
     /// Returns the signer administration socket path.
     pub fn signer_admin_socket(&self) -> &Path {
         self.app.signer.socket()
+    }
+
+    /// Returns the runner socket path, or `None` when the node runs no
+    /// work (Step 3b-2).
+    pub fn runner_socket(&self) -> Option<&Path> {
+        self.app.runner().map(RunnerHandle::socket)
+    }
+
+    /// Asks the runner for `GET /v1/info` through the controller's own
+    /// runner handle (Step 3b-2), or `None` when the node runs no work. For
+    /// diagnostics and tests.
+    ///
+    /// # Errors
+    ///
+    /// [`RunnerError`] inside the `Some` when the runner refused, could not
+    /// be reached or answered malformed.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example(handle: stratum_controller::ServerHandle) {
+    /// match handle.runner_info().await {
+    ///     None => println!("no work on this node"),
+    ///     Some(Ok(info)) => println!("runner boot {}", info.boot),
+    ///     Some(Err(err)) => println!("runner unavailable: {err}"),
+    /// }
+    /// # }
+    /// ```
+    pub async fn runner_info(
+        &self,
+    ) -> Option<Result<stratum_work_wire::runner::Info, RunnerError>> {
+        let runner = self.app.runner()?.clone();
+        Some(runner.info().await)
     }
 
     /// Step 3b-1 fixture helper: creates an application key through the
@@ -740,9 +838,10 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
                 .config()
                 .canonical_origin()
                 .map(str::to_owned);
+            let state_dir = options.state_dir.clone();
             Some(
                 tokio::task::spawn_blocking(move || {
-                    prepare_pods(&pod_options, &backup_dir, origin.as_deref())
+                    prepare_pods(&pod_options, &backup_dir, &state_dir, origin.as_deref())
                 })
                 .await
                 .map_err(|_| BootError::Interrupted)??,
@@ -764,6 +863,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         );
     }
     let (shutdown, _) = watch::channel(false);
+    let (runner, proxy_view) = work_state(&options)?;
     let (pods, sockets) = match pod_setup {
         Some(setup) => {
             let (pods, sockets) = assemble_pods(setup, &options)?;
@@ -787,6 +887,10 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         pods,
         signer_retry_base: options.signer_retry_base,
         app_key_fault: options.app_key_fault,
+        runner,
+        owners: OwnerLocks::new(stratum_work_wire::lease::MonoNanos::now()),
+        proxy_view,
+        work: WorkHandles::default(),
         shutdown,
         state_lock: Mutex::new(Some(state_lock)),
     }));
@@ -799,15 +903,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
             .with_graceful_shutdown(until_shutdown(stop))
             .await
     });
-    let mut background = match sockets {
-        Some((tenant, gate)) => spawn_pod_tasks(&app, tenant, gate, options.head_timeout),
-        None => Vec::new(),
-    };
-    let key_sync = app.clone();
-    background.push(tokio::spawn(async move {
-        crate::keysync::run(key_sync).await;
-        Ok(())
-    }));
+    let background = spawn_background(&app, sockets, options.head_timeout);
     tracing::info!(%addr, node = %node_did, "stratumd listening");
     Ok(ServerHandle {
         addr,
@@ -835,33 +931,116 @@ fn lock_state_dir(
     StateLock::acquire(state_dir).map_err(BootError::StateLocked)
 }
 
-/// Serves the tenant and gate sockets and starts the reconciler and the
-/// free-space monitor; every task stops when shutdown begins.
-fn spawn_pod_tasks(
+/// The work state built before the server state (Step 3b-2): the runner
+/// handle on a node with work, and the lease view tracker with a fresh
+/// epoch and the start on the controller's monotonic clock.
+fn work_state(options: &ServeOptions) -> Result<(Option<RunnerHandle>, ProxyView), BootError> {
+    let runner = options
+        .pods
+        .as_ref()
+        .and_then(PodOptions::work)
+        .map(|work| RunnerHandle::new(&work.runner_socket));
+    let epoch = stratum_work_wire::Epoch::generate().map_err(|_| {
+        BootError::Socket(std::io::Error::other(
+            "no random source for the lease view epoch",
+        ))
+    })?;
+    Ok((runner, ProxyView::new(epoch, options.clock.monotonic())))
+}
+
+/// Starts every background task: the pod sockets and tasks on a node with
+/// pods, the key sync worker, and the work workers.
+fn spawn_background(
     app: &App,
-    tenant: tokio::net::UnixListener,
-    gate: tokio::net::UnixListener,
+    sockets: Option<PodSockets>,
     head_timeout: Duration,
 ) -> Vec<JoinHandle<std::io::Result<()>>> {
+    let mut background = match sockets {
+        Some(sockets) => spawn_pod_tasks(app, sockets, head_timeout),
+        None => Vec::new(),
+    };
+    let key_sync = app.clone();
+    background.push(tokio::spawn(async move {
+        crate::keysync::run(key_sync).await;
+        Ok(())
+    }));
+    background.extend(spawn_work_workers(app));
+    background
+}
+
+/// Starts the three work workers (Step 3b-2). Each returns at once on a
+/// node without a runner, and stops when shutdown begins.
+fn spawn_work_workers(app: &App) -> Vec<JoinHandle<std::io::Result<()>>> {
+    let scheduler = app.clone();
+    let reconcile = app.clone();
+    let enforce = app.clone();
+    vec![
+        tokio::spawn(async move {
+            crate::work::scheduler::run(scheduler).await;
+            Ok(())
+        }),
+        tokio::spawn(async move {
+            crate::work::reconcile::run(reconcile).await;
+            Ok(())
+        }),
+        tokio::spawn(async move {
+            crate::work::enforce::run(enforce).await;
+            Ok(())
+        }),
+    ]
+}
+
+/// Serves `router` on `listener` until shutdown.
+fn serve_socket(
+    app: &App,
+    listener: tokio::net::UnixListener,
+    router: axum::Router,
+    head_timeout: Duration,
+) -> JoinHandle<std::io::Result<()>> {
+    let router = router.into_make_service_with_connect_info::<Connection>();
+    let listener = Limited::new(listener, MAX_SOCKET_CONNECTIONS, head_timeout);
+    let stop = app.shutdown.subscribe();
+    tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(until_shutdown(stop))
+            .await
+    })
+}
+
+/// Serves the tenant and gate sockets (and `proxy.sock` on a node with
+/// work) and starts the reconciler and the free-space monitor; every task
+/// stops when shutdown begins.
+fn spawn_pod_tasks(
+    app: &App,
+    sockets: PodSockets,
+    head_timeout: Duration,
+) -> Vec<JoinHandle<std::io::Result<()>>> {
+    let PodSockets {
+        tenant,
+        gate,
+        proxy,
+    } = sockets;
     let mut background = Vec::new();
-    let tenant_router =
-        crate::api::tenant_router(app.clone()).into_make_service_with_connect_info::<Connection>();
-    let tenant = Limited::new(tenant, MAX_SOCKET_CONNECTIONS, head_timeout);
-    let stop = app.shutdown.subscribe();
-    background.push(tokio::spawn(async move {
-        axum::serve(tenant, tenant_router)
-            .with_graceful_shutdown(until_shutdown(stop))
-            .await
-    }));
-    let gate_router =
-        crate::api::gate_router(app.clone()).into_make_service_with_connect_info::<Connection>();
-    let gate = Limited::new(gate, MAX_SOCKET_CONNECTIONS, head_timeout);
-    let stop = app.shutdown.subscribe();
-    background.push(tokio::spawn(async move {
-        axum::serve(gate, gate_router)
-            .with_graceful_shutdown(until_shutdown(stop))
-            .await
-    }));
+    if let Some(proxy) = proxy {
+        background.push(serve_socket(
+            app,
+            proxy,
+            crate::api::proxy_router(app.clone()),
+            head_timeout,
+        ));
+    }
+    background.push(serve_socket(
+        app,
+        tenant,
+        crate::api::tenant_router(app.clone()),
+        head_timeout,
+    ));
+    background.push(serve_socket(
+        app,
+        gate,
+        crate::api::gate_router(app.clone()),
+        head_timeout,
+    ));
     let reconciler = app.clone();
     background.push(tokio::spawn(async move {
         crate::reconcile::run(reconciler).await;
@@ -880,12 +1059,17 @@ fn spawn_pod_tasks(
     background
 }
 
+/// The listeners of a node with pods.
+struct PodSockets {
+    tenant: tokio::net::UnixListener,
+    gate: tokio::net::UnixListener,
+    /// `proxy.sock`, on a node with work.
+    proxy: Option<tokio::net::UnixListener>,
+}
+
 /// Builds the state of a node with pods from what [`prepare_pods`] set up;
-/// returns it with the tenant and gate listeners.
-fn assemble_pods(
-    setup: PodSetup,
-    options: &ServeOptions,
-) -> Result<(Pods, (tokio::net::UnixListener, tokio::net::UnixListener)), BootError> {
+/// returns it with its listeners.
+fn assemble_pods(setup: PodSetup, options: &ServeOptions) -> Result<(Pods, PodSockets), BootError> {
     let pods = Pods {
         client: setup.client,
         directory: Directory::new(options.clock.monotonic()).map_err(BootError::Socket)?,
@@ -902,7 +1086,12 @@ fn assemble_pods(
         retry_base: options.provision_retry_base,
         fault: options.provision_fault,
     };
-    Ok((pods, (setup.tenant, setup.gate)))
+    let sockets = PodSockets {
+        tenant: setup.tenant,
+        gate: setup.gate,
+        proxy: setup.proxy,
+    };
+    Ok((pods, sockets))
 }
 
 /// What [`prepare_pods`] set up before the server state exists.
@@ -910,16 +1099,19 @@ struct PodSetup {
     client: PodClient,
     tenant: tokio::net::UnixListener,
     gate: tokio::net::UnixListener,
+    proxy: Option<tokio::net::UnixListener>,
     control_dir: PathBuf,
     pod_data_dir: PathBuf,
 }
 
 /// Prepares a node with pods: refuses a control directory the pod archive
 /// or a backup would contain, creates or loads the pod admin key, writes
-/// the canonical origin, and binds both sockets.
+/// the canonical origin, and binds both sockets, and `proxy.sock` in its
+/// own directory on a node with work.
 fn prepare_pods(
     options: &PodOptions,
     backup_dir: &Path,
+    state_dir: &Path,
     origin: Option<&str>,
 ) -> Result<PodSetup, BootError> {
     crate::fsutil::create_dir_all(&options.control_dir).map_err(BootError::StateDir)?;
@@ -936,11 +1128,42 @@ fn prepare_pods(
     }
     let tenant = sockets::bind(&options.run_dir, TENANT_SOCKET_NAME).map_err(BootError::Socket)?;
     let gate = sockets::bind(&options.run_dir, GATE_SOCKET_NAME).map_err(BootError::Socket)?;
+    let proxy = match &options.work {
+        Some(work) => Some(bind_proxy_socket(
+            &work.proxy_socket_dir,
+            &[&options.run_dir, &control_dir, state_dir],
+        )?),
+        None => None,
+    };
     Ok(PodSetup {
         client: PodClient::new(&options.pod_upstream, key),
         tenant,
         gate,
+        proxy,
         control_dir,
         pod_data_dir,
     })
+}
+
+/// Binds `proxy.sock` in `dir` (Step 3b-2, plan §3.8): created if missing,
+/// bound as the other sockets are (temporary name, mode `0600`, rename; a
+/// stale socket is replaced, any other file refuses). The proxy mounts
+/// `dir`, so the start is refused when `dir` is, holds or lies inside any
+/// of `private` (the run, control and state directories): the proxy must
+/// not reach `gate.sock`, `tenant.sock`, the pod admin key or the store.
+fn bind_proxy_socket(dir: &Path, private: &[&Path]) -> Result<tokio::net::UnixListener, BootError> {
+    crate::fsutil::create_dir_all(dir).map_err(BootError::Socket)?;
+    let shared = std::fs::canonicalize(dir).map_err(BootError::Socket)?;
+    for other in private {
+        let Ok(other) = std::fs::canonicalize(other) else {
+            continue;
+        };
+        if shared.starts_with(&other) || other.starts_with(&shared) {
+            return Err(BootError::Socket(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the proxy socket directory must be its own directory, apart from the run, control and state directories",
+            )));
+        }
+    }
+    sockets::bind(&shared, PROXY_SOCKET_NAME).map_err(BootError::Socket)
 }

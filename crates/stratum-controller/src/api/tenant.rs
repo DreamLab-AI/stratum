@@ -327,6 +327,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/v1/admission/redeem", post(redeem_route))
         .route("/api/v1/admission/operation", get(operation_route))
         .route("/api/v1/admission/confirm", post(confirm_route))
+        .merge(super::installations::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(app.clone(), enforce))

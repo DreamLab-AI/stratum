@@ -1,0 +1,669 @@
+//! The runner's behaviour behind each `runner.sock` route.
+//!
+//! # Ordering ("What stopped means", rule 2)
+//!
+//! Every call that names an owner, or a lease (whose owner the runner looks
+//! up), takes that owner's lock, a fair (first in, first out) async mutex,
+//! so calls for one owner run one at a time in arrival order. A list for an
+//! owner therefore waits for any create for that owner that arrived before
+//! it, and a stop or remove for a lease whose create is still queued or
+//! running waits for that create, because the lease's owner is registered
+//! the moment the create arrives. An unscoped list (no `owner`) waits for
+//! every owner's call in progress: each owner call holds a shared lock that
+//! the unscoped list takes exclusively.
+//!
+//! # `not_after`
+//!
+//! A create is begun only once its owner's lock is held. At that moment the
+//! runner reads `CLOCK_MONOTONIC` and refuses the create (409
+//! `create_expired`) if `not_after` has passed, however long it waited in
+//! the queue. A create still waiting for the lock when its caller
+//! disconnects is dropped and never begun; once begun it runs to its end in
+//! its own task, so a disconnect cannot leave a container half made.
+//!
+//! # Its own containers only
+//!
+//! The runner acts only on containers whose `org.stratum.node` label is its
+//! own node DID. A container of another node is never reported, stopped or
+//! removed, even if the daemon's list filter were ignored.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use stratum_node_core::{DidNostr, ErrorCode, ImageId, InstallationId};
+use stratum_work_wire::lease::{LeaseId, MonoNanos};
+use stratum_work_wire::runner::{
+    container_name, ContainerEntry, ContainerList, ContainerState, CreateRequest, Created,
+    DaemonInfo, ImageFacts, Info, OwnerStopped, RemainingContainer, Removed, RunLimits, Stopped,
+    LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER,
+};
+use stratum_work_wire::BootId;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
+use tokio::task::JoinSet;
+
+use crate::backend::{ContainerFacts, ContainerId, RuntimeBackend};
+use crate::cgroup::{CgroupLimits, CgroupReader};
+use crate::profile::{build_spec, expected, STOP_GRACE};
+use crate::refusal::Refusal;
+use crate::validate::{validate, Ceilings};
+
+/// What the runner is started with.
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    /// The node DID; every container carries it in `org.stratum.node`.
+    pub node: DidNostr,
+    /// The lease bridge directory, as the tenant daemon resolves it.
+    pub lease_bridge: String,
+    /// The runner's ceilings.
+    pub ceilings: Ceilings,
+}
+
+/// Why the runner refuses to start (E3b.14).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StartError {
+    /// The daemon could not be asked for its facts.
+    #[error("the tenant daemon did not answer its info call")]
+    DaemonUnavailable,
+    /// The daemon has `live-restore` on: a daemon restart would not end job
+    /// containers, and the recovery rules assume it does.
+    #[error("the tenant daemon has live-restore on; it must be off")]
+    LiveRestoreOn,
+    /// The daemon does not report cgroup version 2.
+    #[error("the tenant daemon reports cgroup version {0}; version 2 is required")]
+    CgroupVersion(u32),
+    /// The daemon's cgroup driver is not systemd.
+    #[error("the tenant daemon's cgroup driver is {0:?}; systemd is required")]
+    CgroupDriver(String),
+    /// The daemon's security options do not list seccomp.
+    #[error("the tenant daemon's security options do not list seccomp")]
+    NoSeccomp,
+    /// No boot identifier could be drawn.
+    #[error("the operating system's random source is unavailable")]
+    NoRandom,
+}
+
+/// Checks the daemon's facts against what the runner requires.
+///
+/// # Errors
+///
+/// The first [`StartError`] that applies, in the order live-restore,
+/// cgroup version, cgroup driver, seccomp.
+pub fn check_daemon(daemon: &DaemonInfo) -> Result<(), StartError> {
+    if daemon.live_restore {
+        return Err(StartError::LiveRestoreOn);
+    }
+    if daemon.cgroup_version != 2 {
+        return Err(StartError::CgroupVersion(daemon.cgroup_version));
+    }
+    if daemon.cgroup_driver != "systemd" {
+        return Err(StartError::CgroupDriver(daemon.cgroup_driver.clone()));
+    }
+    let seccomp = daemon
+        .security_options
+        .iter()
+        .any(|option| option == "seccomp" || option.split(',').any(|part| part == "name=seccomp"));
+    if !seccomp {
+        return Err(StartError::NoSeccomp);
+    }
+    Ok(())
+}
+
+/// The per-owner locks.
+#[derive(Debug, Default)]
+struct OwnerLocks {
+    map: Mutex<HashMap<DidNostr, Arc<AsyncMutex<()>>>>,
+}
+
+impl OwnerLocks {
+    fn get(&self, owner: DidNostr) -> Arc<AsyncMutex<()>> {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(map.entry(owner).or_default())
+    }
+
+    /// Drops the owner's entry when no call holds or waits for it.
+    fn release(&self, owner: DidNostr, lock: &Arc<AsyncMutex<()>>) {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        // Two references: the map's and `lock`. Nobody else waits.
+        if Arc::strong_count(lock) == 2 {
+            map.remove(&owner);
+        }
+    }
+}
+
+/// The leases whose create has arrived and not finished, with their owner.
+#[derive(Debug, Default)]
+struct Pending {
+    map: Mutex<HashMap<LeaseId, (DidNostr, usize)>>,
+}
+
+impl Pending {
+    fn owner(&self, lease: &LeaseId) -> Option<DidNostr> {
+        let map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(lease).map(|(owner, _)| *owner)
+    }
+}
+
+/// A registration in [`Pending`], removed when dropped.
+#[derive(Debug)]
+struct PendingGuard {
+    pending: Arc<Pending>,
+    lease: LeaseId,
+}
+
+impl PendingGuard {
+    fn register(pending: &Arc<Pending>, lease: LeaseId, owner: DidNostr) -> Self {
+        let mut map = pending.map.lock().unwrap_or_else(PoisonError::into_inner);
+        map.entry(lease).or_insert((owner, 0)).1 += 1;
+        drop(map);
+        Self {
+            pending: Arc::clone(pending),
+            lease,
+        }
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .pending
+            .map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&self.lease) {
+            entry.1 = entry.1.saturating_sub(1);
+            if entry.1 == 0 {
+                map.remove(&self.lease);
+            }
+        }
+    }
+}
+
+/// The locks one owner's call holds: the shared all-owners lock, then the
+/// owner's own. Dropping it releases both and prunes the owner's entry.
+#[derive(Debug)]
+struct OwnerTurn {
+    guard: Option<OwnedMutexGuard<()>>,
+    _all: OwnedRwLockReadGuard<()>,
+    locks: Arc<OwnerLocks>,
+    owner: DidNostr,
+    lock: Option<Arc<AsyncMutex<()>>>,
+}
+
+impl Drop for OwnerTurn {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        if let Some(lock) = self.lock.take() {
+            self.locks.release(self.owner, &lock);
+        }
+    }
+}
+
+/// The runner: the tenant daemon behind the fixed profile.
+#[derive(Debug)]
+pub struct Runner<B, C> {
+    node: DidNostr,
+    node_label: String,
+    lease_bridge: String,
+    ceilings: Ceilings,
+    boot: BootId,
+    backend: B,
+    cgroup: C,
+    locks: Arc<OwnerLocks>,
+    all: Arc<RwLock<()>>,
+    pending: Arc<Pending>,
+}
+
+impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
+    /// Asks the daemon for its facts and refuses to start unless
+    /// `live-restore` is off, the cgroup version is 2, the driver is
+    /// systemd and the security options list seccomp.
+    ///
+    /// # Errors
+    ///
+    /// A [`StartError`].
+    pub async fn start(config: RunnerConfig, backend: B, cgroup: C) -> Result<Self, StartError> {
+        let daemon = backend
+            .info()
+            .await
+            .map_err(|_| StartError::DaemonUnavailable)?;
+        check_daemon(&daemon)?;
+        let boot = BootId::generate().map_err(|_| StartError::NoRandom)?;
+        Ok(Self {
+            node_label: config.node.to_string(),
+            node: config.node,
+            lease_bridge: config.lease_bridge,
+            ceilings: config.ceilings,
+            boot,
+            backend,
+            cgroup,
+            locks: Arc::default(),
+            all: Arc::default(),
+            pending: Arc::default(),
+        })
+    }
+
+    /// The node DID.
+    pub fn node(&self) -> &DidNostr {
+        &self.node
+    }
+
+    /// This runner process's boot identifier.
+    pub fn boot(&self) -> BootId {
+        self.boot
+    }
+
+    /// The backend.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    async fn owner_turn(&self, owner: DidNostr) -> OwnerTurn {
+        let all = Arc::clone(&self.all).read_owned().await;
+        let lock = self.locks.get(owner);
+        let guard = Arc::clone(&lock).lock_owned().await;
+        OwnerTurn {
+            guard: Some(guard),
+            _all: all,
+            locks: Arc::clone(&self.locks),
+            owner,
+            lock: Some(lock),
+        }
+    }
+
+    fn ours(&self, facts: &ContainerFacts) -> bool {
+        facts.labels.get(LABEL_NODE) == Some(&self.node_label)
+    }
+
+    /// The container named for `lease` on this node, if it carries this
+    /// node's label.
+    async fn own_container(&self, lease: &LeaseId) -> Result<Option<ContainerFacts>, Refusal> {
+        let name = container_name(&self.node, lease);
+        let found = self.backend.inspect(&name).await?;
+        Ok(found.filter(|facts| self.ours(facts)))
+    }
+
+    /// `GET /v1/info`.
+    ///
+    /// # Errors
+    ///
+    /// 503 `daemon_unavailable` or 502 `daemon_error`.
+    pub async fn info(&self) -> Result<Info, Refusal> {
+        let daemon = self.backend.info().await?;
+        let images = self.backend.images().await?;
+        Ok(Info {
+            boot: self.boot,
+            node: self.node,
+            daemon,
+            images,
+            slots: Vec::new(),
+        })
+    }
+
+    /// `GET /v1/images/{image_id}`.
+    ///
+    /// # Errors
+    ///
+    /// 404 `image_absent`; 503 or 502 for the daemon.
+    pub async fn image(&self, image: &ImageId) -> Result<ImageFacts, Refusal> {
+        self.backend.image(image).await?.ok_or(
+            Refusal::code(
+                ErrorCode::IMAGE_ABSENT,
+                "the image is not on the tenant daemon",
+            )
+            .with_status(404),
+        )
+    }
+
+    /// `POST /v1/containers`.
+    ///
+    /// # Errors
+    ///
+    /// 400 `bad_request` (validation); 409 `create_expired`,
+    /// `container_identity_conflict`, `image_absent`, `image_has_volumes`;
+    /// 503 or 502 for the daemon, when the outcome may be unknown.
+    pub async fn create(self: &Arc<Self>, request: CreateRequest) -> Result<Created, Refusal> {
+        validate(&request, &self.ceilings)?;
+        let pending = PendingGuard::register(&self.pending, request.lease, request.owner);
+        let turn = self.owner_turn(request.owner).await;
+        // The create is begun here, and not before.
+        if request.not_after.has_passed(MonoNanos::now()) {
+            tracing::info!(lease = %request.lease, "create refused: past its not_after");
+            return Err(Refusal::code(
+                ErrorCode::CREATE_EXPIRED,
+                "the create was not begun before its not_after",
+            ));
+        }
+        let this = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let answer = this.create_begun(&request).await;
+            drop(turn);
+            drop(pending);
+            answer
+        });
+        task.await.unwrap_or(Err(Refusal {
+            status: 500,
+            code: "internal",
+            message: "the create task failed",
+            field: None,
+        }))
+    }
+
+    async fn create_begun(&self, request: &CreateRequest) -> Result<Created, Refusal> {
+        let spec = build_spec(&self.node, &self.lease_bridge, request);
+        let profile = expected(&spec);
+        if let Some(existing) = self.backend.inspect(&spec.name).await? {
+            let labels_match = spec
+                .labels
+                .iter()
+                .all(|(key, value)| existing.labels.get(key) == Some(value));
+            let differences = existing.profile.differences(&profile);
+            if !labels_match || !differences.is_empty() {
+                tracing::warn!(
+                    lease = %request.lease,
+                    labels_match,
+                    ?differences,
+                    "create refused: the name exists with another identity"
+                );
+                return Err(Refusal::code(
+                    ErrorCode::CONTAINER_IDENTITY_CONFLICT,
+                    "a container with this name exists with other labels or another profile",
+                ));
+            }
+            return self.resume_existing(existing, &request.limits).await;
+        }
+        match self.backend.image(&request.image_id).await? {
+            None => {
+                return Err(Refusal::code(
+                    ErrorCode::IMAGE_ABSENT,
+                    "the image is not on the tenant daemon",
+                ))
+            }
+            Some(facts) if !facts.volumes.is_empty() => {
+                return Err(Refusal::code(
+                    ErrorCode::IMAGE_HAS_VOLUMES,
+                    "the image's configuration declares a volume",
+                ))
+            }
+            Some(_) => {}
+        }
+        let handle = match self.backend.create(&spec).await {
+            Ok(handle) => handle,
+            Err(err) => {
+                tracing::warn!(lease = %request.lease, error = %err, "create failed");
+                self.discard_named(&spec.name).await;
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = self.backend.start(&handle.id).await {
+            tracing::warn!(lease = %request.lease, error = %err, "start failed");
+            self.discard(&handle.id).await;
+            return Err(err.into());
+        }
+        tracing::info!(lease = %request.lease, id = %handle.id, "container started");
+        self.verify_limits(&handle.id, &spec.name, &request.limits)
+            .await
+    }
+
+    /// A create for a name that exists with the same identity: report it,
+    /// starting it first if it was created and never started.
+    async fn resume_existing(
+        &self,
+        existing: ContainerFacts,
+        limits: &RunLimits,
+    ) -> Result<Created, Refusal> {
+        match existing.state {
+            ContainerState::Created => {
+                self.backend.start(&existing.id).await?;
+                self.verify_limits(&existing.id, &existing.name, limits)
+                    .await
+            }
+            ContainerState::Running => {
+                self.verify_limits(&existing.id, &existing.name, limits)
+                    .await
+            }
+            _ => Ok(Created {
+                name: existing.name,
+                id: existing.id.as_str().to_owned(),
+                state: existing.state,
+                limits_verified: false,
+            }),
+        }
+    }
+
+    /// Reads the four limit files by full ID and kills the container if any
+    /// is missing or differs (E3b.15).
+    async fn verify_limits(
+        &self,
+        id: &ContainerId,
+        name: &str,
+        limits: &RunLimits,
+    ) -> Result<Created, Refusal> {
+        let wanted = CgroupLimits::expected(limits);
+        let verified = match self.cgroup.read(id) {
+            Ok(read) => {
+                let mismatches = read.mismatches(&wanted);
+                if !mismatches.is_empty() {
+                    tracing::warn!(%id, ?mismatches, "limits not applied");
+                }
+                mismatches.is_empty()
+            }
+            Err(err) => {
+                tracing::warn!(%id, error = %err, "limits not readable");
+                false
+            }
+        };
+        if !verified {
+            // An unknown outcome if the kill fails: the caller must not
+            // count this container as stopped.
+            self.backend.kill(id).await?;
+        }
+        let state = match self.backend.inspect(name).await? {
+            Some(facts) => facts.state,
+            None => ContainerState::Absent,
+        };
+        Ok(Created {
+            name: name.to_owned(),
+            id: id.as_str().to_owned(),
+            state,
+            limits_verified: verified,
+        })
+    }
+
+    /// Best effort after a failed create: remove whatever the daemon made
+    /// under this name, if it is this node's.
+    async fn discard_named(&self, name: &str) {
+        if let Ok(Some(facts)) = self.backend.inspect(name).await {
+            if self.ours(&facts) {
+                self.discard(&facts.id).await;
+            }
+        }
+    }
+
+    async fn discard(&self, id: &ContainerId) {
+        if let Err(err) = self.backend.kill(id).await {
+            tracing::warn!(%id, error = %err, "kill after a failed create failed");
+        }
+        if let Err(err) = self.backend.remove(id).await {
+            tracing::warn!(%id, error = %err, "remove after a failed create failed");
+        }
+    }
+
+    /// The owner of `lease`: from a create in progress, else from the
+    /// container's label.
+    async fn owner_of(&self, lease: &LeaseId) -> Result<Option<DidNostr>, Refusal> {
+        if let Some(owner) = self.pending.owner(lease) {
+            return Ok(Some(owner));
+        }
+        let found = self.own_container(lease).await?;
+        Ok(found.and_then(|facts| {
+            facts
+                .labels
+                .get(LABEL_OWNER)
+                .and_then(|hex| DidNostr::from_hex(hex).ok())
+        }))
+    }
+
+    /// Ends one container: a running one is stopped (SIGTERM, 10 s,
+    /// SIGKILL); one created and never started is removed, since it never
+    /// ran.
+    async fn end(&self, facts: &ContainerFacts) -> Result<(), Refusal> {
+        match facts.state {
+            ContainerState::Running => self.backend.stop(&facts.id, STOP_GRACE).await?,
+            ContainerState::Created => self.backend.remove(&facts.id).await?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `POST /v1/containers/{lease}/stop`.
+    ///
+    /// # Errors
+    ///
+    /// 404 `not_found` when this node has no container for the lease; 503
+    /// or 502 for the daemon.
+    pub async fn stop(&self, lease: &LeaseId) -> Result<Stopped, Refusal> {
+        let not_found = Refusal::not_found("no container of this node for that lease");
+        let owner = self.owner_of(lease).await?.ok_or(not_found)?;
+        let _turn = self.owner_turn(owner).await;
+        let facts = self.own_container(lease).await?.ok_or(not_found)?;
+        self.end(&facts).await?;
+        tracing::info!(%lease, "container stopped");
+        Ok(match self.own_container(lease).await? {
+            Some(after) => Stopped {
+                state: after.state,
+                exit_code: after.exit_code,
+            },
+            None => Stopped {
+                state: ContainerState::Absent,
+                exit_code: None,
+            },
+        })
+    }
+
+    /// The owner's containers on this node.
+    async fn owner_containers(&self, owner: &DidNostr) -> Result<Vec<ContainerFacts>, Refusal> {
+        let hex = owner.to_hex();
+        let all = self.backend.list(&self.node).await?;
+        Ok(all
+            .into_iter()
+            .filter(|facts| self.ours(facts) && facts.labels.get(LABEL_OWNER) == Some(&hex))
+            .collect())
+    }
+
+    /// `POST /v1/owners/{pk}/stop`: stops every container of the owner, of
+    /// every generation, at once, then lists what remains.
+    ///
+    /// # Errors
+    ///
+    /// 503 or 502 for the daemon: then nothing is known to have stopped.
+    pub async fn stop_owner(self: &Arc<Self>, owner: &DidNostr) -> Result<OwnerStopped, Refusal> {
+        let _turn = self.owner_turn(*owner).await;
+        let containers = self.owner_containers(owner).await?;
+        let mut stops = JoinSet::new();
+        for facts in containers.into_iter().filter(|f| f.state.may_run()) {
+            let this = Arc::clone(self);
+            stops.spawn(async move { this.end(&facts).await });
+        }
+        let mut failed = None;
+        while let Some(joined) = stops.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(refusal)) => failed = Some(refusal),
+                Err(_) => {
+                    failed = Some(Refusal {
+                        status: 500,
+                        code: "internal",
+                        message: "a stop task failed",
+                        field: None,
+                    });
+                }
+            }
+        }
+        if let Some(refusal) = failed {
+            return Err(refusal);
+        }
+        let remaining = self
+            .owner_containers(owner)
+            .await?
+            .into_iter()
+            .filter_map(|facts| {
+                let lease = facts.labels.get(LABEL_LEASE)?.parse::<LeaseId>().ok()?;
+                Some(RemainingContainer {
+                    lease,
+                    state: facts.state,
+                })
+            })
+            .collect();
+        tracing::info!(owner = %owner.to_hex(), "owner stopped");
+        Ok(OwnerStopped { remaining })
+    }
+
+    /// `GET /v1/containers[?owner=<pk>]`.
+    ///
+    /// # Errors
+    ///
+    /// 503 or 502 for the daemon.
+    pub async fn list(&self, owner: Option<&DidNostr>) -> Result<ContainerList, Refusal> {
+        let facts = if let Some(owner) = owner {
+            let _turn = self.owner_turn(*owner).await;
+            self.owner_containers(owner).await?
+        } else {
+            let _all = self.all.write().await;
+            self.backend
+                .list(&self.node)
+                .await?
+                .into_iter()
+                .filter(|facts| self.ours(facts))
+                .collect()
+        };
+        let containers = facts
+            .iter()
+            .filter_map(|facts| {
+                let entry = entry(facts);
+                if entry.is_none() {
+                    tracing::warn!(name = %facts.name, "a container of this node has malformed labels");
+                }
+                entry
+            })
+            .collect();
+        Ok(ContainerList { containers })
+    }
+
+    /// `DELETE /v1/containers/{lease}`. Removing a container that is gone
+    /// succeeds.
+    ///
+    /// # Errors
+    ///
+    /// 409 `conflict` while it runs; 503 or 502 for the daemon.
+    pub async fn remove(&self, lease: &LeaseId) -> Result<Removed, Refusal> {
+        let Some(owner) = self.owner_of(lease).await? else {
+            return Ok(Removed {});
+        };
+        let _turn = self.owner_turn(owner).await;
+        let Some(facts) = self.own_container(lease).await? else {
+            return Ok(Removed {});
+        };
+        if facts.state == ContainerState::Running {
+            return Err(Refusal::conflict("the container is running"));
+        }
+        self.backend.remove(&facts.id).await?;
+        tracing::info!(%lease, "container removed");
+        Ok(Removed {})
+    }
+}
+
+/// A container as `GET /v1/containers` lists it, from its labels.
+fn entry(facts: &ContainerFacts) -> Option<ContainerEntry> {
+    let label = |key: &str| facts.labels.get(key).map(String::as_str);
+    Some(ContainerEntry {
+        lease: label(LABEL_LEASE)?.parse().ok()?,
+        owner: DidNostr::from_hex(label(LABEL_OWNER)?).ok()?,
+        generation: label(LABEL_GENERATION)?.parse().ok()?,
+        installation: label(LABEL_INSTALLATION)?.parse::<InstallationId>().ok()?,
+        state: facts.state,
+        started_at: facts.started_at,
+        exit_code: facts.exit_code,
+        slot: None,
+    })
+}

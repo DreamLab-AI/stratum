@@ -2,6 +2,7 @@
 //! `stratum-pod-launch`, and `stratum-gate`) in their own directories, and
 //! the `stratum` client driving them.
 
+use std::ffi::OsString;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -299,6 +300,12 @@ pub(crate) enum Upstream {
 #[derive(Debug)]
 pub(crate) struct Stack {
     pub(crate) pod_port: u16,
+    /// The gate's proxy-listener port, chosen once so that a pod proxy,
+    /// which is told the address at its own start, still reaches a
+    /// restarted gate.
+    proxy_port: u16,
+    /// Extra flags for every `stratumd serve` of this stack.
+    controller_args: Vec<OsString>,
     pub(crate) node_did: String,
     pub(crate) admin_key: PathBuf,
     pub(crate) gate_boot: String,
@@ -327,7 +334,17 @@ impl Stack {
 
     /// As [`Stack::fresh`], with the gate's upstream chosen.
     pub(crate) fn fresh_with(upstream: Upstream, sets: &[&str]) -> Self {
-        let mut stack = Self::start_unclaimed_with(upstream);
+        Self::fresh_inner(upstream, Vec::new(), sets)
+    }
+
+    /// As [`Stack::fresh`], with `args` appended to every `stratumd serve`
+    /// from the first one on (the work stack's runner and proxy sockets).
+    pub(crate) fn fresh_with_controller_args(args: Vec<OsString>, sets: &[&str]) -> Self {
+        Self::fresh_inner(Upstream::Direct, args, sets)
+    }
+
+    fn fresh_inner(upstream: Upstream, controller_args: Vec<OsString>, sets: &[&str]) -> Self {
+        let mut stack = Self::start_unclaimed_inner(upstream, controller_args);
         let mut all = vec![
             format!("node.canonical_origin={ORIGIN}"),
             format!("storage.backup_dir={}", stack.dirs.backups.display()),
@@ -360,10 +377,15 @@ impl Stack {
 
     /// As [`Stack::start_unclaimed`], with the gate's upstream chosen.
     pub(crate) fn start_unclaimed_with(upstream: Upstream) -> Self {
+        Self::start_unclaimed_inner(upstream, Vec::new())
+    }
+
+    fn start_unclaimed_inner(upstream: Upstream, controller_args: Vec<OsString>) -> Self {
         let dirs = Dirs::new();
         let admin_key = dirs.work.join("admin.nsec");
         stratum(&["key", "generate", "--out", path_str(&admin_key)]).ok();
         let mut stack = Self::on(dirs, admin_key);
+        stack.controller_args = controller_args;
         if matches!(upstream, Upstream::Recorded | Upstream::RecordedBoth) {
             stack.recorder = Some(Recorder::start(stack.pod_addr()));
         }
@@ -381,6 +403,8 @@ impl Stack {
     pub(crate) fn on(dirs: Dirs, admin_key: PathBuf) -> Self {
         Self {
             pod_port: free_port(),
+            proxy_port: free_port(),
+            controller_args: Vec::new(),
             node_did: String::new(),
             admin_key,
             gate_boot: String::new(),
@@ -433,6 +457,12 @@ impl Stack {
             "stratum-signer exits cleanly: {status}\n{}",
             proc.logs()
         );
+    }
+
+    /// Kills `stratum-signer` at once (SIGKILL), with no clean exit to
+    /// assert.
+    pub(crate) fn kill_signer(&mut self) {
+        self.signer.take().expect("signer running").kill();
     }
 
     /// Configures `stratum-signer`'s export recipients via the real
@@ -496,7 +526,8 @@ impl Stack {
             .arg("--pod-upstream")
             .arg(pod_upstream.to_string())
             .arg("--pod-data-dir")
-            .arg(&self.dirs.pods);
+            .arg(&self.dirs.pods)
+            .args(&self.controller_args);
         let mut proc = Proc::spawn("stratumd", command, &self.dirs.logs);
         let (addr, did) = proc.wait_line(Stream::Stdout, START, |line| {
             let rest = line.strip_prefix("listening on http://")?;
@@ -520,6 +551,12 @@ impl Stack {
             "stratumd exits cleanly: {status}\n{}",
             proc.logs()
         );
+        self.api = None;
+    }
+
+    /// Kills `stratumd` at once (SIGKILL), with no clean exit to assert.
+    pub(crate) fn kill_controller(&mut self) {
+        self.controller.take().expect("controller running").kill();
         self.api = None;
     }
 
@@ -577,7 +614,8 @@ impl Stack {
         let mut command = Command::new(&binaries().gate);
         command
             .args(["--listen", "127.0.0.1:0"])
-            .args(["--proxy-listen", "127.0.0.1:0"])
+            .arg("--proxy-listen")
+            .arg(format!("127.0.0.1:{}", self.proxy_port))
             .arg("--upstream")
             .arg(upstream.to_string())
             .arg("--run-dir")
@@ -606,6 +644,13 @@ impl Stack {
     pub(crate) fn stop_gate(&mut self) {
         let mut proc = self.gate.take().expect("gate running");
         proc.terminate();
+        self.gate_addr = None;
+        self.proxy_gate_addr = None;
+    }
+
+    /// Kills the gate at once (SIGKILL).
+    pub(crate) fn kill_gate(&mut self) {
+        self.gate.take().expect("gate running").kill();
         self.gate_addr = None;
         self.proxy_gate_addr = None;
     }

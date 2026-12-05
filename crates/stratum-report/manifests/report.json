@@ -1,0 +1,13 @@
+{
+  "name": "stratum-report",
+  "version": "0.1.0-alpha.3",
+  "image_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "profile": "job",
+  "containers": [
+    { "path": "reports-input/", "modes": ["Read"], "operations": ["GET", "HEAD"] },
+    { "path": "reports/", "modes": ["Read", "Write"], "operations": ["GET", "HEAD", "PUT"] }
+  ],
+  "workspace": "none",
+  "max_body_bytes": 65536,
+  "limits": { "cpus": 0.5, "memory_bytes": 134217728, "pids": 32, "tmp_bytes": 16777216, "timeout_secs": 600 }
+}

@@ -9,7 +9,7 @@
 //! | 4 | `status`: the node is `degraded` |
 //! | 5 | The node sent a response that does not follow the API contract |
 //! | 6 | Changes were previewed but not applied: no confirmation |
-//! | 7 | A local check refused the node's answer (claim body, manifest signature, admission notice, probe), or a profile card that does not name its owner |
+//! | 7 | A local check refused the node's answer (claim body, manifest signature, admission notice, probe, an offered grant the manifest does not render), a profile card that does not name its owner, or an ACL that would give an application `Control` |
 //! | 8 | A bounded wait ran out: `join` (the pod was not provisioned within `--wait-secs`) or `member suspend --wait` (the suspension was not yet enforced) |
 //! | 9 | `export`: the archive was written, but an entry changed, vanished or was skipped during the walk |
 //! | 10 | Server error `bad_request` |
@@ -40,11 +40,18 @@
 //! | 35 | Server error `archive_required` (`member remove` needs an archive from the current suspension) |
 //! | 36 | Server error `pod_data_present` (the key's earlier pod data has not been purged) |
 //! | 38 | Server error `pod_unavailable` (the pod server cannot be reached, or the node has no pods) |
+//! | 39 | Server error `workspace_unavailable` (an installation asked for a workspace and no slot is available) |
+//! | 40 | Server error `application_unavailable` (the application is not `approved`) |
+//! | 41 | Server error `image_absent` or `image_has_volumes` (approval found the image missing from the tenant daemon, or declaring a volume) |
+//! | 42 | `app install`: a container's ACL did not read back as written, or consent was refused (by the node, or because the installation stopped being `pending_consent`); consent was not sent or not recorded, and what was written was removed |
+//! | 43 | `app withdraw` or `app cleanup`: the grant's ACL cleanup is still pending for at least one container |
+//! | 44 | An ACL the client would have to rewrite holds a statement it does not evaluate; nothing was written to that ACL |
 //! | 64 | Invalid command line |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
-//! which is only the gate's log name for the decision; the gate answers an
-//! expired lease with `gate_unavailable` (26).
+//! when that was only the gate's log name for a decision. `lease_expired` is
+//! now the pod proxy's 503 to a job, one of the [`JOB_ONLY_CODES`] no person
+//! meets, and like them exits 21 if it ever reaches the client.
 
 /// Success. For `status`, the node is `ready`.
 pub const OK: u8 = 0;
@@ -60,7 +67,9 @@ pub const DEGRADED: u8 = 4;
 pub const PROTOCOL: u8 = 5;
 /// Changes were previewed but not applied because nothing confirmed them.
 pub const NOT_CONFIRMED: u8 = 6;
-/// A local check refused the node's answer.
+/// A local check refused the node's answer (including an offered grant the
+/// manifest does not render), or the client refused to write an ACL that
+/// would give an application `Control`.
 pub const REFUSED: u8 = 7;
 /// A bounded wait ran out. For `join`, the pod was not provisioned within
 /// the wait; rerun `join` to continue. For `member suspend --wait`, the
@@ -153,8 +162,71 @@ pub const POD_DATA_PRESENT: u8 = 36;
 /// reached or broke off (from the gate), or the node runs without pods or
 /// has no canonical origin yet (from the controller).
 pub const POD_UNAVAILABLE: u8 = 38;
+/// Server error `workspace_unavailable` (HTTP 409): the installation asked
+/// for a workspace and the node has no slot for it. In Step 3b-2 every
+/// workspace mode other than `none` gets this answer.
+pub const WORKSPACE_UNAVAILABLE: u8 = 39;
+/// Server error `application_unavailable` (HTTP 409): the application is
+/// withdrawn or disabled, so it cannot be installed.
+pub const APPLICATION_UNAVAILABLE: u8 = 40;
+/// Server error `image_absent` or `image_has_volumes` (HTTP 409): approval
+/// found the manifest's image ID missing from the tenant daemon, or found
+/// that the image declares a volume.
+pub const IMAGE_REFUSED: u8 = 41;
+/// `app install` did not complete its consent: a container's ACL did not
+/// read back as written, the installation stopped being `pending_consent`
+/// before a write, or the node refused the consent. Consent was not sent,
+/// or not recorded, and the client removed what it had written (the error
+/// lists anything it could not remove).
+pub const GRANT_NOT_CONFIRMED: u8 = 42;
+/// `app withdraw` or `app cleanup`: the withdrawn grant's ACL cleanup is
+/// still pending for at least one container; run `stratum app cleanup`
+/// again.
+pub const CLEANUP_PENDING: u8 = 43;
+/// An ACL the client would have to rewrite holds a statement it does not
+/// evaluate (an `acl:agentGroup`, an `acl:origin`, an agent class other than
+/// `foaf:Agent`, an unknown predicate or type, an ACL that is not Turtle);
+/// nothing was written to that ACL.
+pub const ACL_NOT_EVALUATED: u8 = 44;
 /// The command line could not be parsed.
 pub const USAGE: u8 = 64;
+
+/// The server error codes no person meets, which therefore have no exit code
+/// of their own and fall to [`UNKNOWN_SERVER_ERROR`] (21) if they ever reach
+/// the client.
+///
+/// The first ten are the answers a job sees on its lease socket: the pod
+/// proxy's own refusals (`lease_revoked`, `outside_grant`, `lease_starting`,
+/// `lease_expired`, `busy`, `pod_auth_refused`) and the signer's refusals the
+/// proxy relays (`key_disabled`, `no_window`, `outside_pod`,
+/// `payload_rule`). The last two are the runner's refusals, which only the
+/// controller sees (`container_identity_conflict`, `create_expired`). No
+/// route a person calls answers any of them: a person signs with their own
+/// key, never through a lease.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// for code in exit::JOB_ONLY_CODES {
+///     assert_eq!(exit::for_server_code(code), exit::UNKNOWN_SERVER_ERROR);
+/// }
+/// ```
+pub const JOB_ONLY_CODES: [&str; 12] = [
+    "lease_revoked",
+    "outside_grant",
+    "lease_starting",
+    "lease_expired",
+    "busy",
+    "pod_auth_refused",
+    "key_disabled",
+    "no_window",
+    "outside_pod",
+    "payload_rule",
+    "container_identity_conflict",
+    "create_expired",
+];
 
 /// Returns the exit code for a server error code from the API contract.
 ///
@@ -168,8 +240,9 @@ pub const USAGE: u8 = 64;
 /// assert_eq!(exit::for_server_code("capacity_exhausted"), exit::CAPACITY_EXHAUSTED);
 /// assert_eq!(exit::for_server_code("suspended"), exit::SUSPENDED);
 /// assert_eq!(exit::for_server_code("pod_unavailable"), exit::POD_UNAVAILABLE);
+/// assert_eq!(exit::for_server_code("image_has_volumes"), exit::IMAGE_REFUSED);
 /// assert_eq!(exit::for_server_code("something_new"), exit::UNKNOWN_SERVER_ERROR);
-/// // `lease_expired` is the gate's log name for a decision, not a wire code.
+/// // `lease_expired` is the pod proxy's answer to a job; no person meets it.
 /// assert_eq!(exit::for_server_code("lease_expired"), exit::UNKNOWN_SERVER_ERROR);
 /// ```
 pub fn for_server_code(code: &str) -> u8 {
@@ -201,6 +274,9 @@ pub fn for_server_code(code: &str) -> u8 {
         "archive_required" => ARCHIVE_REQUIRED,
         "pod_data_present" => POD_DATA_PRESENT,
         "pod_unavailable" => POD_UNAVAILABLE,
+        "workspace_unavailable" => WORKSPACE_UNAVAILABLE,
+        "application_unavailable" => APPLICATION_UNAVAILABLE,
+        "image_absent" | "image_has_volumes" => IMAGE_REFUSED,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

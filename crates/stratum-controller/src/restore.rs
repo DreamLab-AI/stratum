@@ -322,6 +322,83 @@ impl std::fmt::Display for RestoredKeySummary {
     }
 }
 
+/// One installation the restored store holds, printed by `verify-restore`
+/// with its owner, state and key reasons (contract, Restore), so the
+/// administrator can see what the backup held. Every installation is
+/// listed, with or without a key, in installation order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredInstallation {
+    /// The installation identifier.
+    pub installation_id: String,
+    /// The application's name and version.
+    pub application: String,
+    /// The owning member's DID.
+    pub owner: DidNostr,
+    /// The owner's generation the installation was made in.
+    pub generation: u64,
+    /// The installation's state (`pending_consent`, `active`, `withdrawn`,
+    /// `removed`).
+    pub state: String,
+    /// The application key's DID, once attached.
+    pub key: Option<DidNostr>,
+    /// The key's disable reasons (`restore` after a restore); empty
+    /// without a key.
+    pub reasons: Vec<String>,
+}
+
+impl std::fmt::Display for RestoredInstallation {
+    /// The line `stratumd verify-restore` prints for each installation.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = self
+            .key
+            .map_or_else(|| "none".to_owned(), |pk| pk.to_string());
+        let reasons = if self.reasons.is_empty() {
+            "none".to_owned()
+        } else {
+            self.reasons.join(",")
+        };
+        write!(
+            f,
+            "installation-record {} application {} owner {} generation {} state {} key {} reasons {}",
+            self.installation_id,
+            self.application,
+            self.owner,
+            self.generation,
+            self.state,
+            key,
+            reasons
+        )
+    }
+}
+
+/// Every installation of `store`, in installation order.
+fn installation_records(
+    store: &Store,
+) -> Result<Vec<RestoredInstallation>, stratum_store::DatabaseError> {
+    let mut records: Vec<RestoredInstallation> = store
+        .installation_summaries()?
+        .into_iter()
+        .map(|summary| RestoredInstallation {
+            installation_id: summary.installation.id().to_owned(),
+            application: format!(
+                "{} {}",
+                summary.application_name, summary.application_version
+            ),
+            owner: summary.installation.owner(),
+            generation: summary.installation.generation(),
+            state: summary.installation.state().as_str().to_owned(),
+            key: summary.key.as_ref().map(stratum_store::AppKey::pk),
+            reasons: summary
+                .key
+                .as_ref()
+                .map(|key| reason_names(key.reasons()))
+                .unwrap_or_default(),
+        })
+        .collect();
+    records.sort_by(|a, b| a.installation_id.cmp(&b.installation_id));
+    Ok(records)
+}
+
 /// Every member of `store`, sorted by key.
 fn member_summaries(store: &Store) -> Result<Vec<MemberSummary>, stratum_store::DatabaseError> {
     let mut members: Vec<MemberSummary> = store
@@ -1103,6 +1180,11 @@ fn finish_staged_store(
     let _ = store
         .mark_all_app_keys_restored_with_operation(now, &restore_id)
         .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
+    // Step 3b-2: no lease survives a restore; each job is requeued or failed
+    // by its counted attempts (store report, "Needs the lead" 1).
+    let _ = store
+        .expire_leases_after_restore(now, &restore_id)
+        .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
     let mut detail = AuditDetail::new();
     detail.insert("manifest_event".to_owned(), restore_id);
     detail.insert(
@@ -1189,6 +1271,9 @@ pub struct VerifyRestoreReport {
     /// Every restored application key / installation, in installation order
     /// (E3b.4).
     pub installations: Vec<RestoredKeySummary>,
+    /// Every installation row of the restored store, with its owner, state
+    /// and key reasons, in installation order (contract, Restore).
+    pub installation_records: Vec<RestoredInstallation>,
 }
 
 /// Opens a store for reading. A read-only open is tried first; a WAL
@@ -1337,6 +1422,8 @@ pub fn verify_restore_with_pods(
         })
         .collect();
     installations.sort_by(|a, b| a.installation_id.cmp(&b.installation_id));
+    let installation_records =
+        installation_records(&store).map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
 
     let report = VerifyRestoreReport {
         node_did: *expected,
@@ -1344,6 +1431,7 @@ pub fn verify_restore_with_pods(
         checkpoint,
         members: summaries,
         installations,
+        installation_records,
     };
     let Some(pods) = pod_data_dir else {
         if manifest.pod_archive.is_some() || !with_pods.is_empty() {

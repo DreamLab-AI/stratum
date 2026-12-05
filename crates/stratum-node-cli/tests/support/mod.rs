@@ -244,6 +244,15 @@ pub struct NodeState {
     pub suspend_answer_enforcement: &'static str,
     /// How long to hold every `GET /api/v1/members/<pk>` before answering.
     pub stall_member_reads: Option<std::time::Duration>,
+    /// Step 3b-2 applications, as `ApplicationView` JSON.
+    pub applications: Vec<Json>,
+    /// Refuse the next approval with (status, code), as the runner check
+    /// does for an absent image or one with volumes.
+    pub refuse_approval: Option<(u16, String)>,
+    /// The administrator's installation list, as `InstallationView` JSON.
+    pub installations: Vec<Json>,
+    /// Every application request body received, parsed.
+    pub application_bodies: Vec<Json>,
 }
 
 /// A fake node on an ephemeral loopback port.
@@ -287,6 +296,10 @@ impl FakeNode {
             drop_next_lifecycle: None,
             suspend_answer_enforcement: "enforcing",
             stall_member_reads: None,
+            applications: Vec::new(),
+            refuse_approval: None,
+            installations: Vec::new(),
+            application_bodies: Vec::new(),
         }));
         let (reqs, st) = (Arc::clone(&requests), Arc::clone(&state));
         thread::spawn(move || {
@@ -552,6 +565,80 @@ fn membership(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
         }
         _ => error(404, "not_found", "no such route"),
     }
+}
+
+/// The Step 3b-2 administrator routes: approve, list and move applications,
+/// and list installations.
+fn applications(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
+    if st.admin.is_none() || req.signer != st.admin {
+        return error(401, "unauthorized", "administrator signature required");
+    }
+    let path = req.path.as_str();
+    if req.method == "GET" {
+        return match path {
+            "/api/v1/applications" => {
+                Some((200, json!({"applications": st.applications}).to_string()))
+            }
+            "/api/v1/installations" => {
+                Some((200, json!({"installations": st.installations}).to_string()))
+            }
+            _ => error(404, "not_found", "no such route"),
+        };
+    }
+    let Ok(body) = serde_json::from_slice::<Json>(&req.body) else {
+        return error(400, "bad_request", "body is not JSON");
+    };
+    st.application_bodies.push(body.clone());
+    let Some(object) = body.as_object() else {
+        return error(400, "bad_request", "body is not an object");
+    };
+    if !object.contains_key("operation_id") || object.contains_key("node") {
+        return error(400, "bad_request", "unexpected body members");
+    }
+    if path == "/api/v1/applications" {
+        if object.len() != 2 || !object.contains_key("manifest") {
+            return error(400, "bad_request", "unexpected body members");
+        }
+        if let Some((status, code)) = st.refuse_approval.take() {
+            return error(status, &code, "refused by the runner check");
+        }
+        let application = format!("{:032x}", 0xa0 + st.applications.len());
+        let image = body["manifest"]["image_id"].clone();
+        st.applications.push(json!({
+            "application": application,
+            "state": "approved",
+            "manifest": body["manifest"],
+            "image_id": image,
+            "approved_at": now(),
+            "installations": 0,
+        }));
+        return Some((
+            200,
+            json!({"application": application, "state": "approved", "image_id": image}).to_string(),
+        ));
+    }
+    let parts: Vec<&str> = path
+        .trim_start_matches("/api/v1/applications/")
+        .split('/')
+        .collect();
+    let [id, action] = parts.as_slice() else {
+        return error(404, "not_found", "no such route");
+    };
+    let Some(entry) = st.applications.iter_mut().find(|a| a["application"] == *id) else {
+        return error(404, "not_found", "no such application");
+    };
+    let state = entry["state"].as_str().unwrap_or("").to_owned();
+    let next = match (*action, state.as_str()) {
+        ("withdraw", "approved") => "withdrawn",
+        ("approve", "withdrawn") => "approved",
+        ("disable", "approved" | "withdrawn") => "disabled",
+        ("withdraw" | "approve" | "disable", _) => {
+            return error(409, "conflict", "not from this state")
+        }
+        _ => return error(404, "not_found", "no such route"),
+    };
+    entry["state"] = json!(next);
+    Some((200, json!({"state": next}).to_string()))
 }
 
 /// A Step 3a member, as the member list and the single-member read show it.
@@ -1040,6 +1127,9 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
         }
         (_, p) if p.starts_with("/api/v1/invitations") || p.starts_with("/api/v1/members") => {
             membership(req, st)
+        }
+        (_, p) if p.starts_with("/api/v1/applications") || p == "/api/v1/installations" => {
+            applications(req, st)
         }
         _ => error(404, "not_found", "no such route"),
     }

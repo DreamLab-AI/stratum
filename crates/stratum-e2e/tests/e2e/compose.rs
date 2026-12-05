@@ -1,7 +1,18 @@
-//! E3b.33, with E3b.4's process identity: `deploy/compose.yml` read as YAML
-//! and checked against the Step 3b-1 table of services, networks, mounts and
-//! process identity, and `deploy/Dockerfile` read for the volumes each image
-//! declares.
+//! E3b.33, with E3b.4's process identity: `deploy/compose.yml` (the node
+//! project) and `deploy/tenant-compose.yml` (the tenant project, 3b-2) read
+//! as YAML and checked against the Step 3b-2 table of services, networks,
+//! mounts and process identity; `deploy/Dockerfile` read for the volumes
+//! each image declares and for the binaries each stage runs; and
+//! `deploy/registry-workspace.sh` read for the crates the image workspace
+//! holds.
+//!
+//! Host-specific values (the two bridge directories, the tenant daemon's
+//! socket, its cgroup slice, the node DID) are Compose variables, never
+//! literals. Every bind is the long form with `create_host_path: false`, so
+//! a missing host directory is an error, never an empty directory Compose
+//! made (host spike, X2). A bind source is compared by its variable name
+//! (`${STRATUM_LEASE_BRIDGE}`), so the two projects are checked to name the
+//! same lease bridge and the same runner bridge.
 //!
 //! The file is parsed by a YAML parser (`yaml-rust2`), not by indentation:
 //! anchors and aliases are resolved by the parser, merge keys (`<<`, a YAML
@@ -137,6 +148,36 @@ fn split_short(text: &str) -> Vec<String> {
     parts
 }
 
+/// `${NAME:?message}`, `${NAME:-default}` and `${NAME}` all become
+/// `${NAME}`; anything else is returned unchanged.
+fn variable_name(text: &str) -> String {
+    match text
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        Some(inner) => {
+            let name: String = inner
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            format!("${{{name}}}")
+        }
+        None => text.to_owned(),
+    }
+}
+
+/// How a bind mount is written, for the rules on its form.
+#[derive(Debug, Clone)]
+struct BindForm {
+    target: String,
+    /// The source as written, before [`variable_name`].
+    raw_source: String,
+    /// The long (`type: bind`) form, not `src:dst`.
+    long: bool,
+    /// `bind.create_host_path`, if written.
+    create_host_path: Option<bool>,
+}
+
 /// Parses one entry of a service's `volumes:` list.
 fn parse_mount(entry: &Yaml) -> Result<Mount, String> {
     match entry {
@@ -163,7 +204,7 @@ fn parse_mount(entry: &Yaml) -> Result<Mount, String> {
             };
             Ok(Mount {
                 kind,
-                source: source.clone(),
+                source: variable_name(source),
                 target: target.clone(),
                 read_only,
             })
@@ -185,7 +226,7 @@ fn parse_mount(entry: &Yaml) -> Result<Mount, String> {
             };
             Ok(Mount {
                 kind,
-                source: entry["source"].as_str().unwrap_or_default().to_owned(),
+                source: variable_name(entry["source"].as_str().unwrap_or_default()),
                 target: target.to_owned(),
                 read_only,
             })
@@ -233,6 +274,8 @@ struct Service {
     /// Network aliases, by network (mapping form of `networks:` only).
     aliases: BTreeMap<String, Vec<String>>,
     mounts: BTreeSet<Mount>,
+    /// The form of each bind mount.
+    binds: Vec<BindForm>,
     ports: Vec<String>,
     profiles: Vec<String>,
     entrypoint: Vec<String>,
@@ -336,6 +379,19 @@ fn parse_service(node: &Yaml, problems: &mut Vec<String>, name: &str) -> Service
             for item in items {
                 match parse_mount(item) {
                     Ok(mount) => {
+                        if mount.kind == Kind::Bind {
+                            svc.binds.push(BindForm {
+                                target: mount.target.clone(),
+                                raw_source: match item {
+                                    Yaml::String(text) => {
+                                        split_short(text).first().cloned().unwrap_or_default()
+                                    }
+                                    _ => item["source"].as_str().unwrap_or_default().to_owned(),
+                                },
+                                long: matches!(item, Yaml::Hash(_)),
+                                create_host_path: item["bind"]["create_host_path"].as_bool(),
+                            });
+                        }
                         svc.mounts.insert(mount);
                     }
                     Err(err) => problems.push(format!("{name}: {err}")),
@@ -484,8 +540,13 @@ struct Expected {
     binds: &'static [(&'static str, &'static str, bool)],
 }
 
-/// The Step 3b-1 table (contract: Processes and networks; the Compose list
-/// under E3b.33; README "Volumes").
+/// The runner bridge, by variable: `<bridge-parent>/<project>/runner`.
+const RUNNER_BRIDGE: &str = "${STRATUM_RUNNER_BRIDGE}";
+/// The lease bridge, by variable: `<bridge-parent>/<project>/lease`.
+const LEASE_BRIDGE: &str = "${STRATUM_LEASE_BRIDGE}";
+
+/// The Step 3b-2 node project table (contract: Processes and networks; the
+/// Compose list under E3b.33 and "Deployment"; README "Volumes").
 const EXPECTED: &[Expected] = &[
     Expected {
         name: "node",
@@ -498,8 +559,20 @@ const EXPECTED: &[Expected] = &[
             ("control", "/var/lib/stratum-control", false),
             ("signer-admin", "/run/signer-admin", true),
             ("pods", "/var/lib/stratum-pods", true),
+            ("proxy-run", "/run/proxy", false),
         ],
-        binds: &[],
+        binds: &[(RUNNER_BRIDGE, "/run/runner", true)],
+    },
+    Expected {
+        name: "proxy",
+        profile: None,
+        target: "pod-proxy",
+        net: Net::On(&["proxy-gate"]),
+        volumes: &[
+            ("signer-app", "/run/signer-app", true),
+            ("proxy-run", "/run/proxy", true),
+        ],
+        binds: &[(LEASE_BRIDGE, "/run/leases", false)],
     },
     Expected {
         name: "signer",
@@ -542,11 +615,7 @@ const EXPECTED: &[Expected] = &[
             ("keys", "/keys", false),
             ("pods", "/var/lib/stratum-pods", false),
         ],
-        binds: &[(
-            "${STRATUM_RESTORE_INPUT:-./restore-input}",
-            "/restore",
-            true,
-        )],
+        binds: &[("${STRATUM_RESTORE_INPUT}", "/restore", true)],
     },
     Expected {
         name: "signer-recipients",
@@ -625,7 +694,7 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
         problems.push(format!("project name {:?}, not stratum", project.name));
     }
 
-    // Volumes: the seven named volumes of the project, none external or
+    // Volumes: the eight named volumes of the project, none external or
     // backed by a driver option (which could bind a host path).
     let volume_names: BTreeSet<&str> = project.volumes.keys().map(String::as_str).collect();
     let expected_volumes: BTreeSet<&str> = [
@@ -636,6 +705,7 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
         "keys",
         "signer-admin",
         "signer-app",
+        "proxy-run",
     ]
     .into();
     if volume_names != expected_volumes {
@@ -827,8 +897,11 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
 
     // The contract's rules (E3b.33), stated over the parsed project rather
     // than read off the table: among long-running services only the signer
-    // mounts keys and signer-app; only the controller (read-only) and the
-    // signer mount signer-admin; proxy-gate joins the gate alone in 3b-1.
+    // mounts keys; only the signer and the proxy (read-only) mount
+    // signer-app; only the controller (read-only) and the signer mount
+    // signer-admin; only the controller and the proxy (read-only) mount
+    // proxy-run; the proxy does not mount run; proxy-gate joins the gate and
+    // the proxy alone.
     let long_running: Vec<(&str, &Service)> = project
         .services
         .iter()
@@ -849,7 +922,7 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
     if mounters("keys") != [("signer", false)] {
         problems.push(format!("keys mounted by {:?}", mounters("keys")));
     }
-    if mounters("signer-app") != [("signer", false)] {
+    if mounters("signer-app") != [("proxy", true), ("signer", false)] {
         problems.push(format!(
             "signer-app mounted by {:?}",
             mounters("signer-app")
@@ -861,14 +934,70 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
             mounters("signer-admin")
         ));
     }
+    if mounters("proxy-run") != [("node", false), ("proxy", true)] {
+        problems.push(format!("proxy-run mounted by {:?}", mounters("proxy-run")));
+    }
+    if mounters("run") != [("gate", true), ("node", false)] {
+        problems.push(format!("run mounted by {:?}", mounters("run")));
+    }
     let on_proxy_gate: Vec<&str> = project
         .services
         .iter()
         .filter(|(_, svc)| svc.networks.contains("proxy-gate"))
         .map(|(name, _)| name.as_str())
         .collect();
-    if on_proxy_gate != ["gate"] {
+    if on_proxy_gate != ["gate", "proxy"] {
         problems.push(format!("proxy-gate joins {on_proxy_gate:?}"));
+    }
+    // The bridges, over every service, one-offs included: only the
+    // controller mounts the runner bridge (read-only), only the proxy the
+    // lease bridge (read-write).
+    let bind_mounters = |source: &str| -> Vec<(&str, bool)> {
+        project
+            .services
+            .iter()
+            .flat_map(|(name, svc)| {
+                svc.mounts
+                    .iter()
+                    .filter(move |m| m.kind == Kind::Bind && m.source == source)
+                    .map(move |m| (name.as_str(), m.read_only))
+            })
+            .collect()
+    };
+    if bind_mounters(RUNNER_BRIDGE) != [("node", true)] {
+        problems.push(format!(
+            "runner bridge mounted by {:?}",
+            bind_mounters(RUNNER_BRIDGE)
+        ));
+    }
+    if bind_mounters(LEASE_BRIDGE) != [("proxy", false)] {
+        problems.push(format!(
+            "lease bridge mounted by {:?}",
+            bind_mounters(LEASE_BRIDGE)
+        ));
+    }
+    for (name, svc) in &project.services {
+        problems.extend(bind_form_problems(name, svc));
+    }
+    // The flags that name the sockets on those mounts.
+    for (service, flag, want) in [
+        ("node", "--proxy-socket-dir", "/run/proxy"),
+        ("node", "--runner-socket", "/run/runner/runner.sock"),
+        ("proxy", "--controller-socket", "/run/proxy/proxy.sock"),
+        (
+            "proxy",
+            "--signer-socket",
+            "/run/signer-app/signer-app.sock",
+        ),
+        ("proxy", "--gate", "gate-proxy-listener:7462"),
+        ("proxy", "--lease-dir", "/run/leases"),
+    ] {
+        if let Some(svc) = project.services.get(service) {
+            let value = flag_value(svc, flag);
+            if value != Some(want) {
+                problems.push(format!("{service}: {flag} {value:?}, expected {want}"));
+            }
+        }
     }
     // Restore takes both identities from the read-only input (the
     // controller requires --signer-identity-file).
@@ -933,6 +1062,444 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
     problems
 }
 
+/// The value after `flag` in a service's command.
+fn flag_value<'a>(svc: &'a Service, flag: &str) -> Option<&'a str> {
+    svc.command
+        .iter()
+        .position(|arg| arg == flag)
+        .and_then(|i| svc.command.get(i + 1))
+        .map(String::as_str)
+}
+
+/// The rules every bind obeys: the long form, `create_host_path: false`,
+/// and a source that is a variable whose default, if any, is not an
+/// absolute host path.
+fn bind_form_problems(name: &str, svc: &Service) -> Vec<String> {
+    let mut problems = Vec::new();
+    for bind in &svc.binds {
+        let target = &bind.target;
+        if !bind.long {
+            problems.push(format!(
+                "{name}: bind at {target} uses the short form, which creates a missing host directory"
+            ));
+        }
+        if bind.create_host_path != Some(false) {
+            problems.push(format!(
+                "{name}: bind at {target} has create_host_path {:?}, not false",
+                bind.create_host_path
+            ));
+        }
+        let raw = &bind.raw_source;
+        let literal = !raw.starts_with("${")
+            || raw
+                .split_once(":-")
+                .is_some_and(|(_, default)| default.starts_with('/'));
+        if literal {
+            problems.push(format!(
+                "{name}: bind at {target} names a host path literally ({raw}); host values are variables"
+            ));
+        }
+    }
+    problems
+}
+
+/// The keys the runner service may carry: no `depends_on`, `ports`,
+/// `networks`, `environment`, `privileged`, `cap_add`, `devices`, ...
+const TENANT_ALLOWED_KEYS: &[&str] = &[
+    "build",
+    "image",
+    "restart",
+    "command",
+    "volumes",
+    "network_mode",
+    "user",
+    "read_only",
+    "cap_drop",
+    "security_opt",
+];
+
+/// Checks `deploy/tenant-compose.yml` against the contract's tenant project
+/// ("Deployment", "Processes and networks": the runner row), and against
+/// the node project for the two bridges they share. Returns every
+/// violation found.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the whole tenant table, rule by rule, so each violation is reported"
+)]
+fn check_tenant(tenant: &str, compose: &str, dockerfile: &str) -> Vec<String> {
+    let (project, mut problems) = match parse_project(tenant) {
+        Ok(parsed) => parsed,
+        Err(err) => return vec![err],
+    };
+    let (stage_volumes, version) = dockerfile_volumes(dockerfile);
+    let Some(version) = version else {
+        return vec!["Dockerfile has no global ARG STRATUM_VERSION".to_owned()];
+    };
+    if project.name.as_deref() != Some("stratum-tenant") {
+        problems.push(format!("tenant project name {:?}", project.name));
+    }
+    if !project.networks.is_empty() || !project.volumes.is_empty() {
+        problems.push(format!(
+            "tenant project defines networks {:?} or volumes {:?}",
+            project.networks.keys().collect::<Vec<_>>(),
+            project.volumes.keys().collect::<Vec<_>>()
+        ));
+    }
+    let names: Vec<&str> = project.services.keys().map(String::as_str).collect();
+    if names != ["runner"] {
+        problems.push(format!("tenant services {names:?}, expected [\"runner\"]"));
+    }
+    let Some(runner) = project.services.get("runner") else {
+        return problems;
+    };
+    for key in &runner.keys {
+        if !TENANT_ALLOWED_KEYS.contains(&key.as_str()) {
+            problems.push(format!("runner: unexpected key `{key}`"));
+        }
+    }
+    if runner.context.as_deref() != Some("..")
+        || runner.dockerfile.as_deref() != Some("deploy/Dockerfile")
+        || runner.target.as_deref() != Some("runner")
+    {
+        problems.push(format!(
+            "runner: build {:?} {:?} {:?}",
+            runner.context, runner.dockerfile, runner.target
+        ));
+    }
+    let image = format!("stratum-runner:{version}");
+    if runner.image.as_deref() != Some(image.as_str()) {
+        problems.push(format!(
+            "runner: image {:?}, expected {image}",
+            runner.image
+        ));
+    }
+    // Container UID 0 is the tenant daemon user, the only identity its
+    // socket admits (host spike, X3); everything else as every service.
+    if runner.user.as_deref() != Some("0:0") {
+        problems.push(format!("runner: user {:?}, expected 0:0", runner.user));
+    }
+    if runner.read_only != Some(true) {
+        problems.push(format!("runner: read_only {:?}", runner.read_only));
+    }
+    if runner.cap_drop != ["ALL"] {
+        problems.push(format!("runner: cap_drop {:?}", runner.cap_drop));
+    }
+    if runner.security_opt != ["no-new-privileges:true"] {
+        problems.push(format!("runner: security_opt {:?}", runner.security_opt));
+    }
+    if runner.network_mode.as_deref() != Some("none") || !runner.networks.is_empty() {
+        problems.push(format!(
+            "runner: network_mode {:?} networks {:?}",
+            runner.network_mode, runner.networks
+        ));
+    }
+    if runner.restart.as_deref() != Some("unless-stopped") || !runner.profiles.is_empty() {
+        problems.push(format!(
+            "runner: restart {:?} profiles {:?}",
+            runner.restart, runner.profiles
+        ));
+    }
+    if !runner.ports.is_empty() {
+        problems.push(format!("runner: ports {:?}", runner.ports));
+    }
+    // Mounts: the daemon's socket, the runner bridge (rw) and the cgroup
+    // slice (ro), each a bind; no named volume, no tmpfs. 3b-3 adds the
+    // workspace root.
+    let want: BTreeSet<Mount> = [
+        (
+            "${STRATUM_TENANT_DOCKER_SOCKET}",
+            "/var/run/docker.sock",
+            false,
+        ),
+        (RUNNER_BRIDGE, "/run/runner", false),
+        (
+            "${STRATUM_TENANT_CGROUP_SLICE}",
+            "/sys/fs/cgroup-tenant",
+            true,
+        ),
+    ]
+    .into_iter()
+    .map(|(source, target, read_only)| Mount {
+        kind: Kind::Bind,
+        source: source.to_owned(),
+        target: target.to_owned(),
+        read_only,
+    })
+    .collect();
+    if runner.mounts != want {
+        let extra: Vec<&Mount> = runner.mounts.difference(&want).collect();
+        let missing: Vec<&Mount> = want.difference(&runner.mounts).collect();
+        problems.push(format!(
+            "runner: mounts differ; extra {extra:?}; missing {missing:?}"
+        ));
+    }
+    problems.extend(bind_form_problems("runner", runner));
+    if let Some(paths) = stage_volumes.get("runner") {
+        if !paths.is_empty() {
+            problems.push(format!(
+                "runner: image stage runner declares VOLUME {paths:?}"
+            ));
+        }
+    }
+    // Its command: serve, the fixed paths inside the container, and the
+    // host values as variables.
+    if runner.command.first().map(String::as_str) != Some("serve") {
+        problems.push(format!(
+            "runner: command {:?} does not start with serve",
+            runner.command
+        ));
+    }
+    for (flag, want) in [
+        ("--socket", "/run/runner/runner.sock"),
+        ("--docker-socket", "/var/run/docker.sock"),
+        ("--cgroup-root", "/sys/fs/cgroup-tenant"),
+        ("--node", "${STRATUM_NODE_DID}"),
+        ("--lease-bridge", LEASE_BRIDGE),
+    ] {
+        let value = flag_value(runner, flag).map(variable_name);
+        if value.as_deref() != Some(want) {
+            problems.push(format!("runner: {flag} {value:?}, expected {want}"));
+        }
+    }
+    // The two projects name the same bridges: the lease bridge the runner
+    // gives the daemon is the one the proxy makes sockets in, and the
+    // runner bridge it binds is the one the controller mounts.
+    if let Ok((node_project, _)) = parse_project(compose) {
+        let bind_source = |service: &str, target: &str| -> Option<String> {
+            node_project.services.get(service).and_then(|svc| {
+                svc.mounts
+                    .iter()
+                    .find(|m| m.kind == Kind::Bind && m.target == target)
+                    .map(|m| m.source.clone())
+            })
+        };
+        let lease = flag_value(runner, "--lease-bridge").map(variable_name);
+        if lease != bind_source("proxy", "/run/leases") {
+            problems.push(format!(
+                "runner: --lease-bridge {lease:?} is not the proxy's lease bridge {:?}",
+                bind_source("proxy", "/run/leases")
+            ));
+        }
+        let runner_bridge = runner
+            .mounts
+            .iter()
+            .find(|m| m.target == "/run/runner")
+            .map(|m| m.source.clone());
+        if runner_bridge != bind_source("node", "/run/runner") {
+            problems.push(format!(
+                "runner: runner bridge {runner_bridge:?} is not the node's {:?}",
+                bind_source("node", "/run/runner")
+            ));
+        }
+    } else {
+        problems.push("node project does not parse".to_owned());
+    }
+    problems
+}
+
+/// The Dockerfile's instructions with `\` continuations joined, by stage.
+fn dockerfile_stages(text: &str) -> BTreeMap<String, Vec<String>> {
+    let mut stages: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    let mut pending = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if pending.is_empty() && (trimmed.is_empty() || trimmed.starts_with('#')) {
+            continue;
+        }
+        if let Some(head) = trimmed.strip_suffix('\\') {
+            pending.push_str(head);
+            pending.push(' ');
+            continue;
+        }
+        pending.push_str(trimmed);
+        let logical = std::mem::take(&mut pending);
+        let words: Vec<&str> = logical.split_whitespace().collect();
+        if words
+            .first()
+            .is_some_and(|w| w.eq_ignore_ascii_case("FROM"))
+        {
+            current = match words.as_slice() {
+                [_, _, as_kw, name] if as_kw.eq_ignore_ascii_case("as") => Some((*name).to_owned()),
+                _ => None,
+            };
+        }
+        if let Some(stage) = &current {
+            stages.entry(stage.clone()).or_default().push(logical);
+        }
+    }
+    stages
+}
+
+/// The `name` of each `[[bin]]` table in a crate's manifest.
+fn declared_bins(dir: &std::path::Path) -> Vec<String> {
+    let Ok(manifest) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut in_bin = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_bin = line == "[[bin]]";
+        } else if in_bin {
+            if let Some(value) = line.strip_prefix("name").map(str::trim_start) {
+                if let Some(value) = value.strip_prefix('=') {
+                    names.push(value.trim().trim_matches('"').to_owned());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// The runtime stages 3b-2 adds, and the binary each runs.
+const JOB_SIDE_STAGES: &[(&str, &str)] = &[
+    ("pod-proxy", "stratum-pod-proxy"),
+    ("runner", "stratum-runner"),
+    ("report", "stratum-report"),
+    ("probe", "stratum-probe"),
+];
+
+/// Crates that must never be in the image workspace: test support, and the
+/// published crates taken from crates.io.
+const NEVER_IN_IMAGE: &[&str] = &[
+    "stratum-fake-docker",
+    "stratum-e2e",
+    "stratum-node-core",
+    "stratum-node-config",
+    "stratum-node-cli",
+];
+
+/// Checks what the Dockerfile builds against the repository: every crate
+/// it copies exists and is in `registry-workspace.sh`'s list (and the list
+/// holds nothing else), every binary it builds is produced by one of those
+/// crates and checked by `assert-auditable`, and each 3b-2 stage copies
+/// and runs its binary and declares no VOLUME. Every other `COPY` source
+/// exists. What this cannot show is that the image builds: that needs a
+/// Docker daemon (host trial).
+#[expect(
+    clippy::too_many_lines,
+    reason = "every image rule in turn, so each violation is reported"
+)]
+fn check_images(dockerfile: &str, registry: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let stages = dockerfile_stages(dockerfile);
+    let Some(workspace) = stages.get("workspace") else {
+        return vec!["Dockerfile has no workspace stage".to_owned()];
+    };
+
+    let mut copied: BTreeSet<String> = BTreeSet::new();
+    for stage in stages.values() {
+        for line in stage {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if !words
+                .first()
+                .is_some_and(|w| w.eq_ignore_ascii_case("COPY"))
+                || words.iter().any(|w| w.starts_with("--from="))
+            {
+                continue;
+            }
+            let args: Vec<&str> = words[1..]
+                .iter()
+                .filter(|w| !w.starts_with("--"))
+                .copied()
+                .collect();
+            let Some((_, sources)) = args.split_last() else {
+                continue;
+            };
+            for source in sources {
+                if !root.join(source).exists() {
+                    problems.push(format!("Dockerfile copies {source}, which does not exist"));
+                }
+                if let Some(name) = source.strip_prefix("crates/") {
+                    copied.insert(name.trim_end_matches('/').to_owned());
+                }
+            }
+        }
+    }
+    let internal: BTreeSet<String> = registry
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("internal=\""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map(|list| list.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    if internal.is_empty() {
+        problems.push("registry-workspace.sh has no internal=\"...\" list".to_owned());
+    }
+    if copied != internal {
+        problems.push(format!(
+            "the workspace stage copies {copied:?} but registry-workspace.sh lists {internal:?}"
+        ));
+    }
+    for name in NEVER_IN_IMAGE {
+        if internal.contains(*name) || copied.contains(*name) {
+            problems.push(format!("{name} is in the image workspace"));
+        }
+    }
+
+    // Binaries: every `--bin` comes from a copied crate, and is checked.
+    let workspace_text = workspace.join(" ");
+    let built: Vec<&str> = workspace_text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| w[0] == "--bin")
+        .map(|w| w[1])
+        .collect();
+    for bin in &built {
+        let produced = copied.iter().any(|krate| {
+            let dir = root.join("crates").join(krate);
+            (krate == bin && dir.join("src/main.rs").exists())
+                || dir.join("src/bin").join(format!("{bin}.rs")).exists()
+                || declared_bins(&dir).iter().any(|name| name == bin)
+        });
+        if !produced {
+            problems.push(format!(
+                "Dockerfile builds --bin {bin}, which no copied crate produces"
+            ));
+        }
+        if !workspace_text.contains(&format!("target/release/{bin}")) {
+            problems.push(format!(
+                "{bin} is built but not checked by assert-auditable"
+            ));
+        }
+    }
+    for (stage, bin) in JOB_SIDE_STAGES {
+        let Some(lines) = stages.get(*stage) else {
+            problems.push(format!("Dockerfile has no {stage} stage"));
+            continue;
+        };
+        if !built.contains(bin) {
+            problems.push(format!("{stage}: {bin} is not built"));
+        }
+        let copy =
+            format!("COPY --from=workspace /build/target/release/{bin} /usr/local/bin/{bin}");
+        if !lines.iter().any(|l| l == &copy) {
+            problems.push(format!("{stage}: does not copy {bin}"));
+        }
+        let entry = format!("ENTRYPOINT [\"/usr/local/bin/{bin}\"]");
+        if !lines.iter().any(|l| l == &entry) {
+            problems.push(format!("{stage}: entrypoint is not {bin}"));
+        }
+        if lines
+            .iter()
+            .any(|l| l.to_ascii_uppercase().starts_with("VOLUME"))
+        {
+            problems.push(format!("{stage}: declares a VOLUME"));
+        }
+        // The runner sets no command on a job, and the proxy's and the
+        // runner's flags are in the Compose files.
+        if lines
+            .iter()
+            .any(|l| l.to_ascii_uppercase().starts_with("CMD"))
+        {
+            problems.push(format!("{stage}: has a CMD"));
+        }
+    }
+    problems
+}
+
 /// E3b.33: the real `deploy/compose.yml` and `deploy/Dockerfile` meet the
 /// table, with no violation.
 #[test]
@@ -940,7 +1507,40 @@ fn e3b_33_compose_networks_mounts_and_identity_match_contract() {
     let problems = check(&deploy_file("compose.yml"), &deploy_file("Dockerfile"));
     assert!(
         problems.is_empty(),
-        "deploy/compose.yml breaks the Step 3b-1 table:\n{}",
+        "deploy/compose.yml breaks the Step 3b-2 table:\n{}",
+        problems.join("\n")
+    );
+}
+
+/// E3b.33 (runner, 3b-2): the real `deploy/tenant-compose.yml` meets the
+/// tenant table and names the node project's bridges.
+#[test]
+fn e3b_33_tenant_compose_runner_matches_contract() {
+    let problems = check_tenant(
+        &deploy_file("tenant-compose.yml"),
+        &deploy_file("compose.yml"),
+        &deploy_file("Dockerfile"),
+    );
+    assert!(
+        problems.is_empty(),
+        "deploy/tenant-compose.yml breaks the tenant table:\n{}",
+        problems.join("\n")
+    );
+}
+
+/// E3b.33 and E3b.21 (images): every crate the Dockerfile copies exists and
+/// is in the image workspace's list, every binary it names is produced and
+/// checked, and the proxy, runner, report and probe stages run their
+/// binaries and declare no VOLUME.
+#[test]
+fn e3b_33_dockerfile_stages_build_what_exists() {
+    let problems = check_images(
+        &deploy_file("Dockerfile"),
+        &deploy_file("registry-workspace.sh"),
+    );
+    assert!(
+        problems.is_empty(),
+        "deploy/Dockerfile or registry-workspace.sh is inconsistent:\n{}",
         problems.join("\n")
     );
 }
@@ -969,8 +1569,8 @@ fn assert_refused(problems: &[String], needle: &str) {
 #[test]
 fn e3b_33_check_refuses_long_form_keys_mount_on_node() {
     let problems = violations_after(
-        "      - pods:/var/lib/stratum-pods:ro\n    networks:\n      - node-pod",
-        "      - pods:/var/lib/stratum-pods:ro\n      - type: volume\n        source: keys\n        target: /keys\n    networks:\n      - node-pod",
+        "      - pods:/var/lib/stratum-pods:ro\n      # The controller binds",
+        "      - pods:/var/lib/stratum-pods:ro\n      - type: volume\n        source: keys\n        target: /keys\n      # The controller binds",
     );
     assert_refused(&problems, "node: mounts differ");
     assert_refused(&problems, "keys mounted by");
@@ -1043,8 +1643,8 @@ fn e3b_33_check_reads_list_form_networks() {
 #[test]
 fn e3b_33_check_refuses_proxy_listener_on_every_interface() {
     let problems = violations_after(
-        "      - gate-proxy-listener:7462\n",
-        "      - 0.0.0.0:7462\n",
+        "      - --proxy-listen\n      - gate-proxy-listener:7462\n",
+        "      - --proxy-listen\n      - 0.0.0.0:7462\n",
     );
     assert_refused(&problems, "gate: --proxy-listen Some(\"0.0.0.0:7462\")");
 }
@@ -1114,6 +1714,295 @@ fn e3b_33_check_refuses_depends_on() {
         "    depends_on:\n      - signer\n    ports:\n      - \"127.0.0.1:${STRATUM_NODE_PORT:-7460}:7460\"\n",
     );
     assert_refused(&problems, "node: unexpected key `depends_on`");
+}
+
+/// The proxy on a second network is refused.
+#[test]
+fn e3b_33_check_refuses_proxy_on_another_network() {
+    let problems = violations_after(
+        "    networks:\n      - proxy-gate\n\n  pod:",
+        "    networks:\n      - proxy-gate\n      - node-pod\n\n  pod:",
+    );
+    assert_refused(&problems, "proxy: network_mode None networks");
+}
+
+/// The proxy mounting `run` (so it could reach gate.sock) is refused.
+#[test]
+fn e3b_33_check_refuses_proxy_mounting_run() {
+    let problems = violations_after(
+        "      - proxy-run:/run/proxy:ro\n",
+        "      - proxy-run:/run/proxy:ro\n      - run:/var/lib/stratum-run:ro\n",
+    );
+    assert_refused(&problems, "run mounted by");
+    assert_refused(&problems, "proxy: mounts differ");
+}
+
+/// A second service on proxy-gate is refused.
+#[test]
+fn e3b_33_check_refuses_pod_on_proxy_gate() {
+    let problems = violations_after(
+        "    networks:\n      - gate-pod\n      - node-pod\n",
+        "    networks:\n      - gate-pod\n      - node-pod\n      - proxy-gate\n",
+    );
+    assert_refused(&problems, "proxy-gate joins [\"gate\", \"pod\", \"proxy\"]");
+}
+
+/// The node mounting the lease bridge is refused.
+#[test]
+fn e3b_33_check_refuses_node_mounting_the_lease_bridge() {
+    let problems = violations_after(
+        "      - proxy-run:/run/proxy\n",
+        "      - proxy-run:/run/proxy\n      - type: bind\n        source: ${STRATUM_LEASE_BRIDGE:?x}\n        target: /run/leases\n        read_only: true\n        bind:\n          create_host_path: false\n",
+    );
+    assert_refused(&problems, "lease bridge mounted by");
+}
+
+/// The proxy mounting the runner bridge is refused.
+#[test]
+fn e3b_33_check_refuses_proxy_mounting_the_runner_bridge() {
+    let problems = violations_after(
+        "      - proxy-run:/run/proxy:ro\n",
+        "      - proxy-run:/run/proxy:ro\n      - type: bind\n        source: ${STRATUM_RUNNER_BRIDGE:?x}\n        target: /run/runner\n        read_only: true\n        bind:\n          create_host_path: false\n",
+    );
+    assert_refused(&problems, "runner bridge mounted by");
+}
+
+/// The proxy without signer-app (or anyone else with it) is refused.
+#[test]
+fn e3b_33_check_refuses_proxy_without_signer_app() {
+    let problems = violations_after("      - signer-app:/run/signer-app:ro\n", "");
+    assert_refused(&problems, "signer-app mounted by [(\"signer\", false)]");
+}
+
+/// A bridge written in the short form (which creates a missing host
+/// directory) is refused.
+#[test]
+fn e3b_33_check_refuses_short_form_bridge_bind() {
+    let problems = violations_after(
+        "      - type: bind\n        source: ${STRATUM_RUNNER_BRIDGE:?set STRATUM_RUNNER_BRIDGE to <bridge-parent>/<project>/runner}\n        target: /run/runner\n        read_only: true\n        bind:\n          create_host_path: false\n",
+        "      - ${STRATUM_RUNNER_BRIDGE:?x}:/run/runner:ro\n",
+    );
+    assert_refused(&problems, "node: bind at /run/runner uses the short form");
+    assert_refused(
+        &problems,
+        "node: bind at /run/runner has create_host_path None",
+    );
+}
+
+/// A bridge bind that lets Compose create the host directory is refused.
+#[test]
+fn e3b_33_check_refuses_bind_creating_host_path() {
+    let compose = deploy_file("compose.yml");
+    let at = compose.find("target: /run/leases").expect("lease bind");
+    let tail = &compose[at..];
+    let from = tail.find("create_host_path: false").expect("its option") + at;
+    let changed = format!(
+        "{}create_host_path: true{}",
+        &compose[..from],
+        &compose[from + "create_host_path: false".len()..]
+    );
+    let problems = check(&changed, &deploy_file("Dockerfile"));
+    assert_refused(
+        &problems,
+        "proxy: bind at /run/leases has create_host_path Some(true)",
+    );
+}
+
+/// A bridge named by a literal host path is refused.
+#[test]
+fn e3b_33_check_refuses_literal_bridge_path() {
+    let problems = violations_after(
+        "        source: ${STRATUM_LEASE_BRIDGE:?set STRATUM_LEASE_BRIDGE to <bridge-parent>/<project>/lease}\n",
+        "        source: /srv/stratum/lease\n",
+    );
+    assert_refused(&problems, "names a host path literally");
+}
+
+/// The proxy pointed at the member listener is refused.
+#[test]
+fn e3b_33_check_refuses_proxy_forwarding_to_member_listener() {
+    let problems = violations_after(
+        "      - --gate\n      - gate-proxy-listener:7462\n",
+        "      - --gate\n      - gate-member-listener:7461\n",
+    );
+    assert_refused(&problems, "proxy: --gate");
+}
+
+/// Applies `from` -> `to` once to the real tenant Compose file.
+fn tenant_violations_after(from: &str, to: &str) -> Vec<String> {
+    let tenant = deploy_file("tenant-compose.yml");
+    assert_eq!(
+        tenant.matches(from).count(),
+        1,
+        "the change must apply exactly once: {from:?}"
+    );
+    check_tenant(
+        &tenant.replacen(from, to, 1),
+        &deploy_file("compose.yml"),
+        &deploy_file("Dockerfile"),
+    )
+}
+
+/// The runner with a network is refused.
+#[test]
+fn e3b_33_check_refuses_runner_with_a_network() {
+    let problems =
+        tenant_violations_after("    network_mode: none\n", "    network_mode: bridge\n");
+    assert_refused(&problems, "runner: network_mode Some(\"bridge\")");
+}
+
+/// The runner as 65532 (refused by the daemon's socket) is refused.
+#[test]
+fn e3b_33_check_refuses_runner_as_65532() {
+    let problems = tenant_violations_after("    user: \"0:0\"\n", "    user: \"65532:65532\"\n");
+    assert_refused(&problems, "runner: user Some(\"65532:65532\")");
+}
+
+/// `depends_on` in the tenant project is refused.
+#[test]
+fn e3b_33_check_refuses_runner_depends_on() {
+    let problems = tenant_violations_after(
+        "    restart: unless-stopped\n",
+        "    restart: unless-stopped\n    depends_on:\n      - other\n",
+    );
+    assert_refused(&problems, "runner: unexpected key `depends_on`");
+}
+
+/// A writable cgroup slice is refused.
+#[test]
+fn e3b_33_check_refuses_writable_cgroup_slice() {
+    let problems = tenant_violations_after(
+        "        target: /sys/fs/cgroup-tenant\n        read_only: true\n",
+        "        target: /sys/fs/cgroup-tenant\n",
+    );
+    assert_refused(&problems, "runner: mounts differ");
+}
+
+/// A short-form daemon socket bind is refused.
+#[test]
+fn e3b_33_check_refuses_runner_short_form_socket() {
+    let problems = tenant_violations_after(
+        "      - type: bind\n        source: ${STRATUM_TENANT_DOCKER_SOCKET:?set STRATUM_TENANT_DOCKER_SOCKET to the tenant daemon's socket}\n        target: /var/run/docker.sock\n        bind:\n          create_host_path: false\n",
+        "      - ${STRATUM_TENANT_DOCKER_SOCKET:?x}:/var/run/docker.sock\n",
+    );
+    assert_refused(
+        &problems,
+        "runner: bind at /var/run/docker.sock uses the short form",
+    );
+}
+
+/// A literal daemon socket path is refused.
+#[test]
+fn e3b_33_check_refuses_runner_literal_socket_path() {
+    let problems = tenant_violations_after(
+        "        source: ${STRATUM_TENANT_DOCKER_SOCKET:?set STRATUM_TENANT_DOCKER_SOCKET to the tenant daemon's socket}\n",
+        "        source: /run/user/1001/docker.sock\n",
+    );
+    assert_refused(&problems, "names a host path literally");
+}
+
+/// A runner given a different lease bridge from the proxy's is refused.
+#[test]
+fn e3b_33_check_refuses_runner_lease_bridge_mismatch() {
+    let problems = tenant_violations_after(
+        "      - ${STRATUM_LEASE_BRIDGE:?set STRATUM_LEASE_BRIDGE to <bridge-parent>/<project>/lease}\n",
+        "      - ${STRATUM_OTHER_LEASE_BRIDGE:?x}\n",
+    );
+    assert_refused(&problems, "is not the proxy's lease bridge");
+}
+
+/// A second service in the tenant project is refused.
+#[test]
+fn e3b_33_check_refuses_second_tenant_service() {
+    let problems = tenant_violations_after(
+        "services:\n  runner:\n",
+        "services:\n  helper:\n    image: busybox\n  runner:\n",
+    );
+    assert_refused(&problems, "tenant services [\"helper\", \"runner\"]");
+}
+
+/// Applies `from` -> `to` once to the real Dockerfile, and checks the
+/// images against the real registry script.
+fn image_violations_after(from: &str, to: &str) -> Vec<String> {
+    let dockerfile = deploy_file("Dockerfile");
+    assert_eq!(
+        dockerfile.matches(from).count(),
+        1,
+        "the change must apply exactly once: {from:?}"
+    );
+    check_images(
+        &dockerfile.replacen(from, to, 1),
+        &deploy_file("registry-workspace.sh"),
+    )
+}
+
+/// A VOLUME in the report image is refused.
+#[test]
+fn e3b_33_check_refuses_volume_in_the_report_image() {
+    let problems = image_violations_after(
+        "ENTRYPOINT [\"/usr/local/bin/stratum-report\"]\n",
+        "VOLUME [\"/data\"]\nENTRYPOINT [\"/usr/local/bin/stratum-report\"]\n",
+    );
+    assert_refused(&problems, "report: declares a VOLUME");
+}
+
+/// A stage running a binary that is not built is refused.
+#[test]
+fn e3b_33_check_refuses_a_binary_not_built() {
+    let problems = image_violations_after(
+        "      -p stratum-report --bin stratum-report --bin stratum-probe \\\n",
+        "      -p stratum-report --bin stratum-report \\\n",
+    );
+    assert_refused(&problems, "probe: stratum-probe is not built");
+}
+
+/// Building a binary no crate produces is refused.
+#[test]
+fn e3b_33_check_refuses_a_binary_no_crate_produces() {
+    let problems = image_violations_after(
+        "      -p stratum-runner --bin stratum-runner \\\n",
+        "      -p stratum-runner --bin stratum-runnr \\\n",
+    );
+    assert_refused(
+        &problems,
+        "--bin stratum-runnr, which no copied crate produces",
+    );
+}
+
+/// Copying a crate that does not exist is refused.
+#[test]
+fn e3b_33_check_refuses_a_missing_copy_source() {
+    let problems = image_violations_after(
+        "COPY crates/stratum-report crates/stratum-report\n",
+        "COPY crates/stratum-reports crates/stratum-reports\n",
+    );
+    assert_refused(
+        &problems,
+        "copies crates/stratum-reports, which does not exist",
+    );
+}
+
+/// A crate copied but missing from registry-workspace.sh, or test support
+/// in the list, is refused.
+#[test]
+fn e3b_33_check_refuses_registry_list_drift() {
+    let registry = deploy_file("registry-workspace.sh");
+    let dropped = registry.replacen(" stratum-runner ", " ", 1);
+    assert_ne!(dropped, registry);
+    assert_refused(
+        &check_images(&deploy_file("Dockerfile"), &dropped),
+        "registry-workspace.sh lists",
+    );
+    let faked = registry.replacen(
+        " stratum-report\"",
+        " stratum-report stratum-fake-docker\"",
+        1,
+    );
+    assert_ne!(faked, registry);
+    assert_refused(
+        &check_images(&deploy_file("Dockerfile"), &faked),
+        "stratum-fake-docker is in the image workspace",
+    );
 }
 
 /// Merge keys: explicit keys win, and in a list an earlier mapping wins.

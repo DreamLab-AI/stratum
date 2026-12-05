@@ -1,5 +1,6 @@
-# Stratum, Step 3b-1: the node, the signer, the gate and the pod server,
-# reachable only from the host itself. See deploy/README.md.
+# Stratum, Step 3b-2: the node, the signer, the gate, the pod server and the
+# pod proxy, reachable only from the host itself. See deploy/README.md. The
+# runner is in its own project on the tenant daemon: deploy/tenant-compose.yml.
 #
 #   docker compose -f deploy/compose.yml up -d --build
 #
@@ -15,6 +16,16 @@
 #     docker compose -f deploy/compose.yml -p other up -d
 # Nothing here names a container, volume or network outside the project, so
 # each project gets its own.
+#
+# Two host directories are bind-mounted (3b-2), each prepared by root with
+# deploy/host/stratum-host.sh (deploy/host/README.md, "Paths the script
+# derives"), and named only by variable, never written here:
+#   STRATUM_RUNNER_BRIDGE  <bridge-parent>/<project>/runner  (node, read-only)
+#   STRATUM_LEASE_BRIDGE   <bridge-parent>/<project>/lease   (proxy, read-write)
+# Both are long-form binds with create_host_path: false, so a missing
+# directory stops the container instead of being created empty. Compose
+# refuses to start any service of this file while either is unset; keep
+# them in an env file and pass it with --env-file (deploy/README.md).
 #
 # There is no depends_on: each process waits for what it needs (the gate
 # retries the controller's socket, the launcher waits for the control files,
@@ -34,7 +45,7 @@
 #
 # Images: node (stratumd, stratum-signer for keymove, stratum) for node,
 # restore, purge and keymove; signer (stratum-signer alone, no VOLUME) for
-# signer and signer-recipients; gate; pod.
+# signer and signer-recipients; gate; pod; pod-proxy (no VOLUME).
 
 name: stratum
 
@@ -74,6 +85,10 @@ services:
       - pod:3000
       - --pod-data-dir
       - /var/lib/stratum-pods
+      - --proxy-socket-dir
+      - /run/proxy
+      - --runner-socket
+      - /run/runner/runner.sock
     ports:
       - "127.0.0.1:${STRATUM_NODE_PORT:-7460}:7460"
     volumes:
@@ -90,6 +105,18 @@ services:
       # Read-only: the node reads pod data to back it up and to measure
       # free space. Only the restore service writes it.
       - pods:/var/lib/stratum-pods:ro
+      # The controller binds proxy.sock here (mode 0600); only the proxy
+      # mounts it besides, read-only.
+      - proxy-run:/run/proxy
+      # The runner bridge, read-only: the controller connects to
+      # runner.sock, made there by the runner on the tenant daemon. No other
+      # service mounts it, and the node never mounts the lease bridge.
+      - type: bind
+        source: ${STRATUM_RUNNER_BRIDGE:?set STRATUM_RUNNER_BRIDGE to <bridge-parent>/<project>/runner}
+        target: /run/runner
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - node-pod
       - node-edge
@@ -163,6 +190,40 @@ services:
       proxy-gate:
         aliases:
           - gate-proxy-listener
+
+  # The pod proxy (3b-2): one socket per lease in the lease bridge, the
+  # lease view from the controller over proxy.sock, signing through
+  # signer-app.sock, forwarding to the gate's proxy listener. It joins
+  # proxy-gate alone and does not mount run, so it cannot reach gate.sock.
+  proxy:
+    <<: *hardening
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: pod-proxy
+    image: stratum-pod-proxy:0.1.0-alpha.3
+    restart: unless-stopped
+    command:
+      - --controller-socket
+      - /run/proxy/proxy.sock
+      - --signer-socket
+      - /run/signer-app/signer-app.sock
+      - --gate
+      - gate-proxy-listener:7462
+      - --lease-dir
+      - /run/leases
+    volumes:
+      - signer-app:/run/signer-app:ro
+      - proxy-run:/run/proxy:ro
+      # The lease bridge, read-write: the proxy makes <lease>/ (0750) and
+      # <lease>/pod.sock (0660) here; each job mounts only its own <lease>/.
+      - type: bind
+        source: ${STRATUM_LEASE_BRIDGE:?set STRATUM_LEASE_BRIDGE to <bridge-parent>/<project>/lease}
+        target: /run/leases
+        bind:
+          create_host_path: false
+    networks:
+      - proxy-gate
 
   pod:
     <<: *hardening
@@ -327,6 +388,7 @@ volumes:
   keys:
   signer-admin:
   signer-app:
+  proxy-run:
 
 # Who can reach whom over the network:
 #
@@ -336,12 +398,13 @@ volumes:
 #   host loopback -> node:7460      node-edge   (the administrator)
 #   gate          -> pod:3000       gate-pod    (tenant requests)
 #   node          -> pod:3000       node-pod    (provisioning, health)
-#   proxy (3b-2)  -> gate-proxy-listener:7462
+#   proxy         -> gate-proxy-listener:7462
 #                                   proxy-gate  (application requests; the
 #                                   listener is bound on this network only)
 #
 # and nothing else. The signer, keymove, signer-recipients, restore and purge
-# have no network at all. The gate and the node share no network: they talk
+# have no network at all; neither have the runner and the job containers,
+# on the tenant daemon. The proxy joins proxy-gate only. The gate and the node share no network: they talk
 # only over the Unix sockets in the run volume, so the gate cannot reach the
 # administrator API. The pod server has no route out of the host and no
 # published port. The two edge networks exist only to carry a published

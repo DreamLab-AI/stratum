@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use stratum_node_cli::{
-    exit, parse_duration, ApplyOptions, CanonicalOrigin, CliError, Confirmation, ConnectAddress,
-    ExportOptions, GateTarget, InviteOptions, JoinOptions, LoopbackUrl, Output, OutputFormat,
-    ProfileInitOptions, PutOptions, RemoveOptions, Session, SetupOptions, SuspendOptions,
-    WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    exit, parse_duration, ApplicationAction, ApplyOptions, CanonicalOrigin, CliError, Confirmation,
+    ConnectAddress, ExportOptions, GateTarget, InstallOptions, InviteOptions, JoinOptions,
+    LoopbackUrl, Output, OutputFormat, ProfileInitOptions, PutOptions, RemoveOptions, Session,
+    SetupOptions, SuspendOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
-use stratum_node_core::{DidNostr, InvitationId};
+use stratum_node_core::{ApplicationId, DidNostr, InstallationId, InvitationId, WorkspaceMode};
 
 /// The exit-code table shown at the end of `--help`.
 const EXIT_CODES: &str = "\
@@ -28,7 +28,9 @@ Exit codes:
    5  the node's response does not follow the API contract
    6  previewed but not applied: no confirmation (pass --yes)
    7  a local check refused the node's answer (claim body, backup manifest,
-      admission notice, join probe, a profile card that does not name you)
+      admission notice, join probe, a profile card that does not name you,
+      an offered grant the manifest does not render), or an ACL that would
+      give an application acl:Control
    8  a bounded wait ran out: join (pod not provisioned within --wait-secs;
       rerun to continue) or member suspend --wait (not yet enforced)
    9  export: written, but entries changed, vanished or were skipped
@@ -42,6 +44,12 @@ Exit codes:
   29  method_not_allowed     30  insufficient_storage  31  precondition_failed
   32  bad_gateway            33  gateway_timeout       34  suspended
   35  archive_required       36  pod_data_present      38  pod_unavailable
+  39  workspace_unavailable  40  application_unavailable
+  41  image_absent or image_has_volumes
+  42  app install: an ACL did not read back as written, or consent was refused
+      (what was written is removed)
+  43  app withdraw/cleanup: the ACL cleanup is still pending
+  44  an ACL holds a statement the client does not evaluate (nothing written)
   64  invalid command line
 
 Server errors are printed as `code: message`.";
@@ -50,8 +58,8 @@ Server errors are printed as `code: message`.";
 ///
 /// Administrator commands talk to the node's loopback API (--url) over plain
 /// HTTP and sign requests with the operator's Nostr key. Tenant commands
-/// (join, pod, export) reach the node's gate (--origin, --connect) and sign
-/// with the tenant's own key. `profile show` needs no key at all.
+/// (join, pod, export, profile, app) reach the node's gate (--origin,
+/// --connect) and sign with the tenant's own key. `profile show` needs no key at all.
 /// PRE-RELEASE (0.1.0-alpha): commands and output may change.
 #[derive(Debug, Parser)]
 #[command(name = "stratum", version, after_help = EXIT_CODES)]
@@ -165,6 +173,194 @@ enum Command {
         #[command(subcommand)]
         command: ProfileCommand,
     },
+    /// Install, inspect, run and withdraw applications in your pod (tenant).
+    ///
+    /// Every `app` command also shows any withdrawn installation whose ACL
+    /// cleanup has not been reported yet.
+    App {
+        #[command(subcommand)]
+        command: AppCommand,
+    },
+    /// Approve, list, withdraw and disable applications (administrator).
+    Application {
+        #[command(subcommand)]
+        command: ApplicationCommand,
+    },
+    /// List every installation on the node: owner, application, state, key
+    /// reasons, job counts and grant state (administrator).
+    Installations,
+}
+
+#[derive(Debug, Subcommand)]
+enum AppCommand {
+    /// List the applications this node has approved, with their manifests.
+    Catalogue {
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Install an application: preview the ACL changes, ask, write each
+    /// granted container's ACL conditionally, read it back, then consent.
+    ///
+    /// Prints the diff of each ACL, the owner, the application, its version
+    /// and image ID, and the operator's access (root on the host). The
+    /// application is never given acl:Control. An ACL holding a statement
+    /// the client does not evaluate is refused (exit 44).
+    Install(InstallArgs),
+    /// List your installations.
+    List {
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Show one installation: state, key, grant, pending cleanup,
+    /// enforcement and job counts.
+    Show {
+        /// The installation (32 hex characters).
+        installation: InstallationId,
+
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// List an installation's jobs and their results.
+    Jobs {
+        /// The installation (32 hex characters).
+        installation: InstallationId,
+
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Create the job for one period now, if it has none.
+    Run(RunArgs),
+    /// Withdraw an installation, then remove its authorisation from each
+    /// granted container's ACL and report the cleanup.
+    Withdraw(InstallationArgs),
+    /// Finish an interrupted ACL cleanup of a withdrawn installation.
+    Cleanup(CleanupArgs),
+    /// Enable an installation's key again after a restore.
+    Resume(InstallationArgs),
+}
+
+#[derive(Debug, Args)]
+struct InstallArgs {
+    /// The application (32 hex characters), as `app catalogue` lists it.
+    application: ApplicationId,
+
+    /// Run every SECONDS (300 to 604800); 0, the default, is manual runs
+    /// only.
+    #[arg(long = "schedule", value_name = "SECONDS", default_value_t = 0)]
+    schedule_secs: u64,
+
+    /// The workspace to grant: none (default), read or write; no more than
+    /// the manifest allows.
+    #[arg(long, value_name = "MODE", default_value = "none")]
+    workspace: WorkspaceMode,
+
+    /// Operation ID of the create request, to continue an installation an
+    /// earlier run created (repeat its --schedule and --workspace).
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Write the ACLs and consent without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// The installation (32 hex characters).
+    installation: InstallationId,
+
+    /// The period to run.
+    #[arg(long, value_name = "N")]
+    period: u64,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct CleanupArgs {
+    /// The installation (32 hex characters).
+    installation: InstallationId,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct InstallationArgs {
+    /// The installation (32 hex characters).
+    installation: InstallationId,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum ApplicationCommand {
+    /// Approve the application a manifest describes. The node refuses it
+    /// unless the image is present on the tenant daemon and declares no
+    /// volumes.
+    Add(ApplicationAddArgs),
+    /// List every application with its state and installation count.
+    List,
+    /// Stop new installations of an application; existing ones keep running.
+    Withdraw(ApplicationArgs),
+    /// Make a withdrawn application installable again.
+    Approve(ApplicationArgs),
+    /// Emergency stop, final: disable every installation's key and stop its
+    /// jobs.
+    Disable(ApplicationArgs),
+}
+
+#[derive(Debug, Args)]
+struct ApplicationAddArgs {
+    /// The manifest, JSON (at most 256 KiB).
+    manifest: PathBuf,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct ApplicationArgs {
+    /// The application (32 hex characters).
+    application: ApplicationId,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -629,6 +825,42 @@ impl YesFlag for RmArgs {
     }
 }
 
+impl YesFlag for InstallArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for RunArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for InstallationArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for ApplicationArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for CleanupArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for ApplicationAddArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -706,14 +938,10 @@ fn main() -> ExitCode {
             })
         }
         Command::Pod { command } => run_pod(&session, command),
-        Command::Profile { command } => match command {
-            ProfileCommand::Init { replace, gate } => gate
-                .target()
-                .and_then(|target| session.profile_init(&target, ProfileInitOptions { replace })),
-            ProfileCommand::Show { did, gate } => gate
-                .target()
-                .and_then(|target| session.profile_show(&target, &did)),
-        },
+        Command::Profile { command } => run_profile(&session, command),
+        Command::App { command } => run_app(&session, command),
+        Command::Application { command } => run_application(&session, command),
+        Command::Installations => session.installations(),
         Command::Export(args) => args.gate.target().and_then(|target| {
             session.export(
                 &target,
@@ -786,6 +1014,96 @@ fn run_member(session: &Session, command: MemberCommand) -> Result<u8, CliError>
         MemberCommand::Cancel(args) => {
             session.member_cancel(&args.did, args.operation_id.as_deref(), args.confirmation())
         }
+    }
+}
+
+/// Runs a `profile` command.
+fn run_profile(session: &Session, command: ProfileCommand) -> Result<u8, CliError> {
+    match command {
+        ProfileCommand::Init { replace, gate } => gate
+            .target()
+            .and_then(|target| session.profile_init(&target, ProfileInitOptions { replace })),
+        ProfileCommand::Show { did, gate } => gate
+            .target()
+            .and_then(|target| session.profile_show(&target, &did)),
+    }
+}
+
+/// Runs an `app` command.
+fn run_app(session: &Session, command: AppCommand) -> Result<u8, CliError> {
+    match command {
+        AppCommand::Catalogue { gate } => session.app_catalogue(&gate.target()?),
+        AppCommand::Install(args) => {
+            let confirmation = args.confirmation();
+            session.app_install(
+                &args.gate.target()?,
+                &InstallOptions {
+                    application: args.application,
+                    schedule_secs: args.schedule_secs,
+                    workspace: args.workspace,
+                    operation_id: args.operation_id,
+                    confirmation,
+                },
+            )
+        }
+        AppCommand::List { gate } => session.app_list(&gate.target()?),
+        AppCommand::Show { installation, gate } => session.app_show(&gate.target()?, &installation),
+        AppCommand::Jobs { installation, gate } => session.app_jobs(&gate.target()?, &installation),
+        AppCommand::Run(args) => {
+            let confirmation = args.confirmation();
+            session.app_run(
+                &args.gate.target()?,
+                &args.installation,
+                args.period,
+                args.operation_id.as_deref(),
+                confirmation,
+            )
+        }
+        AppCommand::Withdraw(args) => {
+            let confirmation = args.confirmation();
+            session.app_withdraw(
+                &args.gate.target()?,
+                &args.installation,
+                args.operation_id.as_deref(),
+                confirmation,
+            )
+        }
+        AppCommand::Cleanup(args) => {
+            let confirmation = args.confirmation();
+            session.app_cleanup(&args.gate.target()?, &args.installation, confirmation)
+        }
+        AppCommand::Resume(args) => {
+            let confirmation = args.confirmation();
+            session.app_resume(
+                &args.gate.target()?,
+                &args.installation,
+                args.operation_id.as_deref(),
+                confirmation,
+            )
+        }
+    }
+}
+
+/// Runs an `application` command.
+fn run_application(session: &Session, command: ApplicationCommand) -> Result<u8, CliError> {
+    let action = |args: ApplicationArgs, action: ApplicationAction| {
+        session.application_action(
+            &args.application,
+            action,
+            args.operation_id.as_deref(),
+            args.confirmation(),
+        )
+    };
+    match command {
+        ApplicationCommand::Add(args) => session.application_add(
+            &args.manifest,
+            args.operation_id.as_deref(),
+            args.confirmation(),
+        ),
+        ApplicationCommand::List => session.application_list(),
+        ApplicationCommand::Withdraw(args) => action(args, ApplicationAction::Withdraw),
+        ApplicationCommand::Approve(args) => action(args, ApplicationAction::Approve),
+        ApplicationCommand::Disable(args) => action(args, ApplicationAction::Disable),
     }
 }
 

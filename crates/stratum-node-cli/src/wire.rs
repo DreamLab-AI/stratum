@@ -232,6 +232,10 @@ pub(crate) struct ErrorDetail {
     pub(crate) message: String,
     #[serde(default)]
     pub(crate) errors: Vec<ValidationEntry>,
+    /// The member or rule an `invalid` refusal names (Step 3b-2: the
+    /// manifest rule that failed, such as `containers[1].modes`).
+    #[serde(default)]
+    pub(crate) field: Option<String>,
 }
 
 /// `POST /api/v1/invitations`.

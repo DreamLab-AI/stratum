@@ -25,6 +25,15 @@ pub const MAX_CONTAINERS: usize = 8;
 /// attempt at least 180 s of retry window before the 60 s cut-off.
 pub const MIN_TIMEOUT_SECS: u64 = 240;
 
+/// The smallest `memory_bytes` a manifest may ask for: 6 MiB, the least
+/// the container engine accepts.
+pub const MIN_MEMORY_BYTES: u64 = 6 * 1024 * 1024;
+
+/// `memory_bytes` must be a multiple of this many bytes (one page). The
+/// kernel rounds a memory limit down to a whole page, so any other value
+/// could never be verified as applied.
+pub const MEMORY_STEP_BYTES: u64 = 4096;
+
 /// The longest `name` or `version`, in characters.
 pub const MAX_LABEL_CHARS: usize = 128;
 
@@ -965,6 +974,9 @@ pub enum ManifestRule {
     LimitNotPositive,
     /// A limit above the node's ceiling.
     LimitAboveCeiling,
+    /// `memory_bytes` below [`MIN_MEMORY_BYTES`], or not a multiple of
+    /// [`MEMORY_STEP_BYTES`].
+    MemoryNotUsable,
     /// `tmp_bytes` at or above `memory_bytes`.
     TmpNotBelowMemory,
     /// `timeout_secs` below [`MIN_TIMEOUT_SECS`].
@@ -995,6 +1007,7 @@ impl ManifestRule {
             Self::MaxBodyBytes => "max_body_bytes",
             Self::LimitNotPositive => "limit_not_positive",
             Self::LimitAboveCeiling => "limit_above_ceiling",
+            Self::MemoryNotUsable => "memory_not_usable",
             Self::TmpNotBelowMemory => "tmp_not_below_memory",
             Self::TimeoutTooShort => "timeout_too_short",
         }
@@ -1312,6 +1325,14 @@ fn check_limits(limits: &JobLimits, ceilings: &JobCeilings) -> Result<(), Manife
     }
     if limits.timeout_secs > ceilings.timeout_secs {
         return Err(above("limits.timeout_secs"));
+    }
+    if limits.memory_bytes < MIN_MEMORY_BYTES
+        || !limits.memory_bytes.is_multiple_of(MEMORY_STEP_BYTES)
+    {
+        return Err(ManifestError::new(
+            ManifestRule::MemoryNotUsable,
+            "limits.memory_bytes",
+        ));
     }
     if limits.tmp_bytes >= limits.memory_bytes {
         return Err(ManifestError::new(

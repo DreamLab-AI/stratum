@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use stratum_controller::{
     Clock as _, MemberSummary, PodOptions, PurgeRun, RestoreError, RestoreReport,
-    RestoredKeySummary, ServeOptions, SystemClock, DEFAULT_SIGNER_ADMIN_SOCKET,
+    RestoredKeySummary, ServeOptions, SystemClock, WorkOptions, DEFAULT_SIGNER_ADMIN_SOCKET,
 };
 use stratum_node_core::DidNostr;
 use stratum_store::Checkpoint;
@@ -103,6 +103,17 @@ enum Command {
         /// and free space.
         #[arg(long, requires_all = ["run_dir", "control_dir", "pod_upstream"])]
         pod_data_dir: Option<PathBuf>,
+        /// The runner's socket (in Compose, /run/runner/runner.sock).
+        /// Running isolated work needs both --runner-socket and
+        /// --proxy-socket-dir, and the four pod flags; without them the
+        /// node runs no work.
+        #[arg(long, requires_all = ["proxy_socket_dir", "run_dir"])]
+        runner_socket: Option<PathBuf>,
+        /// The directory, shared read-only with the proxy, in which
+        /// proxy.sock is bound alone (in Compose, /run/proxy). It must be
+        /// apart from the run, control and state directories.
+        #[arg(long, requires_all = ["runner_socket", "run_dir"])]
+        proxy_socket_dir: Option<PathBuf>,
     },
     /// Restore a backup into an absent or empty state directory and keys
     /// directory.
@@ -340,6 +351,13 @@ fn verify_restore(
     out(&format!("checkpoint {}", report.checkpoint));
     print_members(&report.members);
     print_installations(&report.installations);
+    out(&format!(
+        "installation records {}",
+        report.installation_records.len()
+    ));
+    for record in &report.installation_records {
+        out(&format!("{record}"));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -392,6 +410,38 @@ fn purge(state_dir: &Path, pod_data_dir: &Path, member: &DidNostr) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
+/// The node's pod and work settings from `serve`'s flags: the four pod
+/// flags go together, and the two work flags go together and need them.
+fn pod_options(
+    (run_dir, control_dir, pod_upstream, pod_data_dir): (
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<String>,
+        Option<PathBuf>,
+    ),
+    runner_socket: Option<PathBuf>,
+    proxy_socket_dir: Option<PathBuf>,
+) -> Result<Option<PodOptions>> {
+    let pods = match (run_dir, control_dir, pod_upstream, pod_data_dir) {
+        (Some(run), Some(control), Some(upstream), Some(data)) => {
+            Some(PodOptions::new(run, control, upstream, data))
+        }
+        (None, None, None, None) => None,
+        _ => {
+            anyhow::bail!("--run-dir, --control-dir, --pod-upstream and --pod-data-dir go together")
+        }
+    };
+    Ok(match (pods, runner_socket, proxy_socket_dir) {
+        (pods, None, None) => pods,
+        (Some(pods), Some(runner), Some(proxy)) => {
+            Some(pods.with_work(WorkOptions::new(runner, proxy)))
+        }
+        _ => anyhow::bail!(
+            "--runner-socket and --proxy-socket-dir go together, and need the four pod flags"
+        ),
+    })
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Serve {
@@ -403,21 +453,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
             control_dir,
             pod_upstream,
             pod_data_dir,
+            runner_socket,
+            proxy_socket_dir,
         } => {
             let scope = if bind_private_network {
                 ListenScope::PrivateNetwork
             } else {
                 ListenScope::LoopbackOnly
             };
-            let pods = match (run_dir, control_dir, pod_upstream, pod_data_dir) {
-                (Some(run), Some(control), Some(upstream), Some(data)) => {
-                    Some(PodOptions::new(run, control, upstream, data))
-                }
-                (None, None, None, None) => None,
-                _ => anyhow::bail!(
-                    "--run-dir, --control-dir, --pod-upstream and --pod-data-dir go together"
-                ),
-            };
+            let pods = pod_options(
+                (run_dir, control_dir, pod_upstream, pod_data_dir),
+                runner_socket,
+                proxy_socket_dir,
+            )?;
             serve(state_dir, signer_admin_socket, listen, scope, pods).map(|()| ExitCode::SUCCESS)
         }
         Command::Restore {

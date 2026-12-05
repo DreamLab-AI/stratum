@@ -105,9 +105,14 @@
 //! `Content-Type` and `Content-Length` only. The controller authenticates
 //! it. The tenant route paths (`/api/v1/catalogue`, `/api/v1/installations`,
 //! `/api/v1/installations/<id>` and `/api/v1/installations/<id>/<action>`,
-//! exactly, with no query) are not forwarded in Step 3b-1: on the proxy
-//! listener, or when the claimed author is a listed application key, they
-//! are 403 `app_forbidden`; otherwise 404. Every other path is 404.
+//! exactly, with no query) go to `tenant.sock` in the same way, for an
+//! `active` member only. Refusals, in order: on the proxy listener, or when
+//! the claimed author is a listed application key, 403 `app_forbidden`; a
+//! method the path does not take, 405; a directory lease that has run out,
+//! 503 `gate_unavailable`; a claimed author who is not an `active` member,
+//! 403 (`suspended` for a suspended one, else `forbidden`); a declared body
+//! over 64 KiB, 413. The controller verifies the signature. Every other
+//! path is 404.
 //!
 //! # The directory
 //!

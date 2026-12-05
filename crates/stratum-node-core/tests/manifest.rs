@@ -320,6 +320,37 @@ fn e3b_5_refuses_tmp_bytes_at_or_above_memory_bytes() {
 }
 
 #[test]
+fn e3b_5_refuses_memory_the_engine_cannot_apply_exactly() {
+    // Below 6 MiB, and a value that is not a whole number of pages.
+    for (memory, tmp) in [
+        (6_291_455_u64, 1_048_576_u64),
+        (4_194_304, 1_048_576),
+        (268_435_457, 1_048_576),
+    ] {
+        let m = with(|m| {
+            m["limits"]["memory_bytes"] = json!(memory);
+            m["limits"]["tmp_bytes"] = json!(tmp);
+        });
+        assert_eq!(
+            refused(&m),
+            (
+                ManifestRule::MemoryNotUsable,
+                "limits.memory_bytes".to_owned()
+            ),
+            "{memory}"
+        );
+    }
+    let ok = with(|m| {
+        m["limits"]["memory_bytes"] = json!(6_291_456_u64);
+        m["limits"]["tmp_bytes"] = json!(1_048_576_u64);
+    });
+    assert!(
+        ValidManifest::from_value(&ok, &JobCeilings::DEFAULT).is_ok(),
+        "6 MiB is accepted"
+    );
+}
+
+#[test]
 fn e3b_5_refuses_a_timeout_below_240_seconds() {
     let m = with(|m| m["limits"]["timeout_secs"] = json!(239));
     assert_eq!(

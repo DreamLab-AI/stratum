@@ -66,7 +66,7 @@ impl Response {
     pub(crate) fn into_error(self) -> CliError {
         match serde_json::from_slice::<ErrorEnvelope>(&self.body) {
             Ok(envelope) => {
-                let details = envelope
+                let mut details: Vec<String> = envelope
                     .error
                     .errors
                     .iter()
@@ -76,6 +76,9 @@ impl Response {
                         None => sanitize(&entry.message),
                     })
                     .collect();
+                if let Some(field) = &envelope.error.field {
+                    details.push(sanitize(&format!("field: {field}")));
+                }
                 CliError::Server {
                     status: self.status,
                     code: sanitize(&envelope.error.code),

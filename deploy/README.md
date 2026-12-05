@@ -1,6 +1,11 @@
-# Running Stratum in containers (Step 3b-1)
+# Running Stratum in containers (Step 3b-2)
 
-One Compose project with four long-running services (`node`, `signer`, `gate`, `pod`) and four profile-gated one-off services (`restore`, `purge`, `signer-recipients`, `keymove`). Only the host it runs on can reach it. There is no TLS and no remote access in this step.
+Two Compose projects on two Docker daemons:
+
+- **The node project** (`deploy/compose.yml`, on the node's daemon): five long-running services (`node`, `signer`, `gate`, `pod`, `proxy`) and four profile-gated one-off services (`restore`, `purge`, `signer-recipients`, `keymove`).
+- **The tenant project** (`deploy/tenant-compose.yml`, on the tenant daemon, a rootless Docker of its own user): one service, `runner`, which starts every job container. See [The tenant project](#the-tenant-project-3b-2).
+
+Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
 All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.3 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
@@ -12,6 +17,8 @@ All commands run from the repository root. `stratum` is the client: install it w
 | `signer` | `stratum-signer` (`stratum-signer` alone) | The `keys` volume (version 2 keystore: node key, application keys, export recipients). Creates `signer-admin.sock` and `signer-app.sock`. | No network (`network_mode: none`); Unix sockets only. |
 | `gate` | `stratum-gate` | Nothing durable: no key, no database, no state. Mounts only `run` read-only. | `127.0.0.1:7461` on the host (members), the listener bound to the gate's `gate-edge` address alone through the alias `gate-member-listener`; and port 7462 on internal `proxy-gate` only (applications; not published), bound to the gate's address on that network through the alias `gate-proxy-listener`. |
 | `pod` | `stratum-pod` (`stratum-pod-launch`, `solid-pod-rs-server` 0.5.0-alpha.26) | The pod data volume. Read-only access to the control directory. | Port 3000 on `gate-pod` and `node-pod` only. Nothing is published, and neither network has a route out. |
+| `proxy` (3b-2) | `stratum-pod-proxy` (`stratum-pod-proxy` alone, no `VOLUME`) | Nothing durable. Read-only access to `signer-app` (it asks the signer to sign) and `proxy-run` (the controller's `proxy.sock`). The lease bridge, read-write: one directory and socket per lease. | `proxy-gate` only, as a client of the gate's proxy listener. It does not mount `run`, so it cannot reach `gate.sock`. |
+| `runner` (3b-2, tenant project) | `stratum-runner` | Nothing durable. The tenant daemon's socket, the runner bridge (read-write) and the tenant user manager's container slice of the cgroup tree (read-only). Runs as container UID 0, which is the tenant daemon user on the host. | No network (`network_mode: none`); `runner.sock` in the runner bridge only. |
 | `restore` | `stratum-node` | Runs `stratumd restore` once, with no network, installing `state`, `keys` and `pods`. Behind the `restore` profile. | — |
 | `purge` | `stratum-node` | Runs `stratumd purge` once, with no network, to delete one removed member's pod data. Behind the `purge` profile. | — |
 | `signer-recipients` | `stratum-signer` | Runs `stratum-signer recipients` once, with no network, mounting only `keys`. Behind the `signer-recipients` profile. | — |
@@ -19,7 +26,7 @@ All commands run from the repository root. `stratum` is the client: install it w
 
 The pod container's entrypoint, `stratum-pod-launch`, waits until the node has written the canonical origin and the pod admin key into the control directory. It then replaces itself with the pod server, under eight fixed environment variables and no arguments. The pod service therefore has no `environment:`, and anything put there would be discarded.
 
-Every service runs as UID and GID 65532, with a read-only root filesystem, every capability dropped and `no-new-privileges`. `/tmp` is a tmpfs. All images pin their base by digest.
+Every node-project service runs as UID and GID 65532, with a read-only root filesystem, every capability dropped and `no-new-privileges`. `/tmp` is a tmpfs. The runner is hardened the same way, but runs as container UID 0 (the tenant daemon's socket admits no other identity) and has no tmpfs. All images pin their base by digest.
 
 ### Volumes
 
@@ -32,6 +39,16 @@ Every service runs as UID and GID 65532, with a read-only root filesystem, every
 | `run` | `/var/lib/stratum-run` (`tenant.sock`, `gate.sock`) | read-write | — | read-only | — | — | — | — | — |
 | `control` | `/var/lib/stratum-control` (`canonical-origin`, `admin-key`) | read-write | — | — | read-only | — | — | — | — |
 | `pods` | `/var/lib/stratum-pods` (the pod server's data root) | read-only | — | — | read-write | read-write | read-write | — | — |
+| `proxy-run` (3b-2) | `/run/proxy` (`proxy.sock`) | read-write | — | — | — | — | — | — | — |
+
+The proxy mounts `signer-app` and `proxy-run`, both read-only, and no other volume. Two host directories are bind-mounted (3b-2), each a long-form bind with `create_host_path: false`, so a missing directory stops the container instead of being created empty:
+
+| Bind | Variable | Host path | Mounted by |
+|---|---|---|---|
+| Runner bridge | `STRATUM_RUNNER_BRIDGE` | `<bridge-parent>/<project>/runner` | `node` at `/run/runner`, read-only; `runner` (tenant project) read-write |
+| Lease bridge | `STRATUM_LEASE_BRIDGE` | `<bridge-parent>/<project>/lease` | `proxy` at `/run/leases`, read-write; each job container mounts only its own `<lease>/` (the runner does this) |
+
+No other service mounts either, and the node never mounts the lease bridge.
 
 `serve`, `restore` and `purge` take one exclusive lock, a file beside the state directory in the root of the `state` volume (`/var/lib/stratum/.state.lock`). None of the three starts while another holds it, which is why each mounts the volume at `/var/lib/stratum` and not the state directory itself. The lock is created by UID 65532, so a `state` volume made some other way (a bind mount, say) must have its root owned by 65532.
 
@@ -58,24 +75,32 @@ The node needs two things Compose cannot order for it:
 
 ## Networks
 
-Five networks, each joining only the ends that need it:
+Five networks in the node project, each joining only the ends that need it. The tenant project has none: the runner and every job container run with `network_mode: none`.
 
 | Network | Joins | Carries |
 |---|---|---|
 | `gate-pod` (internal) | gate, pod | Requests the gate has admitted |
 | `node-pod` (internal) | node, pod | Provisioning and health checks |
-| `proxy-gate` (internal) | gate (and proxy in Step 3b-2) | Application-key pod requests on the gate's second listener (`gate-proxy-listener:7462`; the alias exists on this network only, so the listener is bound nowhere else) |
+| `proxy-gate` (internal) | gate, proxy | Application-key pod requests on the gate's second listener (`gate-proxy-listener:7462`; the alias exists on this network only, so the listener is bound nowhere else) |
 | `gate-edge` | gate | The gate's member port on the host's loopback address (`gate-member-listener:7461`; the alias exists on this network only, so the member listener is bound nowhere else, and Docker forwards the published port to the gate's address on this network, the only non-internal one it joins) |
 | `node-edge` | node | The administrator port on the host's loopback address |
 
-`signer`, `restore`, `purge`, `signer-recipients` and `keymove` have `network_mode: none`. The gate and the node share no network: they talk only over the Unix sockets in the `run` volume, which the gate mounts read-only, so a compromised gate cannot reach the administrator API or remove the sockets. The pod server has no published port and no route out of the host. Address masquerading is off on the two edge networks, so the gate and the node cannot open connections to the outside either.
+`signer`, `restore`, `purge`, `signer-recipients` and `keymove` have `network_mode: none`, as have `runner` and the job containers on the tenant daemon. The proxy joins `proxy-gate` and nothing else. The gate and the node share no network: they talk only over the Unix sockets in the `run` volume, which the gate mounts read-only, so a compromised gate cannot reach the administrator API or remove the sockets. The pod server has no published port and no route out of the host. Address masquerading is off on the two edge networks, so the gate and the node cannot open connections to the outside either.
 
 ## Start
 
+From Step 3b-2 every command on `deploy/compose.yml` needs the two bridge variables, even one that starts only a one-off, because Compose reads the whole file. Keep them in an env file outside the repository and pass it each time:
+
 ```sh
-docker compose -f deploy/compose.yml up -d --build
-docker compose -f deploy/compose.yml logs node    # prints the node DID
+cat > <node env file> <<'END'
+STRATUM_RUNNER_BRIDGE=<bridge-parent>/<project>/runner
+STRATUM_LEASE_BRIDGE=<bridge-parent>/<project>/lease
+END
+docker compose -f deploy/compose.yml --env-file <node env file> up -d --build
+docker compose -f deploy/compose.yml --env-file <node env file> logs node    # prints the node DID
 ```
+
+Every `docker compose -f deploy/compose.yml` command in this file needs `--env-file <node env file>`; the commands leave it out for brevity (restore, purge and the upgrades included). Before the first start the host must be prepared ([Host preparation](#host-preparation-3b-2)), and for jobs to run the tenant project must be started ([Start order](#start-order-3b-2)).
 
 Until the node is claimed and has a canonical origin, the launcher waits, which is normal: `logs pod` shows one "waiting" line. The gate answers 503 to everything.
 
@@ -102,6 +127,69 @@ curl -s http://127.0.0.1:7460/readyz
 ```
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
+
+## Host preparation (3b-2)
+
+The bridges, the tenant daemon user and its rootless daemon are prepared by root on the host with `deploy/host/stratum-host.sh`: `check`, then `prepare --dry-run`, then `prepare`, then `check` again. [`deploy/host/README.md`](host/README.md) has the arguments, what each item creates and how `undo` reverses it; its "Paths the script derives" table gives the two bridge paths the env files above must use. Nothing host-specific (users, UIDs, the bridge parent, the tenant runtime directory) is written in either Compose file: each is a variable.
+
+## The tenant project (3b-2)
+
+`deploy/tenant-compose.yml` runs `stratum-runner serve` on the tenant daemon. Start it as the tenant daemon user, from the host shell, with that user's Docker context (its `DOCKER_HOST` points at the tenant daemon's socket). Its env file, also outside the repository:
+
+```sh
+STRATUM_NODE_DID=did:nostr:<node>                      # stratum status shows it
+STRATUM_LEASE_BRIDGE=<bridge-parent>/<project>/lease   # the same value as the node project's
+STRATUM_RUNNER_BRIDGE=<bridge-parent>/<project>/runner # the same value as the node project's
+STRATUM_TENANT_DOCKER_SOCKET=<tenant runtime dir>/docker.sock
+STRATUM_TENANT_CGROUP_SLICE=<the tenant user manager's container slice>
+# Optional ceilings; the defaults are the contract's. Keep them equal to the
+# node's limits.job_max_* settings.
+# STRATUM_RUNNER_MAX_CPUS=4
+# STRATUM_RUNNER_MAX_MEMORY_BYTES=4294967296
+# STRATUM_RUNNER_MAX_PIDS=512
+# STRATUM_RUNNER_MAX_TMP_BYTES=1073741824
+```
+
+```sh
+docker compose -f deploy/tenant-compose.yml --env-file <tenant env file> up -d
+docker compose -f deploy/tenant-compose.yml --env-file <tenant env file> logs runner
+```
+
+The runner refuses to start if the tenant daemon reports `live-restore` on, a cgroup version other than 2, a cgroup driver other than systemd, or no `seccomp` in its security options. The node's `/readyz` reports whether the controller reaches `runner.sock`.
+
+### Job images
+
+The report application and the test probe are job images, built from this repository on the node's daemon and loaded into the tenant daemon by the administrator, as the tenant daemon user (contract, "Catalogue, manifest, consent"; host preparation item 8, which `prepare --image` also does):
+
+```sh
+docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.3 .
+docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.3 .
+docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.3
+docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.3
+# then, as the tenant daemon user:
+docker load -i <archives>/report.tar
+docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.3   # the image ID to approve
+```
+
+Neither image declares a `VOLUME` (the runner and approval refuse one that does). Each has a manifest in `crates/stratum-report/manifests/` (`report.json`, `probe.json`); its `image_id` is a zero digest until the image is built. Put the loaded image's ID in before approving:
+
+```sh
+jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.3)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
+stratum --key-file ./operator.nsec application add <manifest out>
+```
+
+The probe, run with no command (as the runner runs every job), reads `reports-input/probe-plan.json` from the owner's pod, a JSON list of probe argument lists such as `[["mountinfo"], ["net"], ["refusals"], ["exit-with", "0"]]`, and writes each outcome to `probe/<installation>-<period>-<n>.json`, because a job container's output is not kept (logging is off). The report pauses between its read and its write while `reports-input/stratum-report.pause` exists (for the withdrawal tests), and between its write and its result report while `reports-input/stratum-report.pause-result` exists (for the crash after the result write).
+
+## Start order (3b-2)
+
+No `depends_on` in either project: each process waits for what it needs. The order that brings everything up without a refusal:
+
+1. Host preparation (once), as above.
+2. Node project: `signer`, then `node` (the first start takes the node DID from the signer), `pod`, `gate`, `proxy`. `up -d` starts them all; the node keeps restarting until the signer answers, the proxy retries `proxy.sock` with backoff, and the gate retries the node's sockets.
+3. Tenant project: `runner`, with `STRATUM_NODE_DID` from step 2.
+4. Load and approve the job images.
+
+The node keeps running, degraded, while the signer, the proxy or the runner is down, and `/readyz` reports each; an unreachable runner never counts as work stopped.
 
 ## Settings added in Step 3a
 
@@ -286,7 +374,27 @@ The `run`, `control` and `pods` volumes do not need to be restored:
 
 To restore into a separate project instead (for example, to test a backup without touching the running one), add `-p <name>` to every command and skip step 1.
 
+## Upgrading a Step 3b-1 deployment
+
+A Step 3b-1 deployment already has the signer, `keymove` done and schema version 4. From 3b-1 only the proxy, the installer and the tenant project are new; the store's schema does not change.
+
+1. Take a backup and copy it off the volume.
+2. Prepare the host with `deploy/host/stratum-host.sh` (`check`, `prepare --dry-run`, `prepare`, `check`); see [Host preparation](#host-preparation-3b-2). Write the node env file with the two bridge paths it derived.
+3. Rebuild and restart the node project. The node gains `proxy-run` and the runner bridge; the gate and the signer are unchanged in shape, and `proxy` is new:
+
+   ```sh
+   docker compose -f deploy/compose.yml --env-file <node env file> up -d --build
+   ```
+
+   The new `proxy-run` volume is created empty on this start.
+4. Start the tenant project as the tenant daemon user ([The tenant project](#the-tenant-project-3b-2)), with the node DID from `stratum status`.
+5. Build, load and approve the job images.
+
+There is no downgrade except by restoring the backup from step 1 with the Step 3b-1 images.
+
 ## Upgrading a Step 3a deployment
+
+From Step 3b-2 this upgrade has two extra steps. **Before** the upgraded node first starts, prepare the host ([Host preparation](#host-preparation-3b-2)) and write the node env file: the node bind-mounts the runner bridge with `create_host_path: false` and does not start without it. **After** the node is up, start the proxy (`up -d --build proxy`) and the tenant project ([The tenant project](#the-tenant-project-3b-2)). The contract lists the installer after the proxy; the bind makes it come first.
 
 1. Take a backup and copy it off the volume.
 2. Upgrade the gate first (it accepts both Step 3a and Step 3b-1 directories):
@@ -314,6 +422,8 @@ To restore into a separate project instead (for example, to test a backup withou
 There is no downgrade: a Step 3a `stratumd` refuses schema version 4 and leaves it unchanged.
 
 ## Upgrading a Step 2 deployment
+
+From Step 3b-2 this upgrade has two extra steps. **Before** the upgraded node first starts, prepare the host ([Host preparation](#host-preparation-3b-2)) and write the node env file: the node bind-mounts the runner bridge with `create_host_path: false` and does not start without it. **After** the node is up, start the proxy (`up -d --build proxy`) and the tenant project ([The tenant project](#the-tenant-project-3b-2)). The contract lists the installer after the proxy; the bind makes it come first.
 
 The order matters, because a Step 2 gate cannot read a directory that lists a suspended member: it would keep its old directory until its lease ran out and then refuse every tenant.
 
@@ -345,6 +455,8 @@ The order matters, because a Step 2 gate cannot read a directory that lists a su
 There is no downgrade. A Step 2 `stratumd` refuses the migrated database and leaves it unchanged; going back means restoring the backup from step 1 with the Step 2 images.
 
 ## Upgrading a Step 1 deployment
+
+From Step 3b-2 this upgrade has two extra steps. **Before** the upgraded node first starts, prepare the host ([Host preparation](#host-preparation-3b-2)) and write the node env file: the node bind-mounts the runner bridge with `create_host_path: false` and does not start without it. **After** the node is up, start the proxy (`up -d --build proxy`) and the tenant project ([The tenant project](#the-tenant-project-3b-2)). The contract lists the installer after the proxy; the bind makes it come first.
 
 There is nothing to do to the volume. The Step 1 project used the same project name (`stratum`), the same volume (`stratum_state`), the same mount point (`/var/lib/stratum`) and the same state directory (`/var/lib/stratum/state`). The node service keeps all four.
 

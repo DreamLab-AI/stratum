@@ -22,6 +22,7 @@ use crate::log::{Entry, RouteClass};
 use crate::replay::{ReserveError, REPLAY_RETENTION_SECS};
 use crate::upstream::{exchange, read_limited, relay, Outgoing, Target, UpstreamError};
 use crate::{len_u64, Shared};
+use stratum_node_core::{DirectoryMemberState, MemberState};
 
 /// Largest request body on an admission route: 64 KiB.
 pub const MAX_ADMISSION_BODY_BYTES: u64 = 64 * 1024;
@@ -437,9 +438,7 @@ impl From<Refusal> for Stop {
 enum Route {
     Pod(PodPath),
     Admission(String),
-    /// A tenant route path. Step 3b-1 forwards none; it is recognised so an
-    /// application key is refused 403 `app_forbidden` there, as the contract
-    /// says, rather than 404.
+    /// A tenant route path, forwarded to `tenant.sock` (Step 3b-2).
     Tenant,
 }
 
@@ -534,39 +533,90 @@ async fn handle(
             }
             admission(shared, conn, head, entry, &directory, &name).await
         }
-        Route::Tenant => Err(Stop::Refuse(tenant(shared, head, &directory, listener))),
+        Route::Tenant => tenant(shared, conn, head, entry, &directory, listener).await,
     }
 }
 
-/// A tenant route in Step 3b-1: never forwarded. On the proxy listener, or
-/// from a claimed author that is a listed application key (or a key listed
-/// in both roles), it is 403 `app_forbidden`, as decision 6 and the tenant
-/// route rule say; anyone else gets the 404 every unlisted path gets, until
-/// Step 3b-2 forwards these routes to `tenant.sock`.
-fn tenant(
-    shared: &Shared,
+/// The methods a tenant route path takes (contract, "Tenant routes"):
+/// `GET` on the catalogue; `GET` and `POST` on `/api/v1/installations`, on
+/// `/api/v1/installations/<id>` and on `/api/v1/installations/<id>/<action>`.
+/// The controller answers 404 for a listed method on a path it does not
+/// serve.
+fn tenant_methods(target: &str) -> (&'static [&'static str], &'static str) {
+    if target == "/api/v1/catalogue" {
+        (&["GET"], "GET")
+    } else {
+        (&["GET", "POST"], "GET, POST")
+    }
+}
+
+/// A tenant route (Step 3b-2, E3b.6): forwarded to the controller's
+/// `tenant.sock` with the admission routes' 64 KiB body limit, after these
+/// refusals, in order:
+///
+/// 1. the proxy listener: 403 `app_forbidden`;
+/// 2. a claimed author that is a listed application key, or a key listed in
+///    both roles: 403 `app_forbidden`;
+/// 3. a method the route does not take (`HEAD` included): 405 with `Allow`;
+/// 4. the directory lease has run out: 503, because the membership check
+///    below rests on the directory;
+/// 5. a requester that is not an `active` member: 403 `suspended` for a
+///    `suspended` one, 403 for anyone else (an unknown, provisioned or
+///    removed key, or no well-formed `Authorization`);
+/// 6. a body over 64 KiB: 413.
+///
+/// The gate does not verify the signature: the controller does, against
+/// its canonical origin, and refuses any key that is not the
+/// installation's owner. Only `Authorization`, `Content-Type` and
+/// `Content-Length` are forwarded, as on admission routes.
+async fn tenant(
+    shared: &Arc<Shared>,
+    conn: &mut Conn<TcpStream>,
     head: &RequestHead,
+    entry: &mut Entry,
     directory: &Directory,
     listener: ListenerKind,
-) -> Refusal {
+) -> Result<ConnectionEnd, Stop> {
     if listener == ListenerKind::Proxy {
-        return Refusal::app_forbidden(
+        return Err(Stop::Refuse(Refusal::app_forbidden(
             "tenant routes are not served on the proxy listener",
             "proxy_tenant_forbidden",
-        );
+        )));
     }
-    if let Some(auth) = head.get("authorization") {
-        if let Ok(unverified) = UnverifiedRequest::parse(auth, &shared.policy) {
-            let author = unverified.claimed_author();
-            if directory.is_app_key(&author) || directory.is_conflicted(&author) {
-                return Refusal::app_forbidden(
-                    "application keys are not admitted on tenant routes",
-                    "app_on_tenant",
-                );
-            }
+    let author = head
+        .get("authorization")
+        .and_then(|auth| UnverifiedRequest::parse(auth, &shared.policy).ok())
+        .map(|unverified| unverified.claimed_author());
+    if let Some(author) = &author {
+        if directory.is_app_key(author) || directory.is_conflicted(author) {
+            return Err(Stop::Refuse(Refusal::app_forbidden(
+                "application keys are not admitted on tenant routes",
+                "app_on_tenant",
+            )));
         }
     }
-    Refusal::not_found("tenant_route_not_served")
+    let (methods, allow) = tenant_methods(&head.target);
+    if !methods.contains(&head.method.as_str()) {
+        return Err(Stop::Refuse(Refusal::method_not_allowed(allow)));
+    }
+    if !shared.state.lease_current(&*shared.clock) {
+        return Err(Stop::Refuse(Refusal::lease_expired()));
+    }
+    let Some(author) = author else {
+        return Err(Stop::Refuse(Refusal::not_member()));
+    };
+    match directory.state(&author) {
+        Some(DirectoryMemberState::Known(MemberState::Active)) => {}
+        Some(DirectoryMemberState::Known(MemberState::Suspended)) => {
+            return Err(Stop::Refuse(Refusal::suspended(
+                "requester is suspended",
+                "suspended_requester",
+            )))
+        }
+        _ => return Err(Stop::Refuse(Refusal::not_member())),
+    }
+    entry.requester = Some(author.to_hex());
+    forward_to_controller(shared, conn, head, entry, directory).await
 }
 
 #[expect(
@@ -879,6 +929,20 @@ async fn admission(
                 .with_header("Retry-After", retry.to_string())
             })?;
     }
+    forward_to_controller(shared, conn, head, entry, directory).await
+}
+
+/// Reads a body of at most [`MAX_ADMISSION_BODY_BYTES`] (413 above it) and
+/// forwards the request to the controller's `tenant.sock` with
+/// `Authorization`, `Content-Type` and `Content-Length` only, then relays
+/// the answer: the tail of an admission or tenant route.
+async fn forward_to_controller(
+    shared: &Arc<Shared>,
+    conn: &mut Conn<TcpStream>,
+    head: &RequestHead,
+    entry: &mut Entry,
+    directory: &Directory,
+) -> Result<ConnectionEnd, Stop> {
     let length = head.content_length.unwrap_or(0);
     if length > MAX_ADMISSION_BODY_BYTES {
         return Err(Stop::Refuse(Refusal::new(

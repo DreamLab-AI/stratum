@@ -1,15 +1,23 @@
 # syntax=docker/dockerfile:1
 #
-# Stratum images, Step 3b-1. Four runtime targets from one file:
+# Stratum images, Step 3b-2. Eight runtime targets from one file:
 #
-#   node    stratumd, stratum-signer (for keymove) and the stratum client
-#   signer  stratum-signer alone
-#   gate    stratum-gate
-#   pod     stratum-pod-launch and the unmodified solid-pod-rs-server
+#   node       stratumd, stratum-signer (for keymove) and the stratum client
+#   signer     stratum-signer alone
+#   gate       stratum-gate
+#   pod        stratum-pod-launch and the unmodified solid-pod-rs-server
+#   pod-proxy  stratum-pod-proxy (node daemon, deploy/compose.yml)
+#   runner     stratum-runner (tenant daemon, deploy/tenant-compose.yml)
+#   report     stratum-report, the report application (a job image)
+#   probe      stratum-probe, the test probe (a job image)
 #
-# Build context is the repository root. deploy/compose.yml builds all four;
-# by hand:
+# Build context is the repository root. deploy/compose.yml builds the first
+# five, deploy/tenant-compose.yml the runner; the two job images by hand:
 #   docker build -f deploy/Dockerfile --target node -t stratum-node:0.1.0-alpha.3 .
+#   docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.3 .
+# No stage declares a VOLUME except node (Step 1's state volume): Docker
+# gives every declared VOLUME an anonymous writable volume, and an image
+# that declares one is refused by the runner and at approval.
 #
 # What comes from where (expectations E1.18 and E2.28):
 #   - stratum-node-core, stratum-node-config: crates.io, pinned by checksum
@@ -21,7 +29,10 @@
 #     anything in it runs, built with the lock file packaged inside it and
 #     default features.
 #   - stratum-store, stratum-signer, stratum-controller, stratum-gate,
-#     stratum-pod-launch: this repository.
+#     stratum-pod-launch, stratum-work-wire, stratum-pod-proxy,
+#     stratum-runner, stratum-node-sdk, stratum-report: this repository
+#     (the list in deploy/registry-workspace.sh). stratum-fake-docker is
+#     test support and never built here.
 # Every Rust binary is built with cargo-auditable, and the build fails if a
 # binary lacks the .dep-v0 section that holds its dependency list.
 #
@@ -65,7 +76,9 @@ RUN printf '%s\n' \
  && chmod 0755 /usr/local/bin/assert-auditable
 
 
-# --- The workspace binaries: stratumd, stratum-signer, stratum-gate, stratum-pod-launch.
+# --- The workspace binaries: stratumd, stratum-signer, stratum-gate,
+# stratum-pod-launch, stratum-pod-proxy, stratum-runner, stratum-report,
+# stratum-probe.
 FROM tools AS workspace
 ARG STRATUM_VERSION
 
@@ -76,6 +89,11 @@ COPY crates/stratum-signer crates/stratum-signer
 COPY crates/stratum-controller crates/stratum-controller
 COPY crates/stratum-gate crates/stratum-gate
 COPY crates/stratum-pod-launch crates/stratum-pod-launch
+COPY crates/stratum-work-wire crates/stratum-work-wire
+COPY crates/stratum-pod-proxy crates/stratum-pod-proxy
+COPY crates/stratum-runner crates/stratum-runner
+COPY crates/stratum-node-sdk crates/stratum-node-sdk
+COPY crates/stratum-report crates/stratum-report
 COPY deploy/registry-workspace.sh deploy/Cargo.lock deploy/
 
 # The workspace must already carry the version this file builds.
@@ -97,11 +115,18 @@ RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
       -p stratum-signer --bin stratum-signer \
       -p stratum-gate --bin stratum-gate \
       -p stratum-pod-launch --bin stratum-pod-launch \
+      -p stratum-pod-proxy --bin stratum-pod-proxy \
+      -p stratum-runner --bin stratum-runner \
+      -p stratum-report --bin stratum-report --bin stratum-probe \
  && assert-auditable \
       target/release/stratumd \
       target/release/stratum-signer \
       target/release/stratum-gate \
-      target/release/stratum-pod-launch
+      target/release/stratum-pod-launch \
+      target/release/stratum-pod-proxy \
+      target/release/stratum-runner \
+      target/release/stratum-report \
+      target/release/stratum-probe
 
 # Mount points, owned by the unprivileged runtime user with mode 0700 and
 # empty. A new named volume takes its ownership and mode from the directory
@@ -110,7 +135,8 @@ RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
 # be created inside them: restore needs an empty pod data directory and an
 # empty keys directory.
 RUN install -d -o 65532 -g 65532 -m 0700 \
-      /vol/state /vol/run /vol/control /vol/pods /vol/keys /vol/signer-admin /vol/signer-app
+      /vol/state /vol/run /vol/control /vol/pods /vol/keys /vol/signer-admin /vol/signer-app \
+      /vol/proxy-run
 
 
 # --- The client, from crates.io with its own lock file. The downloaded
@@ -188,6 +214,58 @@ USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/stratum-signer"]
 
 
+# --- Runtime: pod proxy. Lease sockets for job containers, signing through
+# the signer's application socket, forwarding to the gate's proxy listener.
+# It carries the mount points of its two volumes (signer-app, proxy-run)
+# and declares no VOLUME; the lease bridge is a bind mount from the host.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS pod-proxy
+
+COPY --from=workspace /build/target/release/stratum-pod-proxy /usr/local/bin/stratum-pod-proxy
+COPY --from=workspace --chown=65532:65532 /vol/signer-app /run/signer-app
+COPY --from=workspace --chown=65532:65532 /vol/proxy-run /run/proxy
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/stratum-pod-proxy"]
+
+
+# --- Runtime: runner, on the tenant daemon. deploy/tenant-compose.yml runs
+# it as container UID 0 (the tenant daemon user on the host, the only
+# identity the daemon's socket admits); the image's own user stays the
+# unprivileged one, so the image run any other way cannot reach the socket.
+# Every mount is a bind from the host; no VOLUME.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS runner
+
+COPY --from=workspace /build/target/release/stratum-runner /usr/local/bin/stratum-runner
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/stratum-runner"]
+
+
+# --- Job image: the report application. The runner sets no command and
+# overrides the user with 65532:65532; the lease directory is bind-mounted
+# at /run/stratum. No VOLUME: the runner refuses an image that declares one.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS report
+
+COPY --from=workspace /build/target/release/stratum-report /usr/local/bin/stratum-report
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/stratum-report"]
+
+
+# --- Job image: the test probe. With no command it runs the plan in the
+# owner's reports-input/probe-plan.json. No VOLUME.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS probe
+
+COPY --from=workspace /build/target/release/stratum-probe /usr/local/bin/stratum-probe
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/stratum-probe"]
+
+
 # --- Runtime: node. Last, so a build without --target gives the node image
 # as in Step 1. Also the image of the restore, purge and keymove one-offs,
 # each of which mounts the state volume over the VOLUME declared here.
@@ -203,6 +281,7 @@ COPY --from=workspace --chown=65532:65532 /vol/pods /var/lib/stratum-pods
 COPY --from=workspace --chown=65532:65532 /vol/keys /keys
 COPY --from=workspace --chown=65532:65532 /vol/signer-admin /run/signer-admin
 COPY --from=workspace --chown=65532:65532 /vol/signer-app /run/signer-app
+COPY --from=workspace --chown=65532:65532 /vol/proxy-run /run/proxy
 
 USER 65532:65532
 VOLUME ["/var/lib/stratum"]

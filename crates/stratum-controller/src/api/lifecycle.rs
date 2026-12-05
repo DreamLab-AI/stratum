@@ -38,6 +38,7 @@ use super::members::{member_error, member_in_path};
 use super::parse_body;
 use crate::directory::SuspensionId;
 use crate::server::{App, Pods};
+use crate::work::wake::WakeCause;
 
 /// The value of `other_members_grants` in a removal's answer: the node
 /// cannot read ACLs, so grants other members gave the key stay as they are
@@ -101,9 +102,14 @@ pub(super) fn suspend(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
     let mutation = Mutation::from_verified(&verified, now).with_operation_id(request.operation_id);
     let reservation = pods.directory.reserve();
     let rev = reservation.next_rev();
-    let enforcement = pods
-        .directory
-        .enforcement_of_new(rev, app.clock.monotonic());
+    // On a node with work the parts cannot all be done yet: no runner list
+    // has been taken for this suspension, so `work` is `stopping`.
+    let enforcement = if app.runner().is_some() {
+        Enforcement::Enforcing
+    } else {
+        pods.directory
+            .enforcement_of_new(rev, app.clock.monotonic())
+    };
     let outcome = core
         .store
         .suspend_member(&mutation, did, |member| {
@@ -135,6 +141,12 @@ pub(super) fn suspend(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
             app.signer.request_sync();
         }
         tracing::info!(member = %did, suspension = value.suspension(), rev = published, "member suspended");
+        let cause = WakeCause::Suspension {
+            owner: did,
+            suspension: value.suspension(),
+        };
+        drop(core);
+        app.work().wake(&cause);
     }
     Ok(from_stored(outcome.into_response()))
 }
@@ -145,6 +157,10 @@ pub(super) fn suspend(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
 pub(super) fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let did = member_in_path(ctx, "/resume")?;
     let pods = require_pods(app)?;
+    // The owner lock first (lock order): queued enforcement work for this
+    // member holds it while it acts, so a resume cannot land between its
+    // cause check and its stop.
+    let _owner = app.owners().blocking_lock(did);
     let mut core = app.core();
     let (verified, request) = match authenticated::<MemberActionRequest>(&core.store, ctx, now)? {
         Ok(parts) => parts,
@@ -179,6 +195,12 @@ pub(super) fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         }
         let published = reservation.publish_ended(did);
         tracing::info!(member = %did, state = %value.state(), rev = published, "member resumed");
+        let cause = WakeCause::Suspension {
+            owner: did,
+            suspension: value.suspension(),
+        };
+        drop(core);
+        app.work().wake(&cause);
     }
     Ok(from_stored(outcome.into_response()))
 }
@@ -230,6 +252,12 @@ pub(super) fn remove(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
             app.signer.request_sync();
         }
         tracing::info!(member = %did, rev = published, "member removed");
+        let cause = WakeCause::Suspension {
+            owner: did,
+            suspension: value.suspension(),
+        };
+        drop(core);
+        app.work().wake(&cause);
     }
     Ok(from_stored(outcome.into_response()))
 }
@@ -263,14 +291,14 @@ pub(super) fn show(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respons
         .member(did)
         .map_err(|e| ApiError::internal(&e))?
         .ok_or_else(ApiError::not_found)?;
-    let view = member_view(app, &member);
+    let view = member_view(app, &core.store, &member).map_err(|e| ApiError::internal(&e))?;
     drop(core);
     Ok(json(StatusCode::OK, &view))
 }
 
-/// The current enforcement of `member`'s suspension; `None` unless it is
-/// `suspended`. A node without pods has no gate to admit anyone, so a
-/// suspension there is enforced.
+/// The gate's enforcement of `member`'s suspension (Step 3a's condition);
+/// `None` unless it is `suspended`. A node without pods has no gate to
+/// admit anyone, so a suspension there is enforced.
 pub(super) fn enforcement_of(app: &App, member: &Member) -> Option<Enforcement> {
     if member.state() != MemberState::Suspended {
         return None;
@@ -287,9 +315,24 @@ pub(super) fn enforcement_of(app: &App, member: &Member) -> Option<Enforcement> 
     }))
 }
 
-fn member_view(app: &App, member: &Member) -> MemberView {
+/// One member as it is now. On a node with work, a suspended member's
+/// `authorisation`, `keys` and `work` parts are filled and `enforcement`
+/// is their conjunction (contract: "`enforced` is their conjunction"), so
+/// `member suspend --wait` waits for every part. Without work the parts
+/// are `null` and `enforcement` is Step 3a's. `workspace` is `null` in
+/// Step 3b-2.
+fn member_view(
+    app: &App,
+    store: &stratum_store::Store,
+    member: &Member,
+) -> Result<MemberView, stratum_store::DatabaseError> {
     let measurement = member.measurement();
-    MemberView {
+    let parts = crate::work::parts::member_parts(app, store, member)?;
+    let enforcement = match &parts {
+        Some(parts) => Some(crate::work::parts::conjunction(*parts)),
+        None => enforcement_of(app, member),
+    };
+    Ok(MemberView {
         did: member.did(),
         state: member.state(),
         generation: member.generation(),
@@ -300,12 +343,10 @@ fn member_view(app: &App, member: &Member) -> MemberView {
         suspended_at: member.suspended_at(),
         cancelled_at: member.cancelled_at(),
         removed_at: member.removed_at(),
-        enforcement: enforcement_of(app, member),
-        // The Step 3b-2 parts and the Step 3b-3 workspace: reported once the
-        // enforcement worker computes them.
-        authorisation: None,
-        keys: None,
-        work: None,
+        enforcement,
+        authorisation: parts.map(|p| p.authorisation),
+        keys: parts.map(|p| p.keys),
+        work: parts.map(|p| p.work),
         workspace: None,
         over_quota: member.over_quota(),
         pod_bytes: measurement.map(|m| m.pod_bytes()),
@@ -319,7 +360,7 @@ fn member_view(app: &App, member: &Member) -> MemberView {
                 _ => None,
             }
         }),
-    }
+    })
 }
 
 /// `POST /api/v1/members/{pk}/archive` (E3a.16): the administrator's
@@ -373,7 +414,9 @@ pub(super) fn archive(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
             },
         ));
     }
-    if enforcement_of(app, &member) != Some(Enforcement::Enforced) {
+    // Archive waits for authorisation only (Step 3a's gate condition and,
+    // on a node with work, the proxy's), never for `keys` or `work`.
+    if crate::work::parts::member_authorisation(app, &member) != Some(Enforcement::Enforced) {
         return Err(ApiError::conflict(
             "the member's suspension is not enforced yet",
         ));

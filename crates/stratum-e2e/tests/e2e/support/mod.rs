@@ -1,7 +1,7 @@
 //! Support for the end-to-end scenarios: the built binaries, child
 //! processes, raw HTTP, the client runner, the three-process stack, the
-//! recording proxy, uploads held part-way and the offline `stratumd`
-//! commands.
+//! recording proxy, uploads held part-way, the offline `stratumd`
+//! commands, and the isolated-work stack (proxy, runner, fake engine).
 
 pub(crate) mod binaries;
 pub(crate) mod http;
@@ -11,6 +11,7 @@ pub(crate) mod proxy;
 pub(crate) mod stack;
 pub(crate) mod step3a_gate;
 pub(crate) mod upload;
+pub(crate) mod work;
 
 use std::collections::BTreeMap;
 use std::path::Path;

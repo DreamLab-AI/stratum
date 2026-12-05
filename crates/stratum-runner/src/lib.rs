@@ -22,3 +22,45 @@
 //!
 //! The Docker API client is `bollard`, built for Unix sockets only, with no
 //! TLS stack. This crate is the only one in the workspace that links it.
+
+//!
+//! # Modules
+//!
+//! - [`backend`]: the [`backend::RuntimeBackend`] trait, the runtime
+//!   boundary (E3b.34), and the types that cross it.
+//! - [`docker`]: [`docker::DockerBackend`] on bollard, with the exact list
+//!   of Docker Engine API calls it makes.
+//! - [`profile`]: the fixed profile, [`profile::build_spec`],
+//!   [`profile::expected`] and [`profile::normalise`] (E3b.13).
+//! - [`cgroup`]: [`cgroup::CgroupReader`], [`cgroup::FsCgroupReader`] and
+//!   the comparison of the four limit files (E3b.15).
+//! - [`validate`]: parsing and validating a create (E3b.14).
+//! - [`service`]: [`service::Runner`], the behaviour behind each route,
+//!   the start checks, per-owner ordering and `not_after`.
+//! - [`server`]: the `runner.sock` routes and the socket binding.
+//! - `fake` (tests and the `fake` feature only): an in-process daemon and
+//!   its cgroup files.
+//!
+//! # A lease secret
+//!
+//! The create request carries the job's lease secret in its environment.
+//! It passes into the container's `Env` and nowhere else: refusals carry
+//! fixed text only, [`backend::SpecEnv`]'s `Debug` prints names only, a
+//! [`profile::NormalisedProfile`] has no environment member, and the
+//! runner installs no `log` logger, so bollard's body logging goes
+//! nowhere.
+
+pub mod backend;
+pub mod cgroup;
+pub mod docker;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
+pub mod profile;
+pub mod refusal;
+pub mod server;
+pub mod service;
+pub mod time;
+pub mod validate;
+
+#[cfg(test)]
+mod tests;

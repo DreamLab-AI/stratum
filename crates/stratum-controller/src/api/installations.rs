@@ -1,0 +1,1161 @@
+//! Tenant installation routes on `tenant.sock` (Step 3b-2), and the
+//! helpers the administrator's routes (`api/catalogue.rs`) share with them.
+//!
+//! | Route | Does |
+//! |---|---|
+//! | `GET /api/v1/catalogue` | the approved applications and their manifests |
+//! | `POST /api/v1/installations` | creates an installation: row, key, offered grant |
+//! | `GET /api/v1/installations` | the signer's own installations |
+//! | `GET /api/v1/installations/{id}` | one of them |
+//! | `GET /api/v1/installations/{id}/jobs` | its jobs, newest period first |
+//! | `POST /api/v1/installations/{id}/consent` | `pending_consent` → `active`, key enabled and confirmed |
+//! | `POST /api/v1/installations/{id}/run` | the job for one period |
+//! | `POST /api/v1/installations/{id}/withdraw` | → `withdrawn`, answered `enforcing` |
+//! | `POST /api/v1/installations/{id}/cleanup` | reports cleaned containers |
+//! | `POST /api/v1/installations/{id}/resume` | removes the key's `restore` reason |
+//!
+//! Wave 0 merged [`router`] into `tenant::router` (`api/tenant.rs`), ahead
+//! of its fallback and inside the tenant socket's policy (`tenant::enforce`:
+//! canonical origin set, single credential headers, a JSON body of at most
+//! `TENANT_MAX_BODY` for `POST`). These routes are **never** on the loopback
+//! router.
+//!
+//! **Who may call.** Every route verifies the signature over
+//! `<canonical_origin><path>` and requires the signer to be an `active`
+//! member: a `suspended` one is 403 `suspended`, anyone else 403. A route
+//! naming an installation also requires the signer to be its owner, in the
+//! member's current generation: another key, the administrator's included,
+//! is 403 (E3b.6). Every `POST` binds its `operation_id` through the store
+//! and answers a resend with the stored response.
+//!
+//! **Locks.** The owner lock first, then (create only) the writer lock,
+//! then `Core`, then the directory reservation where the route publishes a
+//! revision (withdraw, resume). The reservation follows `Core` because
+//! every existing holder of both (suspend, resume, remove, the quota
+//! measurement) takes them in that order (`directory::Directory::reserve`).
+//! `Core` is released around the signer's key creation. Work the route
+//! causes is a store transition plus a wake-up (`WorkHandles::wake`); no
+//! route stops a container or closes a window itself.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Router};
+use serde::{Deserialize, Serialize};
+use stratum_node_core::{
+    render_offered, Catalogue, CleanupRequest, CleanupResponse, ConsentRequest, ConsentResponse,
+    ContainerPath, CreateInstallationRequest, CreateInstallationResponse, DidNostr, ErrorCode,
+    GrantState, InstallationActionRequest, InstallationList, InstallationView, JobList,
+    MemberState, OfferedGrant, ResumeInstallationResponse, RunRequest, RunResponse, UnixTime,
+    VerifiedRequest, WithdrawResponse, WorkspaceGrant, WorkspaceMode,
+};
+use stratum_signer::wire::CreateKeyRequest;
+use stratum_store as store;
+use stratum_store::{
+    action, InstallationError, InstallationTarget, JobError, Mutation, Outcome, Store,
+    StoredResponse,
+};
+
+use super::context::{Mutating, RequestCtx};
+use super::error::{from_stored, json, json_bytes, stored_json, ApiError};
+use super::lifecycle::require_pods;
+use super::{blocking, parse_body};
+use crate::convert::{self, ToWire, Unmapped};
+use crate::server::App;
+use crate::signer_client::key_unsettled;
+use crate::work::parts::views;
+use crate::work::wake::WakeCause;
+
+// ------------------------------------------------------------------ refusals
+
+/// A refusal of one of these routes: an [`ApiError`], or an error envelope
+/// with a code `ApiError` has no constructor for (`invalid` with a field,
+/// `runner_unavailable`, `signer_unavailable`). Every one is the standard
+/// envelope `{"error":{"code","message"[,"field"]}}`.
+#[derive(Debug)]
+pub(super) enum Refusal {
+    /// One of the shared errors.
+    Api(ApiError),
+    /// An envelope built here.
+    Own {
+        status: StatusCode,
+        code: &'static str,
+        message: Cow<'static, str>,
+        field: Option<String>,
+    },
+}
+
+impl From<ApiError> for Refusal {
+    fn from(err: ApiError) -> Self {
+        Self::Api(err)
+    }
+}
+
+impl From<Unmapped> for Refusal {
+    fn from(err: Unmapped) -> Self {
+        Self::Api(ApiError::internal(&err))
+    }
+}
+
+impl From<store::DatabaseError> for Refusal {
+    fn from(err: store::DatabaseError) -> Self {
+        Self::Api(ApiError::internal(&err))
+    }
+}
+
+#[derive(Serialize)]
+struct Envelope<'a> {
+    error: EnvelopeInner<'a>,
+}
+
+#[derive(Serialize)]
+struct EnvelopeInner<'a> {
+    code: &'a str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<&'a str>,
+}
+
+impl Refusal {
+    /// 400 `invalid`: the manifest broke `rule` at `field` (plan Q6 (d)).
+    /// The message names the rule and the field, never a value.
+    pub(super) fn invalid_manifest(err: &stratum_node_core::ManifestError) -> Self {
+        Self::Own {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid",
+            message: Cow::Owned(format!(
+                "manifest breaks the rule {} at {}",
+                err.rule().as_str(),
+                err.field()
+            )),
+            field: Some(err.field().to_owned()),
+        }
+    }
+
+    /// 503 `runner_unavailable`: the node runs no work, or its runner did
+    /// not answer, or refused. The runner's own code is never passed on.
+    pub(super) fn runner_unavailable(message: &'static str) -> Self {
+        Self::Own {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "runner_unavailable",
+            message: Cow::Borrowed(message),
+            field: None,
+        }
+    }
+
+    /// 503 `signer_unavailable`: the signer did not make or confirm a key
+    /// change. What was committed stays; a resend (or the key sync worker)
+    /// finishes it.
+    pub(super) fn signer_unavailable(message: &'static str) -> Self {
+        Self::Own {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "signer_unavailable",
+            message: Cow::Borrowed(message),
+            field: None,
+        }
+    }
+
+    /// The response.
+    pub(super) fn into_response(self) -> Response {
+        match self {
+            Self::Api(err) => err.into_response(),
+            Self::Own {
+                status,
+                code,
+                message,
+                field,
+            } => {
+                let body = serde_json::to_vec(&Envelope {
+                    error: EnvelopeInner {
+                        code,
+                        message: &message,
+                        field: field.as_deref(),
+                    },
+                })
+                .unwrap_or_default();
+                json_bytes(status, body)
+            }
+        }
+    }
+}
+
+/// What a route handler returns.
+pub(super) type Answer = Result<Response, Refusal>;
+
+/// Runs `f` on a blocking thread and answers its result or its refusal.
+pub(super) async fn run<F>(app: App, f: F) -> Response
+where
+    F: FnOnce(&App, UnixTime) -> Answer + Send + 'static,
+{
+    blocking(app, move |app, now| {
+        Ok(f(app, now).unwrap_or_else(Refusal::into_response))
+    })
+    .await
+}
+
+/// A fresh 32-hex identifier from the operating system's generator (Q19).
+pub(super) fn random_id() -> Result<String, Refusal> {
+    crate::fsutil::random_hex(16).map_err(|e| Refusal::Api(ApiError::internal(&e)))
+}
+
+fn installation_error(err: InstallationError) -> Refusal {
+    Refusal::Api(match err {
+        InstallationError::UnknownInstallation => ApiError::not_found(),
+        InstallationError::UnknownApplication => ApiError::coded(
+            ErrorCode::APPLICATION_UNAVAILABLE,
+            "the application is unknown",
+        ),
+        InstallationError::ApplicationUnavailable { .. } => ApiError::coded(
+            ErrorCode::APPLICATION_UNAVAILABLE,
+            "the application is not approved",
+        ),
+        InstallationError::NotOwner => {
+            ApiError::forbidden("signer is not the installation's owner")
+        }
+        InstallationError::MemberNotActive => {
+            ApiError::forbidden("signer is not an active member in the installation's generation")
+        }
+        InstallationError::InvalidSchedule => {
+            ApiError::bad_request("schedule_secs must be 0 or between 300 and 604800 seconds")
+        }
+        InstallationError::InvalidTransition { from } => {
+            ApiError::conflict(format!("installation is {}", from.as_str()))
+        }
+        InstallationError::KeyMissing => {
+            ApiError::conflict("the installation has no application key yet")
+        }
+        InstallationError::GrantMismatch => {
+            ApiError::conflict("grant_sha256 is not the grant this node offered")
+        }
+        InstallationError::UnknownContainer { .. } => {
+            ApiError::bad_request("a named container is not granted by this installation")
+        }
+        InstallationError::NothingToReport => {
+            ApiError::conflict("no named container has a pending cleanup")
+        }
+        InstallationError::NotRestored => {
+            ApiError::conflict("the installation's key carries no restore reason")
+        }
+        InstallationError::OperationConflict(_) => {
+            ApiError::conflict("operation id was used for a different request")
+        }
+        other => ApiError::internal(&other),
+    })
+}
+
+fn job_error(err: JobError) -> Refusal {
+    Refusal::Api(match err {
+        JobError::UnknownInstallation => ApiError::not_found(),
+        JobError::NotOwner => ApiError::forbidden("signer is not the installation's owner"),
+        JobError::MemberNotActive | JobError::GenerationMismatch => {
+            ApiError::forbidden("signer is not an active member in the installation's generation")
+        }
+        JobError::InstallationNotActive { state } => {
+            ApiError::conflict(format!("installation is {}, not active", state.as_str()))
+        }
+        JobError::OperationConflict(_) => {
+            ApiError::conflict("operation id was used for a different request")
+        }
+        other => ApiError::internal(&other),
+    })
+}
+
+// ------------------------------------------------------------- who may call
+
+/// The `authorise` step of `authenticate_mutation` for tenant routes: the
+/// signer is an `active` member; `suspended` is 403 `suspended`, anyone
+/// else 403. Runs before any stored response is looked up.
+fn require_active_member(store: &Store, verified: &VerifiedRequest) -> Result<(), ApiError> {
+    match store.member(verified.signer()) {
+        Ok(Some(member)) if member.state() == MemberState::Active => Ok(()),
+        Ok(Some(member)) if member.state() == MemberState::Suspended => Err(ApiError::suspended()),
+        Ok(_) => Err(ApiError::forbidden("signer is not an active member")),
+        Err(err) => Err(ApiError::internal(&err)),
+    }
+}
+
+/// The signer of a request whose signature verifies (freshness aside),
+/// for taking its owner lock before `Core`; a request that does not verify
+/// gets the normal authentication refusal.
+fn signer_of(ctx: &RequestCtx, now: UnixTime) -> Result<DidNostr, Refusal> {
+    match ctx.verified_signer(now) {
+        Some(signer) => Ok(signer),
+        None => Err(Refusal::Api(match ctx.authenticate(now) {
+            Err(err) => err,
+            Ok(_) => ApiError::unauthorized("a signed request is required"),
+        })),
+    }
+}
+
+/// Authenticates a read: signature at `now`, then an `active` member.
+/// Returns the member's current generation.
+fn authenticate_read(
+    store: &Store,
+    ctx: &RequestCtx,
+    now: UnixTime,
+) -> Result<(DidNostr, u64), Refusal> {
+    let verified = ctx.authenticate(now)?;
+    require_active_member(store, &verified)?;
+    let member = store
+        .member(verified.signer())?
+        .ok_or_else(|| ApiError::forbidden("signer is not an active member"))?;
+    Ok((verified.signer(), member.generation()))
+}
+
+/// The installation identifier in `/api/v1/installations/<id><suffix>`.
+fn installation_in_path(ctx: &RequestCtx, suffix: &str) -> Result<String, Refusal> {
+    let id = ctx
+        .path
+        .strip_prefix("/api/v1/installations/")
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .filter(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or_else(ApiError::not_found)?;
+    Ok(id.to_owned())
+}
+
+/// The installation `id` as its owner `signer`, in generation `generation`,
+/// may see it: unknown, or the signer's own from an earlier membership, is
+/// 404; another owner's (the administrator's key included) is 403.
+fn owned(
+    store: &Store,
+    id: &str,
+    signer: DidNostr,
+    generation: u64,
+) -> Result<store::Installation, Refusal> {
+    let installation = store.installation(id)?.ok_or_else(ApiError::not_found)?;
+    if installation.owner() != signer {
+        return Err(ApiError::forbidden("signer is not the installation's owner").into());
+    }
+    if installation.generation() != generation {
+        return Err(ApiError::not_found().into());
+    }
+    Ok(installation)
+}
+
+// ------------------------------------------------------------------- views
+
+/// One installation as the member's and the administrator's lists show it,
+/// with engineer F's enforcement parts.
+pub(super) fn view_of(
+    app: &App,
+    store: &Store,
+    summary: &store::InstallationSummary,
+) -> Result<InstallationView, Refusal> {
+    let parts = views::installation_parts(app, store, &summary.installation)?;
+    Ok(convert::installation_view(summary, parts)?)
+}
+
+/// `GET /api/v1/catalogue`: the approved applications and their manifests.
+fn catalogue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let core = app.core();
+    authenticate_read(&core.store, ctx, now)?;
+    let applications = core
+        .store
+        .approved_applications()?
+        .iter()
+        .map(convert::catalogue_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(core);
+    Ok(json(StatusCode::OK, &Catalogue { applications }))
+}
+
+/// `GET /api/v1/installations`: the signer's installations in its current
+/// generation. Any of them still without a key is finished first.
+fn list(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let (signer, generation) = {
+        let core = app.core();
+        authenticate_read(&core.store, ctx, now)?
+    };
+    finish_unkeyed(app, Some(signer), &ctx.origin, now);
+    let core = app.core();
+    let mut installations = Vec::new();
+    for installation in core.store.installations_of(signer, generation)? {
+        if let Some(summary) = core.store.installation_summary(installation.id())? {
+            installations.push(view_of(app, &core.store, &summary)?);
+        }
+    }
+    drop(core);
+    Ok(json(StatusCode::OK, &InstallationList { installations }))
+}
+
+/// `GET /api/v1/installations/{id}`.
+fn show(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let id = installation_in_path(ctx, "")?;
+    let signer = {
+        let core = app.core();
+        let (signer, generation) = authenticate_read(&core.store, ctx, now)?;
+        owned(&core.store, &id, signer, generation)?;
+        signer
+    };
+    finish_unkeyed(app, Some(signer), &ctx.origin, now);
+    let core = app.core();
+    let summary = core
+        .store
+        .installation_summary(&id)?
+        .ok_or_else(ApiError::not_found)?;
+    let view = view_of(app, &core.store, &summary)?;
+    drop(core);
+    Ok(json(StatusCode::OK, &view))
+}
+
+/// `GET /api/v1/installations/{id}/jobs`.
+fn jobs(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let id = installation_in_path(ctx, "/jobs")?;
+    let core = app.core();
+    let (signer, generation) = authenticate_read(&core.store, ctx, now)?;
+    owned(&core.store, &id, signer, generation)?;
+    let jobs = core
+        .store
+        .jobs_of(&id)?
+        .iter()
+        .map(convert::job_view)
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(core);
+    Ok(json(
+        StatusCode::OK,
+        &JobList {
+            installation: convert::installation_id(&id)?,
+            jobs,
+        },
+    ))
+}
+
+// ------------------------------------------------------------------ create
+
+/// What the store keeps as `POST /api/v1/installations`'s response at the
+/// intent commit: the key does not exist yet, so the answer the member
+/// sees is built from the rows once the key is attached, on the first
+/// request and on every resend alike.
+#[derive(Debug, Serialize, Deserialize)]
+struct CreatedIntent {
+    installation: String,
+}
+
+/// The workspace step: 3b-2 has no slots, so any workspace mode other than
+/// `none` is refused 409 `workspace_unavailable` (contract, Installation;
+/// E3b.28a). This is the one place 3b-3 replaces with the slot reservation
+/// (plan 5.6); both create and consent go through it.
+fn workspace_slot(mode: WorkspaceMode) -> Result<Option<WorkspaceGrant>, Refusal> {
+    if mode == WorkspaceMode::None {
+        Ok(None)
+    } else {
+        Err(ApiError::coded(
+            ErrorCode::WORKSPACE_UNAVAILABLE,
+            "no workspace slot is available on this node",
+        )
+        .into())
+    }
+}
+
+/// What a create request leads to once authenticated: an installation to
+/// finish and answer, or a stored response to send as it is.
+enum Intent {
+    Installation(String),
+    Answer(Response),
+}
+
+/// The installation a stored create response names, if it is one.
+fn intent_of(stored: &StoredResponse) -> Option<String> {
+    if stored.status() != StatusCode::OK.as_u16() {
+        return None;
+    }
+    serde_json::from_slice::<CreatedIntent>(stored.body())
+        .ok()
+        .map(|intent| intent.installation)
+}
+
+fn intent_from(stored: StoredResponse) -> Intent {
+    match intent_of(&stored) {
+        Some(id) => Intent::Installation(id),
+        None => Intent::Answer(from_stored(stored)),
+    }
+}
+
+/// The requested workspace: no more than the manifest allows (400), then
+/// the workspace step (409 `workspace_unavailable` for anything but
+/// `none`). An unknown or unapproved application is left to the store,
+/// which refuses it 409 `application_unavailable`.
+fn check_workspace(store: &Store, request: &CreateInstallationRequest) -> Result<(), Refusal> {
+    if let Some(application) = store.application(&request.application.to_hex())? {
+        let manifest = convert::manifest(application.manifest_json())?;
+        if request.workspace > manifest.workspace {
+            return Err(ApiError::bad_request(
+                "workspace is more than the application's manifest allows",
+            )
+            .into());
+        }
+    }
+    workspace_slot(request.workspace).map(|_| ())
+}
+
+/// The intent step of a create, under the owner and writer locks: the
+/// signature, the active member, the stored response by event ID, then
+/// the store's own replay lookup by operation ID, the workspace step, and
+/// the row with no key.
+fn create_intent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Intent, Refusal> {
+    let mut core = app.core();
+    let verified = match ctx.authenticate_mutation(&core.store, now, require_active_member)? {
+        Mutating::Stored(stored) => return Ok(intent_from(stored)),
+        Mutating::Fresh(verified) => verified,
+    };
+    let request: CreateInstallationRequest = parse_body(ctx)?;
+    let mutation =
+        Mutation::from_verified(&verified, now).with_operation_id(request.operation_id.clone());
+    if let Some(stored) = core
+        .store
+        .installation_operation_response(
+            &mutation,
+            InstallationTarget::Create,
+            action::INSTALLATION_CREATED,
+        )
+        .map_err(installation_error)?
+    {
+        return Ok(intent_from(stored));
+    }
+    check_workspace(&core.store, &request)?;
+    let new = store::NewInstallation {
+        id: random_id()?,
+        application: request.application.to_hex(),
+        schedule_secs: request.schedule_secs,
+        workspace_mode: convert::store_workspace_mode(request.workspace)?,
+    };
+    let outcome = core
+        .store
+        .create_installation(&mutation, &new, |installation| {
+            stored_json(
+                StatusCode::OK,
+                &CreatedIntent {
+                    installation: installation.id().to_owned(),
+                },
+            )
+        })
+        .map_err(installation_error)?;
+    match outcome {
+        Outcome::Fresh { value, .. } => {
+            tracing::info!(installation = %value.id(), owner = %value.owner(), "installation created; its key is next");
+            Ok(Intent::Installation(value.id().to_owned()))
+        }
+        Outcome::Replayed(stored) => Ok(intent_from(stored)),
+        _ => Err(ApiError::internal(&"unknown store outcome").into()),
+    }
+}
+
+/// `POST /api/v1/installations`: intent first (the row with no key), then
+/// the signer makes the key, then the key and the offered grant rows are
+/// recorded together. Owner lock, then the writer lock (so the key
+/// reconcile cannot destroy the new key before a row names it), then
+/// `Core`, which is released around the signer call. A resend, by event
+/// ID or by operation ID, finishes a row still without a key and answers
+/// from the rows.
+fn create(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let signer = signer_of(ctx, now)?;
+    let pods = require_pods(app)?;
+    let _owner = app.owners().blocking_lock(signer);
+    let _writer = pods.writer.blocking_lock();
+    let id = match create_intent(app, ctx, now)? {
+        Intent::Installation(id) => id,
+        Intent::Answer(response) => return Ok(response),
+    };
+    finish_key(app, &id, &ctx.origin, now)?;
+    created_answer(app, &id)
+}
+
+/// Makes and records the key of installation `id` if it is still
+/// `pending_consent` with no key: the signer creates the key (disabled, at
+/// revision 1), then one store transaction records it with the offered
+/// grant rows, rendered for this key and the owner. The caller holds the
+/// owner lock and the writer lock, and not `Core`.
+fn finish_key(app: &App, id: &str, origin: &str, now: UnixTime) -> Result<(), Refusal> {
+    let (installation, containers) = {
+        let core = app.core();
+        let Some(installation) = core.store.installation(id)? else {
+            return Ok(());
+        };
+        if installation.state() != store::InstallationState::PendingConsent
+            || installation.app_pk().is_some()
+        {
+            return Ok(());
+        }
+        let application = core
+            .store
+            .application(installation.application_id())?
+            .ok_or_else(|| ApiError::internal(&"an installation names no stored application"))?;
+        let manifest = convert::manifest(application.manifest_json())?;
+        (installation, manifest.containers)
+    };
+    let owner = installation.owner();
+    let created = app
+        .signer
+        .create_key(&CreateKeyRequest {
+            installation: id.to_owned(),
+            owner,
+            generation: installation.generation(),
+            origin: origin.to_owned(),
+        })
+        .map_err(|err| {
+            tracing::warn!(installation = %id, error = %err, "the signer did not create the installation's key; a resend finishes it");
+            Refusal::signer_unavailable(
+                "the signer did not create the application key; send the request again",
+            )
+        })?;
+    let offered = render_offered(&created.pk, &owner, &containers);
+    let rows: Vec<store::OfferedContainer> = offered
+        .containers
+        .iter()
+        .map(convert::store_offered_container)
+        .collect();
+    let key = store::InstallationKey {
+        pk: created.pk,
+        origin: origin.to_owned(),
+    };
+    let attached = app
+        .core()
+        .store
+        .attach_installation_key(id, &key, &rows, now);
+    match attached {
+        Ok(_) => {
+            tracing::info!(installation = %id, key = %created.pk, "installation key recorded; grant offered");
+            Ok(())
+        }
+        Err(err) => {
+            // The signer holds a key no row names: the key reconcile
+            // destroys it once this request releases the writer lock.
+            app.signer.request_sync();
+            Err(installation_error(err))
+        }
+    }
+}
+
+/// Finishes every installation still without a key (of `owner` alone, or
+/// of everyone with `None`): the restart rule of the contract's
+/// Installation table. Takes each owner's lock, then the writer lock, one
+/// owner at a time; call it with neither held and outside `Core`, on a
+/// blocking thread. Failures are logged and left for the next call.
+///
+/// The member's list and show call it for their own rows; a call at
+/// server start with `None` (on a blocking thread, the canonical origin as
+/// `origin`) finishes everyone's.
+pub(crate) fn finish_unkeyed(app: &App, owner: Option<DidNostr>, origin: &str, now: UnixTime) {
+    let Some(pods) = app.pods.as_ref() else {
+        return;
+    };
+    let pending = match app.core().store.installations_without_key() {
+        Ok(pending) => pending,
+        Err(err) => {
+            tracing::warn!(error = %err, "installations without a key could not be read");
+            return;
+        }
+    };
+    for installation in pending
+        .iter()
+        .filter(|i| owner.is_none_or(|owner| i.owner() == owner))
+    {
+        let _owner = app.owners().blocking_lock(installation.owner());
+        let _writer = pods.writer.blocking_lock();
+        if let Err(refusal) = finish_key(app, installation.id(), origin, now) {
+            tracing::warn!(installation = %installation.id(), refusal = ?refusal, "an installation's key is still pending");
+        }
+    }
+}
+
+/// The member's answer to a create, from the rows.
+fn created_answer(app: &App, id: &str) -> Answer {
+    let core = app.core();
+    let installation = core
+        .store
+        .installation(id)?
+        .ok_or_else(ApiError::not_found)?;
+    let Some(app_did) = installation.app_pk() else {
+        return Err(ApiError::conflict(format!(
+            "installation is {} and has no application key",
+            installation.state().as_str()
+        ))
+        .into());
+    };
+    let containers = core
+        .store
+        .grant_records(id)?
+        .iter()
+        .map(convert::offered_container)
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(core);
+    Ok(json(
+        StatusCode::OK,
+        &CreateInstallationResponse {
+            installation: convert::installation_id(id)?,
+            app_did,
+            grant: OfferedGrant::from_containers(containers),
+            state: installation.state().to_wire()?,
+        },
+    ))
+}
+
+// --------------------------------------------------------------- mutations
+
+/// The authenticated parts of a tenant `POST`: the mutation bound to the
+/// body's operation ID, and the body.
+struct Posted<T> {
+    mutation: Mutation,
+    request: T,
+}
+
+/// Authenticates a tenant `POST` in the Step 1 order: signature, active
+/// member, stored response by event ID, then the body. `Err(Ok(stored))`
+/// is a stored response.
+fn posted<T: serde::de::DeserializeOwned>(
+    store: &Store,
+    ctx: &RequestCtx,
+    now: UnixTime,
+    operation_id: impl FnOnce(&T) -> stratum_node_core::OperationId,
+) -> Result<Result<Posted<T>, StoredResponse>, Refusal> {
+    let verified = match ctx.authenticate_mutation(store, now, require_active_member)? {
+        Mutating::Stored(stored) => return Ok(Err(stored)),
+        Mutating::Fresh(verified) => verified,
+    };
+    let request: T = parse_body(ctx)?;
+    let mutation =
+        Mutation::from_verified(&verified, now).with_operation_id(operation_id(&request));
+    Ok(Ok(Posted { mutation, request }))
+}
+
+/// The verbatim `Authorization` header of a request: the NIP-98 event it
+/// carries, stored with a consent or a cleanup report.
+fn signature_event(ctx: &RequestCtx) -> Vec<u8> {
+    ctx.authorization.clone().unwrap_or_default().into_bytes()
+}
+
+/// `POST /api/v1/installations/{id}/consent`: compares the combined offered
+/// hash recomputed from the rows, then `active` with the key desired
+/// enabled, then the signer's enable and its confirmation, then the
+/// answer. A resend answers the stored response only once the enable is
+/// confirmed; while the signer does not confirm it the answer is 503 and
+/// the key sync worker keeps trying.
+fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let id = installation_in_path(ctx, "/consent")?;
+    let signer = signer_of(ctx, now)?;
+    let _owner = app.owners().blocking_lock(signer);
+    let mut core = app.core();
+    let Posted { mutation, request } =
+        match posted::<ConsentRequest>(&core.store, ctx, now, |r| r.operation_id.clone())? {
+            Ok(posted) => posted,
+            Err(stored) => return confirmed(app, core, &id, stored, Committed::Earlier, now),
+        };
+    if !request.read_back {
+        return Err(ApiError::bad_request(
+            "read_back must be true: consent follows the client's read-back of every grant",
+        )
+        .into());
+    }
+    if let Some(stored) = core
+        .store
+        .installation_operation_response(
+            &mutation,
+            InstallationTarget::Installation(&id),
+            action::CONSENT_RECORDED,
+        )
+        .map_err(installation_error)?
+    {
+        return confirmed(app, core, &id, stored, Committed::Earlier, now);
+    }
+    let generation = core
+        .store
+        .member(signer)?
+        .map(|m| m.generation())
+        .ok_or_else(|| ApiError::forbidden("signer is not an active member"))?;
+    let installation = owned(&core.store, &id, signer, generation)?;
+    let workspace = workspace_slot(installation.workspace_mode().to_wire()?)?;
+    let consent = store::Consent {
+        grant_sha256: *request.grant_sha256.as_bytes(),
+        request: ctx.body.as_deref().unwrap_or_default().to_vec(),
+        event: signature_event(ctx),
+    };
+    let presented = consent.grant_sha256;
+    let outcome = core
+        .store
+        .consent_installation(
+            &mutation,
+            &id,
+            &consent,
+            |rows| convert::consent_combine(rows, &presented),
+            |consented| match consented.installation.state().to_wire() {
+                Ok(state) => stored_json(
+                    StatusCode::OK,
+                    &ConsentResponse {
+                        state,
+                        workspace: workspace.clone(),
+                    },
+                ),
+                Err(err) => ApiError::internal(&err).stored(),
+            },
+        )
+        .map_err(installation_error)?;
+    let fresh = matches!(outcome, Outcome::Fresh { .. });
+    if fresh {
+        tracing::info!(installation = %id, owner = %signer, "consent recorded; installation active");
+    }
+    confirmed(
+        app,
+        core,
+        &id,
+        outcome.into_response(),
+        if fresh {
+            Committed::Now
+        } else {
+            Committed::Earlier
+        },
+        now,
+    )
+}
+
+/// Whether a consent answer comes from a commit made by this request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Committed {
+    /// This request committed the consent.
+    Now,
+    /// A stored response of an earlier request.
+    Earlier,
+}
+
+/// Sends a consent answer once the installation's key, if it is desired
+/// enabled, is confirmed enabled at its revision; otherwise asks the
+/// signer now and answers 503 if it does not confirm. Wakes the workers
+/// after a fresh consent and publishes a revision once a key is confirmed.
+fn confirmed(
+    app: &App,
+    mut core: std::sync::MutexGuard<'_, crate::server::Core>,
+    id: &str,
+    stored: StoredResponse,
+    when: Committed,
+    now: UnixTime,
+) -> Answer {
+    let fresh = when == Committed::Now;
+    let installation = core.store.installation(id)?;
+    let wake = installation.as_ref().map(|i| {
+        convert::installation_id(i.id()).map(|installation| WakeCause::Installation {
+            installation,
+            owner: i.owner(),
+        })
+    });
+    let wake = wake.transpose()?;
+    let mut synced = false;
+    let mut unconfirmed = false;
+    if stored.status() == StatusCode::OK.as_u16() {
+        let key = match installation.as_ref().and_then(store::Installation::app_pk) {
+            Some(pk) => core.store.app_key(pk)?,
+            None => None,
+        };
+        if let Some(key) = key.filter(|k| k.is_enabled() && k.reasons().is_empty()) {
+            if key_unsettled(&key) {
+                synced = true;
+                let result = app.signer.sync_owner_keys(
+                    &mut core.store,
+                    key.owner(),
+                    key.generation(),
+                    None,
+                    now,
+                );
+                let settled = result.is_ok()
+                    && core
+                        .store
+                        .app_key(key.pk())?
+                        .is_some_and(|k| !key_unsettled(&k));
+                if let Err(err) = result {
+                    tracing::warn!(installation = %id, error = %err, "the key's enable is not confirmed; the key sync worker retries");
+                }
+                if !settled {
+                    app.signer.request_sync();
+                    unconfirmed = true;
+                }
+            }
+        }
+    }
+    drop(core);
+    if (fresh || synced) && !unconfirmed {
+        app.directory_changed();
+    }
+    if fresh {
+        if let Some(cause) = &wake {
+            app.work().wake(cause);
+        }
+        app.work().wake(&WakeCause::Jobs);
+    }
+    if unconfirmed {
+        return Err(Refusal::signer_unavailable(
+            "the application key's enable is not confirmed yet; send the request again",
+        ));
+    }
+    Ok(from_stored(stored))
+}
+
+/// `POST /api/v1/installations/{id}/run`: the job for `period`, or the
+/// existing one for that period.
+fn run_job(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let id = installation_in_path(ctx, "/run")?;
+    let signer = signer_of(ctx, now)?;
+    let _owner = app.owners().blocking_lock(signer);
+    let mut core = app.core();
+    let Posted { mutation, request } =
+        match posted::<RunRequest>(&core.store, ctx, now, |r| r.operation_id.clone())? {
+            Ok(posted) => posted,
+            Err(stored) => return Ok(from_stored(stored)),
+        };
+    let new = store::NewJob {
+        id: random_id()?,
+        installation: id.clone(),
+        period: request.period,
+    };
+    let outcome = core
+        .store
+        .run_installation(&mutation, &new, |created| {
+            let job = created.job();
+            match (convert::job_id(job.id()), job.state().to_wire()) {
+                (Ok(job), Ok(state)) => stored_json(StatusCode::OK, &RunResponse { job, state }),
+                (Err(err), _) | (_, Err(err)) => ApiError::internal(&err).stored(),
+            }
+        })
+        .map_err(job_error)?;
+    let fresh = matches!(outcome, Outcome::Fresh { .. });
+    drop(core);
+    if fresh {
+        tracing::info!(installation = %id, period = request.period, "run requested");
+        app.work().wake(&WakeCause::Jobs);
+    }
+    Ok(from_stored(outcome.into_response()))
+}
+
+/// `POST /api/v1/installations/{id}/withdraw`: commits the withdrawal
+/// (reason `withdrawal` on the key, live leases revoked, pending jobs
+/// cancelled, the cleanup list) and the directory revision that drops the
+/// key, answers `enforcing`, then wakes the enforcement worker, which
+/// disables the key at the signer and stops the containers.
+fn withdraw(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let id = installation_in_path(ctx, "/withdraw")?;
+    let signer = signer_of(ctx, now)?;
+    let pods = require_pods(app)?;
+    let _owner = app.owners().blocking_lock(signer);
+    let mut core = app.core();
+    let Posted { mutation, .. } =
+        match posted::<InstallationActionRequest>(&core.store, ctx, now, |r| {
+            r.operation_id.clone()
+        })? {
+            Ok(posted) => posted,
+            Err(stored) => return Ok(from_stored(stored)),
+        };
+    let reservation = pods.directory.reserve();
+    let rev = reservation.next_rev();
+    let outcome = core
+        .store
+        .withdraw_installation(&mutation, &id, |withdrawn| {
+            withdraw_body(app, withdrawn, rev)
+                .unwrap_or_else(|err| ApiError::internal(&err).stored())
+        })
+        .map_err(installation_error)?;
+    if let Outcome::Fresh { value, .. } = &outcome {
+        let published = reservation.publish();
+        let cause = WakeCause::Installation {
+            installation: convert::installation_id(value.installation.id())?,
+            owner: value.installation.owner(),
+        };
+        drop(core);
+        tracing::info!(installation = %id, rev = published, revoked = value.revoked.len(), cancelled = value.cancelled.len(), "installation withdrawn");
+        app.signer.request_sync();
+        app.work().wake(&cause);
+    }
+    Ok(from_stored(outcome.into_response()))
+}
+
+fn withdraw_body(
+    app: &App,
+    withdrawn: &store::Withdrawn,
+    rev: u64,
+) -> Result<StoredResponse, Unmapped> {
+    Ok(stored_json(
+        StatusCode::OK,
+        &WithdrawResponse {
+            state: withdrawn.installation.state().to_wire()?,
+            authorisation: views::withdrawal_authorisation(app, withdrawn.installation.id(), rev),
+            cleanup_pending: paths(&withdrawn.cleanup_pending)?,
+        },
+    ))
+}
+
+fn paths(paths: &[String]) -> Result<Vec<ContainerPath>, Unmapped> {
+    paths.iter().map(|p| convert::container_path(p)).collect()
+}
+
+/// `POST /api/v1/installations/{id}/cleanup`: the containers the client
+/// has cleaned, `withdrawn` → `cleanup_reported` each; one or several per
+/// call. Refused while the owner is suspended.
+fn cleanup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let id = installation_in_path(ctx, "/cleanup")?;
+    let signer = signer_of(ctx, now)?;
+    let _owner = app.owners().blocking_lock(signer);
+    let mut core = app.core();
+    let Posted { mutation, request } =
+        match posted::<CleanupRequest>(&core.store, ctx, now, |r| r.operation_id.clone())? {
+            Ok(posted) => posted,
+            Err(stored) => return Ok(from_stored(stored)),
+        };
+    if !request.read_back {
+        return Err(ApiError::bad_request(
+            "read_back must be true: cleanup follows the client's read-back of every ACL",
+        )
+        .into());
+    }
+    let report = store::CleanupReport {
+        containers: request
+            .containers
+            .iter()
+            .map(|c| c.as_str().to_owned())
+            .collect(),
+        event: signature_event(ctx),
+    };
+    let outcome = core
+        .store
+        .report_cleanup(&mutation, &id, &report, |recorded| {
+            match paths(&recorded.cleanup_pending) {
+                Ok(cleanup_pending) => stored_json(
+                    StatusCode::OK,
+                    &CleanupResponse {
+                        grant: if cleanup_pending.is_empty() {
+                            GrantState::CleanupReported
+                        } else {
+                            GrantState::Withdrawn
+                        },
+                        cleanup_pending,
+                    },
+                ),
+                Err(err) => ApiError::internal(&err).stored(),
+            }
+        })
+        .map_err(installation_error)?;
+    drop(core);
+    Ok(from_stored(outcome.into_response()))
+}
+
+/// `POST /api/v1/installations/{id}/resume`: after a restore, removes the
+/// key's `restore` reason only, for an `active` installation of an
+/// `active` owner in its generation; a key with another reason (a
+/// withdrawal, an application disable, a suspension) stays disabled. The
+/// key is confirmed with the signer before the revision that lists it.
+fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let id = installation_in_path(ctx, "/resume")?;
+    let signer = signer_of(ctx, now)?;
+    let pods = require_pods(app)?;
+    let _owner = app.owners().blocking_lock(signer);
+    let mut core = app.core();
+    let Posted { mutation, .. } =
+        match posted::<InstallationActionRequest>(&core.store, ctx, now, |r| {
+            r.operation_id.clone()
+        })? {
+            Ok(posted) => posted,
+            Err(stored) => return Ok(from_stored(stored)),
+        };
+    let reservation = pods.directory.reserve();
+    let outcome = core
+        .store
+        .resume_installation_after_restore(&mutation, &id, |resumed| {
+            stored_json(
+                StatusCode::OK,
+                &ResumeInstallationResponse {
+                    keys: convert::key_status(&resumed.key),
+                },
+            )
+        })
+        .map_err(installation_error)?;
+    if let Outcome::Fresh { value, .. } = &outcome {
+        if let Err(err) = app.signer.sync_owner_keys(
+            &mut core.store,
+            value.key.owner(),
+            value.key.generation(),
+            mutation
+                .operation_id()
+                .map(stratum_node_core::OperationId::as_str),
+            now,
+        ) {
+            tracing::warn!(installation = %id, error = %err, "signer key enable deferred after resume; the key sync worker retries");
+            app.signer.request_sync();
+        }
+        let published = reservation.publish();
+        tracing::info!(installation = %id, rev = published, "installation resumed after restore");
+    }
+    drop(core);
+    Ok(from_stored(outcome.into_response()))
+}
+
+// ------------------------------------------------------------------ router
+
+type Ctx = Extension<Arc<RequestCtx>>;
+
+/// Serves one route: `f` on a blocking thread.
+pub(super) async fn serve(
+    app: App,
+    ctx: Arc<RequestCtx>,
+    f: fn(&App, &RequestCtx, UnixTime) -> Answer,
+) -> Response {
+    run(app, move |app, now| f(app, &ctx, now)).await
+}
+
+async fn catalogue_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, catalogue).await
+}
+
+async fn list_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, list).await
+}
+
+async fn create_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, create).await
+}
+
+async fn show_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, show).await
+}
+
+async fn jobs_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, jobs).await
+}
+
+async fn consent_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, consent).await
+}
+
+async fn run_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, run_job).await
+}
+
+async fn withdraw_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, withdraw).await
+}
+
+async fn cleanup_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, cleanup).await
+}
+
+async fn resume_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, resume).await
+}
+
+/// The tenant routes, without state, fallback or layers: `tenant::router`
+/// merges them before adding those.
+pub(super) fn router() -> Router<App> {
+    Router::new()
+        .route("/api/v1/catalogue", get(catalogue_route))
+        .route("/api/v1/installations", get(list_route).post(create_route))
+        .route("/api/v1/installations/{id}", get(show_route))
+        .route("/api/v1/installations/{id}/jobs", get(jobs_route))
+        .route("/api/v1/installations/{id}/consent", post(consent_route))
+        .route("/api/v1/installations/{id}/run", post(run_route))
+        .route("/api/v1/installations/{id}/withdraw", post(withdraw_route))
+        .route("/api/v1/installations/{id}/cleanup", post(cleanup_route))
+        .route("/api/v1/installations/{id}/resume", post(resume_route))
+}

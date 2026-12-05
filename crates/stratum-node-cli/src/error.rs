@@ -120,6 +120,25 @@ pub enum CliError {
     /// failed.
     #[error("{0}")]
     Local(String),
+    /// `app install`: a container's ACL did not read back as it was
+    /// written, so consent was not sent. The message names the container.
+    #[error("{0}")]
+    ReadBackMismatch(String),
+    /// `app install`: consent was refused, by the node or because the
+    /// installation stopped being `pending_consent` before a write. The
+    /// message says which, and lists anything written that could not be
+    /// removed.
+    #[error("{0}")]
+    ConsentRefused(String),
+    /// `app withdraw` or `app cleanup`: the withdrawn grant's ACL cleanup
+    /// is still pending for at least one container.
+    #[error("{0}")]
+    CleanupPending(String),
+    /// An ACL the client would have to rewrite holds a statement it does
+    /// not evaluate, so it wrote nothing to that ACL. The message names the
+    /// ACL and the statement.
+    #[error("{0}")]
+    AclNotEvaluated(String),
 }
 
 impl CliError {
@@ -155,13 +174,17 @@ impl CliError {
             Self::NotConfirmed => exit::NOT_CONFIRMED,
             Self::TimedOut(_) => exit::TIMED_OUT,
             Self::ExportIncomplete(_) => exit::EXPORT_INCOMPLETE,
+            Self::ReadBackMismatch(_) | Self::ConsentRefused(_) => exit::GRANT_NOT_CONFIRMED,
+            Self::CleanupPending(_) => exit::CLEANUP_PENDING,
+            Self::AclNotEvaluated(_) => exit::ACL_NOT_EVALUATED,
         }
     }
 
     /// Returns a short machine-readable code: the server's `error.code`, or
     /// one of `usage`, `local`, `unreachable`, `protocol`, `refused`,
-    /// `invalid`, `not_confirmed`, `timed_out` and `export_incomplete` for
-    /// failures found by the client.
+    /// `invalid`, `not_confirmed`, `timed_out`, `export_incomplete`,
+    /// `read_back_mismatch`, `consent_refused`, `cleanup_pending` and
+    /// `acl_not_evaluated` for failures found by the client.
     pub fn code(&self) -> &str {
         match self {
             Self::Usage(_) | Self::Url(_) | Self::MissingKeyFile => "usage",
@@ -178,12 +201,17 @@ impl CliError {
             Self::NotConfirmed => "not_confirmed",
             Self::TimedOut(_) => "timed_out",
             Self::ExportIncomplete(_) => "export_incomplete",
+            Self::ReadBackMismatch(_) => "read_back_mismatch",
+            Self::ConsentRefused(_) => "consent_refused",
+            Self::CleanupPending(_) => "cleanup_pending",
+            Self::AclNotEvaluated(_) => "acl_not_evaluated",
         }
     }
 
-    /// Returns advice for a server error whose code alone does not say what
-    /// to do next, or `None`. The code, message and exit code are not
-    /// changed; the hint is printed after them.
+    /// Returns advice for a failure whose code alone does not say what to do
+    /// next, or `None`: a server error a person can meet, or one of the
+    /// client's own grant and cleanup failures. The code, message and exit
+    /// code are not changed; the hint is printed after them.
     ///
     /// # Examples
     ///
@@ -200,10 +228,33 @@ impl CliError {
     /// assert_eq!(CliError::NotConfirmed.hint(), None);
     /// ```
     pub fn hint(&self) -> Option<&'static str> {
-        let Self::Server { code, .. } = self else {
-            return None;
-        };
-        let hint = match code.as_str() {
+        let code =
+            match self {
+                Self::Server { code, .. } => code.as_str(),
+                Self::ReadBackMismatch(_) => return Some(
+                    "a granted container's ACL did not read back as written, so consent was not \
+                     sent and what was written was removed; another writer may have changed it. \
+                     Run `stratum app install` again, or withdraw the pending installation with \
+                     `stratum app withdraw`",
+                ),
+                Self::ConsentRefused(_) => return Some(
+                    "the installation was not consented to and what this run wrote was removed; \
+                     `stratum app show <installation>` reports its state. Anything listed as not \
+                     removed can be edited with `stratum pod acl get` and `stratum pod acl put`",
+                ),
+                Self::CleanupPending(_) => return Some(
+                    "the application's authorisation is still in at least one container's ACL; \
+                     its key is disabled, so the grant is inert, but run `stratum app cleanup \
+                     <installation>` to remove it and report the cleanup",
+                ),
+                Self::AclNotEvaluated(_) => return Some(
+                    "the client writes only ACLs it can reason about: remove or rewrite the named \
+                     statement with `stratum pod acl get` and `stratum pod acl put`, then run the \
+                     command again",
+                ),
+                _ => return None,
+            };
+        let hint = match code {
             "suspended" => {
                 "the node's administrator has suspended a membership this request depends on: \
                  yours, or that of the pod's owner. Signed requests by or to a suspended member \
@@ -244,6 +295,22 @@ impl CliError {
             "rate_limited" => {
                 "the gate refused the signed pod request because the principal, application-key \
                  or node rate limit is exhausted; wait for Retry-After seconds and try again"
+            }
+            "workspace_unavailable" => {
+                "this node has no workspace slot for the installation (in this release no slot \
+                 exists at all): install again with --workspace none"
+            }
+            "application_unavailable" => {
+                "the application is withdrawn or disabled and cannot be installed now; \
+                 `stratum app catalogue` lists the applications that can"
+            }
+            "image_absent" => {
+                "the tenant daemon does not hold the manifest's image ID: load the image into the \
+                 tenant daemon as the tenant daemon user from the host shell, then approve again"
+            }
+            "image_has_volumes" => {
+                "the image declares a VOLUME, which would give each job an unlimited anonymous \
+                 volume: rebuild the image without VOLUME and approve the new image ID"
             }
             _ => return None,
         };

@@ -2,23 +2,28 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use serde::de::DeserializeOwned;
 use stratum_node_core::UnixTime;
 
+use crate::listener::Connection;
 use crate::server::App;
 
 mod admin;
 mod bootstrap;
+mod catalogue;
 mod context;
 mod error;
 mod gate;
+mod installations;
 mod lifecycle;
 mod members;
 mod policy;
+mod proxy;
 mod public;
 mod setup;
 mod tenant;
@@ -109,9 +114,42 @@ pub(crate) fn gate_router(app: App) -> Router {
     gate::router(app)
 }
 
+/// The proxy socket's router (`proxy.sock`, Step 3b-2): the routes of
+/// `api/proxy.rs` and nothing else. Every other path or method is 404, and
+/// every response carries the security headers. The connection's head
+/// deadline is paused while a request is handled (the lease view is a long
+/// poll of up to 30 s) and restarted once the response is ready.
+pub(crate) fn proxy_router(app: App) -> Router {
+    proxy::router()
+        .fallback(not_found)
+        .method_not_allowed_fallback(not_found)
+        .layer(axum::middleware::from_fn(internal_socket))
+        .with_state(app)
+}
+
+/// The middleware of `proxy.sock`: pauses the head deadline while the
+/// request is handled and adds the security headers to every response.
+async fn internal_socket(request: Request, next: Next) -> Response {
+    let connection = request
+        .extensions()
+        .get::<ConnectInfo<Connection>>()
+        .map(|info| Arc::clone(&info.0 .0));
+    if let Some(connection) = &connection {
+        connection.disarm();
+    }
+    let mut response = next.run(request).await;
+    policy::secure(&mut response);
+    if let Some(connection) = &connection {
+        connection.arm();
+    }
+    response
+}
+
 /// Builds the router with the request policy as the outermost layer, so
 /// every response, refusals and unknown routes included, carries the
-/// security headers.
+/// security headers. The administrator's catalogue and installation routes
+/// (`api/catalogue.rs`, Step 3b-2) are merged before the fallback and the
+/// policy layer, so they sit inside the policy.
 pub(crate) fn router(app: App) -> Router {
     Router::new()
         .route("/healthz", get(public::healthz))
@@ -143,6 +181,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/v1/members/{pk}/resume", post(resume_member))
         .route("/api/v1/members/{pk}/archive", post(archive_member))
         .route("/api/v1/members/{pk}/remove", post(remove_member))
+        .merge(catalogue::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(

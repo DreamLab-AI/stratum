@@ -11,9 +11,10 @@
 node. The administrator uses it on the node's loopback administrative API,
 over plain HTTP, with the operator's own Nostr key: setup, configuration,
 backups, invitations and members, including suspending and removing a
-member. A tenant uses it with their own key to join a node, to read, write
-and export their pod through the node's gate, and to publish a small public
-profile. Anyone can read a member's profile with no key at all. It
+member, and the catalogue of applications members may install. A tenant uses
+it with their own key to join a node, to read, write and export their pod
+through the node's gate, to publish a small public profile, and to install,
+run and withdraw applications whose jobs work on their pod. Anyone can read a member's profile with no key at all. It
 never sees the node key or the node's state volume; `stratum setup` reads the
 bootstrap token file only because the operator points it there.
 
@@ -36,7 +37,7 @@ This installs the `stratum` binary. Minimum supported Rust version: 1.89.
 | `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The signing key: one `nsec1…` line in a regular file with no access for group or others (`0600`). Symbolic links are refused. The operator's key for administrator commands; the tenant's own key for `join`, `pod` and `export`. |
 | `--json` | | off | Machine-readable output: one JSON value on standard output; run-time errors as one JSON object on standard error. Command-line usage errors are plain text with exit status 64. |
 
-Tenant commands (`join`, `pod …`, `export`) take two more options:
+Tenant commands (`join`, `pod …`, `export`, `profile …`, `app …`) take two more options:
 
 | Option | Environment | Meaning |
 |---|---|---|
@@ -77,6 +78,11 @@ listens only on IPv6 must be addressed as `[::1]`.
 | `stratum member archive <did> [--operation-id id] [--yes]` | The node's encrypted archive of a suspended member's pod data (signed; allows 15 minutes). The suspension must be `enforced`; refused while a backup or another archive runs. Writes pause for every tenant while the node reads the pod, as for a backup. Prints the directory, entry and byte counts and the archive reference. Asks first. |
 | `stratum member remove <did> [--no-archive] [--operation-id id] [--yes]` | Removes a `suspended` member (signed): the slot is freed and the pod unreachable at once; the data stays on disk until the operator runs `stratumd purge`, no earlier than the printed `purge_not_before`. Needs an archive from the current suspension (`archive_required`, exit 35) unless `--no-archive`, which waives it: the prompt and the output say so, and the node records who waived it. Prints that other members' ACLs naming the key are not changed and that the key regains that access if admitted again. Asks first. |
 
+| `stratum application add <manifest.json> [--operation-id id] [--yes]` | Approves the application a manifest describes (signed). The manifest (JSON, at most 256 KiB) is checked for shape against the widest ceilings any node allows, shown, and sent as written; the node checks it against its own ceilings and refuses it unless its runner reports the image ID on the tenant daemon with no volume declared (`image_absent`, `image_has_volumes`: exit 41). Asks first. |
+| `stratum application list` | Lists every application: state, name and version, image ID, approval time and installation count (signed). |
+| `stratum application withdraw\|approve\|disable <id> [--operation-id id] [--yes]` | `withdraw` stops new installations (existing ones keep running); `approve` makes a withdrawn application installable again; `disable` is the final emergency stop: every installation's key is disabled and its jobs stopped (signed). Asks first. |
+| `stratum installations` | Lists every installation on the node: owner, application, state, key-disable reasons, job counts and grant state; never a job's result body (signed). |
+
 Every administrator command that changes a member prints its operation ID
 before sending. The node binds an operation ID to its action, the member,
 the member's generation and the exact request body, so a retry after a lost
@@ -106,6 +112,15 @@ Nothing waits for the clock.
 | `stratum export -o <archive.tar.zst> [--force]` | Exports your own pod; see below. |
 | `stratum profile init [--replace]` | Writes your public profile document: the card `profile/card` and the ACL beside it, changing nothing already right; see below. |
 | `stratum profile show <did>` | Prints any member's public profile, read with an unsigned `GET` (no key needed, even if one is configured). Exit 13 with "no public profile" when the gate answers 404. |
+| `stratum app catalogue` | Lists the applications the node has approved: name, version, image ID, each granted container with its modes and operations, and the most workspace it may be given. |
+| `stratum app install <application> [--schedule <secs>] [--workspace none\|read\|write] [--operation-id id] [--yes]` | Installs an application; see [Applications](#applications). `--schedule` is 0 (manual runs only, the default) or 300 to 604800 seconds. |
+| `stratum app list` | Your installations: state, application, grant, job counts, key-disable reasons and any ACL cleanup still pending. |
+| `stratum app show <installation>` | One installation: state, application key, schedule, workspace, key-disable reasons, grant, pending cleanup, the enforcement parts (`authorisation`, `keys`, `work`) while a withdrawal or suspension is being enforced, and job counts. |
+| `stratum app jobs <installation>` | Its jobs: period, state, attempts, outcome, and the resource, SHA-256 and length the job reported. |
+| `stratum app run <installation> --period <n> [--yes]` | Creates the job for period `n` if it has none (a period that has one answers that job). Asks first. |
+| `stratum app withdraw <installation> [--yes]` | Withdraws the installation, then removes its authorisation from each granted container's ACL and reports the cleanup. Asks first. Exit 43 while any container's cleanup is still pending. |
+| `stratum app cleanup <installation> [--yes]` | Finishes an interrupted cleanup: for each container the node lists as pending, edits the installation's authorisation out of its ACL with `If-Match`, reads it back and reports it at once. Asks first. |
+| `stratum app resume <installation> [--yes]` | After a restore, enables the installation's key again (removes the `restore` reason only). Asks first. |
 
 A `<path>` is relative to your own pod root (`private/x.txt`), or absolute
 (`/pods/<64 lowercase hex>/…` or `/pods/<64 lowercase hex>.acl`) to address
@@ -362,6 +377,76 @@ to the same name are not coordinated. `stratum` does not read the manifest
 back; to check an archive against it, compare `sha256sum <archive>` with the
 manifest's `archive.sha256`.
 
+## Applications
+
+An application is a container image the administrator approved with a
+manifest: the containers of your pod it asks for, `Read` or `Read` and
+`Write` on each, never `Control`. Installing it gives it a key of its own,
+held by the node, which signs only its jobs' requests, only inside the
+containers you grant.
+
+```sh
+stratum app catalogue
+stratum app install 0123456789abcdef0123456789abcdef --schedule 86400
+```
+
+`app install` creates the installation, then checks the grant the node
+offers: it renders the authorisations again from the manifest and the
+application's key, and refuses unless every byte and hash matches. For each
+granted container it reads the ACL that governs the container now (its own,
+or the nearest ancestor's; only a 404 moves the search up a level) and builds
+the container's new ACL:
+
+- your own authorisation on the container, with `Read`, `Write` and
+  `Control`;
+- every authorisation of the container's own ACL, unchanged;
+- from an inherited ACL, each authorisation whose `acl:default` reaches the
+  container, copied onto it with the same agents and modes, so everyone
+  keeps exactly the access they had; one that reached the container only by
+  `acl:accessTo` never applied to it and is not copied;
+- the offered authorisation: the application's key, `acl:default` on the
+  container, the manifest's modes.
+
+If the governing ACL holds a statement the client does not evaluate (an
+`acl:agentGroup`, an `acl:origin`, an `acl:condition`, an agent class other
+than `foaf:Agent`, any other predicate or type, or a document that is not
+Turtle), it refuses and names it (exit 44), and writes nothing. It also
+refuses any ACL that would give the application `Control`, including through
+a `foaf:Agent` rule.
+
+It prints, for each container, the diff of its ACL; then you, the
+application, its version and image ID, the application's key, and this
+statement: the node's operator has root on the host and can read workspaces,
+the tenant daemon's data and backups. Then it asks (`--yes` answers for you).
+
+For each container it then checks that the installation is still
+`pending_consent`, reads the governing ACL again and starts again if its
+entity tag changed, writes the new ACL with `If-Match` (or
+`If-None-Match: *` where the container had no ACL of its own), starts again
+on 412, and reads the ACL back, comparing the parsed statements with what it
+wrote. Only when every container matches does it send consent with the
+offered grant's hash. If a read-back differs, the installation stops being
+`pending_consent`, or the node refuses consent, it removes what it wrote: an
+ACL it created is deleted and one it replaced gets its earlier bytes back,
+each only if it is still what was read back (exit 42; anything it could not
+remove is listed). A change to an inherited ACL between the reread and the
+write is not detected: `If-None-Match` protects only the new ACL.
+
+Declining leaves the installation `pending_consent` with nothing written;
+the printed operation ID, given back with `--operation-id` and the same
+flags, continues it.
+
+`app withdraw` withdraws the installation (the node disables its key and
+stops its jobs; its gate and proxy refuse the key within 310 s), then edits
+the installation's authorisation out of each granted container's ACL with
+`If-Match`, reads it back, and reports each container cleaned as soon as it
+is. Every other statement in the ACL stays. Until every container is
+reported, every `stratum app` command prints the pending cleanup and how to
+finish it with `stratum app cleanup`; the pending list is the node's, so it
+survives a restart of the node or of this machine. While your membership is
+suspended the tenant routes refuse (exit 34) and nothing is shown; it is
+shown again after you are resumed.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -373,7 +458,7 @@ manifest's `archive.sha256`.
 | 4 | `status`: the node is `degraded` |
 | 5 | The node's response does not follow the API contract (including an oversized body) |
 | 6 | Previewed but not applied: no confirmation |
-| 7 | A local check refused the node's answer (claim body, backup manifest, admission notice, join probe, an answer naming another member or state), or a profile card that does not name you |
+| 7 | A local check refused the node's answer (claim body, backup manifest, admission notice, join probe, an answer naming another member or state, an offered grant that is not the one the manifest renders), a profile card that does not name you, or an ACL that would give an application `Control` |
 | 8 | A bounded wait ran out: `join` (the pod was not provisioned within `--wait-secs`; rerun to continue) or `member suspend --wait` (still `enforcing`) |
 | 9 | `export`: the archive was written, but entries changed, vanished or were skipped |
 | 10 | `bad_request` |
@@ -404,18 +489,30 @@ manifest's `archive.sha256`.
 | 35 | `archive_required` (`member remove` needs an archive from the current suspension) |
 | 36 | `pod_data_present` (the key's earlier pod data has not been purged) |
 | 38 | `pod_unavailable` (the pod server cannot be reached, or the node has no pods or no canonical origin yet) |
+| 39 | `workspace_unavailable` (no workspace slot for the installation; every mode but `none` in this release) |
+| 40 | `application_unavailable` (the application is withdrawn or disabled) |
+| 41 | `image_absent` or `image_has_volumes` (approval found the image missing from the tenant daemon, or declaring a volume) |
+| 42 | `app install`: an ACL did not read back as written, or consent was refused (by the node, or because the installation stopped being `pending_consent`); what was written was removed |
+| 43 | `app withdraw` or `app cleanup`: the ACL cleanup is still pending for at least one container |
+| 44 | An ACL the client would have to rewrite holds a statement it does not evaluate; nothing was written to it |
 | 64 | Invalid command line |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
-in Step 2, and 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
-38 was given to it). Code 37 is unassigned: an earlier pre-release gave it to
-`lease_expired`, which is only the gate's log name for the decision; the gate
-sends `gate_unavailable` for an expired lease. Server errors are printed as
+in Step 2, 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
+38 was given to it), and 39 to 44 in Step 3b. Code 37 is unassigned: an
+earlier pre-release gave it to `lease_expired` when that was only the gate's
+log name for a decision. `lease_expired` is now the pod proxy's answer to a
+job; it and the other codes only a job or the controller meets
+(`lease_revoked`, `outside_grant`, `lease_starting`, `busy`,
+`pod_auth_refused`, `key_disabled`, `no_window`, `outside_pod`,
+`payload_rule`, `container_identity_conflict`, `create_expired`) have no exit
+code and fall to 21. Server errors are printed as
 `code: message`, with any validation errors listed below and, for
 `suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`,
-`pod_unavailable`, `insufficient_storage`, `app_forbidden` and
-`rate_limited`, a `hint:` line (the `hint`
-member under `--json`). Text from the node has control characters escaped. On a
+`pod_unavailable`, `insufficient_storage`, `app_forbidden`,
+`rate_limited`, `workspace_unavailable`, `application_unavailable`,
+`image_absent` and `image_has_volumes`, a `hint:` line (the `hint`
+member under `--json`); exits 42, 43 and 44 carry a hint too. Text from the node has control characters escaped. On a
 pod route the pod server's own error bodies are not in the error envelope;
 they are named after their HTTP status (`not_found: HTTP 404 from the pod
 server`) and never echoed.

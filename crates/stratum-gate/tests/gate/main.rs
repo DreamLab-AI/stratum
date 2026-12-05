@@ -17,3 +17,4 @@ mod member_listener;
 mod profile;
 mod proxy_listener;
 mod suspension;
+mod tenant;

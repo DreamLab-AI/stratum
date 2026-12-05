@@ -1,0 +1,227 @@
+//! `runner.sock`: the HTTP/1.1 server in front of [`Runner`].
+//!
+//! The routes and bodies are `stratum_work_wire::runner`'s. Every error is
+//! `{"error":{"code","message","field"?}}` with fixed text. A request body
+//! is never logged and never echoed.
+//!
+//! The socket is bound by [`bind_socket`]: a stale socket at the path is
+//! replaced, any other file refuses, and the mode is set to 0660 after
+//! `bind()`, because the kernel applies the process umask when it creates
+//! a socket and a default ACL alone never makes it connectable (host
+//! spike, X2).
+
+use std::fs;
+use std::future::Future;
+use std::io;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{Path as UrlPath, RawQuery, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Serialize;
+use stratum_node_core::{DidNostr, ImageId};
+use stratum_work_wire::lease::LeaseId;
+use tokio::net::UnixListener;
+use zeroize::Zeroizing;
+
+use crate::backend::RuntimeBackend;
+use crate::cgroup::CgroupReader;
+use crate::refusal::Refusal;
+use crate::service::Runner;
+use crate::validate::{parse_create, MAX_CREATE_BYTES};
+
+/// The socket's mode after `bind()`: the tenant daemon user and the
+/// node-mapped 65532 (through the bridge's default ACL) may connect.
+pub const SOCKET_MODE: u32 = 0o660;
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (status, Json(self.to_wire())).into_response()
+    }
+}
+
+fn answer<T: Serialize>(result: Result<T, Refusal>) -> Response {
+    match result {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+fn lease_param(text: &str) -> Result<LeaseId, Refusal> {
+    text.parse::<LeaseId>()
+        .map_err(|_| Refusal::bad_request("lease", "the lease is not 32 lower-case hex digits"))
+}
+
+async fn info<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+) -> Response {
+    answer(runner.info().await)
+}
+
+async fn image<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    let Ok(id) = id.parse::<ImageId>() else {
+        return Refusal::bad_request("image_id", "the image ID is malformed").into_response();
+    };
+    answer(runner.image(&id).await)
+}
+
+async fn create<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    body: Body,
+) -> Response {
+    let Ok(bytes) = to_bytes(body, MAX_CREATE_BYTES).await else {
+        return Refusal::bad_request("body", "the body is too large or unreadable").into_response();
+    };
+    let bytes = Zeroizing::new(bytes.to_vec());
+    let request = match parse_create(&bytes) {
+        Ok(request) => request,
+        Err(refusal) => {
+            tracing::info!(field = refusal.field, "create refused: bad request");
+            return refusal.into_response();
+        }
+    };
+    drop(bytes);
+    let lease = request.lease;
+    let result = runner.create(request).await;
+    if let Err(refusal) = &result {
+        tracing::info!(%lease, code = refusal.code, field = refusal.field, "create refused");
+    }
+    answer(result)
+}
+
+async fn stop<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    UrlPath(lease): UrlPath<String>,
+) -> Response {
+    match lease_param(&lease) {
+        Ok(lease) => answer(runner.stop(&lease).await),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+async fn stop_owner<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    UrlPath(owner): UrlPath<String>,
+) -> Response {
+    let Ok(owner) = DidNostr::from_hex(&owner) else {
+        return Refusal::bad_request("owner", "the owner is not 64 lower-case hex digits")
+            .into_response();
+    };
+    answer(runner.stop_owner(&owner).await)
+}
+
+async fn list<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let owner = match query.as_deref() {
+        None | Some("") => None,
+        Some(query) => {
+            let parsed = query
+                .strip_prefix("owner=")
+                .and_then(|hex| DidNostr::from_hex(hex).ok());
+            match parsed {
+                Some(owner) => Some(owner),
+                None => {
+                    return Refusal::bad_request(
+                        "owner",
+                        "the only query is owner=<64 lower-case hex digits>",
+                    )
+                    .into_response()
+                }
+            }
+        }
+    };
+    answer(runner.list(owner.as_ref()).await)
+}
+
+async fn remove<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    UrlPath(lease): UrlPath<String>,
+) -> Response {
+    match lease_param(&lease) {
+        Ok(lease) => answer(runner.remove(&lease).await),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+async fn no_route() -> Response {
+    Refusal::not_found("no such route").into_response()
+}
+
+async fn wrong_method() -> Response {
+    Refusal {
+        status: 405,
+        code: stratum_work_wire::runner::codes::BAD_REQUEST,
+        message: "the route does not take this method",
+        field: None,
+    }
+    .into_response()
+}
+
+/// The `runner.sock` routes.
+pub fn router<B: RuntimeBackend, C: CgroupReader>(runner: Arc<Runner<B, C>>) -> Router {
+    Router::new()
+        .route("/v1/info", get(info::<B, C>))
+        .route("/v1/images/{image_id}", get(image::<B, C>))
+        .route("/v1/containers", post(create::<B, C>).get(list::<B, C>))
+        .route("/v1/containers/{lease}/stop", post(stop::<B, C>))
+        .route(
+            "/v1/containers/{lease}",
+            axum::routing::delete(remove::<B, C>),
+        )
+        .route("/v1/owners/{pk}/stop", post(stop_owner::<B, C>))
+        .fallback(no_route)
+        .method_not_allowed_fallback(wrong_method)
+        .with_state(runner)
+}
+
+/// Binds the runner socket at `path`: a stale socket there is unlinked,
+/// any other file refuses, and the mode is set to [`SOCKET_MODE`] after
+/// `bind()`. Call it inside a tokio runtime.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::AlreadyExists`] when a file that is not a socket is at
+/// `path`; any error from `bind`, `chmod` or registering the listener.
+pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "a file that is not a socket is at the runner socket path",
+            ))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_MODE))?;
+    listener.set_nonblocking(true)?;
+    UnixListener::from_std(listener)
+}
+
+/// Serves `runner` on `listener` until `shutdown` completes.
+///
+/// # Errors
+///
+/// An accept or serve error from the listener.
+pub async fn serve<B: RuntimeBackend, C: CgroupReader>(
+    listener: UnixListener,
+    runner: Arc<Runner<B, C>>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    axum::serve(listener, router(runner))
+        .with_graceful_shutdown(shutdown)
+        .await
+}

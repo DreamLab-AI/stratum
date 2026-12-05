@@ -21,9 +21,9 @@ use std::thread;
 use base64::Engine as _;
 use serde_json::{json, Value as Json};
 use stratum_node_core::{
-    admission_notice_v1_sha256, verify_request, AdmissionClaim, DidNostr, ExpectedRequest,
-    InvitationId, MemberState, NostrSecretKey, RequestPolicy, Sha256Digest, UnixTime,
-    ADMISSION_NOTICE_V1,
+    admission_notice_v1_sha256, render_offered, verify_request, AdmissionClaim, DidNostr,
+    ExpectedRequest, InvitationId, Manifest, MemberState, NostrSecretKey, OfferedGrant,
+    RequestPolicy, Sha256Digest, UnixTime, ADMISSION_NOTICE_V1,
 };
 
 /// The canonical origin the stand-in gate serves.
@@ -150,6 +150,58 @@ pub struct GateState {
     /// Departed (removed or cancelled) keys whose earlier pod data is still
     /// on disk: their redemption is 409 `pod_data_present`.
     pub pod_data_present: BTreeSet<DidNostr>,
+    /// Path → (GETs still to answer as stored, then the bytes it holds, or
+    /// `None` to delete it): another writer changes it after the client
+    /// has read it that many times.
+    pub swap_after_gets: HashMap<String, (u32, Option<Vec<u8>>)>,
+    /// Path → bytes stored instead of the body of the next `PUT`, which is
+    /// still answered as a success: the read-back then differs.
+    pub tamper_next_put: HashMap<String, Vec<u8>>,
+    /// The scripted controller behind the tenant routes.
+    pub apps: Apps,
+}
+
+/// The scripted controller behind the Step 3b-2 tenant routes: the
+/// catalogue, installations, consent, runs, withdrawal, cleanup and resume,
+/// with the node-core wire shapes.
+#[derive(Default)]
+pub struct Apps {
+    /// Catalogue entries: (application ID, manifest JSON).
+    pub catalogue: Vec<(String, Json)>,
+    /// Installations by ID.
+    pub installations: BTreeMap<String, AppInstallation>,
+    /// Operation ID → (route, body, stored reply): a resend with the same
+    /// route and body gets the reply; anything else is 409.
+    pub operations: HashMap<String, (String, Vec<u8>, u16, String)>,
+    /// Installations created so far, for IDs and application keys.
+    pub created: u32,
+    /// Refuse the next consent with (status, code).
+    pub refuse_consent: Option<(u16, String)>,
+    /// After this many more reads of an installation, it is withdrawn, as
+    /// by the member's other device.
+    pub withdraw_after_reads: Option<u32>,
+    /// Offer a grant whose text differs from what the manifest renders.
+    pub tamper_grant: bool,
+    /// Offer the owner's own key as the application key.
+    pub offer_owner_key: bool,
+    /// Every consent body received, parsed.
+    pub consents: Vec<Json>,
+    /// Every cleanup body received, parsed.
+    pub cleanups: Vec<Json>,
+}
+
+/// One installation of the scripted controller.
+pub struct AppInstallation {
+    /// The `InstallationView` JSON the routes answer with.
+    pub view: Json,
+    /// The application's manifest.
+    pub manifest: Manifest,
+    /// The installation's application key.
+    pub app: DidNostr,
+    /// The grant offered at creation.
+    pub grant: OfferedGrant,
+    /// Its jobs, as `JobView` JSON.
+    pub jobs: Vec<Json>,
 }
 
 /// A stand-in gate on an ephemeral loopback port.
@@ -194,6 +246,9 @@ impl StandInGate {
             drop_once: BTreeSet::new(),
             suspend_after_head: None,
             pod_data_present: BTreeSet::new(),
+            swap_after_gets: HashMap::new(),
+            tamper_next_put: HashMap::new(),
+            apps: Apps::default(),
         }));
         let st = Arc::clone(&state);
         thread::spawn(move || {
@@ -305,6 +360,39 @@ impl StandInGate {
     pub fn drop_once(&self, method: &str, path: &str) {
         self.with(|st| {
             st.drop_once.insert((method.to_owned(), path.to_owned()));
+        });
+    }
+
+    /// Lists an approved application in the catalogue.
+    pub fn approve(&self, application: &str, manifest: &Json) {
+        self.with(|st| {
+            st.apps
+                .catalogue
+                .push((application.to_owned(), manifest.clone()));
+        });
+    }
+
+    /// Returns a copy of an installation's view.
+    pub fn installation(&self, id: &str) -> Json {
+        self.with(|st| st.apps.installations[id].view.clone())
+    }
+
+    /// Returns an installation's application key.
+    pub fn app_key(&self, id: &str) -> DidNostr {
+        self.with(|st| st.apps.installations[id].app)
+    }
+
+    /// Returns the bytes stored at a pod path, if any.
+    pub fn stored(&self, path: &str) -> Option<Vec<u8>> {
+        self.with(|st| st.pods.get(path).map(|s| s.bytes.clone()))
+    }
+
+    /// Has another writer change `path` after the client has read it `gets`
+    /// more times: to `bytes`, or deleted with `None`.
+    pub fn swap_after_gets(&self, path: &str, gets: u32, bytes: Option<&[u8]>) {
+        self.with(|st| {
+            st.swap_after_gets
+                .insert(path.to_owned(), (gets, bytes.map(<[u8]>::to_vec)));
         });
     }
 
@@ -678,6 +766,9 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
                 "pod_url": format!("{ORIGIN}/pods/{}/", signer.to_hex()),
             })))
         }
+        _ if path == "/api/v1/catalogue" || path.starts_with("/api/v1/installations") => {
+            Some(tenant(req, st, &path))
+        }
         _ if path.starts_with("/pods/") => Some(pod(req, st, &path)),
         _ => Some(envelope(404, "not_found", "no such route")),
     }
@@ -854,6 +945,9 @@ fn pod(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
                 }
             }
             let Some(stored) = st.pods.get(path).cloned() else {
+                if req.method == "GET" {
+                    swap_after_get(st, path);
+                }
                 return plain(404, "not found");
             };
             let mut bytes = stored.bytes.clone();
@@ -870,6 +964,9 @@ fn pod(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
                         bytes: changed,
                     },
                 );
+            }
+            if req.method == "GET" {
+                swap_after_get(st, path);
             }
             Reply {
                 status: 200,
@@ -891,20 +988,31 @@ fn pod(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
                 return plain(412, "precondition failed");
             }
             let content_type = req.header("content-type").unwrap_or("").to_owned();
+            let bytes = st
+                .tamper_next_put
+                .remove(path)
+                .unwrap_or_else(|| req.body.clone());
+            let tag = etag(&bytes);
             st.pods.insert(
                 path.to_owned(),
                 Stored {
                     content_type,
-                    bytes: req.body.clone(),
+                    bytes,
                 },
             );
             Reply {
                 status: if existing.is_some() { 204 } else { 201 },
-                headers: vec![("ETag".to_owned(), etag(&req.body))],
+                headers: vec![("ETag".to_owned(), tag)],
                 body: Vec::new(),
             }
         }
         "DELETE" => {
+            if let Some(expected) = req.header("if-match") {
+                let current = st.pods.get(path).map(|s| etag(&s.bytes));
+                if current.as_deref() != Some(expected) {
+                    return plain(412, "precondition failed");
+                }
+            }
             if st.pods.remove(path).is_some() {
                 Reply {
                     status: 204,
@@ -916,6 +1024,337 @@ fn pod(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
             }
         }
         _ => envelope(405, "method_not_allowed", "method not allowed"),
+    }
+}
+
+/// Counts one answered `GET` of `path` towards its scripted change.
+fn swap_after_get(st: &mut GateState, path: &str) {
+    let Some((left, _)) = st.swap_after_gets.get_mut(path) else {
+        return;
+    };
+    *left = left.saturating_sub(1);
+    if *left > 0 {
+        return;
+    }
+    let Some((_, bytes)) = st.swap_after_gets.remove(path) else {
+        return;
+    };
+    match bytes {
+        Some(bytes) => {
+            st.pods.insert(
+                path.to_owned(),
+                Stored {
+                    content_type: "text/turtle".to_owned(),
+                    bytes,
+                },
+            );
+        }
+        None => {
+            st.pods.remove(path);
+        }
+    }
+}
+
+/// The tenant routes of the scripted controller, as the gate forwards them:
+/// application keys and members who are not `active` are refused first.
+fn tenant(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
+    let Some(signer) = req.signer else {
+        return envelope(401, "unauthorized", "a signed request is required");
+    };
+    match st.members.get(&signer).map(|m| m.state) {
+        Some(MemberState::Active) => {}
+        Some(MemberState::Suspended) => {
+            return envelope(403, "suspended", "the membership is suspended")
+        }
+        _ => return envelope(403, "forbidden", "not an active member"),
+    }
+    let body: Json = if req.body.is_empty() {
+        Json::Null
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(body) => body,
+            Err(_) => return envelope(400, "bad_request", "body is not JSON"),
+        }
+    };
+    if req.method == "POST" {
+        let Some(operation) = body["operation_id"].as_str() else {
+            return envelope(400, "bad_request", "operation_id is required");
+        };
+        if let Some((route, bytes, status, reply)) = st.apps.operations.get(operation) {
+            if route == path && *bytes == req.body {
+                return json_reply(*status, reply.clone());
+            }
+            return envelope(409, "conflict", "operation id used for another request");
+        }
+        let reply = tenant_post(req, st, path, signer, &body);
+        let operation = operation.to_owned();
+        if (200..300).contains(&reply.status) {
+            st.apps.operations.insert(
+                operation,
+                (
+                    path.to_owned(),
+                    req.body.clone(),
+                    reply.status,
+                    String::from_utf8_lossy(&reply.body).into_owned(),
+                ),
+            );
+        }
+        return reply;
+    }
+    let parts: Vec<&str> = path.trim_start_matches("/api/v1/").split('/').collect();
+    match (req.method.as_str(), parts.as_slice()) {
+        ("GET", ["catalogue"]) => {
+            let applications: Vec<Json> = st
+                .apps
+                .catalogue
+                .iter()
+                .map(|(id, manifest)| json!({"application": id, "manifest": manifest}))
+                .collect();
+            ok_json(&json!({ "applications": applications }))
+        }
+        ("GET", ["installations"]) => {
+            let owner = json!(signer);
+            let views: Vec<Json> = st
+                .apps
+                .installations
+                .values()
+                .filter(|i| i.view["owner"] == owner)
+                .map(|i| i.view.clone())
+                .collect();
+            ok_json(&json!({ "installations": views }))
+        }
+        ("GET", ["installations", id]) => {
+            let flip = match st.apps.withdraw_after_reads.as_mut() {
+                Some(0) => true,
+                Some(left) => {
+                    *left -= 1;
+                    false
+                }
+                None => false,
+            };
+            let Some(inst) = owned(st, id, signer) else {
+                return envelope(404, "not_found", "no such installation");
+            };
+            if flip {
+                withdraw(inst);
+            }
+            let view = inst.view.clone();
+            if flip {
+                st.apps.withdraw_after_reads = None;
+            }
+            ok_json(&view)
+        }
+        ("GET", ["installations", id, "jobs"]) => {
+            let Some(inst) = owned(st, id, signer) else {
+                return envelope(404, "not_found", "no such installation");
+            };
+            ok_json(&json!({"installation": id, "jobs": inst.jobs}))
+        }
+        _ => envelope(404, "not_found", "no such route"),
+    }
+}
+
+/// The installation `id` if `signer` owns it.
+fn owned<'a>(st: &'a mut GateState, id: &str, signer: DidNostr) -> Option<&'a mut AppInstallation> {
+    let inst = st.apps.installations.get_mut(id)?;
+    (inst.view["owner"] == json!(signer)).then_some(inst)
+}
+
+/// Withdraws an installation as the controller commits it.
+fn withdraw(inst: &mut AppInstallation) {
+    let paths: Vec<Json> = inst
+        .manifest
+        .containers
+        .iter()
+        .map(|c| json!(c.path.as_str()))
+        .collect();
+    inst.view["state"] = json!("withdrawn");
+    inst.view["grant"] = json!("withdrawn");
+    inst.view["cleanup_pending"] = json!(paths);
+    inst.view["withdrawn_at"] = json!(now());
+    inst.view["key_reasons"] = json!(["withdrawal"]);
+    inst.view["enforcement"] =
+        json!({"authorisation": "enforcing", "keys": "disabling", "work": "stopping"});
+}
+
+/// The tenant `POST` routes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the scripted controller's whole tenant route table in one match"
+)]
+fn tenant_post(
+    req: &GateRequest,
+    st: &mut GateState,
+    path: &str,
+    signer: DidNostr,
+    body: &Json,
+) -> Reply {
+    let _ = req;
+    let parts: Vec<&str> = path.trim_start_matches("/api/v1/").split('/').collect();
+    match parts.as_slice() {
+        ["installations"] => {
+            let application = body["application"].as_str().unwrap_or("").to_owned();
+            let Some((_, manifest)) = st
+                .apps
+                .catalogue
+                .iter()
+                .find(|(id, _)| *id == application)
+                .cloned()
+            else {
+                return envelope(409, "application_unavailable", "not approved");
+            };
+            if body["workspace"].as_str().unwrap_or("none") != "none" {
+                return envelope(409, "workspace_unavailable", "no workspace slot");
+            }
+            let manifest: Manifest = serde_json::from_value(manifest).expect("test manifest");
+            st.apps.created += 1;
+            let n = st.apps.created;
+            let id = format!("{n:032x}");
+            let app = if st.apps.offer_owner_key {
+                signer
+            } else {
+                NostrSecretKey::from_hex(&format!("{:064x}", 0x5eed_0000 + n))
+                    .expect("app key")
+                    .public()
+            };
+            let mut grant = render_offered(&app, &signer, &manifest.containers);
+            if st.apps.tamper_grant {
+                grant.containers[0].turtle = grant.containers[0]
+                    .turtle
+                    .replace("acl:Read", "acl:Read, acl:Control");
+            }
+            let view = json!({
+                "installation": id,
+                "application": application,
+                "owner": signer,
+                "state": "pending_consent",
+                "generation": 1,
+                "schedule_secs": body["schedule_secs"],
+                "workspace": "none",
+                "app_did": app,
+                "created_at": now(),
+                "activated_at": null,
+                "withdrawn_at": null,
+                "key_reasons": [],
+                "grant": "offered",
+                "cleanup_pending": [],
+                "enforcement": null,
+                "jobs": {"pending": 0, "running": 0, "succeeded": 0, "failed": 0,
+                         "cancelled": 0, "conflict": 0, "skipped": 0},
+            });
+            let answer = json!({
+                "installation": id,
+                "app_did": app,
+                "grant": grant,
+                "state": "pending_consent",
+            });
+            st.apps.installations.insert(
+                id,
+                AppInstallation {
+                    view,
+                    manifest,
+                    app,
+                    grant,
+                    jobs: Vec::new(),
+                },
+            );
+            ok_json(&answer)
+        }
+        ["installations", id, action] => {
+            let refuse_consent = st.apps.refuse_consent.take();
+            match *action {
+                "consent" => st.apps.consents.push(body.clone()),
+                "cleanup" => st.apps.cleanups.push(body.clone()),
+                _ => {}
+            }
+            let Some(inst) = owned(st, id, signer) else {
+                return envelope(404, "not_found", "no such installation");
+            };
+            match *action {
+                "consent" => {
+                    if let Some((status, code)) = refuse_consent {
+                        return envelope(status, &code, "consent refused by the script");
+                    }
+                    if inst.view["state"] != json!("pending_consent") {
+                        return envelope(409, "conflict", "not pending_consent");
+                    }
+                    if body["grant_sha256"] != json!(inst.grant.sha256)
+                        || body["read_back"] != json!(true)
+                    {
+                        return envelope(409, "conflict", "not the offered grant");
+                    }
+                    inst.view["state"] = json!("active");
+                    inst.view["grant"] = json!("consented");
+                    inst.view["activated_at"] = json!(now());
+                    ok_json(&json!({"state": "active", "workspace": null}))
+                }
+                "run" => {
+                    let period = body["period"].as_u64().unwrap_or(0);
+                    let job = format!("{:032x}", 0xab00 + period);
+                    if !inst.jobs.iter().any(|j| j["period"] == json!(period)) {
+                        inst.jobs.push(json!({
+                            "job": job, "period": period, "state": "pending", "attempts": 0,
+                            "created_at": now(), "next_eligible_at": null, "outcome": null,
+                            "resource": null, "sha256": null, "length": null, "exit_code": null,
+                        }));
+                        inst.view["jobs"]["pending"] =
+                            json!(inst.view["jobs"]["pending"].as_u64().unwrap_or(0) + 1);
+                    }
+                    ok_json(&json!({"job": job, "state": "pending"}))
+                }
+                "withdraw" => {
+                    if !matches!(
+                        inst.view["state"].as_str(),
+                        Some("pending_consent" | "active")
+                    ) {
+                        return envelope(409, "conflict", "cannot be withdrawn");
+                    }
+                    withdraw(inst);
+                    ok_json(&json!({
+                        "state": "withdrawn",
+                        "authorisation": "enforcing",
+                        "cleanup_pending": inst.view["cleanup_pending"],
+                    }))
+                }
+                "cleanup" => {
+                    if inst.view["grant"] != json!("withdrawn") {
+                        return envelope(409, "conflict", "no cleanup pending");
+                    }
+                    let cleaned: Vec<Json> =
+                        body["containers"].as_array().cloned().unwrap_or_default();
+                    let pending: Vec<Json> = inst.view["cleanup_pending"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| !cleaned.contains(p))
+                        .collect();
+                    if pending.is_empty() {
+                        inst.view["grant"] = json!("cleanup_reported");
+                    }
+                    inst.view["cleanup_pending"] = json!(pending);
+                    ok_json(&json!({"grant": inst.view["grant"], "cleanup_pending": pending}))
+                }
+                "resume" => {
+                    if inst.view["state"] != json!("active") {
+                        return envelope(409, "conflict", "only an active installation resumes");
+                    }
+                    inst.view["key_reasons"] = json!([]);
+                    ok_json(&json!({"keys": "enabled"}))
+                }
+                _ => envelope(404, "not_found", "no such route"),
+            }
+        }
+        _ => envelope(404, "not_found", "no such route"),
+    }
+}
+
+/// A JSON reply with `status`.
+fn json_reply(status: u16, body: String) -> Reply {
+    Reply {
+        status,
+        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+        body: body.into_bytes(),
     }
 }
 

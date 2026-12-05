@@ -1,0 +1,193 @@
+//! The proxy's routes on `proxy.sock` (Step 3b-2):
+//! `GET /internal/v1/leases` (the lease view long poll, query
+//! `stratum_work_wire::proxy::LeaseViewQuery`) and
+//! `POST /internal/v1/results` (a job's result, at most
+//! `stratum_work_wire::proxy::MAX_RESULT_BYTES`).
+//!
+//! `api::proxy_router` serves [`router`] **alone** on `proxy.sock`, adding
+//! the 404 fallback, the security headers and the head-deadline pause the
+//! long poll needs. Never put these routes on the loopback or tenant
+//! router.
+//!
+//! # The lease view
+//!
+//! A poll names the proxy's boot identifier, the epoch and revision it has
+//! applied, how long it may wait (at most 30 s) and its cumulative
+//! `pod_auth_refused` count. The newest boot identifier wins; a replaced
+//! one is refused with 409, which the proxy treats as a failed poll. A poll
+//! holding the current revision of this epoch is parked until the revision
+//! changes, the wait runs out, the server shuts down, or another proxy
+//! takes over (then it is refused). The answer reads the revision before it
+//! reads the store (see [`crate::proxyview`]): the current leases and those
+//! ended within the last 300 s, each with `max_body_bytes` already the
+//! smaller of the manifest's and `limits.max_pod_body_bytes`. The answer is
+//! recorded as sent just before its bytes go out.
+//!
+//! # Results
+//!
+//! The body is a `ResultReport`; the proxy sends the canonical
+//! serialisation. Idempotency is by lease and the SHA-256 of the canonical
+//! body (`canonical_body_sha256`), held by the store: an identical
+//! resubmission answers the stored acknowledgement byte for byte and
+//! changes nothing; a different body for a lease with a result, or any
+//! result for a lease that is not current, is 409.
+
+use std::time::Duration;
+
+use axum::extract::{RawQuery, Request, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use stratum_node_core::UnixTime;
+use stratum_work_wire::proxy::{
+    LeaseView, LeaseViewQuery, ResultReport, ViewLease, ENDED_RETENTION_SECS, LEASES_PATH,
+    LEASE_SECS, MAX_RESULT_BYTES, RESULTS_PATH,
+};
+
+use super::error::{json_bytes, ApiError};
+use crate::proxyview::{ProxyReport, Replaced};
+use crate::server::App;
+use crate::work::results::{self, RecordError, Recorded};
+
+/// The proxy's routes, without state, fallback or layers:
+/// `api::proxy_router` adds those.
+pub(super) fn router() -> Router<App> {
+    Router::new()
+        .route(LEASES_PATH, get(leases).head(method_not_allowed))
+        .route(RESULTS_PATH, post(result))
+}
+
+/// `HEAD` on the lease view: 405, so axum does not answer it with the
+/// `GET` handler (which records a proxy report).
+async fn method_not_allowed() -> Response {
+    ApiError::method_not_allowed().into_response()
+}
+
+/// `GET /internal/v1/leases`: the long poll.
+async fn leases(State(app): State<App>, RawQuery(raw): RawQuery) -> Response {
+    let Ok(query) = LeaseViewQuery::parse(raw.as_deref().unwrap_or_default()) else {
+        return ApiError::bad_request("the lease view query is malformed").into_response();
+    };
+    let view = app.proxy_view();
+    let epoch = view.epoch();
+    let applied = query
+        .applied
+        .filter(|applied| applied.epoch == epoch)
+        .map(|applied| applied.rev);
+    let report = ProxyReport {
+        boot: query.proxy,
+        applied,
+        pod_auth_refused: query.pod_auth_refused,
+    };
+    let mut visit = match view.visit(report, app.clock.monotonic()) {
+        Ok(visit) => visit,
+        Err(err) => return refused(&err),
+    };
+    let mut revs = view.subscribe();
+    let current = *revs.borrow_and_update();
+    if let Some(after) = applied {
+        if current <= after && query.wait > 0 {
+            let mut shutdown = app.shutdown.subscribe();
+            let parked = view.park();
+            let _ = tokio::time::timeout(Duration::from_secs(query.wait), async {
+                tokio::select! {
+                    _ = revs.wait_for(|rev| *rev > after) => {}
+                    _ = shutdown.wait_for(|stopping| *stopping) => {}
+                    () = visit.replaced() => {}
+                }
+            })
+            .await;
+            drop(parked);
+        }
+    }
+    // The revision first, then the store.
+    let rev = view.current_rev();
+    let builder = app.clone();
+    let built = tokio::task::spawn_blocking(move || build(&builder)).await;
+    let (canonical_origin, leases) = match built {
+        Ok(Ok(Some(parts))) => parts,
+        Ok(Ok(None)) => {
+            return ApiError::pod_unavailable("the node has no canonical origin yet")
+                .into_response()
+        }
+        Ok(Err(err)) => return err.into_response(),
+        Err(err) => return ApiError::internal(&err).into_response(),
+    };
+    let body = LeaseView {
+        epoch,
+        rev,
+        lease_secs: LEASE_SECS,
+        canonical_origin,
+        leases,
+    };
+    let bytes = match serde_json::to_vec(&body) {
+        Ok(bytes) => bytes,
+        Err(err) => return ApiError::internal(&err).into_response(),
+    };
+    match visit.answered(app.clock.monotonic()) {
+        Ok(()) => json_bytes(StatusCode::OK, bytes),
+        Err(err) => refused(&err),
+    }
+}
+
+/// Reads the canonical origin and the lease view under `Core`. `None` while
+/// no canonical origin is set (the proxy cannot sign without one).
+fn build(app: &App) -> Result<Option<(String, Vec<ViewLease>)>, ApiError> {
+    let now = app.clock.now();
+    let core = app.core();
+    let config = core.runtime.running.config();
+    let Some(origin) = config.canonical_origin().map(str::to_owned) else {
+        return Ok(None);
+    };
+    let max_body = u64::from(config.max_pod_body_bytes());
+    let since = UnixTime::from_secs(now.as_secs().saturating_sub(ENDED_RETENTION_SECS));
+    let entries = core
+        .store
+        .lease_view(since)
+        .map_err(|err| ApiError::internal(&err))?;
+    drop(core);
+    let mut leases = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        match crate::convert::view_lease(entry, max_body) {
+            Ok(lease) => leases.push(lease),
+            // A lease whose stored row does not convert is left out: the
+            // proxy then refuses its job, which fails closed.
+            Err(unmapped) => tracing::error!(
+                lease = entry.lease.id(),
+                what = unmapped.what,
+                "a lease was left out of the proxy's view"
+            ),
+        }
+    }
+    leases.sort_by(|a, b| a.lease.as_bytes().cmp(b.lease.as_bytes()));
+    Ok(Some((origin, leases)))
+}
+
+/// The 409 for a replaced proxy.
+fn refused(err: &Replaced) -> Response {
+    tracing::warn!("lease view poll from a replaced proxy refused");
+    ApiError::conflict(err.to_string()).into_response()
+}
+
+/// `POST /internal/v1/results`.
+async fn result(State(app): State<App>, request: Request) -> Response {
+    let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_RESULT_BYTES).await else {
+        return ApiError::payload_too_large().into_response();
+    };
+    let report: ResultReport = match serde_json::from_slice(&body) {
+        Ok(report) => report,
+        Err(_) => return ApiError::bad_request("the body is not a result report").into_response(),
+    };
+    match results::record(&app, report).await {
+        Ok(Recorded::Ack(ack)) => json_bytes(StatusCode::OK, ack),
+        Ok(Recorded::Conflict) => {
+            ApiError::conflict("the lease is not current, or holds a different result")
+                .into_response()
+        }
+        Err(RecordError::Invalid) => {
+            ApiError::bad_request("the result's fields do not fit its outcome").into_response()
+        }
+        Err(err) => ApiError::internal(&err).into_response(),
+    }
+}

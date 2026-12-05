@@ -1,0 +1,568 @@
+//! The runner's behaviour on the in-process fake daemon: E3b.13 (identity),
+//! E3b.14 (refusals, start checks, own label only), E3b.15 (limits),
+//! E3b.28a (volumes), rule 2 (per-owner order) and `not_after`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use stratum_node_core::ErrorCode;
+use stratum_work_wire::lease::{LeaseId, MonoNanos};
+use stratum_work_wire::runner::{container_name, ContainerState, LABEL_GENERATION};
+
+use super::{daemon, did, image, lease, node, request, runner_on, BRIDGE};
+use crate::fake::{FakeBackend, FakeCall, FakeCgroup, LimitsMode};
+use crate::profile::build_spec;
+use crate::service::{Runner, RunnerConfig, StartError};
+use crate::validate::Ceilings;
+
+fn creates(backend: &FakeBackend) -> usize {
+    backend.created_specs().len()
+}
+
+fn kills(backend: &FakeBackend) -> usize {
+    backend
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, FakeCall::Kill(_)))
+        .count()
+}
+
+fn acts_on_containers(backend: &FakeBackend) -> bool {
+    backend.calls().iter().any(|call| {
+        matches!(
+            call,
+            FakeCall::Start(_) | FakeCall::Stop(_) | FakeCall::Kill(_) | FakeCall::Remove(_)
+        )
+    })
+}
+
+#[tokio::test]
+async fn e3b_15_a_create_with_applied_limits_is_verified_and_running() {
+    let backend = daemon();
+    let runner = runner_on(node(), &backend).await;
+    let created = runner
+        .create(request(did(2), lease(1)))
+        .await
+        .expect("created");
+    assert!(created.limits_verified, "{created:?}");
+    assert_eq!(created.state, ContainerState::Running, "running");
+    assert_eq!(
+        created.name,
+        container_name(&node(), &lease(1)),
+        "the fixed name"
+    );
+    assert_eq!(created.id.len(), 64, "the full ID");
+    assert_eq!(kills(&backend), 0, "nothing killed");
+}
+
+#[tokio::test]
+async fn e3b_15_limits_not_applied_are_killed_and_reported() {
+    for mode in [LimitsMode::Withhold, LimitsMode::SwapUnlimited] {
+        let backend = daemon();
+        backend.set_limits(mode);
+        let runner = runner_on(node(), &backend).await;
+        let created = runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("answered");
+        assert!(!created.limits_verified, "{mode:?}: not verified");
+        assert_eq!(
+            created.state,
+            ContainerState::Exited,
+            "{mode:?}: killed already"
+        );
+        assert_eq!(kills(&backend), 1, "{mode:?}: one kill");
+        assert_eq!(
+            backend.state_of(&created.name),
+            Some(ContainerState::Exited),
+            "{mode:?}: the daemon shows it exited"
+        );
+    }
+}
+
+#[tokio::test]
+async fn e3b_13_the_created_spec_matches_the_expected_profile() {
+    let backend = daemon();
+    let runner = runner_on(node(), &backend).await;
+    let request = request(did(2), lease(1));
+    let wanted = build_spec(&node(), BRIDGE, &request);
+    runner.create(request).await.expect("created");
+    let specs = backend.created_specs();
+    assert_eq!(specs.len(), 1, "one create");
+    let got = &specs[0];
+    assert_eq!(
+        crate::profile::expected(got).differences(&crate::profile::expected(&wanted)),
+        Vec::<&str>::new(),
+        "the backend received the fixed profile"
+    );
+    assert_eq!(got.labels, wanted.labels, "the labels");
+    assert_eq!(
+        got.env.names(),
+        vec![
+            "STRATUM_LEASE_SECRET",
+            "STRATUM_LEASE_DEADLINE",
+            "STRATUM_POD",
+            "STRATUM_INSTALLATION",
+            "STRATUM_PERIOD"
+        ],
+        "exactly the fixed environment"
+    );
+}
+
+#[tokio::test]
+async fn e3b_13_the_same_identity_returns_the_existing_container() {
+    let backend = daemon();
+    let runner = runner_on(node(), &backend).await;
+    let first = runner
+        .create(request(did(2), lease(1)))
+        .await
+        .expect("created");
+    let again = runner
+        .create(request(did(2), lease(1)))
+        .await
+        .expect("returned");
+    assert_eq!(first.id, again.id, "the same container");
+    assert!(again.limits_verified, "verified again");
+    assert_eq!(creates(&backend), 1, "no second create");
+}
+
+#[tokio::test]
+async fn e3b_13_a_reused_name_with_other_labels_is_an_identity_conflict() {
+    let backend = daemon();
+    let mut other = build_spec(&node(), BRIDGE, &request(did(2), lease(1)));
+    other
+        .labels
+        .insert(LABEL_GENERATION.to_owned(), "2".to_owned());
+    backend.adopt(other, ContainerState::Running);
+    let runner = runner_on(node(), &backend).await;
+    let refusal = runner
+        .create(request(did(2), lease(1)))
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        refusal.code,
+        ErrorCode::CONTAINER_IDENTITY_CONFLICT.as_str(),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.status, 409, "409");
+    assert!(
+        !acts_on_containers(&backend),
+        "neither started, stopped nor removed"
+    );
+    assert_eq!(creates(&backend), 0, "no create");
+}
+
+#[tokio::test]
+async fn e3b_13_a_reused_name_with_another_profile_is_an_identity_conflict() {
+    let backend = daemon();
+    let mut other = build_spec(&node(), BRIDGE, &request(did(2), lease(1)));
+    other.memory *= 2;
+    other.memory_swap = other.memory;
+    backend.adopt(other, ContainerState::Running);
+    let runner = runner_on(node(), &backend).await;
+    let refusal = runner
+        .create(request(did(2), lease(1)))
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        refusal.code,
+        ErrorCode::CONTAINER_IDENTITY_CONFLICT.as_str(),
+        "{refusal:?}"
+    );
+    assert!(!acts_on_containers(&backend), "left alone");
+}
+
+#[tokio::test]
+async fn e3b_14_an_absent_image_is_refused() {
+    let backend = daemon();
+    let runner = runner_on(node(), &backend).await;
+    let mut request = request(did(2), lease(1));
+    request.image_id = image(9);
+    let refusal = runner.create(request).await.expect_err("refused");
+    assert_eq!(
+        refusal.code,
+        ErrorCode::IMAGE_ABSENT.as_str(),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.status, 409, "409 at create");
+    assert_eq!(creates(&backend), 0, "no create");
+}
+
+#[tokio::test]
+async fn e3b_28a_an_image_declaring_a_volume_is_refused_at_create() {
+    let backend = daemon();
+    let runner = runner_on(node(), &backend).await;
+    let mut request = request(did(2), lease(1));
+    request.image_id = image(2);
+    let refusal = runner.create(request).await.expect_err("refused");
+    assert_eq!(
+        refusal.code,
+        ErrorCode::IMAGE_HAS_VOLUMES.as_str(),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.status, 409, "409");
+    assert_eq!(creates(&backend), 0, "no create");
+    let facts = runner
+        .image(&image(2))
+        .await
+        .expect("the image route answers");
+    assert_eq!(facts.volumes, vec!["/data"], "the volumes, for approval");
+    let absent = runner.image(&image(9)).await.expect_err("absent");
+    assert_eq!(
+        (absent.status, absent.code),
+        (404, "image_absent"),
+        "404 on the image route"
+    );
+}
+
+#[tokio::test]
+async fn e3b_14_a_create_past_its_not_after_is_refused_before_anything() {
+    let backend = daemon();
+    let runner = runner_on(node(), &backend).await;
+    let mut request = request(did(2), lease(1));
+    request.not_after = MonoNanos::new(MonoNanos::now().get().saturating_sub(1));
+    let refusal = runner.create(request).await.expect_err("refused");
+    assert_eq!(
+        (refusal.status, refusal.code),
+        (409, "create_expired"),
+        "{refusal:?}"
+    );
+    assert_eq!(creates(&backend), 0, "no create");
+    assert!(
+        !backend
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Inspect(_) | FakeCall::Image(_))),
+        "not even begun"
+    );
+}
+
+#[tokio::test]
+async fn e3b_14_a_create_whose_not_after_passes_in_the_queue_is_refused() {
+    let backend = daemon();
+    backend.set_create_delay(Duration::from_millis(400));
+    let runner = runner_on(node(), &backend).await;
+    let first = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.create(request(did(2), lease(1))).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut late = request(did(2), lease(2));
+    late.not_after = MonoNanos::now().saturating_add(Duration::from_millis(100));
+    let refusal = runner.create(late).await.expect_err("refused");
+    assert_eq!(refusal.code, "create_expired", "{refusal:?}");
+    assert!(
+        first.await.expect("joined").is_ok(),
+        "the first create finished"
+    );
+    assert_eq!(
+        creates(&backend),
+        1,
+        "only the first was sent to the daemon"
+    );
+}
+
+#[tokio::test]
+async fn e3b_23_rule_2_a_list_for_an_owner_waits_for_a_create_begun() {
+    let backend = daemon();
+    backend.set_create_delay(Duration::from_millis(300));
+    let runner = runner_on(node(), &backend).await;
+    let create = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.create(request(did(2), lease(1))).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let list = runner.list(Some(&did(2))).await.expect("listed");
+    assert_eq!(
+        list.containers.len(),
+        1,
+        "the list is ordered after the create: {list:?}"
+    );
+    assert_eq!(list.containers[0].lease, lease(1), "that lease");
+    assert!(create.await.expect("joined").is_ok(), "created");
+}
+
+#[tokio::test]
+async fn e3b_23_rule_2_an_unscoped_list_waits_for_every_create_begun() {
+    let backend = daemon();
+    backend.set_create_delay(Duration::from_millis(300));
+    let runner = runner_on(node(), &backend).await;
+    let create = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.create(request(did(3), lease(1))).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let list = runner.list(None).await.expect("listed");
+    assert_eq!(
+        list.containers.len(),
+        1,
+        "ordered after the create: {list:?}"
+    );
+    assert!(create.await.expect("joined").is_ok(), "created");
+}
+
+#[tokio::test]
+async fn e3b_23_rule_2_a_stop_for_a_lease_whose_create_is_running_waits_and_stops_it() {
+    let backend = daemon();
+    backend.set_create_delay(Duration::from_millis(300));
+    let runner = runner_on(node(), &backend).await;
+    let create = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.create(request(did(2), lease(1))).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let stopped = runner.stop(&lease(1)).await.expect("stopped, not 404");
+    assert_eq!(stopped.state, ContainerState::Exited, "{stopped:?}");
+    assert_eq!(stopped.exit_code, Some(143), "SIGTERM");
+    assert!(
+        create.await.expect("joined").is_ok(),
+        "the create finished first"
+    );
+}
+
+#[tokio::test]
+async fn e3b_23_rule_2_another_owner_is_not_held_up() {
+    let backend = daemon();
+    backend.set_create_delay(Duration::from_millis(500));
+    let runner = runner_on(node(), &backend).await;
+    let slow = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.create(request(did(2), lease(1))).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = std::time::Instant::now();
+    let list = runner.list(Some(&did(3))).await.expect("listed");
+    assert!(list.containers.is_empty(), "no containers of owner 3");
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "not queued behind owner 2"
+    );
+    assert!(slow.await.expect("joined").is_ok(), "created");
+}
+
+#[tokio::test]
+async fn e3b_25_owner_stop_ends_every_generation_and_lists_what_remains() {
+    let backend = daemon();
+    let runner = runner_on(node(), &backend).await;
+    runner
+        .create(request(did(2), lease(1)))
+        .await
+        .expect("created");
+    let mut older = request(did(2), lease(2));
+    older.generation = 0;
+    runner.create(older).await.expect("created");
+    runner
+        .create(request(did(3), lease(3)))
+        .await
+        .expect("created");
+    let stopped = runner.stop_owner(&did(2)).await.expect("stopped");
+    assert_eq!(
+        stopped.remaining.len(),
+        2,
+        "both remain, exited: {stopped:?}"
+    );
+    assert!(
+        stopped
+            .remaining
+            .iter()
+            .all(|c| c.state == ContainerState::Exited),
+        "every one exited"
+    );
+    assert_eq!(
+        backend.state_of(&container_name(&node(), &lease(3))),
+        Some(ContainerState::Running),
+        "the other owner's job runs on"
+    );
+}
+
+#[tokio::test]
+async fn e3b_23_a_created_container_that_never_started_is_removed_by_a_stop() {
+    let backend = daemon();
+    let spec = build_spec(&node(), BRIDGE, &request(did(2), lease(1)));
+    backend.adopt(spec, ContainerState::Created);
+    let runner = runner_on(node(), &backend).await;
+    let stopped = runner.stop(&lease(1)).await.expect("stopped");
+    assert_eq!(stopped.state, ContainerState::Absent, "{stopped:?}");
+    assert_eq!(backend.container_count(), 0, "removed");
+}
+
+#[tokio::test]
+async fn e3b_19_remove_is_refused_while_running_and_idempotent_after() {
+    let backend = daemon();
+    let runner = runner_on(node(), &backend).await;
+    runner
+        .create(request(did(2), lease(1)))
+        .await
+        .expect("created");
+    let refusal = runner.remove(&lease(1)).await.expect_err("running");
+    assert_eq!(
+        (refusal.status, refusal.code),
+        (409, "conflict"),
+        "{refusal:?}"
+    );
+    runner.stop(&lease(1)).await.expect("stopped");
+    runner.remove(&lease(1)).await.expect("removed");
+    runner
+        .remove(&lease(1))
+        .await
+        .expect("removing again succeeds");
+    let refusal = runner.stop(&lease(1)).await.expect_err("gone");
+    assert_eq!(
+        (refusal.status, refusal.code),
+        (404, "not_found"),
+        "{refusal:?}"
+    );
+}
+
+#[tokio::test]
+async fn e3b_14_two_runners_for_two_nodes_on_one_daemon_see_only_their_own() {
+    let backend = daemon();
+    let first = runner_on(did(1), &backend).await;
+    let second = runner_on(did(4), &backend).await;
+    first
+        .create(request(did(2), lease(1)))
+        .await
+        .expect("created");
+    second
+        .create(request(did(2), lease(2)))
+        .await
+        .expect("created");
+
+    let mine = first.list(None).await.expect("listed");
+    assert_eq!(
+        mine.containers
+            .iter()
+            .map(|c| c.lease)
+            .collect::<Vec<LeaseId>>(),
+        vec![lease(1)],
+        "the first runner sees its own"
+    );
+    let refusal = second.stop(&lease(1)).await.expect_err("not its container");
+    assert_eq!(refusal.code, "not_found", "{refusal:?}");
+    second.stop_owner(&did(2)).await.expect("stopped");
+    assert_eq!(
+        backend.state_of(&container_name(&did(1), &lease(1))),
+        Some(ContainerState::Running),
+        "the second runner's owner stop left the first node's job alone"
+    );
+    assert_eq!(
+        backend.state_of(&container_name(&did(4), &lease(2))),
+        Some(ContainerState::Exited),
+        "and stopped its own"
+    );
+}
+
+#[tokio::test]
+async fn e3b_14_the_runner_checks_the_node_label_even_if_the_daemon_filter_fails() {
+    let backend = daemon();
+    let first = runner_on(did(1), &backend).await;
+    let second = runner_on(did(4), &backend).await;
+    first
+        .create(request(did(2), lease(1)))
+        .await
+        .expect("created");
+    second
+        .create(request(did(2), lease(2)))
+        .await
+        .expect("created");
+    backend.ignore_label_filter();
+    let mine = first.list(None).await.expect("listed");
+    assert_eq!(mine.containers.len(), 1, "only its own: {mine:?}");
+    let owned = first.list(Some(&did(2))).await.expect("listed");
+    assert_eq!(
+        owned.containers.len(),
+        1,
+        "only its own for the owner: {owned:?}"
+    );
+    first.stop_owner(&did(2)).await.expect("stopped");
+    assert_eq!(
+        backend.state_of(&container_name(&did(4), &lease(2))),
+        Some(ContainerState::Running),
+        "another node's job is never stopped"
+    );
+}
+
+#[tokio::test]
+async fn e3b_14_the_runner_refuses_to_start_on_a_daemon_it_cannot_trust() {
+    let good = FakeBackend::good_daemon();
+    let cases = [
+        (
+            {
+                let mut d = good.clone();
+                d.live_restore = true;
+                d
+            },
+            StartError::LiveRestoreOn,
+        ),
+        (
+            {
+                let mut d = good.clone();
+                d.cgroup_version = 1;
+                d
+            },
+            StartError::CgroupVersion(1),
+        ),
+        (
+            {
+                let mut d = good.clone();
+                d.cgroup_driver = "cgroupfs".to_owned();
+                d
+            },
+            StartError::CgroupDriver("cgroupfs".to_owned()),
+        ),
+        (
+            {
+                let mut d = good.clone();
+                d.security_options = vec!["name=rootless".to_owned(), "name=apparmor".to_owned()];
+                d
+            },
+            StartError::NoSeccomp,
+        ),
+    ];
+    for (daemon, wanted) in cases {
+        let backend = FakeBackend::new();
+        backend.set_daemon(daemon);
+        let config = RunnerConfig {
+            node: node(),
+            lease_bridge: BRIDGE.to_owned(),
+            ceilings: Ceilings::DEFAULT,
+        };
+        let result = Runner::start(config, backend.clone(), FakeCgroup::new(&backend)).await;
+        assert_eq!(result.err(), Some(wanted.clone()), "refused: {wanted}");
+    }
+    let backend = FakeBackend::new();
+    backend.go_down();
+    let config = RunnerConfig {
+        node: node(),
+        lease_bridge: BRIDGE.to_owned(),
+        ceilings: Ceilings::DEFAULT,
+    };
+    let result = Runner::start(config, backend.clone(), FakeCgroup::new(&backend)).await;
+    assert_eq!(
+        result.err(),
+        Some(StartError::DaemonUnavailable),
+        "unreachable"
+    );
+}
+
+#[tokio::test]
+async fn e3b_22_an_unreachable_daemon_is_never_reported_as_stopped() {
+    let backend = daemon();
+    let runner = runner_on(node(), &backend).await;
+    runner
+        .create(request(did(2), lease(1)))
+        .await
+        .expect("created");
+    backend.go_down();
+    let refusal = runner.stop_owner(&did(2)).await.expect_err("unknown");
+    assert_eq!(
+        (refusal.status, refusal.code),
+        (503, "daemon_unavailable"),
+        "{refusal:?}"
+    );
+    let refusal = runner.list(Some(&did(2))).await.expect_err("unknown");
+    assert_eq!(
+        refusal.status, 503,
+        "a list never answers empty when it cannot ask"
+    );
+}

@@ -1,5 +1,6 @@
-//! The real binaries: the four Stratum ones built by cargo, and the pod
-//! server named by `STRATUM_TEST_POD_SERVER`.
+//! The real binaries: the Stratum ones built by cargo, and the pod
+//! server named by `STRATUM_TEST_POD_SERVER`; the isolated-work binaries
+//! are built apart, on first use ([`work_binaries`]).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -89,6 +90,124 @@ pub(crate) fn binaries() -> &'static Binaries {
             stratum: find("stratum"),
             launch: find("stratum-pod-launch"),
             pod_server,
+        }
+    })
+}
+
+/// Paths of the isolated-work binaries: the fake Docker engine, the runner,
+/// the pod proxy, and the report and probe job binaries.
+///
+/// Built apart from [`binaries`], and only when a work test asks, so the
+/// Step 2 and 3a scenarios never depend on these crates. The fake engine
+/// must build; a crate that does not build leaves its binaries absent, and
+/// asking for one then panics with cargo's output.
+#[derive(Debug)]
+pub(crate) struct WorkBinaries {
+    fake_docker: PathBuf,
+    runner: Option<PathBuf>,
+    proxy: Option<PathBuf>,
+    report: Option<PathBuf>,
+    probe: Option<PathBuf>,
+    /// cargo's standard error when the work crates did not all build.
+    build_error: Option<String>,
+}
+
+impl WorkBinaries {
+    /// `stratum-fake-docker`.
+    pub(crate) fn fake_docker(&self) -> &PathBuf {
+        &self.fake_docker
+    }
+
+    /// `stratum-runner`.
+    pub(crate) fn runner(&self) -> &PathBuf {
+        self.need(self.runner.as_ref(), "stratum-runner")
+    }
+
+    /// `stratum-pod-proxy`.
+    pub(crate) fn proxy(&self) -> &PathBuf {
+        self.need(self.proxy.as_ref(), "stratum-pod-proxy")
+    }
+
+    /// `stratum-report`.
+    pub(crate) fn report(&self) -> &PathBuf {
+        self.need(self.report.as_ref(), "stratum-report")
+    }
+
+    /// `stratum-probe`.
+    pub(crate) fn probe(&self) -> &PathBuf {
+        self.need(self.probe.as_ref(), "stratum-probe")
+    }
+
+    fn need<'a>(&self, path: Option<&'a PathBuf>, name: &str) -> &'a PathBuf {
+        path.unwrap_or_else(|| {
+            panic!(
+                "the {name} executable was not built{}",
+                self.build_error
+                    .as_deref()
+                    .map(|err| format!(":\n{err}"))
+                    .unwrap_or_default()
+            )
+        })
+    }
+}
+
+static WORK_BINARIES: OnceLock<WorkBinaries> = OnceLock::new();
+
+/// Runs `cargo build --bins` for `packages`; the executables cargo reports
+/// by target name, or cargo's standard error.
+fn cargo_bins(packages: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let mut command = Command::new(cargo);
+    command.args(["build", "--quiet", "--message-format=json"]);
+    for package in packages {
+        command.args(["-p", package]);
+    }
+    let output = command
+        .arg("--bins")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run cargo build");
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter_map(|message| {
+            let name = message["target"]["name"].as_str()?.to_owned();
+            let path = PathBuf::from(message["executable"].as_str()?);
+            path.is_file().then_some((name, path))
+        })
+        .collect())
+}
+
+/// The isolated-work binaries, built once per test process.
+pub(crate) fn work_binaries() -> &'static WorkBinaries {
+    WORK_BINARIES.get_or_init(|| {
+        let fake = cargo_bins(&["stratum-fake-docker"])
+            .unwrap_or_else(|err| panic!("stratum-fake-docker builds: {err}"));
+        let fake_docker = fake
+            .into_iter()
+            .find_map(|(name, path)| (name == "stratum-fake-docker").then_some(path))
+            .expect("cargo reports the stratum-fake-docker executable");
+        let (built, build_error) =
+            match cargo_bins(&["stratum-runner", "stratum-pod-proxy", "stratum-report"]) {
+                Ok(built) => (built, None),
+                Err(err) => (Vec::new(), Some(err)),
+            };
+        let find = |wanted: &str| {
+            built
+                .iter()
+                .find_map(|(name, path)| (name == wanted).then(|| path.clone()))
+        };
+        WorkBinaries {
+            fake_docker,
+            runner: find("stratum-runner"),
+            proxy: find("stratum-pod-proxy"),
+            report: find("stratum-report"),
+            probe: find("stratum-probe"),
+            build_error,
         }
     })
 }

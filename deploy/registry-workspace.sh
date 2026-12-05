@@ -14,8 +14,9 @@ set -eu
 src=$1
 out=$2
 
-# The unpublished crates, built from this repository.
-internal="stratum-store stratum-signer stratum-controller stratum-gate stratum-pod-launch"
+# The unpublished crates, built from this repository. Never test support
+# (stratum-fake-docker, stratum-e2e): those stay out of every image.
+internal="stratum-store stratum-signer stratum-controller stratum-gate stratum-pod-launch stratum-work-wire stratum-pod-proxy stratum-runner stratum-node-sdk stratum-report"
 
 members=""
 mkdir -p "$out/crates"
@@ -34,7 +35,8 @@ sed \
     "$src/Cargo.toml" > "$out/Cargo.toml"
 
 # Fail loudly if the manifest changed shape and a substitution did not apply.
-if grep -q 'crates/stratum-node-' "$out/Cargo.toml"; then
+# (stratum-node-sdk keeps its path: it is an internal member.)
+if grep -qE 'crates/stratum-node-(core|config)"' "$out/Cargo.toml"; then
     echo "registry-workspace.sh: a published crate is still referenced by path" >&2
     exit 1
 fi

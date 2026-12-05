@@ -25,9 +25,11 @@
 //! - **Commands.** [`Session`] runs each command against one node: `status`,
 //!   `config` (`schema`, `show`, `preview`, `apply`), `setup`,
 //!   `sign-challenge`, `audit checkpoint`, `backup`, `invite`
-//!   (`create`, `list`, `revoke`) and `member` (`list`, `show`, `repair`,
+//!   (`create`, `list`, `revoke`), `member` (`list`, `show`, `repair`,
 //!   `cancel`, `suspend`, `resume`, `archive`, `remove`; see
-//!   [`SuspendOptions`] and [`RemoveOptions`]).
+//!   [`SuspendOptions`] and [`RemoveOptions`]), `application` (`add`,
+//!   `list`, `withdraw`, `approve`, `disable`; see [`ApplicationAction`])
+//!   and `installations`.
 //!   Every authenticated request is signed with
 //!   [`NostrSecretKey::sign_request_with_nonce`](stratum_node_core::NostrSecretKey::sign_request_with_nonce)
 //!   over the exact URL, method and body bytes sent, with a fresh random
@@ -39,6 +41,21 @@
 //!   `Host`, and a loopback [`ConnectAddress`] the request is sent to over
 //!   plain HTTP. Every pod path is checked as a
 //!   [`PodPath`](stratum_node_core::PodPath) before anything is sent.
+//! - **Applications.** `app` (`catalogue`, `install`, `list`, `show`,
+//!   `jobs`, `run`, `withdraw`, `cleanup`, `resume`) installs and withdraws
+//!   applications in the tenant's own pod. `install` ([`InstallOptions`])
+//!   checks the offered grant by rendering it again with
+//!   [`render_offered`](stratum_node_core::render_offered), reads the ACL
+//!   that governs each granted container, builds its new ACL (the owner's
+//!   control, existing rules kept, inherited `acl:default` rules
+//!   materialised, the offered rule), refuses any statement it does not
+//!   evaluate and any `Control` for the application, previews the diffs and
+//!   [`OPERATOR_STATEMENT`], writes each ACL conditionally after rereading
+//!   what governs it, reads it back, and consents only if every read-back
+//!   matches. `withdraw` and `cleanup` edit the installation's
+//!   authorisation out of each ACL with `If-Match` and report each
+//!   container as it is cleaned. Turtle is parsed with `oxttl`. Every `app`
+//!   command shows a withdrawn grant whose cleanup is not yet reported.
 //! - **The public profile.** `join` and `profile init` write the card
 //!   `/pods/<pk>/profile/card` and its public-read ACL with the exact texts
 //!   of [`profile_card`](stratum_node_core::profile_card) and
@@ -70,7 +87,10 @@
 #[cfg(not(unix))]
 compile_error!("stratum-node-cli supports Unix only: key files rely on Unix permission bits");
 
+mod acl;
 mod admin;
+mod app;
+mod application;
 mod changes;
 mod client;
 mod error;
@@ -95,6 +115,8 @@ mod url;
 mod wire;
 
 pub use admin::{parse_duration, InviteOptions, MAX_INVITATION_LIFETIME};
+pub use app::{InstallOptions, OPERATOR_STATEMENT};
+pub use application::ApplicationAction;
 pub use changes::{parse_changes, ParseChangeError};
 pub use error::CliError;
 pub use export::{

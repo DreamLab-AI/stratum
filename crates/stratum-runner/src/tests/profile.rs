@@ -1,0 +1,258 @@
+//! E3b.13: the fixed profile, its normalised form, and the mounts.
+
+use serde_json::json;
+use stratum_work_wire::runner::{LABEL_NODE, LABEL_PROFILE};
+
+use super::{node, request, BRIDGE, CANARY};
+use crate::profile::{build_spec, expected, normalise, JOB_USER, LEASE_DIR_TARGET};
+
+fn spec() -> crate::backend::ContainerSpec {
+    build_spec(&node(), BRIDGE, &request(super::did(2), super::lease(0xab)))
+}
+
+/// An inspect answer as Docker gives it for a container made from `spec()`.
+fn docker_inspect() -> serde_json::Value {
+    let spec = spec();
+    json!([{
+        "Id": "f".repeat(64),
+        "Name": format!("/{}", spec.name),
+        "Image": spec.image.as_str(),
+        "ResolvConfPath": "/data/containers/x/resolv.conf",
+        "HostnamePath": "/data/containers/x/hostname",
+        "HostsPath": "/data/containers/x/hosts",
+        "Config": {
+            "User": "65532:65532",
+            "Env": [format!("STRATUM_LEASE_SECRET={CANARY}"), "PATH=/usr/bin"],
+            "Image": spec.image.as_str(),
+            "Labels": spec.labels,
+        },
+        "Mounts": [{
+            "Type": "bind",
+            "Source": format!("{BRIDGE}/{}", "ab".repeat(16)),
+            "Destination": "/run/stratum",
+            "Mode": "",
+            "RW": false,
+            "Propagation": "rprivate"
+        }],
+        "HostConfig": {
+            "Binds": null,
+            "StorageOpt": null,
+            "LogConfig": {"Type": "none", "Config": {}},
+            "NetworkMode": "none",
+            "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
+            "CapAdd": null,
+            "CapDrop": ["ALL"],
+            "CgroupnsMode": "private",
+            "IpcMode": "private",
+            "PidMode": "",
+            "Privileged": false,
+            "ReadonlyRootfs": true,
+            "SecurityOpt": ["no-new-privileges"],
+            "Tmpfs": {"/tmp": "size=67108864,noexec,nosuid,nodev"},
+            "Memory": 536_870_912,
+            "MemorySwap": 536_870_912,
+            "NanoCpus": 1_000_000_000,
+            "PidsLimit": 128,
+            "Devices": [],
+            "Mounts": [{
+                "Type": "bind",
+                "Source": format!("{BRIDGE}/{}", "ab".repeat(16)),
+                "Target": "/run/stratum",
+                "ReadOnly": true
+            }]
+        }
+    }])
+}
+
+#[test]
+fn e3b_13_the_spec_is_the_fixed_profile() {
+    let spec = spec();
+    assert_eq!(spec.user, JOB_USER, "the image's user is overridden");
+    assert!(spec.readonly_rootfs, "read-only root");
+    assert_eq!(spec.cap_drop, vec!["ALL"], "every capability dropped");
+    assert_eq!(
+        spec.security_opt,
+        vec!["no-new-privileges"],
+        "no new privileges"
+    );
+    assert_eq!(spec.network_mode, "none", "no network");
+    assert_eq!(spec.ipc_mode, "private", "private IPC");
+    assert_eq!(spec.cgroupns_mode, "private", "private cgroup namespace");
+    assert_eq!(spec.log_driver, "none", "logging off");
+    assert_eq!(spec.restart_policy, "no", "no restart policy");
+    assert_eq!(spec.memory_swap, spec.memory, "no swap");
+    assert_eq!(spec.memory, 512 * 1024 * 1024, "memory from the request");
+    assert_eq!(spec.nano_cpus, 1_000_000_000, "1 CPU");
+    assert_eq!(spec.pids_limit, 128, "processes from the request");
+    assert_eq!(
+        spec.tmpfs.get("/tmp").map(String::as_str),
+        Some("size=67108864,noexec,nosuid,nodev"),
+        "scratch tmpfs"
+    );
+    assert_eq!(
+        spec.labels.get(LABEL_NODE),
+        Some(&node().to_string()),
+        "node label"
+    );
+    assert_eq!(
+        spec.labels.get(LABEL_PROFILE).map(String::as_str),
+        Some("job/1"),
+        "versioned"
+    );
+    assert_eq!(
+        spec.labels.len(),
+        6,
+        "the six org.stratum labels: {:?}",
+        spec.labels
+    );
+}
+
+#[test]
+fn e3b_13_the_only_host_sourced_mount_is_the_lease_directory_read_only() {
+    let spec = spec();
+    assert_eq!(spec.mounts.len(), 1, "one mount: {:?}", spec.mounts);
+    let mount = &spec.mounts[0];
+    assert_eq!(
+        mount.source,
+        format!("{BRIDGE}/{}", "ab".repeat(16)),
+        "the lease's own directory, never the bridge root"
+    );
+    assert_eq!(mount.target, LEASE_DIR_TARGET, "at /run/stratum");
+    assert!(mount.read_only, "read-only");
+    let trailing = build_spec(
+        &node(),
+        &format!("{BRIDGE}/"),
+        &request(super::did(2), super::lease(0xab)),
+    );
+    assert_eq!(
+        trailing.mounts[0].source, mount.source,
+        "a trailing slash changes nothing"
+    );
+}
+
+#[test]
+fn e3b_13_docker_inspect_normalises_to_the_expected_profile() {
+    let found = normalise(&docker_inspect()).expect("normalises");
+    let wanted = expected(&spec());
+    assert_eq!(found.differences(&wanted), Vec::<&str>::new(), "{found:#?}");
+    let generated: Vec<&str> = found
+        .runtime_mounts
+        .iter()
+        .filter(|m| m.kind == "generated")
+        .map(|m| m.target.as_str())
+        .collect();
+    assert_eq!(
+        generated,
+        vec!["/etc/hostname", "/etc/hosts", "/etc/resolv.conf"],
+        "listed separately"
+    );
+}
+
+#[test]
+fn e3b_13_normalise_never_includes_the_environment() {
+    let found = normalise(&docker_inspect()).expect("normalises");
+    let text = serde_json::to_string(&found).expect("serialises");
+    assert!(!text.contains(CANARY), "no secret in the profile");
+    assert!(
+        !text.contains("STRATUM_LEASE_SECRET"),
+        "no environment at all"
+    );
+    assert!(!text.contains("PATH="), "no environment at all");
+    assert!(!format!("{found:?}").contains(CANARY), "nor in Debug");
+}
+
+#[test]
+fn e3b_13_each_profile_member_is_compared() {
+    let wanted = expected(&spec());
+    let cases: [(&str, &str, serde_json::Value); 16] = [
+        ("user", "/0/Config/User", json!("0:0")),
+        (
+            "readonly_rootfs",
+            "/0/HostConfig/ReadonlyRootfs",
+            json!(false),
+        ),
+        ("cap_add", "/0/HostConfig/CapAdd", json!(["NET_ADMIN"])),
+        ("security_opt", "/0/HostConfig/SecurityOpt", json!([])),
+        ("privileged", "/0/HostConfig/Privileged", json!(true)),
+        (
+            "devices",
+            "/0/HostConfig/Devices",
+            json!([{"PathOnHost": "/dev/kvm", "PathInContainer": "/dev/kvm"}]),
+        ),
+        ("network_mode", "/0/HostConfig/NetworkMode", json!("bridge")),
+        ("pid_mode", "/0/HostConfig/PidMode", json!("host")),
+        ("ipc_mode", "/0/HostConfig/IpcMode", json!("host")),
+        ("cgroupns_mode", "/0/HostConfig/CgroupnsMode", json!("host")),
+        ("binds", "/0/HostConfig/Binds", json!(["/srv:/srv"])),
+        (
+            "storage_opt",
+            "/0/HostConfig/StorageOpt",
+            json!({"size": "1G"}),
+        ),
+        ("tmpfs", "/0/HostConfig/Tmpfs", json!({"/tmp": "size=1"})),
+        ("memory_swap", "/0/HostConfig/MemorySwap", json!(-1)),
+        (
+            "log_driver",
+            "/0/HostConfig/LogConfig/Type",
+            json!("json-file"),
+        ),
+        (
+            "restart_policy",
+            "/0/HostConfig/RestartPolicy/Name",
+            json!("always"),
+        ),
+    ];
+    for (member, pointer, value) in cases {
+        let mut inspect = docker_inspect();
+        *inspect.pointer_mut(pointer).expect("the member exists") = value;
+        let found = normalise(&inspect).expect("normalises");
+        assert_eq!(
+            found.differences(&wanted),
+            vec![member],
+            "changing {pointer}"
+        );
+    }
+}
+
+#[test]
+fn e3b_13_an_unexpected_writable_or_host_sourced_mount_fails() {
+    let wanted = expected(&spec());
+    let mut inspect = docker_inspect();
+    inspect[0]["Mounts"]
+        .as_array_mut()
+        .expect("mounts")
+        .push(json!({"Type": "bind", "Source": "/var/run", "Destination": "/host", "RW": true}));
+    let found = normalise(&inspect).expect("normalises");
+    assert_eq!(
+        found.differences(&wanted),
+        vec!["effective_mounts"],
+        "an extra mount fails"
+    );
+
+    let mut writable = docker_inspect();
+    writable[0]["Mounts"][0]["RW"] = json!(true);
+    let found = normalise(&writable).expect("normalises");
+    assert_eq!(
+        found.differences(&wanted),
+        vec!["effective_mounts"],
+        "a writable lease mount fails"
+    );
+
+    let mut scratch = docker_inspect();
+    scratch[0]["Mounts"]
+        .as_array_mut()
+        .expect("mounts")
+        .push(json!({"Type": "tmpfs", "Source": "", "Destination": "/tmp", "RW": true}));
+    let found = normalise(&scratch).expect("normalises");
+    assert!(
+        found.differences(&wanted).is_empty(),
+        "the scratch tmpfs is the runtime's"
+    );
+}
+
+#[test]
+fn e3b_13_normalise_refuses_anything_but_one_container() {
+    assert!(normalise(&json!([])).is_err(), "no container");
+    assert!(normalise(&json!([{}, {}])).is_err(), "two containers");
+    assert!(normalise(&json!("text")).is_err(), "not an object");
+}

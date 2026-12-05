@@ -1,0 +1,460 @@
+//! In-process test doubles: [`FakeBackend`], a container daemon held in
+//! memory, and [`FakeCgroup`], the cgroup files it would have written.
+//!
+//! Compiled only for this crate's tests and with the `fake` feature; never
+//! in a shipped binary. Clones of one [`FakeBackend`] share one daemon, so
+//! two runners for two node DIDs can be tested against it.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use stratum_node_core::{DidNostr, ImageId, MilliCpus, UnixTime};
+use stratum_work_wire::runner::{ContainerState, DaemonInfo, ImageFacts, LABEL_NODE};
+
+use crate::backend::{
+    BackendError, ContainerFacts, ContainerHandle, ContainerId, ContainerSpec, RuntimeBackend,
+};
+use crate::cgroup::{CgroupError, CgroupLimits, CgroupReader};
+use crate::profile::{expected, NormalisedProfile};
+
+/// What the fake daemon writes into a started container's cgroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum LimitsMode {
+    /// The limits asked for, as a correct daemon writes them.
+    #[default]
+    Apply,
+    /// No files at all: limits ignored (E3b.15).
+    Withhold,
+    /// Every file but `memory.swap.max`, which reads `max`.
+    SwapUnlimited,
+}
+
+/// One call the fake received.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum FakeCall {
+    /// `info`.
+    Info,
+    /// `images`.
+    Images,
+    /// `image`.
+    Image(ImageId),
+    /// `create`, with the spec it was given.
+    Create(Box<ContainerSpec>),
+    /// `start`.
+    Start(ContainerId),
+    /// `inspect`.
+    Inspect(String),
+    /// `list`.
+    List(DidNostr),
+    /// `stop`.
+    Stop(ContainerId),
+    /// `kill`.
+    Kill(ContainerId),
+    /// `remove`.
+    Remove(ContainerId),
+}
+
+/// One container held by the fake.
+#[derive(Debug, Clone)]
+struct FakeContainer {
+    id: ContainerId,
+    name: String,
+    labels: BTreeMap<String, String>,
+    state: ContainerState,
+    exit_code: Option<i64>,
+    started_at: Option<UnixTime>,
+    profile: NormalisedProfile,
+    spec: ContainerSpec,
+    cgroup: Option<CgroupLimits>,
+}
+
+impl FakeContainer {
+    fn facts(&self) -> ContainerFacts {
+        ContainerFacts {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            labels: self.labels.clone(),
+            state: self.state,
+            exit_code: self.exit_code,
+            started_at: self.started_at,
+            profile: self.profile.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FakeState {
+    info: Option<DaemonInfo>,
+    images: BTreeMap<String, Vec<String>>,
+    containers: Vec<FakeContainer>,
+    next_id: u64,
+    calls: Vec<FakeCall>,
+    limits: LimitsMode,
+    create_delay: Duration,
+    ignore_label_filter: bool,
+    unreachable: bool,
+}
+
+/// A container daemon in memory.
+#[derive(Debug, Clone)]
+pub struct FakeBackend {
+    state: Arc<Mutex<FakeState>>,
+}
+
+impl Default for FakeBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeBackend {
+    /// A daemon that passes the runner's start checks (cgroup v2, systemd,
+    /// live-restore off, seccomp), with no image and no container.
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FakeState {
+                info: Some(Self::good_daemon()),
+                images: BTreeMap::new(),
+                containers: Vec::new(),
+                next_id: 1,
+                calls: Vec::new(),
+                limits: LimitsMode::Apply,
+                create_delay: Duration::ZERO,
+                ignore_label_filter: false,
+                unreachable: false,
+            })),
+        }
+    }
+
+    /// The daemon facts of the target host (host spike).
+    pub fn good_daemon() -> DaemonInfo {
+        DaemonInfo {
+            version: "29.9.2".to_owned(),
+            cgroup_version: 2,
+            cgroup_driver: "systemd".to_owned(),
+            live_restore: false,
+            security_options: vec![
+                "name=seccomp,profile=builtin".to_owned(),
+                "name=rootless".to_owned(),
+                "name=cgroupns".to_owned(),
+            ],
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, FakeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the daemon's facts.
+    pub fn set_daemon(&self, info: DaemonInfo) {
+        self.lock().info = Some(info);
+    }
+
+    /// Makes every call fail as unreachable, until [`FakeBackend::come_up`].
+    pub fn go_down(&self) {
+        self.lock().unreachable = true;
+    }
+
+    /// Makes the daemon reachable again.
+    pub fn come_up(&self) {
+        self.lock().unreachable = false;
+    }
+
+    /// Adds an image, with the volumes its configuration declares.
+    pub fn add_image(&self, image: &ImageId, volumes: &[&str]) {
+        self.lock().images.insert(
+            image.as_str().to_owned(),
+            volumes.iter().map(|v| (*v).to_owned()).collect(),
+        );
+    }
+
+    /// Chooses what a start writes into the cgroup.
+    pub fn set_limits(&self, mode: LimitsMode) {
+        self.lock().limits = mode;
+    }
+
+    /// Delays every create by `delay` before it acts.
+    pub fn set_create_delay(&self, delay: Duration) {
+        self.lock().create_delay = delay;
+    }
+
+    /// Makes `list` ignore its label filter from now on, as a faulty
+    /// daemon might.
+    pub fn ignore_label_filter(&self) {
+        self.lock().ignore_label_filter = true;
+    }
+
+    /// Puts a container in place as if another process had made it from
+    /// `spec`, in `state`; its profile is what `spec` gives.
+    pub fn adopt(&self, spec: ContainerSpec, state: ContainerState) -> ContainerId {
+        let mut guard = self.lock();
+        let id = Self::new_id(&mut guard);
+        let running = state == ContainerState::Running;
+        let cgroup = running
+            .then(|| Self::cgroup_for(&spec, LimitsMode::Apply))
+            .flatten();
+        guard.containers.push(FakeContainer {
+            id: id.clone(),
+            name: spec.name.clone(),
+            labels: spec.labels.clone(),
+            state,
+            exit_code: (state == ContainerState::Exited).then_some(0),
+            started_at: (state != ContainerState::Created).then(now),
+            profile: expected(&spec),
+            spec,
+            cgroup,
+        });
+        id
+    }
+
+    /// Ends the container named `name` with `code`, as its process exiting
+    /// would.
+    pub fn exit(&self, name: &str, code: i64) -> bool {
+        let mut guard = self.lock();
+        let Some(container) = guard.containers.iter_mut().find(|c| c.name == name) else {
+            return false;
+        };
+        container.state = ContainerState::Exited;
+        container.exit_code = Some(code);
+        container.cgroup = None;
+        true
+    }
+
+    /// The calls received so far.
+    pub fn calls(&self) -> Vec<FakeCall> {
+        self.lock().calls.clone()
+    }
+
+    /// The specs every create received, in order.
+    pub fn created_specs(&self) -> Vec<ContainerSpec> {
+        self.lock()
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                FakeCall::Create(spec) => Some((**spec).clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The state of the container named `name`, if any.
+    pub fn state_of(&self, name: &str) -> Option<ContainerState> {
+        self.lock()
+            .containers
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.state)
+    }
+
+    /// How many containers the daemon holds.
+    pub fn container_count(&self) -> usize {
+        self.lock().containers.len()
+    }
+
+    fn new_id(state: &mut FakeState) -> ContainerId {
+        let id = format!("{:064x}", state.next_id);
+        state.next_id += 1;
+        ContainerId::parse(&id).expect("64 lower-case hex digits")
+    }
+
+    fn cgroup_for(spec: &ContainerSpec, mode: LimitsMode) -> Option<CgroupLimits> {
+        let millicpus = u32::try_from(spec.nano_cpus / 1_000_000).unwrap_or(u32::MAX);
+        let swap = if spec.memory_swap == spec.memory {
+            "0".to_owned()
+        } else {
+            "max".to_owned()
+        };
+        let mut files = CgroupLimits {
+            cpu_max: MilliCpus::new(millicpus).cpu_max(),
+            memory_max: spec.memory.to_string(),
+            memory_swap_max: swap,
+            pids_max: spec.pids_limit.to_string(),
+        };
+        match mode {
+            LimitsMode::Apply => Some(files),
+            LimitsMode::Withhold => None,
+            LimitsMode::SwapUnlimited => {
+                "max".clone_into(&mut files.memory_swap_max);
+                Some(files)
+            }
+        }
+    }
+
+    /// Yields once, as a daemon round trip would, then records the call
+    /// and fails it if the daemon is unreachable.
+    async fn enter(&self, call: FakeCall) -> Result<MutexGuard<'_, FakeState>, BackendError> {
+        tokio::task::yield_now().await;
+        let mut guard = self.lock();
+        guard.calls.push(call);
+        if guard.unreachable {
+            return Err(BackendError::Unreachable);
+        }
+        Ok(guard)
+    }
+}
+
+fn now() -> UnixTime {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    UnixTime::from_secs(secs)
+}
+
+fn find<'a>(state: &'a mut FakeState, key: &str) -> Option<&'a mut FakeContainer> {
+    state
+        .containers
+        .iter_mut()
+        .find(|c| c.name == key || c.id.as_str() == key)
+}
+
+impl RuntimeBackend for FakeBackend {
+    async fn info(&self) -> Result<DaemonInfo, BackendError> {
+        let guard = self.enter(FakeCall::Info).await?;
+        guard.info.clone().ok_or(BackendError::Unreachable)
+    }
+
+    async fn image(&self, id: &ImageId) -> Result<Option<ImageFacts>, BackendError> {
+        let guard = self.enter(FakeCall::Image(id.clone())).await?;
+        Ok(guard.images.get(id.as_str()).map(|volumes| ImageFacts {
+            image_id: id.clone(),
+            volumes: volumes.clone(),
+        }))
+    }
+
+    async fn images(&self) -> Result<Vec<ImageId>, BackendError> {
+        let guard = self.enter(FakeCall::Images).await?;
+        Ok(guard
+            .images
+            .keys()
+            .filter_map(|id| id.parse().ok())
+            .collect())
+    }
+
+    async fn create(&self, spec: &ContainerSpec) -> Result<ContainerHandle, BackendError> {
+        let delay = {
+            let guard = self.enter(FakeCall::Create(Box::new(spec.clone()))).await?;
+            guard.create_delay
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let mut guard = self.lock();
+        if !guard.images.contains_key(spec.image.as_str()) {
+            return Err(BackendError::Refused { status: 404 });
+        }
+        if guard.containers.iter().any(|c| c.name == spec.name) {
+            return Err(BackendError::Refused { status: 409 });
+        }
+        let id = Self::new_id(&mut guard);
+        guard.containers.push(FakeContainer {
+            id: id.clone(),
+            name: spec.name.clone(),
+            labels: spec.labels.clone(),
+            state: ContainerState::Created,
+            exit_code: None,
+            started_at: None,
+            profile: expected(spec),
+            spec: spec.clone(),
+            cgroup: None,
+        });
+        Ok(ContainerHandle { id })
+    }
+
+    async fn start(&self, id: &ContainerId) -> Result<(), BackendError> {
+        let mut guard = self.enter(FakeCall::Start(id.clone())).await?;
+        let mode = guard.limits;
+        let container =
+            find(&mut guard, id.as_str()).ok_or(BackendError::Refused { status: 404 })?;
+        if container.state == ContainerState::Created {
+            container.state = ContainerState::Running;
+            container.started_at = Some(now());
+            container.cgroup = FakeBackend::cgroup_for(&container.spec, mode);
+        }
+        Ok(())
+    }
+
+    async fn inspect(&self, name: &str) -> Result<Option<ContainerFacts>, BackendError> {
+        let mut guard = self.enter(FakeCall::Inspect(name.to_owned())).await?;
+        Ok(find(&mut guard, name).map(|c| c.facts()))
+    }
+
+    async fn list(&self, node: &DidNostr) -> Result<Vec<ContainerFacts>, BackendError> {
+        let guard = self.enter(FakeCall::List(*node)).await?;
+        let label = node.to_string();
+        Ok(guard
+            .containers
+            .iter()
+            .filter(|c| guard.ignore_label_filter || c.labels.get(LABEL_NODE) == Some(&label))
+            .map(FakeContainer::facts)
+            .collect())
+    }
+
+    async fn stop(&self, id: &ContainerId, _grace: Duration) -> Result<(), BackendError> {
+        let mut guard = self.enter(FakeCall::Stop(id.clone())).await?;
+        if let Some(container) = find(&mut guard, id.as_str()) {
+            if container.state == ContainerState::Running {
+                container.state = ContainerState::Exited;
+                container.exit_code = Some(143);
+                container.cgroup = None;
+            }
+        }
+        Ok(())
+    }
+
+    async fn kill(&self, id: &ContainerId) -> Result<(), BackendError> {
+        let mut guard = self.enter(FakeCall::Kill(id.clone())).await?;
+        if let Some(container) = find(&mut guard, id.as_str()) {
+            if container.state == ContainerState::Running {
+                container.state = ContainerState::Exited;
+                container.exit_code = Some(137);
+                container.cgroup = None;
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove(&self, id: &ContainerId) -> Result<(), BackendError> {
+        let mut guard = self.enter(FakeCall::Remove(id.clone())).await?;
+        if let Some(at) = guard
+            .containers
+            .iter()
+            .position(|c| c.id.as_str() == id.as_str())
+        {
+            if guard.containers[at].state == ContainerState::Running {
+                return Err(BackendError::Refused { status: 409 });
+            }
+            guard.containers.remove(at);
+        }
+        Ok(())
+    }
+}
+
+/// The cgroup files of a [`FakeBackend`]'s started containers.
+#[derive(Debug, Clone)]
+pub struct FakeCgroup {
+    backend: FakeBackend,
+}
+
+impl FakeCgroup {
+    /// The cgroup view of `backend`.
+    pub fn new(backend: &FakeBackend) -> Self {
+        Self {
+            backend: backend.clone(),
+        }
+    }
+}
+
+impl CgroupReader for FakeCgroup {
+    fn read(&self, full_id: &ContainerId) -> Result<CgroupLimits, CgroupError> {
+        let guard = self.backend.lock();
+        guard
+            .containers
+            .iter()
+            .find(|c| c.id == *full_id)
+            .and_then(|c| c.cgroup.clone())
+            .ok_or(CgroupError::Missing { file: "cpu.max" })
+    }
+}

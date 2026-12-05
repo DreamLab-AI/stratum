@@ -44,6 +44,26 @@
 //! cancel, and by a backup or archive for its whole run; it is always taken
 //! before the store lock.
 //!
+//! # Isolated work (Step 3b-2)
+//!
+//! [`PodOptions::with_work`] with a [`WorkOptions`] (`stratumd serve
+//! --runner-socket --proxy-socket-dir`, both or neither, and only with the
+//! four pod flags) runs isolated work. Without it nothing changes: no
+//! `proxy.sock`, no runner calls, and the work workers return at once.
+//!
+//! | Place | Content |
+//! |---|---|
+//! | `<proxy-socket-dir>/proxy.sock` | Mode `0600`, alone in its directory, which must be apart from the run, control and state directories. Serves only the proxy's routes (`GET /internal/v1/leases`, `POST /internal/v1/results`); every other path is 404. |
+//! | `<runner-socket>` | The runner's socket, made by the runner. The controller is its only client; an unreachable runner never refuses the start and is never evidence that work stopped. |
+//!
+//! The administrator's application and installation routes are on the
+//! loopback API; the member's installation routes are on `tenant.sock`
+//! only, never on the loopback router.
+//!
+//! **Lock order** (never reversed): the per-owner lock, then the writer
+//! lock, then the directory reservation, then the store lock; the store
+//! lock is never held across an `.await`.
+//!
 //! # Member lifecycle (Step 3a)
 //!
 //! | Route | Does |
@@ -319,6 +339,7 @@ mod boot;
 mod clock;
 mod configs;
 mod control;
+mod convert;
 mod directory;
 mod fsutil;
 mod keysync;
@@ -327,15 +348,19 @@ mod pod;
 mod podarchive;
 mod poddata;
 mod projection;
+mod proxyview;
 mod purge;
 mod quota;
+mod readiness_work;
 mod reconcile;
 mod restore;
+mod runner_client;
 mod server;
 mod signer_client;
 mod sockets;
 mod statelock;
 mod token;
+mod work;
 
 pub use api::{
     ADMISSION_OPERATION_PREFIX, BOOTSTRAP_TOKEN_HEADER, CONTENT_SECURITY_POLICY,
@@ -372,12 +397,13 @@ pub use restore::{
     AuditVerifyError, FileRefusal, MemberSummary, RestoreError, RestoreReport, RestoredKeySummary,
     VerifyRestoreError, VerifyRestoreReport, RESTORED_ACTION,
 };
+pub use runner_client::RunnerError;
 pub use server::{
     start, AppKeyFault, PodOptions, ProvisionFault, ServeError, ServeOptions, ServerHandle,
-    FREE_SPACE_INTERVAL, MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE, PROVISION_RETRY_CAP,
-    SIGNER_RETRY_BASE,
+    WorkOptions, FREE_SPACE_INTERVAL, MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE,
+    PROVISION_RETRY_CAP, SIGNER_RETRY_BASE,
 };
 pub use signer_client::{SignerBridgeError, DEFAULT_SIGNER_ADMIN_SOCKET};
-pub use sockets::{GATE_SOCKET_NAME, TENANT_SOCKET_NAME};
+pub use sockets::{GATE_SOCKET_NAME, PROXY_SOCKET_NAME, TENANT_SOCKET_NAME};
 pub use statelock::{StateLockError, STATE_LOCK_SUFFIX};
 pub use token::{TokenFileError, BOOTSTRAP_TOKEN_FILE_NAME};
