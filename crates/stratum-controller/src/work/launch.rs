@@ -166,6 +166,24 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         expire(app, lease, owner, ExpiryCause::LimitsNotApplied).await;
         return Ended::Refused;
     }
+    if created.state != stratum_work_wire::runner::ContainerState::Running {
+        tracing::warn!(
+            lease = %lease,
+            state = ?created.state,
+            "container is no longer running after limit verification; counting attempt without opening window"
+        );
+        expire(
+            app,
+            lease,
+            owner,
+            ExpiryCause::ClaimLost {
+                container_started: true,
+            },
+        )
+        .await;
+        app.work().wake(&WakeCause::Lease { lease, owner });
+        return Ended::Refused;
+    }
     if !launchable(app, lease).await {
         app.work().wake(&WakeCause::Lease { lease, owner });
         return Ended::Stale;

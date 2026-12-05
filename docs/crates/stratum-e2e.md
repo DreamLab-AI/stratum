@@ -78,14 +78,19 @@ Shared helpers live under `tests/e2e/support/`: locating the binaries (`binaries
 
 ## What it deliberately does not do
 
-- It does not run Docker, so the networks, the read-only mounts and the isolation of the signer are checked only as text in the compose file.
-- It runs no Step 3b-2 scenario at this revision: the work stack harness below is in place, but no test module drives a job through it yet. It does not exercise Step 3b-3 (workspaces).
+- It does not run Docker, so the networks, the read-only mounts and the isolation of the signer and worker containers are checked here as text in the compose files and against `stratum-fake-docker`; real container isolation and cgroup attribution are proven in the host trial.
+- It does not exercise Step 3b-3 (workspaces).
 - It does not build the pod server; a run without `STRATUM_TEST_POD_SERVER` fails.
 
-## Step 3b-2 additions
+## Step 3b-2 scenarios
 
-Step 3b-2 is built on main and not yet proven end to end or on the host.
+Step 3b-2 end-to-end scenarios run against the real `stratumd`, `stratum-signer`, `stratum-gate`, `stratum-pod-proxy`, `stratum-runner`, `stratum-report`, `stratum-probe`, `stratum` and `solid-pod-rs-server` binaries with `stratum-fake-docker` (the host trial covers real rootless Docker isolation and cgroups):
+
+| Test module | Area |
+|---|---|
+| `step3b2_work` | Application approval, consent, manual and scheduled runs (via the debug-only `--test-clock-file`), three-attempt backoff failure (E3b.19), scheduled period trigger (E3b.20), slow-start cross-member isolation (E3b.23), and secret search (E3b.30) |
+| `step3b2_enforce` | Disabling an application with a job running (E3b.5), proxy refusal matrix in plan mode (E3b.10), member writes during a proxy flood (E3b.11), two concurrent jobs flat out (E3b.11b), withdrawal stopping work (E3b.21), three-place key-destroy refusal and stopped runner (E3b.22), ACL cleanup across restarts and suspension (E3b.24), suspension stopping work (E3b.25), suspend/remove/purge/rejoin clearing installations and destroying keys (E3b.27), and readiness degradation when proxy or runner stops (E3b.35a) |
+| `step3b2_restore` | Backup, restore, `verify-restore`, and resume with active and withdrawn installations (E3b.4a), plus seven crash/restart points across controller, runner, daemon, proxy, and signer (E3b.18) |
+| `compose` | Checks `deploy/compose.yml` and `deploy/tenant-compose.yml` against the contract (E3b.33), verifies every Dockerfile stage builds an existing binary, and confirms loopback binding for the member listener |
 
 - **The work stack** (`tests/e2e/support/work.rs`): the node stack plus `stratum-pod-proxy`, `stratum-runner` and `stratum-fake-docker`, with `stratum-report` and `stratum-probe` as job images the fake engine runs as host processes. Every process can be started, killed and restarted by name, optionally once a named point in a job's life is reached, and every log any of them wrote, killed instances included, can be read back for the secret searches. It proves routing, authorisation, recovery and enforcement with real binaries; it does not prove isolation, because jobs run as host processes of the test user.
-- **The binaries** are built once with the work crates added, and the fake engine can be used alone.
-- **The Compose-file scenario** gains checks of `deploy/tenant-compose.yml` against the contract (E3b.33), that every Dockerfile stage builds a binary that exists, and that the member listener is no longer bound on every interface.

@@ -63,58 +63,65 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, clap::Args)]
+struct ServeArgs {
+    /// The state directory.
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Path to `stratum-signer`'s administration socket.
+    #[arg(long, default_value = DEFAULT_SIGNER_ADMIN_SOCKET)]
+    signer_admin_socket: PathBuf,
+    /// Listen address override; must be a loopback address unless
+    /// --bind-private-network is given.
+    #[arg(long)]
+    listen: Option<SocketAddr>,
+    /// Allow --listen to be a non-loopback address such as 0.0.0.0:7460.
+    ///
+    /// For containers, where a published port reaches the container's own
+    /// interface and never its loopback. Giving this flag states that the
+    /// network namespace is private and the port is published only on the
+    /// host's loopback address. Use it only where the port cannot be
+    /// reached from other machines. Requests must still name a loopback
+    /// Host; nothing else is relaxed. Requires --listen.
+    #[arg(long, requires = "listen")]
+    bind_private_network: bool,
+    /// Run directory for tenant.sock and gate.sock. Running with pods
+    /// needs all four of --run-dir, --control-dir, --pod-upstream and
+    /// --pod-data-dir; without them the node runs without pods.
+    #[arg(long, requires_all = ["control_dir", "pod_upstream", "pod_data_dir"])]
+    run_dir: Option<PathBuf>,
+    /// Control directory shared read-only with the pod container: the
+    /// pod admin key and the canonical origin.
+    #[arg(long, requires_all = ["run_dir", "pod_upstream", "pod_data_dir"])]
+    control_dir: Option<PathBuf>,
+    /// The pod server's host:port, reached over plain HTTP.
+    #[arg(long, requires_all = ["run_dir", "control_dir", "pod_data_dir"])]
+    pod_upstream: Option<String>,
+    /// The pod server's data directory, mounted read-only, for backups
+    /// and free space.
+    #[arg(long, requires_all = ["run_dir", "control_dir", "pod_upstream"])]
+    pod_data_dir: Option<PathBuf>,
+    /// The runner's socket (in Compose, /run/runner/runner.sock).
+    /// Running isolated work needs both --runner-socket and
+    /// --proxy-socket-dir, and the four pod flags; without them the
+    /// node runs no work.
+    #[arg(long, requires_all = ["proxy_socket_dir", "run_dir"])]
+    runner_socket: Option<PathBuf>,
+    /// The directory, shared read-only with the proxy, in which
+    /// proxy.sock is bound alone (in Compose, /run/proxy). It must be
+    /// apart from the run, control and state directories.
+    #[arg(long, requires_all = ["runner_socket", "run_dir"])]
+    proxy_socket_dir: Option<PathBuf>,
+    /// Debug-only file-backed test clock for end-to-end suites.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true)]
+    test_clock_file: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Serve the loopback API and setup page.
-    Serve {
-        /// The state directory.
-        #[arg(long)]
-        state_dir: PathBuf,
-        /// Path to `stratum-signer`'s administration socket.
-        #[arg(long, default_value = DEFAULT_SIGNER_ADMIN_SOCKET)]
-        signer_admin_socket: PathBuf,
-        /// Listen address override; must be a loopback address unless
-        /// --bind-private-network is given.
-        #[arg(long)]
-        listen: Option<SocketAddr>,
-        /// Allow --listen to be a non-loopback address such as 0.0.0.0:7460.
-        ///
-        /// For containers, where a published port reaches the container's own
-        /// interface and never its loopback. Giving this flag states that the
-        /// network namespace is private and the port is published only on the
-        /// host's loopback address. Use it only where the port cannot be
-        /// reached from other machines. Requests must still name a loopback
-        /// Host; nothing else is relaxed. Requires --listen.
-        #[arg(long, requires = "listen")]
-        bind_private_network: bool,
-        /// Run directory for tenant.sock and gate.sock. Running with pods
-        /// needs all four of --run-dir, --control-dir, --pod-upstream and
-        /// --pod-data-dir; without them the node runs without pods.
-        #[arg(long, requires_all = ["control_dir", "pod_upstream", "pod_data_dir"])]
-        run_dir: Option<PathBuf>,
-        /// Control directory shared read-only with the pod container: the
-        /// pod admin key and the canonical origin.
-        #[arg(long, requires_all = ["run_dir", "pod_upstream", "pod_data_dir"])]
-        control_dir: Option<PathBuf>,
-        /// The pod server's host:port, reached over plain HTTP.
-        #[arg(long, requires_all = ["run_dir", "control_dir", "pod_data_dir"])]
-        pod_upstream: Option<String>,
-        /// The pod server's data directory, mounted read-only, for backups
-        /// and free space.
-        #[arg(long, requires_all = ["run_dir", "control_dir", "pod_upstream"])]
-        pod_data_dir: Option<PathBuf>,
-        /// The runner's socket (in Compose, /run/runner/runner.sock).
-        /// Running isolated work needs both --runner-socket and
-        /// --proxy-socket-dir, and the four pod flags; without them the
-        /// node runs no work.
-        #[arg(long, requires_all = ["proxy_socket_dir", "run_dir"])]
-        runner_socket: Option<PathBuf>,
-        /// The directory, shared read-only with the proxy, in which
-        /// proxy.sock is bound alone (in Compose, /run/proxy). It must be
-        /// apart from the run, control and state directories.
-        #[arg(long, requires_all = ["runner_socket", "run_dir"])]
-        proxy_socket_dir: Option<PathBuf>,
-    },
+    Serve(ServeArgs),
     /// Restore a backup into an absent or empty state directory and keys
     /// directory.
     ///
@@ -263,19 +270,34 @@ async fn shutdown_signal() -> Result<()> {
     Ok(())
 }
 
-fn serve(
-    state_dir: PathBuf,
-    signer_admin_socket: PathBuf,
-    listen: Option<SocketAddr>,
-    scope: ListenScope,
-    pods: Option<PodOptions>,
-) -> Result<()> {
-    let mut options =
-        ServeOptions::new(state_dir, signer_admin_socket).with_image_digests(image_digests()?);
+fn serve(args: ServeArgs) -> Result<()> {
+    let scope = if args.bind_private_network {
+        ListenScope::PrivateNetwork
+    } else {
+        ListenScope::LoopbackOnly
+    };
+    let pods = pod_options(
+        (
+            args.run_dir,
+            args.control_dir,
+            args.pod_upstream,
+            args.pod_data_dir,
+        ),
+        args.runner_socket,
+        args.proxy_socket_dir,
+    )?;
+    let mut options = ServeOptions::new(args.state_dir, args.signer_admin_socket)
+        .with_image_digests(image_digests()?);
+    #[cfg(debug_assertions)]
+    if let Some(path) = args.test_clock_file {
+        let clock = stratum_controller::FileClock::open(&path)
+            .with_context(|| format!("opening test clock file {}", path.display()))?;
+        options = options.with_clock(clock);
+    }
     if let Some(pods) = pods {
         options = options.with_pods(pods);
     }
-    if let Some(addr) = listen {
+    if let Some(addr) = args.listen {
         options = options.with_listen(addr);
     }
     if scope == ListenScope::PrivateNetwork {
@@ -444,30 +466,7 @@ fn pod_options(
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Command::Serve {
-            state_dir,
-            signer_admin_socket,
-            listen,
-            bind_private_network,
-            run_dir,
-            control_dir,
-            pod_upstream,
-            pod_data_dir,
-            runner_socket,
-            proxy_socket_dir,
-        } => {
-            let scope = if bind_private_network {
-                ListenScope::PrivateNetwork
-            } else {
-                ListenScope::LoopbackOnly
-            };
-            let pods = pod_options(
-                (run_dir, control_dir, pod_upstream, pod_data_dir),
-                runner_socket,
-                proxy_socket_dir,
-            )?;
-            serve(state_dir, signer_admin_socket, listen, scope, pods).map(|()| ExitCode::SUCCESS)
-        }
+        Command::Serve(args) => serve(args).map(|()| ExitCode::SUCCESS),
         Command::Restore {
             from,
             state_dir,

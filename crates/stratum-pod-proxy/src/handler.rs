@@ -13,8 +13,8 @@
 //!    other than `GET`, `HEAD`, `PUT`, `DELETE` (405); a path outside the
 //!    owner's granted containers or an ACL (403 `outside_grant`); a method
 //!    the container does not declare (405); a declared body over the
-//!    lease's limit (413); the token buckets (429); the concurrency limits
-//!    and the body budget (503 `busy`);
+//!    lease's limit (413); the concurrency limits and the body budget (503
+//!    `busy`); the token buckets (429);
 //! 6. the body, within the read stall and the body deadline (408);
 //! 7. the lease again, on a fresh view;
 //! 8. the signer, the gate, and the relay.
@@ -207,14 +207,14 @@ async fn pod_route(
     if length > lease.max_body_bytes {
         return Err(Refusal::payload_too_large());
     }
-    shared
-        .limiter
-        .take_tokens(&lease.app_pk, shared.clock.monotonic())
-        .map_err(Refusal::rate_limited)?;
     let reservation = shared
         .limiter
         .reserve(lease_id, length)
         .ok_or_else(Refusal::busy)?;
+    shared
+        .limiter
+        .take_tokens(&lease.app_pk, shared.clock.monotonic())
+        .map_err(Refusal::rate_limited)?;
 
     let Some(body) = read_body(shared, conn, length).await? else {
         return Ok(Finish::Silent);

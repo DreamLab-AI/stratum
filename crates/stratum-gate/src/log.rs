@@ -21,9 +21,10 @@ pub(crate) enum RouteClass {
     Pod,
     /// `/api/v1/admission/…`.
     Admission,
-    /// A tenant route path (`/api/v1/catalogue`, `/api/v1/installations…`).
-    /// Step 3b-1 forwards none: an application key is refused 403
-    /// `app_forbidden`, anyone else 404.
+    /// A tenant route path (`/api/v1/catalogue`, `/api/v1/installations…`),
+    /// forwarded to `tenant.sock` for active members (Step 3b-2). Application
+    /// keys are refused 403 `app_forbidden`; suspended members are refused
+    /// 403 `suspended`.
     Tenant,
     /// Anything else (refused with 404).
     Other,

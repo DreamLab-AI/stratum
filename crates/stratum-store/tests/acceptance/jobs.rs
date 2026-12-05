@@ -654,6 +654,50 @@ fn e3b_18_one_result_one_job_succeeded() {
     );
 }
 
+#[test]
+fn a_fresh_result_at_or_after_the_deadline_is_refused() {
+    let mut world = world();
+    created(&mut world, 10, 1, at(200));
+    let lease = launch(&mut world, 10, 50, at(210));
+    let ResultOutcome::Recorded { ack: stored, .. } = world
+        .store
+        .record_result(&lease, &created_result(), [1; 32], at(220), ack)
+        .expect("recorded")
+    else {
+        panic!("expected Recorded");
+    };
+
+    // A fresh result arriving at or after the lease deadline is refused even
+    // before the expiry pass runs, while an identical resubmission of an
+    // already-recorded result still replays after the deadline.
+    created(&mut world, 12, 3, at(400));
+    let expired_lease = launch(&mut world, 12, 52, at(410));
+    let deadline = world
+        .store
+        .lease(&expired_lease)
+        .expect("read")
+        .expect("lease")
+        .deadline();
+    let before_expired = snapshot(world.store.path());
+    assert_eq!(
+        world
+            .store
+            .record_result(&expired_lease, &created_result(), [5; 32], deadline, ack)
+            .expect("refused at deadline"),
+        ResultOutcome::Conflict
+    );
+    assert_unchanged(&world, &before_expired, "a fresh result at the deadline");
+    assert_eq!(
+        world
+            .store
+            .record_result(&lease, &created_result(), [1; 32], at(10_000), |_| {
+                panic!("identical replay after deadline must return stored ack")
+            })
+            .expect("identical replay after deadline"),
+        ResultOutcome::Identical(stored)
+    );
+}
+
 /// E3b.19: a 507 (`insufficient_storage`) fails the job at once, and a
 /// `conflict` result records the job `conflict`.
 #[test]

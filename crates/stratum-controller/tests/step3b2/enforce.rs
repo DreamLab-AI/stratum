@@ -664,12 +664,19 @@ fn e3b_22_a_withdrawn_installations_key_is_destroyed_once_its_disable_is_confirm
     } = work;
     node.stop();
     let pods = pods_with_work(&volume, pod.upstream());
-    let node = Start::new(&volume, &pod)
-        .tune(move |options| options.with_pods(pods))
-        .run();
+    let restarted = WorkNode {
+        node: Start::new(&volume, &pod)
+            .tune(move |options| options.with_pods(pods))
+            .run(),
+        runner,
+        pod,
+        volume,
+    };
     wait_for("the withdrawn key destroyed", ACT, || {
-        let _ = readyz(&node);
-        node.store()
+        let _ = readyz(&restarted.node);
+        restarted
+            .node
+            .store()
             .app_key(seeded.pk)
             .expect("read")
             .is_some_and(|k| k.is_destroyed())
@@ -679,8 +686,7 @@ fn e3b_22_a_withdrawn_installations_key_is_destroyed_once_its_disable_is_confirm
         None,
         "the signer holds the key no more"
     );
-    node.stop();
-    drop(runner);
+    drop(restarted);
 }
 
 /// A revoked lease's signing window is closed by the enforcement worker,

@@ -109,7 +109,7 @@ impl ErrorCode {
         status: 503,
     };
 
-    /// `lease_expired`, 503: the proxy holds no live lease view: the controller has not answered its poll for 310 s, or the lease's deadline has passed. A job retries until its cut-off.
+    /// `lease_expired`, 503: the proxy holds no live lease view: the controller has not answered its poll within the 300 s view lease. A job retries until its cut-off.
     pub const LEASE_EXPIRED: Self = Self {
         code: "lease_expired",
         status: 503,

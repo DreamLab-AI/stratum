@@ -106,6 +106,17 @@ pub(crate) fn judge_lost_claim(
     }
 }
 
+/// How wide a reconcile pass lists containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassScope {
+    /// List every container of this node to discover orphans as well as active
+    /// leases.
+    Full,
+    /// List only each owner with a current lease so one member's slow
+    /// container start never delays another's exit poll.
+    ActiveOwners,
+}
+
 /// Runs the worker until shutdown. Spawned once at server start, on every
 /// node; returns at once when the node has no runner configured
 /// ([`App::runner`] is `None`).
@@ -118,12 +129,24 @@ pub(crate) async fn run(app: App) {
     let mut last_pass: Option<tokio::time::Instant> = None;
     let mut woken = true;
     loop {
+        if *shutdown.borrow() {
+            return;
+        }
         let _ = app.work().reconcile.take();
         let due = last_pass.is_none_or(|at| at.elapsed() >= RECONCILE);
-        if (woken || due || any_current(&app).await)
-            && pass(&app, &runner, &mut windows_reopened).await
-        {
-            last_pass = Some(tokio::time::Instant::now());
+        let scope = if woken || due {
+            PassScope::Full
+        } else {
+            PassScope::ActiveOwners
+        };
+        if scope == PassScope::Full || any_current(&app).await {
+            let ran = tokio::select! {
+                ok = pass(&app, &runner, &mut windows_reopened, scope) => ok,
+                _ = shutdown.wait_for(|stopping| *stopping) => return,
+            };
+            if scope == PassScope::Full && ran {
+                last_pass = Some(tokio::time::Instant::now());
+            }
         }
         tokio::select! {
             () = app.work().reconcile.woken() => woken = true,
@@ -141,10 +164,18 @@ async fn any_current(app: &App) -> bool {
         .is_some_and(|count| count > 0)
 }
 
-/// One pass. `true` when the runner's list was read and acted on.
-async fn pass(app: &App, runner: &RunnerHandle, windows_reopened: &mut bool) -> bool {
-    // Expiry is a store transition at the deadline: it needs no runner.
-    expire_past_deadline(app).await;
+/// One pass. Returns `true` when the runner's list was read and acted on.
+async fn pass(
+    app: &App,
+    runner: &RunnerHandle,
+    windows_reopened: &mut bool,
+    scope: PassScope,
+) -> bool {
+    // Expire `started` leases past deadline up front (they already counted as
+    // started attempts and need no runner). `claimed` leases past deadline are
+    // expired after checking the runner list so a container that started before
+    // a crash is counted before removal.
+    expire_past_deadline(app, ExpireFilter::StartedOnly).await;
     if check_node(app, runner).await.is_err() {
         return false;
     }
@@ -154,6 +185,45 @@ async fn pass(app: &App, runner: &RunnerHandle, windows_reopened: &mut bool) -> 
     let Some(Ok(snapshot)) = with_store(app, |store, _| store.current_leases()).await else {
         return false;
     };
+    let mut leases: HashMap<DidNostr, Vec<Lease>> = HashMap::new();
+    for lease in snapshot {
+        leases.entry(lease.owner()).or_default().push(lease);
+    }
+    if !leases.is_empty() {
+        // Probe the signer while leases are live so a signer restart mid-job
+        // triggers observe_boot -> keysync -> active window reopening (E3b.2,
+        // E3b.18).
+        let probe = app.clone();
+        let _ = tokio::task::spawn_blocking(move || probe.signer.list_keys()).await;
+    }
+    if scope == PassScope::ActiveOwners {
+        let mut owners: Vec<DidNostr> = leases.keys().copied().collect();
+        owners.sort_by_key(|did| *did.as_bytes());
+        let mut any_ok = false;
+        for owner in owners {
+            let list_began = MonoNanos::now();
+            let list = match runner.containers(Some(owner)).await {
+                Ok(list) => list,
+                Err(err) => {
+                    tracing::warn!(owner = %owner.to_hex(), error = %err, "owner exit poll failed; skipping this round");
+                    continue;
+                }
+            };
+            any_ok = true;
+            let mut guard = app.owners().lock(owner).await;
+            let owned_leases = leases.remove(&owner).unwrap_or_default();
+            act_on_owner(
+                app,
+                runner,
+                &mut guard,
+                &owned_leases,
+                &list.containers,
+                list_began,
+            )
+            .await;
+        }
+        return any_ok;
+    }
     let list_began = MonoNanos::now();
     let list = match runner.containers(None).await {
         Ok(list) => list,
@@ -162,10 +232,6 @@ async fn pass(app: &App, runner: &RunnerHandle, windows_reopened: &mut bool) -> 
             return false;
         }
     };
-    let mut leases: HashMap<DidNostr, Vec<Lease>> = HashMap::new();
-    for lease in snapshot {
-        leases.entry(lease.owner()).or_default().push(lease);
-    }
     let mut containers: HashMap<DidNostr, Vec<ContainerEntry>> = HashMap::new();
     for entry in list.containers {
         containers.entry(entry.owner).or_default().push(entry);
@@ -187,15 +253,28 @@ async fn pass(app: &App, runner: &RunnerHandle, windows_reopened: &mut bool) -> 
         )
         .await;
     }
+    expire_past_deadline(app, ExpireFilter::All).await;
     true
 }
 
-/// Expires every current lease past its deadline, under its owner's lock.
-async fn expire_past_deadline(app: &App) {
+/// Which past-deadline leases [`expire_past_deadline`] expires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpireFilter {
+    /// Only `started` leases (already counted).
+    StartedOnly,
+    /// Any current lease past deadline (`claimed` or `started`).
+    All,
+}
+
+/// Expires current leases past their deadline, under each owner's lock.
+async fn expire_past_deadline(app: &App, filter: ExpireFilter) {
     let Some(Ok(past)) = with_store(app, |store, now| store.leases_past_deadline(now)).await else {
         return;
     };
     for lease in past {
+        if filter == ExpireFilter::StartedOnly && lease.state() != LeaseState::Started {
+            continue;
+        }
         let Ok(id) = crate::convert::lease_id(lease.id()) else {
             continue;
         };
@@ -289,9 +368,25 @@ async fn act_on_owner(
         };
         match row.as_ref().map(Lease::state) {
             Some(LeaseState::Started) => {
-                if entry.state == ContainerState::Exited {
-                    end_started(app, entry.lease, entry.owner, entry.exit_code).await;
+                if entry.state == ContainerState::Exited
+                    && end_started(app, entry.lease, entry.owner, entry.exit_code).await
+                {
                     remove(runner, entry.lease).await;
+                    // Positive proof: the runner reported the container exited
+                    // (not absent). Close its signing window and mark the lease
+                    // settled so a retry does not wait on the post-start margin.
+                    let inst = entry.installation.to_hex();
+                    if let Some(Ok(Some(pk))) = with_store(app, move |store, _| {
+                        store
+                            .installation(&inst)
+                            .map(|found| found.and_then(|i| i.app_pk()))
+                    })
+                    .await
+                    {
+                        if work_runner::close_window(app, pk, entry.lease).await {
+                            work.mark_settled(entry.lease);
+                        }
+                    }
                 }
             }
             Some(LeaseState::Claimed) => {
@@ -322,7 +417,9 @@ async fn act_on_owner(
             continue;
         }
         match lease.state() {
-            LeaseState::Started => end_started(app, id, lease.owner(), None).await,
+            LeaseState::Started => {
+                let _ = end_started(app, id, lease.owner(), None).await;
+            }
             LeaseState::Claimed => {
                 let unknown = unknown_not_after(guard, &id);
                 let judged = judge_lost_claim(None, list_began, app.owners().started(), unknown);
@@ -353,24 +450,26 @@ fn unknown_not_after(guard: &OwnerGuard, lease: &LeaseId) -> Option<MonoNanos> {
 }
 
 /// Ends a `started` lease whose container exited (or is gone) without a
-/// result. A lease that is no longer `started` (a result arrived) is left.
-async fn end_started(app: &App, lease: LeaseId, owner: DidNostr, exit_code: Option<i64>) {
+/// result. Returns `true` when the store recorded the exit or the lease was
+/// already non-current, and `false` on a transient store failure (so the
+/// caller leaves the exited container in place until the exit is recorded).
+async fn end_started(app: &App, lease: LeaseId, owner: DidNostr, exit_code: Option<i64>) -> bool {
     let hex = lease.to_hex();
     let ended = with_store(app, move |store, now| {
         store.end_lease_without_result(&hex, exit_code, now)
     })
     .await;
     match ended {
-        Some(Ok(_)) => lease_left(app, lease, owner),
-        Some(Err(err))
-            if !matches!(
-                err,
-                JobError::LeaseNotCurrent { .. } | JobError::JobNotRunning { .. }
-            ) =>
-        {
-            tracing::warn!(lease = %lease, error = %err, "ending a lease failed");
+        Some(Ok(_)) => {
+            lease_left(app, lease, owner);
+            true
         }
-        _ => {}
+        Some(Err(JobError::LeaseNotCurrent { .. } | JobError::JobNotRunning { .. })) => true,
+        Some(Err(err)) => {
+            tracing::warn!(lease = %lease, error = %err, "ending a lease failed");
+            false
+        }
+        None => false,
     }
 }
 

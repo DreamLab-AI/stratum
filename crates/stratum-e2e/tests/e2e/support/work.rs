@@ -612,6 +612,11 @@ impl WorkDirs {
         self.proxy.join("proxy.sock")
     }
 
+    /// The test clock file for debug `stratumd serve --test-clock-file`.
+    pub(crate) fn clock_file(&self) -> PathBuf {
+        self.root.path().join("clock.txt")
+    }
+
     /// The flags `stratumd serve` needs to run work against this stack.
     pub(crate) fn controller_args(&self) -> Vec<OsString> {
         vec![
@@ -620,6 +625,14 @@ impl WorkDirs {
             "--proxy-socket-dir".into(),
             self.proxy.clone().into_os_string(),
         ]
+    }
+
+    /// As [`WorkDirs::controller_args`], also wiring `--test-clock-file`.
+    pub(crate) fn controller_args_with_clock(&self) -> Vec<OsString> {
+        let mut args = self.controller_args();
+        args.push("--test-clock-file".into());
+        args.push(self.clock_file().into_os_string());
+        args
     }
 
     /// The lease socket of `lease`.
@@ -711,6 +724,82 @@ impl WorkStack {
         let mut stack = Self::unclaimed_with(images);
         stack.node.claim_fresh(sets);
         stack
+    }
+
+    /// As [`WorkStack::fresh_with`], with `stratumd` driven by a file-backed
+    /// test clock initialised to `initial_clock` (see `stratum_controller::FileClock`).
+    pub(crate) fn fresh_with_clock(
+        images: Vec<JobImage>,
+        sets: &[&str],
+        initial_clock: &str,
+    ) -> Self {
+        let dirs = WorkDirs::new();
+        write_clock_atomic(&dirs.clock_file(), initial_clock);
+        let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, images);
+        let node = Stack::start_unclaimed_with_controller_args(dirs.controller_args_with_clock());
+        let mut stack = Self {
+            fake,
+            runner: Service::new("runner", &dirs.logs),
+            proxy: Service::new("proxy", &dirs.logs),
+            proxy_gate: None,
+            transcript: std::cell::RefCell::default(),
+            node,
+            dirs,
+        };
+        stack.start(Part::Runner);
+        stack.start(Part::Proxy);
+        stack.node.claim_fresh(sets);
+        stack
+    }
+
+    /// Starts a complete work stack over restored node directories (`dirs`,
+    /// `admin_key`), with `images` on a fresh fake engine and an optional
+    /// file-backed test clock.
+    pub(crate) fn on_restored(
+        node_dirs: super::stack::Dirs,
+        admin_key: PathBuf,
+        images: Vec<JobImage>,
+        initial_clock: Option<&str>,
+    ) -> Self {
+        let dirs = WorkDirs::new();
+        let args = if let Some(clock) = initial_clock {
+            write_clock_atomic(&dirs.clock_file(), clock);
+            dirs.controller_args_with_clock()
+        } else {
+            dirs.controller_args()
+        };
+        let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, images);
+        let mut node = Stack::on_with_controller_args(node_dirs, admin_key, args);
+        node.start_all();
+        let mut stack = Self {
+            fake,
+            runner: Service::new("runner", &dirs.logs),
+            proxy: Service::new("proxy", &dirs.logs),
+            proxy_gate: None,
+            transcript: std::cell::RefCell::default(),
+            node,
+            dirs,
+        };
+        stack.start(Part::Runner);
+        stack.start(Part::Proxy);
+        stack
+    }
+
+    /// Atomically updates the file-backed test clock (`--test-clock-file`).
+    pub(crate) fn set_clock(&self, value: &str) {
+        write_clock_atomic(&self.dirs.clock_file(), value);
+    }
+
+    /// Stops every process of the work stack cleanly.
+    pub(crate) fn stop_all(&mut self) {
+        if self.proxy.running() {
+            self.proxy.stop();
+        }
+        if self.runner.running() {
+            self.runner.stop();
+        }
+        self.fake.stop();
+        self.node.stop_all();
     }
 
     /// Every part started, the controller with [`WorkDirs::controller_args`]
@@ -1066,6 +1155,119 @@ impl WorkStack {
         }
     }
 
+    /// Waits up to `timeout` until the job of `installation` for `period`
+    /// satisfies `done` in the live store (read-only), and returns it. Useful
+    /// after advancing the file-backed test clock past real time where CLI
+    /// NIP-98 signatures would be outside the window.
+    pub(crate) fn wait_store_job(
+        &self,
+        installation: &str,
+        period: u64,
+        timeout: Duration,
+        done: impl Fn(&stratum_store::Job) -> bool,
+    ) -> stratum_store::Job {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let store = Store::open_read_only(self.node.dirs.state.join("stratum.db"))
+                .expect("open store read-only");
+            let jobs = store.jobs_of(installation).expect("jobs_of");
+            if let Some(job) = jobs
+                .into_iter()
+                .find(|job| job.period() == period && done(job))
+            {
+                return job;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "store job of {installation} period {period} did not settle within {timeout:?}:\n{}",
+                self.all_logs()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Sends one signed tenant request directly over `tenant.sock` with NIP-98
+    /// `created_at` set to `at`, returning `(status, parsed_json)`.
+    pub(crate) fn tenant_signed_at(
+        &self,
+        tenant: &Tenant,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        at: u64,
+    ) -> (u16, Value) {
+        let auth = super::http::sign(
+            &tenant.secret,
+            method,
+            &format!("{}{path}", super::ORIGIN),
+            body,
+            at,
+        );
+        let socket = self.node.dirs.run.join("tenant.sock");
+        let mut stream = UnixStream::connect(&socket).expect("connect tenant.sock");
+        stream.set_read_timeout(Some(START)).expect("timeout");
+        let payload = body.unwrap_or_default();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth}\r\nConnection: close\r\n"
+        );
+        if body.is_some() {
+            let _ = write!(
+                head,
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            );
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).expect("write head");
+        if !payload.is_empty() {
+            stream.write_all(payload).expect("write body");
+        }
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read response");
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or_else(|| panic!("incomplete response: {}", String::from_utf8_lossy(&raw)));
+        let resp_head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status = resp_head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("status");
+        let mut resp_body = raw[split + 4..].to_vec();
+        if resp_head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            resp_body = dechunk(&resp_body).expect("dechunk");
+        }
+        let value = if resp_body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&resp_body)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&resp_body).into_owned()))
+        };
+        (status, value)
+    }
+
+    /// Reads an application key's secret from the signer's keystore for
+    /// direct-signing negative tests (E3b.22 three-place refusal).
+    pub(crate) fn signer_app_key_secret(&self, app_did: &str) -> stratum_node_core::NostrSecretKey {
+        let hex_pk = app_did
+            .strip_prefix("did:nostr:")
+            .unwrap_or(app_did)
+            .to_ascii_lowercase();
+        for (name, raw) in signer_keys(&self.node.dirs.keys) {
+            if let Ok(sk) = stratum_node_core::NostrSecretKey::from_hex(&hex::encode(&raw)) {
+                if sk.public().to_hex() == hex_pk {
+                    return sk;
+                }
+            }
+            let _ = name;
+        }
+        panic!("application key {app_did} not found in signer keystore");
+    }
+
     /// Every audit record so far, as (action, detail), read from the live
     /// store.
     pub(crate) fn audit(&self) -> Vec<(String, BTreeMap<String, String>)> {
@@ -1416,6 +1618,14 @@ fn collect_files(dir: &Path, skip: &[PathBuf], out: &mut Vec<(String, Vec<u8>)>)
             }
         }
     }
+}
+
+/// Atomically replaces `path` with `value` (write sibling temp file, then
+/// rename), so `stratumd`'s `FileClock` never observes a partial write.
+fn write_clock_atomic(path: &Path, value: &str) {
+    let tmp = path.with_extension(format!("tmp-{}", random_hex16()));
+    write_file(&tmp, format!("{value}\n").as_bytes());
+    std::fs::rename(&tmp, path).expect("rename test clock file");
 }
 
 /// The node's answer inside a client `--json` report: a mutation prints

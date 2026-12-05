@@ -136,6 +136,7 @@ pub(super) fn suspend(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
             value.generation(),
             mutation.operation_id().map(OperationId::as_str),
             now,
+            crate::signer_client::DestroyKeys::Defer,
         ) {
             tracing::warn!(member = %did, error = %err, "signer key disable deferred after suspension; the key sync worker retries");
             app.signer.request_sync();
@@ -189,6 +190,7 @@ pub(super) fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
             value.generation(),
             mutation.operation_id().map(OperationId::as_str),
             now,
+            crate::signer_client::DestroyKeys::Defer,
         ) {
             tracing::warn!(member = %did, error = %err, "signer key enable deferred after resume; the key sync worker retries");
             app.signer.request_sync();
@@ -241,23 +243,34 @@ pub(super) fn remove(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         .map_err(member_error)?;
     if let Outcome::Fresh { value, .. } = &outcome {
         let published = reservation.publish_ended(did);
-        if let Err(err) = app.signer.sync_owner_keys(
-            &mut core.store,
-            did,
-            value.generation(),
-            mutation.operation_id().map(OperationId::as_str),
-            now,
-        ) {
-            tracing::warn!(member = %did, error = %err, "signer key destroy deferred after removal; the key sync worker retries");
+        let generation = value.generation();
+        let suspension = value.suspension();
+        let op_id = mutation.operation_id().map(|id| id.as_str().to_owned());
+        tracing::info!(member = %did, rev = published, "member removed");
+        drop(core);
+        // Keys are destroyed only under the writer lock (contract "Restore").
+        // Try it without blocking removal behind a 90 s backup drain; if busy,
+        // the key sync worker finishes the destroy once the writer lock frees.
+        if let Ok(_writer) = pods.writer.try_lock() {
+            let mut core = app.core();
+            if let Err(err) = app.signer.sync_owner_keys(
+                &mut core.store,
+                did,
+                generation,
+                op_id.as_deref(),
+                now,
+                crate::signer_client::DestroyKeys::Allow,
+            ) {
+                tracing::warn!(member = %did, error = %err, "signer key destroy deferred after removal; the key sync worker retries");
+                app.signer.request_sync();
+            }
+        } else {
             app.signer.request_sync();
         }
-        tracing::info!(member = %did, rev = published, "member removed");
-        let cause = WakeCause::Suspension {
+        app.work().wake(&WakeCause::Suspension {
             owner: did,
-            suspension: value.suspension(),
-        };
-        drop(core);
-        app.work().wake(&cause);
+            suspension,
+        });
     }
     Ok(from_stored(outcome.into_response()))
 }

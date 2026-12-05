@@ -52,7 +52,17 @@ pub enum StateLockError {
 /// A held lock on a state directory, released when dropped.
 #[derive(Debug)]
 pub(crate) struct StateLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing it so
+        // the lock is released at once even if a sibling thread in the same
+        // process transiently forked before exec (where close alone waits for
+        // the child's CLOEXEC).
+        let _ = rustix::fs::flock(&self.file, FlockOperation::Unlock);
+    }
 }
 
 /// `state_dir` resolved: in full if it exists, otherwise its resolved
@@ -105,7 +115,7 @@ impl StateLock {
         .map_err(|err| StateLockError::Io(err.into()))?;
         match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => Ok(Self {
-                _file: File::from(fd),
+                file: File::from(fd),
             }),
             Err(Errno::WOULDBLOCK) => Err(StateLockError::Held(path)),
             Err(err) => Err(StateLockError::Io(err.into())),

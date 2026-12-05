@@ -22,7 +22,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use stratum_node_core::{DidNostr, OperationId, UnixTime};
 
-use crate::application::is_record_id;
+use crate::application::{fetch_application, is_record_id, ApplicationState};
 use crate::audit::{self, action, Actor, AuditDetail};
 use crate::db::{
     bytes32_from_sql, from_sql_int, time_from_sql, time_to_sql, to_sql_int, DatabaseError,
@@ -511,6 +511,11 @@ fn require_runnable(
     let owner = member(tx, found.owner())?.ok_or(JobError::MemberNotActive)?;
     if owner.state() != MemberState::Active || owner.generation() != found.generation() {
         return Err(JobError::MemberNotActive);
+    }
+    if fetch_application(tx, found.application_id())?
+        .is_some_and(|app| app.state() == ApplicationState::Disabled)
+    {
+        return Err(JobError::ApplicationDisabled);
     }
     Ok(found)
 }

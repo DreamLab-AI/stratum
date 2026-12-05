@@ -285,11 +285,13 @@ fn confirm(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiEr
         .store
         .confirm_member(&mutation, &request.operation_id, respond)
         .map_err(confirm_refusal)?;
+    if matches!(&outcome, Confirmation::Activated { .. }) {
+        app.directory_changed();
+    }
     drop(core);
     match outcome {
         Confirmation::Activated { member, response } => {
             tracing::info!(member = %member.did(), "member confirmed; active");
-            app.directory_changed();
             Ok(from_stored(response))
         }
         Confirmation::Replayed(response) => Ok(from_stored(response)),

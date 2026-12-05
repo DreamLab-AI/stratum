@@ -27,10 +27,12 @@
 //! # Schema versions
 //!
 //! Version 1 is the Step 1 schema; version 2 adds invitations and members;
-//! version 3 ([`DB_SCHEMA_VERSION`]) adds generations, suspension, removal,
-//! purge and the quota flag. [`Store::open`] (or [`Store::open_with_grace`])
-//! migrates a version 1 or 2 file in one immediate transaction that also
-//! appends one `store.migrated` audit record, leaving every earlier audit
+//! version 3 adds generations, suspension, removal, purge and the quota flag;
+//! version 4 ([`DB_SCHEMA_VERSION`]) adds the Step 3b catalogue, installations,
+//! grants, application keys, jobs, leases and workspace slots. [`Store::open`]
+//! (or [`Store::open_with_grace`]) migrates an older file in one immediate
+//! transaction that also appends one `store.migrated` audit record, leaving
+//! every earlier audit
 //! record as it was; a newer file is refused unchanged.
 //! [`Store::open_read_only`] reads a version 1 or 2 file without migrating
 //! it.

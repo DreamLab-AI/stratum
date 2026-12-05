@@ -228,6 +228,14 @@ fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         ),
+        // Disable any HEALTHCHECK baked into the image: Docker passes the
+        // container's environment (including STRATUM_LEASE_SECRET) to health
+        // checks and keeps their output in inspectable health history even
+        // when the log driver is `none`.
+        healthcheck: Some(bollard::models::HealthConfig {
+            test: Some(vec!["NONE".to_owned()]),
+            ..bollard::models::HealthConfig::default()
+        }),
         host_config: Some(host_config),
         ..ContainerCreateBody::default()
     }
@@ -506,5 +514,10 @@ mod tests {
         assert_eq!(host["RestartPolicy"]["Name"], "no", "no restart policy");
         assert_eq!(host["MemorySwap"], host["Memory"], "no swap");
         assert_eq!(body["User"], "65532:65532", "the fixed user");
+        assert_eq!(
+            body["Healthcheck"]["Test"],
+            serde_json::json!(["NONE"]),
+            "image healthcheck disabled so lease secret cannot leak into inspect history"
+        );
     }
 }

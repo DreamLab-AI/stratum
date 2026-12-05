@@ -1107,11 +1107,6 @@ impl Tenant<'_> {
                     plan.container, plan.acl
                 )));
             };
-            written.push(Written {
-                acl: plan.acl.clone(),
-                previous: plan.previous.clone(),
-                etag,
-            });
             let back = self.parse(&plan.acl, &bytes).map_err(|err| {
                 CliError::ReadBackMismatch(format!(
                     "{}: its ACL did not read back as written ({err}); consent was not sent",
@@ -1120,12 +1115,20 @@ impl Tenant<'_> {
             })?;
             if !back.same_statements(&plan.document) {
                 return Err(CliError::ReadBackMismatch(format!(
-                    "{}: its ACL {} did not read back with the statements written; consent was \
-                     not sent",
+                    "{}: its ACL {} did not read back with the statements written and was left \
+                     in place; consent was not sent",
                     plan.container, plan.acl
                 )));
             }
             acl::check_no_app_control(&back, app, &plan.container)?;
+            // Record the rollback ETag only after confirming the read-back
+            // matches what we wrote, so rollback can never delete or overwrite
+            // a concurrent editor's ACL.
+            written.push(Written {
+                acl: plan.acl.clone(),
+                previous: plan.previous.clone(),
+                etag,
+            });
             output.note(&format!("{}: ACL written and read back", plan.container))?;
             return Ok(());
         }

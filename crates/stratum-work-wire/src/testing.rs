@@ -377,13 +377,24 @@ impl Drop for ScriptedRunner {
 }
 
 fn accept_loop(listener: &UnixListener, state: &Arc<Mutex<RunnerState>>, stop: &AtomicBool) {
-    for stream in listener.incoming() {
-        if stop.load(Ordering::SeqCst) {
-            return;
+    let _ = listener.set_nonblocking(true);
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _ = stream.set_nonblocking(false);
+                let state = Arc::clone(state);
+                std::thread::spawn(move || serve_one(stream, &state));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
-        let Ok(stream) = stream else { continue };
-        let state = Arc::clone(state);
-        std::thread::spawn(move || serve_one(stream, &state));
     }
 }
 

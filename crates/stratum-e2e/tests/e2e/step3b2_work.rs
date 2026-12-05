@@ -8,10 +8,8 @@
 //! client (`stratum app …`), the administrator through
 //! `stratum application …` and `stratum installations`.
 //!
-//! `stratumd` has no test clock, so jobs here are created by a manual run
-//! for a named period (contract "Schedule": "it is how the crash tests get
-//! a fixed period"); the one scheduled test waits for a real period
-//! boundary and is ignored by default (see the wave-2 report).
+//! Scenarios that need to advance time (scheduled periods, retry backoff)
+//! drive `stratumd`'s debug-only `--test-clock-file`.
 //!
 //! - E3b.35a: a node with the work flags is `unconfigured` until claimed.
 //! - E3b.7: install against the real pod server keeps another member's
@@ -567,17 +565,15 @@ fn find_installation(list: &Value, installation: &str) -> Value {
         .unwrap_or_else(|| panic!("{installation} is listed: {list}"))
 }
 
-/// E3b.20 on the real clock: an installation on a 300 s schedule gets a
-/// job for period 0 when that period ends (its anchor is the activation
+/// E3b.20 on the debug test clock: an installation on a 300 s schedule gets a
+/// job for period 0 only when that period ends (its anchor is the activation
 /// time rounded down to 300 s), and the job runs, with the period's bounds
 /// in its result. Only one job exists for the period, and a manual run of
-/// it returns that job. `stratumd` has no test clock, so this waits for a
-/// real period boundary (up to five minutes) and is ignored by default
-/// ("Needs the lead" in the wave-2 report).
+/// it returns that job.
 #[test]
-#[ignore = "waits up to 300 s of wall clock for a period boundary: stratumd has no test clock"]
 fn e3b_20_a_scheduled_period_gets_one_job_when_it_ends_and_it_runs() {
-    let stack = WorkStack::fresh_with(vec![JobImage::report()], &[]);
+    let t0 = crate::support::now_secs();
+    let stack = WorkStack::fresh_with_clock(vec![JobImage::report()], &[], &t0.to_string());
     let app = stack.approve(&report_manifest(&image_id("report")));
     let a = stack.member("a", b"a's input");
     let installation = installation_of(&stack.install(&a, &app, &["--schedule", "300"]));
@@ -585,14 +581,17 @@ fn e3b_20_a_scheduled_period_gets_one_job_when_it_ends_and_it_runs() {
         .as_u64()
         .expect("activated");
     let anchor = activated - activated % 300;
-
-    let job = stack.wait_job(&a, &installation, 0, Duration::from_secs(300 + 30), |job| {
-        job["state"] == "succeeded"
-    });
     assert!(
-        crate::support::now_secs() >= anchor + 300,
-        "the job came only after period 0 ended"
+        stack.jobs(&a, &installation).is_empty(),
+        "no job before period 0 ends"
     );
+
+    // Advance the controller's clock just past period 0's end.
+    let after = anchor + 301;
+    stack.set_clock(&after.to_string());
+    let job = stack.wait_store_job(&installation, 0, JOB, |job| {
+        job.state() == stratum_store::JobState::Succeeded
+    });
     let bytes = stack
         .node
         .get(&a, &report_path(&a, &installation, 0))
@@ -601,10 +600,111 @@ fn e3b_20_a_scheduled_period_gets_one_job_when_it_ends_and_it_runs() {
     assert_eq!(body["period_start"], anchor, "{body}");
     assert_eq!(body["period_end"], anchor + 300, "{body}");
     assert_eq!(
-        stack.jobs(&a, &installation).len(),
+        stack.audited("job.succeeded", job.id()),
         1,
-        "one job for the period"
+        "one job.succeeded"
     );
-    let again = stack.run_period(&a, &installation, 0);
-    assert_eq!(again["job"], job["job"], "the manual run returns it");
+    // Manual run of period 0 signed at the advanced clock returns the same job.
+    let run_body = serde_json::json!({
+        "operation_id": format!("run-sched-{}", crate::support::random_hex16()),
+        "period": 0,
+    })
+    .to_string();
+    let (status, again) = stack.tenant_signed_at(
+        &a,
+        "POST",
+        &format!("/api/v1/installations/{installation}/run"),
+        Some(run_body.as_bytes()),
+        after,
+    );
+    assert_eq!(status, 200, "manual run of period 0: {again}");
+    assert_eq!(again["job"], job.id(), "the manual run returns it: {again}");
+    assert_eq!(again["state"], "succeeded", "{again}");
+}
+
+/// E3b.19 across all three attempts on the debug test clock: a job that exits
+/// non-zero backs off 30 s after attempt 1, 120 s after attempt 2, and is
+/// marked `failed` after attempt 3 with three claimed leases and one
+/// `job.failed` audit record.
+#[test]
+fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
+    let t0 = crate::support::now_secs();
+    let stack = WorkStack::fresh_with_clock(
+        vec![JobImage::probe("exit3", &["exit-with", "3"])],
+        &[],
+        &t0.to_string(),
+    );
+    let app = stack.approve(&probe_manifest("exit3", &image_id("exit3")));
+    let a = stack.member("a", b"a's input");
+    let installation = installation_of(&stack.install(&a, &app, &[]));
+
+    let created = stack.run_period(&a, &installation, 0);
+    let job_id = created["job"].as_str().expect("job").to_owned();
+
+    // Attempt 1 -> pending with 30 s backoff.
+    let first = stack.wait_store_job(&installation, 0, JOB, |job| {
+        job.state() == stratum_store::JobState::Pending && job.attempts() == 1
+    });
+    assert_eq!(first.exit_code(), Some(3));
+    let next1 = first.next_eligible_at().expect("backoff 1").as_secs();
+    assert!(
+        next1 >= t0 + 30,
+        "attempt 1 backs off at least 30 s: {next1} vs {t0}"
+    );
+
+    // Advance past first backoff -> attempt 2 -> pending with 120 s backoff.
+    let t1 = next1 + 1;
+    stack.set_clock(&t1.to_string());
+    let second = stack.wait_store_job(&installation, 0, JOB, |job| {
+        job.state() == stratum_store::JobState::Pending && job.attempts() == 2
+    });
+    assert_eq!(second.exit_code(), Some(3));
+    let next2 = second.next_eligible_at().expect("backoff 2").as_secs();
+    assert!(
+        next2 >= t1 + 120,
+        "attempt 2 backs off at least 120 s: {next2} vs {t1}"
+    );
+
+    // Advance past second backoff -> attempt 3 -> failed.
+    let t2 = next2 + 1;
+    stack.set_clock(&t2.to_string());
+    let third = stack.wait_store_job(&installation, 0, JOB, |job| {
+        job.state() == stratum_store::JobState::Failed && job.attempts() == 3
+    });
+    assert_eq!(third.exit_code(), Some(3));
+    assert_eq!(stack.audited("lease.claimed", &job_id), 3, "three attempts");
+    assert_eq!(stack.audited("lease.ended", &job_id), 3, "three ended");
+    assert_eq!(stack.audited("job.failed", &job_id), 1, "one final failure");
+}
+
+/// Cross-owner isolation in the runner: holding member A's container start at
+/// the engine (while exit polls run every 2 s) must not delay member B's
+/// create from reaching the engine.
+#[test]
+fn e3b_23_a_slow_start_for_one_member_does_not_block_another_member() {
+    let stack = WorkStack::fresh_with(vec![JobImage::report()], &[]);
+    let app = stack.approve(&report_manifest(&image_id("report")));
+    let a = stack.member("a", b"a's input");
+    let b = stack.member("b", b"b's input");
+    let ia = installation_of(&stack.install(&a, &app, &[]));
+    let ib = installation_of(&stack.install(&b, &app, &[]));
+
+    stack.hold_starts();
+    stack.run_period(&a, &ia, 0);
+    stack.wait_for(Point::Held("start_after"), JOB);
+    // Let at least one 2 s exit poll fire while A's start is held.
+    std::thread::sleep(Duration::from_millis(2_500));
+
+    stack.run_period(&b, &ib, 0);
+    // B's container must reach the engine's start_after hold while A is still held.
+    eventually(
+        "B's create/start to reach the engine while A is held",
+        JOB,
+        || (stack.fake.held().len() >= 2).then_some(()),
+    );
+
+    stack.fake.behaviour(&serde_json::json!({}));
+    stack.fake.release(None);
+    stack.wait_job(&a, &ia, 0, JOB, |job| job["state"] == "succeeded");
+    stack.wait_job(&b, &ib, 0, JOB, |job| job["state"] == "succeeded");
 }

@@ -144,6 +144,32 @@ impl EnforceState {
             .retain(|scope| !matches!(scope, Scope::Suspension { owner: o, .. } if *o == owner));
     }
 
+    /// Forgets only a single stale suspension number for `owner`, leaving any
+    /// newer suspension's proof intact.
+    pub(crate) fn forget_suspension(&self, owner: DidNostr, suspension: u64) {
+        let mut facts = self.facts();
+        facts.proofs.retain(|scope, _| {
+            !matches!(
+                scope,
+                Scope::Suspension {
+                    owner: o,
+                    suspension: s,
+                    ..
+                } if *o == owner && *s == suspension
+            )
+        });
+        facts.seen.retain(|scope| {
+            !matches!(
+                scope,
+                Scope::Suspension {
+                    owner: o,
+                    suspension: s,
+                    ..
+                } if *o == owner && *s == suspension
+            )
+        });
+    }
+
     /// The floor recorded for `key`, if any.
     pub(crate) fn recorded_floor(&self, key: &FloorKey) -> Option<Floor> {
         self.facts().floors.get(key).copied()
@@ -702,10 +728,14 @@ mod tests {
             suspension: 2,
         };
         state.record_proof(first.clone(), Proof { list_began: at(40) });
+        state.record_proof(second.clone(), Proof { list_began: at(50) });
         assert!(state.proof(&first).is_some());
-        assert!(state.proof(&second).is_none());
-        state.forget_suspensions_of(owner(1));
+        assert!(state.proof(&second).is_some());
+        state.forget_suspension(owner(1), 1);
         assert!(state.proof(&first).is_none());
+        assert!(state.proof(&second).is_some());
+        state.forget_suspensions_of(owner(1));
+        assert!(state.proof(&second).is_none());
     }
 
     #[test]

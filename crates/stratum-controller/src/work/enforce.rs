@@ -235,6 +235,28 @@ impl Worker {
         Self { app, slow, state }
     }
 
+    /// Confirms the runner answers for this node's DID before any stop or
+    /// proving list (Codex Wave 4 review: a mispointed runner socket must
+    /// never stop another node's containers or count its empty list as proof).
+    /// Uses the 30 s slow client so a slow runner never fails on a 10 s timeout.
+    async fn check_runner_node(&self) -> bool {
+        match self.slow(RunnerClient::info).await {
+            Ok(info) if info.node == self.app.node_did => true,
+            Ok(info) => {
+                tracing::error!(
+                    expected = %self.app.node_did,
+                    reported = %info.node,
+                    "runner node DID mismatch; refusing enforcement calls"
+                );
+                false
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "runner info check failed; work stays stopping");
+                false
+            }
+        }
+    }
+
     /// Runs `read` against the store on the blocking pool. The `Core` guard
     /// is taken and released there, never across an `.await`.
     async fn read<T, F>(&self, read: F) -> Result<T, ReadError>
@@ -279,7 +301,7 @@ impl Worker {
     /// Every piece of work a start or an overflow implies.
     async fn full_pass(&self) -> Vec<Work> {
         let read = self
-            .read(|store, _| {
+            .read(|store, now| {
                 let mut work = Vec::new();
                 for member in store.members()? {
                     if member.state() == MemberState::Suspended {
@@ -296,6 +318,16 @@ impl Worker {
                             installation: installation.id().to_owned(),
                             owner: installation.owner(),
                             windows_closed: false,
+                        });
+                    }
+                    // Also enqueue idempotent window-close / container-stop
+                    // work for any non-current lease whose signing deadline
+                    // has not yet passed (e.g. a controller crash after
+                    // job.succeeded committed before the lease wake ran).
+                    for (_, lease) in closable_leases(store, &installation, now)? {
+                        work.push(Work::Lease {
+                            lease,
+                            owner: installation.owner(),
                         });
                     }
                 }
@@ -361,8 +393,22 @@ impl Worker {
             m.suspension() == suspension
                 && matches!(m.state(), MemberState::Suspended | MemberState::Removed)
         }) else {
-            // Stale: resumed, suspended again under a later number, or gone.
-            self.state.forget_suspensions_of(owner);
+            // Stale: if the member is now under a newer suspension/removal,
+            // forget only this stale suspension number so we never erase the
+            // newer suspension's proof; otherwise (resumed/active) forget all.
+            let still_suspended = self
+                .read(move |store, _| store.member(owner))
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|m| {
+                    matches!(m.state(), MemberState::Suspended | MemberState::Removed)
+                });
+            if still_suspended {
+                self.state.forget_suspension(owner, suspension);
+            } else {
+                self.state.forget_suspensions_of(owner);
+            }
             tracing::debug!(member = %owner, suspension, "stale suspension work does nothing");
             return Step::Done;
         };
@@ -380,6 +426,9 @@ impl Worker {
             };
         }
         self.state.record_seen(scope.clone());
+        if !self.check_runner_node().await {
+            return Step::Retry;
+        }
         if let Err(err) = self.slow(move |client| client.stop_owner(&owner)).await {
             tracing::warn!(member = %owner, error = %err, "owner stop failed; work stays stopping");
         }
@@ -506,15 +555,19 @@ impl Worker {
         };
         if self.state.proof(&scope).is_none() {
             self.state.record_seen(scope.clone());
-            let proven = self
-                .stop_installation(&mut guard, owner, &installation)
-                .await;
-            match proven {
-                Some(began) => {
-                    self.state.record_proof(scope, Proof { list_began: began });
-                    tracing::info!(installation = %installation, "installation's work stopped");
+            if self.check_runner_node().await {
+                let proven = self
+                    .stop_installation(&mut guard, owner, &installation)
+                    .await;
+                match proven {
+                    Some(began) => {
+                        self.state.record_proof(scope, Proof { list_began: began });
+                        tracing::info!(installation = %installation, "installation's work stopped");
+                    }
+                    None => step = Step::Retry,
                 }
-                None => step = Step::Retry,
+            } else {
+                step = Step::Retry;
             }
         }
         if found.state() == InstallationState::Withdrawn {
@@ -675,13 +728,18 @@ impl Worker {
             }
         }
         if matches!(state, LeaseState::Revoked | LeaseState::Expired) {
-            match self.slow(move |client| client.stop(&lease)).await {
-                Ok(_) => {}
-                Err(err) if err.code() == Some(stratum_work_wire::runner::codes::NOT_FOUND) => {}
-                Err(err) => {
-                    tracing::warn!(lease = %lease.to_hex(), error = %err, "container stop failed; retrying");
-                    step = Step::Retry;
+            if self.check_runner_node().await {
+                match self.slow(move |client| client.stop(&lease)).await {
+                    Ok(_) => {}
+                    Err(err) if err.code() == Some(stratum_work_wire::runner::codes::NOT_FOUND) => {
+                    }
+                    Err(err) => {
+                        tracing::warn!(lease = %lease.to_hex(), error = %err, "container stop failed; retrying");
+                        step = Step::Retry;
+                    }
                 }
+            } else {
+                step = Step::Retry;
             }
         }
         drop(guard);

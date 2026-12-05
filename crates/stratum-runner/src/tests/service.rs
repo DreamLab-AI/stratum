@@ -341,6 +341,40 @@ async fn e3b_23_rule_2_another_owner_is_not_held_up() {
 }
 
 #[tokio::test]
+async fn e3b_23_rule_2_an_unscoped_list_does_not_block_another_owners_create() {
+    let backend = daemon();
+    backend.set_create_delay(Duration::from_millis(500));
+    let runner = runner_on(node(), &backend).await;
+    let slow = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.create(request(did(2), lease(1))).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let unscoped = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.list(None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Remove delay before owner 3's create so it completes immediately if not
+    // queued behind owner 2 or the waiting unscoped list.
+    backend.set_create_delay(Duration::ZERO);
+    let started = std::time::Instant::now();
+    let created = runner.create(request(did(3), lease(2))).await;
+    assert!(created.is_ok(), "owner 3 create succeeded: {created:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "owner 3 create was not blocked behind owner 2 or list(None): {:?}",
+        started.elapsed()
+    );
+    assert!(slow.await.expect("joined").is_ok(), "owner 2 created");
+    let listed = unscoped.await.expect("joined").expect("listed");
+    assert!(
+        listed.containers.iter().any(|c| c.lease == lease(1)),
+        "unscoped list still waited for owner 2's already-begun create: {listed:?}"
+    );
+}
+
+#[tokio::test]
 async fn e3b_25_owner_stop_ends_every_generation_and_lists_what_remains() {
     let backend = daemon();
     let runner = runner_on(node(), &backend).await;

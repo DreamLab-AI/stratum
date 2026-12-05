@@ -84,10 +84,13 @@ pub(crate) fn reconcile_now(
     };
     let mut core = app.core();
     let (summary, changed) = reconcile_held(app, &mut core, now)?;
-    drop(core);
     if changed {
+        // Publish while Core is still held (lock order: writer -> Core ->
+        // directory) so no directory reader can observe the updated store
+        // under the previous revision.
         app.directory_changed();
     }
+    drop(core);
     Ok(Some(summary))
 }
 

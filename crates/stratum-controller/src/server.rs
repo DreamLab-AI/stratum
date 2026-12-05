@@ -681,8 +681,8 @@ impl ServerHandle {
                 boot: resp.boot.to_hex(),
             },
         )?;
-        drop(core);
         self.app.directory_changed();
+        drop(core);
         Ok(created.pk)
     }
 

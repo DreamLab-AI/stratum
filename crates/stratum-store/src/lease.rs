@@ -818,6 +818,9 @@ impl Store {
         if found.state != LeaseState::Started {
             return Ok(ResultOutcome::Conflict);
         }
+        if now >= found.deadline {
+            return Ok(ResultOutcome::Conflict);
+        }
         let job = fetch_job(&tx, &found.job_id)?.ok_or(DatabaseError::corrupt("job"))?;
         if job.state() != JobState::Running {
             return Ok(ResultOutcome::Conflict);

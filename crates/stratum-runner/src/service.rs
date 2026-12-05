@@ -8,9 +8,10 @@
 //! owner therefore waits for any create for that owner that arrived before
 //! it, and a stop or remove for a lease whose create is still queued or
 //! running waits for that create, because the lease's owner is registered
-//! the moment the create arrives. An unscoped list (no `owner`) waits for
-//! every owner's call in progress: each owner call holds a shared lock that
-//! the unscoped list takes exclusively.
+//! the moment the create arrives. An unscoped list (no `owner`) snapshots
+//! the owners whose calls are currently in progress and waits for each of
+//! those turns to finish without blocking new calls for other owners, so one
+//! member's slow container start never delays another member.
 //!
 //! # `not_after`
 //!
@@ -38,7 +39,7 @@ use stratum_work_wire::runner::{
     LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER,
 };
 use stratum_work_wire::BootId;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinSet;
 
 use crate::backend::{ContainerFacts, ContainerId, RuntimeBackend};
@@ -129,6 +130,15 @@ impl OwnerLocks {
             map.remove(&owner);
         }
     }
+
+    /// Snapshots every owner lock currently in the map so an unscoped list
+    /// can drain already-begun work without blocking new owners.
+    fn snapshot(&self) -> Vec<(DidNostr, Arc<AsyncMutex<()>>)> {
+        let map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        map.iter()
+            .map(|(owner, lock)| (*owner, Arc::clone(lock)))
+            .collect()
+    }
 }
 
 /// The leases whose create has arrived and not finished, with their owner.
@@ -179,12 +189,11 @@ impl Drop for PendingGuard {
     }
 }
 
-/// The locks one owner's call holds: the shared all-owners lock, then the
-/// owner's own. Dropping it releases both and prunes the owner's entry.
+/// The lock one owner's call holds. Dropping it releases the lock and prunes
+/// the owner's entry when no other caller waits on it.
 #[derive(Debug)]
 struct OwnerTurn {
     guard: Option<OwnedMutexGuard<()>>,
-    _all: OwnedRwLockReadGuard<()>,
     locks: Arc<OwnerLocks>,
     owner: DidNostr,
     lock: Option<Arc<AsyncMutex<()>>>,
@@ -210,7 +219,6 @@ pub struct Runner<B, C> {
     backend: B,
     cgroup: C,
     locks: Arc<OwnerLocks>,
-    all: Arc<RwLock<()>>,
     pending: Arc<Pending>,
 }
 
@@ -238,7 +246,6 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             backend,
             cgroup,
             locks: Arc::default(),
-            all: Arc::default(),
             pending: Arc::default(),
         })
     }
@@ -259,12 +266,10 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     }
 
     async fn owner_turn(&self, owner: DidNostr) -> OwnerTurn {
-        let all = Arc::clone(&self.all).read_owned().await;
         let lock = self.locks.get(owner);
         let guard = Arc::clone(&lock).lock_owned().await;
         OwnerTurn {
             guard: Some(guard),
-            _all: all,
             locks: Arc::clone(&self.locks),
             owner,
             lock: Some(lock),
@@ -609,7 +614,12 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             let _turn = self.owner_turn(*owner).await;
             self.owner_containers(owner).await?
         } else {
-            let _all = self.all.write().await;
+            let active = self.locks.snapshot();
+            for (owner, lock) in active {
+                let guard = lock.lock().await;
+                drop(guard);
+                self.locks.release(owner, &lock);
+            }
             self.backend
                 .list(&self.node)
                 .await?

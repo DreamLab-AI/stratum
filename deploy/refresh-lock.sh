@@ -39,7 +39,7 @@ grep -qx "version = \"$version\"" "$repo/Cargo.toml" || {
     exit 1
 }
 # The Compose image tags and the README's install line repeat the version.
-stale=$(grep -n 'image: stratum-' "$deploy/compose.yml" | grep -v ":$version\$" || true)
+stale=$(grep -n 'image: stratum-' "$deploy/compose.yml" "$deploy/tenant-compose.yml" | grep -v ":$version\$" || true)
 stale=$stale$(grep -n 'stratum-node-cli --version' "$deploy/README.md" | grep -v -- "--version $version " || true)
 if [ -n "$stale" ]; then
     printf 'refresh-lock.sh: these lines do not name %s:\n%s\n' "$version" "$stale" >&2

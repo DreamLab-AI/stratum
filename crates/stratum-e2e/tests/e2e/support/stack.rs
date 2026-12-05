@@ -427,10 +427,20 @@ impl Stack {
 
     /// A stack over existing directories, with no process running.
     pub(crate) fn on(dirs: Dirs, admin_key: PathBuf) -> Self {
+        Self::on_with_controller_args(dirs, admin_key, Vec::new())
+    }
+
+    /// A stack over existing directories with extra `stratumd serve` flags,
+    /// with no process running.
+    pub(crate) fn on_with_controller_args(
+        dirs: Dirs,
+        admin_key: PathBuf,
+        controller_args: Vec<OsString>,
+    ) -> Self {
         Self {
             pod_port: free_port(),
             proxy_port: free_port(),
-            controller_args: Vec::new(),
+            controller_args,
             node_did: String::new(),
             admin_key,
             gate_boot: String::new(),

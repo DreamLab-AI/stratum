@@ -247,6 +247,10 @@ fn job_error(err: JobError) -> Refusal {
         JobError::InstallationNotActive { state } => {
             ApiError::conflict(format!("installation is {}, not active", state.as_str()))
         }
+        JobError::ApplicationDisabled => ApiError::coded(
+            ErrorCode::APPLICATION_UNAVAILABLE,
+            "application is disabled",
+        ),
         JobError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")
         }
@@ -852,6 +856,7 @@ fn confirmed(
                     key.generation(),
                     None,
                     now,
+                    crate::signer_client::DestroyKeys::Defer,
                 );
                 let settled = result.is_ok()
                     && core
@@ -868,10 +873,10 @@ fn confirmed(
             }
         }
     }
-    drop(core);
     if (fresh || synced) && !unconfirmed {
         app.directory_changed();
     }
+    drop(core);
     if fresh {
         if let Some(cause) = &wake {
             app.work().wake(cause);
@@ -1071,6 +1076,7 @@ fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
                 .operation_id()
                 .map(stratum_node_core::OperationId::as_str),
             now,
+            crate::signer_client::DestroyKeys::Defer,
         ) {
             tracing::warn!(installation = %id, error = %err, "signer key enable deferred after resume; the key sync worker retries");
             app.signer.request_sync();

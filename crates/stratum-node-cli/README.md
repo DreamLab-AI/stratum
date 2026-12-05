@@ -426,10 +426,12 @@ entity tag changed, writes the new ACL with `If-Match` (or
 on 412, and reads the ACL back, comparing the parsed statements with what it
 wrote. Only when every container matches does it send consent with the
 offered grant's hash. If a read-back differs, the installation stops being
-`pending_consent`, or the node refuses consent, it removes what it wrote: an
-ACL it created is deleted and one it replaced gets its earlier bytes back,
-each only if it is still what was read back (exit 42; anything it could not
-remove is listed). A change to an inherited ACL between the reread and the
+`pending_consent`, or the node refuses consent, it removes every ACL whose
+read-back matched: an ACL it created is deleted and one it replaced gets its
+earlier bytes back, each only if it is still what was read back (exit 42; an
+ACL that failed read-back is left in place and named so a concurrent editor's
+ACL is never overwritten, and anything else it could not remove is listed). A
+change to an inherited ACL between the reread and the
 write is not detected: `If-None-Match` protects only the new ACL.
 
 Declining leaves the installation `pending_consent` with nothing written;

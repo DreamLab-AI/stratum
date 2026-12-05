@@ -220,10 +220,16 @@ async fn provision_one(app: &App, origin: &str, member: Pending) -> Pass {
         let now = recorder.clock.now();
         let mut core = recorder.core();
         match call {
-            Ok(()) => core
-                .store
-                .mark_provisioned(member.did, &member.operation_id, now)
-                .map(Some),
+            Ok(()) => {
+                let res = core
+                    .store
+                    .mark_provisioned(member.did, &member.operation_id, now)
+                    .map(Some);
+                if matches!(res, Ok(Some(Provisioning::Provisioned(_)))) {
+                    recorder.directory_changed();
+                }
+                res
+            }
             Err(err) => {
                 tracing::warn!(member = %member.did, error = %err, "provisioning failed");
                 core.store
@@ -235,7 +241,6 @@ async fn provision_one(app: &App, origin: &str, member: Pending) -> Pass {
     .await;
     match outcome {
         Ok(Ok(Some(Provisioning::Provisioned(member)))) => {
-            app.directory_changed();
             pods.measurer.request(member.did());
             Pass::Settled
         }

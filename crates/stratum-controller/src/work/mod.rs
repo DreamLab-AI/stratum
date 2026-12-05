@@ -11,13 +11,14 @@
 //!    after another, releasing each before the next.
 //! 2. **The writer lock**, `Pods::writer` (`tokio::sync::Mutex<()>`): key
 //!    creation and destruction, backup, archive, provisioning.
-//! 3. **The directory reservation** (`Directory::reserve`), held from
-//!    before a store transaction until its revision is published.
-//! 4. **`Core`** (`std::sync::Mutex`, through `App::core`). **Never held
+//! 3. **`Core`** (`std::sync::Mutex`, through `App::core`). **Never held
 //!    across an `.await`**: every store call runs in `spawn_blocking` or in
 //!    a short synchronous section. `clippy::await_holding_lock` (denied by
 //!    `-D warnings`) catches a `Core` guard held across an `.await`; never
 //!    silence it.
+//! 4. **The directory reservation** (`Directory::reserve`), taken inside
+//!    `Core` before a store transaction and published before `Core` is
+//!    released.
 //! 5. The `SignerBridge`'s internal mutex (taken inside its methods).
 //!
 //! Two consequences every caller must respect:

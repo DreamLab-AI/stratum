@@ -994,12 +994,21 @@ prep_item4() {
 
 install_tenant_file() { # SRC NAME
     local src=$1 dest=$TH/bin/$2
+    [[ ! -L $TH && ! -L $TH/bin ]] ||
+        stop 5 "tenant daemon" "refusing symlink in tenant home path ($TH/bin)"
     if [[ -e $dest || -L $dest ]]; then
         [[ -f $dest && ! -L $dest && $(sha_of "$dest") == "$(sha_of "$src")" ]] ||
             stop 5 "tenant daemon" "$dest exists and differs; refusing to overwrite it"
         return 0
     fi
-    run install -o "$TU" -g "$TG" -m 0755 "$src" "$dest" || stop 5 "tenant daemon" "cannot install $dest"
+    # Write under tenant privileges via stdin so root never traverses
+    # tenant-controlled paths or alters permissions on source inputs.
+    if [[ $DRY_RUN == 1 ]]; then
+        detail "would run as $TENANT_USER: install 0755 $dest"
+    else
+        as_tenant sh -c 'umask 022 && cat > "$1" && chmod 0755 "$1"' _ "$dest" < "$src" ||
+            stop 5 "tenant daemon" "cannot install $dest"
+    fi
     state_add "file host $dest"
 }
 
@@ -1030,8 +1039,8 @@ prep_item5() {
     install_tenant_file "$SLIRP" slirp4netns
     if [[ ! -e $TH/bin/docker && ! -L $TH/bin/docker ]]; then
         [[ -n $DOCKER_CLI ]] || stop 5 "tenant daemon" "no docker CLI on the host for the setup tool"
-        run ln -s "$DOCKER_CLI" "$TH/bin/docker" || stop 5 "tenant daemon" "cannot link $TH/bin/docker"
-        run chown -h "$TU:$TG" "$TH/bin/docker"
+        [[ ! -L $TH && ! -L $TH/bin ]] || stop 5 "tenant daemon" "refusing symlink in tenant home path ($TH/bin)"
+        run as_tenant ln -s "$DOCKER_CLI" "$TH/bin/docker" || stop 5 "tenant daemon" "cannot link $TH/bin/docker"
         state_add "file host $TH/bin/docker"
     fi
     dataroot=$TH/.local/share/docker
@@ -1466,14 +1475,18 @@ do_undo() {
         done < <(state_records rootless)
         while read -r _ _ p; do
             if [[ -z $TH || $p != "$TH/.local/share/docker" ]]; then undo_fail 5 "tenant daemon" "recorded data root $p does not match the tenant home"; continue; fi
-            if [[ -n $(state_records rootless) ]]; then undo_fail 5 "tenant daemon" "data root kept: the daemon is still installed"; continue; fi
-            if [[ -e $p ]]; then run rm -rf --one-file-system -- "$p"; fi
+            if [[ $DRY_RUN == 0 && -n $(state_records rootless) ]]; then undo_fail 5 "tenant daemon" "data root kept: the daemon is still installed"; continue; fi
+            if [[ -L $TH || -L $TH/.local || -L $TH/.local/share || -L $p ]]; then
+                undo_fail 5 "tenant daemon" "refusing symlink in tenant data root path $p"; continue
+            fi
+            if [[ -e $p ]]; then run as_tenant rm -rf --one-file-system -- "$p"; fi
             state_del "dataroot host $p"
             undo_line 5 "tenant daemon" "$(verb remove removed) data root $p (and the images in it)"
         done < <(state_records dataroot)
         while read -r _ _ f; do
             if [[ -z $TH || $(dirname -- "$f") != "$TH/bin" ]]; then undo_fail 5 "tenant daemon" "recorded file $f is not in the tenant's bin; left in place"; continue; fi
-            if [[ -e $f || -L $f ]]; then run rm -f -- "$f"; fi
+            if [[ -L $TH || -L $TH/bin ]]; then undo_fail 5 "tenant daemon" "refusing symlink in tenant bin path"; continue; fi
+            if [[ -e $f || -L $f ]]; then run as_tenant rm -f -- "$f"; fi
             state_del "file host $f"
             undo_line 5 "tenant daemon" "$(verb remove removed) $f"
         done < <(state_records file)
@@ -1499,7 +1512,7 @@ do_undo() {
         # Item 2.
         while read -r _ _ u p; do
             [[ $u == "$TENANT_USER" && $p == "$TH" ]] || { undo_fail 2 "tenant daemon user" "record for $u ($p) does not match"; continue; }
-            if [[ -n $(state_records rootless) || -n $(state_records linger) ]]; then
+            if [[ $DRY_RUN == 0 && ( -n $(state_records rootless) || -n $(state_records linger) ) ]]; then
                 undo_fail 2 "tenant daemon user" "kept: items 4 or 5 are not undone"; continue
             fi
             if [[ -n $TU ]] && systemctl is-active --quiet "user@$TU.service"; then

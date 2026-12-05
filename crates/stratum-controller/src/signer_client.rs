@@ -217,6 +217,19 @@ fn confirmed_state(state: KeyState) -> ConfirmedKeyState {
     }
 }
 
+/// Whether [`SignerBridge::sync_owner_keys`] may destroy `destroy_pending`
+/// keys immediately (only when the caller holds `Pods::writer`) or must defer
+/// destruction to the key sync worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DestroyKeys {
+    /// The caller holds `Pods::writer` (or the node has no pods), so key
+    /// destruction is safe with respect to backups.
+    Allow,
+    /// The caller does not hold `Pods::writer`; leave `destroy_pending` keys
+    /// for the key sync worker and wake it.
+    Defer,
+}
+
 impl SignerBridge {
     /// Creates a bridge for `socket` expecting `node_did`. `boot` is the
     /// signer's boot identifier when it answered at start, or `None` when
@@ -623,6 +636,7 @@ impl SignerBridge {
         generation: u64,
         operation_id: Option<&str>,
         now: UnixTime,
+        destroy: DestroyKeys,
     ) -> Result<(), SignerBridgeError> {
         let keys: Vec<AppKey> = store
             .app_keys()?
@@ -631,6 +645,10 @@ impl SignerBridge {
             .collect();
         for key in keys {
             if key.is_destroy_pending() {
+                if destroy == DestroyKeys::Defer {
+                    self.request_sync();
+                    continue;
+                }
                 let rev = key.key_rev().saturating_add(1);
                 if let Destroyed::Confirmed(resp) = self.destroy_final(&key.pk(), rev)? {
                     store.record_app_key_confirmation(

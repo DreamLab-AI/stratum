@@ -61,8 +61,8 @@
 //! only, never on the loopback router.
 //!
 //! **Lock order** (never reversed): the per-owner lock, then the writer
-//! lock, then the directory reservation, then the store lock; the store
-//! lock is never held across an `.await`.
+//! lock, then the store (`Core`) lock, then the directory reservation; the
+//! store lock is never held across an `.await`.
 //!
 //! # Member lifecycle (Step 3a)
 //!
@@ -379,6 +379,8 @@ pub use backup::{
     BACKUP_REFUSED_ACTION,
 };
 pub use boot::{BootError, BACKUP_STAGING_PREFIX, DATABASE_FILE_NAME, DEFAULT_LISTEN};
+#[cfg(debug_assertions)]
+pub use clock::FileClock;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use control::{ControlError, ADMIN_KEY_FILE_NAME, CANONICAL_ORIGIN_FILE_NAME};
 pub use directory::{

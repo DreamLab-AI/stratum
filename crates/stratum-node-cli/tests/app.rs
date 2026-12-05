@@ -464,9 +464,10 @@ fn e3b_7_a_read_back_mismatch_sends_no_consent_and_says_which_container() {
         "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n<#x> a acl:Authorization; acl:agent <did:nostr:{FRIEND_HEX}>; acl:accessTo </pods/{}/reports/>; acl:mode acl:Read, acl:Write, acl:Control.\n",
         pk()
     );
+    let other_bytes = other.into_bytes();
     gate.with(|st| {
         st.tamper_next_put
-            .insert(second.clone(), other.into_bytes())
+            .insert(second.clone(), other_bytes.clone())
     });
     let out = run(&fx, &gate, &["app", "install", APP_ID, "--yes"]);
     assert_eq!(
@@ -487,9 +488,11 @@ fn e3b_7_a_read_back_mismatch_sends_no_consent_and_says_which_container() {
     );
     let requests = gate.take();
     assert_eq!(consents(&requests), 0, "no consent after a mismatch");
-    // Both ACLs this run created were removed again.
+    // The confirmed earlier ACL is removed, while the mismatched ACL is left
+    // in place so rollback can never delete or overwrite a concurrent editor's
+    // ACL.
     assert_eq!(gate.stored(&acl_path("reports-input/")), None);
-    assert_eq!(gate.stored(&second), None);
+    assert_eq!(gate.stored(&second), Some(other_bytes));
 }
 
 #[test]

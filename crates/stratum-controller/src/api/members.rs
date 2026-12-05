@@ -492,17 +492,20 @@ pub(super) fn repair(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
             "provisioning failed: {err}"
         )));
     }
-    let outcome = app
-        .core()
-        .store
-        .repair_member(&mutation, did, state_response)
-        .map_err(member_error)?;
-    if let Outcome::Fresh { value, .. } = &outcome {
-        tracing::info!(member = %did, state = %value.state(), "member repaired");
-        if current.state() == MemberState::Reserved {
-            app.directory_changed();
+    let outcome = {
+        let mut core = app.core();
+        let outcome = core
+            .store
+            .repair_member(&mutation, did, state_response)
+            .map_err(member_error)?;
+        if let Outcome::Fresh { value, .. } = &outcome {
+            tracing::info!(member = %did, state = %value.state(), "member repaired");
+            if current.state() == MemberState::Reserved {
+                app.directory_changed();
+            }
         }
-    }
+        outcome
+    };
     pods.measurer.request(did);
     Ok(from_stored(outcome.into_response()))
 }

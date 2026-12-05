@@ -153,7 +153,7 @@ impl Session {
             operation = self.wait_provisioned(&gate, &key, &pod_url, options.wait)?;
         }
 
-        let (probe, probe_sha256) = self.probe(&gate, &key, &me)?;
+        let (probe, probe_sha256) = self.probe(&gate, &key, &me, options.wait)?;
         let profile = profile::ensure_profile(&gate, &key, Conflicting::Report)?;
         let card_path = profile_card_path(&me);
         profile.note(*self.output(), &card_path)?;
@@ -313,11 +313,16 @@ impl Session {
 
     /// Step 5: writes, reads back and deletes a probe resource; returns its
     /// path and the SHA-256 of what was written.
+    ///
+    /// Retries the initial `PUT` briefly on `403 forbidden` so a gate whose
+    /// member-directory long-poll is still catching up after provisioning
+    /// does not turn a completed provision into a spurious failure.
     fn probe(
         &self,
         gate: &GateClient,
         key: &NostrSecretKey,
         me: &DidNostr,
+        wait: Duration,
     ) -> Result<(PodPath, Sha256Digest), CliError> {
         let random = client::random_32()?;
         let name = format!("{PROBE_PREFIX}{}", hex::encode(&random[..8]));
@@ -327,15 +332,29 @@ impl Session {
         let content = format!("stratum join probe {}\n", hex::encode(&random[8..24]));
         let written = Sha256Digest::of(content.as_bytes());
 
-        let put = gate.fetch(
-            &Request::new("PUT", path.as_str(), ANY)
-                .with_body(content.as_bytes(), "text/plain")
-                .with_precondition(Precondition::CreateOnly),
-            Some(key),
-            MAX_RESPONSE_BYTES,
-        )?;
-        if !put.head.is_success() {
-            return Err(put.into_error(Route::Pod));
+        let deadline = Instant::now() + wait.min(Duration::from_secs(5));
+        let mut interval = Duration::from_millis(50);
+        loop {
+            let put = gate.fetch(
+                &Request::new("PUT", path.as_str(), ANY)
+                    .with_body(content.as_bytes(), "text/plain")
+                    .with_precondition(Precondition::CreateOnly),
+                Some(key),
+                MAX_RESPONSE_BYTES,
+            )?;
+            if put.head.is_success() {
+                break;
+            }
+            let err = put.into_error(Route::Pod);
+            let now = Instant::now();
+            if matches!(&err, CliError::Server { status: 403, code, .. } if code == "forbidden")
+                && now < deadline
+            {
+                thread::sleep(interval.min(deadline - now));
+                interval = (interval * 2).min(Duration::from_millis(500));
+                continue;
+            }
+            return Err(err);
         }
         let get = gate.fetch(
             &Request::new("GET", path.as_str(), ANY),
