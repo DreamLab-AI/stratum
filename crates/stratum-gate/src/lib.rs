@@ -937,9 +937,16 @@ async fn resolve_proxy_listen(listen: &ProxyListen) -> Result<Vec<SocketAddr>, S
     }
 }
 
-/// Accepts at most [`MAX_CONNECTIONS`] connections globally (and, for the
+/// Serves at most [`MAX_CONNECTIONS`] connections globally (and, for the
 /// proxy listener, at most `listener_permits` of them); each runs on its own
 /// task holding its permit(s).
+///
+/// A connection is accepted first and its permits taken afterwards, and the
+/// loop accepts no further connection until they are. An idle listener
+/// therefore holds no permit: several addresses that share one limit (a
+/// proxy host name that resolves to more than one) can together serve the
+/// whole of it, and at most one accepted connection per listener waits
+/// unread while the limit is reached.
 async fn accept_loop(
     listener: TcpListener,
     shared: Arc<Shared>,
@@ -949,6 +956,25 @@ async fn accept_loop(
     mut stop: oneshot::Receiver<()>,
 ) {
     loop {
+        let accepted = tokio::select! {
+            _ = &mut stop => return,
+            accepted = listener.accept() => accepted,
+        };
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(err) => {
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                ) {
+                    tracing::error!(error = %err, "accept failed");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                continue;
+            }
+        };
         let local_permit = match &listener_permits {
             Some(sem) => tokio::select! {
                 _ = &mut stop => return,
@@ -966,33 +992,12 @@ async fn accept_loop(
                 Err(_) => return,
             },
         };
-        let accepted = tokio::select! {
-            _ = &mut stop => return,
-            accepted = listener.accept() => accepted,
-        };
-        match accepted {
-            Ok((stream, _)) => {
-                let shared = Arc::clone(&shared);
-                tokio::spawn(async move {
-                    handler::serve_connection(shared, stream, kind).await;
-                    drop(global_permit);
-                    drop(local_permit);
-                });
-            }
-            Err(err) => {
-                drop(global_permit);
-                drop(local_permit);
-                if !matches!(
-                    err.kind(),
-                    std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::ConnectionReset
-                ) {
-                    tracing::error!(error = %err, "accept failed");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-        }
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            handler::serve_connection(shared, stream, kind).await;
+            drop(global_permit);
+            drop(local_permit);
+        });
     }
 }
 
@@ -1021,6 +1026,15 @@ mod tests {
         let addrs = gate.proxy_addrs().to_vec();
         assert_eq!(addrs.len(), 2, "both addresses bound");
         assert_eq!(gate.proxy_addr(), Some(addrs[0]), "first address");
+
+        // An idle listener holds no permit, or two addresses could serve
+        // only 15 between them.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            gate.proxy_permits.available_permits(),
+            MAX_PROXY_CONNECTIONS,
+            "idle addresses reserve nothing"
+        );
 
         let mut held = Vec::new();
         for i in 0..MAX_PROXY_CONNECTIONS {
