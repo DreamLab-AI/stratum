@@ -322,16 +322,21 @@ pub fn workspace_spec(
         read_only: false,
     }];
     if let Some(ref egress) = sockets.egress_socket {
+        // Bind-mount the parent directory rather than the individual socket
+        // file so host-side proxy restarts (which unlink and re-bind the
+        // socket inode) remain visible to long-lived workspace containers.
+        let (source, target) = socket_dir_mount(egress, "/run/egress", "/run/egress/egress.sock");
         mounts.push(BindMount {
-            source: egress.clone(),
-            target: "/run/egress/egress.sock".to_owned(),
+            source,
+            target,
             read_only: false,
         });
     }
     if let Some(ref memory) = sockets.memory_socket {
+        let (source, target) = socket_dir_mount(memory, "/run/memory", "/run/memory/memory.sock");
         mounts.push(BindMount {
-            source: memory.clone(),
-            target: "/run/memory/memory.sock".to_owned(),
+            source,
+            target,
             read_only: false,
         });
     }
@@ -368,6 +373,18 @@ pub fn workspace_spec(
         nano_cpus,
         log_driver: "none".to_owned(),
         restart_policy: "no".to_owned(),
+    }
+}
+
+/// Resolves a host Unix socket path (e.g. `/var/lib/stratum-egress/egress.sock`)
+/// to its parent directory mount so host-side service restarts that unlink and
+/// re-bind the socket inode remain visible inside long-lived containers.
+fn socket_dir_mount(socket_path: &str, dir_target: &str, file_target: &str) -> (String, String) {
+    match std::path::Path::new(socket_path).parent() {
+        Some(parent) if !parent.as_os_str().is_empty() && parent != std::path::Path::new("/") => {
+            (parent.to_string_lossy().into_owned(), dir_target.to_owned())
+        }
+        _ => (socket_path.to_owned(), file_target.to_owned()),
     }
 }
 
