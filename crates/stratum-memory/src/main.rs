@@ -51,7 +51,7 @@ impl SchemaMode {
     about = "Per-tenant external memory MCP sidecar backed by RuVector Postgres"
 )]
 struct Args {
-    /// Unix socket path to bind (e.g. /var/lib/stratum-memory/<owner>/memory.sock).
+    /// Unix socket path to bind (e.g. `/var/lib/stratum-memory/<owner>/memory.sock`).
     #[arg(long)]
     socket: PathBuf,
     /// Octal permissions for the Unix socket (default 0666; directory is owner-scoped).
