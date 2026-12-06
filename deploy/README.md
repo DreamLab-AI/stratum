@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.4 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.5 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -162,19 +162,19 @@ The runner refuses to start if the tenant daemon reports `live-restore` on, a cg
 The report application and the test probe are job images, built from this repository on the node's daemon and loaded into the tenant daemon by the administrator, as the tenant daemon user (contract, "Catalogue, manifest, consent"; host preparation item 8, which `prepare --image` also does):
 
 ```sh
-docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.4 .
-docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.4 .
-docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.4
-docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.4
+docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.5 .
+docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.5 .
+docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.5
+docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.5
 # then, as the tenant daemon user:
 docker load -i <archives>/report.tar
-docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.4   # the image ID to approve
+docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.5   # the image ID to approve
 ```
 
 Neither image declares a `VOLUME` (the runner and approval refuse one that does). Each has a manifest in `crates/stratum-report/manifests/` (`report.json`, `probe.json`); its `image_id` is a zero digest until the image is built. Put the loaded image's ID in before approving:
 
 ```sh
-jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.4)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
+jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.5)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
 stratum --key-file ./operator.nsec application add <manifest out>
 ```
 
