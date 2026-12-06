@@ -32,11 +32,11 @@ the image (preserving the runner's `image_has_volumes` contract).
 
 ---
 
-## 2. Default 7-Tab `tmux` Layout
+## 2. Default 8-Tab `tmux` Layout
 
 On first `stratum attach` (when the tenant's private tmux server at
 `/run/tmux/stratum.sock` has no session yet), `/usr/local/bin/stratum-workspace-attach`
-seeds seven named tabs inside the tenant's isolated tmux server and focuses
+seeds eight named tabs inside the tenant's isolated tmux server and focuses
 `alpha`:
 
 ### Monitoring Tabs (4)
@@ -59,7 +59,7 @@ seeds seven named tabs inside the tenant's isolated tmux server and focuses
 
 ### Persistence & Non-Destructive Reconnect
 
-- Detaching (`Ctrl-b d`) or losing SSH leaves all seven tabs and running
+- Detaching (`Ctrl-b d`) or losing SSH leaves all eight tabs and running
   processes alive inside the tenant's container.
 - Re-running `stratum attach` reattaches to the existing tmux session without
   disturbing any ad-hoc manual tabs or panes the tenant created.
