@@ -1291,7 +1291,10 @@ create_slot() { # NAME
     while ((attempt <= SLOT_ATTEMPTS)); do
         fallocate -l "$size" -- "$img" || stop 7 "workspace slots" "fallocate $img failed"
         chmod 0600 -- "$img"
-        mkfs.ext4 -q -F -m 0 "$img" || stop 7 "workspace slots" "mkfs.ext4 $img failed"
+        # Disable discard and lazy inode/journal init so neither mke2fs nor
+        # the kernel's ext4lazyinit thread (REQ_OP_WRITE_ZEROES -> loop
+        # FALLOC_FL_PUNCH_HOLE) punches holes into the fallocated slot image.
+        mkfs.ext4 -q -F -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 "$img" || stop 7 "workspace slots" "mkfs.ext4 $img failed"
         mount -o loop,nodev,nosuid,noexec -- "$img" "$mnt" || stop 7 "workspace slots" "mount of $img failed"
         TMP_MOUNT=$mnt
         usable=$(usable_bytes "$mnt")
@@ -1307,6 +1310,7 @@ create_slot() { # NAME
         umount -- "$mnt" || stop 7 "workspace slots" "cannot unmount $mnt"
         TMP_MOUNT=''
         size=$((size + (USABLE - usable) + USABLE / 100))
+        size=$(( ((size + 4095) / 4096) * 4096 ))
         attempt=$((attempt + 1))
     done
     ((ok)) || stop 7 "workspace slots" "$n is below $USABLE usable bytes after $SLOT_ATTEMPTS attempts; image removed"

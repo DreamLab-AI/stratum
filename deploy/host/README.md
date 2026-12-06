@@ -111,7 +111,7 @@ For each missing slot, `add-slots`:
    and xfs a preallocated file has no copy-on-write. Any other filesystem stops
    the run. An existing slot directory on btrfs without the `C` attribute also
    stops it;
-2. `fallocate`s the image (not sparse) at the usable size and runs `mkfs.ext4 -m 0`;
+2. `fallocate`s the image (not sparse) at the usable size and runs `mkfs.ext4 -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0` (disabling discard and lazy init so neither `mke2fs` nor `ext4lazyinit` punches holes into the preallocated file over a loop device);
 3. loop-mounts it with `nodev,nosuid,noexec` and measures the usable size as
    `f_bavail × f_frsize`;
 4. if the usable size is short, unmounts, enlarges the file by the shortfall
