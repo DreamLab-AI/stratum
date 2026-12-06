@@ -32,6 +32,6 @@ Local pods, isolated jobs, per-member interactive workspaces with default harnes
 
 ## Project resources
 
-- [Architecture diagrams](docs/diagrams/README.md) and [design decisions](docs/design/ADR.md)
+- [Architecture diagrams in VisionFlow](https://github.com/DreamLab-AI/VisionFlow/tree/main/docs/diagrams/stratum) and [design decisions](docs/design/ADR.md)
 - [Command-line reference](crates/stratum-node-cli/README.md) and [releases](https://github.com/DreamLab-AI/stratum/tags)
 - [Private security reporting](SECURITY.md) and [AGPL-3.0-only licence](LICENSE)
