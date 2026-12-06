@@ -43,12 +43,15 @@ if [ -n "$FRAME" ]; then
 fi
 
 # 3. Extract latest verified peer telemetry frames from federation inbox
-MSGS_JSON="$("$STRATUM_BIN" --key-file "$OPERATOR_KEY" --json federation messages 2>/dev/null || true)"
-if [ -n "$MSGS_JSON" ]; then
-  MSGS_JSON="$MSGS_JSON" python3 - "$TELEMETRY_DIR" << 'PY'
+MSGS_FILE="$(mktemp "${TMPDIR:-/tmp}/stratum-telemetry-msgs.XXXXXX")"
+trap 'rm -f "$MSGS_FILE"' EXIT
+"$STRATUM_BIN" --key-file "$OPERATOR_KEY" --json federation messages > "$MSGS_FILE" 2>/dev/null || true
+if [ -s "$MSGS_FILE" ]; then
+  python3 - "$TELEMETRY_DIR" "$MSGS_FILE" << 'PY'
 import json, os, re, sys
-out_dir = sys.argv[1]
-data = json.loads(os.environ.get("MSGS_JSON", "{}"))
+out_dir, msgs_path = sys.argv[1], sys.argv[2]
+with open(msgs_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
 seen = set()
 for entry in data.get("inbox", []):
     content = entry.get("content", "")

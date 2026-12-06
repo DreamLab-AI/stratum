@@ -167,3 +167,29 @@ and per-tenant MCP bridges:
   and accepts `--embed-url <http://.../v1/embeddings>` + `--embed-model <name>`
   (e.g. local Xinference `bge-small-en-v1.5`) to enable live HNSW cosine search
   and embedded writes while keeping the workspace container `network_mode: none`.
+
+---
+
+## 6. Containerised Targets, Socket Resilience & Host Launcher
+
+- **Distroless container targets (`deploy/Dockerfile`):** All 11 Stratum
+  runtime images build from the single multi-stage `deploy/Dockerfile` (every
+  binary `cargo-auditable`, digest-pinned `distroless/cc-debian12:nonroot`,
+  UID `65532`, no `VOLUME` except `node`):
+  - Core node & tenant stack: `node`, `signer`, `gate`, `pod`, `pod-proxy`,
+    `runner`, `report`, `probe`
+  - Step 4 federation & workspace sidecars: `relay` (`stratum-relay`),
+    `egress` (`stratum-egress-proxy`), `memory` (`stratum-memory`)
+  - Operators can run `egress` and `memory` either as distroless containers
+    (e.g. via `deploy/compose.memory.yml`) or as thin host-side systemd
+    bridges when sharing an existing host Postgres/Xinference stack.
+- **Socket parent-directory bind mounts:** `stratum-runner` bind-mounts the
+  **parent directories** (`/var/lib/stratum-egress` → `/run/egress` and
+  `/var/lib/stratum-memory/<owner>` → `/run/memory`) rather than individual
+  socket files, so restarting `stratum-egress-proxy` or `stratum-memory` on the
+  host (which unlinks and re-binds the socket inode) remains transparent to
+  long-lived workspace containers.
+- **Host convenience launcher:** Operators can install a one-line wrapper at
+  `/usr/local/bin/stratum-shell` (`stratum-shell [session]`) that invokes
+  `stratum --key-file <member.nsec> attach "${1:-main}" --origin <origin> --connect 127.0.0.1:7461`
+  to jump straight into the 8-tab workspace from any host terminal.
