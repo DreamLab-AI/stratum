@@ -17,7 +17,7 @@ tools = ["gcc", "g++", "cc", "c++", "clang", "clang++", "make", "cmake", "pkg-co
 
 [[layer]]
 name = "rust"
-tools = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver", "wasm-pack", "wasm-bindgen", "cargo-leptos"]
+tools = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver", "rust-analyzer", "wasm-pack", "wasm-bindgen", "cargo-leptos"]
 
 [[layer]]
 name = "node"
@@ -37,7 +37,10 @@ tools = ["latexmk", "pdflatex", "xelatex", "lualatex", "biber", "bibtex", "makeg
 
 [[layer]]
 name = "media"
-tools = ["ffmpeg", "ffprobe", "magick", "convert", "pngquant", "tesseract", "gdalwarp", "gdalinfo", "ogr2ogr"]
+# ffmpeg's GPU wrapper adds the host's /usr/lib to LD_LIBRARY_PATH (for the
+# NVIDIA driver); in the image that is Debian's glibc, so link the real
+# binaries beside it. GPU encoding is a sidecar's job here.
+tools = ["ffmpeg=.ffmpeg-wrapped", "ffprobe=.ffprobe-wrapped", "magick", "convert", "pngquant", "tesseract", "gdalwarp", "gdalinfo", "ogr2ogr"]
 
 [[layer]]
 name = "developer"
@@ -54,7 +57,7 @@ tools = ["claude", "codex", "agy", "opencode", "systemscape", "agentbox-sessions
 # Files outside the store that a bundled wrapper reads, copied to the same
 # path in the image.
 [extra]
-files = ["/opt/agentbox/scripts/mmdc-pele.cjs", "/opt/agentbox/scripts/pele-render.cjs"]
+files = ["/opt/agentbox/scripts/mmdc-pele.cjs", "/opt/agentbox/scripts/pele-render.cjs", "/opt/agentbox/skills/diagrams-as-code/scripts/lib/pele-static.cjs"]
 
 # Environment the toolchains expect, as on the bundling host; written into
 # the image as /etc/stratum/toolchain.env (values that are store paths are

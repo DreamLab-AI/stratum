@@ -1101,7 +1101,7 @@ action = "adapt"
 merge_into = ""
 class = "toolchain"
 tier0 = false
-commands = ["cargo", "rustup", "wasm-pack", "cargo-leptos", "node"]
+commands = ["cargo", "wasm-pack", "cargo-leptos", "node"]
 python = []
 node = ["@playwright/test"]
 sidecars = ["browsercontainer"]
@@ -1109,7 +1109,7 @@ mcp = ["stratum-memory"]
 credentials = []
 egress_hosts = ["docs.rs", "book.leptos.dev"]
 rewrites = ["mcp__claude-flow__memory_search / memory_store (lines ~154-156) -> mcp__stratum-memory__memory_search / memory_store, namespace project-state", "Cross-links to modern-web-guidance, open-design and design-audit must point at carried skills or be removed", "Playwright tests: use the browser-gpu sidecar rather than a local Playwright install, or keep @playwright/test as optional project dev dependency only", "Add the wasm32-unknown-unknown target to the rust toolchain notes"]
-notes = "Rust-first playbook, large reference set. Needs a Rust toolchain with the wasm32 target and cargo-leptos/trunk installed to /cache (crates.io via the proxy); the build output goes to /cache. Several of the audit's public hosts are just blog links."
+notes = "Rust-first playbook, large reference set. Needs a Rust toolchain with the wasm32 target and cargo-leptos/trunk installed to /cache (crates.io via the proxy); the build output goes to /cache. No rustup: the image's Nix Rust already carries the wasm32-unknown-unknown standard library. Several of the audit's public hosts are just blog links."
 
 [[skill]]
 name = "linkedin"

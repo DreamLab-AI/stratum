@@ -105,6 +105,10 @@ if [ "$WORKHORSE" = 1 ]; then
       /cache/xdg /cache/tmp /cache/codebase-memory
     export TMPDIR=/cache/tmp
   fi
+  # codebase-memory's daemon socket wants a directory it owns under a parent
+  # that is not world-writable (so not /tmp); the tmpfs home is that, and
+  # its socket does not outlive the worker.
+  mkdir -p -m 0700 "$HOME/.cbm-run"
   mkdir -p /workspace/.stratum
 fi
 

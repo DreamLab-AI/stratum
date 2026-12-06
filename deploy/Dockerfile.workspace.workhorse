@@ -75,6 +75,8 @@ ENV PATH=/opt/stratum/bin:/usr/local/bin:/usr/bin:/bin \
     PIP_CACHE_DIR=/cache/pip \
     XDG_CACHE_HOME=/cache/xdg \
     CBM_CACHE_DIR=/cache/codebase-memory \
+    CBM_RUNTIME_DIR=/home/stratum/.cbm-run \
+    AGENTBOX_CAD_HOME=/cache/cad \
     STRATUM_WORKSPACE_PROFILE=workhorse
 
 USER 65532:65532

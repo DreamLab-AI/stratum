@@ -284,18 +284,43 @@ fn write_opencode(
     previous: &[String],
 ) -> Result<()> {
     let mut root = read_json(path)?;
-    merge_servers(servers_obj(&mut root, "mcp"), servers, previous, |s| {
-        Some(match s {
+    // OpenCode 2 keeps servers under `mcp.servers`, in the shape its own
+    // `opencode mcp add` writes; entries this tool projected in the older
+    // flat `mcp.<name>` shape are removed so they cannot shadow the new ones.
+    let mcp = servers_obj(&mut root, "mcp");
+    for name in previous {
+        mcp.remove(name);
+    }
+    let slot = mcp.entry("servers").or_insert_with(|| json!({}));
+    if !slot.is_object() {
+        *slot = json!({});
+    }
+    let table = slot.as_object_mut().expect("object");
+    merge_servers(table, servers, previous, |s| {
+        let mut entry = Map::new();
+        match s {
             Server::Stdio { command, args, env } => {
                 let mut cmd = vec![command.clone()];
                 cmd.extend(args.iter().cloned());
-                json!({"type": "local", "command": cmd, "environment": env, "enabled": true})
+                entry.insert("type".into(), json!("local"));
+                entry.insert("command".into(), json!(cmd));
+                if !env.is_empty() {
+                    entry.insert("environment".into(), json!(env));
+                }
             }
             Server::Http { url, headers } => {
-                json!({"type": "remote", "url": url, "headers": headers, "enabled": true})
+                entry.insert("type".into(), json!("remote"));
+                entry.insert("url".into(), json!(url));
+                if !headers.is_empty() {
+                    entry.insert("headers".into(), json!(headers));
+                }
             }
-            Server::Sse { url } => json!({"type": "remote", "url": url, "enabled": true}),
-        })
+            Server::Sse { url } => {
+                entry.insert("type".into(), json!("remote"));
+                entry.insert("url".into(), json!(url));
+            }
+        }
+        Some(Value::Object(entry))
     });
     write_file(path, &serde_json::to_string_pretty(&root)?)
 }
@@ -448,21 +473,41 @@ mod tests {
         let p = dir.path().join("opencode.json");
         write_opencode(&p, &registry(), &[]).expect("merge");
         let v: Value = serde_json::from_str(&fs::read_to_string(&p).expect("read")).expect("json");
-        assert_eq!(v["mcp"]["skills"]["type"], "local");
+        assert_eq!(v["mcp"]["servers"]["skills"]["type"], "local");
         assert_eq!(
             v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
             Some(vec!["mcp".to_owned()]),
             "no key of ours at the top level"
         );
-        let keys: Vec<&String> = v["mcp"]["skills"]
+        // The shape `opencode mcp add` writes (OpenCode 2): no enabled or
+        // disabled flag, and no empty environment.
+        let keys: Vec<&String> = v["mcp"]["servers"]["skills"]
             .as_object()
             .expect("entry")
             .keys()
             .collect();
+        assert_eq!(keys, ["command", "type"], "only OpenCode's own keys");
+    }
+
+    #[test]
+    fn opencode_drops_entries_it_projected_in_the_old_flat_shape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("opencode.json");
+        fs::write(
+            &p,
+            r#"{"mcp":{"skills":{"type":"local","command":["x"],"enabled":true},"mine":{"type":"local","command":["y"]}}}"#,
+        )
+        .expect("seed");
+        write_opencode(&p, &registry(), &["skills".to_owned()]).expect("merge");
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).expect("read")).expect("json");
+        assert!(v["mcp"].get("skills").is_none(), "old flat entry removed");
         assert_eq!(
-            keys,
-            ["command", "enabled", "environment", "type"],
-            "only OpenCode's own keys"
+            v["mcp"]["mine"]["command"][0], "y",
+            "operator's own entry kept"
+        );
+        assert_eq!(
+            v["mcp"]["servers"]["skills"]["command"][0],
+            "stratum-skills"
         );
     }
 

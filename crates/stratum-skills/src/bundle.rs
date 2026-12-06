@@ -202,13 +202,29 @@ fn stage_layer(
     let mut roots = Vec::new();
     let mut pruned_env: Option<String> = None;
     let mut missing = Vec::new();
-    for tool in &layer.tools {
+    for spec in &layer.tools {
+        // `name=sibling` links NAME to the file SIBLING beside the resolved
+        // command instead of the command itself: the way past a host-specific
+        // wrapper (ffmpeg's GPU wrapper puts the host's /usr/lib on
+        // LD_LIBRARY_PATH, which in the image is Debian's glibc).
+        let (tool, sibling) = match spec.split_once('=') {
+            Some((t, s)) => (t, Some(s)),
+            None => (spec.as_str(), None),
+        };
         let Some(on_path) = which(tool) else {
-            missing.push(tool.clone());
+            missing.push(tool.to_owned());
             continue;
         };
-        let real =
+        let mut real =
             fs::canonicalize(&on_path).with_context(|| format!("resolve {}", on_path.display()))?;
+        if let Some(sibling) = sibling {
+            let beside = real
+                .parent()
+                .with_context(|| format!("{} has no directory", real.display()))?
+                .join(sibling);
+            real = fs::canonicalize(&beside)
+                .with_context(|| format!("resolve {spec}: {}", beside.display()))?;
+        }
         if !real.starts_with(STORE) {
             missing.push(format!("{tool} (not a store path: {})", real.display()));
             continue;
