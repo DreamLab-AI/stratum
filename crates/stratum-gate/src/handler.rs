@@ -7,16 +7,18 @@ use std::sync::Arc;
 use serde::Serialize;
 use stratum_node_core::{
     profile_owner, DidNostr, ErrorCode, PodPath, RequestTarget, Sha256Digest, UnverifiedRequest,
-    PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
+    ATTACH_TICKET_HEADER, PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
 };
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpStream, UnixStream};
 use tokio::time::Instant;
 
 use crate::directory::{
     Access, Directory, Ends, ListenerKind, ProfileRefusal, Standing, WriteRefusal,
 };
 use crate::http::{
-    parse_request_head, Conn, ConnectionEnd, HeadError, RequestHead, MAX_HEAD_BYTES,
+    parse_request_head, parse_response_head, Conn, ConnectionEnd, HeadError, RequestHead,
+    MAX_HEAD_BYTES, SESSION_STREAM_TARGET,
 };
 use crate::log::{Entry, RouteClass};
 use crate::ratelimit::AdmissionRoute;
@@ -51,8 +53,15 @@ const INSTALLATIONS_PREFIX: &str = "/api/v1/installations/";
 /// lower-case letters, digits and `-`. Never a lexical prefix, never a
 /// query: `/api/v1/installationsX`, a trailing `/`, an extra segment or a
 /// `?` is not a tenant route.
+/// The interactive session attach route (Step 4b).
+const SESSION_ATTACH_TARGET: &str = "/api/v1/sessions/attach";
+
 fn is_tenant_route(target: &str) -> bool {
-    if target == "/api/v1/catalogue" || target == "/api/v1/installations" {
+    if target == "/api/v1/catalogue"
+        || target == "/api/v1/installations"
+        || target == SESSION_ATTACH_TARGET
+        || target == SESSION_STREAM_TARGET
+    {
         return true;
     }
     let Some(rest) = target.strip_prefix(INSTALLATIONS_PREFIX) else {
@@ -565,10 +574,10 @@ async fn handle(
 /// The controller answers 404 for a listed method on a path it does not
 /// serve.
 fn tenant_methods(target: &str) -> (&'static [&'static str], &'static str) {
-    if target == "/api/v1/catalogue" {
-        (&["GET"], "GET")
-    } else {
-        (&["GET", "POST"], "GET, POST")
+    match target {
+        "/api/v1/catalogue" | SESSION_STREAM_TARGET => (&["GET"], "GET"),
+        SESSION_ATTACH_TARGET => (&["POST"], "POST"),
+        _ => (&["GET", "POST"], "GET, POST"),
     }
 }
 
@@ -674,7 +683,117 @@ async fn tenant(
             "payload_mismatch",
         )));
     }
+    if head.target == SESSION_STREAM_TARGET {
+        return relay_session_stream(shared, conn, head, entry, directory).await;
+    }
     send_to_controller(shared, conn, head, entry, directory, body).await
+}
+
+/// Forwards an authenticated WebSocket upgrade for `/api/v1/sessions/stream`
+/// to `tenant.sock`, relays a non-101 error cleanly, and on `101 Switching
+/// Protocols` pumps raw bytes bidirectionally until either side closes.
+async fn relay_session_stream(
+    shared: &Arc<Shared>,
+    conn: &mut Conn<TcpStream>,
+    head: &RequestHead,
+    entry: &mut Entry,
+    directory: &Directory,
+) -> Result<ConnectionEnd, Stop> {
+    let mut raw = format!(
+        "GET {SESSION_STREAM_TARGET} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
+        directory.origin.authority
+    )
+    .into_bytes();
+    for (src, dst) in [
+        ("authorization", "Authorization"),
+        ("sec-websocket-key", "Sec-WebSocket-Key"),
+        ("sec-websocket-version", "Sec-WebSocket-Version"),
+        (ATTACH_TICKET_HEADER, "X-Stratum-Attach-Ticket"),
+    ] {
+        if let Some(value) = head.get(src) {
+            raw.extend_from_slice(format!("{dst}: {value}\r\n").as_bytes());
+        }
+    }
+    raw.extend_from_slice(b"\r\n");
+
+    let mut upstream = tokio::time::timeout(
+        shared.timeouts.upstream,
+        UnixStream::connect(&shared.tenant_sock),
+    )
+    .await
+    .map_err(|_| Refusal::upstream(UpstreamError::Timeout, Side::Controller))?
+    .map_err(|_| Refusal::upstream(UpstreamError::Connect, Side::Controller))?;
+
+    tokio::time::timeout(shared.timeouts.upstream, upstream.write_all(&raw))
+        .await
+        .map_err(|_| Refusal::upstream(UpstreamError::Timeout, Side::Controller))?
+        .map_err(|_| Refusal::upstream(UpstreamError::Io, Side::Controller))?;
+
+    let mut upstream_buf = Vec::new();
+    let deadline = Instant::now() + shared.timeouts.upstream;
+    let head_end = loop {
+        if let Some(pos) = upstream_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if upstream_buf.len() > MAX_HEAD_BYTES {
+            return Err(Stop::Refuse(Refusal::upstream(
+                UpstreamError::Protocol,
+                Side::Controller,
+            )));
+        }
+        let mut chunk = [0u8; 2048];
+        let n = tokio::time::timeout_at(deadline, upstream.read(&mut chunk))
+            .await
+            .map_err(|_| Refusal::upstream(UpstreamError::Timeout, Side::Controller))?
+            .map_err(|_| Refusal::upstream(UpstreamError::Io, Side::Controller))?;
+        if n == 0 {
+            return Err(Stop::Refuse(Refusal::upstream(
+                UpstreamError::Protocol,
+                Side::Controller,
+            )));
+        }
+        upstream_buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head_bytes = &upstream_buf[..head_end];
+    let leftover_upstream = &upstream_buf[head_end + 4..];
+    let parsed = parse_response_head(head_bytes)
+        .ok_or_else(|| Refusal::upstream(UpstreamError::Protocol, Side::Controller))?;
+    entry.status = Some(parsed.status);
+
+    // Relay status line + headers back to the client.
+    conn.write_all_within(&upstream_buf[..head_end + 4], shared.timeouts.body)
+        .await
+        .map_err(|_| Stop::BodyStalled)?;
+
+    if parsed.status != 101 {
+        entry.decision = "session_stream_refused";
+        if !leftover_upstream.is_empty() {
+            let _ = conn
+                .write_all_within(leftover_upstream, shared.timeouts.body)
+                .await;
+        }
+        let mut rest = Vec::new();
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(shared.timeouts.upstream, upstream.read_to_end(&mut rest)).await
+        {
+            if !rest.is_empty() {
+                let _ = conn.write_all_within(&rest, shared.timeouts.body).await;
+            }
+        }
+        return Ok(ConnectionEnd::Close);
+    }
+
+    entry.decision = "session_stream_upgraded";
+    if !leftover_upstream.is_empty() {
+        let _ = conn.stream.write_all(leftover_upstream).await;
+    }
+    let leftover_client = conn.take_buffered();
+    if !leftover_client.is_empty() {
+        let _ = upstream.write_all(&leftover_client).await;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut conn.stream, &mut upstream).await;
+    Ok(ConnectionEnd::Close)
 }
 
 #[expect(

@@ -10,13 +10,15 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use stratum_node_cli::{
-    exit, parse_duration, ApplicationAction, ApplyOptions, CanonicalOrigin, CliError, Confirmation,
-    ConnectAddress, ExportOptions, GateTarget, InstallOptions, InviteOptions, JoinOptions,
-    LoopbackUrl, Output, OutputFormat, ProfileInitOptions, PutOptions, RemoveOptions, Session,
-    SetupOptions, SuspendOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT,
-    DEFAULT_URL,
+    exit, parse_duration, ApplicationAction, ApplyOptions, AttachOptions, CanonicalOrigin,
+    CliError, Confirmation, ConnectAddress, ExportOptions, GateTarget, InstallOptions,
+    InviteOptions, JoinOptions, LoopbackUrl, Output, OutputFormat, ProfileInitOptions, PutOptions,
+    RemoveOptions, Session, SetupOptions, SuspendOptions, WipeWorkspaceOptions, WriteCondition,
+    DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
-use stratum_node_core::{ApplicationId, DidNostr, InstallationId, InvitationId, WorkspaceMode};
+use stratum_node_core::{
+    ApplicationId, DidNostr, InstallationId, InvitationId, WorkspaceMode, DEFAULT_SESSION_NAME,
+};
 
 /// The exit-code table shown at the end of `--help`.
 const EXIT_CODES: &str = "\
@@ -207,6 +209,28 @@ enum Command {
     /// List every installation on the node: owner, application, state, key
     /// reasons, job counts and grant state (administrator).
     Installations,
+    /// Attach your terminal to your persistent interactive workspace (`tmux`
+    /// inside `/workspace`) through the gate (tenant).
+    Attach(AttachArgs),
+}
+
+#[derive(Debug, Args)]
+struct AttachArgs {
+    /// Private tmux session name inside the workspace worker (1..=32 ASCII
+    /// letters, digits, '-' or '_').
+    #[arg(default_value = DEFAULT_SESSION_NAME)]
+    session: String,
+
+    /// Explicit terminal width in columns (detected from TTY when omitted).
+    #[arg(long, value_name = "COLS")]
+    cols: Option<u16>,
+
+    /// Explicit terminal height in rows (detected from TTY when omitted).
+    #[arg(long, value_name = "ROWS")]
+    rows: Option<u16>,
+
+    #[command(flatten)]
+    gate: GateArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -980,19 +1004,7 @@ fn main() -> ExitCode {
             command: KeyCommand::Show,
         } => session.key_show(),
         Command::Status => session.status(),
-        Command::Config { command } => match command {
-            ConfigCommand::Schema => session.config_schema(),
-            ConfigCommand::Show => session.config_show(),
-            ConfigCommand::Preview(args) => {
-                session.config_preview(&args.changes.sets, args.changes.base_revision)
-            }
-            ConfigCommand::Apply(args) => session.config_apply(&ApplyOptions {
-                confirmation: args.confirmation(),
-                sets: args.changes.sets,
-                base_revision: args.changes.base_revision,
-                operation_id: args.operation_id,
-            }),
-        },
+        Command::Config { command } => run_config(&session, command),
         Command::Setup(args) => session.setup(&SetupOptions {
             confirmation: args.confirmation(),
             token_file: args.token_file,
@@ -1034,6 +1046,7 @@ fn main() -> ExitCode {
         Command::App { command } => run_app(&session, command),
         Command::Application { command } => run_application(&session, command),
         Command::Installations => session.installations(),
+        Command::Attach(args) => run_attach(&session, args),
         Command::Export(args) => args.gate.target().and_then(|target| {
             session.export(
                 &target,
@@ -1051,6 +1064,37 @@ fn main() -> ExitCode {
             ExitCode::from(err.exit_code())
         }
     }
+}
+
+/// Runs a `config` command.
+fn run_config(session: &Session, command: ConfigCommand) -> Result<u8, CliError> {
+    match command {
+        ConfigCommand::Schema => session.config_schema(),
+        ConfigCommand::Show => session.config_show(),
+        ConfigCommand::Preview(args) => {
+            session.config_preview(&args.changes.sets, args.changes.base_revision)
+        }
+        ConfigCommand::Apply(args) => session.config_apply(&ApplyOptions {
+            confirmation: args.confirmation(),
+            sets: args.changes.sets,
+            base_revision: args.changes.base_revision,
+            operation_id: args.operation_id,
+        }),
+    }
+}
+
+/// Runs an `attach` command.
+fn run_attach(session: &Session, args: AttachArgs) -> Result<u8, CliError> {
+    args.gate.target().and_then(|target| {
+        session.attach(
+            &target,
+            &AttachOptions {
+                session: args.session,
+                cols: args.cols,
+                rows: args.rows,
+            },
+        )
+    })
 }
 
 /// Runs an `invite` command.

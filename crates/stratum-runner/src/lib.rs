@@ -74,6 +74,7 @@ pub mod slots;
 pub mod time;
 pub mod validate;
 pub mod wipe;
+pub mod workspaces;
 
 #[cfg(test)]
 mod tests;

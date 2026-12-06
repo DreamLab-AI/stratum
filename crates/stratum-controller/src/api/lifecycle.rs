@@ -152,6 +152,7 @@ pub(super) fn suspend(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
         // signer's confirmation is recorded, so `enforced` still waits for
         // the keys.
         drop(core);
+        app.revoke_sessions(did);
         app.work().wake(&cause);
         crate::keysync::sync_owner_released(app, did, value.generation(), PendingKeys::Defer);
     }
@@ -253,6 +254,7 @@ pub(super) fn remove(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         // asked, and wake the enforcement worker first, so neither waits
         // for the signer.
         drop(core);
+        app.revoke_sessions(did);
         app.work().wake(&WakeCause::Suspension {
             owner: did,
             suspension,

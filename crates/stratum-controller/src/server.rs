@@ -10,7 +10,7 @@ use std::time::Duration;
 use stratum_node_core::DidNostr;
 use stratum_signer::wire::{CreateKeyRequest, LeaseId};
 use stratum_store::{Actor, ConfirmedKeyState, KeyConfirmation, NewAppKey, Store};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::backup::BackupStage;
@@ -494,6 +494,11 @@ pub(crate) struct AppInner {
     /// each through `App::slots`, `App::slot_lock` and `App::wiping`; the
     /// lock order is in `crate::work::slots`.
     pub(crate) slot_state: SlotShared,
+    /// Single-use interactive workspace attach tickets (Step 4b).
+    pub(crate) attach_tickets: crate::api::sessions::TicketStore,
+    /// Broadcast of member DIDs whose live interactive sessions must close
+    /// immediately (suspension, removal, cancellation).
+    pub(crate) session_revocations: broadcast::Sender<DidNostr>,
     /// Becomes `true` once shutdown starts; background tasks, long polls
     /// and drain waits watch it.
     pub(crate) shutdown: watch::Sender<bool>,
@@ -520,6 +525,13 @@ impl App {
         if let Some(pods) = &self.0.pods {
             pods.directory.bump();
         }
+    }
+
+    /// Invalidates pending attach tickets and signals all live interactive
+    /// workspace sessions for `owner` to close immediately.
+    pub(crate) fn revoke_sessions(&self, owner: DidNostr) {
+        self.0.attach_tickets.revoke_owner(owner);
+        let _ = self.0.session_revocations.send(owner);
     }
 
     /// The running canonical origin, or `None` while it is not set.
@@ -879,13 +891,10 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     }
     let (shutdown, _) = watch::channel(false);
     let (runner, proxy_view) = work_state(&options)?;
-    let (pods, sockets) = match pod_setup {
-        Some(setup) => {
-            let (pods, sockets) = assemble_pods(setup, &options)?;
-            (Some(pods), Some(sockets))
-        }
-        None => (None, None),
-    };
+    let (pods, sockets) = pod_setup
+        .map(|setup| assemble_pods(setup, &options))
+        .transpose()?
+        .unzip();
     let app = App(Arc::new(AppInner {
         core: Mutex::new(Core {
             store: booted.store,
@@ -909,6 +918,8 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         work_state: Arc::default(),
         enforce_state: Arc::default(),
         slot_state: SlotShared::default(),
+        attach_tickets: crate::api::sessions::TicketStore::default(),
+        session_revocations: broadcast::channel(64).0,
         shutdown,
         state_lock: Mutex::new(Some(state_lock)),
     }));

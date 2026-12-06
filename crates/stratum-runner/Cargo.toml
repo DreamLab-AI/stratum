@@ -43,8 +43,11 @@ axum = { workspace = true, features = ["query"] }
 # The only crate in the workspace that links bollard (E3b.34).
 bollard.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -333,6 +333,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/v1/admission/operation", get(operation_route))
         .route("/api/v1/admission/confirm", post(confirm_route))
         .merge(super::installations::router())
+        .merge(super::sessions::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(app.clone(), enforce))
@@ -416,8 +417,10 @@ async fn enforce(State(app): State<App>, request: Request, next: Next) -> Respon
     };
     secure(&mut response);
     tracing::info!(%method, %path, status = response.status().as_u16(), "tenant request");
-    if let Some(gate) = &gate {
-        gate.arm();
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(gate) = &gate {
+            gate.arm();
+        }
     }
     response
 }

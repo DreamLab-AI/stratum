@@ -239,6 +239,8 @@ pub struct Runner<B, C> {
     slots_config: SlotsConfig,
     /// The slots, for a runner started with any.
     pub(crate) slots: Option<SlotStore>,
+    /// Optional image ID for persistent interactive workspace workers (Step 4b).
+    pub(crate) workspace_image: Option<ImageId>,
 }
 
 impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
@@ -268,6 +270,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             pending: Arc::default(),
             slots_config: SlotsConfig::none(),
             slots: None,
+            workspace_image: None,
         })
     }
 
@@ -301,6 +304,19 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         runner.slots_config = slots.config().clone();
         runner.slots = Some(slots);
         Ok(runner)
+    }
+
+    /// Configures the image ID used for persistent interactive workspace
+    /// workers (`workspace/1`, Step 4b).
+    #[must_use]
+    pub fn with_workspace_image(mut self, image: Option<ImageId>) -> Self {
+        self.workspace_image = image;
+        self
+    }
+
+    /// The runner's resource ceilings.
+    pub(crate) fn ceilings(&self) -> &Ceilings {
+        &self.ceilings
     }
 
     /// The node DID.
@@ -652,9 +668,16 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         if let Some(refusal) = failed {
             return Err(refusal);
         }
-        let remaining = self
-            .owner_containers(owner)
-            .await?
+        let post_stop = self.owner_containers(owner).await?;
+        for facts in &post_stop {
+            if facts.labels.get(LABEL_ROLE).map(String::as_str)
+                == Some(stratum_work_wire::runner::ROLE_WORKSPACE)
+                && !facts.state.may_run()
+            {
+                let _ = self.backend.remove(&facts.id).await;
+            }
+        }
+        let remaining = post_stop
             .into_iter()
             .filter_map(|facts| {
                 let lease = facts.labels.get(LABEL_LEASE)?.parse::<LeaseId>().ok()?;

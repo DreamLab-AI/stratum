@@ -19,16 +19,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::{Path as UrlPath, RawQuery, State};
-use axum::http::StatusCode;
+use axum::extract::{Path as UrlPath, RawQuery, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hyper_util::rt::TokioIo;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use stratum_node_core::{DidNostr, ImageId};
 use stratum_work_wire::lease::LeaseId;
-use stratum_work_wire::runner::{ReserveRequest, WipeRequest};
+use stratum_work_wire::runner::{
+    attach_headers, is_slot_name, ReserveRequest, WipeRequest, WorkspaceEnsureRequest,
+    RUNNER_PTY_UPGRADE,
+};
 use tokio::net::UnixListener;
 use zeroize::Zeroizing;
 
@@ -38,6 +42,7 @@ use crate::refusal::Refusal;
 use crate::service::Runner;
 use crate::slots::ops::SlotRefusal;
 use crate::validate::{parse_create, MAX_CREATE_BYTES};
+use crate::workspaces::WorkspaceAttachArgs;
 
 /// The largest body of a slot route the runner reads. A reserve or wipe
 /// body is under 200 bytes.
@@ -239,6 +244,111 @@ async fn wrong_method() -> Response {
     .into_response()
 }
 
+async fn ensure_workspace<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    body: Body,
+) -> Response {
+    let request: WorkspaceEnsureRequest = match slot_body(body).await {
+        Ok(request) => request,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if !is_slot_name(&request.slot) {
+        return Refusal::bad_request("slot", "the slot name is malformed").into_response();
+    }
+    let result = runner.ensure_workspace(&request).await;
+    if let Err(refusal) = &result {
+        tracing::info!(
+            code = refusal.code,
+            field = refusal.field,
+            "workspace ensure refused"
+        );
+    }
+    answer(result)
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a str, Refusal> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Refusal::bad_request(name, "required header is missing or malformed"))
+}
+
+async fn attach_workspace<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    mut request: Request,
+) -> Response {
+    let upgrade_ok = request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(RUNNER_PTY_UPGRADE));
+    if !upgrade_ok {
+        return Refusal::bad_request("upgrade", "Upgrade: stratum-pty is required").into_response();
+    }
+    let args = match parse_attach_headers(request.headers()) {
+        Ok(args) => args,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let pty = match runner.open_workspace_pty(&args).await {
+        Ok(pty) => pty,
+        Err(refusal) => {
+            tracing::info!(
+                code = refusal.code,
+                field = refusal.field,
+                "workspace attach refused"
+            );
+            return refusal.into_response();
+        }
+    };
+    let on_upgrade = hyper::upgrade::on(&mut request);
+    let runner_for_task = Arc::clone(&runner);
+    tokio::spawn(async move {
+        if let Ok(upgraded) = on_upgrade.await {
+            let io = TokioIo::new(upgraded);
+            runner_for_task.relay_pty(io, pty).await;
+        }
+    });
+    match Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, RUNNER_PTY_UPGRADE)
+        .body(Body::empty())
+    {
+        Ok(resp) => resp,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+fn parse_attach_headers(headers: &HeaderMap) -> Result<WorkspaceAttachArgs, Refusal> {
+    let owner_hex = header_str(headers, attach_headers::OWNER)?;
+    let owner = DidNostr::from_hex(owner_hex)
+        .map_err(|_| Refusal::bad_request("owner", "owner is not 64 lower-case hex digits"))?;
+    let generation = header_str(headers, attach_headers::GENERATION)?
+        .parse::<u64>()
+        .map_err(|_| Refusal::bad_request("generation", "generation is not an integer"))?;
+    let slot = header_str(headers, attach_headers::SLOT)?;
+    if !is_slot_name(slot) {
+        return Err(Refusal::bad_request("slot", "slot name is malformed"));
+    }
+    let session = header_str(headers, attach_headers::SESSION)?.to_owned();
+    let cols = header_str(headers, attach_headers::COLS)?
+        .parse::<u16>()
+        .map_err(|_| Refusal::bad_request("cols", "cols is not a u16"))?;
+    let rows = header_str(headers, attach_headers::ROWS)?
+        .parse::<u16>()
+        .map_err(|_| Refusal::bad_request("rows", "rows is not a u16"))?;
+    Ok(WorkspaceAttachArgs {
+        owner,
+        generation,
+        slot: slot.to_owned(),
+        session,
+        cols,
+        rows,
+    })
+}
+
 /// The `runner.sock` routes.
 pub fn router<B: RuntimeBackend, C: CgroupReader>(runner: Arc<Runner<B, C>>) -> Router {
     Router::new()
@@ -253,6 +363,8 @@ pub fn router<B: RuntimeBackend, C: CgroupReader>(runner: Arc<Runner<B, C>>) -> 
         .route("/v1/owners/{pk}/stop", post(stop_owner::<B, C>))
         .route("/v1/slots/{slot}/reserve", post(reserve::<B, C>))
         .route("/v1/slots/{slot}/wipe", post(wipe::<B, C>))
+        .route("/v1/workspaces/ensure", post(ensure_workspace::<B, C>))
+        .route("/v1/workspaces/attach", get(attach_workspace::<B, C>))
         .fallback(no_route)
         .method_not_allowed_fallback(wrong_method)
         .with_state(runner)

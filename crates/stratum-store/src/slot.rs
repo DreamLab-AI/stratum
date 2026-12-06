@@ -976,6 +976,60 @@ impl Store {
         Ok(Some(reserved))
     }
 
+    /// Reserves a workspace slot for an `active` member in `generation`
+    /// without requiring an active application installation (Step 4b
+    /// interactive workspace attach).
+    ///
+    /// If `(owner, generation)` already holds a `reserved` or `assigned`
+    /// slot, returns it without writing. If a blocked or quarantined slot
+    /// holds or names the pair, returns [`SlotError::InvalidTransition`].
+    /// Otherwise moves the first `free` slot (by name) among `slots` to
+    /// `reserved` and appends `workspace.reserved` (actor
+    /// [`Actor::Principal`]). Returns `Ok(None)` when no candidate is
+    /// `free`.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotError::OwnerMismatch`] when the owner is not an `active`
+    /// member in `generation`, [`SlotError::InvalidTransition`] when a
+    /// blocked or quarantined slot names the pair, and
+    /// [`SlotError::Database`].
+    pub fn reserve_workspace_slot(
+        &mut self,
+        owner: DidNostr,
+        generation: u64,
+        slots: &[&str],
+        now: UnixTime,
+    ) -> Result<Option<WorkspaceSlot>, SlotError> {
+        let tx = self.write()?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM member \
+             WHERE did = ?1 AND generation = ?2 AND state = 'active')",
+            params![owner.to_string(), to_sql_int(generation)?],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Err(SlotError::OwnerMismatch);
+        }
+        let reserved = match reserve_for(
+            &tx,
+            (owner, generation),
+            slots,
+            Actor::Principal(owner),
+            &AuditDetail::new(),
+            now,
+        )? {
+            Reservation::Reserved(slot) => {
+                tx.commit()?;
+                Some(slot)
+            }
+            Reservation::Held(held) => Some(held),
+            Reservation::Blocked(from) => return Err(SlotError::InvalidTransition { from }),
+            Reservation::NoCandidate => None,
+        };
+        Ok(reserved)
+    }
+
     /// Records that the runner checked a reserved slot empty and wrote its
     /// marker: `reserved → assigned` for exactly that owner and
     /// generation, storing the sizes the runner measured.

@@ -25,10 +25,12 @@ use stratum_node_core::{DidNostr, ImageId, WorkspaceMode};
 use stratum_work_wire::runner::{
     container_name, slot_container_name, CreateRequest, SlotRole, LABEL_GENERATION,
     LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE,
-    LABEL_SLOT, PROFILE_VERSION, WIPE_PROFILE_VERSION, WIPE_REPORT_TARGET, WORKSPACE_TARGET,
+    LABEL_SLOT, PROFILE_VERSION, ROLE_WORKSPACE, WIPE_PROFILE_VERSION, WIPE_REPORT_TARGET,
+    WORKSPACE_PROFILE_VERSION, WORKSPACE_TARGET,
 };
 
 use crate::backend::{BindMount, ContainerSpec, SpecEnv};
+use crate::validate::Ceilings;
 
 /// The user every job runs as, overriding the image's own `User`.
 pub const JOB_USER: &str = "65532:65532";
@@ -220,6 +222,111 @@ pub fn oneoff_spec(
         memory_swap: ONEOFF_MEMORY_BYTES,
         pids_limit: ONEOFF_PIDS,
         nano_cpus: ONEOFF_NANO_CPUS,
+        log_driver: "none".to_owned(),
+        restart_policy: "no".to_owned(),
+    }
+}
+
+/// Deterministic container name of a member's persistent workspace worker:
+/// `stratum-<node tag>-ws-<owner16>-g<generation>`.
+pub fn workspace_container_name(node: &DidNostr, owner: &DidNostr, generation: u64) -> String {
+    let node_hex = node.to_hex();
+    let owner_hex = owner.to_hex();
+    format!(
+        "stratum-{}-ws-{}-g{generation}",
+        &node_hex[..16],
+        &owner_hex[..16]
+    )
+}
+
+/// Default interactive workspace worker ceilings (clamped to the runner's own
+/// configured ceilings): 2 CPUs, 2 GiB memory (no swap), 256 processes,
+/// 256 MiB `/tmp`, 16 MiB `/run/tmux`, 64 MiB `/home/stratum`.
+const WORKSPACE_DEFAULT_CPUS_MILLI: u32 = 2_000;
+const WORKSPACE_DEFAULT_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const WORKSPACE_DEFAULT_PIDS: u64 = 256;
+const WORKSPACE_DEFAULT_TMP_BYTES: u64 = 256 * 1024 * 1024;
+const WORKSPACE_TMUX_TMPFS_BYTES: u64 = 16 * 1024 * 1024;
+const WORKSPACE_HOME_TMPFS_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Builds the hardened `workspace/1` container specification for a member's
+/// persistent interactive workspace worker (Step 4b).
+///
+/// The container runs as `65532:65532` with a read-only root filesystem,
+/// every capability dropped, `no-new-privileges`, `network_mode: none`,
+/// private IPC/PID/cgroup namespaces, logging off, no restart policy,
+/// writable tmpfs mounts for `/tmp`, `/run/tmux` and `/home/stratum`, and
+/// only this owner's assigned workspace slot mounted read-write at
+/// `/workspace`. Its idle PID 1 traps `SIGTERM`/`SIGINT` so suspension stops
+/// the worker immediately without waiting for the 10 s stop grace.
+pub fn workspace_spec(
+    node: &DidNostr,
+    owner: &DidNostr,
+    generation: u64,
+    slot: &str,
+    slot_source: &str,
+    image: &ImageId,
+    ceilings: &Ceilings,
+) -> ContainerSpec {
+    let cpus_milli = ceilings.cpus_milli.min(WORKSPACE_DEFAULT_CPUS_MILLI);
+    let nano_cpus = signed(u64::from(cpus_milli).saturating_mul(1_000_000));
+    let memory = signed(ceilings.memory_bytes.min(WORKSPACE_DEFAULT_MEMORY_BYTES));
+    let pids_limit = signed(ceilings.pids.min(WORKSPACE_DEFAULT_PIDS));
+    let tmp_bytes = ceilings.tmp_bytes.min(WORKSPACE_DEFAULT_TMP_BYTES);
+
+    let labels = BTreeMap::from([
+        (LABEL_NODE.to_owned(), node.to_string()),
+        (LABEL_OWNER.to_owned(), owner.to_hex()),
+        (LABEL_GENERATION.to_owned(), generation.to_string()),
+        (LABEL_SLOT.to_owned(), slot.to_owned()),
+        (LABEL_ROLE.to_owned(), ROLE_WORKSPACE.to_owned()),
+        (
+            LABEL_PROFILE.to_owned(),
+            WORKSPACE_PROFILE_VERSION.to_owned(),
+        ),
+    ]);
+    let tmpfs = BTreeMap::from([
+        (
+            "/tmp".to_owned(),
+            format!("size={tmp_bytes},nosuid,nodev,uid=65532,gid=65532,mode=0700"),
+        ),
+        (
+            "/run/tmux".to_owned(),
+            format!("size={WORKSPACE_TMUX_TMPFS_BYTES},noexec,nosuid,nodev,uid=65532,gid=65532,mode=0700"),
+        ),
+        (
+            "/home/stratum".to_owned(),
+            format!("size={WORKSPACE_HOME_TMPFS_BYTES},nosuid,nodev,uid=65532,gid=65532,mode=0700"),
+        ),
+    ]);
+    ContainerSpec {
+        name: workspace_container_name(node, owner, generation),
+        image: image.clone(),
+        labels,
+        env: SpecEnv::default(),
+        cmd: vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done".to_owned(),
+        ],
+        user: JOB_USER.to_owned(),
+        readonly_rootfs: true,
+        cap_drop: vec!["ALL".to_owned()],
+        security_opt: vec!["no-new-privileges".to_owned()],
+        network_mode: "none".to_owned(),
+        ipc_mode: "private".to_owned(),
+        pid_mode: String::new(),
+        cgroupns_mode: "private".to_owned(),
+        mounts: vec![BindMount {
+            source: slot_source.to_owned(),
+            target: WORKSPACE_TARGET.to_owned(),
+            read_only: false,
+        }],
+        tmpfs,
+        memory,
+        memory_swap: memory,
+        pids_limit,
+        nano_cpus,
         log_driver: "none".to_owned(),
         restart_policy: "no".to_owned(),
     }

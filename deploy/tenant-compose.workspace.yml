@@ -11,12 +11,18 @@
 #
 # Two more variables, beside the base file's; Compose refuses to start while
 # either is unset:
-#   STRATUM_WORKSPACE_ROOT  the workspace root as the tenant daemon resolves
-#                           it: the --workspace-root given to the host script
-#   STRATUM_SLOTS           the slot names, comma-separated, such as
-#                           slot0,slot1,slot2 (`add-slots` prints the value).
-#                           Not the host script's STRATUM_SLOTS, which is a
-#                           count and lives in the host env file
+#   STRATUM_WORKSPACE_ROOT   the workspace root as the tenant daemon resolves
+#                            it: the --workspace-root given to the host script
+#   STRATUM_SLOTS            the slot names, comma-separated, such as
+#                            slot0,slot1,slot2 (`add-slots` prints the value).
+#                            Not the host script's STRATUM_SLOTS, which is a
+#                            count and lives in the host env file
+#
+# Optional (Step 4b interactive workspaces):
+#   STRATUM_WORKSPACE_IMAGE  local image ID (`sha256:<64 hex>`) of the
+#                            `deploy/Dockerfile.workspace` image loaded in the
+#                            tenant daemon. Leave unset to keep interactive
+#                            workspace attach disabled.
 #
 # The node's limits.workspace_bytes_per_tenant must equal the --usable-size
 # the slots were made with: a slot that shows less is never reserved.
@@ -58,6 +64,7 @@ services:
       - --workspace-source
       - ${STRATUM_WORKSPACE_ROOT:?set STRATUM_WORKSPACE_ROOT to the host script's --workspace-root}
       - --slots=${STRATUM_SLOTS:?set STRATUM_SLOTS to the slot names, such as slot0,slot1}
+      - --workspace-image=${STRATUM_WORKSPACE_IMAGE:-}
     volumes:
       # Read-write: the runner writes each slot's marker beside it, in
       # markers/, and stats each slot. It cannot read inside a slot (its

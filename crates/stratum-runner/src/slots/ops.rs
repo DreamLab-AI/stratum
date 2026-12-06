@@ -335,6 +335,47 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         })
     }
 
+    /// Verifies that `slot` is configured, not busy/wiping, carries a healthy
+    /// marker matching `(owner, generation)` for this node with no wipe begun,
+    /// and passes its filesystem probe.
+    ///
+    /// # Errors
+    ///
+    /// 400 `bad_request` if the slot is not configured; 409 `conflict` while a
+    /// reserve or check is running; 409 `workspace_mismatch` for a missing,
+    /// wrong or wiping marker, or a filesystem problem.
+    pub(crate) fn check_owned_slot(
+        &self,
+        slot: &str,
+        owner: DidNostr,
+        generation: u64,
+    ) -> Result<(String, SlotFacts), Refusal> {
+        let store = self.slot_store(slot).map_err(|_| {
+            Refusal::bad_request("workspace", "the slot is not in the runner's list")
+        })?;
+        match store.activity(slot) {
+            Some(Activity::Wipe) => return Err(mismatch(FIELD_MARKER)),
+            Some(Activity::Reserve | Activity::Check) => return Err(BUSY),
+            None => {}
+        }
+        let marker = match store.markers().read(slot, &self.node) {
+            MarkerRead::Present(marker) => marker,
+            MarkerRead::Absent => return Err(mismatch(FIELD_MARKER)),
+            MarkerRead::Unreadable => return Err(problem(SlotProblem::MarkerUnreadable)),
+            MarkerRead::OtherNode => return Err(problem(SlotProblem::MarkerOtherNode)),
+        };
+        let wanted = SlotMarker { owner, generation };
+        if marker.identity() != Some(wanted) || marker.wipe_begun_at.is_some() {
+            return Err(mismatch(FIELD_MARKER));
+        }
+        let facts = store.facts(slot)?;
+        if let Some(found) = facts.problem(marker.recorded().as_ref()) {
+            return Err(problem(found));
+        }
+        let (source, _) = store.sources(slot)?;
+        Ok((source, facts))
+    }
+
     /// The workspace a create mounts and its bind source, once the slot
     /// has been shown to be the create's owner's. Call it under the
     /// owner's turn.
@@ -352,34 +393,8 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         let Some(workspace) = &request.workspace else {
             return Ok(None);
         };
-        let slot = workspace.slot.as_str();
-        // Validation accepted the slot, so it is configured.
-        let store = self.slot_store(slot).map_err(|_| {
-            Refusal::bad_request("workspace", "the slot is not in the runner's list")
-        })?;
-        match store.activity(slot) {
-            Some(Activity::Wipe) => return Err(mismatch(FIELD_MARKER)),
-            Some(Activity::Reserve | Activity::Check) => return Err(BUSY),
-            None => {}
-        }
-        let marker = match store.markers().read(slot, &self.node) {
-            MarkerRead::Present(marker) => marker,
-            MarkerRead::Absent => return Err(mismatch(FIELD_MARKER)),
-            MarkerRead::Unreadable => return Err(problem(SlotProblem::MarkerUnreadable)),
-            MarkerRead::OtherNode => return Err(problem(SlotProblem::MarkerOtherNode)),
-        };
-        let wanted = SlotMarker {
-            owner: request.owner,
-            generation: request.generation,
-        };
-        if marker.identity() != Some(wanted) || marker.wipe_begun_at.is_some() {
-            return Err(mismatch(FIELD_MARKER));
-        }
-        let facts = store.facts(slot)?;
-        if let Some(found) = facts.problem(marker.recorded().as_ref()) {
-            return Err(problem(found));
-        }
-        let (source, _) = store.sources(slot)?;
+        let (source, facts) =
+            self.check_owned_slot(workspace.slot.as_str(), request.owner, request.generation)?;
         Ok(Some((workspace, source, facts)))
     }
 

@@ -25,6 +25,7 @@ mod members;
 mod policy;
 mod proxy;
 mod public;
+pub(crate) mod sessions;
 mod setup;
 mod tenant;
 mod wire;

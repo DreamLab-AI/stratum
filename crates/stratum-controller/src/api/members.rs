@@ -467,6 +467,9 @@ pub(super) fn cancel(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
         .store
         .cancel_member(&mutation, did, grace, state_response)
         .map_err(member_error)?;
+    if matches!(outcome, Outcome::Fresh { .. }) {
+        app.revoke_sessions(did);
+    }
     Ok(from_stored(outcome.into_response()))
 }
 

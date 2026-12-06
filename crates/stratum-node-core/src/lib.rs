@@ -126,6 +126,7 @@ mod request;
 mod schedule;
 mod schnorr;
 mod secret;
+mod sessions;
 mod workspace;
 
 pub use admission::{
@@ -178,6 +179,11 @@ pub use schedule::{
     MIN_SCHEDULE_SECS,
 };
 pub use secret::{NostrSecretKey, ParseKeyError, SignError};
+pub use sessions::{
+    clamp_term_size, is_valid_session_name, ws, AttachControl, AttachRequest, AttachTicketResponse,
+    ATTACH_TICKET_HEADER, DEFAULT_SESSION_NAME, DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS,
+    MAX_SESSION_NAME_LEN, MAX_TERM_DIM, MAX_WS_PAYLOAD_BYTES,
+};
 pub use workspace::{
     MarkerView, QuarantineView, ReinstateSlotRequest, ReinstateSlotResponse, SlotEntry,
     SlotListResponse, SlotRunnerView, WipeBlockedEntry, WipeWorkspaceRequest,

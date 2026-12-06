@@ -74,6 +74,13 @@ pub const LABEL_ROLE: &str = "org.stratum.role";
 pub const LABEL_RUNNER: &str = "org.stratum.runner";
 /// The versioned profile of a wipe or check container.
 pub const WIPE_PROFILE_VERSION: &str = "wipe/1";
+/// The versioned profile of a persistent interactive workspace worker (Step 4b).
+pub const WORKSPACE_PROFILE_VERSION: &str = "workspace/1";
+/// Value of [`LABEL_ROLE`] on a workspace worker container.
+pub const ROLE_WORKSPACE: &str = "workspace";
+/// HTTP `Upgrade` protocol token spoken over `runner.sock` for
+/// `GET /v1/workspaces/attach`.
+pub const RUNNER_PTY_UPGRADE: &str = "stratum-pty";
 /// Where a slot is mounted in a job, wipe or check container.
 pub const WORKSPACE_TARGET: &str = "/workspace";
 /// Where a wipe or check container's report file is mounted.
@@ -1227,4 +1234,80 @@ impl RunnerClient {
         let body = serde_json::to_vec(request).map_err(|_| ClientError::Protocol)?;
         self.post(&format!("/v1/slots/{slot}/wipe"), Some(&body))
     }
+
+    /// `POST /v1/workspaces/ensure`: starts or reuses the owner's persistent
+    /// workspace worker container with their assigned slot mounted at
+    /// [`WORKSPACE_TARGET`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InvalidSlot`] when `request.slot` is malformed;
+    /// [`ClientError::Refused`] with `workspace_unavailable`, `workspace_mismatch`,
+    /// `image_absent` or `image_has_volumes`; [`ClientError::Io`] or
+    /// [`ClientError::Protocol`].
+    pub fn ensure_workspace(
+        &self,
+        request: &WorkspaceEnsureRequest,
+    ) -> Result<WorkspaceEnsured, ClientError> {
+        if !is_slot_name(&request.slot) {
+            return Err(ClientError::InvalidSlot);
+        }
+        let body = serde_json::to_vec(request).map_err(|_| ClientError::Protocol)?;
+        self.post("/v1/workspaces/ensure", Some(&body))
+    }
+}
+
+/// Request body of `POST /v1/workspaces/ensure`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceEnsureRequest {
+    /// Owner's `did:nostr`, serialised as 64 lower-case hex digits.
+    #[serde(with = "hex_pk")]
+    pub owner: DidNostr,
+    /// Owner's membership generation.
+    pub generation: u64,
+    /// Workspace slot assigned to `(owner, generation)`.
+    pub slot: String,
+}
+
+/// Response body of `POST /v1/workspaces/ensure`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceEnsured {
+    /// Full container ID of the running workspace worker.
+    pub container_id: String,
+    /// Workspace slot mounted at `/workspace`.
+    pub slot: String,
+    /// `true` when an existing running workspace worker was reused.
+    pub reused: bool,
+}
+
+/// Header names carried on `GET /v1/workspaces/attach` (`Upgrade: stratum-pty`)
+/// over `runner.sock`.
+pub mod attach_headers {
+    /// Owner's 64-char hex pubkey.
+    pub const OWNER: &str = "x-stratum-owner";
+    /// Owner's membership generation (decimal `u64`).
+    pub const GENERATION: &str = "x-stratum-generation";
+    /// Assigned workspace slot name.
+    pub const SLOT: &str = "x-stratum-slot";
+    /// Private tmux session name.
+    pub const SESSION: &str = "x-stratum-session";
+    /// Initial terminal columns.
+    pub const COLS: &str = "x-stratum-cols";
+    /// Initial terminal rows.
+    pub const ROWS: &str = "x-stratum-rows";
+}
+
+/// Binary frame tags on the upgraded `stratum-pty` stream over `runner.sock`.
+///
+/// Each frame is `[tag: u8][len: u32 BE][payload: len bytes]`.
+pub mod pty_frame {
+    /// Raw PTY stdin/stdout bytes (`len <= 65536`).
+    pub const DATA: u8 = 0x01;
+    /// Terminal resize (`len == 4`, `[cols: u16 BE][rows: u16 BE]`).
+    pub const RESIZE: u8 = 0x02;
+    /// End of stream (`len == 0`).
+    pub const EOF: u8 = 0x03;
+    /// Maximum payload length for a single PTY frame: 64 KiB.
+    pub const MAX_LEN: usize = 64 * 1024;
 }

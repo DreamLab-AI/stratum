@@ -1,0 +1,866 @@
+//! Interactive workspace session routes on `tenant.sock` (Step 4b Slice 1):
+//!
+//! | Route | Does |
+//! |---|---|
+//! | `POST /api/v1/sessions/attach` | ensures member's slot & workspace worker, mints a single-use attach ticket |
+//! | `GET /api/v1/sessions/stream` | upgrades to RFC 6455 WebSocket and bridges to the runner's `stratum-pty` stream |
+//!
+//! Every route runs on `tenant.sock` (never loopback), verifies NIP-98 against
+//! `<canonical_origin><path>`, and requires an `active` member (`suspended` →
+//! 403 `suspended`, anyone else → 403). Live streams subscribe to
+//! [`AppInner::session_revocations`](crate::server::AppInner) before consuming
+//! the ticket, so suspending, removing, or cancelling the owner closes active
+//! attachments immediately.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::header::{self, HeaderName};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Router};
+use hyper::upgrade::OnUpgrade;
+use hyper_util::rt::TokioIo;
+use stratum_node_core::{
+    clamp_term_size, is_valid_session_name, ws, AttachControl, AttachRequest, AttachTicketResponse,
+    DidNostr, ErrorCode, MemberState, UnixTime, ATTACH_TICKET_HEADER, MAX_WS_PAYLOAD_BYTES,
+};
+use stratum_store::{SlotError, SlotState};
+use stratum_work_wire::runner::{
+    attach_headers, pty_frame, ClientError, WorkspaceEnsureRequest, RUNNER_PTY_UPGRADE,
+};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::UnixStream;
+use tokio::sync::{broadcast, watch};
+
+use super::context::RequestCtx;
+use super::error::{json, ApiError};
+use super::{blocking, parse_body};
+use crate::runner_client::RunnerHandle;
+use crate::server::App;
+use crate::work::slots::{self, Finished};
+
+/// Lifetime of a single-use attach ticket: 30 seconds.
+const TICKET_TTL_SECS: u64 = 30;
+/// Maximum outstanding attach tickets held in memory at once.
+const MAX_TICKETS: usize = 256;
+/// Timeout for connecting to `runner.sock` and reading its `101` upgrade head.
+const RUNNER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum size of the runner's HTTP/1.1 `101` response head.
+const MAX_RUNNER_HEAD: usize = 8 * 1024;
+/// Timeout waiting for hyper to complete the HTTP/1.1 client upgrade.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on buffered undecoded WebSocket bytes per live stream.
+const MAX_WS_BUF: usize = MAX_WS_PAYLOAD_BYTES * 2;
+/// Upper bound on buffered runner PTY bytes per live stream.
+const MAX_RUNNER_BUF: usize = pty_frame::MAX_LEN * 2;
+/// Size of one socket read chunk during PTY bridging.
+const READ_BUF_LEN: usize = 8 * 1024;
+
+type Ctx = Extension<Arc<RequestCtx>>;
+
+/// One issued, single-use interactive workspace attach ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttachTicket {
+    owner: DidNostr,
+    generation: u64,
+    suspension: u64,
+    slot: String,
+    session: String,
+    cols: u16,
+    rows: u16,
+    expires_at: UnixTime,
+}
+
+/// Outcome of attempting to consume an attach ticket.
+#[derive(Debug)]
+enum TakeTicket {
+    /// Ticket matched `signer`, was unexpired, and has been atomically consumed.
+    Valid(AttachTicket),
+    /// Ticket exists and is unexpired, but belongs to another member (left untouched).
+    WrongOwner,
+    /// Ticket is missing, already consumed, or expired.
+    MissingOrExpired,
+}
+
+/// In-memory store of single-use attach tickets.
+#[derive(Debug, Default)]
+pub(crate) struct TicketStore {
+    inner: Mutex<HashMap<String, AttachTicket>>,
+}
+
+impl TicketStore {
+    /// Inserts a newly minted ticket after sweeping expired entries.
+    /// Returns `false` if the store is full.
+    fn insert(&self, token: String, ticket: AttachTicket, now: UnixTime) -> bool {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, entry| entry.expires_at > now);
+        if map.len() >= MAX_TICKETS {
+            return false;
+        }
+        map.insert(token, ticket);
+        true
+    }
+
+    /// Atomically validates and consumes `token` for `signer`.
+    /// A ticket belonging to another owner is NOT removed.
+    fn take(&self, token: &str, signer: DidNostr, now: UnixTime) -> TakeTicket {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, entry| entry.expires_at > now);
+        match map.get(token) {
+            None => TakeTicket::MissingOrExpired,
+            Some(entry) if entry.owner != signer => TakeTicket::WrongOwner,
+            Some(_) => map
+                .remove(token)
+                .map_or(TakeTicket::MissingOrExpired, TakeTicket::Valid),
+        }
+    }
+
+    /// Invalidates all pending attach tickets belonging to `owner`.
+    pub(crate) fn revoke_owner(&self, owner: DidNostr) {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, entry| entry.owner != owner);
+    }
+}
+
+/// The interactive session routes merged into `tenant::router`.
+pub(crate) fn router() -> Router<App> {
+    Router::new()
+        .route("/api/v1/sessions/attach", post(attach_route))
+        .route("/api/v1/sessions/stream", get(stream_route))
+}
+
+async fn attach_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    blocking(app, move |app, now| attach(app, &ctx, now)).await
+}
+
+fn workspace_unavailable(message: &'static str) -> ApiError {
+    ApiError::coded(ErrorCode::WORKSPACE_UNAVAILABLE, message)
+}
+
+fn runner_unavailable(message: &'static str) -> ApiError {
+    ApiError::coded(ErrorCode::RUNNER_UNAVAILABLE, message)
+}
+
+fn active_member_meta(
+    store: &stratum_store::Store,
+    signer: DidNostr,
+) -> Result<(u64, u64), ApiError> {
+    match store.member(signer).map_err(|e| ApiError::internal(&e))? {
+        Some(member) if member.state() == MemberState::Active => {
+            Ok((member.generation(), member.suspension()))
+        }
+        Some(member) if member.state() == MemberState::Suspended => Err(ApiError::suspended()),
+        _ => Err(ApiError::forbidden("signer is not an active member")),
+    }
+}
+
+/// Ensures `(owner, generation)` has an `assigned` workspace slot, reserving
+/// and checking one on demand if the active member has none yet.
+///
+/// Called on a blocking thread with NO locks held.
+fn ensure_assigned_slot(
+    app: &App,
+    runner: &RunnerHandle,
+    owner: DidNostr,
+    generation: u64,
+    now: UnixTime,
+) -> Result<String, ApiError> {
+    // Ensure the controller has read the runner's slot inventory at least once.
+    if !app.slots().is_known() {
+        let _slot = app.slot_lock().blocking_lock();
+        if !app.slots().is_known() {
+            let info = runner.blocking().info().map_err(|_| {
+                runner_unavailable("the runner's workspace slots could not be read")
+            })?;
+            app.slots().update(&info);
+            let mut core = app.core();
+            for seen in &info.slots {
+                if !stratum_work_wire::runner::is_slot_name(&seen.slot) {
+                    continue;
+                }
+                let any_marker = seen.marker.is_some()
+                    || seen.wiping
+                    || matches!(
+                        seen.problem,
+                        Some(
+                            stratum_work_wire::runner::SlotProblem::MarkerUnreadable
+                                | stratum_work_wire::runner::SlotProblem::MarkerOtherNode
+                        )
+                    );
+                let marker = seen.marker.map(|m| stratum_store::MarkerIdentity {
+                    owner: m.owner,
+                    generation: m.generation,
+                });
+                let _ = core.store.record_slot_seen(
+                    &stratum_store::SlotSeen {
+                        slot: &seen.slot,
+                        marker,
+                        any_marker,
+                        total_bytes: seen.total_bytes,
+                        usable_bytes: seen.usable_bytes,
+                    },
+                    now,
+                );
+            }
+        }
+    }
+
+    // Reserve a free slot for this active member if they do not hold one yet.
+    {
+        let _owner = app.owners().blocking_lock(owner);
+        let _slot = app.slot_lock().blocking_lock();
+        let mut core = app.core();
+        match core
+            .store
+            .workspace_slot_of(owner, generation)
+            .map_err(|e| ApiError::internal(&e))?
+        {
+            Some(row) if matches!(row.state(), SlotState::Assigned | SlotState::Reserved) => {}
+            Some(_) => {
+                return Err(workspace_unavailable(
+                    "the member's workspace slot is unavailable",
+                ));
+            }
+            None => {
+                if slots::named_elsewhere(&core.store, app.slots(), owner, generation) {
+                    return Err(workspace_unavailable(
+                        "another slot names this member and must be cleared first",
+                    ));
+                }
+                let min = core.runtime.running.config().workspace_bytes_per_tenant();
+                let candidates = app.slots().candidates(min);
+                let names: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                match core
+                    .store
+                    .reserve_workspace_slot(owner, generation, &names, now)
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(SlotError::InvalidTransition { .. }) => {
+                        return Err(workspace_unavailable("no free workspace slot is available"));
+                    }
+                    Err(SlotError::OwnerMismatch) => {
+                        return Err(ApiError::forbidden("signer is not an active member"));
+                    }
+                    Err(err) => return Err(ApiError::internal(&err)),
+                }
+            }
+        }
+    }
+
+    // Finish the reservation (or verify an already-assigned slot against runner view).
+    match slots::finish_reservation(app, runner, owner, generation) {
+        Finished::Assigned(row) => Ok(row.slot().to_owned()),
+        Finished::Pending => Err(runner_unavailable(
+            "the workspace slot is not prepared yet; try again",
+        )),
+        Finished::NoSlot => Err(workspace_unavailable("no usable workspace slot is available")),
+    }
+}
+
+/// `POST /api/v1/sessions/attach`: authenticates an active member, ensures
+/// their workspace slot and `workspace/1` worker container are ready, and
+/// returns a single-use attach ticket.
+fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
+    let verified = ctx.authenticate(now)?;
+    let signer = verified.signer();
+    let (generation, _) = {
+        let core = app.core();
+        active_member_meta(&core.store, signer)?
+    };
+    let request: AttachRequest = parse_body(ctx)?;
+    if !is_valid_session_name(&request.session) {
+        return Err(ApiError::bad_request(
+            "session name must be 1..=32 ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    let (cols, rows) = clamp_term_size(request.cols, request.rows);
+    let Some(runner) = app.runner() else {
+        return Err(runner_unavailable("this node does not run workspace work"));
+    };
+
+    let slot = ensure_assigned_slot(app, runner, signer, generation, now)?;
+
+    // Serialize workspace ensure with enforcement `stop_owner` for this owner.
+    let _owner = app.owners().blocking_lock(signer);
+    let (gen_before, susp_before) = {
+        let core = app.core();
+        active_member_meta(&core.store, signer)?
+    };
+    if gen_before != generation {
+        return Err(ApiError::forbidden("membership changed; try again"));
+    }
+
+    let ensure_req = WorkspaceEnsureRequest {
+        owner: signer,
+        generation,
+        slot: slot.clone(),
+    };
+    runner
+        .blocking()
+        .ensure_workspace(&ensure_req)
+        .map_err(|err| map_ensure_error(&err))?;
+
+    // Confirm the member was not suspended while the container started.
+    let (gen_after, susp_after) = {
+        let core = app.core();
+        active_member_meta(&core.store, signer)?
+    };
+    if gen_after != generation || susp_after != susp_before {
+        return Err(ApiError::suspended());
+    }
+
+    let token = crate::fsutil::random_hex(32).map_err(|e| ApiError::internal(&e))?;
+    let expires_at = UnixTime::from_secs(now.as_secs().saturating_add(TICKET_TTL_SECS));
+    let ticket = AttachTicket {
+        owner: signer,
+        generation,
+        suspension: susp_after,
+        slot: slot.clone(),
+        session: request.session.clone(),
+        cols,
+        rows,
+        expires_at,
+    };
+    if !app.attach_tickets.insert(token.clone(), ticket, now) {
+        return Err(runner_unavailable(
+            "too many pending attach tickets; try again",
+        ));
+    }
+    tracing::info!(member = %signer, slot = %slot, session = %request.session, "issued workspace attach ticket");
+    Ok(json(
+        StatusCode::OK,
+        &AttachTicketResponse {
+            ticket: token,
+            slot,
+            session: request.session,
+            expires_at,
+        },
+    ))
+}
+
+fn map_ensure_error(err: &ClientError) -> ApiError {
+    match err.code() {
+        Some("workspace_mismatch" | "workspace_in_use" | "conflict") => {
+            workspace_unavailable("the workspace is not available")
+        }
+        _ => runner_unavailable("the runner could not start the workspace worker"),
+    }
+}
+
+/// `GET /api/v1/sessions/stream`: validates NIP-98, consumes the single-use
+/// attach ticket, connects to `runner.sock` (`Upgrade: stratum-pty`), and
+/// upgrades the client connection to RFC 6455 WebSocket.
+async fn stream_route(
+    State(app): State<App>,
+    Extension(ctx): Ctx,
+    mut request: Request,
+) -> Response {
+    match stream_handshake(&app, &ctx, &mut request).await {
+        Ok(response) => response,
+        Err(err) => err.into_response(),
+    }
+}
+
+fn single_header_str(
+    headers: &axum::http::HeaderMap,
+    name: &HeaderName,
+) -> Result<Option<String>, ApiError> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(ApiError::bad_request("a header appears more than once"));
+    }
+    first
+        .map(|value| {
+            value
+                .to_str()
+                .map(str::to_owned)
+                .map_err(|_| ApiError::bad_request("header is not valid text"))
+        })
+        .transpose()
+}
+
+async fn stream_handshake(
+    app: &App,
+    ctx: &RequestCtx,
+    request: &mut Request,
+) -> Result<Response, ApiError> {
+    let now = app.clock.now();
+    let verified = ctx.authenticate(now)?;
+    let signer = verified.signer();
+
+    let upgrade = single_header_str(request.headers(), &header::UPGRADE)?
+        .unwrap_or_default();
+    if !upgrade.trim().eq_ignore_ascii_case("websocket") {
+        return Err(ApiError::bad_request("Upgrade: websocket is required"));
+    }
+    let ws_key = single_header_str(request.headers(), &header::SEC_WEBSOCKET_KEY)?
+        .filter(|key| ws::is_valid_client_key(key))
+        .ok_or_else(|| ApiError::bad_request("valid Sec-WebSocket-Key is required"))?;
+    let ticket_header = HeaderName::from_static(ATTACH_TICKET_HEADER);
+    let ticket_token = single_header_str(request.headers(), &ticket_header)?
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("attach ticket is required"))?;
+
+    // Subscribe BEFORE validating/consuming the ticket so a concurrent
+    // suspension cannot slip between the state check and the bridge loop.
+    let revocations = app.session_revocations.subscribe();
+    let shutdown = app.shutdown.subscribe();
+
+    let ticket = match app.attach_tickets.take(&ticket_token, signer, now) {
+        TakeTicket::Valid(ticket) => ticket,
+        TakeTicket::WrongOwner => {
+            return Err(ApiError::forbidden(
+                "attach ticket belongs to another member",
+            ));
+        }
+        TakeTicket::MissingOrExpired => {
+            return Err(ApiError::unauthorized(
+                "attach ticket is missing, expired, or already used",
+            ));
+        }
+    };
+
+    // Re-check member and slot state after subscribing to revocations.
+    {
+        let core = app.core();
+        let (generation, suspension) = active_member_meta(&core.store, signer)?;
+        if generation != ticket.generation || suspension != ticket.suspension {
+            return Err(ApiError::suspended());
+        }
+        let assigned = core
+            .store
+            .workspace_slot(&ticket.slot)
+            .map_err(|e| ApiError::internal(&e))?
+            .is_some_and(|row| {
+                row.state() == SlotState::Assigned
+                    && row.owner() == Some(ticket.owner)
+                    && row.generation() == Some(ticket.generation)
+            });
+        if !assigned {
+            return Err(workspace_unavailable(
+                "the workspace slot is no longer assigned to this member",
+            ));
+        }
+    }
+
+    let Some(runner) = app.runner() else {
+        return Err(runner_unavailable("this node does not run workspace work"));
+    };
+    let (runner_stream, runner_buf) = connect_runner_pty(runner.socket(), &ticket).await?;
+
+    let on_upgrade = hyper::upgrade::on(request);
+    let owner = ticket.owner;
+    let slot = ticket.slot;
+    let session = ticket.session;
+    tokio::spawn(async move {
+        bridge_session(
+            on_upgrade,
+            runner_stream,
+            runner_buf,
+            owner,
+            revocations,
+            shutdown,
+        )
+        .await;
+        tracing::info!(member = %owner, slot = %slot, session = %session, "workspace session stream closed");
+    });
+
+    let accept = ws::accept_key(&ws_key);
+    let accept_value = HeaderValue::from_str(&accept).map_err(|e| ApiError::internal(&e))?;
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_ACCEPT, accept_value)
+        .body(Body::empty())
+        .map_err(|e| ApiError::internal(&e))
+}
+
+/// Opens `runner.sock` and performs the HTTP/1.1 `Upgrade: stratum-pty`
+/// handshake, returning the upgraded stream and any bytes already read past
+/// the response header terminator.
+async fn connect_runner_pty(
+    socket: &std::path::Path,
+    ticket: &AttachTicket,
+) -> Result<(UnixStream, Vec<u8>), ApiError> {
+    let mut stream = tokio::time::timeout(RUNNER_CONNECT_TIMEOUT, UnixStream::connect(socket))
+        .await
+        .map_err(|_| runner_unavailable("runner connection timed out"))?
+        .map_err(|_| runner_unavailable("runner socket is unreachable"))?;
+
+    let req = format!(
+        "GET /v1/workspaces/attach HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: {RUNNER_PTY_UPGRADE}\r\n\
+         {}: {}\r\n\
+         {}: {}\r\n\
+         {}: {}\r\n\
+         {}: {}\r\n\
+         {}: {}\r\n\
+         {}: {}\r\n\r\n",
+        attach_headers::OWNER,
+        ticket.owner.to_hex(),
+        attach_headers::GENERATION,
+        ticket.generation,
+        attach_headers::SLOT,
+        ticket.slot,
+        attach_headers::SESSION,
+        ticket.session,
+        attach_headers::COLS,
+        ticket.cols,
+        attach_headers::ROWS,
+        ticket.rows,
+    );
+    tokio::time::timeout(RUNNER_CONNECT_TIMEOUT, stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| runner_unavailable("runner upgrade write timed out"))?
+        .map_err(|_| runner_unavailable("runner upgrade write failed"))?;
+
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 1024];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() >= MAX_RUNNER_HEAD {
+            return Err(runner_unavailable("runner upgrade response too large"));
+        }
+        let n = tokio::time::timeout(RUNNER_CONNECT_TIMEOUT, stream.read(&mut tmp))
+            .await
+            .map_err(|_| runner_unavailable("runner upgrade read timed out"))?
+            .map_err(|_| runner_unavailable("runner upgrade read failed"))?;
+        if n == 0 {
+            return Err(runner_unavailable("runner closed before upgrade"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let status_line = std::str::from_utf8(&buf[..head_end])
+        .ok()
+        .and_then(|head| head.split("\r\n").next())
+        .unwrap_or_default();
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok());
+    if status_code != Some(101) {
+        return Err(match status_code {
+            Some(409) => workspace_unavailable("the workspace worker is not ready"),
+            _ => runner_unavailable("runner refused the workspace PTY attach"),
+        });
+    }
+
+    let trailing = buf.split_off(head_end + 4);
+    Ok((stream, trailing))
+}
+
+async fn write_pty_frame(
+    stream: &mut UnixStream,
+    tag: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+    let mut header = [0u8; 5];
+    header[0] = tag;
+    header[1..5].copy_from_slice(&len.to_be_bytes());
+    stream.write_all(&header).await?;
+    if !payload.is_empty() {
+        stream.write_all(payload).await?;
+    }
+    stream.flush().await
+}
+
+/// Bridges an upgraded client WebSocket connection with the runner's
+/// `stratum-pty` stream, closing immediately when `owner` is revoked or the
+/// server shuts down.
+async fn bridge_session(
+    on_upgrade: OnUpgrade,
+    mut runner: UnixStream,
+    mut runner_buf: Vec<u8>,
+    owner: DidNostr,
+    mut revocations: broadcast::Receiver<DidNostr>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let Ok(Ok(upgraded)) = tokio::time::timeout(UPGRADE_TIMEOUT, on_upgrade).await else {
+        let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+        return;
+    };
+    let mut client = TokioIo::new(upgraded);
+    let mut ws_buf: Vec<u8> = Vec::with_capacity(READ_BUF_LEN);
+    let mut client_tmp = vec![0u8; READ_BUF_LEN];
+    let mut runner_tmp = vec![0u8; READ_BUF_LEN];
+
+    // Drain any initial PTY frames that arrived right behind the runner's 101.
+    if drain_runner_frames(&mut runner_buf, &mut client).await != Flow::Continue {
+        let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            revoked = revocations.recv() => {
+                let should_close = match revoked {
+                    Ok(did) => did == owner,
+                    Err(
+                        broadcast::error::RecvError::Lagged(_)
+                        | broadcast::error::RecvError::Closed,
+                    ) => true,
+                };
+                if should_close {
+                    let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+                    let close = ws::encode_frame(ws::Opcode::Close, &[], None);
+                    let _ = client.write_all(&close).await;
+                    let _ = client.flush().await;
+                    break;
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+                    let close = ws::encode_frame(ws::Opcode::Close, &[], None);
+                    let _ = client.write_all(&close).await;
+                    let _ = client.flush().await;
+                    break;
+                }
+            }
+            read = client.read(&mut client_tmp) => {
+                match read {
+                    Ok(0) | Err(_) => {
+                        let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+                        break;
+                    }
+                    Ok(n) => {
+                        if ws_buf.len().saturating_add(n) > MAX_WS_BUF {
+                            let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+                            break;
+                        }
+                        ws_buf.extend_from_slice(&client_tmp[..n]);
+                        if drain_client_frames(&mut ws_buf, &mut client, &mut runner).await != Flow::Continue {
+                            break;
+                        }
+                    }
+                }
+            }
+            read = runner.read(&mut runner_tmp) => {
+                match read {
+                    Ok(0) | Err(_) => {
+                        let close = ws::encode_frame(ws::Opcode::Close, &[], None);
+                        let _ = client.write_all(&close).await;
+                        let _ = client.flush().await;
+                        break;
+                    }
+                    Ok(n) => {
+                        if runner_buf.len().saturating_add(n) > MAX_RUNNER_BUF {
+                            let close = ws::encode_frame(ws::Opcode::Close, &[], None);
+                            let _ = client.write_all(&close).await;
+                            let _ = client.flush().await;
+                            break;
+                        }
+                        runner_buf.extend_from_slice(&runner_tmp[..n]);
+                        if drain_runner_frames(&mut runner_buf, &mut client).await != Flow::Continue {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Close,
+}
+
+async fn drain_client_frames(
+    ws_buf: &mut Vec<u8>,
+    client: &mut TokioIo<hyper::upgrade::Upgraded>,
+    runner: &mut UnixStream,
+) -> Flow {
+    loop {
+        match ws::decode_frame(ws_buf, ws::Role::Server) {
+            Ok(Some((frame, consumed))) => {
+                ws_buf.drain(..consumed);
+                match frame.opcode {
+                    ws::Opcode::Binary => {
+                        for chunk in frame.payload.chunks(pty_frame::MAX_LEN) {
+                            if write_pty_frame(runner, pty_frame::DATA, chunk)
+                                .await
+                                .is_err()
+                            {
+                                return Flow::Close;
+                            }
+                        }
+                    }
+                    ws::Opcode::Text => {
+                        if let Ok(AttachControl::Resize { cols, rows }) =
+                            serde_json::from_slice::<AttachControl>(&frame.payload)
+                        {
+                            let (cols, rows) = clamp_term_size(cols, rows);
+                            let mut body = [0u8; 4];
+                            body[0..2].copy_from_slice(&cols.to_be_bytes());
+                            body[2..4].copy_from_slice(&rows.to_be_bytes());
+                            if write_pty_frame(runner, pty_frame::RESIZE, &body)
+                                .await
+                                .is_err()
+                            {
+                                return Flow::Close;
+                            }
+                        }
+                    }
+                    ws::Opcode::Ping => {
+                        let pong = ws::encode_frame(ws::Opcode::Pong, &frame.payload, None);
+                        if client.write_all(&pong).await.is_err() || client.flush().await.is_err() {
+                            return Flow::Close;
+                        }
+                    }
+                    ws::Opcode::Pong => {}
+                    ws::Opcode::Close => {
+                        let _ = write_pty_frame(runner, pty_frame::EOF, &[]).await;
+                        let close = ws::encode_frame(ws::Opcode::Close, &[], None);
+                        let _ = client.write_all(&close).await;
+                        let _ = client.flush().await;
+                        return Flow::Close;
+                    }
+                    _ => return Flow::Close,
+                }
+            }
+            Ok(None) => return Flow::Continue,
+            Err(_) => {
+                let _ = write_pty_frame(runner, pty_frame::EOF, &[]).await;
+                return Flow::Close;
+            }
+        }
+    }
+}
+
+async fn drain_runner_frames(
+    runner_buf: &mut Vec<u8>,
+    client: &mut TokioIo<hyper::upgrade::Upgraded>,
+) -> Flow {
+    loop {
+        if runner_buf.len() < 5 {
+            return Flow::Continue;
+        }
+        let tag = runner_buf[0];
+        let Ok(len) = usize::try_from(u32::from_be_bytes([
+            runner_buf[1],
+            runner_buf[2],
+            runner_buf[3],
+            runner_buf[4],
+        ])) else {
+            return Flow::Close;
+        };
+        if len > pty_frame::MAX_LEN {
+            return Flow::Close;
+        }
+        if runner_buf.len() < 5 + len {
+            return Flow::Continue;
+        }
+        let payload = runner_buf[5..5 + len].to_vec();
+        runner_buf.drain(..5 + len);
+        match tag {
+            pty_frame::DATA => {
+                let frame = ws::encode_frame(ws::Opcode::Binary, &payload, None);
+                if client.write_all(&frame).await.is_err() || client.flush().await.is_err() {
+                    return Flow::Close;
+                }
+            }
+            pty_frame::EOF => {
+                let close = ws::encode_frame(ws::Opcode::Close, &[], None);
+                let _ = client.write_all(&close).await;
+                let _ = client.flush().await;
+                return Flow::Close;
+            }
+            _ => return Flow::Close,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stratum_node_core::{DidNostr, NostrSecretKey, UnixTime};
+
+    use super::{AttachTicket, TakeTicket, TicketStore};
+
+    fn test_did(byte: u8) -> DidNostr {
+        NostrSecretKey::from_bytes(&[byte; 32])
+            .expect("valid secret key")
+            .public()
+    }
+
+    fn make_ticket(owner: DidNostr, expires_at: u64) -> AttachTicket {
+        AttachTicket {
+            owner,
+            generation: 1,
+            suspension: 0,
+            slot: "slot0".to_owned(),
+            session: "main".to_owned(),
+            cols: 80,
+            rows: 24,
+            expires_at: UnixTime::from_secs(expires_at),
+        }
+    }
+
+    #[test]
+    fn ticket_is_single_use_and_bound_to_owner() {
+        let store = TicketStore::default();
+        let alice = test_did(0x11);
+        let bob = test_did(0x22);
+        let now = UnixTime::from_secs(1000);
+        assert!(
+            store.insert("tok1".to_owned(), make_ticket(alice, 1030), now),
+            "insert succeeds"
+        );
+        assert!(
+            matches!(store.take("tok1", bob, now), TakeTicket::WrongOwner),
+            "another member is refused without consuming the owner's ticket"
+        );
+        assert!(
+            matches!(store.take("tok1", alice, now), TakeTicket::Valid(_)),
+            "owner consumes their own ticket"
+        );
+        assert!(
+            matches!(store.take("tok1", alice, now), TakeTicket::MissingOrExpired),
+            "second use of same ticket is refused"
+        );
+    }
+
+    #[test]
+    fn ticket_expires_and_revokes_by_owner() {
+        let store = TicketStore::default();
+        let alice = test_did(0x11);
+        let bob = test_did(0x22);
+        let now = UnixTime::from_secs(1000);
+        assert!(
+            store.insert("a".to_owned(), make_ticket(alice, 1030), now),
+            "insert alice"
+        );
+        assert!(
+            store.insert("b".to_owned(), make_ticket(bob, 1030), now),
+            "insert bob"
+        );
+        store.revoke_owner(alice);
+        assert!(
+            matches!(store.take("a", alice, now), TakeTicket::MissingOrExpired),
+            "alice ticket revoked"
+        );
+        assert!(
+            matches!(
+                store.take("b", bob, UnixTime::from_secs(1030)),
+                TakeTicket::MissingOrExpired
+            ),
+            "bob ticket expired at boundary"
+        );
+    }
+}

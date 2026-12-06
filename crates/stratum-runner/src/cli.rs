@@ -75,6 +75,11 @@ pub struct ServeArgs {
     /// it the runner uses its own image.
     #[arg(long)]
     pub wipe_image: Option<ImageId>,
+    /// Optional image ID (`sha256:<64 hex>`) for persistent interactive
+    /// workspace workers (`workspace/1`, Step 4b). Empty or omitted disables
+    /// interactive workspace attach.
+    #[arg(long, default_value = "")]
+    pub workspace_image: String,
 }
 
 impl ServeArgs {
@@ -267,6 +272,15 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         lease_bridge: args.lease_bridge,
         ceilings,
     };
+    let workspace_image = if args.workspace_image.is_empty() {
+        None
+    } else {
+        Some(
+            args.workspace_image
+                .parse::<ImageId>()
+                .context("--workspace-image must be sha256:<64 lower-case hex>")?,
+        )
+    };
     let cgroup = FsCgroupReader::new(args.cgroup_root);
     let runner = if slots.is_empty() {
         Runner::start(config, backend, cgroup).await
@@ -274,7 +288,8 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         let store = open_slots(slots, &probe, &backend, &config.node).await?;
         Runner::start_with_slots(config, backend, cgroup, store).await
     }
-    .context("the runner refuses to start")?;
+    .context("the runner refuses to start")?
+    .with_workspace_image(workspace_image);
     let runner = Arc::new(runner);
     let listener =
         bind_socket(&args.socket).with_context(|| format!("bind {}", args.socket.display()))?;

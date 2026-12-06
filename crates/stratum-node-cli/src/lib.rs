@@ -95,6 +95,7 @@ mod acl;
 mod admin;
 mod app;
 mod application;
+mod attach;
 mod changes;
 mod client;
 mod error;
@@ -122,6 +123,7 @@ mod workspace;
 pub use admin::{parse_duration, InviteOptions, MAX_INVITATION_LIFETIME};
 pub use app::{InstallOptions, OPERATOR_STATEMENT, WORKSPACE_STATEMENT};
 pub use application::ApplicationAction;
+pub use attach::AttachOptions;
 pub use changes::{parse_changes, ParseChangeError};
 pub use error::CliError;
 pub use export::{

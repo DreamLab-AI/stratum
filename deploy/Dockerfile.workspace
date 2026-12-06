@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+#
+# Stratum interactive workspace worker image (Step 4b Slice 1).
+#
+# Built for the tenant Docker daemon and referenced by local image ID
+# (`sha256:<64 hex>`) via `--workspace-image` / `STRATUM_WORKSPACE_IMAGE`.
+#
+# Runs as unprivileged UID/GID 65532 (`stratum`) with a read-only root
+# filesystem, dropped capabilities, `no-new-privileges`, `network_mode: none`,
+# private IPC/PID/cgroup namespaces, tmpfs on `/tmp`, `/run/tmux`, and
+# `/home/stratum`, and the member's assigned workspace slot bind-mounted at
+# `/workspace`. Declares NO `VOLUME` (the runner refuses images with declared
+# volumes).
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      coreutils \
+      less \
+      procps \
+      tmux \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 65532 stratum \
+ && useradd --uid 65532 --gid 65532 --home-dir /home/stratum --shell /bin/bash --no-create-home stratum \
+ && install -d -m 0755 -o 65532 -g 65532 /workspace \
+ && install -d -m 0700 -o 65532 -g 65532 /run/tmux /home/stratum
+
+USER 65532:65532
+WORKDIR /workspace

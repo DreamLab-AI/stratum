@@ -1,0 +1,318 @@
+//! Persistent interactive workspace workers (`workspace/1`) and PTY `exec`
+//! attachment over `runner.sock` (Step 4b).
+//!
+//! Each active member with an assigned workspace slot gets at most one
+//! persistent workspace worker container (`stratum-<node>-ws-<owner>-g<gen>`)
+//! running inside the tenant daemon with their slot mounted read-write at
+//! `/workspace` and private tmpfs mounts for `/tmp`, `/run/tmux` and
+//! `/home/stratum`. `POST /v1/workspaces/ensure` starts or reuses it;
+//! `GET /v1/workspaces/attach` (`Upgrade: stratum-pty`) opens an attached
+//! `docker exec` running a private `tmux` server on `/run/tmux/stratum.sock`
+//! inside that container and relays framed PTY I/O + terminal resize messages.
+
+use std::sync::Arc;
+
+use futures_util::StreamExt as _;
+use stratum_node_core::{clamp_term_size, is_valid_session_name, DidNostr, ErrorCode};
+use stratum_work_wire::runner::{
+    pty_frame, ContainerState, WorkspaceEnsureRequest, WorkspaceEnsured, LABEL_GENERATION,
+    LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE, LABEL_SLOT, ROLE_WORKSPACE, WORKSPACE_PROFILE_VERSION,
+    WORKSPACE_TARGET,
+};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+
+use crate::backend::{ExecSpec, PtySession, RuntimeBackend};
+use crate::cgroup::CgroupReader;
+use crate::profile::{workspace_container_name, workspace_spec, JOB_USER};
+use crate::refusal::Refusal;
+use crate::service::Runner;
+
+/// Path of the private tmux socket inside a member's workspace worker.
+pub const TMUX_SOCKET_PATH: &str = "/run/tmux/stratum.sock";
+
+/// Arguments for opening a PTY into an ensured workspace worker.
+#[derive(Debug, Clone)]
+pub struct WorkspaceAttachArgs {
+    /// Owner's `did:nostr`.
+    pub owner: DidNostr,
+    /// Owner's membership generation.
+    pub generation: u64,
+    /// Assigned workspace slot name.
+    pub slot: String,
+    /// Private tmux session name.
+    pub session: String,
+    /// Initial terminal width in columns.
+    pub cols: u16,
+    /// Initial terminal height in rows.
+    pub rows: u16,
+}
+
+fn workspace_unavailable(field: &'static str, message: &'static str) -> Refusal {
+    Refusal {
+        status: 409,
+        code: ErrorCode::WORKSPACE_UNAVAILABLE.as_str(),
+        message,
+        field: Some(field),
+    }
+}
+
+fn labels_match(
+    labels: &std::collections::BTreeMap<String, String>,
+    owner: &DidNostr,
+    generation: u64,
+    slot: &str,
+) -> bool {
+    labels.get(LABEL_OWNER).map(String::as_str) == Some(owner.to_hex().as_str())
+        && labels.get(LABEL_GENERATION).map(String::as_str) == Some(generation.to_string().as_str())
+        && labels.get(LABEL_SLOT).map(String::as_str) == Some(slot)
+        && labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE)
+        && labels.get(LABEL_PROFILE).map(String::as_str) == Some(WORKSPACE_PROFILE_VERSION)
+}
+
+impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
+    /// `POST /v1/workspaces/ensure`: verifies the slot marker and daemon view,
+    /// then reuses a running workspace worker for `(owner, generation)` or
+    /// starts a fresh hardened `workspace/1` container.
+    ///
+    /// # Errors
+    ///
+    /// 409 `workspace_unavailable` if no workspace image is configured;
+    /// 409 `workspace_mismatch` if the slot marker or filesystem disagrees;
+    /// 409 `image_absent` / `image_has_volumes`; 503/502 for daemon errors.
+    pub async fn ensure_workspace(
+        self: &Arc<Self>,
+        request: &WorkspaceEnsureRequest,
+    ) -> Result<WorkspaceEnsured, Refusal> {
+        let Some(image_id) = self.workspace_image.clone() else {
+            return Err(workspace_unavailable(
+                "workspace_image",
+                "the runner has no interactive workspace image configured",
+            ));
+        };
+        let _turn = self.owner_turn(request.owner).await;
+        let (slot_source, facts) =
+            self.check_owned_slot(&request.slot, request.owner, request.generation)?;
+        self.confirm_daemon_view(&request.slot, &facts).await?;
+
+        let image = self.backend.image(&image_id).await?;
+        match image {
+            None => {
+                return Err(Refusal {
+                    status: 409,
+                    code: ErrorCode::IMAGE_ABSENT.as_str(),
+                    message: "the workspace image is not on the tenant daemon",
+                    field: Some("workspace_image"),
+                });
+            }
+            Some(image_facts) if !image_facts.volumes.is_empty() => {
+                return Err(Refusal {
+                    status: 409,
+                    code: ErrorCode::IMAGE_HAS_VOLUMES.as_str(),
+                    message: "the workspace image declares a volume",
+                    field: Some("workspace_image"),
+                });
+            }
+            Some(_) => {}
+        }
+
+        let name = workspace_container_name(&self.node, &request.owner, request.generation);
+        if let Some(existing) = self.backend.inspect(&name).await? {
+            if self.ours(&existing)
+                && labels_match(
+                    &existing.labels,
+                    &request.owner,
+                    request.generation,
+                    &request.slot,
+                )
+                && existing.state == ContainerState::Running
+            {
+                return Ok(WorkspaceEnsured {
+                    container_id: existing.id.as_str().to_owned(),
+                    slot: request.slot.clone(),
+                    reused: true,
+                });
+            }
+            if existing.state.may_run() {
+                let _ = self.backend.kill(&existing.id).await;
+            }
+            let _ = self.backend.remove(&existing.id).await;
+        }
+
+        let spec = workspace_spec(
+            &self.node,
+            &request.owner,
+            request.generation,
+            &request.slot,
+            &slot_source,
+            &image_id,
+            self.ceilings(),
+        );
+        let handle = self.backend.create(&spec).await?;
+        if let Err(err) = self.backend.start(&handle.id).await {
+            let _ = self.backend.remove(&handle.id).await;
+            return Err(err.into());
+        }
+        tracing::info!(
+            owner = %request.owner.to_hex(),
+            generation = request.generation,
+            slot = %request.slot,
+            container = %name,
+            "workspace worker started"
+        );
+        Ok(WorkspaceEnsured {
+            container_id: handle.id.as_str().to_owned(),
+            slot: request.slot.clone(),
+            reused: false,
+        })
+    }
+
+    /// Re-verifies the owner's slot and running workspace worker, then opens
+    /// an attached PTY `exec` running a private `tmux` server inside it.
+    ///
+    /// # Errors
+    ///
+    /// 400 `bad_request` for an invalid session name; 409 `workspace_mismatch`
+    /// or `workspace_unavailable` if the slot or worker is not ready; 503/502
+    /// for daemon errors.
+    pub async fn open_workspace_pty(
+        self: &Arc<Self>,
+        args: &WorkspaceAttachArgs,
+    ) -> Result<PtySession, Refusal> {
+        if !is_valid_session_name(&args.session) {
+            return Err(Refusal::bad_request(
+                "session",
+                "session name is malformed",
+            ));
+        }
+        let _turn = self.owner_turn(args.owner).await;
+        let (_slot_source, _facts) =
+            self.check_owned_slot(&args.slot, args.owner, args.generation)?;
+        let name = workspace_container_name(&self.node, &args.owner, args.generation);
+        let Some(existing) = self.backend.inspect(&name).await? else {
+            return Err(workspace_unavailable(
+                "container",
+                "the workspace worker is not running",
+            ));
+        };
+        if !self.ours(&existing)
+            || !labels_match(&existing.labels, &args.owner, args.generation, &args.slot)
+            || existing.state != ContainerState::Running
+        {
+            return Err(workspace_unavailable(
+                "container",
+                "the workspace worker is not running for this owner and slot",
+            ));
+        }
+        let spec = ExecSpec {
+            user: JOB_USER.to_owned(),
+            working_dir: WORKSPACE_TARGET.to_owned(),
+            env: vec![
+                "HOME=/home/stratum".to_owned(),
+                "TERM=xterm-256color".to_owned(),
+                "TMUX_TMPDIR=/run/tmux".to_owned(),
+            ],
+            cmd: vec![
+                "tmux".to_owned(),
+                "-S".to_owned(),
+                TMUX_SOCKET_PATH.to_owned(),
+                "new-session".to_owned(),
+                "-A".to_owned(),
+                "-s".to_owned(),
+                args.session.clone(),
+                "-c".to_owned(),
+                WORKSPACE_TARGET.to_owned(),
+            ],
+        };
+        let pty = self.backend.exec_pty(&existing.id, &spec).await?;
+        let (cols, rows) = clamp_term_size(args.cols, args.rows);
+        let _ = self.backend.resize_exec(&pty.exec_id, cols, rows).await;
+        Ok(pty)
+    }
+
+    /// Relays framed `stratum-pty` messages over `stream` to and from `pty`
+    /// until either side closes.
+    pub async fn relay_pty<S>(&self, stream: S, pty: PtySession)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let (mut sock_read, mut sock_write) = tokio::io::split(stream);
+        let PtySession {
+            exec_id,
+            mut output,
+            mut input,
+        } = pty;
+
+        let mut header = [0u8; 5];
+        loop {
+            tokio::select! {
+                out_chunk = output.next() => {
+                    match out_chunk {
+                        Some(Ok(bytes)) if !bytes.is_empty() => {
+                            if write_pty_frame(&mut sock_write, pty_frame::DATA, &bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => {
+                            let _ = write_pty_frame(&mut sock_write, pty_frame::EOF, &[]).await;
+                            break;
+                        }
+                    }
+                }
+                read_hdr = sock_read.read_exact(&mut header) => {
+                    if read_hdr.is_err() {
+                        break;
+                    }
+                    let tag = header[0];
+                    let len = usize::try_from(u32::from_be_bytes([
+                        header[1], header[2], header[3], header[4],
+                    ])).unwrap_or(usize::MAX);
+                    if len > pty_frame::MAX_LEN {
+                        break;
+                    }
+                    let mut payload = vec![0u8; len];
+                    if len > 0 && sock_read.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    match tag {
+                        pty_frame::DATA => {
+                            if input.write_all(&payload).await.is_err() {
+                                break;
+                            }
+                            let _ = input.flush().await;
+                        }
+                        pty_frame::RESIZE if payload.len() == 4 => {
+                            let cols = u16::from_be_bytes([payload[0], payload[1]]);
+                            let rows = u16::from_be_bytes([payload[2], payload[3]]);
+                            let (cols, rows) = clamp_term_size(cols, rows);
+                            let _ = self.backend.resize_exec(&exec_id, cols, rows).await;
+                        }
+                        // EOF or any unknown frame tag closes the relay.
+                        _ => break,
+                    }
+                }
+            }
+        }
+        let _ = sock_write.shutdown().await;
+    }
+}
+
+async fn write_pty_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    tag: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    for chunk in payload.chunks(pty_frame::MAX_LEN) {
+        let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+        let mut head = [0u8; 5];
+        head[0] = tag;
+        head[1..5].copy_from_slice(&len.to_be_bytes());
+        writer.write_all(&head).await?;
+        writer.write_all(chunk).await?;
+    }
+    if payload.is_empty() {
+        let head = [tag, 0, 0, 0, 0];
+        writer.write_all(&head).await?;
+    }
+    writer.flush().await
+}

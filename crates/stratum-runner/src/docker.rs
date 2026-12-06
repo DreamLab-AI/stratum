@@ -87,6 +87,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bollard::errors::Error as BollardError;
+use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, HostConfig,
     HostConfigCgroupnsModeEnum, HostConfigLogConfig, Mount, MountType, RestartPolicy,
@@ -98,11 +99,13 @@ use bollard::query_parameters::{
     StopContainerOptions,
 };
 use bollard::{ClientVersion, Docker};
+use futures_util::StreamExt as _;
 use stratum_node_core::{DidNostr, ImageId};
 use stratum_work_wire::runner::{ContainerState, DaemonInfo, ImageFacts, LABEL_NODE};
 
 use crate::backend::{
-    BackendError, ContainerFacts, ContainerHandle, ContainerId, ContainerSpec, RuntimeBackend,
+    BackendError, ContainerFacts, ContainerHandle, ContainerId, ContainerSpec, ExecSpec,
+    PtySession, RuntimeBackend,
 };
 use crate::profile::normalise;
 use crate::time::parse_rfc3339;
@@ -476,6 +479,71 @@ impl RuntimeBackend for DockerBackend {
             Err(err) if refused_with(&err, &[404]) => Ok(()),
             Err(err) => Err(category(&err)),
         }
+    }
+
+    async fn exec_pty(
+        &self,
+        id: &ContainerId,
+        spec: &ExecSpec,
+    ) -> Result<PtySession, BackendError> {
+        let created = self
+            .docker
+            .create_exec(
+                id.as_str(),
+                CreateExecOptions {
+                    attach_stdin: Some(true),
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    tty: Some(true),
+                    user: Some(spec.user.clone()),
+                    working_dir: Some(spec.working_dir.clone()),
+                    env: Some(spec.env.clone()),
+                    cmd: Some(spec.cmd.clone()),
+                    privileged: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| category(&e))?;
+        let started = self
+            .docker
+            .start_exec(
+                &created.id,
+                Some(StartExecOptions {
+                    detach: false,
+                    tty: true,
+                    output_capacity: None,
+                }),
+            )
+            .await
+            .map_err(|e| category(&e))?;
+        match started {
+            StartExecResults::Attached { output, input } => {
+                let output = output.map(|item| match item {
+                    Ok(chunk) => Ok(chunk.into_bytes().to_vec()),
+                    Err(err) => Err(category(&err)),
+                });
+                Ok(PtySession {
+                    exec_id: created.id,
+                    output: Box::pin(output),
+                    input,
+                })
+            }
+            StartExecResults::Detached => Err(BackendError::Malformed),
+        }
+    }
+
+    async fn resize_exec(&self, exec_id: &str, cols: u16, rows: u16) -> Result<(), BackendError> {
+        self.docker
+            .resize_exec(
+                exec_id,
+                ResizeExecOptions {
+                    width: cols,
+                    height: rows,
+                },
+            )
+            .await
+            .map_err(|e| category(&e))
     }
 }
 

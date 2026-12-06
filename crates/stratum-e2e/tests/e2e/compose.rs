@@ -1475,16 +1475,25 @@ fn check_workspace_override(overlay: &str, tenant: &str, compose: &str) -> Vec<S
             "--workspace-source",
             WORKSPACE_ROOT,
             "--slots=${STRATUM_SLOTS}",
+            "--workspace-image=${STRATUM_WORKSPACE_IMAGE}",
         ];
         if added != want {
             problems.push(format!(
                 "override runner: flags added to the base command {added:?}, expected {want:?}"
             ));
         }
-        // An unset variable must stop Compose, never start a runner with an
-        // empty slot list or an empty source.
+        // An unset required variable must stop Compose, never start a runner
+        // with an empty slot list or an empty source. `--workspace-image` is
+        // optional and defaults to empty (`:-`) so interactive workspaces
+        // remain opt-in.
         for word in &runner.command[base_len..] {
-            if word.contains("${") && !word.contains(":?") {
+            if word.starts_with("--workspace-image=") {
+                if !word.contains(":-}") {
+                    problems.push(format!(
+                        "override runner: `{word}` must default to empty with `:-}}`"
+                    ));
+                }
+            } else if word.contains("${") && !word.contains(":?") {
                 problems.push(format!(
                     "override runner: `{word}` does not use the `:?` form, so an unset value would pass"
                 ));
@@ -2603,6 +2612,35 @@ fn e3b_33_check_refuses_registry_list_drift() {
     assert_refused(
         &check_images(&deploy_file("Dockerfile"), &faked),
         "stratum-fake-docker is in the image workspace",
+    );
+}
+
+/// Step 4b: `deploy/Dockerfile.workspace` pins its base image by digest, runs
+/// as `65532:65532`, and declares no `VOLUME` (the runner refuses any image
+/// with declared volumes).
+#[test]
+fn step4b_workspace_dockerfile_is_digest_pinned_nonroot_and_volume_free() {
+    let dockerfile = deploy_file("Dockerfile.workspace");
+    let froms: Vec<&str> = dockerfile
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("FROM "))
+        .collect();
+    assert_eq!(froms.len(), 1, "workspace image has a single FROM");
+    assert!(
+        froms[0].contains("@sha256:"),
+        "workspace base image must be pinned by digest: {}",
+        froms[0]
+    );
+    assert!(
+        dockerfile.lines().any(|l| l.trim() == "USER 65532:65532"),
+        "workspace image must run as 65532:65532"
+    );
+    assert!(
+        !dockerfile
+            .lines()
+            .any(|l| l.trim_start().to_ascii_uppercase().starts_with("VOLUME")),
+        "workspace image must declare no VOLUME"
     );
 }
 

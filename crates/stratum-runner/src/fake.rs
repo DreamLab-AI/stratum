@@ -491,6 +491,65 @@ impl RuntimeBackend for FakeBackend {
         }
         Ok(())
     }
+
+    fn exec_pty(
+        &self,
+        id: &ContainerId,
+        spec: &crate::backend::ExecSpec,
+    ) -> impl std::future::Future<Output = Result<crate::backend::PtySession, BackendError>> + Send
+    {
+        let guard = self.lock();
+        let Some(found) = guard.containers.iter().find(|c| c.id == *id) else {
+            return std::future::ready(Err(BackendError::Refused { status: 404 }));
+        };
+        if found.state != ContainerState::Running {
+            return std::future::ready(Err(BackendError::Refused { status: 409 }));
+        }
+        let banner = format!("fake-pty:{}:{}\n", found.name, spec.cmd.join(" ")).into_bytes();
+        drop(guard);
+
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(client_io);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let _ = server_io.write_all(&banner).await;
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = server_io.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if server_io.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let output = futures_util::stream::unfold(reader, |mut r| async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut buf = vec![0u8; 4096];
+            match r.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok(buf), r))
+                }
+                Err(_) => Some((Err(BackendError::Unreachable), r)),
+            }
+        });
+        std::future::ready(Ok(crate::backend::PtySession {
+            exec_id: format!("fake-exec-{}", id.as_str()),
+            output: Box::pin(output),
+            input: Box::pin(writer),
+        }))
+    }
+
+    fn resize_exec(
+        &self,
+        _exec_id: &str,
+        _cols: u16,
+        _rows: u16,
+    ) -> impl std::future::Future<Output = Result<(), BackendError>> + Send {
+        std::future::ready(Ok(()))
+    }
 }
 
 /// The cgroup files of a [`FakeBackend`]'s started containers.

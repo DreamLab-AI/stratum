@@ -282,6 +282,9 @@ fn parse_request_line(line: &[u8]) -> Result<(String, String), GrammarError> {
     ))
 }
 
+/// The one route that accepts a WebSocket HTTP/1.1 upgrade (Step 4b).
+pub(crate) const SESSION_STREAM_TARGET: &str = "/api/v1/sessions/stream";
+
 /// The field rules of the grammar, applied once every field is read.
 fn check_fields(mut head: RequestHead) -> Result<RequestHead, GrammarError> {
     for single in SINGLE_FIELDS {
@@ -292,14 +295,22 @@ fn check_fields(mut head: RequestHead) -> Result<RequestHead, GrammarError> {
     if head.get("transfer-encoding").is_some() {
         return Err(GrammarError::TransferEncoding);
     }
-    if head.get("upgrade").is_some() || head.get("expect").is_some() {
+    let allow_ws_upgrade = head.method == "GET" && head.target == SESSION_STREAM_TARGET;
+    if head.get("expect").is_some() {
         return Err(GrammarError::UpgradeOrExpect);
+    }
+    if let Some(upgrade) = head.get("upgrade") {
+        if !(allow_ws_upgrade && upgrade.trim().eq_ignore_ascii_case("websocket")) {
+            return Err(GrammarError::UpgradeOrExpect);
+        }
     }
     let mut close = false;
     for value in head.all("connection") {
         for token in value.split(',') {
             let token = token.trim_matches([' ', '\t']);
-            if token.eq_ignore_ascii_case("close") {
+            if token.eq_ignore_ascii_case("close")
+                || (allow_ws_upgrade && token.eq_ignore_ascii_case("upgrade"))
+            {
                 close = true;
             } else if !token.eq_ignore_ascii_case("keep-alive") {
                 return Err(GrammarError::Connection);
@@ -376,6 +387,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             stream,
             buf: Vec::new(),
         }
+    }
+
+    /// Takes any unread bytes already buffered after the request head.
+    pub(crate) fn take_buffered(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
     }
 
     async fn fill(&mut self) -> io::Result<usize> {
@@ -1134,5 +1150,53 @@ mod tests {
         ] {
             assert!(!is_dropped_response_field(name), "{name} kept");
         }
+    }
+
+    #[test]
+    fn session_stream_websocket_upgrade_rules() {
+        let valid = parse(
+            "GET /api/v1/sessions/stream HTTP/1.1\r\n\
+             Host: h\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .expect("websocket upgrade on session stream is valid");
+        assert!(valid.close, "upgrade marks connection non-reusable");
+
+        assert_eq!(
+            parse(
+                "GET /api/v1/sessions/stream HTTP/1.1\r\n\
+                 Host: h\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: h2c\r\n\r\n",
+            )
+            .map(|_| ()),
+            Err(GrammarError::UpgradeOrExpect),
+            "non-websocket upgrade is refused"
+        );
+        assert_eq!(
+            parse(
+                "POST /api/v1/sessions/stream HTTP/1.1\r\n\
+                 Host: h\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\r\n",
+            )
+            .map(|_| ()),
+            Err(GrammarError::UpgradeOrExpect),
+            "non-GET upgrade is refused"
+        );
+        assert_eq!(
+            parse(
+                "GET /api/v1/member/me HTTP/1.1\r\n\
+                 Host: h\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\r\n",
+            )
+            .map(|_| ()),
+            Err(GrammarError::UpgradeOrExpect),
+            "upgrade on other routes is refused"
+        );
     }
 }

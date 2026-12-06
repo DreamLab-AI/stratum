@@ -11,10 +11,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
+use futures_util::Stream;
 use stratum_node_core::{DidNostr, ImageId, UnixTime};
 use stratum_work_wire::runner::{ContainerState, DaemonInfo, ImageFacts};
+use tokio::io::AsyncWrite;
 use zeroize::Zeroizing;
 
 use crate::profile::NormalisedProfile;
@@ -205,6 +208,38 @@ pub enum BackendError {
     Malformed,
 }
 
+/// Specification of an interactive PTY `exec` inside a running workspace
+/// worker container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecSpec {
+    /// Numeric `uid:gid` (`65532:65532`).
+    pub user: String,
+    /// Working directory inside the container (`/workspace`).
+    pub working_dir: String,
+    /// `NAME=VALUE` environment variables (no secrets).
+    pub env: Vec<String>,
+    /// Command and arguments to execute.
+    pub cmd: Vec<String>,
+}
+
+/// An attached interactive PTY session returned by [`RuntimeBackend::exec_pty`].
+pub struct PtySession {
+    /// Daemon exec identifier, used for [`RuntimeBackend::resize_exec`].
+    pub exec_id: String,
+    /// Stream of raw PTY output bytes from the container.
+    pub output: Pin<Box<dyn Stream<Item = Result<Vec<u8>, BackendError>> + Send>>,
+    /// Writable sink for raw PTY input bytes to the container.
+    pub input: Pin<Box<dyn AsyncWrite + Send>>,
+}
+
+impl fmt::Debug for PtySession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PtySession")
+            .field("exec_id", &self.exec_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The container daemon, as the runner uses it.
 ///
 /// Every method is one or a few daemon calls; none relays a caller's
@@ -259,4 +294,19 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// Removes a container that is not running. Removing one that is
     /// already gone succeeds.
     fn remove(&self, id: &ContainerId) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// Creates and starts an attached PTY `exec` inside a running container.
+    fn exec_pty(
+        &self,
+        id: &ContainerId,
+        spec: &ExecSpec,
+    ) -> impl Future<Output = Result<PtySession, BackendError>> + Send;
+
+    /// Resizes a running PTY `exec` to `cols` × `rows`.
+    fn resize_exec(
+        &self,
+        exec_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
 }
