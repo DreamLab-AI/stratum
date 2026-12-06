@@ -1,0 +1,40 @@
+# /etc/stratum/sidecars.toml: the sidecars a workhorse workspace may reach,
+# for stratum-sidecar-relay. One socket per (name, port); the name is what
+# tools inside the workspace use (`http://<name>:<port>`), and must match a
+# STRATUM_WORKSPACE_EXTRA_HOSTS entry. Each target is fixed here: nothing in
+# the workspace can choose where a connection goes.
+#
+#   connect = "host:port"          a TCP address the host reaches
+#   container = "<name>"           a port on that container's own loopback,
+#   container_port = <port>        reached from inside its network namespace
+#
+# Addresses below are examples; use your host's.
+
+socket_dir = "/var/lib/stratum-sidecars"
+docker_socket = "/var/run/docker.sock"
+
+[[sidecar]]
+name = "systemone"
+port = 8097
+connect = "127.0.0.1:8097"
+
+[[sidecar]]
+name = "xinference"
+port = 9997
+connect = "127.0.0.1:9997"
+
+[[sidecar]]
+name = "comfyui"
+port = 8188
+connect = "127.0.0.1:8188"
+
+[[sidecar]]
+name = "browsercontainer"
+port = 8931
+connect = "192.0.2.10:8931"
+
+[[sidecar]]
+name = "agentbox-hub"
+port = 9720
+container = "agentbox"
+container_port = 9720

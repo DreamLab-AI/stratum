@@ -1,0 +1,81 @@
+# syntax=docker/dockerfile:1
+#
+# Stratum workhorse workspace image: the interactive workspace worker of a
+# single-operator workstation node, with the compilers, language runtimes,
+# document and media tools, Agentbox's skill tools and the four coding
+# harnesses. A multi-tenant node keeps the slimmer
+# `deploy/Dockerfile.workspace.harnesses`.
+#
+# This is a template: `stratum-skills bundle` stages the build context from
+# the Nix store of an Agentbox host and replaces the `@LAYERS@` line with one
+# COPY per layer of `deploy/workhorse/tools.toml` (toolchains first,
+# harnesses last):
+#
+#   stratum-skills bundle --tools deploy/workhorse/tools.toml \
+#     --template deploy/Dockerfile.workspace.workhorse --out <ctx> \
+#     --binary <stratum-ws-bridge> --binary <stratum-skills> \
+#     --etc deploy/workhorse/mcp.json --etc deploy/workspace/tmux.conf \
+#     --etc deploy/workspace/stratum-workspace-attach.sh
+#   docker build -t stratum-workspace-workhorse:<version> <ctx>
+#
+# Same `workspace/1` invariants as the slim image: digest-pinned base, UID/GID
+# 65532, works on a read-only root filesystem with `network_mode: none`, and
+# no declared VOLUME. Every cache points at /cache (a per-slot directory the
+# runner mounts with `--workspace-cache-root`), never at the read-only root or
+# the small tmpfs home.
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      coreutils \
+      curl \
+      file \
+      fish \
+      git \
+      git-lfs \
+      jq \
+      less \
+      openssh-client \
+      procps \
+      ripgrep \
+      rsync \
+      tmux \
+      unzip \
+      xz-utils \
+      zip \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 65532 stratum \
+ && useradd --uid 65532 --gid 65532 --home-dir /home/stratum --shell /usr/bin/fish --no-create-home stratum \
+ && install -d -m 0755 -o 65532 -g 65532 /workspace /etc/stratum /cache \
+ && install -d -m 0755 /nix /nix/store /opt/stratum /opt/stratum/bin \
+ && install -d -m 0700 -o 65532 -g 65532 /run/tmux /run/egress /run/memory /run/telemetry /run/sidecars /home/stratum \
+ && install -d -m 0755 /run/skills
+
+# The Nix closures, one layer each.
+# @LAYERS@
+COPY opt/ /opt/
+COPY extra/ /
+COPY usr/local/bin/ /usr/local/bin/
+COPY etc/stratum/ /etc/stratum/
+RUN mv /etc/stratum/stratum-workspace-attach.sh /usr/local/bin/stratum-workspace-attach \
+ && chmod 0755 /usr/local/bin/stratum-workspace-attach /usr/local/bin/stratum-ws-bridge /usr/local/bin/stratum-skills \
+ && chmod 0644 /etc/stratum/tmux.conf /etc/stratum/mcp.json /etc/stratum/toolchain.env
+
+ENV PATH=/opt/stratum/bin:/usr/local/bin:/usr/bin:/bin \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    CARGO_HOME=/cache/cargo \
+    npm_config_cache=/cache/npm \
+    npm_config_prefix=/cache/npm-global \
+    UV_CACHE_DIR=/cache/uv \
+    UV_TOOL_DIR=/cache/uv-tools \
+    PIP_CACHE_DIR=/cache/pip \
+    XDG_CACHE_HOME=/cache/xdg \
+    CBM_CACHE_DIR=/cache/codebase-memory \
+    STRATUM_WORKSPACE_PROFILE=workhorse
+
+USER 65532:65532
+WORKDIR /workspace

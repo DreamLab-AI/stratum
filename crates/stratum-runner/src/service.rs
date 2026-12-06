@@ -249,6 +249,27 @@ pub struct Runner<B, C> {
     /// Optional host directory containing read-only federated hardware
     /// telemetry snapshots (`<host>.json`).
     pub(crate) workspace_telemetry_dir: Option<String>,
+    /// Sidecars, skill store, cache root and sizes for workspace workers.
+    pub(crate) workspace_extras: WorkspaceExtras,
+}
+
+/// The optional workspace-worker additions a workstation node turns on and
+/// a slimmer node leaves off: sidecar sockets, the skill store, a cache
+/// directory per slot, `/etc/hosts` entries for the sidecars, and sizes
+/// above the `workspace/1` defaults. The default adds nothing, so a worker
+/// is created exactly as before.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceExtras {
+    /// Host directory of sidecar relay sockets.
+    pub sidecar_dir: Option<String>,
+    /// Host path to the read-only skill store.
+    pub skills_dir: Option<String>,
+    /// Host directory holding one cache directory per slot (`<root>/<slot>`).
+    pub cache_root: Option<String>,
+    /// `name:ip` entries for the worker's `/etc/hosts`.
+    pub extra_hosts: Vec<String>,
+    /// Sizes before the runner's ceilings clamp them.
+    pub sizing: crate::profile::WorkspaceSizing,
 }
 
 impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
@@ -282,6 +303,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             workspace_egress_socket: None,
             workspace_memory_dir: None,
             workspace_telemetry_dir: None,
+            workspace_extras: WorkspaceExtras::default(),
         })
     }
 
@@ -338,6 +360,15 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     #[must_use]
     pub fn with_workspace_memory_dir(mut self, dir: Option<String>) -> Self {
         self.workspace_memory_dir = dir;
+        self
+    }
+
+    /// Configures the optional workspace-worker additions (sidecars, skill
+    /// store, cache root, `/etc/hosts` entries, sizes). The default adds
+    /// nothing.
+    #[must_use]
+    pub fn with_workspace_extras(mut self, extras: WorkspaceExtras) -> Self {
+        self.workspace_extras = extras;
         self
     }
 

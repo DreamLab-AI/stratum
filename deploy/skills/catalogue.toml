@@ -1,0 +1,2077 @@
+# Stratum skill catalogue: the reviewed port of Agentbox's skills.
+#
+# Built from `stratum-skills audit` candidates, reviewed per skill, then
+# overridden where the workhorse image can carry what a reviewer found
+# missing (`override` says why). `stratum-skills build` reads this file to make
+# the content-addressed store; the workspace image and the in-container check
+# read the same requirements.
+#
+# action      keep | adapt (carried, with a "Running in Stratum" note) |
+#             merge (dropped; `merge_into` covers it) | drop (not carried)
+# class       prompt | toolchain | sidecar | agentbox
+# commands    executables that must resolve on PATH
+# sidecars    logical sidecar names (the node's sidecars.toml maps them)
+# mcp         MCP servers its instructions call
+# credentials environment variables it cannot work without
+# tier0       projected natively into every harness; the rest via skills_search
+
+[[skill]]
+name = "agentdb-advanced"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "AgentDB is a standalone RuvNet package, not the memory path here; QUIC multi-node sync needs LAN peers that network_mode none rules out."
+
+[[skill]]
+name = "agentdb-memory-patterns"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Its own text says AgentDB is not the deployment memory path; runs npx agentdb/agentic-flow, which the target (no network, no npx fetch) cannot do. stratum-memory replaces it."
+
+[[skill]]
+name = "agentdb-vector-search"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Standalone AgentDB via npx with an OpenAI embeddings key; memory here is stratum-memory, so it duplicates and cannot run offline."
+
+[[skill]]
+name = "agentic-jujutsu"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["jj", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["Drop 'baked into the image (present after the next image build)'; state that jj must be on PATH", "Replace ~/workspace/wt/<repo>-<task> worktree convention with a worktree under /workspace (or /cache)", "Drop the 'estate Git rules' and operator-primary-checkout wording", "Point PR/CI hand-off at gh or github-release-management instead of github-workflow-automation"]
+notes = "Pure jj CLI recipes; jj binary must be added to the image. jj git push/fetch need the GitHub allowlist."
+
+[[skill]]
+name = "anatomy"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node"]
+python = []
+node = []
+sidecars = ["browsercontainer"]
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Standalone node builders for isometric SVG figures; capture.mjs wants a Chrome, which the browsercontainer sidecar can supply. FOAM_PASS is an incidental hit, not a requirement."
+
+[[skill]]
+name = "architecture-studio"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["curl", "jq", "python3"]
+python = ["pillow", "pymupdf", "rembg", "requests"]
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = ["data.cityofnewyork.us", "a841-dotweb01.nyc.gov", "zola.planning.nyc.gov", "codelibrary.amlegal.com", "up.codes", "cdn.jsdelivr.net", "docs.google.com"]
+rewrites = ["/opt/agentbox/skills/architecture-studio -> $SKILL_DIR", "~/.claude/skills/<nested> and ~/.claude/plugins/skills-for-architects/hooks paths -> $SKILL_DIR/plugins/... and $SKILL_DIR/hooks", "drop mcp__google__sheets_* steps (no Google MCP in target); export CSV to /workspace instead", "hooks/ are Claude Code settings.json hooks: wire only for Claude or drop", "NYC_SOCRATA_TOKEN is optional (raises rate limit); leave as optional env"]
+notes = "Large AEC suite (36 nested skills, 7 agents); NYC open-data and code-library lookups need egress. rembg pulls onnxruntime and a model download (heavy, optional); hooks are Claude-only."
+
+[[skill]]
+name = "art"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node", "bun", "magick", "mmdc", "mutool", "pdflatex", "pngquant"]
+python = []
+node = ["@google/genai"]
+sidecars = []
+mcp = []
+credentials = ["GOOGLE_API_KEY"]
+egress_hosts = ["generativelanguage.googleapis.com", "openrouter.ai", "api.remove.bg"]
+rewrites = ["/opt/agentbox/skills/art and ~/.claude/skills/art -> $SKILL_DIR", "drop the ~/.claude/.env loader in tools/generate-image.ts; read keys from the environment", "remove <an Agentbox workspace path> path to nb-generate.cjs", "drop references to comfyui/video-production siblings if not carried"]
+notes = "Image generation needs a Gemini or OpenRouter key; without one only the Mermaid/diagram workflows work. bun is optional, node runs nb-generate.cjs."
+
+[[skill]]
+name = "autoresearch"
+action = "adapt"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = ["git"]
+python = []
+node = []
+sidecars = []
+mcp = ["stratum-memory"]
+credentials = []
+egress_hosts = []
+rewrites = ["mcp__claude-flow__memory_search -> mcp__stratum-memory__memory_search", "mcp__claude-flow__memory_store -> mcp__stratum-memory__memory_store", "Remove the 'Codex / GPT-6 Astra' and Claude-only fork notes", "Remove the 'Docker' environment option (no Docker socket); keep local dir or git worktree under /workspace", "Journal path outputs/autoresearch.jsonl -> /workspace/outputs/ (or /cache)"]
+notes = "Bash/git loop plus memory calls only; benchmark tooling is whatever the project brings. 'baseline' and 'initial' in the audit are prose."
+
+[[skill]]
+name = "bencium-aeo"
+action = "keep"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Pure content and schema.org guidance; the hosts are reference links only."
+
+[[skill]]
+name = "bencium-code-conventions"
+action = "drop"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "One person's personal stack preferences (Next.js, Tailwind v3, Mac M2), scoped to his own repos; not a workspace convention."
+
+[[skill]]
+name = "bencium-controlled-ux-designer"
+action = "keep"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Pure design-guidance prompts and reference docs; doc URLs are only cited, never fetched."
+
+[[skill]]
+name = "bencium-creative"
+action = "keep"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Design-direction prose and references; cross-links to open-design/anti-slop-rules.md, so carry it only alongside open-design (or inline that checklist)."
+
+[[skill]]
+name = "bhil-methodology"
+action = "adapt"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = ["git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["/opt/agentbox/skills/bhil-methodology/tools/ -> $SKILL_DIR/tools/", "drop the ruflo / ruvector setup references (07-ruflo-ruvector-setup.md) and any npx ruflo calls", "memory references -> stratum-memory"]
+notes = "Document templates plus three shell scripts (init, new-adr, new-sprint) that need only bash and git. Ruflo/ruvector setup docs and optional promptfoo evals are Agentbox-flavoured."
+
+[[skill]]
+name = "blender"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["node", "ffmpeg"]
+python = []
+node = []
+sidecars = ["gui-tools-service"]
+mcp = ["blender-mcp"]
+credentials = []
+egress_hosts = []
+rewrites = ["localhost:9876 proxy -> gui-tools-service:9876 directly (drop blender-mcp-proxy.js)", "/opt/agentbox/skills/blender/tools/... -> $SKILL_DIR/tools/...", "drop ./agentbox.sh gui-tools up and the <Agentbox gui-tools path> <-> exchange path mapping; stage files via a path the sidecar can see or inline in execute_code", "drop blender-batch.sh (no local Blender) and the blender-course-assets path", "register blender-mcp as node $SKILL_DIR/tools/mcp-blender-client.js in the harness MCP config"]
+notes = "Drives Blender in the gui-tools sidecar over TCP 9876 through a node stdio bridge; heavy GPU work stays in the sidecar. The shared exchange volume and blender-job.js staging depend on Agentbox's host layout."
+
+[[skill]]
+name = "book-publishing"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["latexmk", "xelatex", "biber", "magick", "mmdc"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = ["GOOGLE_API_KEY"]
+egress_hosts = []
+rewrites = ["replace the mcp__claude-flow__swarm_init/agent_spawn Swarm Topology section with native subagent fan-out (or sequential steps)", "point image-upcycling at the art skill's tools/nb-generate.cjs under $SKILL_DIR"]
+notes = "Needs a TeX Live with memoir, biblatex and fontspec in the image. GOOGLE_API_KEY is only for the optional image-upcycling stage."
+
+[[skill]]
+name = "browser"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = true
+commands = ["curl", "jq", "pdftoppm"]
+python = []
+node = []
+sidecars = ["browsercontainer"]
+mcp = ["browser-gpu"]
+credentials = []
+egress_hosts = []
+rewrites = ["Remove the agentbox.sh browsercontainer up/health/diagnose/cdp/shell/rebuild section", "Replace `claude mcp add browser-gpu ...` with harness-neutral registration (MCP SSE http://browsercontainer:8931/sse)", "Replace <Agentbox exchange path> and <Agentbox gui-tools path> paths with whatever volume is shared with the sidecar (only valid if /workspace or a subdir is mounted into browsercontainer; otherwise use inline screenshots)", "Drop the 127.0.0.1:9222 host-mapped port and the VNC localhost:5903 line", "Drop the recordings/.mkv section unless the shared volume exists", "pdftoppm only used in references/latex-diagram-workflows.md; add poppler-utils or drop that reference"]
+notes = "Canonical browser entry point for other skills (diagram-design, spark-scene). Cannot open /workspace file:// paths from the sidecar; local pages must be served over HTTP, which needs sidecar-to-agent reachability (unconfirmed with network_mode none)."
+
+[[skill]]
+name = "browser-automation"
+action = "merge"
+merge_into = "browser"
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = ["browsercontainer"]
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Router that only points at the browser, chrome-cdp and qe-browser skills and the browsercontainer sidecar."
+
+[[skill]]
+name = "cad"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["cad"]
+python = ["build123d", "ezdxf"]
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["replace the 'In agentbox' section and references/agentbox.md: no supervisord cad-engine, state under /cache/cad instead of $WORKSPACE/.agentbox/cad", "drop the agentbox.toml gate text ([skills.spatial_and_3d]) and the ADR-2195 pointers", "state that the viewer is unreachable and snapshots/exports go to /workspace", "document that script dependencies outside the image wheelhouse cannot be fetched (network none)"]
+notes = "text-to-cad launcher (build123d) running a warm local server; Agentbox bakes a ~2.4 GB offline wheelhouse and supervises cad-engine. Heavy (build123d/OCP, bpy, netgen, mujoco, kicad) and needs the pinned `cad` command installed in the image."
+override = "the cad engine and its offline wheelhouse are bundled in the workhorse image from the build host's Nix store"
+
+[[skill]]
+name = "cad-drawing"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["cad"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Needs the agentbox cad binary (build123d/OCP engine) and its pinned launcher; not installable in the target."
+override = "the cad engine is bundled in the workhorse image from the build host's Nix store"
+
+[[skill]]
+name = "cad-fea"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["cad"]
+python = ["meshio", "numpy"]
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["Delete the 'In agentbox' section and the agentbox.toml [skills.spatial_and_3d] cad = true gate", "Replace the 'Never install it another way' wheelhouse rule with how the target installs the cad CLI", "Remove references to ../cad/references/agentbox.md and the cad-engine supervised service", "Remove CAD Viewer / snapshot-picture caveats if the engine has no display"]
+notes = "Needs the text-to-cad `cad` CLI plus netgen and CalculiX; in Agentbox these come from a baked offline wheelhouse and a supervised cad-engine, neither of which exists in the target. Heavy (about 2.4 GB of integrations); carry only if the cad skill family is carried."
+override = "carried with cad; netgen/CalculiX come with the cad closure or report unavailable"
+
+[[skill]]
+name = "cad-pcb"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["cad"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = ["files.pythonhosted.org"]
+rewrites = []
+notes = "Depends on the feature-gated `cad` CLI and a ~440 MB KiCad wheel fetched at first use, which a read-only root with no pip install cannot do."
+override = "the cad engine is bundled in the workhorse image from the build host's Nix store; KiCad is fetched into /cache on first use through the proxy"
+
+[[skill]]
+name = "cad-print"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["orca-slicer", "python3"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop the agentbox.toml cad_print gate and 'image rebuild' wording", "PROFILES path: locate share/OrcaSlicer/profiles from the installed orca-slicer, or set ORCA_PROFILES under /cache", "remove the gate: frontmatter key"]
+notes = "Headless OrcaSlicer slicing; scripts/orca_presets.py is stdlib-only. Needs orca-slicer on PATH (large, likely extracted AppImage); never contacts a printer."
+
+[[skill]]
+name = "cad-render"
+action = "drop"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Needs the cad engine plus bpy with Cycles on the GPU; no GPU in the target. The blender sidecar skill covers modelling."
+
+[[skill]]
+name = "cad-robot"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["cad"]
+python = ["mujoco", "trimesh", "numpy", "build123d"]
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["Delete the 'In agentbox' section and the cad = true agentbox.toml gate", "Remove references to ../cad/references/agentbox.md and to isaac-sim (drop the 'hand it the URDF' sentence)", "Drop the MuJoCo Studio / CAD Viewer URL caveats or keep only 'no interactive viewer'", "Replace wheelhouse install rules with the target's way of installing the cad CLI"]
+notes = "Heavy: build123d/OCP and mujoco. Same `cad` CLI dependency as cad-fea; the hand-authored URDF/SRDF/MJCF half (21 files, mostly references) works with only the validators. Link to text-to-cad.dev in the audit is an XML namespace, not a fetch."
+override = "carried with cad"
+
+[[skill]]
+name = "ceramic-search"
+action = "keep"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = ["curl", "python3"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = ["CERAMIC_API_KEY"]
+egress_hosts = ["api.ceramic.ai"]
+rewrites = []
+notes = "curl against the Ceramic search API with a bearer key; useless without CERAMIC_API_KEY."
+
+[[skill]]
+name = "chrome-cdp"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["node", "curl"]
+python = []
+node = []
+sidecars = ["browsercontainer"]
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop agentbox.sh browsercontainer up/health and the docker/VNC sections", "default target browsercontainer:9223 (CDP) and :8931 (MCP); drop localhost:5903 VNC", "drop the docker-compose TREAT_AS_SECURE note or say to ask the operator"]
+notes = "Raw CDP over WebSocket to the shared Chrome; cdp.mjs is plain Node. Overlaps the browser skill but gives raw domain calls and WebGPU diagnostics."
+
+[[skill]]
+name = "citation-audit"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node", "pandoc", "pdftotext"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["CA path /opt/agentbox/skills/citation-audit/scripts/citation-audit.mjs -> $SKILL_DIR/scripts/citation-audit.mjs", "related_skills: drop uk-legal, deep-research if not carried"]
+notes = "Self-contained Node matcher (no npm deps seen); pandoc and poppler convert .docx and .pdf. Sources are delivered to disk by the user or other skills."
+
+[[skill]]
+name = "codeact"
+action = "drop"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = ["code-interpreter"]
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Depends on the code-interpreter MCP (persistent kernel), which is not in the target's hub or sidecar list; plain python3 via Bash covers the stateless case."
+
+[[skill]]
+name = "codebase-memory"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = true
+commands = ["codebase-memory-mcp"]
+python = []
+node = []
+sidecars = []
+mcp = ["codebase-memory"]
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Tree-sitter code graph MCP started on demand from a prebuilt binary; works on /workspace repos."
+
+[[skill]]
+name = "codebase-video"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["ffmpeg", "ffprobe", "explainer-narrate", "explainer-compose", "explainer-captions", "journey-record", "programme-mix", "render-gate"]
+python = []
+node = []
+sidecars = ["browsercontainer", "pocket-tts", "comfyui"]
+mcp = ["browser-gpu"]
+credentials = []
+egress_hosts = []
+rewrites = ["../video-production/runtime (cargo build --release) -> prebuilt binaries on PATH", "ComfyUI hero clips are optional; say so when comfyui is down (no GPU in-container)", "project folder under /workspace, caches under /cache"]
+notes = "Pipeline of Rust binaries from the video-production runtime (explainer-*, journey-record, programme-mix, render-gate) plus ComfyUI hero clips, pocket-tts narration and the browser sidecar. Needs video-production installed alongside; I did not read that skill."
+
+[[skill]]
+name = "codex-companion"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Wraps the Agentbox-baked Codex plugin under /opt/agentbox/plugins and Claude Code slash commands; Codex is a target harness, and hub consultant-codex covers second opinions."
+
+[[skill]]
+name = "comfyui"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["curl", "jq", "ffprobe", "python3"]
+python = ["requests"]
+node = []
+sidecars = ["comfyui"]
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["Remove the docker ps / docker logs diagnostics and the no-sudo Docker note", "Remove the container-IP and host-machine endpoint rows; use http://comfyui:8188 only", "Remove the ping check (no capabilities); use curl /system_stats", "Delete the x-agentbox-gate / agentbox.toml comfyui_builtin paragraph", "Make the Salad Cloud section optional (needs SALAD_API_KEY, portal.salad.com) or delete it", "Drop download_video_models.py and HF model-download steps (models live on the sidecar)", "Output paths: write fetched files under /workspace, not <Agentbox exchange path>"]
+notes = "Talks to ComfyUI over HTTP via scripts/comfy_client.py (requests). The bundled mcp-server/ (node, @modelcontextprotocol/sdk, ws) is optional and nothing in SKILL.md calls mcp__comfyui__ tools; leave it out unless the MCP is wired."
+
+[[skill]]
+name = "context7"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = true
+commands = []
+python = []
+node = ["@upstash/context7-mcp"]
+sidecars = []
+mcp = ["context7"]
+credentials = []
+egress_hosts = ["mcp.context7.com", "context7.com"]
+rewrites = []
+notes = "Runs the Context7 MCP via npx; the API key only raises rate limits, so it is optional."
+override = "use the hosted MCP endpoint over the proxy instead of npx at runtime"
+
+[[skill]]
+name = "cost-estimation"
+action = "keep"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Dreamlab pod-worker pricing (DREAM tokens, sats, /pay/.estimate on a private pod host); estate-specific and not useful in Stratum."
+override = "instructions only; the estate pricing is the owner's own"
+
+[[skill]]
+name = "cuda"
+action = "drop"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Needs nvcc and a GPU (sm_86/sm_89); the target has neither."
+
+[[skill]]
+name = "daisyui"
+action = "adapt"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = ["npm"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = ["mcp.context7.com", "gitmcp.io"]
+rewrites = ["Replace `claude mcp add ...` registration lines with harness-neutral MCP registration (or drop the three MCP options and keep only the pattern reference)", "Remove the daisyUI Blueprint option (needs a paid LICENSE/EMAIL/FIGMA key)", "Remove the Codex ~/.codex/config.toml note"]
+notes = "Reference prose plus optional doc MCPs (context7, gitmcp); the useful part works with no MCP. daisyui is installed per project with npm, not globally."
+
+[[skill]]
+name = "deep-research"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["node"]
+python = []
+node = []
+sidecars = ["agentbox-hub"]
+mcp = ["perplexity", "web-researcher", "stratum-memory"]
+credentials = ["CERAMIC_API_KEY"]
+egress_hosts = ["api.ceramic.ai"]
+rewrites = ["`mcp__claude-flow__memory_*` -> `mcp__stratum-memory__memory_*`", "`skills/deep-research/scripts/` -> `$SKILL_DIR/scripts/`", "drop the claude-flow pattern-namespace memory_search hook or point it at stratum-memory"]
+notes = "Fans out researcher agents over ceramic-search, Perplexity and web-researcher, then runs a local node gate script. Perplexity and web-researcher keys live in the hub."
+
+[[skill]]
+name = "deepseek-reasoning"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = ["agentbox-hub"]
+mcp = ["consultant-deepseek"]
+credentials = []
+egress_hosts = []
+rewrites = ["drop /opt/agentbox/mcp/consultants paths, skills/mcp.json registration and AGENTBOX_CONSULTANTS_ENABLED gate text", "tools come from the agentbox-hub MCP, not a local node server", "drop the operations.md wiring/troubleshooting that points at supervisord"]
+notes = "Thin wrapper over the consultant-deepseek hub tool (consult, health, cost_estimate); the hub holds DEEPSEEK_API_KEY."
+
+[[skill]]
+name = "design-audit"
+action = "keep"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Prompt-only audit rubric, lenses and templates."
+
+[[skill]]
+name = "diagram-design"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["python3", "magick", "drawio-extract", "mermaid-extract"]
+python = []
+node = []
+sidecars = ["browsercontainer"]
+mcp = ["browser-gpu"]
+credentials = []
+egress_hosts = []
+rewrites = ["drawio-extract and mermaid-extract are Agentbox-baked binaries: add them to the image or drop the import-drawio / import-mermaid routes", "PNG export route 1 refers to pele-render / mmdc: keep only if mmdc is installed, else use the browser-sidecar route", "Remove 'ImageMagick is in the image' / 'baked' phrasing", "The generated HTML and SVG link Google Fonts at view time (fonts.googleapis.com); not a build-time need"]
+notes = "Large (152 files, 2 MB of templates and examples) but self-contained HTML/SVG; the only live need is a browser or magick for PNG export. Other hosts in the audit (w3.org, purl.org, simpleicons) are XML namespaces or icon references."
+
+[[skill]]
+name = "diagrams-as-code"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Zero-dependency node generator with a vendored in-process renderer; only needs node >= 18 and git. The *_KEY credential hits are code identifiers."
+
+[[skill]]
+name = "docs-alignment"
+action = "adapt"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = ["jq"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop the docs-alignment/docs-* Rust binary path and 'swarm path' section plus references/swarm.md", "validate-mermaid.sh: optional, skip unless mmdc is installed", "validate-coverage.sh: remove the claude-flow entry", "REPORT_FILE default /tmp is fine; <an Agentbox workspace path> references -> project root"]
+notes = "Bash validators (find/jq) for links, front matter, structure, spelling, ASCII art work standalone; the Rust docs-alignment binary and the 15-agent swarm are Agentbox-only. Mermaid validation needs pele-render or mmdc, not present."
+
+[[skill]]
+name = "dream-machine"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Controls the Agentbox dream-engine via supervisorctl and its host state files."
+
+[[skill]]
+name = "email-search"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = ["email-mcp-gateway"]
+mcp = ["email-gateway"]
+credentials = ["AGENTBOX_EMAIL_GATEWAY_TOKEN"]
+egress_hosts = []
+rewrites = ["Rename AGENTBOX_EMAIL_GATEWAY_TOKEN to the target's gateway token variable (or note the MCP config holds it)", "Delete the Loom / loom-model / visionclaw_network deployment sections (lines ~80-120, ~213) and the model-swap runbook", "Delete the Proton Bridge / IMAP_USER account-slot details if not relevant to the agent", "Keep the ask_email-first, raw-tools-owner-only posture"]
+notes = "Only runtime need is the email-gateway MCP at email-mcp-gateway:8765 with the bearer token and the Nostr pubkey capability argument. The skill body also documents the gateway's own LLM deployment, which is operator material, not agent material."
+
+[[skill]]
+name = "eu-ai-act"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = ["publications.europa.eu", "eur-lex.europa.eu"]
+rewrites = []
+notes = "Node script fetches EU legislation text from EUR-Lex through the Publications Office; otherwise prompt guidance."
+
+[[skill]]
+name = "expel-lesson-extractor"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Post-task hook that calls the expel-distil binary and claude-flow hooks, writing to an Agentbox code-harness-lessons namespace behind a privacy-filter port; none of that exists in the target."
+
+[[skill]]
+name = "explainer"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["node", "git", "rg", "ffmpeg", "mmdc"]
+python = []
+node = []
+sidecars = ["loom", "browsercontainer"]
+mcp = ["stratum-memory"]
+credentials = []
+egress_hosts = []
+rewrites = ["mcp__claude-flow__memory_store and the RuVector memory_entries/SQL recipe in kb-recipe.md -> mcp__stratum-memory__memory_store (no direct postgres or bulk script)", "explainer-loom-draft baked binary -> curl to the loom sidecar with loom_options.scaffold=false (or drop the local-model posture option if loom is down)", "~/.claude/skills and /opt/agentbox paths -> $SKILL_DIR; drop the nostr-mirror and OpenCode loom-agent profile sections", "video delivery stays a hand-off to codebase-video; ffmpeg only needed there"]
+notes = "Large skill (48 files, Node scripts with no npm deps beyond marked). Microsite journeys need the browser sidecar; the posture question uses the harness's ask tool."
+
+[[skill]]
+name = "ffmpeg-processing"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["ffmpeg", "ffprobe"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Pure ffmpeg recipes, no network. CUDA/NVENC/QSV recipe (gpu-encoding.md) does not apply without a GPU; the CPU recipes are fine. Needs an ffmpeg build with libass and drawtext (fonts) for the subtitle recipes."
+
+[[skill]]
+name = "fossflow"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node", "npm"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop scripts/screenshot-verify.sh capture and compare steps (scrot/X display); keep the JSON validation, or screenshot through browsercontainer"]
+notes = "FossFLOW JSON generation with node scripts; screenshot-verify.sh grabs an X display with scrot, which does not exist there."
+
+[[skill]]
+name = "game-dev"
+action = "adapt"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = ["gui-tools-service"]
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop claude-flow mention in references/engines-and-testing.md", "drop the blender-job.js path (/opt/agentbox/skills/blender/tools/...) or point at $SKILL_DIR sibling", "state engines are absent: godot-headless.sh/engine-check.sh only run if a godot binary is added", "absorb godot-development's patterns.md as references/godot-patterns.md"]
+notes = "48 agent templates, 38 workflow commands and engine references; mostly prompt material. Godot/Unity/Unreal are not installed (file-only work); Blender goes via the sidecar."
+
+[[skill]]
+name = "gcloud"
+action = "drop"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Needs gcloud, interactive operator auth and *.googleapis.com egress; network-isolated target has no sensible use and holds no GCP credentials."
+
+[[skill]]
+name = "gemini-url-context"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["agentbox-mcp"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = ["GOOGLE_API_KEY"]
+egress_hosts = ["generativelanguage.googleapis.com"]
+rewrites = []
+notes = "Entry point is the Agentbox-built agentbox-mcp Rust binary (subcommand gemini-url-context), not present in the target, and the hub does not expose it. WebFetch, perplexity and web-researcher cover URL reading."
+override = "agentbox-mcp is bundled in the workhorse image from the build host's Nix store"
+
+[[skill]]
+name = "github-code-review"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["gh", "git", "jq"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = ["GITHUB_TOKEN"]
+egress_hosts = ["api.github.com"]
+rewrites = ["remove `npx ruv-swarm github ...` and `claude-flow` swarm orchestration; use harness subagents instead", "drop claude-flow from the required MCP list"]
+notes = "Core value is `gh pr` plus inline review comments; the ruv-swarm / claude-flow github swarm sections do not exist there."
+
+[[skill]]
+name = "github-multi-repo"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["gh", "git", "jq"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = ["GH_TOKEN"]
+egress_hosts = []
+rewrites = ["delete npx claude-flow skill run / ruv-swarm / sparc pipeline snippets and the swarm-topology sections", "delete kafka and webhook-secret examples", "rebuild quick start on gh repo list, gh pr create, gh api and a loop script, keeping the dry-run and PR-not-push safety section"]
+notes = "Useful gh-based cross-repo workflow and safety gates, but its quick starts use claude-flow skill run, ruv-swarm and kafka examples that do not exist even in Agentbox."
+
+[[skill]]
+name = "github-project-management"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["gh", "jq"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop claude-flow hooks, ruv-swarm and mcp__claude-flow__* lines and the claude-flow MCP prerequisite", "keep gh issue/project recipes only", "fix cross-links to github-code-review if not carried"]
+notes = "The gh recipes are useful; the swarm coordination layer does not exist. gh needs a token injected by the proxy or env."
+
+[[skill]]
+name = "github-release-management"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["gh", "git", "node", "npm", "npx"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = ["GITHUB_TOKEN"]
+egress_hosts = []
+rewrites = ["Remove every `npx claude-flow github ...`, `claude-flow swarm`, `claude-flow sparc pipeline` and ruv-swarm example (the skill itself says they do not exist)", "Delete the swarm-orchestration reference (references/swarm-orchestration.md) and the swarm sections of advanced-workflows.md", "Remove the Claude-only / Codex GPT-6 Astra notes", "Keep gh release, gh api and git tag flows; drop docker publish steps unless docker exists (it does not)"]
+notes = "Real value is the gh/git/semver/changelog recipes. gh needs GITHUB_TOKEN (or GH_TOKEN); npm publish would also need NPM_TOKEN and is optional."
+
+[[skill]]
+name = "github-workflow-automation"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["gh", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = ["GITHUB_TOKEN"]
+egress_hosts = ["api.github.com"]
+rewrites = ["remove `npx ruv-swarm actions ...` and `claude-flow` commands", "drop the claude-flow dependency and memory calls"]
+notes = "Workflow YAML authoring with gh; the ruv-swarm actions commands and claude-flow coordination are not available."
+
+[[skill]]
+name = "godot-development"
+action = "merge"
+merge_into = "game-dev"
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["fold references/patterns.md into game-dev; drop the xr-client/rust path and the visionclaw crate name"]
+notes = "Small single-agent Godot note; engine is not installed and its gdext source path points at Agentbox's host project."
+
+[[skill]]
+name = "hermes-scheduler"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Daemon (agentbox-ops binary) writing ~/.claude/scheduler; no persistent daemon or cron in a read-only network-less container."
+
+[[skill]]
+name = "hive-mind-advanced"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = ["claude-flow"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "All of it is claude-flow hive-mind CLI and swarm machinery, which the target does not carry."
+
+[[skill]]
+name = "hooks-automation"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Entirely about claude-flow/ruflo hooks and Claude Code hook wiring; Agentbox swarm machinery is absent."
+
+[[skill]]
+name = "host-webserver-debug"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Bridges a host dev server over a self-signed HTTPS proxy via the Docker gateway and supervisorctl; the target has network none and no host to reach."
+
+[[skill]]
+name = "imagemagick"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["magick"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["replace agentbox-mcp imagemagick tool table (create_image, resize_image, ...) with direct magick CLI recipes", "drop IMAGEMAGICK_TIMEOUT and the host-discovery port 9500 section", "paths -> /workspace"]
+notes = "The MCP server (agentbox-mcp) is not shipped; the CLI recipes are all that is needed. Needs ImageMagick 7 with webp, jpeg, png and ghostscript for PDF."
+
+[[skill]]
+name = "isaac-sim"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Needs the GPU isaac-sim sidecar, ISAAC_RUNNER_TOKEN, Agentbox's isaac-job.js/blender-job.js tooling and the exchange volume; none exist in the target (no GPU, not in the sidecar table)."
+
+[[skill]]
+name = "jupyter-notebooks"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["python3"]
+python = ["nbformat", "nbclient", "ipykernel", "jupyter-client", "nbconvert"]
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["replace code-interpreter kernel_exec/kernel_inspect steps with nbclient execution of the notebook", "remove the 'nbformat is not baked' warning and install note"]
+notes = "Depends on the code-interpreter kernel MCP, which is not in the target; nbformat-based authoring and nbclient execution can replace it."
+
+[[skill]]
+name = "latex-documents"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["pdflatex", "xelatex", "lualatex", "latexmk", "biber", "bibtex"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Plain TeX Live and latexmk workflow with Beamer templates; works offline once TeX packages are in the image (tlmgr install is unavailable, so bake what it needs)."
+
+[[skill]]
+name = "lazy-fetch"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Claude Code hook and slash-command layer with its own Node MCP server bridged to claude-flow memory; duplicates harness plan/memory features and stratum-memory."
+
+[[skill]]
+name = "leptos"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["cargo", "rustup", "wasm-pack", "cargo-leptos", "node"]
+python = []
+node = ["@playwright/test"]
+sidecars = ["browsercontainer"]
+mcp = ["stratum-memory"]
+credentials = []
+egress_hosts = ["docs.rs", "book.leptos.dev"]
+rewrites = ["mcp__claude-flow__memory_search / memory_store (lines ~154-156) -> mcp__stratum-memory__memory_search / memory_store, namespace project-state", "Cross-links to modern-web-guidance, open-design and design-audit must point at carried skills or be removed", "Playwright tests: use the browser-gpu sidecar rather than a local Playwright install, or keep @playwright/test as optional project dev dependency only", "Add the wasm32-unknown-unknown target to the rust toolchain notes"]
+notes = "Rust-first playbook, large reference set. Needs a Rust toolchain with the wasm32 target and cargo-leptos/trunk installed to /cache (crates.io via the proxy); the build output goes to /cache. Several of the audit's public hosts are just blog links."
+
+[[skill]]
+name = "linkedin"
+action = "drop"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Needs uvx, a Patchright Chromium install and a persistent logged-in LinkedIn session; none fit an allowlisted proxy and read-only root, and scraping a logged-in account is a risk."
+
+[[skill]]
+name = "manim"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["manim", "ffmpeg", "ffprobe"]
+python = ["manim"]
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["check references/rendering.md for agentbox-specific paths and point caches at /cache", "LaTeX is optional: use Text, not MathTex, when texlive is absent"]
+notes = "Manim Community clips rendered with Cairo; heavy (cairo, pango, ffmpeg, optional LaTeX for formulas). Refers to sibling skills diagram-design, explainer, codebase-video."
+
+[[skill]]
+name = "mermaid-diagrams"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = true
+commands = ["mmdc", "pele-render", "magick"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Pele renders in-process with no browser, mmdc is its shim; PNG needs ImageMagick. The puppeteer.json template is then unused. Light, frequent use."
+
+[[skill]]
+name = "meta-xr-sdk"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node", "npm", "npx"]
+python = []
+node = ["iwer", "@iwer/devui", "ratk"]
+sidecars = ["browsercontainer"]
+mcp = []
+credentials = []
+egress_hosts = ["developers.meta.com"]
+rewrites = ["Delete the hzdb device-management, ADB_PATH, HZDB_DEVICE_SERIAL and `npx @meta-quest/hzdb mcp server` material (no USB or ADB in the container)", "Remove mcp_server / entry_point frontmatter keys", "Keep WebXR, react-three-xr and IWER emulation guidance; validate in browser-gpu (no headset)"]
+notes = "Only the WebXR and emulator half is usable. iwer, @iwer/devui and ratk are project dependencies, so a global install is optional."
+
+[[skill]]
+name = "modern-web-guidance"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node", "npm"]
+python = []
+node = ["modern-web-guidance"]
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["`/opt/agentbox/skills/modern-web-guidance/scripts/guidance.sh` -> `$SKILL_DIR/scripts/guidance.sh`"]
+notes = "guidance.sh runs the modern-web-guidance npm package through `npm exec`; only the install-path prefix needs changing."
+
+[[skill]]
+name = "motion-designer"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["ffmpeg", "ffprobe", "node", "motion-render", "jq", "yt-dlp"]
+python = ["numpy", "yt-dlp"]
+node = []
+sidecars = ["browsercontainer"]
+mcp = []
+credentials = []
+egress_hosts = ["www.youtube.com", "googlevideo.com", "fonts.googleapis.com", "fonts.gstatic.com"]
+rewrites = ["drop ./agentbox.sh browsercontainer up wording: ask the operator if CDP does not answer", "yt-dlp is optional: without it say a holding track was not available", "outputs under /workspace and /cache"]
+notes = "Draws frames in the shared Chrome over CDP (motion-render binary, or node scripts/render.mjs fallback), then ffmpeg-masters to -14 LUFS. Sidecar Chrome loads Google Fonts, so it needs its own outbound access; yt-dlp holding-track step is optional."
+
+[[skill]]
+name = "ontology-augment"
+action = "adapt"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = ["ontomark"]
+python = []
+node = []
+sidecars = ["loom"]
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Grounds in a private corpus on disk via ontomark and vault binaries plus a pinned LAN Loom address; the corpus is not in the target. Revisit only if the corpus is mounted."
+override = "ontomark is bundled in the workhorse image from the build host's Nix store; needs the Loom sidecar and reports unavailable while it is down"
+
+[[skill]]
+name = "ontology-core"
+action = "adapt"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = ["ontomark", "vault"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Tied to the dreamlab corpus: the ontomark and vault CLIs, agentbox.toml [vault] and the corpus mutation guard are all Agentbox-internal."
+override = "ontomark and vault are bundled in the workhorse image from the build host's Nix store; works on a vault under /workspace"
+
+[[skill]]
+name = "ontology-enrich"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["ontomark"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Drives the `ontomark` CLI against an Obsidian vault; useless unless ontomark is installed in the image."
+
+[[skill]]
+name = "open-design"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["slop-detect"]
+python = []
+node = []
+sidecars = []
+mcp = ["stratum-memory"]
+credentials = []
+egress_hosts = []
+rewrites = ["mcp__claude-flow__memory_store/search -> mcp__stratum-memory__memory_store/memory_search", "drop the setup-wizard (PRD-012 / ADR-024) paragraph", "modern-web-guidance sibling link: keep only if that skill is carried"]
+notes = "Large design-system library (150 files) and layout references with a deterministic slop-detect CLI (baked Rust binary, must be shipped). Memory calls go to stratum-memory."
+
+[[skill]]
+name = "paper-orchestra"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["paper-orchestra", "latexmk", "pdfinfo", "pdftotext", "sha256sum", "tar"]
+python = ["matplotlib"]
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = ["export.arxiv.org", "api.semanticscholar.org", "api.crossref.org", "api.openalex.org"]
+rewrites = ["drop related_skills not carried (latex-documents, diagram-design, report-builder)", "note that subagent steps run sequentially on harnesses without parallel subagents"]
+notes = "Depends on the paper-orchestra Rust binary from skill-tools, which has to be built into the image. Literature hosts are only for the write-from-idea mode; refine mode is offline."
+
+[[skill]]
+name = "payment-router"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "HTTP 402 payment loop whose only native rail is the Agentbox ledger (PRD-015, ADR-032); x402 and l402 are detect-only. Gated off by default and meaningless without that ledger."
+
+[[skill]]
+name = "pdf-signing"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["python3", "pdfsig"]
+python = ["pyhanko", "cryptography"]
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = ["timestamp.digicert.com", "timestamp.sectigo.com"]
+rewrites = ["setup.sh: use the shared virtualenv python instead of provisioning a venv", "drop the 'bake into the image via flake.nix' section", "keys and certs live under /workspace or /cache, never the skill dir", "default TSA hostname in the docs: remove the private-site reference"]
+notes = "pyHanko PAdES signing with shell wrappers; setup.sh builds its own venv, which should use the shared one. RFC-3161 TSAs are optional public hosts."
+
+[[skill]]
+name = "performance-analysis"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Profiles Claude Flow swarms with claude-flow performance and bottleneck_analyze; no swarm machinery in the target."
+
+[[skill]]
+name = "perplexity-research"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = ["agentbox-hub"]
+mcp = ["perplexity"]
+credentials = []
+egress_hosts = []
+rewrites = ["replace the raw python requests /search, /v1/agent and chat-completions client with the hub perplexity MCP tools (perplexity_search, perplexity_ask, perplexity_research, perplexity_reason)", "drop PERPLEXITY_API_KEY and API_KEY instructions; the hub holds the key"]
+notes = "Hub keeps the key, so the raw API client cannot run; domain/date filters are exposed on the MCP tools. Loses the sonar model selection."
+
+[[skill]]
+name = "podcast-bulk-ingest"
+action = "merge"
+merge_into = "youtube-transcript-archiver"
+class = "toolchain"
+tier0 = false
+commands = ["yt-dlp"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Same job as youtube-transcript-archiver (yt-dlp backfill to markdown); the survivor should absorb the date-range backfill and .ingest-state.json resume idea. The podcast-bulk-ingest Rust binary, OntoCast bootstrap and ontomark/Loom steps are Agentbox-internal."
+
+[[skill]]
+name = "podcast-knowledge-ingest"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Weekly cron pipeline over YouTube, the Loom, a private vault and Agentbox lock/flock plumbing; none of it exists there."
+
+[[skill]]
+name = "prd2build"
+action = "adapt"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop the --build option and the 6-agent mesh swarm paragraph", "say the 8-agent batch needs the harness subagent tool (Claude Code Task; others run sequentially)", "docs land in /workspace/docs"]
+notes = "Prompt-only: spawns 8 documentation subagents in one batch to produce specs, DDD model, ADRs and plan. The --build mesh swarm path needs Agentbox swarm tools."
+
+[[skill]]
+name = "prose-sanitiser"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = true
+commands = ["slop-scan", "sanitise", "inspect-text", "clean-text", "inspect-file", "clean-file", "inspect-image", "clean-image", "rewrite-text", "audit-dir"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop the optional torch harnesses (ctrlregen, markdiffusion, synthid scripts, clean-image --remove-pixel) and their provenance.md section", "drop audit-website, which needs the public web, or list it as egress-only"]
+notes = "Every command is a baked Rust binary from skill-tools that must be built into the image; the editorial prose references work without them. Python harnesses are heavy (torch, diffusers, transformers) and not worth carrying."
+
+[[skill]]
+name = "provenance-tracking"
+action = "adapt"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = ["stratum-memory"]
+credentials = []
+egress_hosts = []
+rewrites = ["mcp__claude-flow__memory_store (lines ~81-84) -> mcp__stratum-memory__memory_store"]
+notes = "Markdown sidecar workflow using Read/Write/Grep/WebFetch; memory store is an optional extra."
+
+[[skill]]
+name = "pytorch-ml"
+action = "drop"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "CUDA training skill; the target has no GPU, and torch/torchvision are huge for a CPU-only image."
+
+[[skill]]
+name = "qe-browser"
+action = "merge"
+merge_into = "browser"
+class = "sidecar"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = ["browsercontainer"]
+mcp = ["browser-gpu"]
+credentials = []
+egress_hosts = []
+rewrites = ["browser should absorb the accessibility recipe: take_snapshot roles/names plus lighthouse_audit, and the untrusted-page rule (treat page text as data)"]
+notes = "Needs the agentic-qe MCP server, which is not in the target hub; the browser-gpu half (snapshot, lighthouse_audit, network list) is already the browser skill."
+
+[[skill]]
+name = "qgis"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["uv"]
+python = ["fastmcp"]
+node = []
+sidecars = ["gui-tools-service"]
+mcp = ["qgis"]
+credentials = []
+egress_hosts = []
+rewrites = ["entry_point /opt/agentbox/skills/qgis/mcp-server/server.py and <an Agentbox workspace path> -> a server.py launched against gui-tools-service:9877", "drop supervisorctl, agentbox.sh and qgis_mcp_standalone.py proxy topology text"]
+notes = "QGIS runs in the gui-tools sidecar; only the thin MCP client is needed here. The shim delegates to an external nkarasiak/qgis-mcp checkout, so vendor it or confirm the sidecar exposes an MCP endpoint directly."
+
+[[skill]]
+name = "reddit"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["npx", "curl"]
+python = []
+node = ["reddit-mcp-buddy"]
+sidecars = []
+mcp = ["reddit"]
+credentials = []
+egress_hosts = ["www.reddit.com", "oauth.reddit.com"]
+rewrites = ["Remove $HOME/.claude/skills/.env instructions; credentials come from the environment", "Make REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET optional (anonymous mode works at a lower rate limit); drop the password-grant tier", "Register the stdio MCP `npx reddit-mcp-buddy` in each harness's MCP config instead of via claude mcp add"]
+notes = "Read-only; works anonymously, with app credentials only raising rate limits. Reddit may rate-limit or block shared egress IPs."
+
+[[skill]]
+name = "relationship-design"
+action = "keep"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Pure UX design guidance with reference files."
+
+[[skill]]
+name = "report-builder"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["pdflatex", "latexmk", "biber", "makeglossaries", "makeindex", "mmdc", "python3", "git"]
+python = ["matplotlib", "seaborn", "pandas", "numpy"]
+node = []
+sidecars = ["agentbox-hub"]
+mcp = ["perplexity", "web-researcher"]
+credentials = []
+egress_hosts = []
+rewrites = ["report-preflight (agentbox-ops crate) -> scripts/asset_audit.sh or an inline check of tools and MCP availability", "drop 'hierarchical mesh swarm' wording: use harness subagents", "drop <an Agentbox workspace path> paths: reports under /workspace/report", "npx mmdc -> mmdc on PATH (no npx fetch)"]
+notes = "Six-phase LaTeX report pipeline: research (Perplexity via hub), matplotlib charts, TikZ/Mermaid diagrams, biber, four reviewer agents. Optional Gemini 'Nano Banana' infographics and cross-LLM review degrade gracefully."
+
+[[skill]]
+name = "rust-development"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["cargo", "rustc", "rustfmt", "clippy-driver", "rust-analyzer", "wasm-bindgen", "wasm-pack"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Needs the stable toolchain with the wasm32-unknown-unknown target and CARGO_HOME under /cache; crates.io is a registry. Links to visioncraft references should be dropped if that skill is not carried."
+
+[[skill]]
+name = "ruvector-catalog"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node", "wasm-pack", "git", "bun"]
+python = []
+node = ["ruvector", "@ruvector/rvf"]
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["Remove 'both baked into the image' phrasing; wasm-pack and rustc must be installed to /cache", "Remove docs/ddd and docs/adr swarm-orchestration files and any claude-flow references", "Path 2 (build from the ruvector submodule) needs a checkout of the RuVector repo under /workspace; say so", "OPENAI_API_KEY (embedding option in src/) is optional: drop it or use xinference"]
+notes = "Reference catalogue (465 KB) of RuVector crates and npm packages; useful if Stratum projects use RuVector, otherwise dead weight. bun is only for the skill's own src/ CLI and is optional. Unsure whether to carry it at all."
+
+[[skill]]
+name = "ruvnet-brain"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = ["agentbox-hub"]
+mcp = ["ruvnet-brain"]
+credentials = []
+egress_hosts = []
+rewrites = ["delete the `./agentbox.sh ruvnet-brain ...`, docker exec psql and ruvector recall gate sections", "`mcp__claude-flow__memory_search` with namespace ruvnet-kb -> `mcp__stratum-memory__memory_search`, if that namespace is carried over"]
+notes = "Source-grounded RuvNet answers via the hub's ruvnet-brain MCP; the Agentbox ingest and docker/psql admin sections do not apply."
+
+[[skill]]
+name = "sealmap-review"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = ["GEMINI_API_KEY"]
+egress_hosts = []
+rewrites = ["delete run-cron.sh, crontab, review-cadence.cjs and glm/zai/codex sections plus agentbox-manifest and flock references", "skills/sealmap-review/scripts/... -> $SKILL_DIR/scripts/...", "/opt/agentbox/mcp/consultants/shared/zai-env.js dependency: remove from external-review.cjs paths", "findings hand off to visioncraft"]
+notes = "External mode is a zero-dependency Node script that sends only diagrams to Gemini; inline mode uses a Sonnet subagent. The cron cadence, GLM triage and codex audit parts are Agentbox ops."
+
+[[skill]]
+name = "security-testing"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["semgrep", "gitleaks", "trivy"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = ["semgrep.dev", "ghcr.io"]
+rewrites = []
+notes = "gitleaks works offline. semgrep registry rulesets (p/...) and the trivy vulnerability DB need egress, otherwise use local rules and a pre-seeded cache under /cache."
+
+[[skill]]
+name = "skill-builder"
+action = "adapt"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["Replace /opt/agentbox/skills master-copy and registered-skills.txt registration with the Stratum skills directory and its install mechanism", "Remove ruflo / Codex vendored-validator claims and the estate-contract wording that refers to Agentbox boot-time projection", "Drop the skill-tuning / docs-alignment / prd2build cross-references unless those skills are carried"]
+notes = "Authoring contract is mostly generic (agentskills.io frontmatter rules) but registration steps are Agentbox-specific; overlaps skill-creator, so consider whether both are needed."
+
+[[skill]]
+name = "skill-router"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Dispatcher over Agentbox's skills estate, claude-flow routing and an agentbox.toml router setting; the harnesses select skills themselves."
+
+[[skill]]
+name = "skill-tuning"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Needs the skillopt-lab harness in a private workspace path (not shipped) and subscription CLIs for the optimiser loop; no rollout infrastructure in the target."
+
+[[skill]]
+name = "sparc-methodology"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Built on claude-flow agents, swarms and sparc modes; the method is just a plan-test-review cycle that harnesses already do."
+
+[[skill]]
+name = "spark-scene"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node", "npm"]
+python = []
+node = []
+sidecars = ["browsercontainer"]
+mcp = ["browser-gpu"]
+credentials = []
+egress_hosts = []
+rewrites = ["Remove the Agentbox management-api/lib/uris.js identifier-allocator paragraph", "Remove the 'LichtFeld/COLMAP capture pipeline' and 'CUDA training gate' mentions", "Cross-links to supersplat and blender only valid if those skills are carried"]
+notes = "Integration guidance; @sparkjsdev/spark@2.1.0 is added per project (not globally), and WebGL2 validation goes through browser-gpu. No GPU needed in the container."
+
+[[skill]]
+name = "statcraft"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["statcraft-run"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop the agentbox `[skills.data_science].statcraft` gate wording", "reference the patched build location instead of lib/statcraft/patches"]
+notes = "Pure-Rust statcraft-run binary does the work; it must be built from the upstream repo with the CSV precision patch, which only exists in Agentbox's build."
+override = "statcraft-run (with the precision patch) is bundled in the workhorse image from the build host's Nix store"
+
+[[skill]]
+name = "stream-chain"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Chains steps through claude-flow workflow_create/task_orchestrate MCP tools; the harness can already do sequential steps."
+
+[[skill]]
+name = "supersplat"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["splat-transform", "node"]
+python = []
+node = ["@playcanvas/splat-transform"]
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop the SuperSplat editor server (agentbox:8795, supervisorctl, docker exec socat) and the browser-driven editing section", "keep splat-transform conversion, filtering and merge recipes; pin 3.10.3"]
+notes = "Editor is a static site served by Agentbox's supervisor, which does not exist; the CLI alone remains. Low value, merge candidate for spark-scene if it is carried."
+
+[[skill]]
+name = "swarm-advanced"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = ["claude-flow"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Entirely claude-flow swarm tooling (mcp__claude-flow__* swarm tools and the claude-flow CLI), which does not exist in the target."
+
+[[skill]]
+name = "system-one"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = ["systemone"]
+mcp = []
+credentials = []
+egress_hosts = ["api.typesafe.ai", "docs.typesafe.ai"]
+rewrites = ["default base URL: http://systemone:8097/v1/systemone (local engine, no key); https://api.typesafe.ai/v1/systemone only with TYPESAFE_API_KEY"]
+notes = "Guidance for building on the TypeSafe System One API, reading live docs per task with WebFetch/curl; it is not the `systemone` sidecar skill picker. Needs TYPESAFE_API_KEY and an egress decision per data-boundary.md."
+override = "the systemone sidecar serves the same POST /v1/systemone API locally; TypeSafe cloud stays optional"
+
+[[skill]]
+name = "terracraft"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["arnis", "gdalwarp", "node", "zip"]
+python = []
+node = ["archiver"]
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = ["overpass-api.de", "nominatim.openstreetmap.org", "s3.amazonaws.com"]
+rewrites = ["/home/devuser/.claude/skills/terracraft/pipeline -> $SKILL_DIR/pipeline", "tools/terracraft.sh: output worlds to /workspace, caches to /cache", "drop the localhost:9600 and LLM-enrichment key text unless an LLM endpoint is configured", "npm install archiver at image build (no vendored node_modules)"]
+notes = "Headless OSM-to-Minecraft pipeline: Overpass and Nominatim fetch, Terrarium elevation, arnis Rust binary, optional GDAL GeoTIFF DEM. arnis must be built and baked; LLM building enrichment is optional."
+
+[[skill]]
+name = "token-audit"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Audits Claude Code transcripts under ~/.claude/projects and Agentbox ruflo daemons via a baked binary; harness-specific and not in the target."
+
+[[skill]]
+name = "toprank"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["python3", "git", "curl"]
+python = ["google-auth", "google-auth-httplib2", "requests"]
+node = []
+sidecars = []
+mcp = []
+credentials = ["GOOGLE_APPLICATION_CREDENTIALS"]
+egress_hosts = ["searchconsole.googleapis.com", "www.googleapis.com", "oauth2.googleapis.com", "search.google.com", "validator.schema.org"]
+rewrites = ["seo-analysis preflight: remove gcloud install/init/ADC login flow (no browser sign-in, no apt/brew); use a service-account JSON via GOOGLE_APPLICATION_CREDENTIALS", "Remove toprank-update-check, bin/ and the toprank-upgrade and setup skills, plus the $HOME/.claude/skills/stockholm and toprank paths", "Treat Search Console as optional: content-writer, keyword-research, meta-tags and schema-markup skills need no credentials", "geo-content-optimizer points at bencium-aeo; carry or drop together"]
+notes = "Six sub-skills in one; only the Search Console half is credentialed and needs outbound Google APIs. Bundles its own installer and updater machinery, which should be stripped."
+
+[[skill]]
+name = "tree-search-coder"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Requires the code-interpreter kernel MCP, a spend cap mechanism (tree-search-cap) and sparc coder agents; none present, and the harnesses cover multi-candidate checks natively."
+
+[[skill]]
+name = "typography"
+action = "keep"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Pure instructions on curly quotes, dashes, spacing and hierarchy for UI code; no tools. Links to sibling UI skills only in prose."
+
+[[skill]]
+name = "ui-ux-pro-max-skill"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["python3"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["uiux-search (Rust binary) -> python3 $SKILL_DIR/cli/assets/scripts/search.py with the same arguments", "do not copy the vendored .cursor, .windsurf, .kiro, .roo, .agent, .github, .claude-plugin and cli/ scaffolding except cli/assets (data and scripts)", "drop the standalone uipro installer and brew/apt/bun mentions"]
+notes = "The Python scripts are stdlib BM25 over CSV data in cli/assets/data, so no pip install. The skill is 600 KB mostly from vendored multi-IDE scaffolding."
+
+[[skill]]
+name = "uk-legal"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["node", "pandoc", "pdftotext"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = ["www.legislation.gov.uk", "caselaw.nationalarchives.gov.uk", "www.sra.org.uk", "www.lawsociety.org.uk", "ico.org.uk", "www.judiciary.uk", "www.justice.gov.uk", "www.barstandardsboard.org.uk", "publications.europa.eu"]
+rewrites = ["Replace `UK=\"node skills/uk-legal/scripts/uk-sources.mjs\"  # /opt/agentbox/skills/...` and the other /opt/agentbox/skills/ paths with $SKILL_DIR", "related_skills citation-audit, eu-ai-act, ontology-augment: drop ontology-augment, keep the others only if carried", "Remove 'baked' wording for pandoc and pdftotext (poppler-utils)"]
+notes = "Node scripts (no npm deps seen) fetch statute and case law live, so the egress allowlist is essential: authorities are looked up, never recalled. Client documents must stay local per its own rules."
+
+[[skill]]
+name = "uk-solar-planner"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["curl"]
+python = []
+node = []
+sidecars = ["gui-tools-service"]
+mcp = []
+credentials = []
+egress_hosts = ["environment.data.gov.uk", "magic.defra.gov.uk", "naturalengland-defra.opendata.arcgis.com", "data.ssen.co.uk", "connecteddata.nationalgrid.co.uk", "northernpowergrid.opendatasoft.com", "osdatahub.os.uk", "re.jrc.ec.europa.eu"]
+rewrites = ["delete tools/sidecar_run.sh and the forecast/grid-python stages, or mark them unavailable", "blender-job.js path /opt/agentbox/skills/blender/tools/ -> $SKILL_DIR of the blender skill", "remove `./agentbox.sh gui-tools rebuild/up` instructions"]
+notes = "Stages 1-3 work through the qgis and blender skills via gui-tools-service; stages 4-5 (quartz forecast, OpenDSS grid) need a rebuilt Agentbox sidecar and docker, which do not exist there."
+
+[[skill]]
+name = "unreal-engine"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Controls a UE5 editor via soft-ue-cli, which is not baked and needs a host-side editor with a bridge plugin; unreachable from the target."
+
+[[skill]]
+name = "vanity-engineering-review"
+action = "keep"
+merge_into = ""
+class = "prompt"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Prompt-only review checklist and detection patterns."
+
+[[skill]]
+name = "verification-quality"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = ["ruflo"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Centres on `ruflo verify` against the signed witness manifest of an Agentbox install and ruflo's own CI; nothing transferable. Datadog hosts in the audit are example text."
+
+[[skill]]
+name = "video-production"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = ["ffmpeg", "ffprobe", "magick", "tesseract", "cargo", "curl", "git"]
+python = []
+node = []
+sidecars = ["comfyui", "gui-tools-service", "pocket-tts", "nemotron-asr"]
+mcp = []
+credentials = []
+egress_hosts = ["api.elevenlabs.io", "fal.run", "fal.media", "huggingface.co"]
+rewrites = ["replace the visionclaw_network service table with the sidecar names and ports", "drop Isaac Sim and ming-tts rows and `docker ps` probing", "build runtime/ with cargo into /cache (CARGO_TARGET_DIR)"]
+notes = "Orchestrates ComfyUI, Blender, speech and ffmpeg jobs with a bundled Rust runtime crate built with cargo; Isaac Sim, docker ps and the visionclaw network discovery do not apply. ElevenLabs and fal keys are optional."
+
+[[skill]]
+name = "visioncraft"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = true
+commands = ["cargo", "rustc", "rustfmt", "wasm-pack", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["drop references/ecosystem-agentbox.md and the Agentbox use-case pointer", "sealmap review commands: optional, only if a sealmap binary is shipped", "memory retrieval -> mcp__stratum-memory__* wherever the references say mcp__claude-flow__memory_*", "paid review calls (agentic-qe.md) are optional: mark as unavailable"]
+notes = "Engineering method (EDD, debugging, quality gates, Rust and Rune/WASM guidance) that is mostly prompt, with optional Rust toolchain checks. A strong daily-driver."
+
+[[skill]]
+name = "voyager-skill-library"
+action = "drop"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Writes verified helpers into the code-harness RuVector namespace through the code-interpreter kernel and VerificationGate; none exist in the target."
+
+[[skill]]
+name = "wardley-maps"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["mmdc", "magick", "jq"]
+python = []
+node = ["@mermaid-js/mermaid-cli"]
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = ["Remove wardley-generate / wardley-mapper / wardley-heuristics / wardley-interactive / wardley-quick-map (Rust services/skill-tools binaries) or ship them in the image", "Default to Mermaid wardley-beta via mmdc; replace 'Pele-backed' and the mermaid-diagrams skill reference with plain mermaid-cli", "Drop tools/advanced_nlp_parser.py and its spacy/tensorflow/boto3 imports (heavy, optional)", "Remove the code-interpreter MCP mention"]
+notes = "Mapping method is prompt-only; rendering needs mmdc, which in turn needs a headless Chromium (puppeteer) in the image, unconfirmed. .owm output needs no tooling."
+
+[[skill]]
+name = "wasm-js"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["cargo", "wasm-pack", "node", "npm"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Rust to WASM with wasm-pack and JS interop; needs the wasm32-unknown-unknown target and crates via the registry proxy."
+
+[[skill]]
+name = "web-researcher"
+action = "adapt"
+merge_into = ""
+class = "sidecar"
+tier0 = false
+commands = []
+python = []
+node = []
+sidecars = ["agentbox-hub"]
+mcp = ["web-researcher"]
+credentials = []
+egress_hosts = []
+rewrites = ["drop 'Nix-baked web-researcher-mcp from PATH' and the stdio-invocation recipe: tools arrive through the agentbox-hub", "drop the engine-key env list (BRAVE_API_KEY etc.): hub-side config", "headless scrape tier is disabled: delegate JS pages to browser-gpu"]
+notes = "Hub-hosted web-researcher MCP: search, scrape, patent, legal, citation verification, bibliography tools; DuckDuckGo fallback. In the target the hub holds the engine keys."
+
+[[skill]]
+name = "web-summary"
+action = "adapt"
+merge_into = ""
+class = "agentbox"
+tier0 = false
+commands = ["agentbox-mcp"]
+python = []
+node = []
+sidecars = ["loom"]
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Tools are served by agentbox-mcp (Rust rmcp binary) summarising via the Loom; the target has no network for the page fetch except through the proxy and no such binary."
+override = "agentbox-mcp is bundled in the workhorse image from the build host's Nix store; summarises through the Loom"
+
+[[skill]]
+name = "youtube-transcript-archiver"
+action = "adapt"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["yt-dlp", "jq"]
+python = ["yt-dlp"]
+node = []
+sidecars = ["agentbox-hub"]
+mcp = ["perplexity"]
+credentials = []
+egress_hosts = ["www.youtube.com", "youtu.be", "i.ytimg.com", "googlevideo.com"]
+rewrites = ["Replace the `yt-transcript-archive` / `youtube-archive` Rust binary with an explicit yt-dlp recipe (--dump-json for metadata, --write-auto-subs --convert-subs srt for transcripts) and a small python3 or jq assembly step", "Remove the ~/.local/lib/python3.12 yt-dlp path", "Remove 'Haiku' and the Claude-only/Codex notes; enrichment cross-check is just a sub-agent or model call", "Absorb podcast-bulk-ingest's date-range backfill and resume-state notes"]
+notes = "Survivor of the merge with podcast-bulk-ingest. yt-dlp against YouTube from a proxied container may be blocked or rate-limited; googlevideo.com host is a guess for subtitle/media fetches."

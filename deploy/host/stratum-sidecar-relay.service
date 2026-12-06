@@ -1,0 +1,22 @@
+# Stratum sidecar relay: one Unix socket per sidecar port for workspace
+# workers on `network_mode: none` (see deploy/README.md, "Workhorse profile").
+# Root, because a `container` target connects from inside that container's
+# network namespace. The config holds the node's own addresses and stays on
+# the host: /etc/stratum/sidecars.toml (example: deploy/examples/sidecars.example.toml).
+[Unit]
+Description=Stratum sidecar relay for workspace workers
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/stratum-sidecar-relay --config /etc/stratum/sidecars.toml
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/stratum-sidecars
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

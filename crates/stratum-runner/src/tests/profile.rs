@@ -328,3 +328,96 @@ fn e3b_13_a_job_with_a_slot_normalises_to_the_expected_profile() {
         );
     }
 }
+
+/// A workspace worker built with no extras is the `workspace/1` worker of
+/// before: the same mounts, sizes, no `/etc/hosts` entries, no ulimit. A
+/// slimmer node that sets none of the new runner flags gets exactly this.
+#[test]
+fn a_workspace_with_no_extras_is_unchanged() {
+    use crate::profile::{workspace_spec, WorkspaceSizing, WorkspaceSockets};
+    use crate::validate::Ceilings;
+    let spec = workspace_spec(
+        &node(),
+        &super::did(2),
+        1,
+        "slot0",
+        "/srv/ws/slot0",
+        &super::image(0xcd),
+        &Ceilings::DEFAULT,
+        &WorkspaceSockets::default(),
+        &WorkspaceSizing::default(),
+    );
+    assert_eq!(spec.mounts.len(), 1, "the slot alone");
+    assert_eq!(spec.mounts[0].target, "/workspace");
+    assert_eq!(spec.extra_hosts, Vec::<String>::new());
+    assert_eq!(spec.nofile, None);
+    assert_eq!(spec.nano_cpus, 4_000_000_000);
+    assert_eq!(spec.memory, 4 << 30);
+    assert_eq!(spec.pids_limit, 512);
+    assert_eq!(spec.network_mode, "none");
+    assert_eq!(
+        spec.tmpfs.get("/home/stratum").map(String::as_str),
+        Some("size=134217728,nosuid,nodev,uid=65532,gid=65532,mode=0700")
+    );
+    assert_eq!(
+        spec.tmpfs.get("/tmp").map(String::as_str),
+        Some("size=536870912,nosuid,nodev,uid=65532,gid=65532,mode=0700")
+    );
+}
+
+/// With every extra: the store read-only, sidecars and cache read-write,
+/// `/etc/hosts` entries and the open-file limit set, and sizes raised but
+/// still clamped by the runner's ceilings.
+#[test]
+fn a_workspace_with_every_extra_mounts_them_and_stays_within_the_ceilings() {
+    use crate::profile::{workspace_spec, WorkspaceSizing, WorkspaceSockets};
+    use crate::validate::Ceilings;
+    let sockets = WorkspaceSockets {
+        sidecar_dir: Some("/var/lib/stratum-sidecars".into()),
+        skills_dir: Some("/var/lib/stratum/skills".into()),
+        cache_source: Some("/var/lib/stratum-cache/slot0".into()),
+        extra_hosts: vec!["systemone:127.0.0.11".into()],
+        ..WorkspaceSockets::default()
+    };
+    let sizing = WorkspaceSizing {
+        cpus_milli: 32_000,
+        memory_bytes: 64 << 30,
+        pids: 8192,
+        tmp_bytes: 8 << 30,
+        home_bytes: 1 << 30,
+        nofile: Some(1 << 20),
+    };
+    let ceilings = Ceilings {
+        cpus_milli: 16_000,
+        memory_bytes: 32 << 30,
+        pids: 4096,
+        tmp_bytes: 2 << 30,
+    };
+    let spec = workspace_spec(
+        &node(),
+        &super::did(2),
+        1,
+        "slot0",
+        "/srv/ws/slot0",
+        &super::image(0xcd),
+        &ceilings,
+        &sockets,
+        &sizing,
+    );
+    let find = |t: &str| spec.mounts.iter().find(|m| m.target == t).expect(t);
+    assert!(find("/run/skills").read_only);
+    assert!(!find("/run/sidecars").read_only);
+    assert_eq!(find("/cache").source, "/var/lib/stratum-cache/slot0");
+    assert!(!find("/cache").read_only);
+    assert_eq!(spec.extra_hosts, ["systemone:127.0.0.11"]);
+    assert_eq!(spec.nofile, Some(1 << 20));
+    assert_eq!(spec.nano_cpus, 16_000_000_000, "clamped to the ceiling");
+    assert_eq!(spec.memory, 32 << 30, "clamped to the ceiling");
+    assert_eq!(spec.pids_limit, 4096, "clamped to the ceiling");
+    assert!(
+        spec.tmpfs["/tmp"].starts_with("size=2147483648,"),
+        "clamped to the ceiling"
+    );
+    assert!(spec.tmpfs["/home/stratum"].starts_with("size=1073741824,"));
+    assert_eq!(spec.network_mode, "none", "still no network");
+}

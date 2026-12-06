@@ -90,8 +90,8 @@ use bollard::errors::Error as BollardError;
 use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, HostConfig,
-    HostConfigCgroupnsModeEnum, HostConfigLogConfig, Mount, MountType, RestartPolicy,
-    RestartPolicyNameEnum,
+    HostConfigCgroupnsModeEnum, HostConfigLogConfig, Mount, MountType, ResourcesUlimits,
+    RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
     CreateContainerOptions, InspectContainerOptions, InspectImageOptions, KillContainerOptions,
@@ -229,6 +229,14 @@ fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         ),
+        extra_hosts: (!spec.extra_hosts.is_empty()).then(|| spec.extra_hosts.clone()),
+        ulimits: spec.nofile.map(|n| {
+            vec![ResourcesUlimits {
+                name: Some("nofile".to_owned()),
+                soft: Some(n),
+                hard: Some(n),
+            }]
+        }),
         ..HostConfig::default()
     };
     ContainerCreateBody {
@@ -581,6 +589,8 @@ mod tests {
             nano_cpus: 1_000_000_000,
             log_driver: "none".to_owned(),
             restart_policy: "no".to_owned(),
+            extra_hosts: Vec::new(),
+            nofile: None,
         }
     }
 

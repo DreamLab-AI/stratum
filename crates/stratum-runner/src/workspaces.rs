@@ -138,18 +138,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             let _ = self.backend.remove(&existing.id).await;
         }
 
-        let memory_socket = self.workspace_memory_dir.as_ref().map(|dir| {
-            format!(
-                "{}/{}/memory.sock",
-                dir.trim_end_matches('/'),
-                request.owner.to_hex()
-            )
-        });
-        let sockets = WorkspaceSockets {
-            egress_socket: self.workspace_egress_socket.clone(),
-            memory_socket,
-            telemetry_dir: self.workspace_telemetry_dir.clone(),
-        };
+        let sockets = self.workspace_sockets(&request.owner, &request.slot);
         let spec = workspace_spec(
             &self.node,
             &request.owner,
@@ -159,6 +148,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             &image_id,
             self.ceilings(),
             &sockets,
+            &self.workspace_extras.sizing,
         );
         let handle = self.backend.create(&spec).await?;
         if let Err(err) = self.backend.start(&handle.id).await {
@@ -177,6 +167,34 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             slot: request.slot.clone(),
             reused: false,
         })
+    }
+
+    /// The host-prepared mounts and `/etc/hosts` entries for one owner's
+    /// worker: the shared sockets and store, and this owner's memory socket
+    /// and slot cache.
+    fn workspace_sockets(&self, owner: &DidNostr, slot: &str) -> WorkspaceSockets {
+        let memory_socket = self.workspace_memory_dir.as_ref().map(|dir| {
+            format!(
+                "{}/{}/memory.sock",
+                dir.trim_end_matches('/'),
+                owner.to_hex()
+            )
+        });
+        let extras = &self.workspace_extras;
+        WorkspaceSockets {
+            egress_socket: self.workspace_egress_socket.clone(),
+            memory_socket,
+            telemetry_dir: self.workspace_telemetry_dir.clone(),
+            sidecar_dir: extras.sidecar_dir.clone(),
+            skills_dir: extras.skills_dir.clone(),
+            // One cache directory per slot, as one slot per owner: the
+            // cache follows the slot, never another owner's.
+            cache_source: extras
+                .cache_root
+                .as_ref()
+                .map(|root| format!("{}/{}", root.trim_end_matches('/'), slot)),
+            extra_hosts: extras.extra_hosts.clone(),
+        }
     }
 
     /// Re-verifies the owner's slot and running workspace worker, then opens

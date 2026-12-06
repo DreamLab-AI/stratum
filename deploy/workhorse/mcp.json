@@ -1,0 +1,49 @@
+{
+  "_comment": "The workhorse workspace's MCP registry (/etc/stratum/mcp.json). `stratum-skills project` writes every server into each harness on attach; `stratum-skills check` probes each one. Sidecars are reached by name through the in-container bridge; ${VAR} comes from the per-tenant secrets file.",
+  "mcpServers": {
+    "stratum-memory": {
+      "command": "/usr/local/bin/stratum-ws-bridge",
+      "args": ["stdio", "--socket", "/run/memory/memory.sock"]
+    },
+    "stratum-skills": {
+      "command": "/usr/local/bin/stratum-skills",
+      "args": ["serve"]
+    },
+    "browser-gpu": {
+      "type": "sse",
+      "url": "http://browsercontainer:8931/sse"
+    },
+    "email-gateway": {
+      "type": "http",
+      "url": "http://email-mcp-gateway:8765/mcp",
+      "headers": { "Authorization": "Bearer ${AGENTBOX_EMAIL_GATEWAY_TOKEN}" }
+    },
+    "perplexity": { "type": "http", "url": "http://agentbox-hub:9720/perplexity/mcp" },
+    "web-researcher": { "type": "http", "url": "http://agentbox-hub:9720/web-researcher/mcp" },
+    "ruvnet-brain": { "type": "http", "url": "http://agentbox-hub:9720/ruvnet-brain/mcp" },
+    "harness-bridge": { "type": "http", "url": "http://agentbox-hub:9720/harness-bridge/mcp" },
+    "consultant-codex": { "type": "http", "url": "http://agentbox-hub:9720/consultant-codex/mcp" },
+    "consultant-antigravity": { "type": "http", "url": "http://agentbox-hub:9720/consultant-antigravity/mcp" },
+    "consultant-deepseek": { "type": "http", "url": "http://agentbox-hub:9720/consultant-deepseek/mcp" },
+    "consultant-perplexity": { "type": "http", "url": "http://agentbox-hub:9720/consultant-perplexity/mcp" },
+    "codebase-memory": {
+      "command": "codebase-memory-mcp",
+      "args": [],
+      "env": { "CBM_CACHE_DIR": "/cache/codebase-memory" }
+    },
+    "context7": { "type": "http", "url": "https://mcp.context7.com/mcp" },
+    "blender-mcp": {
+      "command": "node",
+      "args": ["/run/skills/blender/tools/mcp-blender-client.js"],
+      "env": { "BLENDER_HOST": "gui-tools-service", "BLENDER_PORT": "9876" }
+    },
+    "comfyui": {
+      "command": "node",
+      "args": ["/run/skills/comfyui/mcp-server/server.js"],
+      "env": { "COMFYUI_URL": "http://comfyui:8188" }
+    },
+    "imagemagick": { "command": "agentbox-mcp", "args": ["imagemagick"] },
+    "web-summary": { "command": "agentbox-mcp", "args": ["web-summary"] },
+    "gemini-url-context": { "command": "agentbox-mcp", "args": ["gemini-url-context"] }
+  }
+}

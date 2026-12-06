@@ -1,0 +1,323 @@
+//! `stratum-skills`: the node's skill store tool.
+//!
+//! - `audit <root>` reads a directory of skills and writes, per skill, the
+//!   commands, MCP servers, endpoints, packages, host paths and credential
+//!   variables it appears to need. The output feeds a reviewed table; nothing
+//!   installs from it directly.
+//! - `closure <paths>` lists the Nix runtime closure an image must carry.
+//! - `build` makes the content-addressed store from the reviewed catalogue.
+//! - `check` decides, inside a workspace, which skills can work there.
+//! - `serve` is the Tier 1 discovery MCP server (`skills_search`, `skills_load`).
+//! - `project` writes the node's MCP servers and Tier 0 skills into every harness.
+//! - `bundle` stages the workhorse workspace image from Nix store closures.
+
+mod audit;
+mod build;
+mod bundle;
+mod catalogue;
+mod check;
+mod closure;
+mod project;
+mod serve;
+mod stdlib;
+
+use std::fs;
+use std::io;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "stratum-skills",
+    about = "Audit, build, project and check a node's skill store"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Record what each skill under ROOT appears to need, as JSON.
+    Audit {
+        /// Directory whose subdirectories each hold a `SKILL.md`.
+        root: PathBuf,
+        /// Write the JSON here instead of standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Print the Nix runtime closure of the given store paths (or links into
+    /// the store), one entry per line with its size, then the total.
+    Closure {
+        /// Store paths, files inside them, or symlinks into the store.
+        #[arg(required = true)]
+        roots: Vec<PathBuf>,
+        /// Print entry names only (for copying), no sizes or total.
+        #[arg(long)]
+        names_only: bool,
+    },
+    /// Make the content-addressed skill store from SOURCE and the catalogue.
+    Build {
+        /// Directory holding one subdirectory per skill.
+        #[arg(long)]
+        source: PathBuf,
+        /// The reviewed catalogue (TOML).
+        #[arg(long)]
+        catalogue: PathBuf,
+        /// The store directory to write (created if absent).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Check every skill in the store against this environment.
+    Check {
+        /// The skill store.
+        #[arg(long, default_value = "/run/skills")]
+        store: PathBuf,
+        /// The sidecar relay socket directory.
+        #[arg(long, default_value = "/run/sidecars")]
+        sidecars: PathBuf,
+        /// The MCP registry (`mcpServers` JSON).
+        #[arg(long, default_value = "/etc/stratum/mcp.json")]
+        mcp: PathBuf,
+        /// Also write the JSON report here.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Also write the Markdown report here (otherwise it is printed).
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+    },
+    /// Write the MCP registry and the available Tier 0 skills into every
+    /// harness under HOME.
+    Project {
+        /// The harness home.
+        #[arg(long, default_value = "/home/stratum")]
+        home: PathBuf,
+        /// The MCP registry (`mcpServers` JSON).
+        #[arg(long, default_value = "/etc/stratum/mcp.json")]
+        mcp: PathBuf,
+        /// The skill store.
+        #[arg(long, default_value = "/run/skills")]
+        store: PathBuf,
+        /// The sidecar relay socket directory.
+        #[arg(long, default_value = "/run/sidecars")]
+        sidecars: PathBuf,
+    },
+    /// Stage the workhorse workspace image's build context from the tools
+    /// on this host's PATH.
+    Bundle {
+        /// The image's tool list (`deploy/workhorse/tools.toml`).
+        #[arg(long)]
+        tools: PathBuf,
+        /// The Dockerfile template, with a `# @LAYERS@` line.
+        #[arg(long)]
+        template: PathBuf,
+        /// The context directory to write (replaced).
+        #[arg(long)]
+        out: PathBuf,
+        /// A binary for `/usr/local/bin` (repeat).
+        #[arg(long = "binary")]
+        binaries: Vec<PathBuf>,
+        /// A file for `/etc/stratum` (repeat).
+        #[arg(long = "etc")]
+        etc: Vec<PathBuf>,
+        /// Write the whole context as a tar to standard output (for
+        /// `docker build -`); OUT then holds only the small generated parts.
+        #[arg(long)]
+        tar: bool,
+    },
+    /// Serve `skills_search` / `skills_load` / `skills_list` over stdio MCP.
+    Serve {
+        /// The skill store.
+        #[arg(long, default_value = "/run/skills")]
+        store: PathBuf,
+        /// The sidecar relay socket directory.
+        #[arg(long, default_value = "/run/sidecars")]
+        sidecars: PathBuf,
+    },
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Audit { root, out } => run_audit(&root, out),
+        Cmd::Closure { roots, names_only } => run_closure(
+            &roots,
+            if names_only {
+                ClosureView::NamesOnly
+            } else {
+                ClosureView::Sized
+            },
+        ),
+        Cmd::Build {
+            source,
+            catalogue,
+            out,
+        } => run_build(&source, &catalogue, &out),
+        Cmd::Check {
+            store,
+            sidecars,
+            mcp,
+            json,
+            markdown,
+        } => run_check(&store, &sidecars, &mcp, json, markdown),
+        Cmd::Serve { store, sidecars } => serve::serve(&store, &sidecars),
+        Cmd::Project {
+            home,
+            mcp,
+            store,
+            sidecars,
+        } => run_project(&home, &mcp, &store, &sidecars),
+        Cmd::Bundle {
+            tools,
+            template,
+            out,
+            binaries,
+            etc,
+            tar,
+        } => {
+            let report = bundle::bundle(&bundle::Inputs {
+                tools: &tools,
+                out: &out,
+                binaries: &binaries,
+                etc: &etc,
+                template: &template,
+                tar_stdout: tar,
+            })?;
+            // With --tar, standard output carries the tar.
+            if tar {
+                std::io::Write::write_all(&mut std::io::stderr().lock(), report.as_bytes())?;
+            } else {
+                std::io::Write::write_all(&mut std::io::stdout().lock(), report.as_bytes())?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_audit(root: &Path, out: Option<PathBuf>) -> Result<()> {
+    let skills = audit::audit_root(root)?;
+    let json = serde_json::to_string_pretty(&skills)?;
+    match out {
+        Some(path) => {
+            fs::write(&path, json).with_context(|| format!("write {}", path.display()))?;
+        }
+        None => writeln!(io::stdout().lock(), "{json}")?,
+    }
+    Ok(())
+}
+
+/// How `closure` prints its entries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureView {
+    Sized,
+    NamesOnly,
+}
+
+fn run_closure(roots: &[PathBuf], view: ClosureView) -> Result<()> {
+    let names_only = view == ClosureView::NamesOnly;
+    let sizes = closure::closure(roots)?;
+    let mut out = io::stdout().lock();
+    let mut total = 0u64;
+    for (name, size) in &sizes {
+        total += size;
+        if names_only {
+            writeln!(out, "{name}")?;
+        } else {
+            writeln!(out, "{size:>14} {name}")?;
+        }
+    }
+    if !names_only {
+        writeln!(out, "{total:>14} total ({} store paths)", sizes.len())?;
+    }
+    Ok(())
+}
+
+fn run_build(source: &Path, catalogue: &Path, out: &Path) -> Result<()> {
+    let entries = catalogue::load(catalogue)?;
+    let report = build::build(source, &entries, out)?;
+    let rewrites: usize = report.carried.iter().map(|c| c.2).sum();
+    let mut stdout = io::stdout().lock();
+    for (name, digest, n) in &report.carried {
+        writeln!(
+            stdout,
+            "carried {name} sha256:{} ({n} rewrites)",
+            &digest[..12]
+        )?;
+    }
+    writeln!(
+        stdout,
+        "{} carried, {} not carried, {rewrites} references rewritten; index at {}",
+        report.carried.len(),
+        report.skipped.len(),
+        out.join("index.json").display()
+    )?;
+    Ok(())
+}
+
+fn run_check(
+    store: &Path,
+    sidecars: &Path,
+    mcp: &Path,
+    json: Option<PathBuf>,
+    markdown: Option<PathBuf>,
+) -> Result<()> {
+    let report = check::check(store, sidecars, mcp)?;
+    if let Some(path) = json {
+        fs::write(&path, serde_json::to_string_pretty(&report)?)
+            .with_context(|| format!("write {}", path.display()))?;
+    }
+    let md = check::markdown(&report);
+    match markdown {
+        Some(path) => {
+            fs::write(&path, &md).with_context(|| format!("write {}", path.display()))?;
+            let ok = report.skills.iter().filter(|s| s.available).count();
+            writeln!(
+                io::stdout().lock(),
+                "{ok} of {} skills available; report at {}",
+                report.skills.len(),
+                path.display()
+            )?;
+        }
+        None => write!(io::stdout().lock(), "{md}")?,
+    }
+    Ok(())
+}
+
+fn run_project(home: &Path, mcp: &Path, store: &Path, sidecars: &Path) -> Result<()> {
+    let index = catalogue::Index::read(store)?;
+    let available: Vec<String> = index
+        .skills
+        .iter()
+        .filter(|s| s.tier0)
+        .filter(|s| {
+            s.commands.iter().all(|c| check::probe_command(c).ok)
+                && s.sidecars
+                    .iter()
+                    .all(|x| check::probe_sidecar(sidecars, x).ok)
+                && s.credentials
+                    .iter()
+                    .all(|v| std::env::var(v).is_ok_and(|x| !x.is_empty()))
+        })
+        .map(|s| s.name.clone())
+        .collect();
+    let out = project::project(home, mcp, store, &available)?;
+    writeln!(
+        io::stdout().lock(),
+        "projected {} MCP servers; tier 0 linked: {}; unavailable: {}; retired copies: {}",
+        out.servers,
+        if out.linked.is_empty() {
+            "none".to_owned()
+        } else {
+            out.linked.join(", ")
+        },
+        if out.unavailable_tier0.is_empty() {
+            "none".to_owned()
+        } else {
+            out.unavailable_tier0.join(", ")
+        },
+        out.retired.len()
+    )?;
+    Ok(())
+}

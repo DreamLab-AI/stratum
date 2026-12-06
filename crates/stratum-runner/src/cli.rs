@@ -17,8 +17,9 @@ use stratum_work_wire::runner::RUNNER_SOCKET_PATH;
 use crate::cgroup::FsCgroupReader;
 use crate::docker::DockerBackend;
 use crate::profile::normalise;
+use crate::profile::WorkspaceSizing;
 use crate::server::{bind_socket, serve, unlink_if_ours, SocketIdentity};
-use crate::service::{Runner, RunnerConfig};
+use crate::service::{Runner, RunnerConfig, WorkspaceExtras};
 use crate::slots::ops::own_image;
 #[cfg(any(test, feature = "fake"))]
 use crate::slots::FakeSlotProbe;
@@ -95,6 +96,47 @@ pub struct ServeArgs {
     /// containers at `/run/telemetry` for `systemscape --federation`.
     #[arg(long, default_value = "")]
     pub workspace_telemetry_dir: String,
+    /// Optional host directory of sidecar relay sockets
+    /// (`<name>-<port>.sock`), bind-mounted into `workspace/1` containers at
+    /// `/run/sidecars`.
+    #[arg(long, default_value = "")]
+    pub workspace_sidecar_dir: String,
+    /// Optional host path to the node's skill store, bind-mounted read-only
+    /// into `workspace/1` containers at `/run/skills`.
+    #[arg(long, default_value = "")]
+    pub workspace_skills_dir: String,
+    /// Optional host directory holding one cache directory per slot
+    /// (`<root>/<slot>`, made in advance by root and owned by the
+    /// tenant-mapped 65532), bind-mounted at `/cache`.
+    #[arg(long, default_value = "")]
+    pub workspace_cache_root: String,
+    /// `/etc/hosts` entries for workspace workers, `name:ip`, where `ip` is an
+    /// IPv4 loopback address (`127.0.0.0/8`); repeat the flag or separate
+    /// entries with commas. Empty entries are ignored.
+    #[arg(
+        long = "workspace-extra-host",
+        value_name = "NAME:IP",
+        value_delimiter = ','
+    )]
+    pub workspace_extra_hosts: Vec<String>,
+    /// Workspace worker CPUs, whole CPUs (still capped by `--max-cpus`).
+    #[arg(long, default_value_t = 4)]
+    pub workspace_cpus: u32,
+    /// Workspace worker memory, bytes (still capped by `--max-memory-bytes`).
+    #[arg(long, default_value_t = 4_294_967_296)]
+    pub workspace_memory_bytes: u64,
+    /// Workspace worker processes (still capped by `--max-pids`).
+    #[arg(long, default_value_t = 512)]
+    pub workspace_pids: u64,
+    /// Workspace worker `/tmp`, bytes (still capped by `--max-tmp-bytes`).
+    #[arg(long, default_value_t = 536_870_912)]
+    pub workspace_tmp_bytes: u64,
+    /// Workspace worker `/home/stratum` tmpfs, bytes.
+    #[arg(long, default_value_t = 134_217_728)]
+    pub workspace_home_bytes: u64,
+    /// Workspace worker open-file limit; 0 keeps the daemon's.
+    #[arg(long, default_value_t = 0)]
+    pub workspace_nofile: u64,
 }
 
 impl ServeArgs {
@@ -122,6 +164,78 @@ impl ServeArgs {
             bail!("every ceiling must be above zero");
         }
         Ok(ceilings)
+    }
+
+    /// Reads the workspace-worker additions. Every flag left at its default
+    /// gives [`WorkspaceExtras::default`], so the worker is created exactly
+    /// as without them.
+    ///
+    /// # Errors
+    ///
+    /// When a path is not absolute, an `/etc/hosts` entry is malformed, its
+    /// address is not IPv4 loopback or a name repeats, or a size is zero.
+    pub fn workspace_extras(&self) -> anyhow::Result<WorkspaceExtras> {
+        let path = |flag: &str, value: &str| -> anyhow::Result<Option<String>> {
+            if value.is_empty() {
+                return Ok(None);
+            }
+            if !value.starts_with('/') || value.contains("/../") || value.ends_with("/..") {
+                bail!("--{flag} must be an absolute path without `..`: {value}");
+            }
+            Ok(Some(value.trim_end_matches('/').to_owned()))
+        };
+        let mut names = std::collections::BTreeSet::new();
+        let mut extra_hosts = Vec::with_capacity(self.workspace_extra_hosts.len());
+        for entry in self.workspace_extra_hosts.iter().filter(|e| !e.is_empty()) {
+            let (name, ip) = entry
+                .split_once(':')
+                .with_context(|| format!("--workspace-extra-host {entry}: expected NAME:IP"))?;
+            let name_ok = !name.is_empty()
+                && name.len() <= 63
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && !name.starts_with('-');
+            if !name_ok {
+                bail!("--workspace-extra-host {entry}: the name must be a single DNS label");
+            }
+            let addr: std::net::Ipv4Addr = ip
+                .parse()
+                .with_context(|| format!("--workspace-extra-host {entry}: not an IPv4 address"))?;
+            if !addr.is_loopback() {
+                bail!("--workspace-extra-host {entry}: the address must be in 127.0.0.0/8");
+            }
+            if !names.insert(name.to_ascii_lowercase()) {
+                bail!("--workspace-extra-host {entry}: {name} is named twice");
+            }
+            extra_hosts.push(format!("{name}:{addr}"));
+        }
+        let cpus_milli = self
+            .workspace_cpus
+            .checked_mul(1000)
+            .context("--workspace-cpus is too large")?;
+        if cpus_milli == 0
+            || self.workspace_memory_bytes == 0
+            || self.workspace_pids == 0
+            || self.workspace_tmp_bytes == 0
+            || self.workspace_home_bytes == 0
+        {
+            bail!("every workspace size must be above zero");
+        }
+        Ok(WorkspaceExtras {
+            sidecar_dir: path("workspace-sidecar-dir", &self.workspace_sidecar_dir)?,
+            skills_dir: path("workspace-skills-dir", &self.workspace_skills_dir)?,
+            cache_root: path("workspace-cache-root", &self.workspace_cache_root)?,
+            extra_hosts,
+            sizing: WorkspaceSizing {
+                cpus_milli,
+                memory_bytes: self.workspace_memory_bytes,
+                pids: self.workspace_pids,
+                tmp_bytes: self.workspace_tmp_bytes,
+                home_bytes: self.workspace_home_bytes,
+                nofile: (self.workspace_nofile > 0).then_some(self.workspace_nofile),
+            },
+        })
     }
 
     /// Reads the slot flags.
@@ -273,6 +387,7 @@ async fn open_slots(
 async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     let ceilings = args.ceilings()?;
     let slots = args.slots_config()?;
+    let workspace_extras = args.workspace_extras()?;
     check_probe(&probe)?;
     if !args.cgroup_root.is_dir() {
         bail!(
@@ -319,7 +434,8 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         None
     } else {
         Some(args.workspace_telemetry_dir)
-    });
+    })
+    .with_workspace_extras(workspace_extras);
     let runner = Arc::new(runner);
     let listener =
         bind_socket(&args.socket).with_context(|| format!("bind {}", args.socket.display()))?;
@@ -379,6 +495,91 @@ mod tests {
         let mut args = vec!["runner", "--node", NODE, "--lease-bridge", "/srv/bridge"];
         args.extend_from_slice(extra);
         Harness::try_parse_from(args).map(|harness| harness.serve)
+    }
+
+    #[test]
+    fn workspace_extras_default_to_nothing_added() {
+        let args = parse(&[]).expect("no workspace flags");
+        let extras = args.workspace_extras().expect("defaults are valid");
+        assert_eq!(extras.sidecar_dir, None);
+        assert_eq!(extras.skills_dir, None);
+        assert_eq!(extras.cache_root, None);
+        assert_eq!(extras.extra_hosts, Vec::<String>::new());
+        assert_eq!(extras.sizing, crate::profile::WorkspaceSizing::default());
+        // Compose passes an empty value when the variable is unset.
+        let args = parse(&["--workspace-extra-host="]).expect("empty value");
+        assert_eq!(
+            args.workspace_extras().expect("ignored").extra_hosts,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn workspace_extras_read_every_flag() {
+        let args = parse(&[
+            "--workspace-sidecar-dir",
+            "/var/lib/stratum-sidecars/",
+            "--workspace-skills-dir",
+            "/var/lib/stratum/skills",
+            "--workspace-cache-root",
+            "/var/lib/stratum-cache",
+            "--workspace-extra-host=systemone:127.0.0.11,comfyui:127.0.0.12",
+            "--workspace-extra-host",
+            "loom:127.0.0.13",
+            "--workspace-cpus",
+            "32",
+            "--workspace-memory-bytes",
+            "68719476736",
+            "--workspace-pids",
+            "8192",
+            "--workspace-tmp-bytes",
+            "8589934592",
+            "--workspace-home-bytes",
+            "1073741824",
+            "--workspace-nofile",
+            "1048576",
+        ])
+        .expect("every flag");
+        let extras = args.workspace_extras().expect("valid");
+        assert_eq!(
+            extras.sidecar_dir.as_deref(),
+            Some("/var/lib/stratum-sidecars"),
+            "trailing slash trimmed"
+        );
+        assert_eq!(
+            extras.skills_dir.as_deref(),
+            Some("/var/lib/stratum/skills")
+        );
+        assert_eq!(extras.cache_root.as_deref(), Some("/var/lib/stratum-cache"));
+        assert_eq!(
+            extras.extra_hosts,
+            [
+                "systemone:127.0.0.11",
+                "comfyui:127.0.0.12",
+                "loom:127.0.0.13"
+            ]
+        );
+        assert_eq!(extras.sizing.cpus_milli, 32_000);
+        assert_eq!(extras.sizing.memory_bytes, 64 << 30);
+        assert_eq!(extras.sizing.pids, 8192);
+        assert_eq!(extras.sizing.home_bytes, 1 << 30);
+        assert_eq!(extras.sizing.nofile, Some(1_048_576));
+    }
+
+    #[test]
+    fn workspace_extras_refuse_bad_values() {
+        for bad in [
+            vec!["--workspace-extra-host", "systemone:10.0.0.1"],
+            vec!["--workspace-extra-host", "systemone"],
+            vec!["--workspace-extra-host", "a.b:127.0.0.2"],
+            vec!["--workspace-extra-host=x:127.0.0.2,X:127.0.0.3"],
+            vec!["--workspace-skills-dir", "relative/path"],
+            vec!["--workspace-cache-root", "/a/../b"],
+            vec!["--workspace-pids", "0"],
+        ] {
+            let args = parse(&bad).expect("parses");
+            assert!(args.workspace_extras().is_err(), "{bad:?} must be refused");
+        }
     }
 
     #[test]

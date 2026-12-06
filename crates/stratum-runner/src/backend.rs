@@ -158,6 +158,13 @@ pub struct ContainerSpec {
     pub log_driver: String,
     /// `HostConfig.RestartPolicy.Name`.
     pub restart_policy: String,
+    /// `HostConfig.ExtraHosts`, each `name:ip`; empty sends none. Only a
+    /// workspace worker given sidecars has any: each sidecar name maps to
+    /// its own loopback address inside the container.
+    pub extra_hosts: Vec<String>,
+    /// `HostConfig.Ulimits` `nofile` (soft and hard); `None` sends none and
+    /// the daemon's default applies.
+    pub nofile: Option<i64>,
 }
 
 /// What a create answers: the daemon's full ID for the new container.

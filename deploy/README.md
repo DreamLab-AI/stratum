@@ -265,6 +265,59 @@ The wipe deletes everything in the slot and frees it. It cannot be undone. It ru
 
 A wipe of many files can take minutes; the client waits up to 40. If the answer is lost, the same command with the same `--operation-id` attaches to the wipe that is running.
 
+## Workhorse profile (single-operator workstation)
+
+A node whose one operator works in their workspace all day (the machine an Agentbox ran on, say) can give its workspace worker the full toolset, the node's sidecars and the approved skills, while a multi-tenant node keeps the slim worker. Every part below is optional and off by default: a node that sets none of it creates exactly the `workspace/1` worker described above.
+
+| Part | What it is | Where |
+|---|---|---|
+| Workhorse image | Compilers (gcc, clang, Rust with the musl and wasm targets), Node and Bun, Python with its scientific and document packages (no torch or CUDA: GPU work goes to sidecars), TeX Live, pandoc, ffmpeg, ImageMagick, tesseract, GDAL, Agentbox's skill tools and the four harnesses. Built from the Nix store of an Agentbox host, so the versions are the ones the skills were written against | `deploy/Dockerfile.workspace.workhorse`, `deploy/workhorse/tools.toml` |
+| Skill store | Each approved skill, content-addressed and read-only at `/run/skills`, with its requirements in the front matter | `stratum-skills build`, `deploy/skills/catalogue.toml` |
+| Discovery | Six pinned skills in every harness's own skill directory; the rest through the `stratum-skills` MCP server (`skills_search`, `skills_load`, `skills_list`), which leaves out a skill that cannot work here and says why | `stratum-skills project`, `stratum-skills serve` |
+| Sidecars | A host relay binds one socket per sidecar port; inside the worker, `stratum-ws-bridge sidecars` listens on each sidecar's own loopback address, so `http://comfyui:8188` works while the worker stays on `network_mode: none` | `stratum-sidecar-relay`, `deploy/host/stratum-sidecar-relay.service`, `deploy/examples/sidecars.example.toml` |
+| MCP registry | The servers every harness gets on attach, merged into each harness's own config without touching servers the owner added | `deploy/workhorse/mcp.json` |
+| Cache | A per-slot directory at `/cache` for cargo, npm, uv and pip caches and temporary build files, outside the fixed-size slot | `STRATUM_WORKSPACE_CACHE_ROOT` |
+| Check | Inside the worker, every skill is judged against what is really there: commands on `PATH`, each sidecar end to end, each MCP server's `initialize` and `tools/list`, credentials. The report is `/workspace/.stratum/skills-check.md` | `stratum-skills check` |
+
+### Building it
+
+On an Agentbox host (the bundler reads its `/nix/store`), with this repository checked out:
+
+```sh
+cargo build --release --target x86_64-unknown-linux-musl -p stratum-skills -p stratum-egress
+B=target/x86_64-unknown-linux-musl/release
+$B/stratum-skills build --source /opt/agentbox/skills --catalogue deploy/skills/catalogue.toml --out <store>
+$B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/Dockerfile.workspace.workhorse \
+  --out <ctx> --binary $B/stratum-ws-bridge --binary $B/stratum-skills \
+  --etc deploy/workhorse/mcp.json --etc deploy/workspace/tmux.conf --etc deploy/workspace/stratum-workspace-attach.sh
+```
+
+`<ctx>/bundle-report.txt` lists each layer's size and any tool that was not found. Build the image in the tenant daemon from a copy of `<ctx>` it can read, and set `STRATUM_WORKSPACE_IMAGE` to its ID.
+
+### Host side
+
+1. Copy the store to the host (`/var/lib/stratum/skills`, root-owned, world-readable) and point the egress proxy at the hosts the skills need: add `--allowlist-file /var/lib/stratum/skills/egress-allowlist.txt` to `stratum-egress-proxy`.
+2. Install `stratum-sidecar-relay` (static binary) and its unit, write `/etc/stratum/sidecars.toml` from the example with your addresses, and start it.
+3. Make the slot's cache directory, owned by the tenant-mapped 65532 and mode 0700: `<cache-root>/<slot>`.
+4. Add to the tenant env file, then recreate the runner with the three tenant files and `deploy/tenant-compose.defaults.yml`:
+
+   ```sh
+   STRATUM_WORKSPACE_SIDECAR_DIR=/var/lib/stratum-sidecars
+   STRATUM_WORKSPACE_SKILLS_DIR=/var/lib/stratum/skills
+   STRATUM_WORKSPACE_CACHE_ROOT=/var/lib/stratum-cache
+   STRATUM_WORKSPACE_EXTRA_HOSTS=systemone:127.0.0.11,comfyui:127.0.0.12,...   # one per sidecar name
+   STRATUM_WORKSPACE_CPUS=32  STRATUM_RUNNER_MAX_CPUS=32                      # and the memory, pids and tmp pairs
+   ```
+
+   The worker sizes are still capped by the runner's own `STRATUM_RUNNER_MAX_*` ceilings, so raise both.
+5. Credentials a skill or MCP server needs (an API key, the email gateway's token) go in `/workspace/.stratum-auth/env` as `KEY=value` lines, mode 0600. The attach script loads it; nothing is baked into the image.
+
+A running worker keeps its old image and mounts until it is recreated: stopping it ends its tmux sessions and empties its `/tmp` and home, while `/workspace` and `/cache` stay.
+
+### Growing a slot
+
+A slot's filesystem size is recorded in its marker, and the runner refuses a slot whose size changed (it reads that as a different filesystem). To grow one on purpose, as root, with the slot mounted: grow the image file, refresh the loop device and grow the filesystem online (`truncate -s <size> <image>`, `losetup -c <loop>`, `resize2fs <loop>`), then set the marker's `total_bytes` to the new filesystem size and add the same increase to its `usable_bytes`, and apply `limits.workspace_bytes_per_tenant` to match. The filesystem's identity does not change.
+
 ## Start order (3b-2)
 
 No `depends_on` in either project: each process waits for what it needs. The order that brings everything up without a refusal:

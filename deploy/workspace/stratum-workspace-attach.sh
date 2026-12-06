@@ -10,9 +10,16 @@
 # 3. Auto-configures the per-tenant external memory MCP server
 #    (`stratum-memory`) for claude, codex, agy, and opencode if
 #    /run/memory/memory.sock is mounted.
-# 4. Seeds the default 7-tab tmux layout (3 monitoring: System, Sessions,
-#    Activity + 4 work: alpha, beta, gamma, delta) on first attach without
-#    disturbing existing sessions or ad-hoc user tabs on reconnect.
+# 4. On a workhorse image (an MCP registry in /etc/stratum and a skill store
+#    at /run/skills): loads the toolchain environment and the per-tenant
+#    secrets file, points caches at /cache, starts the sidecar bridge for
+#    /run/sidecars, writes every registry server and the pinned skills into
+#    each harness (`stratum-skills project`), and checks every skill in the
+#    background (report in /workspace/.stratum/skills-check.md).
+# 5. Seeds the default 8-tab tmux layout (4 monitoring: System, Sessions,
+#    Activity, Federation + 4 work: alpha, beta, gamma, delta) on first
+#    attach without disturbing existing sessions or ad-hoc user tabs on
+#    reconnect.
 
 set -euo pipefail
 
@@ -31,6 +38,17 @@ export LANG="C.UTF-8"
 export LC_ALL="C.UTF-8"
 export TMUX_TMPDIR="/run/tmux"
 export PATH="/usr/local/bin:/usr/bin:/bin"
+if [ -d /opt/stratum/bin ]; then
+  export PATH="/opt/stratum/bin:$PATH"
+fi
+REGISTRY="/etc/stratum/mcp.json"
+SKILLS_STORE="/run/skills"
+SIDECAR_DIR="/run/sidecars"
+SKILLS_BIN="/usr/local/bin/stratum-skills"
+WORKHORSE=0
+if [ -f "$REGISTRY" ] && [ -x "$SKILLS_BIN" ]; then
+  WORKHORSE=1
+fi
 
 # 1. Persistent per-tenant auth directories inside /workspace/.stratum-auth
 umask 077
@@ -64,6 +82,32 @@ if [ ! -f "$AUTH_ROOT/claude/claude.json" ]; then
 fi
 link_auth "$AUTH_ROOT/claude/claude.json" "$HOME/.claude.json"
 
+# Workhorse: toolchain environment, secrets, caches (before anything that
+# reads them).
+if [ "$WORKHORSE" = 1 ]; then
+  if [ -f /etc/stratum/toolchain.env ]; then
+    set -a
+    # shellcheck disable=SC1091
+    . /etc/stratum/toolchain.env
+    set +a
+  fi
+  # Per-tenant secrets (API keys, gateway tokens): KEY=value lines in a 0600
+  # file inside the persistent auth directory; never in the image.
+  if [ -f "$AUTH_ROOT/env" ]; then
+    chmod 600 "$AUTH_ROOT/env"
+    set -a
+    # shellcheck disable=SC1091
+    . "$AUTH_ROOT/env"
+    set +a
+  fi
+  if [ -d /cache ] && [ -w /cache ]; then
+    mkdir -p /cache/cargo /cache/npm /cache/npm-global /cache/uv /cache/uv-tools /cache/pip \
+      /cache/xdg /cache/tmp /cache/codebase-memory
+    export TMPDIR=/cache/tmp
+  fi
+  mkdir -p /workspace/.stratum
+fi
+
 # 2. In-container loopback egress bridge (network_mode: none -> allowlist proxy)
 PROXY_ENV_ARGS=()
 if [ -S "$EGRESS_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
@@ -84,8 +128,31 @@ if [ -S "$EGRESS_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
   )
 fi
 
+# Workhorse: sidecars by name, then every registry MCP server and the
+# pinned skills in every harness, then the skill check in the background.
+if [ "$WORKHORSE" = 1 ]; then
+  if [ -d "$SIDECAR_DIR" ] && [ -x "$BRIDGE_BIN" ]; then
+    if ! pgrep -f "stratum-ws-bridge sidecars" >/dev/null 2>&1; then
+      nohup "$BRIDGE_BIN" sidecars --dir "$SIDECAR_DIR" \
+        >/tmp/stratum-sidecar-bridge.log 2>&1 </dev/null &
+      sleep 1
+    fi
+  fi
+  if [ -f "$SKILLS_STORE/index.json" ]; then
+    "$SKILLS_BIN" project --home "$HOME" --mcp "$REGISTRY" --store "$SKILLS_STORE" \
+      --sidecars "$SIDECAR_DIR" >/workspace/.stratum/project.log 2>&1 || true
+    if ! pgrep -f "stratum-skills check" >/dev/null 2>&1; then
+      nohup "$SKILLS_BIN" check --store "$SKILLS_STORE" --sidecars "$SIDECAR_DIR" --mcp "$REGISTRY" \
+        --json /workspace/.stratum/skills-check.json \
+        --markdown /workspace/.stratum/skills-check.md \
+        >/workspace/.stratum/skills-check.log 2>&1 </dev/null &
+    fi
+  fi
+fi
+
 # 3. Auto-wire per-tenant external memory MCP sidecar into all 4 harnesses
-if [ -S "$MEMORY_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
+# (slim image only: on a workhorse image the registry carries it).
+if [ "$WORKHORSE" = 0 ] && [ -S "$MEMORY_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
   # Claude Code user-scoped MCP config (~/.claude.json -> $AUTH_ROOT/claude/claude.json)
   if command -v jq >/dev/null 2>&1; then
     CLAUDE_TMP="$(mktemp /tmp/claude-json.XXXXXX)"
@@ -195,6 +262,10 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
     tmux -S "$TMUX_SOCK" set-environment -g NO_PROXY "localhost,127.0.0.1"
   fi
   tmux -S "$TMUX_SOCK" set-environment -g STRATUM_MEMORY_SOCKET "$MEMORY_SOCK"
+  tmux -S "$TMUX_SOCK" set-environment -g PATH "$PATH"
+  if [ "${TMPDIR:-}" ]; then
+    tmux -S "$TMUX_SOCK" set-environment -g TMPDIR "$TMPDIR"
+  fi
 
   # Tab 1: Sessions (workspace tab overview & switcher)
   SESS_CMD="while :; do clear; echo '=== Stratum Workspace Sessions ==='; tmux -S $TMUX_SOCK list-windows -t $SESSION -F '  #I: #W  (#{window_panes} panes)  cmd=#{pane_current_command}  #{?window_active,[active],}'; echo; echo 'Harnesses: claude | codex | agy | opencode --standalone --auto'; echo 'Memory MCP: $([ -S $MEMORY_SOCK ] && echo connected || echo unavailable)  |  Egress Proxy: $([ -S $EGRESS_SOCK ] && echo allowlist-active || echo offline)'; sleep 3; done"

@@ -1,0 +1,63 @@
+# What the workhorse workspace image carries, read by `stratum-skills bundle`.
+#
+# Each tool is an executable name resolved on the bundling host's PATH (an
+# Agentbox container, whose tools are Nix store paths). The bundler copies the
+# runtime closure of every tool into the image's /nix/store and links the
+# tool into /opt/stratum/bin. Layers go bottom to top, and a store path lands
+# in the first layer that needs it, so a change to the harnesses (top layer,
+# the most frequent) rebuilds one small layer and leaves the toolchains alone.
+#
+# The skills catalogue (deploy/skills/catalogue.toml) names the commands each
+# skill needs; `stratum-skills check` inside the workspace says which skills
+# work with what was bundled.
+
+[[layer]]
+name = "c-toolchain"
+tools = ["gcc", "g++", "cc", "c++", "clang", "clang++", "make", "cmake", "pkg-config", "ld", "ar", "nm", "objdump", "strip", "readelf"]
+
+[[layer]]
+name = "rust"
+tools = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver", "wasm-pack", "wasm-bindgen", "cargo-leptos"]
+
+[[layer]]
+name = "node"
+tools = ["node", "npm", "npx", "bun"]
+
+# Agentbox's Python environment without torch, triton and the CUDA libraries:
+# the workspace has no GPU (GPU work goes to the comfyui and xinference
+# sidecars), and those packages are about 6 GB of its 10.
+[[layer]]
+name = "python"
+tools = ["python3", "python", "pip", "pip3", "uv", "uvx", "yt-dlp"]
+prune_env = ["torch", "torchvision", "torchgen", "functorch", "triton", "nvidia", "cuda", "cudnn", "cublas", "nccl", "cusparse", "cusolver", "cufft", "curand", "nvjitlink", "nvrtc", "nvvm", "nvshmem", "cupti"]
+
+[[layer]]
+name = "documents"
+tools = ["latexmk", "pdflatex", "xelatex", "lualatex", "biber", "bibtex", "makeglossaries", "makeindex", "kpsewhich", "pandoc", "pdftotext", "pdftoppm", "pdfinfo", "pdfsig", "mutool"]
+
+[[layer]]
+name = "media"
+tools = ["ffmpeg", "ffprobe", "magick", "convert", "pngquant", "tesseract", "gdalwarp", "gdalinfo", "ogr2ogr"]
+
+[[layer]]
+name = "developer"
+tools = ["gh", "jj", "gitleaks", "trivy", "semgrep", "manim", "splat-transform", "arnis", "mmdc", "sqlite3", "psql", "fd", "shellcheck", "tokei", "hyperfine", "just", "delta", "bat", "tree", "htop"]
+
+[[layer]]
+name = "agentbox-tools"
+tools = ["slop-scan", "sanitise", "slop-detect", "inspect-text", "clean-text", "inspect-file", "clean-file", "inspect-image", "clean-image", "rewrite-text", "audit-dir", "paper-orchestra", "pele-render", "statcraft-run", "motion-render", "explainer-loom-draft", "drawio-extract", "mermaid-extract", "ontomark", "vault", "codebase-memory-mcp", "agentbox-mcp", "cad"]
+
+[[layer]]
+name = "harnesses"
+tools = ["claude", "codex", "agy", "opencode", "systemscape", "agentbox-sessions"]
+
+# Files outside the store that a bundled wrapper reads, copied to the same
+# path in the image.
+[extra]
+files = ["/opt/agentbox/scripts/mmdc-pele.cjs", "/opt/agentbox/scripts/pele-render.cjs"]
+
+# Environment the toolchains expect, as on the bundling host; written into
+# the image as /etc/stratum/toolchain.env (values that are store paths are
+# resolved when bundling).
+[env]
+pass = ["SSL_CERT_FILE", "NIX_SSL_CERT_FILE", "OPENSSL_DIR", "OPENSSL_LIB_DIR", "OPENSSL_INCLUDE_DIR", "LIBCLANG_PATH", "CC_wasm32_unknown_unknown"]

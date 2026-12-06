@@ -2,6 +2,20 @@
 # wiring the default allowlist egress proxy socket and per-tenant external
 # memory MCP socket directory into workspace/1 containers (while keeping
 # workspace containers on `network_mode: none`).
+#
+# The workstation additions below are all optional and default to nothing,
+# so a node that sets none of them (the slimmer multi-tenant profile) creates
+# exactly the `workspace/1` worker it did before:
+#   STRATUM_WORKSPACE_SIDECAR_DIR   host dir of `<name>-<port>.sock` relay sockets
+#                                   (stratum-sidecar-relay), mounted at /run/sidecars
+#   STRATUM_WORKSPACE_SKILLS_DIR    host path of the skill store, mounted read-only
+#                                   at /run/skills (stratum-skills build)
+#   STRATUM_WORKSPACE_CACHE_ROOT    host dir holding one cache dir per slot,
+#                                   mounted at /cache
+#   STRATUM_WORKSPACE_EXTRA_HOSTS   name:127.0.0.N,... one loopback address per
+#                                   sidecar name, for the worker's /etc/hosts
+#   STRATUM_WORKSPACE_CPUS / _MEMORY_BYTES / _PIDS / _TMP_BYTES / _HOME_BYTES /
+#   _NOFILE                         worker sizes (still capped by STRATUM_RUNNER_MAX_*)
 
 services:
   runner:
@@ -34,3 +48,13 @@ services:
       - --workspace-egress-socket=${STRATUM_WORKSPACE_EGRESS_SOCKET:-}
       - --workspace-memory-dir=${STRATUM_WORKSPACE_MEMORY_DIR:-}
       - --workspace-telemetry-dir=${STRATUM_WORKSPACE_TELEMETRY_DIR:-}
+      - --workspace-sidecar-dir=${STRATUM_WORKSPACE_SIDECAR_DIR:-}
+      - --workspace-skills-dir=${STRATUM_WORKSPACE_SKILLS_DIR:-}
+      - --workspace-cache-root=${STRATUM_WORKSPACE_CACHE_ROOT:-}
+      - --workspace-extra-host=${STRATUM_WORKSPACE_EXTRA_HOSTS:-}
+      - --workspace-cpus=${STRATUM_WORKSPACE_CPUS:-4}
+      - --workspace-memory-bytes=${STRATUM_WORKSPACE_MEMORY_BYTES:-4294967296}
+      - --workspace-pids=${STRATUM_WORKSPACE_PIDS:-512}
+      - --workspace-tmp-bytes=${STRATUM_WORKSPACE_TMP_BYTES:-536870912}
+      - --workspace-home-bytes=${STRATUM_WORKSPACE_HOME_BYTES:-134217728}
+      - --workspace-nofile=${STRATUM_WORKSPACE_NOFILE:-0}

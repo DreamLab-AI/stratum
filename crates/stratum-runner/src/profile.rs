@@ -112,6 +112,8 @@ pub fn build_spec(node: &DidNostr, lease_bridge: &str, request: &CreateRequest) 
         nano_cpus: signed(stratum_node_core::MilliCpus::new(limits.cpus_milli).nano_cpus()),
         log_driver: "none".to_owned(),
         restart_policy: "no".to_owned(),
+        extra_hosts: Vec::new(),
+        nofile: None,
     }
 }
 
@@ -224,6 +226,8 @@ pub fn oneoff_spec(
         nano_cpus: ONEOFF_NANO_CPUS,
         log_driver: "none".to_owned(),
         restart_policy: "no".to_owned(),
+        extra_hosts: Vec::new(),
+        nofile: None,
     }
 }
 
@@ -239,15 +243,59 @@ pub fn workspace_container_name(node: &DidNostr, owner: &DidNostr, generation: u
     )
 }
 
-/// Default interactive workspace worker ceilings (clamped to the runner's own
-/// configured ceilings): 2 CPUs, 2 GiB memory (no swap), 256 processes,
-/// 256 MiB `/tmp`, 16 MiB `/run/tmux`, 64 MiB `/home/stratum`.
+/// Default interactive workspace worker sizes (each clamped to the runner's
+/// own configured ceilings): 4 CPUs, 4 GiB memory (no swap), 512 processes,
+/// 512 MiB `/tmp`, 16 MiB `/run/tmux`, 128 MiB `/home/stratum`, and the
+/// daemon's default open-file limit.
 const WORKSPACE_DEFAULT_CPUS_MILLI: u32 = 4_000;
 const WORKSPACE_DEFAULT_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const WORKSPACE_DEFAULT_PIDS: u64 = 512;
 const WORKSPACE_DEFAULT_TMP_BYTES: u64 = 512 * 1024 * 1024;
 const WORKSPACE_TMUX_TMPFS_BYTES: u64 = 16 * 1024 * 1024;
 const WORKSPACE_HOME_TMPFS_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Where the sidecar socket directory, the skill store and the cache
+/// directory appear inside a workspace worker.
+pub const WORKSPACE_SIDECARS_TARGET: &str = "/run/sidecars";
+/// See [`WORKSPACE_SIDECARS_TARGET`].
+pub const WORKSPACE_SKILLS_TARGET: &str = "/run/skills";
+/// See [`WORKSPACE_SIDECARS_TARGET`].
+pub const WORKSPACE_CACHE_TARGET: &str = "/cache";
+
+/// A workspace worker's sizes before the runner's ceilings clamp them. The
+/// default is the `workspace/1` contract's; a node that runs heavier
+/// interactive work (a single-operator workstation) raises them with the
+/// runner's `--workspace-*` flags, and the runner's own `--max-*` ceilings
+/// still bound every value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceSizing {
+    /// CPUs, millicpus.
+    pub cpus_milli: u32,
+    /// Memory, bytes (no swap).
+    pub memory_bytes: u64,
+    /// Processes.
+    pub pids: u64,
+    /// `/tmp` tmpfs, bytes.
+    pub tmp_bytes: u64,
+    /// `/home/stratum` tmpfs, bytes (not clamped: it is the harness home,
+    /// and counts against the memory limit like any tmpfs).
+    pub home_bytes: u64,
+    /// Open-file limit (soft and hard); `None` keeps the daemon's.
+    pub nofile: Option<u64>,
+}
+
+impl Default for WorkspaceSizing {
+    fn default() -> Self {
+        Self {
+            cpus_milli: WORKSPACE_DEFAULT_CPUS_MILLI,
+            memory_bytes: WORKSPACE_DEFAULT_MEMORY_BYTES,
+            pids: WORKSPACE_DEFAULT_PIDS,
+            tmp_bytes: WORKSPACE_DEFAULT_TMP_BYTES,
+            home_bytes: WORKSPACE_HOME_TMPFS_BYTES,
+            nofile: None,
+        }
+    }
+}
 
 /// Optional host-prepared Unix sockets bind-mounted into a `workspace/1`
 /// container while keeping `network_mode: none`.
@@ -262,6 +310,21 @@ pub struct WorkspaceSockets {
     /// Host path to the read-only federated hardware telemetry directory
     /// (mounted read-only at `/run/telemetry`).
     pub telemetry_dir: Option<String>,
+    /// Host directory of sidecar relay sockets, one `<name>-<port>.sock`
+    /// per sidecar port (mounted at `/run/sidecars`; the directory, not the
+    /// files, so a relay restart that re-binds a socket stays visible).
+    pub sidecar_dir: Option<String>,
+    /// Host path to the node's content-addressed skill store (mounted
+    /// read-only at `/run/skills`).
+    pub skills_dir: Option<String>,
+    /// Host path to this slot's cache directory (mounted read-write at
+    /// `/cache`), for toolchain caches and build output kept out of the
+    /// fixed-size workspace slot.
+    pub cache_source: Option<String>,
+    /// `name:ip` entries for the container's `/etc/hosts`: each sidecar's
+    /// name on its own loopback address, where the in-container bridge
+    /// listens.
+    pub extra_hosts: Vec<String>,
 }
 
 /// Builds the hardened `workspace/1` container specification for a member's
@@ -287,12 +350,14 @@ pub fn workspace_spec(
     image: &ImageId,
     ceilings: &Ceilings,
     sockets: &WorkspaceSockets,
+    sizing: &WorkspaceSizing,
 ) -> ContainerSpec {
-    let cpus_milli = ceilings.cpus_milli.min(WORKSPACE_DEFAULT_CPUS_MILLI);
+    let cpus_milli = ceilings.cpus_milli.min(sizing.cpus_milli);
     let nano_cpus = signed(u64::from(cpus_milli).saturating_mul(1_000_000));
-    let memory = signed(ceilings.memory_bytes.min(WORKSPACE_DEFAULT_MEMORY_BYTES));
-    let pids_limit = signed(ceilings.pids.min(WORKSPACE_DEFAULT_PIDS));
-    let tmp_bytes = ceilings.tmp_bytes.min(WORKSPACE_DEFAULT_TMP_BYTES);
+    let memory = signed(ceilings.memory_bytes.min(sizing.memory_bytes));
+    let pids_limit = signed(ceilings.pids.min(sizing.pids));
+    let tmp_bytes = ceilings.tmp_bytes.min(sizing.tmp_bytes);
+    let home_bytes = sizing.home_bytes;
 
     let labels = BTreeMap::from([
         (LABEL_NODE.to_owned(), node.to_string()),
@@ -316,9 +381,43 @@ pub fn workspace_spec(
         ),
         (
             "/home/stratum".to_owned(),
-            format!("size={WORKSPACE_HOME_TMPFS_BYTES},nosuid,nodev,uid=65532,gid=65532,mode=0700"),
+            format!("size={home_bytes},nosuid,nodev,uid=65532,gid=65532,mode=0700"),
         ),
     ]);
+    let mounts = workspace_mounts(slot_source, sockets);
+    ContainerSpec {
+        name: workspace_container_name(node, owner, generation),
+        image: image.clone(),
+        labels,
+        env: SpecEnv::default(),
+        cmd: vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done".to_owned(),
+        ],
+        user: JOB_USER.to_owned(),
+        readonly_rootfs: true,
+        cap_drop: vec!["ALL".to_owned()],
+        security_opt: vec!["no-new-privileges".to_owned()],
+        network_mode: "none".to_owned(),
+        ipc_mode: "private".to_owned(),
+        pid_mode: String::new(),
+        cgroupns_mode: "private".to_owned(),
+        mounts,
+        tmpfs,
+        memory,
+        memory_swap: memory,
+        pids_limit,
+        nano_cpus,
+        log_driver: "none".to_owned(),
+        restart_policy: "no".to_owned(),
+        extra_hosts: sockets.extra_hosts.clone(),
+        nofile: sizing.nofile.map(signed),
+    }
+}
+
+/// The slot, then each optional host-prepared mount a workspace worker gets.
+fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMount> {
     let mut mounts = vec![BindMount {
         source: slot_source.to_owned(),
         target: WORKSPACE_TARGET.to_owned(),
@@ -350,33 +449,28 @@ pub fn workspace_spec(
             read_only: true,
         });
     }
-    ContainerSpec {
-        name: workspace_container_name(node, owner, generation),
-        image: image.clone(),
-        labels,
-        env: SpecEnv::default(),
-        cmd: vec![
-            "/bin/sh".to_owned(),
-            "-c".to_owned(),
-            "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done".to_owned(),
-        ],
-        user: JOB_USER.to_owned(),
-        readonly_rootfs: true,
-        cap_drop: vec!["ALL".to_owned()],
-        security_opt: vec!["no-new-privileges".to_owned()],
-        network_mode: "none".to_owned(),
-        ipc_mode: "private".to_owned(),
-        pid_mode: String::new(),
-        cgroupns_mode: "private".to_owned(),
-        mounts,
-        tmpfs,
-        memory,
-        memory_swap: memory,
-        pids_limit,
-        nano_cpus,
-        log_driver: "none".to_owned(),
-        restart_policy: "no".to_owned(),
+    if let Some(ref dir) = sockets.sidecar_dir {
+        mounts.push(BindMount {
+            source: dir.clone(),
+            target: WORKSPACE_SIDECARS_TARGET.to_owned(),
+            read_only: false,
+        });
     }
+    if let Some(ref dir) = sockets.skills_dir {
+        mounts.push(BindMount {
+            source: dir.clone(),
+            target: WORKSPACE_SKILLS_TARGET.to_owned(),
+            read_only: true,
+        });
+    }
+    if let Some(ref dir) = sockets.cache_source {
+        mounts.push(BindMount {
+            source: dir.clone(),
+            target: WORKSPACE_CACHE_TARGET.to_owned(),
+            read_only: false,
+        });
+    }
+    mounts
 }
 
 /// Resolves a host Unix socket path (e.g. `/var/lib/stratum-egress/egress.sock`)
