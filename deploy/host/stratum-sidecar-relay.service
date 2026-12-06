@@ -15,7 +15,8 @@ RestartSec=2
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/stratum-sidecars
+StateDirectory=stratum-sidecars
+StateDirectoryMode=0755
 PrivateTmp=yes
 
 [Install]
