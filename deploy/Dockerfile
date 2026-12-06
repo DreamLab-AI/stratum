@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Stratum images, Step 3b-2. Eight runtime targets from one file:
+# Stratum images, Step 3b-2 / Step 4. Eleven runtime targets from one file:
 #
 #   node       stratumd, stratum-signer (for keymove) and the stratum client
 #   signer     stratum-signer alone
@@ -10,6 +10,9 @@
 #   runner     stratum-runner (tenant daemon, deploy/tenant-compose.yml)
 #   report     stratum-report, the report application (a job image)
 #   probe      stratum-probe, the test probe (a job image)
+#   relay      stratum-relay (Step 4a federation relay)
+#   egress     stratum-egress-proxy (Step 4b/4c allowlist HTTPS CONNECT proxy)
+#   memory     stratum-memory (Step 4c external RuVector Postgres MCP sidecar)
 #
 # Build context is the repository root. deploy/compose.yml builds the first
 # five, deploy/tenant-compose.yml the runner; the two job images by hand:
@@ -86,6 +89,7 @@ WORKDIR /src
 COPY Cargo.toml ./
 COPY crates/stratum-store crates/stratum-store
 COPY crates/stratum-signer crates/stratum-signer
+COPY crates/stratum-federation crates/stratum-federation
 COPY crates/stratum-controller crates/stratum-controller
 COPY crates/stratum-gate crates/stratum-gate
 COPY crates/stratum-pod-launch crates/stratum-pod-launch
@@ -94,6 +98,8 @@ COPY crates/stratum-pod-proxy crates/stratum-pod-proxy
 COPY crates/stratum-runner crates/stratum-runner
 COPY crates/stratum-node-sdk crates/stratum-node-sdk
 COPY crates/stratum-report crates/stratum-report
+COPY crates/stratum-egress crates/stratum-egress
+COPY crates/stratum-memory crates/stratum-memory
 COPY deploy/registry-workspace.sh deploy/Cargo.lock deploy/
 
 # The workspace must already carry the version this file builds.
@@ -113,20 +119,27 @@ RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
  && cargo auditable build --release --locked \
       -p stratum-controller --bin stratumd \
       -p stratum-signer --bin stratum-signer \
+      -p stratum-federation --bin stratum-relay \
       -p stratum-gate --bin stratum-gate \
       -p stratum-pod-launch --bin stratum-pod-launch \
       -p stratum-pod-proxy --bin stratum-pod-proxy \
       -p stratum-runner --bin stratum-runner \
       -p stratum-report --bin stratum-report --bin stratum-probe \
+      -p stratum-egress --bin stratum-egress-proxy --bin stratum-ws-bridge \
+      -p stratum-memory --bin stratum-memory \
  && assert-auditable \
       target/release/stratumd \
       target/release/stratum-signer \
+      target/release/stratum-relay \
       target/release/stratum-gate \
       target/release/stratum-pod-launch \
       target/release/stratum-pod-proxy \
       target/release/stratum-runner \
       target/release/stratum-report \
-      target/release/stratum-probe
+      target/release/stratum-probe \
+      target/release/stratum-egress-proxy \
+      target/release/stratum-ws-bridge \
+      target/release/stratum-memory
 
 # Mount points, owned by the unprivileged runtime user with mode 0700 and
 # empty. A new named volume takes its ownership and mode from the directory
@@ -264,6 +277,37 @@ COPY --from=workspace /build/target/release/stratum-probe /usr/local/bin/stratum
 USER 65532:65532
 
 ENTRYPOINT ["/usr/local/bin/stratum-probe"]
+
+
+# --- Runtime: relay (Step 4a federation relay). No VOLUME.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS relay
+
+COPY --from=workspace /build/target/release/stratum-relay /usr/local/bin/stratum-relay
+
+USER 65532:65532
+EXPOSE 7469
+
+ENTRYPOINT ["/usr/local/bin/stratum-relay"]
+
+
+# --- Runtime: egress (Step 4b/4c allowlisting HTTPS CONNECT proxy over Unix socket). No VOLUME.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS egress
+
+COPY --from=workspace /build/target/release/stratum-egress-proxy /usr/local/bin/stratum-egress-proxy
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/stratum-egress-proxy"]
+
+
+# --- Runtime: memory (Step 4c per-tenant RuVector Postgres MCP sidecar). No VOLUME.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS memory
+
+COPY --from=workspace /build/target/release/stratum-memory /usr/local/bin/stratum-memory
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/stratum-memory"]
 
 
 # --- Runtime: node. Last, so a build without --target gives the node image

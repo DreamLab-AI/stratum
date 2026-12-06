@@ -16,7 +16,7 @@ out=$2
 
 # The unpublished crates, built from this repository. Never test support
 # (stratum-fake-docker, stratum-e2e): those stay out of every image.
-internal="stratum-store stratum-signer stratum-controller stratum-gate stratum-pod-launch stratum-work-wire stratum-pod-proxy stratum-runner stratum-node-sdk stratum-report"
+internal="stratum-store stratum-signer stratum-federation stratum-controller stratum-gate stratum-pod-launch stratum-work-wire stratum-pod-proxy stratum-runner stratum-node-sdk stratum-egress stratum-memory stratum-report"
 
 members=""
 mkdir -p "$out/crates"
