@@ -101,6 +101,7 @@ mod client;
 mod error;
 pub mod exit;
 mod export;
+mod federation;
 mod gate;
 mod join;
 mod key;
@@ -130,6 +131,7 @@ pub use export::{
     ExportOptions, MANIFEST_FORMAT, MANIFEST_FORMAT_VERSION, MANIFEST_SUFFIX, MAX_EXPORT_BYTES,
     MAX_EXPORT_ENTRIES,
 };
+pub use federation::{FederationAddPeerOptions, FederationSendOptions};
 pub use join::{JoinOptions, DEFAULT_WAIT};
 pub use key::{generate_key_file, load_key_file, KeyFileError};
 pub use lifecycle::{RemoveOptions, SuspendOptions, DEFAULT_ENFORCEMENT_WAIT};

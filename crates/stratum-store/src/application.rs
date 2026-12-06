@@ -30,7 +30,7 @@ use crate::job::JobRef;
 use crate::lease::{revoke_and_cancel, LeaseRef, Scope};
 use crate::membership::{require_administrator, AdminRefusal};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
-use crate::schema::DB_SCHEMA_VERSION;
+use crate::schema::STEP4_SCHEMA_VERSION;
 use crate::store::{mutation_detail, Store};
 
 /// Returns `true` when `id` is 32 lower-case hexadecimal characters, the
@@ -597,7 +597,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn application(&self, id: &str) -> Result<Option<Application>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
         fetch_application(&self.conn, id)
@@ -610,7 +610,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn applications(&self) -> Result<Vec<ApplicationListing>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
@@ -639,7 +639,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn approved_applications(&self) -> Result<Vec<Application>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!("{APPLICATION_SELECT} WHERE state = 'approved' ORDER BY approved_at, id");

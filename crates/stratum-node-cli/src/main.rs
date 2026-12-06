@@ -11,13 +11,14 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use stratum_node_cli::{
     exit, parse_duration, ApplicationAction, ApplyOptions, AttachOptions, CanonicalOrigin,
-    CliError, Confirmation, ConnectAddress, ExportOptions, GateTarget, InstallOptions,
-    InviteOptions, JoinOptions, LoopbackUrl, Output, OutputFormat, ProfileInitOptions, PutOptions,
-    RemoveOptions, Session, SetupOptions, SuspendOptions, WipeWorkspaceOptions, WriteCondition,
-    DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    CliError, Confirmation, ConnectAddress, ExportOptions, FederationAddPeerOptions,
+    FederationSendOptions, GateTarget, InstallOptions, InviteOptions, JoinOptions, LoopbackUrl,
+    Output, OutputFormat, ProfileInitOptions, PutOptions, RemoveOptions, Session, SetupOptions,
+    SuspendOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{
-    ApplicationId, DidNostr, InstallationId, InvitationId, WorkspaceMode, DEFAULT_SESSION_NAME,
+    ApplicationId, DidNostr, FederationDirection, InstallationId, InvitationId, WorkspaceMode,
+    DEFAULT_FEDERATION_KIND, DEFAULT_SESSION_NAME,
 };
 
 /// The exit-code table shown at the end of `--help`.
@@ -212,6 +213,90 @@ enum Command {
     /// Attach your terminal to your persistent interactive workspace (`tmux`
     /// inside `/workspace`) through the gate (tenant).
     Attach(AttachArgs),
+    /// Manage trusted federation peers and NIP-59 messages (administrator).
+    Federation {
+        #[command(subcommand)]
+        command: FederationCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FederationCommand {
+    /// Introduce, list or withdraw trusted federation peers.
+    Peer {
+        #[command(subcommand)]
+        command: FederationPeerCommand,
+    },
+    /// Send a NIP-59 gift-wrapped message to a trusted peer node.
+    Send {
+        /// Recipient peer node DID (`did:nostr:<hex>`).
+        peer: DidNostr,
+        /// Plaintext message content (at most 4096 bytes).
+        #[arg(long, short = 'm', value_name = "TEXT")]
+        message: String,
+        /// Inner rumor kind.
+        #[arg(long, default_value_t = DEFAULT_FEDERATION_KIND)]
+        kind: u16,
+        /// Optional recipient member DID.
+        #[arg(long, value_name = "DID")]
+        recipient_member: Option<DidNostr>,
+        /// Operation ID to reuse when retrying; random when omitted.
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+        /// Proceed without asking.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// List outbound and inbound federation messages.
+    Messages,
+}
+
+#[derive(Debug, Subcommand)]
+enum FederationPeerCommand {
+    /// Introduce or update a trusted federation peer.
+    Add {
+        /// Peer node DID (`did:nostr:<hex>`).
+        peer: DidNostr,
+        /// `wss://` relay URL for exchanging NIP-59 gift wraps.
+        #[arg(long, value_name = "WSS_URL")]
+        relay: String,
+        /// Allowed message directions (`both`, `inbound` or `outbound`).
+        #[arg(long, default_value = "both", value_parser = parse_direction)]
+        directions: FederationDirection,
+        /// Allowed inner rumor kinds (repeatable).
+        #[arg(long = "kind", default_values_t = [DEFAULT_FEDERATION_KIND])]
+        kinds: Vec<u16>,
+        /// Operation ID to reuse when retrying; random when omitted.
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+        /// Proceed without asking.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// List configured federation peers.
+    List,
+    /// Withdraw trust from a federation peer.
+    Withdraw {
+        /// Peer node DID (`did:nostr:<hex>`).
+        peer: DidNostr,
+        /// Operation ID to reuse when retrying; random when omitted.
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+        /// Proceed without asking.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+fn parse_direction(raw: &str) -> Result<FederationDirection, String> {
+    match raw {
+        "both" => Ok(FederationDirection::Both),
+        "inbound" => Ok(FederationDirection::Inbound),
+        "outbound" => Ok(FederationDirection::Outbound),
+        other => Err(format!(
+            "invalid direction '{other}' (expected both, inbound or outbound)"
+        )),
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1047,6 +1132,7 @@ fn main() -> ExitCode {
         Command::Application { command } => run_application(&session, command),
         Command::Installations => session.installations(),
         Command::Attach(args) => run_attach(&session, args),
+        Command::Federation { command } => run_federation(&session, command),
         Command::Export(args) => args.gate.target().and_then(|target| {
             session.export(
                 &target,
@@ -1095,6 +1181,73 @@ fn run_attach(session: &Session, args: AttachArgs) -> Result<u8, CliError> {
             },
         )
     })
+}
+
+/// Runs a `federation` command.
+fn run_federation(session: &Session, command: FederationCommand) -> Result<u8, CliError> {
+    match command {
+        FederationCommand::Peer {
+            command:
+                FederationPeerCommand::Add {
+                    peer,
+                    relay,
+                    directions,
+                    kinds,
+                    operation_id,
+                    yes,
+                },
+        } => session.federation_peer_add(&FederationAddPeerOptions {
+            peer,
+            relay_url: relay,
+            directions,
+            allowed_kinds: kinds,
+            operation_id,
+            confirmation: if yes {
+                Confirmation::Assumed
+            } else {
+                Confirmation::Prompt
+            },
+        }),
+        FederationCommand::Peer {
+            command: FederationPeerCommand::List,
+        } => session.federation_peer_list(),
+        FederationCommand::Peer {
+            command:
+                FederationPeerCommand::Withdraw {
+                    peer,
+                    operation_id,
+                    yes,
+                },
+        } => session.federation_peer_withdraw(
+            peer,
+            operation_id.as_deref(),
+            if yes {
+                Confirmation::Assumed
+            } else {
+                Confirmation::Prompt
+            },
+        ),
+        FederationCommand::Send {
+            peer,
+            message,
+            kind,
+            recipient_member,
+            operation_id,
+            yes,
+        } => session.federation_send(&FederationSendOptions {
+            peer,
+            content: message,
+            kind,
+            recipient_member,
+            operation_id,
+            confirmation: if yes {
+                Confirmation::Assumed
+            } else {
+                Confirmation::Prompt
+            },
+        }),
+        FederationCommand::Messages => session.federation_messages(),
+    }
 }
 
 /// Runs an `invite` command.

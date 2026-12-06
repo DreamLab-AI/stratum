@@ -1,6 +1,11 @@
 # Handoff after `0.1.0-alpha.6`
 
-The target node runs `0.1.0-alpha.6` on loopback. Steps 1 through 3b-3 have shipped. The next trial is a local member working inside a Stratum container on the single-operator host. Run the two-node LAN federation test last. This trial order supersedes the earlier federation-first sequence.
+Both post-alpha.6 host trials have now passed on `main`:
+
+1. **Step 4b Slice 1 — Local interactive workspace (`stratum attach`):** Verified on both a multi-user host (8 × 10 GiB slots) and a single-user host (1 × 10 GiB slot on dedicated storage). Covers authenticated PTY attach through the gate to a private `tmux` server inside a hardened `workspace/1` container, detach/reconnect persistence across panes and live processes, cross-member isolation, and immediate suspension teardown and refusal. See [interactive workspace trial](../evidence/step-4/step-4b-slice1-host-trial.md).
+2. **Step 4a — Two-node LAN federation (`stratum federation`):** Verified between the single-user and multi-user hosts over a LAN-only TLS 1.3 (`rustls` + `aws-lc-rs`, `X25519MLKEM768`) Nostr relay (`stratum-relay` + `deploy/compose.federation.yml`) with loopback-only admin APIs and gates (no public ingress / no Cloudflare). Covers administrator-signed peer introductions binding both node DIDs, SQLite schema v5 peer/outbox/inbox + hash-chained audit records, NIP-44 v2 + NIP-59 gift-wrapping strictly inside `stratum-signer`, two-way NIP-20 `OK` delivery, operation-ID and inbox replay deduplication, relay outage recovery, and inbound/outbound enforcement on trust withdrawal. See [LAN federation trial](../evidence/step-4/step-4a-lan-federation-trial.md).
+
+Next up: Step 4b Slice 2 (instructions and skills layers), Step 4c (per-member memory sidecar and model routing), and an optional `0.1.0-alpha.7` crate publish + `deploy/refresh-lock.sh` lock refresh.
 
 ## Release and host evidence
 

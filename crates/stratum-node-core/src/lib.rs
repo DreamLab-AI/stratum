@@ -115,6 +115,7 @@ mod directory;
 mod encoding;
 mod error_code;
 mod event;
+mod federation;
 mod grant;
 mod id;
 mod installations;
@@ -139,6 +140,13 @@ pub use did::{DidNostr, ParseDidError};
 pub use directory::DirectoryAppKey;
 pub use error_code::ErrorCode;
 pub use event::{ParseEventError, SignedEvent, UnsignedEvent};
+pub use federation::{
+    is_valid_relay_url, AddPeerRequest, FederationDirection, FederationMessageList,
+    FederationPeerView, FederationRumor, InboxMessageView, OutboxMessageView, OutboxState,
+    ParseDirectionError, PeerList, PeerState, SendFederationMessageRequest, WithdrawPeerRequest,
+    DEFAULT_FEDERATION_KIND, MAX_FEDERATION_CONTENT_BYTES, MAX_PEER_ALLOWED_KINDS,
+    NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
+};
 pub use grant::{render_container, render_offered, OfferedContainer, OfferedGrant};
 pub use id::{
     ChallengeId, EventId, InvitationId, OperationId, ParseIdError, Revision, Sha256Digest,

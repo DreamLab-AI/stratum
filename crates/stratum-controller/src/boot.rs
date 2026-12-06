@@ -98,6 +98,9 @@ pub enum BootError {
     /// backup directory, so the pod admin key would be archived (E2.18).
     #[error("control directory lies inside the pod data or backup directory")]
     ControlDirExposed,
+    /// The federation TLS CA certificate bundle could not be loaded.
+    #[error("federation TLS CA bundle could not be loaded: {0}")]
+    FederationTls(String),
 }
 
 /// The runtime state the server keeps beside the store.

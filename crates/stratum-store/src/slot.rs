@@ -70,7 +70,7 @@ use crate::db::{
 use crate::error::SlotError;
 use crate::membership::{member, require_administrator, AdminRefusal};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
-use crate::schema::DB_SCHEMA_VERSION;
+use crate::schema::STEP4_SCHEMA_VERSION;
 use crate::store::{mutation_detail, Store};
 
 /// The version of the JSON kept in `quarantine_reason`.
@@ -788,7 +788,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn workspace_slots(&self) -> Result<Vec<WorkspaceSlot>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!("{SLOT_SELECT} ORDER BY slot");
@@ -801,7 +801,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn workspace_slot(&self, slot: &str) -> Result<Option<WorkspaceSlot>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
         fetch_slot(&self.conn, slot)
@@ -819,7 +819,7 @@ impl Store {
         owner: DidNostr,
         generation: u64,
     ) -> Result<Option<WorkspaceSlot>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
         fetch_slot_of(&self.conn, owner, generation)
@@ -836,7 +836,7 @@ impl Store {
         &self,
         owner: DidNostr,
     ) -> Result<Vec<WorkspaceSlot>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!(

@@ -20,7 +20,8 @@ use stratum_node_core::{DidNostr, SignedEvent, UnixTime};
 use stratum_signer::client::{AdminClient, ClientError};
 use stratum_signer::wire::{
     self, BootId, ChallengeKey, CreateKeyRequest, CreateKeyResponse, ExportResponse,
-    KeyListResponse, KeyState, KeyStateResponse, LeaseId, NodeSignRequest,
+    FederationUnwrapRequest, FederationUnwrapResponse, FederationWrapRequest,
+    FederationWrapResponse, KeyListResponse, KeyState, KeyStateResponse, LeaseId, NodeSignRequest,
 };
 use stratum_store::{Actor, AppKey, ConfirmedKeyState, KeyConfirmation, KeyDisableReason, Store};
 use tokio::sync::Notify;
@@ -727,6 +728,26 @@ impl SignerBridge {
         AdminClient::new(socket)
             .with_timeout(SIGNER_TIMEOUT)
             .list_keys()
+    }
+
+    /// Wraps a federation rumor into a NIP-59 kind `1059` gift wrap signed by
+    /// the node key (seal) and an ephemeral key (wrap).
+    pub(crate) fn wrap_federation(
+        &self,
+        request: &FederationWrapRequest,
+    ) -> Result<FederationWrapResponse, SignerBridgeError> {
+        Ok(self.client.wrap_federation(request)?)
+    }
+
+    /// Unwraps and cryptographically verifies an inbound NIP-59 kind `1059`
+    /// gift wrap addressed to this node.
+    pub(crate) fn unwrap_federation(
+        &self,
+        wrap: &SignedEvent,
+    ) -> Result<FederationUnwrapResponse, SignerBridgeError> {
+        Ok(self.client.unwrap_federation(&FederationUnwrapRequest {
+            wrap: wrap.clone(),
+        })?)
     }
 }
 

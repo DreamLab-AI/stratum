@@ -17,8 +17,9 @@ use stratum_node_core::{DidNostr, SignedEvent};
 use crate::http;
 use crate::wire::{
     BootId, BootResponse, ChallengeKey, ChallengeRequest, CreateKeyRequest, CreateKeyResponse,
-    ErrorBody, ExportRequest, ExportResponse, KeyListResponse, KeyState, KeyStateResponse, LeaseId,
-    Nip98Request, Nip98Response, NodeSignRequest, OpenWindowRequest, RevisionRequest,
+    ErrorBody, ExportRequest, ExportResponse, FederationUnwrapRequest, FederationUnwrapResponse,
+    FederationWrapRequest, FederationWrapResponse, KeyListResponse, KeyState, KeyStateResponse,
+    LeaseId, Nip98Request, Nip98Response, NodeSignRequest, OpenWindowRequest, RevisionRequest,
     StaleRevision,
 };
 
@@ -279,6 +280,32 @@ impl AdminClient {
     /// `bad_challenge`.
     pub fn sign_node(&self, request: &NodeSignRequest) -> Result<SignedEvent, ClientError> {
         self.call("POST", "/v1/node/sign", Some(request))
+    }
+
+    /// `POST /v1/federation/wrap`: seals and gift-wraps a federation rumor for
+    /// a remote peer node.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with `bad_request` or `internal`.
+    pub fn wrap_federation(
+        &self,
+        request: &FederationWrapRequest,
+    ) -> Result<FederationWrapResponse, ClientError> {
+        self.call("POST", "/v1/federation/wrap", Some(request))
+    }
+
+    /// `POST /v1/federation/unwrap`: decrypts and verifies an inbound NIP-59
+    /// gift-wrap addressed to this node.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with `bad_request` when invalid or forged.
+    pub fn unwrap_federation(
+        &self,
+        request: &FederationUnwrapRequest,
+    ) -> Result<FederationUnwrapResponse, ClientError> {
+        self.call("POST", "/v1/federation/unwrap", Some(request))
     }
 
     /// `POST /v1/challenge`: a restore proof by the node key or an

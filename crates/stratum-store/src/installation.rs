@@ -41,7 +41,7 @@ use crate::job::{job_counts, operation_text, JobCounts, JobRef};
 use crate::lease::{revoke_and_cancel, LeaseRef, Scope};
 use crate::membership::{member, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
-use crate::schema::DB_SCHEMA_VERSION;
+use crate::schema::STEP4_SCHEMA_VERSION;
 use crate::slot::{self, Reservation, WorkspaceSlot};
 use crate::store::{mutation_detail, Store};
 
@@ -1303,7 +1303,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn installation(&self, id: &str) -> Result<Option<Installation>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
         fetch_installation(&self.conn, id)
@@ -1321,7 +1321,7 @@ impl Store {
         owner: DidNostr,
         generation: u64,
     ) -> Result<Vec<Installation>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!(
@@ -1340,7 +1340,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn installations(&self) -> Result<Vec<Installation>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!("{INSTALLATION_SELECT} ORDER BY created_at, id");
@@ -1355,7 +1355,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn installations_without_key(&self) -> Result<Vec<Installation>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!(
@@ -1373,7 +1373,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn scheduled_installations(&self) -> Result<Vec<Installation>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = "SELECT i.id, i.application_id, i.owner, i.generation, i.schedule_secs, \
@@ -1395,7 +1395,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn grant_records(&self, id: &str) -> Result<Vec<GrantRecord>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         grant_records(&self.conn, id)
@@ -1408,7 +1408,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn consent_record(&self, id: &str) -> Result<Option<ConsentRecord>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
         let row = self

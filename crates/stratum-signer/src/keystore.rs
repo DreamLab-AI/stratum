@@ -94,6 +94,12 @@ impl KeyMaterial {
         &self.key
     }
 
+    /// Returns the raw 32-byte secp256k1 secret scalar for in-process ECDH
+    /// (NIP-44 inside `stratum-signer` only; never exported outside custody).
+    pub(crate) fn secret_bytes(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+
     /// Serialises the key in the current keystore format.
     pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
         let mut text = Zeroizing::new(String::with_capacity(128));

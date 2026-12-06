@@ -35,7 +35,10 @@ use crate::error::OpenError;
 /// `audit_encoding_version` is not [`AUDIT_ENCODING_VERSION`]
 /// ([`OpenError::UnsupportedAuditEncoding`]). There is no downgrade: a
 /// Step 3a binary refuses a version 4 file without changing it.
-pub const DB_SCHEMA_VERSION: u32 = 4;
+pub const DB_SCHEMA_VERSION: u32 = 5;
+
+/// The schema version Step 3b wrote.
+pub(crate) const STEP4_SCHEMA_VERSION: u32 = 4;
 
 /// The schema version Step 3a wrote.
 pub(crate) const STEP3_SCHEMA_VERSION: u32 = 3;
@@ -390,6 +393,47 @@ CREATE TABLE workspace_slot (
 ) STRICT;
 ";
 
+/// The version 5 (Step 4a) migration: federation peers, durable outbox and
+/// deduplicated inbox.
+const MIGRATION_V5: &str = "
+CREATE TABLE federation_peer (
+    peer          TEXT PRIMARY KEY,
+    relay_url     TEXT NOT NULL,
+    directions    TEXT NOT NULL CHECK (directions IN ('inbound', 'outbound', 'both')),
+    allowed_kinds TEXT NOT NULL,
+    state         TEXT NOT NULL CHECK (state IN ('trusted', 'withdrawn')),
+    updated_at    INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE federation_outbox (
+    rumor_id      TEXT PRIMARY KEY CHECK (length(rumor_id) = 64),
+    peer          TEXT NOT NULL REFERENCES federation_peer (peer),
+    kind          INTEGER NOT NULL,
+    wrap_json     TEXT NOT NULL,
+    state         TEXT NOT NULL CHECK (state IN ('queued', 'published', 'failed')),
+    attempts      INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    relay_ok      INTEGER NOT NULL DEFAULT 0 CHECK (relay_ok IN (0, 1)),
+    last_error    TEXT,
+    next_retry_at INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX federation_outbox_due ON federation_outbox (state, next_retry_at);
+
+CREATE TABLE federation_inbox (
+    sender           TEXT NOT NULL,
+    recipient        TEXT NOT NULL,
+    rumor_id         TEXT NOT NULL CHECK (length(rumor_id) = 64),
+    kind             INTEGER NOT NULL,
+    content          TEXT NOT NULL,
+    recipient_member TEXT,
+    created_at       INTEGER NOT NULL,
+    received_at      INTEGER NOT NULL,
+    PRIMARY KEY (sender, recipient, rumor_id)
+) STRICT;
+";
+
 /// What an existing file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Probe {
@@ -403,6 +447,8 @@ pub(crate) enum Probe {
     Step2,
     /// A Stratum store at version 3 (Step 3a), likewise.
     Step3,
+    /// A Stratum store at version 4 (Step 3b), likewise.
+    Step4,
     /// A Stratum store at the supported version.
     Current,
 }
@@ -415,6 +461,7 @@ impl Probe {
             Self::Step1 => Some(BASE_SCHEMA_VERSION),
             Self::Step2 => Some(STEP2_SCHEMA_VERSION),
             Self::Step3 => Some(STEP3_SCHEMA_VERSION),
+            Self::Step4 => Some(STEP4_SCHEMA_VERSION),
             Self::Current => Some(DB_SCHEMA_VERSION),
         }
     }
@@ -634,21 +681,29 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v1_to_v2(&tx)?;
             migrate_v2_to_v3(&tx, migration)?;
             migrate_v3_to_v4(&tx)?;
+            migrate_v4_to_v5(&tx)?;
         }
         Probe::Step1 => {
             migrate_v1_to_v2(&tx)?;
             migrate_v2_to_v3(&tx, migration)?;
             migrate_v3_to_v4(&tx)?;
+            migrate_v4_to_v5(&tx)?;
             record_migration(&tx, BASE_SCHEMA_VERSION, migration)?;
         }
         Probe::Step2 => {
             migrate_v2_to_v3(&tx, migration)?;
             migrate_v3_to_v4(&tx)?;
+            migrate_v4_to_v5(&tx)?;
             record_migration(&tx, STEP2_SCHEMA_VERSION, migration)?;
         }
         Probe::Step3 => {
             migrate_v3_to_v4(&tx)?;
+            migrate_v4_to_v5(&tx)?;
             record_migration(&tx, STEP3_SCHEMA_VERSION, migration)?;
+        }
+        Probe::Step4 => {
+            migrate_v4_to_v5(&tx)?;
+            record_migration(&tx, STEP4_SCHEMA_VERSION, migration)?;
         }
         Probe::Current => {}
     }
@@ -744,6 +799,14 @@ fn migrate_v3_to_v4(conn: &Connection) -> Result<(), OpenError> {
     set_schema_version(conn, 3, 4)
 }
 
+/// Runs the version 5 migration inside the caller's transaction and writes
+/// version 5.
+fn migrate_v4_to_v5(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(MIGRATION_V5)
+        .map_err(DatabaseError::from)?;
+    set_schema_version(conn, 4, 5)
+}
+
 /// The time stamped on the migration record: the store has no clock, so it
 /// is the latest time already in the audit chain, which keeps the chain's
 /// times non-decreasing.
@@ -791,6 +854,8 @@ fn probe(conn: &Connection) -> Result<Probe, OpenError> {
     };
     let probe = if version == i64::from(DB_SCHEMA_VERSION) {
         Probe::Current
+    } else if version == i64::from(STEP4_SCHEMA_VERSION) {
+        Probe::Step4
     } else if version == i64::from(STEP3_SCHEMA_VERSION) {
         Probe::Step3
     } else if version == i64::from(STEP2_SCHEMA_VERSION) {

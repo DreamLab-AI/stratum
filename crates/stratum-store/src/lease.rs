@@ -36,7 +36,7 @@ use crate::job::{
     fetch_job, job_detail, next_eligible, read_job, Job, JobRef, JobState, ResultKind, MAX_ATTEMPTS,
 };
 use crate::membership::member;
-use crate::schema::DB_SCHEMA_VERSION;
+use crate::schema::STEP4_SCHEMA_VERSION;
 use crate::store::Store;
 
 /// The state of a lease, as the schema's `CHECK` names it.
@@ -1257,7 +1257,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn lease(&self, id: &str) -> Result<Option<Lease>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
         fetch_lease(&self.conn, id)
@@ -1269,7 +1269,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn leases_of_job(&self, job: &str) -> Result<Vec<Lease>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!(
@@ -1284,7 +1284,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn current_leases(&self) -> Result<Vec<Lease>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!(
@@ -1300,7 +1300,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn current_leases_of(&self, owner: DidNostr) -> Result<Vec<Lease>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!(
@@ -1318,7 +1318,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn current_lease_count(&self) -> Result<u64, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(0);
         }
         current_lease_count(&self.conn)
@@ -1332,7 +1332,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn leases_past_deadline(&self, now: UnixTime) -> Result<Vec<Lease>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!(
@@ -1356,7 +1356,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn lease_view(&self, ended_since: UnixTime) -> Result<Vec<LeaseViewEntry>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!(
@@ -1398,7 +1398,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn lease_launchable(&self, lease: &str) -> Result<bool, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(false);
         }
         let ok: bool = self.conn.query_row(

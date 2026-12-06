@@ -32,7 +32,7 @@ use crate::error::JobError;
 use crate::installation::{fetch_installation, Installation, InstallationState};
 use crate::membership::member;
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
-use crate::schema::DB_SCHEMA_VERSION;
+use crate::schema::STEP4_SCHEMA_VERSION;
 use crate::store::{mutation_detail, Store};
 use stratum_node_core::MemberState;
 
@@ -759,7 +759,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn job(&self, id: &str) -> Result<Option<Job>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
         fetch_job(&self.conn, id)
@@ -772,7 +772,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn jobs_of(&self, installation: &str) -> Result<Vec<Job>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!("{JOB_SELECT} WHERE installation_id = ?1 ORDER BY period DESC");
@@ -787,7 +787,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn last_period(&self, installation: &str) -> Result<Option<u64>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
         let max: Option<i64> = self.conn.query_row(
@@ -809,7 +809,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn eligible_jobs(&self, now: UnixTime, limit: usize) -> Result<Vec<Job>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -842,7 +842,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn pending_jobs_of(&self, installation: &str) -> Result<Vec<Job>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!(

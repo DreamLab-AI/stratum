@@ -24,8 +24,8 @@ use crate::custody::{Custody, KeyChange, Refusal};
 use crate::http::{self, ReadError, Request, READ_DEADLINE, WRITE_DEADLINE};
 use crate::wire::{
     codes, BootResponse, ChallengeRequest, CreateKeyRequest, ErrorBody, ErrorDetail, ExportRequest,
-    LeaseId, Nip98Request, Nip98Response, Nip98Wire, NodeSignRequest, OpenWindowRequest,
-    RevisionRequest,
+    FederationUnwrapRequest, FederationWrapRequest, LeaseId, Nip98Request, Nip98Response,
+    Nip98Wire, NodeSignRequest, OpenWindowRequest, RevisionRequest,
 };
 
 /// The most connections each socket serves at once.
@@ -443,6 +443,14 @@ fn route(socket: Socket, request: &Request, custody: &Custody) -> (u16, Vec<u8>)
             ("POST", ["v1", "export"]) => {
                 answer(json::<ExportRequest>(request).and_then(|_| custody.export()))
             }
+            ("POST", ["v1", "federation", "wrap"]) => answer(
+                json::<FederationWrapRequest>(request)
+                    .and_then(|body| custody.wrap_federation(&body)),
+            ),
+            ("POST", ["v1", "federation", "unwrap"]) => answer(
+                json::<FederationUnwrapRequest>(request)
+                    .and_then(|body| custody.unwrap_federation(&body)),
+            ),
             _ => not_found(),
         },
     }

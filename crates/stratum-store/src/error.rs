@@ -788,7 +788,44 @@ pub enum SlotError {
     Database(#[from] DatabaseError),
 }
 
+/// The reasons a federation peer or message operation can be refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FederationError {
+    /// No administrator is bound yet.
+    #[error("no administrator is bound")]
+    NotBound,
+    /// The request signer is not the bound administrator.
+    #[error("request signer is not the administrator")]
+    NotAdministrator,
+    /// The relay URL is not a valid `wss://` URL.
+    #[error("relay URL must use wss://")]
+    InvalidRelayUrl,
+    /// The peer does not exist in the store.
+    #[error("federation peer is unknown")]
+    UnknownPeer,
+    /// The peer is not trusted or does not permit outbound delivery of this kind.
+    #[error("federation peer is not trusted for outbound delivery")]
+    PeerNotTrusted,
+    /// The peer is already withdrawn.
+    #[error("federation peer is already withdrawn")]
+    AlreadyWithdrawn,
+    /// Allowed kinds list is empty.
+    #[error("allowed kinds must not be empty")]
+    EmptyAllowedKinds,
+    /// A message with this rumor ID is already queued.
+    #[error("federation rumor is already in the outbox")]
+    DuplicateOutbox,
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
 database_from!(
+    FederationError,
     SlotError,
     ApplicationError,
     InstallationError,
@@ -807,6 +844,7 @@ database_from!(
 );
 
 replay_from!(
+    FederationError,
     SlotError,
     ApplicationError,
     InstallationError,

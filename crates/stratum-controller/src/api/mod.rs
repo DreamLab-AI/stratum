@@ -18,6 +18,7 @@ mod bootstrap;
 mod catalogue;
 mod context;
 mod error;
+mod federation;
 mod gate;
 mod installations;
 mod lifecycle;
@@ -189,6 +190,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/v1/members/{pk}/remove", post(remove_member))
         .merge(catalogue::router())
         .merge(workspace::router())
+        .merge(federation::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(

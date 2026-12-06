@@ -1118,7 +1118,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn app_key(&self, pk: DidNostr) -> Result<Option<AppKey>, DatabaseError> {
-        if self.schema < crate::schema::DB_SCHEMA_VERSION {
+        if self.schema < crate::schema::STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
         fetch_app_key(&self.conn, pk)
@@ -1130,7 +1130,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn app_keys(&self) -> Result<Vec<AppKey>, DatabaseError> {
-        if self.schema < crate::schema::DB_SCHEMA_VERSION {
+        if self.schema < crate::schema::STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!("{APP_KEY_SELECT} ORDER BY pk");
@@ -1149,7 +1149,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn undestroyed_app_keys(&self) -> Result<Vec<AppKey>, DatabaseError> {
-        if self.schema < crate::schema::DB_SCHEMA_VERSION {
+        if self.schema < crate::schema::STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!("{APP_KEY_SELECT} WHERE destroyed = 0 ORDER BY pk");
@@ -1170,7 +1170,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn directory_app_keys(&self) -> Result<Vec<DirectoryAppKey>, DatabaseError> {
-        if self.schema < crate::schema::DB_SCHEMA_VERSION {
+        if self.schema < crate::schema::STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(

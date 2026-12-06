@@ -112,6 +112,9 @@ struct ServeArgs {
     /// apart from the run, control and state directories.
     #[arg(long, requires_all = ["runner_socket", "run_dir"])]
     proxy_socket_dir: Option<PathBuf>,
+    /// PEM CA bundle trusted for TLS 1.3 LAN federation relays (Step 4a).
+    #[arg(long)]
+    federation_ca_file: Option<PathBuf>,
     /// Debug-only file-backed test clock for end-to-end suites.
     #[cfg(debug_assertions)]
     #[arg(long, hide = true)]
@@ -302,6 +305,9 @@ fn serve(args: ServeArgs) -> Result<()> {
     }
     if scope == ListenScope::PrivateNetwork {
         options = options.with_bind_private_network();
+    }
+    if let Some(ca_file) = args.federation_ca_file {
+        options = options.with_federation_ca_file(ca_file);
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

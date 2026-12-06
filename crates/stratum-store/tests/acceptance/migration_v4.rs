@@ -119,9 +119,13 @@ fn e3b_31_step3a_database_migrates_in_place_to_version_4() {
     assert_eq!(schema_version(&fx.path), 3, "read-only did not migrate");
     let audit_before = audit_rows(&fx.path);
 
-    let store = Store::open(&fx.path).expect("migrate Step 3a to v4");
-    assert_eq!(store.schema_version(), DB_SCHEMA_VERSION, "schema 4");
-    assert_eq!(schema_version(&fx.path), 4, "stored version 4");
+    let store = Store::open(&fx.path).expect("migrate Step 3a to current");
+    assert_eq!(store.schema_version(), DB_SCHEMA_VERSION, "current schema");
+    assert_eq!(
+        schema_version(&fx.path),
+        i64::from(DB_SCHEMA_VERSION),
+        "stored current version"
+    );
 
     let after_members = store.members().expect("members");
     assert_eq!(after_members, before_members, "members preserved exactly");
@@ -158,10 +162,11 @@ fn e3b_31_step3a_database_migrates_in_place_to_version_4() {
         Some("3"),
         "from 3"
     );
+    let current = DB_SCHEMA_VERSION.to_string();
     assert_eq!(
         last.record().detail().get("to").map(String::as_str),
-        Some("4"),
-        "to 4"
+        Some(current.as_str()),
+        "to current"
     );
     drop(store);
 
@@ -210,7 +215,11 @@ fn e3b_31_fresh_step1_step2_and_step3a_have_identical_v4_schema() {
     assert_eq!(schema_text(&two.path), expected, "Step 2 == fresh");
     assert_eq!(schema_text(&three.path), expected, "Step 3a == fresh");
     for path in [&fresh.path, &one.path, &two.path, &three.path] {
-        assert_eq!(schema_version(path), 4, "version 4");
+        assert_eq!(
+            schema_version(path),
+            i64::from(DB_SCHEMA_VERSION),
+            "current version"
+        );
     }
 }
 

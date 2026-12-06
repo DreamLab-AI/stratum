@@ -1,0 +1,52 @@
+# Opt-in LAN federation override for deploy/compose.yml (Step 4a).
+#
+# Keeps deploy/compose.yml completely untouched: signer, gate, pod, pod-proxy
+# and the tenant runner remain on their existing isolated networks. Only the
+# controller (`node`) joins the `federation` bridge network to reach the LAN
+# TLS 1.3 Nostr relay and mounts the LAN CA certificate read-only.
+#
+# Usage:
+#   STRATUM_FEDERATION_CA_FILE=/path/to/ca.pem \
+#     docker compose --env-file node.env \
+#       -f deploy/compose.yml -f deploy/compose.federation.yml up -d node
+
+services:
+  node:
+    command:
+      - serve
+      - --state-dir
+      - /var/lib/stratum/state
+      - --signer-admin-socket
+      - /run/signer-admin/signer-admin.sock
+      - --listen
+      - 0.0.0.0:7460
+      - --bind-private-network
+      - --run-dir
+      - /var/lib/stratum-run
+      - --control-dir
+      - /var/lib/stratum-control
+      - --pod-upstream
+      - pod:3000
+      - --pod-data-dir
+      - /var/lib/stratum-pods
+      - --proxy-socket-dir
+      - /run/proxy
+      - --runner-socket
+      - /run/runner/runner.sock
+      - --federation-ca-file
+      - /run/federation/ca.pem
+    volumes:
+      - type: bind
+        source: ${STRATUM_FEDERATION_CA_FILE:?set STRATUM_FEDERATION_CA_FILE to the LAN federation CA PEM path}
+        target: /run/federation/ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - node-pod
+      - node-edge
+      - federation
+
+networks:
+  federation:
+    driver: bridge

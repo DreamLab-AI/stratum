@@ -11,7 +11,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use stratum_node_core::{DidNostr, Revision, Sha256Digest, UnixTime};
+use stratum_node_core::{DidNostr, FederationRumor, Revision, Sha256Digest, SignedEvent, UnixTime};
 
 /// The file name of the administration socket in the `signer-admin` volume.
 pub const ADMIN_SOCKET_NAME: &str = "signer-admin.sock";
@@ -609,6 +609,54 @@ impl TryFrom<Nip98Wire> for Nip98Request {
 pub struct Nip98Response {
     /// The `Authorization` header value, `Nostr <base64 of the event>`.
     pub authorization: String,
+}
+
+/// Request body of `POST /v1/federation/wrap`: seals and gift-wraps a rumor
+/// with the node key for `peer` (NIP-59 kind `1059` → kind `13` seal → rumor).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationWrapRequest {
+    /// Recipient peer node public key (64 lower-case hex).
+    #[serde(with = "hex_pk")]
+    pub peer: DidNostr,
+    /// Rumor kind (e.g. `14`).
+    pub kind: u16,
+    /// Rumor tags.
+    pub tags: Vec<Vec<String>>,
+    /// Inert UTF-8 rumor content (`<= 4096` bytes).
+    pub content: String,
+    /// Rumor creation timestamp (whole Unix seconds).
+    pub created_at: UnixTime,
+}
+
+/// Response body of `POST /v1/federation/wrap`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationWrapResponse {
+    /// Stable canonical NIP-01 ID of the inner rumor (64 lower-case hex).
+    pub rumor_id: String,
+    /// Signed kind `1059` gift-wrap event ready for relay publication.
+    pub wrap: SignedEvent,
+}
+
+/// Request body of `POST /v1/federation/unwrap`: unwraps and verifies an
+/// inbound kind `1059` gift-wrap addressed to this node key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationUnwrapRequest {
+    /// Signed kind `1059` gift-wrap event received from a relay.
+    pub wrap: SignedEvent,
+}
+
+/// Response body of `POST /v1/federation/unwrap`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationUnwrapResponse {
+    /// Verified sender node identity (the kind `13` seal's signer).
+    #[serde(with = "hex_pk")]
+    pub sender: DidNostr,
+    /// Verified inner rumor (`rumor.pubkey == sender.to_hex()` and valid ID).
+    pub rumor: FederationRumor,
 }
 
 /// The `error` member of an error answer.

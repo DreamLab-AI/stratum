@@ -341,6 +341,7 @@ mod configs;
 mod control;
 mod convert;
 mod directory;
+mod federation;
 mod fsutil;
 mod keysync;
 mod listener;

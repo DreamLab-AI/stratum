@@ -144,6 +144,18 @@ pub mod action {
     /// The administrator returned a quarantined workspace slot to its
     /// owner.
     pub const WORKSPACE_REINSTATED: &str = "workspace.reinstated";
+    /// The administrator introduced or updated a trusted federation peer.
+    pub const FEDERATION_PEER_ADDED: &str = "federation.peer_added";
+    /// The administrator withdrew trust from a federation peer.
+    pub const FEDERATION_PEER_WITHDRAWN: &str = "federation.peer_withdrawn";
+    /// An outbound federation message was wrapped and queued in the outbox.
+    pub const FEDERATION_MESSAGE_QUEUED: &str = "federation.message_queued";
+    /// A queued federation message was accepted by its relay (`OK true`).
+    pub const FEDERATION_MESSAGE_DELIVERED: &str = "federation.message_delivered";
+    /// A verified inbound federation message was committed to the inbox.
+    pub const FEDERATION_MESSAGE_RECEIVED: &str = "federation.message_received";
+    /// An inbound federation message was rejected (untrusted peer, direction or kind).
+    pub const FEDERATION_MESSAGE_REJECTED: &str = "federation.message_rejected";
 
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
@@ -165,7 +177,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 54] = [
+    pub(crate) const RESERVED: [&str; 60] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -220,6 +232,12 @@ pub mod action {
         WORKSPACE_WIPE_DONE,
         WORKSPACE_QUARANTINED,
         WORKSPACE_REINSTATED,
+        FEDERATION_PEER_ADDED,
+        FEDERATION_PEER_WITHDRAWN,
+        FEDERATION_MESSAGE_QUEUED,
+        FEDERATION_MESSAGE_DELIVERED,
+        FEDERATION_MESSAGE_RECEIVED,
+        FEDERATION_MESSAGE_REJECTED,
     ];
 }
 

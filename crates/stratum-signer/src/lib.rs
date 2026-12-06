@@ -186,6 +186,7 @@ mod http;
 mod keymove;
 mod keys;
 mod keystore;
+mod nip44;
 pub mod server;
 mod signer;
 mod testpoint;

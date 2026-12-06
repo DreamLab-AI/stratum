@@ -232,6 +232,7 @@ mod application;
 mod audit;
 mod db;
 mod error;
+mod federation;
 mod installation;
 mod job;
 mod lease;
@@ -272,9 +273,13 @@ pub use audit::{
 };
 pub use db::DatabaseError;
 pub use error::{
-    ActivateError, ApplicationError, ApplyError, ChallengeError, ClaimError, InstallationError,
-    InvitationError, JobError, MemberError, OpenError, OperationError, PurgeError, RedeemError,
-    SlotError, SnapshotError, TokenError,
+    ActivateError, ApplicationError, ApplyError, ChallengeError, ClaimError, FederationError,
+    InstallationError, InvitationError, JobError, MemberError, OpenError, OperationError,
+    PurgeError, RedeemError, SlotError, SnapshotError, TokenError,
+};
+pub use federation::{
+    FederationPeer, InboxCommit, InboxEntry, NewInboxMessage, NewOutboxMessage, NewPeer,
+    OutboxEntry,
 };
 pub use lifecycle::{
     ArchiveClaim, ArchivePolicy, Measurement, NewArchive, PodData, PurgeBasis, PurgeProgress,

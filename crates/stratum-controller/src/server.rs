@@ -226,6 +226,7 @@ pub struct ServeOptions {
     measure_interval: Duration,
     signer_retry_base: Duration,
     app_key_fault: Option<AppKeyFault>,
+    federation_ca_file: Option<PathBuf>,
 }
 
 impl ServeOptions {
@@ -252,7 +253,16 @@ impl ServeOptions {
             measure_interval: MEASURE_INTERVAL,
             signer_retry_base: SIGNER_RETRY_BASE,
             app_key_fault: None,
+            federation_ca_file: None,
         }
+    }
+
+    /// Configures the CA certificate bundle (PEM) trusted for TLS 1.3 LAN
+    /// federation relay connections (Step 4a).
+    #[must_use]
+    pub fn with_federation_ca_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.federation_ca_file = Some(path.into());
+        self
     }
 
     /// Replaces the first delay of the key sync worker's retries,
@@ -499,6 +509,11 @@ pub(crate) struct AppInner {
     /// Broadcast of member DIDs whose live interactive sessions must close
     /// immediately (suspension, removal, cancellation).
     pub(crate) session_revocations: broadcast::Sender<DidNostr>,
+    /// TLS 1.3 client configuration for federation relays (`None` when
+    /// `--federation-ca-file` was not passed).
+    pub(crate) federation_tls: Option<Arc<rustls::ClientConfig>>,
+    /// Wakes the federation outbox/subscription worker on peer or outbox changes.
+    pub(crate) federation_wake: Arc<Notify>,
     /// Becomes `true` once shutdown starts; background tasks, long polls
     /// and drain waits watch it.
     pub(crate) shutdown: watch::Sender<bool>,
@@ -822,6 +837,7 @@ impl ServerHandle {
 /// Signals shutdown to every task and wakes every waiter.
 fn begin_shutdown(app: &App) {
     app.shutdown.send_replace(true);
+    app.federation_wake.notify_waiters();
     if let Some(pods) = &app.pods {
         pods.directory.wake_all();
         pods.reconcile.notify_one();
@@ -856,26 +872,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     })
     .await
     .map_err(|_| BootError::Interrupted)??;
-    let pod_setup = match options.pods.clone() {
-        Some(pod_options) => {
-            let backup_dir = booted.runtime.running.config().backup_dir().to_path_buf();
-            let origin = booted
-                .runtime
-                .running
-                .config()
-                .canonical_origin()
-                .map(str::to_owned);
-            let state_dir = options.state_dir.clone();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    prepare_pods(&pod_options, &backup_dir, &state_dir, origin.as_deref())
-                })
-                .await
-                .map_err(|_| BootError::Interrupted)??,
-            )
-        }
-        None => None,
-    };
+    let pod_setup = setup_pods(&options, &booted).await?;
     let max_body =
         usize::try_from(booted.runtime.running.config().max_body_bytes()).unwrap_or(usize::MAX);
     let node_did = booted.signer.node_did();
@@ -889,6 +886,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
             "listening on a non-loopback address; the caller has asserted that the network is private and the port is published only on the host's loopback address"
         );
     }
+    let federation_tls = load_federation_tls(options.federation_ca_file.as_deref())?;
     let (shutdown, _) = watch::channel(false);
     let (runner, proxy_view) = work_state(&options)?;
     let (pods, sockets) = pod_setup
@@ -920,6 +918,8 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         slot_state: SlotShared::default(),
         attach_tickets: crate::api::sessions::TicketStore::default(),
         session_revocations: broadcast::channel(64).0,
+        federation_tls,
+        federation_wake: Arc::new(Notify::new()),
         shutdown,
         state_lock: Mutex::new(Some(state_lock)),
     }));
@@ -941,6 +941,40 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         task,
         background,
     })
+}
+
+async fn setup_pods(
+    options: &ServeOptions,
+    booted: &boot::Booted,
+) -> Result<Option<PodSetup>, BootError> {
+    let Some(pod_options) = options.pods.clone() else {
+        return Ok(None);
+    };
+    let backup_dir = booted.runtime.running.config().backup_dir().to_path_buf();
+    let origin = booted
+        .runtime
+        .running
+        .config()
+        .canonical_origin()
+        .map(str::to_owned);
+    let state_dir = options.state_dir.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_pods(&pod_options, &backup_dir, &state_dir, origin.as_deref())
+    })
+    .await
+    .map_err(|_| BootError::Interrupted)??;
+    Ok(Some(prepared))
+}
+
+fn load_federation_tls(
+    ca_file: Option<&Path>,
+) -> Result<Option<Arc<rustls::ClientConfig>>, BootError> {
+    ca_file
+        .map(|path| {
+            stratum_federation::client_config(path)
+                .map_err(|err| BootError::FederationTls(err.to_string()))
+        })
+        .transpose()
 }
 
 /// Takes the state directory's exclusive lock (E3a.18) before boot touches
@@ -995,6 +1029,11 @@ fn spawn_background(
     }));
     background.push(spawn_finish_unkeyed(app));
     background.extend(spawn_work_workers(app));
+    let fed_app = app.clone();
+    background.push(tokio::spawn(async move {
+        crate::federation::run(fed_app).await;
+        Ok(())
+    }));
     background
 }
 

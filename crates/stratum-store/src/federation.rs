@@ -1,0 +1,965 @@
+//! Node-to-node federation peers, durable outbox and deduplicated inbox
+//! (Step 4a).
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use stratum_node_core::{
+    is_valid_relay_url, DidNostr, FederationDirection, OutboxState, PeerState, UnixTime,
+};
+
+use crate::audit::{self, action, Actor, AuditDetail};
+use crate::db::{
+    did_from_sql, from_sql_int, time_from_sql, time_to_sql, to_sql_int, DatabaseError,
+};
+use crate::error::FederationError;
+use crate::membership::{require_administrator, AdminRefusal};
+use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
+use crate::schema::DB_SCHEMA_VERSION;
+use crate::store::{mutation_detail, Store};
+
+/// Maximum length of `last_error` stored on an outbox entry.
+const MAX_OUTBOX_ERROR_LEN: usize = 512;
+
+/// A federation peer row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederationPeer {
+    /// The peer node's DID (`did:nostr:<hex>`).
+    pub peer: DidNostr,
+    /// The `wss://` relay URL used to exchange gift-wrapped events.
+    pub relay_url: String,
+    /// Permitted message directions.
+    pub directions: FederationDirection,
+    /// Allowed inner rumor kinds.
+    pub allowed_kinds: Vec<u16>,
+    /// Current trust state (`trusted` or `withdrawn`).
+    pub state: PeerState,
+    /// Last modification timestamp.
+    pub updated_at: UnixTime,
+}
+
+/// Parameters for introducing or updating a federation peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPeer {
+    /// The peer node's DID.
+    pub peer: DidNostr,
+    /// The `wss://` relay URL.
+    pub relay_url: String,
+    /// Permitted directions.
+    pub directions: FederationDirection,
+    /// Allowed inner rumor kinds (must be non-empty).
+    pub allowed_kinds: Vec<u16>,
+}
+
+/// A durable outbound federation message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxEntry {
+    /// Canonical 64-hex rumor ID.
+    pub rumor_id: String,
+    /// Recipient peer node DID.
+    pub peer: DidNostr,
+    /// Inner rumor kind.
+    pub kind: u16,
+    /// Serialised NIP-59 kind `1059` gift wrap event JSON.
+    pub wrap_json: String,
+    /// Delivery state (`queued`, `published` or `failed`).
+    pub state: OutboxState,
+    /// Number of publish attempts made.
+    pub attempts: u64,
+    /// Whether the relay returned NIP-20 `OK true`.
+    pub relay_ok: bool,
+    /// Last delivery error, if any.
+    pub last_error: Option<String>,
+    /// Earliest timestamp for the next delivery attempt.
+    pub next_retry_at: UnixTime,
+    /// Time the message was queued.
+    pub created_at: UnixTime,
+    /// Time of the last state change.
+    pub updated_at: UnixTime,
+}
+
+/// Parameters for queuing an outbound federation message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOutboxMessage {
+    /// Canonical 64-hex rumor ID.
+    pub rumor_id: String,
+    /// Target peer node DID.
+    pub peer: DidNostr,
+    /// Inner rumor kind.
+    pub kind: u16,
+    /// Serialised NIP-59 kind `1059` gift wrap event JSON.
+    pub wrap_json: String,
+}
+
+/// A committed inbound federation message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxEntry {
+    /// Verified sender node DID (from NIP-59 seal author).
+    pub sender: DidNostr,
+    /// Local recipient node DID.
+    pub recipient: DidNostr,
+    /// Canonical 64-hex rumor ID.
+    pub rumor_id: String,
+    /// Inner rumor kind.
+    pub kind: u16,
+    /// Plaintext content from the verified inner rumor.
+    pub content: String,
+    /// Optional recipient member DID.
+    pub recipient_member: Option<DidNostr>,
+    /// Rumor creation timestamp.
+    pub created_at: UnixTime,
+    /// Local commit timestamp.
+    pub received_at: UnixTime,
+}
+
+/// Parameters for committing a verified inbound federation message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInboxMessage {
+    /// Verified sender node DID (from NIP-59 seal author).
+    pub sender: DidNostr,
+    /// Local recipient node DID.
+    pub recipient: DidNostr,
+    /// Canonical 64-hex rumor ID.
+    pub rumor_id: String,
+    /// Inner rumor kind.
+    pub kind: u16,
+    /// Plaintext content from the verified inner rumor.
+    pub content: String,
+    /// Optional recipient member DID.
+    pub recipient_member: Option<DidNostr>,
+    /// Rumor creation timestamp.
+    pub created_at: UnixTime,
+}
+
+/// Result of attempting to commit a verified inbound federation message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InboxCommit {
+    /// The message was accepted and durably committed to the inbox.
+    Committed(InboxEntry),
+    /// A message with the same `(sender, recipient, rumor_id)` was already
+    /// committed; no duplicate row was written.
+    Duplicate,
+    /// The sender is unknown, withdrawn, not allowed inbound, or the kind is
+    /// not permitted; zero inbox rows were written and a rejection was audited.
+    Rejected {
+        /// Short machine-readable reason recorded in the audit log.
+        reason: String,
+    },
+}
+
+fn admin_refusal(refusal: AdminRefusal) -> FederationError {
+    match refusal {
+        AdminRefusal::NotBound => FederationError::NotBound,
+        AdminRefusal::NotAdministrator => FederationError::NotAdministrator,
+        AdminRefusal::Database(error) => FederationError::Database(error),
+    }
+}
+
+fn bound_peer(mutation: &Mutation, peer: DidNostr) -> Mutation {
+    mutation.bound_to(format!("federation-peer:{peer}"))
+}
+
+fn direction_from_sql(raw: &str) -> Result<FederationDirection, DatabaseError> {
+    match raw {
+        "inbound" => Ok(FederationDirection::Inbound),
+        "outbound" => Ok(FederationDirection::Outbound),
+        "both" => Ok(FederationDirection::Both),
+        _ => Err(DatabaseError::corrupt("federation direction")),
+    }
+}
+
+fn peer_state_from_sql(raw: &str) -> Result<PeerState, DatabaseError> {
+    match raw {
+        "trusted" => Ok(PeerState::Trusted),
+        "withdrawn" => Ok(PeerState::Withdrawn),
+        _ => Err(DatabaseError::corrupt("federation peer state")),
+    }
+}
+
+fn outbox_state_from_sql(raw: &str) -> Result<OutboxState, DatabaseError> {
+    match raw {
+        "queued" => Ok(OutboxState::Queued),
+        "published" => Ok(OutboxState::Published),
+        "failed" => Ok(OutboxState::Failed),
+        _ => Err(DatabaseError::corrupt("federation outbox state")),
+    }
+}
+
+fn decode_kinds(raw: &str) -> Result<Vec<u16>, DatabaseError> {
+    serde_json::from_str(raw).map_err(|_| DatabaseError::corrupt("federation allowed kinds"))
+}
+
+fn encode_kinds(kinds: &[u16]) -> Result<String, DatabaseError> {
+    let mut sorted = kinds.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    serde_json::to_string(&sorted).map_err(|_| DatabaseError::corrupt("federation allowed kinds"))
+}
+
+fn row_to_peer(row: &Row<'_>) -> Result<FederationPeer, DatabaseError> {
+    let peer: String = row.get(0)?;
+    let relay_url: String = row.get(1)?;
+    let directions: String = row.get(2)?;
+    let allowed_kinds: String = row.get(3)?;
+    let state: String = row.get(4)?;
+    let updated_at: i64 = row.get(5)?;
+    Ok(FederationPeer {
+        peer: did_from_sql(&peer)?,
+        relay_url,
+        directions: direction_from_sql(&directions)?,
+        allowed_kinds: decode_kinds(&allowed_kinds)?,
+        state: peer_state_from_sql(&state)?,
+        updated_at: time_from_sql(updated_at)?,
+    })
+}
+
+fn row_to_outbox(row: &Row<'_>) -> Result<OutboxEntry, DatabaseError> {
+    let rumor_id: String = row.get(0)?;
+    let peer: String = row.get(1)?;
+    let kind_raw: i64 = row.get(2)?;
+    let wrap_json: String = row.get(3)?;
+    let state: String = row.get(4)?;
+    let attempts: i64 = row.get(5)?;
+    let relay_ok: i64 = row.get(6)?;
+    let last_error: Option<String> = row.get(7)?;
+    let next_retry_at: i64 = row.get(8)?;
+    let created_at: i64 = row.get(9)?;
+    let updated_at: i64 = row.get(10)?;
+    let kind = u16::try_from(kind_raw).map_err(|_| DatabaseError::corrupt("federation kind"))?;
+    Ok(OutboxEntry {
+        rumor_id,
+        peer: did_from_sql(&peer)?,
+        kind,
+        wrap_json,
+        state: outbox_state_from_sql(&state)?,
+        attempts: from_sql_int(attempts, "federation attempts")?,
+        relay_ok: relay_ok != 0,
+        last_error,
+        next_retry_at: time_from_sql(next_retry_at)?,
+        created_at: time_from_sql(created_at)?,
+        updated_at: time_from_sql(updated_at)?,
+    })
+}
+
+fn row_to_inbox(row: &Row<'_>) -> Result<InboxEntry, DatabaseError> {
+    let sender: String = row.get(0)?;
+    let recipient: String = row.get(1)?;
+    let rumor_id: String = row.get(2)?;
+    let kind_raw: i64 = row.get(3)?;
+    let content: String = row.get(4)?;
+    let recipient_member: Option<String> = row.get(5)?;
+    let created_at: i64 = row.get(6)?;
+    let received_at: i64 = row.get(7)?;
+    let kind = u16::try_from(kind_raw).map_err(|_| DatabaseError::corrupt("federation kind"))?;
+    let recipient_member = recipient_member
+        .as_deref()
+        .map(did_from_sql)
+        .transpose()?;
+    Ok(InboxEntry {
+        sender: did_from_sql(&sender)?,
+        recipient: did_from_sql(&recipient)?,
+        rumor_id,
+        kind,
+        content,
+        recipient_member,
+        created_at: time_from_sql(created_at)?,
+        received_at: time_from_sql(received_at)?,
+    })
+}
+
+fn fetch_peer(tx: &Connection, peer: DidNostr) -> Result<Option<FederationPeer>, DatabaseError> {
+    let mut stmt = tx.prepare(
+        "SELECT peer, relay_url, directions, allowed_kinds, state, updated_at \
+         FROM federation_peer WHERE peer = ?1",
+    )?;
+    let mut rows = stmt.query(params![peer.to_string()])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(row_to_peer(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn fetch_outbox(tx: &Connection, rumor_id: &str) -> Result<Option<OutboxEntry>, DatabaseError> {
+    let mut stmt = tx.prepare(
+        "SELECT rumor_id, peer, kind, wrap_json, state, attempts, relay_ok, \
+                last_error, next_retry_at, created_at, updated_at \
+         FROM federation_outbox WHERE rumor_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![rumor_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(row_to_outbox(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn truncate_error(err: &str) -> String {
+    if err.len() <= MAX_OUTBOX_ERROR_LEN {
+        return err.to_owned();
+    }
+    let mut end = MAX_OUTBOX_ERROR_LEN;
+    while !err.is_char_boundary(end) {
+        end -= 1;
+    }
+    err[..end].to_owned()
+}
+
+impl Store {
+    /// Lists every federation peer ordered by peer DID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
+    pub fn federation_peers(&self) -> Result<Vec<FederationPeer>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT peer, relay_url, directions, allowed_kinds, state, updated_at \
+             FROM federation_peer ORDER BY peer ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_peer(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Returns one federation peer by DID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
+    pub fn federation_peer(&self, peer: DidNostr) -> Result<Option<FederationPeer>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        fetch_peer(&self.conn, peer)
+    }
+
+    /// Introduces a new trusted federation peer or updates / re-introduces an
+    /// existing one (administrator-signed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FederationError`] if no administrator is bound, the signer is
+    /// not the administrator, the relay URL or allowed kinds are invalid, or
+    /// SQLite fails.
+    pub fn upsert_federation_peer<F>(
+        &mut self,
+        mutation: &Mutation,
+        peer: &NewPeer,
+        respond: F,
+    ) -> Result<Outcome<FederationPeer>, FederationError>
+    where
+        F: FnOnce(&FederationPeer) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let bound = bound_peer(mutation, peer.peer);
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::FEDERATION_PEER_ADDED)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let admin = require_administrator(&tx, &bound).map_err(admin_refusal)?;
+        if !is_valid_relay_url(&peer.relay_url) {
+            return Err(FederationError::InvalidRelayUrl);
+        }
+        if peer.allowed_kinds.is_empty() {
+            return Err(FederationError::EmptyAllowedKinds);
+        }
+        let kinds_json = encode_kinds(&peer.allowed_kinds)?;
+        let now_sql = time_to_sql(bound.now())?;
+        tx.execute(
+            "INSERT INTO federation_peer (peer, relay_url, directions, allowed_kinds, state, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 'trusted', ?5) \
+             ON CONFLICT(peer) DO UPDATE SET \
+               relay_url = excluded.relay_url, \
+               directions = excluded.directions, \
+               allowed_kinds = excluded.allowed_kinds, \
+               state = 'trusted', \
+               updated_at = excluded.updated_at",
+            params![
+                peer.peer.to_string(),
+                peer.relay_url,
+                peer.directions.as_str(),
+                kinds_json,
+                now_sql,
+            ],
+        )?;
+        let mut detail = mutation_detail(&bound);
+        detail.insert("peer".to_owned(), peer.peer.to_string());
+        detail.insert("relay_url".to_owned(), peer.relay_url.clone());
+        detail.insert(
+            "directions".to_owned(),
+            peer.directions.as_str().to_owned(),
+        );
+        detail.insert("allowed_kinds".to_owned(), kinds_json);
+        detail.insert("outcome".to_owned(), PeerState::Trusted.as_str().to_owned());
+        audit::append(
+            &tx,
+            bound.now(),
+            Actor::Principal(admin),
+            action::FEDERATION_PEER_ADDED,
+            &detail,
+        )?;
+        let value = fetch_peer(&tx, peer.peer)?.ok_or(DatabaseError::corrupt("federation row"))?;
+        let response = respond(&value);
+        mutation::record(&tx, &bound, action::FEDERATION_PEER_ADDED, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh { value, response })
+    }
+
+    /// Withdraws trust from a federation peer (administrator-signed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FederationError`] if no administrator is bound, the signer is
+    /// not the administrator, the peer is unknown or already withdrawn, or
+    /// SQLite fails.
+    pub fn withdraw_federation_peer<F>(
+        &mut self,
+        mutation: &Mutation,
+        peer: DidNostr,
+        respond: F,
+    ) -> Result<Outcome<FederationPeer>, FederationError>
+    where
+        F: FnOnce(&FederationPeer) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let bound = bound_peer(mutation, peer);
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::FEDERATION_PEER_WITHDRAWN)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let admin = require_administrator(&tx, &bound).map_err(admin_refusal)?;
+        let existing = fetch_peer(&tx, peer)?.ok_or(FederationError::UnknownPeer)?;
+        if existing.state == PeerState::Withdrawn {
+            return Err(FederationError::AlreadyWithdrawn);
+        }
+        tx.execute(
+            "UPDATE federation_peer SET state = 'withdrawn', updated_at = ?2 WHERE peer = ?1",
+            params![peer.to_string(), time_to_sql(bound.now())?],
+        )?;
+        let mut detail = mutation_detail(&bound);
+        detail.insert("peer".to_owned(), peer.to_string());
+        detail.insert(
+            "outcome".to_owned(),
+            PeerState::Withdrawn.as_str().to_owned(),
+        );
+        audit::append(
+            &tx,
+            bound.now(),
+            Actor::Principal(admin),
+            action::FEDERATION_PEER_WITHDRAWN,
+            &detail,
+        )?;
+        let value = fetch_peer(&tx, peer)?.ok_or(DatabaseError::corrupt("federation row"))?;
+        let response = respond(&value);
+        mutation::record(&tx, &bound, action::FEDERATION_PEER_WITHDRAWN, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh { value, response })
+    }
+
+    /// Queues a wrapped outbound federation message for a trusted peer
+    /// (administrator-signed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FederationError`] if the signer is not the administrator, the
+    /// peer is unknown or not trusted for outbound delivery of this kind, the
+    /// rumor is already queued, or SQLite fails.
+    pub fn queue_federation_message<F>(
+        &mut self,
+        mutation: &Mutation,
+        msg: &NewOutboxMessage,
+        respond: F,
+    ) -> Result<Outcome<OutboxEntry>, FederationError>
+    where
+        F: FnOnce(&OutboxEntry) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let bound = bound_peer(mutation, msg.peer);
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::FEDERATION_MESSAGE_QUEUED)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let admin = require_administrator(&tx, &bound).map_err(admin_refusal)?;
+        let peer = fetch_peer(&tx, msg.peer)?.ok_or(FederationError::UnknownPeer)?;
+        if peer.state != PeerState::Trusted
+            || !peer.directions.allows_outbound()
+            || !peer.allowed_kinds.contains(&msg.kind)
+        {
+            return Err(FederationError::PeerNotTrusted);
+        }
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM federation_outbox WHERE rumor_id = ?1",
+                params![msg.rumor_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Err(FederationError::DuplicateOutbox);
+        }
+        let now_sql = time_to_sql(bound.now())?;
+        tx.execute(
+            "INSERT INTO federation_outbox \
+             (rumor_id, peer, kind, wrap_json, state, attempts, relay_ok, last_error, \
+              next_retry_at, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 'queued', 0, 0, NULL, ?5, ?5, ?5)",
+            params![
+                msg.rumor_id,
+                msg.peer.to_string(),
+                i64::from(msg.kind),
+                msg.wrap_json,
+                now_sql,
+            ],
+        )?;
+        let mut detail = mutation_detail(&bound);
+        detail.insert("peer".to_owned(), msg.peer.to_string());
+        detail.insert("rumor_id".to_owned(), msg.rumor_id.clone());
+        detail.insert("kind".to_owned(), msg.kind.to_string());
+        detail.insert("outcome".to_owned(), OutboxState::Queued.as_str().to_owned());
+        audit::append(
+            &tx,
+            bound.now(),
+            Actor::Principal(admin),
+            action::FEDERATION_MESSAGE_QUEUED,
+            &detail,
+        )?;
+        let value = fetch_outbox(&tx, &msg.rumor_id)?.ok_or(DatabaseError::corrupt("federation row"))?;
+        let response = respond(&value);
+        mutation::record(&tx, &bound, action::FEDERATION_MESSAGE_QUEUED, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh { value, response })
+    }
+
+    /// Returns queued outbound messages due for delivery at or before `now`
+    /// whose target peer is still trusted and permits outbound delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
+    pub fn due_federation_outbox(
+        &self,
+        now: UnixTime,
+        limit: usize,
+    ) -> Result<Vec<(OutboxEntry, String)>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT o.rumor_id, o.peer, o.kind, o.wrap_json, o.state, o.attempts, o.relay_ok, \
+                    o.last_error, o.next_retry_at, o.created_at, o.updated_at, p.relay_url \
+             FROM federation_outbox o \
+             JOIN federation_peer p ON p.peer = o.peer \
+             WHERE o.state = 'queued' \
+               AND o.next_retry_at <= ?1 \
+               AND p.state = 'trusted' \
+               AND p.directions IN ('outbound', 'both') \
+             ORDER BY o.next_retry_at ASC, o.created_at ASC \
+             LIMIT ?2",
+        )?;
+        let limit_u64 = u64::try_from(limit).map_err(|_| DatabaseError::out_of_range())?;
+        let mut rows = stmt.query(params![time_to_sql(now)?, to_sql_int(limit_u64)?])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let entry = row_to_outbox(row)?;
+            let relay_url: String = row.get(11)?;
+            out.push((entry, relay_url));
+        }
+        Ok(out)
+    }
+
+    /// Marks a queued outbound message as published after NIP-20 `OK true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
+    pub fn mark_federation_published(
+        &mut self,
+        rumor_id: &str,
+        now: UnixTime,
+    ) -> Result<Option<OutboxEntry>, DatabaseError> {
+        let tx = self.write()?;
+        let now_sql = time_to_sql(now)?;
+        let changed = tx.execute(
+            "UPDATE federation_outbox \
+             SET state = 'published', attempts = attempts + 1, relay_ok = 1, \
+                 last_error = NULL, updated_at = ?2 \
+             WHERE rumor_id = ?1 AND state = 'queued'",
+            params![rumor_id, now_sql],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let entry = fetch_outbox(&tx, rumor_id)?.ok_or(DatabaseError::corrupt("federation row"))?;
+        let mut detail = AuditDetail::new();
+        detail.insert("peer".to_owned(), entry.peer.to_string());
+        detail.insert("rumor_id".to_owned(), entry.rumor_id.clone());
+        detail.insert("attempts".to_owned(), entry.attempts.to_string());
+        detail.insert(
+            "outcome".to_owned(),
+            OutboxState::Published.as_str().to_owned(),
+        );
+        audit::append(
+            &tx,
+            now,
+            Actor::System,
+            action::FEDERATION_MESSAGE_DELIVERED,
+            &detail,
+        )?;
+        tx.commit()?;
+        Ok(Some(entry))
+    }
+
+    /// Records a failed publish attempt and schedules the next retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
+    pub fn record_federation_retry(
+        &mut self,
+        rumor_id: &str,
+        error: &str,
+        next_retry_at: UnixTime,
+        now: UnixTime,
+    ) -> Result<Option<OutboxEntry>, DatabaseError> {
+        let tx = self.write()?;
+        let changed = tx.execute(
+            "UPDATE federation_outbox \
+             SET attempts = attempts + 1, last_error = ?2, next_retry_at = ?3, updated_at = ?4 \
+             WHERE rumor_id = ?1 AND state = 'queued'",
+            params![
+                rumor_id,
+                truncate_error(error),
+                time_to_sql(next_retry_at)?,
+                time_to_sql(now)?,
+            ],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let entry = fetch_outbox(&tx, rumor_id)?.ok_or(DatabaseError::corrupt("federation row"))?;
+        tx.commit()?;
+        Ok(Some(entry))
+    }
+
+    /// Commits a verified inbound federation message to the inbox if the sender
+    /// is currently trusted for inbound delivery and allows the kind,
+    /// deduplicating by `(sender, recipient, rumor_id)`.
+    ///
+    /// If the sender is unknown, withdrawn, disallowed inbound or the kind is
+    /// not permitted, writes zero inbox rows and appends a
+    /// `federation.message_rejected` audit record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
+    pub fn commit_federation_inbox(
+        &mut self,
+        msg: &NewInboxMessage,
+        now: UnixTime,
+    ) -> Result<InboxCommit, DatabaseError> {
+        let tx = self.write()?;
+        let peer = fetch_peer(&tx, msg.sender)?;
+        let rejection_reason = match peer {
+            None => Some("unknown_peer"),
+            Some(ref p) if p.state != PeerState::Trusted => Some("peer_withdrawn"),
+            Some(ref p) if !p.directions.allows_inbound() => Some("direction_not_allowed"),
+            Some(ref p) if !p.allowed_kinds.contains(&msg.kind) => Some("kind_not_allowed"),
+            Some(_) => None,
+        };
+        if let Some(reason) = rejection_reason {
+            let mut detail = AuditDetail::new();
+            detail.insert("sender".to_owned(), msg.sender.to_string());
+            detail.insert("rumor_id".to_owned(), msg.rumor_id.clone());
+            detail.insert("kind".to_owned(), msg.kind.to_string());
+            detail.insert("reason".to_owned(), reason.to_owned());
+            audit::append(
+                &tx,
+                now,
+                Actor::System,
+                action::FEDERATION_MESSAGE_REJECTED,
+                &detail,
+            )?;
+            tx.commit()?;
+            return Ok(InboxCommit::Rejected {
+                reason: reason.to_owned(),
+            });
+        }
+
+        let now_sql = time_to_sql(now)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO federation_inbox \
+             (sender, recipient, rumor_id, kind, content, recipient_member, created_at, received_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                msg.sender.to_string(),
+                msg.recipient.to_string(),
+                msg.rumor_id,
+                i64::from(msg.kind),
+                msg.content,
+                msg.recipient_member.map(|d| d.to_string()),
+                time_to_sql(msg.created_at)?,
+                now_sql,
+            ],
+        )?;
+        if inserted == 0 {
+            tx.commit()?;
+            return Ok(InboxCommit::Duplicate);
+        }
+
+        let mut detail = AuditDetail::new();
+        detail.insert("sender".to_owned(), msg.sender.to_string());
+        detail.insert("rumor_id".to_owned(), msg.rumor_id.clone());
+        detail.insert("kind".to_owned(), msg.kind.to_string());
+        detail.insert("outcome".to_owned(), "committed".to_owned());
+        audit::append(
+            &tx,
+            now,
+            Actor::System,
+            action::FEDERATION_MESSAGE_RECEIVED,
+            &detail,
+        )?;
+        tx.commit()?;
+        Ok(InboxCommit::Committed(InboxEntry {
+            sender: msg.sender,
+            recipient: msg.recipient,
+            rumor_id: msg.rumor_id.clone(),
+            kind: msg.kind,
+            content: msg.content.clone(),
+            recipient_member: msg.recipient_member,
+            created_at: msg.created_at,
+            received_at: now,
+        }))
+    }
+
+    /// Lists outbound federation messages ordered newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
+    pub fn federation_outbox(&self) -> Result<Vec<OutboxEntry>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT rumor_id, peer, kind, wrap_json, state, attempts, relay_ok, \
+                    last_error, next_retry_at, created_at, updated_at \
+             FROM federation_outbox ORDER BY created_at DESC, rumor_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_outbox(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Lists committed inbound federation messages ordered newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
+    pub fn federation_inbox(&self) -> Result<Vec<InboxEntry>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT sender, recipient, rumor_id, kind, content, recipient_member, \
+                    created_at, received_at \
+             FROM federation_inbox ORDER BY received_at DESC, rumor_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_inbox(row)?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stratum_node_core::{
+        ChallengeId, ClaimBody, ClaimFields, EventId, NostrSecretKey, Revision, Sha256Digest,
+    };
+
+    use super::*;
+
+    fn bound_store() -> (tempfile::TempDir, Store, DidNostr, DidNostr, DidNostr) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(dir.path().join("stratum.db")).expect("open");
+        let now = UnixTime::from_secs(1_700_000_000);
+        let node = NostrSecretKey::from_hex(&"11".repeat(32)).unwrap().public();
+        let admin = NostrSecretKey::from_hex(&"22".repeat(32)).unwrap().public();
+        let peer = NostrSecretKey::from_hex(&"33".repeat(32)).unwrap().public();
+        store.set_node_did_if_absent(node, now).unwrap();
+        store
+            .install_bootstrap_token(b"bootstrap-token-for-federation-test", now)
+            .unwrap();
+        let cfg = "[node]\nname = \"test\"\n";
+        let body = ClaimBody::new(ClaimFields {
+            nonce: ChallengeId::from_bytes([1; 16]),
+            node,
+            claimant: admin,
+            expires_at: UnixTime::from_secs(1_700_000_300),
+            base_revision: Revision::new(0),
+            config_sha256: Sha256Digest::of(cfg.as_bytes()),
+        });
+        store.create_challenge(&body, cfg, now, 16).unwrap();
+        let m = Mutation::new(EventId::from_bytes([1; 32]), admin, now)
+            .with_request_sha256(body.sha256());
+        store
+            .claim(&m, &body, Some(b"bootstrap-token-for-federation-test"), |_| {
+                StoredResponse::new(200, b"{}".to_vec())
+            })
+            .unwrap();
+        (dir, store, node, admin, peer)
+    }
+
+    #[test]
+    fn peer_outbox_retry_and_publish() {
+        let (_dir, mut store, _node, admin, peer) = bound_store();
+        let now = UnixTime::from_secs(1_700_000_100);
+
+        let m1 = Mutation::new(EventId::from_bytes([2; 32]), admin, now);
+        let added = store
+            .upsert_federation_peer(
+                &m1,
+                &NewPeer {
+                    peer,
+                    relay_url: "wss://192.0.2.1:7469".to_owned(),
+                    directions: FederationDirection::Both,
+                    allowed_kinds: vec![14],
+                },
+                |_| StoredResponse::new(200, b"ok".to_vec()),
+            )
+            .unwrap();
+        assert!(!added.is_replayed());
+        assert_eq!(store.federation_peers().unwrap().len(), 1);
+
+        let rumor_id = "aa".repeat(32);
+        let m2 = Mutation::new(EventId::from_bytes([3; 32]), admin, now);
+        let queued = store
+            .queue_federation_message(
+                &m2,
+                &NewOutboxMessage {
+                    rumor_id: rumor_id.clone(),
+                    peer,
+                    kind: 14,
+                    wrap_json: "{\"id\":\"wrap\"}".to_owned(),
+                },
+                |_| StoredResponse::new(202, b"queued".to_vec()),
+            )
+            .unwrap();
+        assert!(!queued.is_replayed());
+
+        let due = store.due_federation_outbox(now, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1, "wss://192.0.2.1:7469");
+        let retry_at = UnixTime::from_secs(1_700_000_105);
+        let retried = store
+            .record_federation_retry(&rumor_id, "connection refused", retry_at, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.attempts, 1);
+        assert_eq!(store.due_federation_outbox(now, 10).unwrap().len(), 0);
+        assert_eq!(store.due_federation_outbox(retry_at, 10).unwrap().len(), 1);
+
+        let published = store
+            .mark_federation_published(&rumor_id, retry_at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(published.state, OutboxState::Published);
+        assert!(published.relay_ok);
+        assert_eq!(published.attempts, 2);
+        store.verify_audit().expect("audit chain valid");
+    }
+
+    #[test]
+    fn inbox_dedup_and_peer_withdrawal() {
+        let (_dir, mut store, node, admin, peer) = bound_store();
+        let now = UnixTime::from_secs(1_700_000_100);
+        let later = UnixTime::from_secs(1_700_000_200);
+
+        let m1 = Mutation::new(EventId::from_bytes([2; 32]), admin, now);
+        store
+            .upsert_federation_peer(
+                &m1,
+                &NewPeer {
+                    peer,
+                    relay_url: "wss://192.0.2.1:7469".to_owned(),
+                    directions: FederationDirection::Both,
+                    allowed_kinds: vec![14],
+                },
+                |_| StoredResponse::new(200, b"ok".to_vec()),
+            )
+            .unwrap();
+
+        let in_msg = NewInboxMessage {
+            sender: peer,
+            recipient: node,
+            rumor_id: "bb".repeat(32),
+            kind: 14,
+            content: "hello".to_owned(),
+            recipient_member: None,
+            created_at: now,
+        };
+        assert!(matches!(
+            store.commit_federation_inbox(&in_msg, now).unwrap(),
+            InboxCommit::Committed(_)
+        ));
+        assert_eq!(
+            store.commit_federation_inbox(&in_msg, now).unwrap(),
+            InboxCommit::Duplicate
+        );
+        assert_eq!(store.federation_inbox().unwrap().len(), 1);
+
+        let m3 = Mutation::new(EventId::from_bytes([4; 32]), admin, later);
+        store
+            .withdraw_federation_peer(&m3, peer, |_| StoredResponse::new(200, b"ok".to_vec()))
+            .unwrap();
+
+        let m4 = Mutation::new(EventId::from_bytes([5; 32]), admin, later);
+        let send_err = store
+            .queue_federation_message(
+                &m4,
+                &NewOutboxMessage {
+                    rumor_id: "cc".repeat(32),
+                    peer,
+                    kind: 14,
+                    wrap_json: "{}".to_owned(),
+                },
+                |_| StoredResponse::new(202, b"".to_vec()),
+            )
+            .unwrap_err();
+        assert_eq!(send_err, FederationError::PeerNotTrusted);
+
+        let rejected = store
+            .commit_federation_inbox(
+                &NewInboxMessage {
+                    rumor_id: "dd".repeat(32),
+                    ..in_msg
+                },
+                later,
+            )
+            .unwrap();
+        assert_eq!(
+            rejected,
+            InboxCommit::Rejected {
+                reason: "peer_withdrawn".to_owned()
+            }
+        );
+        assert_eq!(store.federation_inbox().unwrap().len(), 1);
+        store.verify_audit().expect("audit chain valid");
+    }
+}

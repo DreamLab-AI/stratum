@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use stratum_node_core::{DidNostr, PodPath, SignedEvent, UnixTime, UnsignedEvent, HTTP_AUTH_KIND};
+use stratum_node_core::{
+    DidNostr, FederationRumor, PodPath, SignedEvent, UnixTime, UnsignedEvent, HTTP_AUTH_KIND,
+    MAX_FEDERATION_CONTENT_BYTES, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
+};
 use zeroize::Zeroizing;
 
 use crate::backup::ExportError;
@@ -24,9 +27,10 @@ use crate::signer::{
     MIN_CHALLENGE_LEN, RESTORE_PROOF_DOMAIN,
 };
 use crate::wire::{
-    codes, BootId, ChallengeKey, CreateKeyRequest, CreateKeyResponse, ExportResponse, KeyListEntry,
-    KeyListResponse, KeyState, KeyStateResponse, LeaseId, Nip98Request, NodeSignRequest,
-    StaleRevision,
+    codes, BootId, ChallengeKey, CreateKeyRequest, CreateKeyResponse, ExportResponse,
+    FederationUnwrapRequest, FederationUnwrapResponse, FederationWrapRequest,
+    FederationWrapResponse, KeyListEntry, KeyListResponse, KeyState, KeyStateResponse, LeaseId,
+    Nip98Request, NodeSignRequest, StaleRevision,
 };
 
 /// The most windows one key may have open at once.
@@ -973,6 +977,134 @@ impl Custody {
             recipients: recipients.iter().map(ToString::to_string).collect(),
             node: self.node.did(),
             keys,
+        })
+    }
+
+    /// `POST /v1/federation/wrap`: seals a rumor with this node's key (kind
+    /// `13`) and gift-wraps it with a fresh ephemeral key (kind `1059`) for
+    /// `request.peer` using NIP-44 v2.
+    ///
+    /// # Errors
+    ///
+    /// A [`Refusal`]: 400 `bad_request` when the content exceeds
+    /// [`MAX_FEDERATION_CONTENT_BYTES`] or is empty, 500 `internal` on random
+    /// source or signing failure.
+    pub fn wrap_federation(
+        &self,
+        request: &FederationWrapRequest,
+    ) -> Result<FederationWrapResponse, Refusal> {
+        if request.content.is_empty() || request.content.len() > MAX_FEDERATION_CONTENT_BYTES {
+            return Err(Refusal::new(
+                400,
+                codes::BAD_REQUEST,
+                "federation message content must be 1..=4096 bytes",
+            ));
+        }
+        let sender_hex = self.node.did().to_hex();
+        let rumor_id = FederationRumor::compute_id(
+            &sender_hex,
+            request.created_at.as_secs(),
+            request.kind,
+            &request.tags,
+            &request.content,
+        )
+        .map_err(|_| Refusal::internal())?;
+        let rumor = FederationRumor {
+            id: rumor_id.clone(),
+            pubkey: sender_hex,
+            created_at: request.created_at.as_secs(),
+            kind: request.kind,
+            tags: request.tags.clone(),
+            content: request.content.clone(),
+        };
+        let rumor_json = serde_json::to_vec(&rumor).map_err(|_| Refusal::internal())?;
+
+        // Seal (kind 13): NIP-44 encrypted rumor, signed by this node's key.
+        let seal_conv =
+            crate::nip44::conversation_key(self.node.secret_bytes(), request.peer.as_bytes())
+                .map_err(|_| Refusal::internal())?;
+        let mut seal_nonce = [0u8; 32];
+        getrandom::fill(&mut seal_nonce).map_err(|_| Refusal::internal())?;
+        let seal_content = crate::nip44::encrypt(&seal_conv, &rumor_json, &seal_nonce)
+            .map_err(|_| Refusal::internal())?;
+        let seal_unsigned =
+            UnsignedEvent::new(NIP59_SEAL_KIND, self.clock.now()).with_content(seal_content);
+        let seal = sign_with(&self.node, &seal_unsigned)?;
+        let seal_json = serde_json::to_vec(&seal).map_err(|_| Refusal::internal())?;
+
+        // Gift wrap (kind 1059): NIP-44 encrypted seal, signed by a fresh ephemeral key.
+        let ephemeral = KeyMaterial::generate().map_err(|_| Refusal::internal())?;
+        let wrap_conv =
+            crate::nip44::conversation_key(ephemeral.secret_bytes(), request.peer.as_bytes())
+                .map_err(|_| Refusal::internal())?;
+        let mut wrap_nonce = [0u8; 32];
+        getrandom::fill(&mut wrap_nonce).map_err(|_| Refusal::internal())?;
+        let wrap_content = crate::nip44::encrypt(&wrap_conv, &seal_json, &wrap_nonce)
+            .map_err(|_| Refusal::internal())?;
+        let wrap_unsigned = UnsignedEvent::new(NIP59_GIFT_WRAP_KIND, self.clock.now())
+            .with_tag(["p", request.peer.to_hex().as_str()])
+            .with_content(wrap_content);
+        let wrap = sign_with(&ephemeral, &wrap_unsigned)?;
+
+        Ok(FederationWrapResponse { rumor_id, wrap })
+    }
+
+    /// `POST /v1/federation/unwrap`: verifies and decrypts an inbound NIP-59
+    /// gift-wrap (kind `1059`) addressed to this node key, verifies the inner
+    /// kind `13` seal signature, and verifies `rumor.pubkey == seal.author()`
+    /// and the canonical rumor ID.
+    ///
+    /// # Errors
+    ///
+    /// A [`Refusal`]: 400 `bad_request` when the wrap is not kind `1059`, is
+    /// not addressed to this node key, fails NIP-44 decryption, contains a
+    /// forged or malformed seal, or carries a mismatched rumor.
+    pub fn unwrap_federation(
+        &self,
+        request: &FederationUnwrapRequest,
+    ) -> Result<FederationUnwrapResponse, Refusal> {
+        let invalid = || Refusal::new(400, codes::BAD_REQUEST, "invalid NIP-59 federation wrap");
+        if request.wrap.kind() != NIP59_GIFT_WRAP_KIND {
+            return Err(invalid());
+        }
+        let own_hex = self.node.did().to_hex();
+        let addressed_to_us = request
+            .wrap
+            .tags()
+            .iter()
+            .any(|tag| tag.len() >= 2 && tag[0] == "p" && tag[1] == own_hex);
+        if !addressed_to_us {
+            return Err(invalid());
+        }
+
+        // Decrypt outer wrap with node key + ephemeral wrap author.
+        let wrap_conv = crate::nip44::conversation_key(
+            self.node.secret_bytes(),
+            request.wrap.author().as_bytes(),
+        )
+        .map_err(|_| invalid())?;
+        let seal_bytes =
+            crate::nip44::decrypt(&wrap_conv, request.wrap.content()).map_err(|_| invalid())?;
+        let seal: SignedEvent = serde_json::from_slice(&seal_bytes).map_err(|_| invalid())?;
+        if seal.kind() != NIP59_SEAL_KIND {
+            return Err(invalid());
+        }
+
+        // Decrypt inner seal with node key + verified seal signer.
+        let seal_conv =
+            crate::nip44::conversation_key(self.node.secret_bytes(), seal.author().as_bytes())
+                .map_err(|_| invalid())?;
+        let rumor_bytes =
+            crate::nip44::decrypt(&seal_conv, seal.content()).map_err(|_| invalid())?;
+        let rumor: FederationRumor =
+            serde_json::from_slice(&rumor_bytes).map_err(|_| invalid())?;
+        if rumor.pubkey != seal.author().to_hex() || !rumor.has_valid_id() {
+            return Err(invalid());
+        }
+
+        Ok(FederationUnwrapResponse {
+            sender: seal.author(),
+            rumor,
         })
     }
 }
