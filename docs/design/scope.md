@@ -1,6 +1,6 @@
 # Stratum deployment scope
 
-**Build a fresh Stratum node on the HP.** One administrator configures the node, approves packages, admits tenants and establishes federation peers. Each admitted tenant controls their own pod and chooses which approved applications can access it. Agentbox remains an independently operated peer. Its source inventory records useful components and protocol edges; it creates no feature-parity commitment for Stratum.
+**Build a fresh Stratum node on the HP.** (A single-operator trial node on a second host, with no tenants and no external exposure, runs the same release for the cut-over from agentbox and for the federation work; the HP stays the multi-tenant node.) One administrator configures the node, approves packages, admits tenants and establishes federation peers. Each admitted tenant controls their own pod and chooses which approved applications can access it. Agentbox remains an independently operated peer. Its source inventory records useful components and protocol edges; it creates no feature-parity commitment for Stratum.
 
 [Product requirements](PRD.md) · [Architecture decisions](ADR.md) · [Domain model](DDD.md)
 

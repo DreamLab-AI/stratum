@@ -165,3 +165,55 @@ fn a30_setup_page_shows_no_configuration_and_no_absolute_path() {
         "host shown as validated"
     );
 }
+
+/// The phone-width overflow: the 70-character node DID has no break
+/// opportunity, so the value column must be allowed to shrink and wrap.
+#[test]
+fn the_stylesheet_lets_long_values_wrap() {
+    let (_volume, server) = Server::fresh();
+    let css = server.get("/setup/setup.css").text();
+    assert!(css.contains("minmax(0,1fr)"), "the value column may shrink");
+    assert!(css.contains("overflow-wrap:anywhere"), "long values wrap");
+}
+
+/// The browser's unprompted icon request is answered with an empty 204 under
+/// the same headers, not a 404 in the console.
+#[test]
+fn favicon_is_an_empty_204_with_the_security_headers() {
+    let (_volume, server) = Server::fresh();
+    let resp = server.get("/favicon.ico");
+    assert_eq!(resp.status, 204, "no content");
+    assert!(resp.text().is_empty(), "empty body");
+    assert_eq!(
+        resp.header("content-security-policy"),
+        Some("default-src 'self'; frame-ancestors 'none'"),
+        "CSP"
+    );
+    assert_eq!(
+        resp.header("x-content-type-options"),
+        Some("nosniff"),
+        "nosniff"
+    );
+}
+
+/// The printed commands carry the entered values, so a preview that finds
+/// problems with them replaces the commands until the next edit, while a
+/// refused preview (401 once claimed) leaves them alone.
+#[test]
+fn the_script_withholds_commands_only_for_problems_with_the_values() {
+    let (_volume, server) = Server::fresh();
+    let js = server.get("/setup/setup.js").text();
+    assert!(js.contains("var blocked = false;"), "state starts clear");
+    assert!(
+        js.contains("blocked = (err.errors || []).length > 0;"),
+        "a refusal without field errors does not hide the commands"
+    );
+    assert!(
+        js.contains("blocked = r.data.errors.length > 0;"),
+        "field errors from an accepted preview hide them"
+    );
+    assert!(
+        js.contains("function edited()"),
+        "an edit clears the notice"
+    );
+}

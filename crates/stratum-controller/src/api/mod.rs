@@ -161,6 +161,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/setup", get(setup_page))
         .route("/setup/setup.js", get(setup::script))
         .route("/setup/setup.css", get(setup::stylesheet))
+        .route("/favicon.ico", get(setup::favicon))
         .route("/api/v1/config/schema", get(public::schema))
         .route("/api/v1/config/preview", post(preview))
         .route("/api/v1/bootstrap/challenge", post(challenge))

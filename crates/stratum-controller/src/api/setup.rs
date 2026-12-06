@@ -55,6 +55,13 @@ pub(super) async fn stylesheet() -> Response {
     typed(STYLESHEET, "text/css; charset=utf-8")
 }
 
+/// `GET /favicon.ico`: browsers ask for it unprompted, and a 404 shows as an
+/// error in the console. There is no icon to serve, so the answer is an
+/// empty 204 (the policy layer adds the same security headers as elsewhere).
+pub(super) async fn favicon() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn kind(field: &FieldDescriptor) -> &'static str {
     match field.value_type() {
         ValueType::Boolean => "boolean",
@@ -190,7 +197,9 @@ const STYLESHEET: &str = "\
 body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#1b1b1b}\
 code,pre{font-family:ui-monospace,monospace}\
 pre{background:#f4f4f4;padding:.75rem;overflow-x:auto;white-space:pre-wrap}\
-dl.status{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem}\
+dl.status{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.25rem 1rem}\
+dl.status dd{margin:0;min-width:0}\
+code,dd{overflow-wrap:anywhere}\
 dl.status dt{font-weight:600}\
 section.field{border-top:1px solid #ddd;padding:.5rem 0}\
 section.field h3{font-size:1rem;margin:.25rem 0}\
@@ -264,16 +273,38 @@ const SCRIPT: &str = r##""use strict";
     list.appendChild(item);
   }
 
-  function refresh() { show("commands", commands(collect())); }
+  // Set when a preview found problems with the values: the printed commands
+  // would carry those values, so they are replaced by a notice until the next
+  // edit. A refused preview (401 once the node is claimed) is not a problem
+  // with the values, so it leaves the commands in place.
+  var blocked = false;
 
-  document.getElementById("fields").addEventListener("change", refresh);
-  document.getElementById("fields").addEventListener("input", refresh);
+  function refresh() {
+    if (blocked) {
+      show("commands", "(fix the problems above, then preview again)");
+    } else {
+      show("commands", commands(collect()));
+    }
+  }
+
+  function edited() {
+    if (blocked) {
+      blocked = false;
+      document.getElementById("errors").replaceChildren();
+      show("diff", "");
+    }
+    refresh();
+  }
+
+  document.getElementById("fields").addEventListener("change", edited);
+  document.getElementById("fields").addEventListener("input", edited);
   refresh();
 
   document.getElementById("preview").addEventListener("click", function () {
     var changes = collect();
     var errors = document.getElementById("errors");
     errors.replaceChildren();
+    blocked = false;
     fetch("/api/v1/config/preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -289,6 +320,8 @@ const SCRIPT: &str = r##""use strict";
         (err.errors || []).forEach(function (e) {
           addItem(errors, (e.path ? e.path + ": " : "") + e.message);
         });
+        blocked = (err.errors || []).length > 0;
+        refresh();
         return;
       }
       show("diff", r.data.diff || "(no change)");
@@ -296,6 +329,8 @@ const SCRIPT: &str = r##""use strict";
       r.data.errors.forEach(function (e) {
         addItem(errors, (e.path ? e.path + ": " : "") + e.message);
       });
+      blocked = r.data.errors.length > 0;
+      refresh();
     }).catch(function () { show("diff", "preview failed"); });
   });
 })();

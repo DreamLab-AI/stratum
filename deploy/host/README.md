@@ -215,7 +215,10 @@ remain.
    restart the tenant project with the workspace override (see "After
    `add-slots`").
 6. To remove a trial project: wipe its slots, stop its Compose projects, then
-   `undo --project <trial>`.
+   `undo --project <trial>`. A runner that stops cleanly removes its own
+   `runner.sock` (from `0.1.0-alpha.6`); one that was killed leaves it, and
+   `undo` then refuses the `runner/` directory as not empty. With the tenant
+   project down, remove that one socket by hand and run `undo` again.
 
 `prepare` checks item 5's checksums on every run, so it needs
 `--rootless-extras`, `--slirp4netns` and their SHA-256 even when the daemon is

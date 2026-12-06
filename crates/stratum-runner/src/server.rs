@@ -284,6 +284,61 @@ pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
     UnixListener::from_std(listener)
 }
 
+/// The device and inode of a bound socket file, taken right after
+/// [`bind_socket`], so that [`unlink_if_ours`] removes only the file this
+/// process made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl SocketIdentity {
+    /// The identity of the socket at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Any error from `symlink_metadata`, or [`io::ErrorKind::InvalidInput`]
+    /// when the file at `path` is not a socket.
+    pub fn of(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a socket"));
+        }
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+
+/// Removes the socket at `path` after a clean stop, but only when it is
+/// still the file `ours` names: a runner that starts later binds a new
+/// socket at the same path, and this one must not delete it. Returns whether
+/// a file was removed. A runner that is killed leaves its socket behind; the
+/// next [`bind_socket`] replaces it.
+///
+/// # Errors
+///
+/// Any error other than the file being gone, from reading or removing it.
+pub fn unlink_if_ours(path: &Path, ours: SocketIdentity) -> io::Result<bool> {
+    match SocketIdentity::of(path) {
+        Ok(now) if now == ours => {
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || err.kind() == io::ErrorKind::InvalidInput =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Serves `runner` on `listener` until `shutdown` completes.
 ///
 /// # Errors

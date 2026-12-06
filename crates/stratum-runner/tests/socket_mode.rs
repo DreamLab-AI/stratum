@@ -46,3 +46,50 @@ async fn e3b_33_a_file_that_is_not_a_socket_refuses() {
         "left alone"
     );
 }
+
+#[tokio::test]
+async fn a_clean_stop_removes_its_own_socket_and_only_its_own() {
+    use stratum_runner::server::{unlink_if_ours, SocketIdentity};
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("runner.sock");
+
+    // Ours: removed.
+    let first = bind_socket(&path).expect("binds");
+    let ours = SocketIdentity::of(&path).expect("a socket");
+    drop(first);
+    assert!(unlink_if_ours(&path, ours).expect("removes"), "removed");
+    assert!(!path.exists(), "nothing left in the bridge");
+
+    // Already gone: not an error.
+    assert!(!unlink_if_ours(&path, ours).expect("gone"), "nothing to do");
+
+    // A later runner's socket at the same path: left alone. The older socket
+    // file is renamed, not dropped, so its inode stays in use and the newer
+    // one cannot be given the same number.
+    let older = bind_socket(&path).expect("binds");
+    let old_identity = SocketIdentity::of(&path).expect("a socket");
+    let kept = dir.path().join("older.sock");
+    fs::rename(&path, &kept).expect("renames");
+    let newer = bind_socket(&path).expect("binds the newer socket");
+    assert_ne!(
+        SocketIdentity::of(&path).expect("a socket"),
+        old_identity,
+        "two live sockets are two files"
+    );
+    assert!(
+        !unlink_if_ours(&path, old_identity).expect("checks"),
+        "the newer socket is not removed"
+    );
+    assert!(path.exists(), "still there");
+    drop((older, newer));
+    fs::remove_file(&kept).ok();
+
+    // Not a socket: left alone.
+    fs::remove_file(&path).ok();
+    fs::write(&path, b"keep me").expect("writes");
+    assert!(
+        !unlink_if_ours(&path, ours).expect("checks"),
+        "a file is not removed"
+    );
+    assert_eq!(fs::read(&path).expect("still there"), b"keep me");
+}

@@ -17,7 +17,7 @@ use stratum_work_wire::runner::RUNNER_SOCKET_PATH;
 use crate::cgroup::FsCgroupReader;
 use crate::docker::DockerBackend;
 use crate::profile::normalise;
-use crate::server::{bind_socket, serve};
+use crate::server::{bind_socket, serve, unlink_if_ours, SocketIdentity};
 use crate::service::{Runner, RunnerConfig};
 use crate::slots::ops::own_image;
 #[cfg(any(test, feature = "fake"))]
@@ -285,9 +285,17 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         slots = %args.slots,
         "runner serving"
     );
-    serve(listener, runner, shutdown())
+    let ours = SocketIdentity::of(&args.socket).context("identify the bound runner socket")?;
+    let served = serve(listener, runner, shutdown())
         .await
-        .context("serve the runner socket")?;
+        .context("serve the runner socket");
+    // A clean stop leaves no socket in the bridge, so the host's `undo` finds
+    // the directory empty. A kill still leaves one; the next bind replaces it.
+    match unlink_if_ours(&args.socket, ours) {
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "could not remove the runner socket"),
+    }
+    served?;
     tracing::info!("runner stopped");
     Ok(())
 }
