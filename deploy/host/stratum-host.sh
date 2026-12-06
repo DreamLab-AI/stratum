@@ -837,6 +837,7 @@ do_check() {
         # 5
         if check_rootless; then pass 5 "tenant daemon" "$U5_MSG"; else fail 5 "tenant daemon" "$U5_MSG"; fi
         for s in "${U5_FACTS[@]}"; do detail "$s"; done
+        if check_slice; then pass 5 "tenant cgroup slice" "$U5S_MSG"; else fail 5 "tenant cgroup slice" "$U5S_MSG"; fi
         # 6
         if [[ -z $NU ]]; then fail 6 "bridge directories" "not checked: node daemon user missing"
         elif check_bridges; then pass 6 "bridge directories" "$U6_MSG"
@@ -1058,6 +1059,75 @@ prep_item5() {
     note_created 5 "tenant daemon" "created: rootless daemon installed, unit enabled, cgroup v2 with systemd, live-restore off, seccomp on"
 }
 
+# ---------------------------------------------------------------------------
+# Item 5, second part: the tenant manager's user.slice.
+#
+# The runner bind-mounts <tenant user manager>/user.slice read-only. systemd
+# only makes that cgroup once a unit first lands in it, so on a fresh host
+# (and again after every reboot) the bind source does not exist and the runner
+# cannot start. A drop-in on the tenant's docker.service pulls the slice in
+# and orders it before the daemon, so it is there before dockerd restarts the
+# runner at boot; `systemctl --user start user.slice` makes it now. Nothing is
+# ever created inside the cgroup tree by hand.
+
+SLICE_DROPIN_TEXT=$'[Unit]\n# Written by stratum-host.sh: the runner bind-mounts this slice, so it must exist\n# before the daemon (and the runner it restarts) starts.\nWants=user.slice\nAfter=user.slice'
+slice_dropin_dir() { printf '%s/.config/systemd/user/docker.service.d\n' "$TH"; }
+slice_dropin() { printf '%s/stratum-slice.conf\n' "$(slice_dropin_dir)"; }
+slice_cgroup() { printf '/sys/fs/cgroup/user.slice/user-%s.slice/user@%s.service/user.slice\n' "$TU" "$TU"; }
+slice_path_safe() { # no symlink anywhere on the way to the drop-in
+    [[ -n $TH && ! -L $TH && ! -L $TH/.config && ! -L $TH/.config/systemd && ! -L $TH/.config/systemd/user && ! -L $(slice_dropin_dir) ]]
+}
+
+U5S_MSG=''
+check_slice() {
+    local f cg have c missing=()
+    f=$(slice_dropin); cg=$(slice_cgroup)
+    slice_path_safe || { U5S_MSG="a symlink lies on the path to $f"; return 1; }
+    [[ -f $f && ! -L $f ]] ||
+        { U5S_MSG="$f is missing, so user.slice is not started before the tenant daemon after a reboot"; return 1; }
+    [[ $(cat -- "$f") == "$SLICE_DROPIN_TEXT" ]] || { U5S_MSG="$f is not the drop-in this script writes"; return 1; }
+    [[ -d $cg ]] ||
+        { U5S_MSG="$cg does not exist, so the runner's cgroup bind would fail (user.slice is not started in the tenant manager)"; return 1; }
+    [[ -r $cg/cgroup.controllers ]] || { U5S_MSG="cannot read $cg/cgroup.controllers"; return 1; }
+    have=" $(cat -- "$cg/cgroup.controllers") "
+    for c in cpu memory pids; do [[ $have == *" $c "* ]] || missing+=("$c"); done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        U5S_MSG="controllers missing from the tenant's user.slice: ${missing[*]} (available:${have% })"
+        return 1
+    fi
+    U5S_MSG="drop-in in place; user.slice exists with controllers${have% }"
+    return 0
+}
+
+prep_item5_slice() {
+    dry_skip 5 "tenant cgroup slice" && return 0
+    if check_slice; then item_line 5 "tenant cgroup slice" "already present: $U5S_MSG"; return 0; fi
+    local why=$U5S_MSG f d
+    f=$(slice_dropin); d=$(slice_dropin_dir)
+    slice_path_safe || stop 5 "tenant cgroup slice" "$why"
+    if [[ -e $f || -L $f ]]; then
+        # An existing drop-in is completed, never rewritten: if it is ours the
+        # slice is only not started yet; if it differs it is somebody's.
+        [[ -f $f && ! -L $f && $(cat -- "$f") == "$SLICE_DROPIN_TEXT" ]] ||
+            stop 5 "tenant cgroup slice" "$f exists and differs; refusing to overwrite it"
+    elif [[ $DRY_RUN == 1 ]]; then
+        detail "would run as $TENANT_USER: write $f (Wants=user.slice, After=user.slice)"
+    else
+        as_tenant sh -c 'umask 022 && mkdir -p -- "$1" && printf "%s\n" "$2" > "$3"' _ "$d" "$SLICE_DROPIN_TEXT" "$f" ||
+            stop 5 "tenant cgroup slice" "cannot write $f"
+        state_add "slice host $TENANT_USER $f"
+    fi
+    if [[ $DRY_RUN == 1 ]]; then
+        detail "would run as $TENANT_USER: systemctl --user daemon-reload; systemctl --user start user.slice"
+        note_created 5 "tenant cgroup slice" "would write the drop-in and start user.slice ($why)"
+        return 0
+    fi
+    tenant_systemctl daemon-reload || stop 5 "tenant cgroup slice" "systemctl --user daemon-reload failed"
+    tenant_systemctl start user.slice || stop 5 "tenant cgroup slice" "systemctl --user start user.slice failed"
+    check_slice || stop 5 "tenant cgroup slice" "written and started, but: $U5S_MSG"
+    note_created 5 "tenant cgroup slice" "created: $U5S_MSG"
+}
+
 # Directories a dry run would have created, so that a directory inside one
 # of them is not refused for a parent that is only missing because nothing
 # was created.
@@ -1161,6 +1231,7 @@ do_prepare() {
     prep_item4
     prep_item1_controllers
     prep_item5
+    prep_item5_slice
     prep_item6
     prep_item8
     if ((CHANGED)); then
@@ -1499,6 +1570,18 @@ do_undo() {
             [[ $scope == host && $kind == bridge-parent ]] || continue
             undo_dir_record 6 "bridge directories" host bridge-parent "$p"
         done < <(state_records dir)
+        # Item 5, tenant cgroup slice (made after the daemon, so undone before it).
+        while read -r _ _ u f; do
+            if [[ $u != "$TENANT_USER" || -z $TU || $f != "$(slice_dropin)" ]]; then
+                undo_fail 5 "tenant cgroup slice" "record for $u ($f) does not match --tenant-user; left in place"; continue
+            fi
+            slice_path_safe || { undo_fail 5 "tenant cgroup slice" "a symlink lies on the path to $f; left in place"; continue; }
+            if [[ -e $f || -L $f ]]; then run as_tenant rm -f -- "$f"; fi
+            if [[ -d $(slice_dropin_dir) ]]; then run as_tenant rmdir -- "$(slice_dropin_dir)" 2>/dev/null || true; fi
+            run tenant_systemctl daemon-reload 2>/dev/null || true
+            state_del "slice host $u $f"
+            undo_line 5 "tenant cgroup slice" "$(verb remove removed) the docker.service drop-in $f (a running user.slice is left; it goes with the manager)"
+        done < <(state_records slice)
         # Item 5.
         while read -r _ _ u; do
             [[ $u == "$TENANT_USER" && -n $TU ]] || { undo_fail 5 "tenant daemon" "record for $u does not match --tenant-user"; continue; }
