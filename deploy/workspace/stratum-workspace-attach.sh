@@ -26,6 +26,9 @@ BRIDGE_BIN="/usr/local/bin/stratum-ws-bridge"
 
 export HOME="/home/stratum"
 export TERM="${TERM:-xterm-256color}"
+export COLORTERM="truecolor"
+export LANG="C.UTF-8"
+export LC_ALL="C.UTF-8"
 export TMUX_TMPDIR="/run/tmux"
 export PATH="/usr/local/bin:/usr/bin:/bin"
 
@@ -165,13 +168,13 @@ if [ -x /usr/bin/fish ]; then
   SHELL_BIN="/usr/bin/fish"
 fi
 
-TMUX_ARGS=(-S "$TMUX_SOCK")
+TMUX_ARGS=(-u -S "$TMUX_SOCK")
 if [ -f "$TMUX_CONF" ]; then
   TMUX_ARGS+=(-f "$TMUX_CONF")
 fi
 
-# 4. Seed default 7-tab layout if session does not exist yet
-if ! tmux -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
+# 4. Seed default 8-tab layout if session does not exist yet
+if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   # Tab 0: System (systemscape or top)
   if [ -x /usr/local/bin/systemscape ]; then
     SYS_CMD="exec /usr/local/bin/systemscape"
@@ -182,7 +185,10 @@ if ! tmux -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
     "${PROXY_ENV_ARGS[@]}" "/bin/bash -lc '$SYS_CMD || exec $SHELL_BIN'"
   tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:0" @stratum-owned 1
 
-  # Export proxy & auth env globally into the tmux server for all windows/panes
+  # Export terminal, proxy & auth env globally into the tmux server for all windows/panes
+  tmux -u -S "$TMUX_SOCK" set-environment -g COLORTERM "truecolor"
+  tmux -u -S "$TMUX_SOCK" set-environment -g LANG "C.UTF-8"
+  tmux -u -S "$TMUX_SOCK" set-environment -g LC_ALL "C.UTF-8"
   if [ -S "$EGRESS_SOCK" ]; then
     tmux -S "$TMUX_SOCK" set-environment -g HTTP_PROXY "http://127.0.0.1:8118"
     tmux -S "$TMUX_SOCK" set-environment -g HTTPS_PROXY "http://127.0.0.1:8118"
@@ -228,4 +234,4 @@ if ! tmux -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   tmux -S "$TMUX_SOCK" select-window -t "${SESSION}:4"
 fi
 
-exec tmux -S "$TMUX_SOCK" attach-session -t "$SESSION"
+exec tmux -u -S "$TMUX_SOCK" attach-session -t "$SESSION"
