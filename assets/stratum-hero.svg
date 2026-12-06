@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-labelledby="t d">
-  <title id="t">Stratum: a multi-tenant sovereign node</title>
-  <desc id="d">Five stacked layers labelled tenants, gate, pods, signer and workers, with a request travelling down through them. Pre-release 0.1.0-alpha.6, loopback only. Build steps 1, 2, 3a, 3b-1, 3b-2 and 3b-3 are released; real workspace slots passed the host trial with the corrected installer; 4 and 5 are to come.</desc>
+  <title id="t">Stratum</title>
+  <desc id="d">Data pods and applications on a shared host. Five coloured layers represent members, the gate, pods, the signer and isolated workers.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -38,17 +38,11 @@
     .l4 { animation-delay: -3.6s; } .l5 { animation-delay: -4.8s; }
     .packet { animation: fall 5s cubic-bezier(.45,.05,.55,.95) infinite; }
     .seam { stroke-dasharray: 6 10; animation: drift 9s linear infinite; }
-    .pill { animation: breathe 3.2s ease-in-out infinite; }
-    .tick { animation: blink 5s ease-in-out infinite; }
-    .t2 { animation-delay: .55s; } .t3 { animation-delay: 1.1s; }
-    .t4 { animation-delay: 1.65s; } .t5 { animation-delay: 2.2s; }
     @keyframes bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
     @keyframes fall { 0% { transform: translateY(0); opacity: 0; } 8% { opacity: 1; } 88% { opacity: 1; } 100% { transform: translateY(292px); opacity: 0; } }
     @keyframes drift { to { stroke-dashoffset: -160; } }
-    @keyframes breathe { 0%,100% { opacity: 1; } 50% { opacity: .62; } }
-    @keyframes blink { 0%,100% { opacity: .35; } 12% { opacity: 1; } 30% { opacity: .35; } }
     @media (prefers-reduced-motion: reduce) {
-      .layer, .packet, .seam, .pill, .tick { animation: none; }
+      .layer, .packet, .seam { animation: none; }
       .packet { opacity: 0; }
     }
   </style>
@@ -64,30 +58,8 @@
       <path class="seam" stroke="#8fa8ff" stroke-opacity=".20" d="M-20 370 C 150 354, 330 392, 490 370 S 640 360, 700 374" style="animation-duration:15s"/>
     </g>
 
-    <!-- wordmark -->
-    <text x="64" y="150" class="sans" font-size="96" font-weight="800" letter-spacing="10" fill="url(#word)">STRATUM</text>
-    <text x="68" y="198" class="sans" font-size="24" font-weight="500" fill="#dfe6f5">A multi-tenant sovereign node.</text>
-    <text x="68" y="230" class="sans" font-size="19" fill="#9aa8c7">Your pod, your keys, your grants. One host, many owners.</text>
-
-    <!-- pre-release pill -->
-    <g class="pill">
-      <rect x="66" y="258" width="470" height="34" rx="17" fill="#e8a86b" fill-opacity=".14" stroke="#e8a86b" stroke-opacity=".8"/>
-      <circle cx="86" cy="275" r="5" fill="#e8a86b"/>
-      <text x="102" y="280" class="mono" font-size="13.5" font-weight="700" letter-spacing="1.6" fill="#f4d9a0">PRE-RELEASE · 0.1.0-ALPHA.6 · LOOPBACK ONLY</text>
-    </g>
-
-    <!-- build steps: filled = released and run on the target host -->
-    <g class="mono" font-size="12" font-weight="700" text-anchor="middle">
-      <rect x="66" y="310" width="34" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="83" y="326.5" fill="#9fe6d6">1</text>
-      <rect x="108" y="310" width="34" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="125" y="326.5" fill="#9fe6d6">2</text>
-      <rect x="150" y="310" width="42" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="171" y="326.5" fill="#9fe6d6">3a</text>
-      <rect x="200" y="310" width="56" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="228" y="326.5" fill="#9fe6d6">3b-1</text>
-      <rect x="264" y="310" width="56" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="292" y="326.5" fill="#9fe6d6">3b-2</text>
-      <rect x="328" y="310" width="56" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="356" y="326.5" fill="#9fe6d6">3b-3</text>
-      <rect x="392" y="310" width="34" height="24" rx="6" fill="#111a30" stroke="#54617f" stroke-dasharray="3 3"/><text x="409" y="326.5" fill="#8291b3">4</text>
-      <rect x="434" y="310" width="34" height="24" rx="6" fill="#111a30" stroke="#54617f" stroke-dasharray="3 3"/><text x="451" y="326.5" fill="#8291b3">5</text>
-    </g>
-    <text x="68" y="358" class="mono" font-size="12" fill="#9aa8c7">build steps · filled: released, run on host · dashed: planned</text>
+    <text x="64" y="188" class="sans" font-size="100" font-weight="800" letter-spacing="8" fill="url(#word)">STRATUM</text>
+    <text x="70" y="246" class="sans" font-size="29" fill="#e6eaf4">Personal data pods on a shared host.</text>
 
     <!-- the stack -->
     <g transform="translate(850 0)">
@@ -105,18 +77,18 @@
 
     <!-- layer labels -->
     <g class="mono" font-size="13" font-weight="700" letter-spacing="1.4">
-      <g class="tick">    <circle cx="1040" cy="78"  r="3" fill="#f4d9a0"/><text x="1052" y="82"  fill="#f4d9a0">TENANTS</text></g>
-      <g class="tick t2"> <circle cx="1040" cy="142" r="3" fill="#e8a86b"/><text x="1052" y="146" fill="#e8a86b">GATE</text></g>
-      <g class="tick t3"> <circle cx="1040" cy="206" r="3" fill="#3fb8a5"/><text x="1052" y="210" fill="#3fb8a5">PODS</text></g>
-      <g class="tick t4"> <circle cx="1040" cy="270" r="3" fill="#4f9fd1"/><text x="1052" y="274" fill="#4f9fd1">SIGNER</text></g>
-      <g class="tick t5"> <circle cx="1040" cy="334" r="3" fill="#8fa0f0"/><text x="1052" y="338" fill="#8fa0f0">WORKERS</text></g>
+      <g>    <circle cx="1040" cy="78"  r="3" fill="#f4d9a0"/><text x="1052" y="82"  fill="#f4d9a0">MEMBERS</text></g>
+      <g> <circle cx="1040" cy="142" r="3" fill="#e8a86b"/><text x="1052" y="146" fill="#e8a86b">GATE</text></g>
+      <g> <circle cx="1040" cy="206" r="3" fill="#3fb8a5"/><text x="1052" y="210" fill="#3fb8a5">PODS</text></g>
+      <g> <circle cx="1040" cy="270" r="3" fill="#4f9fd1"/><text x="1052" y="274" fill="#4f9fd1">SIGNER</text></g>
+      <g> <circle cx="1040" cy="334" r="3" fill="#8fa0f0"/><text x="1052" y="338" fill="#8fa0f0">WORKERS</text></g>
     </g>
     <g class="mono" font-size="11" fill="#9aa8c7">
       <text x="1052" y="99">did:nostr keys</text>
       <text x="1052" y="163">NIP-98 · members</text>
       <text x="1052" y="227">Solid · WAC</text>
       <text x="1052" y="291">node + app keys</text>
-      <text x="1052" y="355">rootless job containers</text>
+      <text x="1052" y="355">rootless jobs</text>
     </g>
 
     <rect x=".5" y=".5" width="1199" height="419" rx="22" fill="none" stroke="#ffffff" stroke-opacity=".10"/>

@@ -1,0 +1,22 @@
+# Roadmap
+
+Each step ends with an acceptance run on the target host, and is ticked only after that run.
+
+- [x] **Step 0 · Preflight.** Storage, ports and a rootless Docker daemon on the target host. The canonical name is chosen; serving it publicly is its own item below.
+- [x] **Step 1 · Fresh install.** Boot an unconfigured, supply-chain-pinned Compose project and configure it only through the setup interface and CLI. Minimal backup and restore.
+- [x] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Released in `0.1.0-alpha.2`: [contract](../expectations/step-2.md).
+- [ ] **Public origin.** Serve the canonical name through a tunnel with TLS, and give the client a TLS transport. Until then everything runs on loopback.
+- [x] **Step 3a · Suspension and departure.** Suspend, resume, archive and remove a member without their key; a public profile document per pod; a size limit per pod. Released in `0.1.0-alpha.3`: [contract](../expectations/step-3a.md), [independent code review](../expectations/step-3a-code-review.md) answered, [run on the target host](../evidence/step-3/host-trial.md).
+- [x] **Step 3b · Isolated work and revocation.** Run the same application image for both members on a separate tenant daemon under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and that suspension stops running work. The [contract](../expectations/step-3b.md) is settled after an [independent design review](../expectations/step-3b-design-review.md) and measurements on the host:
+  - **3b-1 · Keys behind the signer:** Released in `0.1.0-alpha.3`, passing end to end against all real binaries (`stratum-signer`, `stratumd`, `stratum-gate`, `solid-pod-rs-server`, `stratum`), with an [independent code review](../expectations/step-3b1-code-review.md) answered. [Run on the target host](../evidence/step-3/host-trial.md), including the upgrade from a Step 2 deployment.
+  - **3b-2 · Isolated work:** `stratum-pod-proxy`, `stratum-runner`, the installation, job and lease flows and the rootless tenant daemon. Released in `0.1.0-alpha.4`, passing end to end against the real binaries, with an [independent code review](../evidence/step-3/step-3b2-review.md) answered. [Run on the target host](../evidence/step-3/step-3b2-host-trial.md) against a real tenant daemon: two members at once, the container profile, each limit attributed, isolation from inside a job, three crash points, withdrawal and suspension mid-job.
+  - **3b-3 · Workspace slots:** Fixed-size ext4 slots mounted at `/workspace`, markers, quarantine after a restore, and `wipe-workspace`. Released in `0.1.0-alpha.5`, passing end to end against a stand-in container engine. Both reviews are answered. The [real-slot trial](../evidence/step-3/step-3b3-host-trial.md) passed with the corrected host installer.
+- [ ] **Step 4a · Federation transport.** Start on the LAN. Exchange messages with a fixture peer over TLS and test outage, replay and trust withdrawal.
+- [ ] **Step 4b · Sessions, instructions and skills.** Per-member agent sessions with `stratum attach` over an authenticated stream.
+- [ ] **Step 4c · Memory and model routing.** One memory sidecar per member; the model gateway with budgets.
+- [ ] **Step 4e · Memory access from a federated node.** A member grants a named principal on a trusted peer access to chosen memory collections, carried over the federation transport. Needs 4a and 4c.
+- [ ] **Step 4f · Scheduled jobs with egress and secrets.** Calendar schedules, signer-held secrets released per lease, and network egress to destinations the administrator approves per application (LAN and external separately, both off by default), for every member. Needs 4b and 4c.
+- [ ] **Guided setup (optional).** A model in the operator's own harness proposes configuration from the schema; a dry run validates it and the operator applies the plan. Stratum embeds no model client. Next after Step 3b.
+- [ ] **Step 4d · Optional sidecars.** Opt-in skill picker and context compactors, each fail-open. Includes cost-aware route selection: MetaHarness's router with Retort's measurements, choosing only among routes a member has already authorised.
+- [ ] **Step 5 · Knowledge and full restore.** Obsidian sync, per-member VisionClaw isolation, forum-governed ontology changes and a full-stack restore test.
+- [ ] **Step 4a-live · Agentbox exchange.** Deferred until the Agentbox-side federation work lands. Blocks nothing above.
