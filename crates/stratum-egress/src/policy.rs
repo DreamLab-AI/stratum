@@ -7,13 +7,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub const DEFAULT_ALLOWLIST: &[&str] = &[
     // Anthropic (Claude Code)
     "api.anthropic.com",
+    "*.anthropic.com",
     "claude.ai",
-    "console.anthropic.com",
-    "statsig.anthropic.com",
+    "*.claude.ai",
+    "claude.com",
+    "*.claude.com",
     // OpenAI (Codex)
     "api.openai.com",
-    "auth.openai.com",
+    "*.openai.com",
     "chatgpt.com",
+    "*.chatgpt.com",
     // Google (Antigravity / Gemini)
     "*.googleapis.com",
     "accounts.google.com",
@@ -21,8 +24,11 @@ pub const DEFAULT_ALLOWLIST: &[&str] = &[
     "cloudcode-pa.googleapis.com",
     // OpenCode / multi-LLM
     "openrouter.ai",
-    "api.opencode.ai",
+    "*.openrouter.ai",
+    "opencode.ai",
+    "*.opencode.ai",
     "models.dev",
+    "*.models.dev",
     // Code & package registries
     "github.com",
     "api.github.com",
@@ -141,6 +147,11 @@ mod tests {
     fn allowlist_exact_and_wildcard_matching() {
         let list = Allowlist::new(default_allowlist(), vec![443]);
         assert!(list.allows_host("api.anthropic.com"), "exact match");
+        assert!(
+            list.allows_host("platform.claude.com"),
+            "claude.com wildcard match"
+        );
+        assert!(list.allows_host("claude.ai"), "claude.ai exact match");
         assert!(list.allows_host("API.OPENAI.COM"), "case-insensitive");
         assert!(
             list.allows_host("generativelanguage.googleapis.com"),

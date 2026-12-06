@@ -117,10 +117,10 @@ flows exclusively through `stratum-egress-proxy`:
 
 ### Default Allowlist Domains
 
-- **Anthropic (Claude Code):** `api.anthropic.com`, `claude.ai`, `console.anthropic.com`, `statsig.anthropic.com`
-- **OpenAI (Codex):** `api.openai.com`, `auth.openai.com`, `chatgpt.com`
+- **Anthropic (Claude Code):** `api.anthropic.com`, `*.anthropic.com`, `claude.ai`, `*.claude.ai`, `claude.com`, `*.claude.com` (including `platform.claude.com`)
+- **OpenAI (Codex):** `api.openai.com`, `*.openai.com`, `chatgpt.com`, `*.chatgpt.com`
 - **Google (Antigravity / Gemini):** `*.googleapis.com`, `accounts.google.com`, `oauth2.googleapis.com`, `cloudcode-pa.googleapis.com`
-- **OpenCode / Multi-LLM:** `openrouter.ai`, `api.opencode.ai`, `models.dev`
+- **OpenCode / Multi-LLM:** `openrouter.ai`, `*.openrouter.ai`, `opencode.ai`, `*.opencode.ai`, `models.dev`, `*.models.dev`
 - **Code & Package Registries:** `github.com`, `api.github.com`, `raw.githubusercontent.com`, `objects.githubusercontent.com`, `crates.io`, `static.crates.io`, `index.crates.io`, `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`
 
 Operators can extend or restrict this list with `--allow <domain>` or
