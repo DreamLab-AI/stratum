@@ -233,7 +233,11 @@ fn stage_layer(
         // The pruned copy names itself (its wrappers point into the env);
         // following that would walk the original, unpruned env again.
         let own_hash = env_name.split_once('-').map_or("", |(h, _)| h).to_owned();
-        seeds.extend(references_in(&staged).into_iter().filter(|h| *h != own_hash));
+        seeds.extend(
+            references_in(&staged)
+                .into_iter()
+                .filter(|h| *h != own_hash),
+        );
         assigned.insert(env_name.clone());
         let _ = writeln!(
             report,
