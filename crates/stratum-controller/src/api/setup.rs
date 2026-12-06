@@ -160,7 +160,7 @@ pub(super) fn page(app: &App, ctx: &RequestCtx, _now: UnixTime) -> Result<Respon
     let mut html = String::with_capacity(16 * 1024);
     let _ = write!(
         html,
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>Stratum setup</title><link rel=\"stylesheet\" href=\"/setup/setup.css\"></head>\
          <body data-head=\"{head}\" data-bound=\"{bound}\" data-host=\"{host}\" data-token-file=\"{token}\">\
          <h1>Stratum node setup</h1>\

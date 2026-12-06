@@ -217,3 +217,15 @@ fn the_script_withholds_commands_only_for_problems_with_the_values() {
         "an edit clears the notice"
     );
 }
+
+/// Without a viewport declaration a phone lays the page out at about 980px
+/// and shrinks it, so the narrow-width rules never apply.
+#[test]
+fn the_page_declares_a_device_width_viewport() {
+    let (_volume, server) = Server::fresh();
+    let html = server.get("/setup").text();
+    assert!(
+        html.contains("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"),
+        "viewport meta"
+    );
+}
