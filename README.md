@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets/stratum-hero.svg" alt="Stratum: a multi-tenant sovereign node. Five stacked layers: tenants, gate, pods, signer, workers. Pre-release 0.1.0-alpha.4, loopback only. Build steps 1 to 3b-2 are released and run on the target host; 3b-3, workspace slots, is built on main and under review." width="100%">
+  <img src="assets/stratum-hero.svg" alt="Stratum: a multi-tenant sovereign node. Five stacked layers: tenants, gate, pods, signer, workers. Pre-release 0.1.0-alpha.5, loopback only. Build steps 1 to 3b-3 are released; 3b-3, workspace slots, has not yet run on a host with real slots." width="100%">
 </p>
 
 <p align="center">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-e8a86b?style=for-the-badge">
-  <img alt="Release: 0.1.0-alpha.4" src="https://img.shields.io/badge/release-0.1.0--alpha.4-f4d9a0?style=for-the-badge">
+  <img alt="Release: 0.1.0-alpha.5" src="https://img.shields.io/badge/release-0.1.0--alpha.5-f4d9a0?style=for-the-badge">
   <a href="LICENSE"><img alt="Licence: AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-3fb8a5?style=for-the-badge"></a>
 </p>
 
@@ -17,7 +17,7 @@
   <img alt="TLS 1.3 with hybrid ML-KEM key exchange" src="https://img.shields.io/badge/TLS%201.3-hybrid%20ML--KEM-2e86c1?style=flat-square">
   <img alt="Workers: rootless OCI" src="https://img.shields.io/badge/workers-rootless%20OCI-2496ed?style=flat-square&logo=docker&logoColor=white">
   <img alt="Obsidian vault sync, planned" src="https://img.shields.io/badge/Obsidian-vault%20sync%20planned-7c3aed?style=flat-square&logo=obsidian&logoColor=white">
-  <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.4" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.4-b7410e?style=flat-square&logo=rust"></a>
+  <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.5" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.5-b7410e?style=flat-square&logo=rust"></a>
   <img alt="Last commit" src="https://img.shields.io/github/last-commit/DreamLab-AI/stratum?style=flat-square">
   <img alt="Open issues" src="https://img.shields.io/github/issues/DreamLab-AI/stratum?style=flat-square">
 </p>
@@ -37,7 +37,7 @@ It is the multi-tenant sibling of [Agentbox](https://github.com/DreamLab-AI/agen
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** The current release is `0.1.0-alpha.4`, and it runs on loopback only: there is no public origin yet. What is built is listed under [What works today](#what-works-today); each part passes end to end against the real binaries, has had an independent code review answered, and has run on the target host. Build the images from `main`, not from the `v0.1.0-alpha.4` tag: the host run found three deployment defects, fixed since. Everything else in this document is design: sections describing later steps say what the design commits to building, and interfaces may change.
+> **Stratum is a pre-release.** The current release is `0.1.0-alpha.5`, and it runs on loopback only: there is no public origin yet. What is built is listed under [What works today](#what-works-today); each part passes end to end against the real binaries, has had an independent code review answered, and has run on the target host. Build the images from the `v0.1.0-alpha.5` tag or later: the `v0.1.0-alpha.4` tag has three deployment defects the host run found, and the weaknesses listed under [Hardened in `0.1.0-alpha.5`](#hardened-in-010-alpha5). Everything else in this document is design: sections describing later steps say what the design commits to building, and interfaces may change.
 
 ## What works today
 
@@ -106,9 +106,9 @@ The second part of the [Step 3b contract](docs/expectations/step-3b.md), release
 | **Withdrawal and suspension** | Withdrawing an installation, or suspending its owner, disables the key, stops the container and cancels the job. Authorisation ends within 310 s whatever else fails. |
 | **Host preparation** | `deploy/host/stratum-host.sh` checks and prepares the tenant daemon user, its rootless daemon and the socket bridges, and undoes what it created. |
 
-### Workspace slots (Step 3b-3, on `main`, not yet released)
+### Workspace slots (Step 3b-3, released in `0.1.0-alpha.5`)
 
-The last part of Step 3b is built on `main` and passes against the real binaries with a stand-in container engine. Two independent reviews ([security](docs/expectations/step-3b3-code-review-security.md), [correctness](docs/expectations/step-3b3-code-review-correctness.md)) found no way for one member's data to reach another, and every finding they did raise is fixed on `main`. It has **not** yet run on a host with real slots, and it is not in `0.1.0-alpha.4`.
+The last part of Step 3b is released in `0.1.0-alpha.5` and passes against the real binaries with a stand-in container engine. Two independent reviews ([security](docs/expectations/step-3b3-code-review-security.md), [correctness](docs/expectations/step-3b3-code-review-correctness.md)) found no way for one member's data to reach another, and every finding they did raise is fixed. It has **not** yet run on a host with real slots.
 
 | | |
 |---|---|
@@ -116,9 +116,9 @@ The last part of Step 3b is built on `main` and passes against the real binaries
 | **The slot says whose it is** | The runner keeps a marker beside each slot naming its owner. It mounts a slot only when the marker matches the request, so a store restored from an older backup cannot hand a slot to the wrong member: any disagreement quarantines the slot until the administrator reinstates or wipes it (`stratum workspace list`, `stratum workspace reinstate`). |
 | **Wipe before reuse** | Workspaces are not backed up. When a member is removed and purged, the slot waits for `stratum member wipe-workspace`, and the member's key cannot be admitted again until it has run. The wipe runs in its own container with no privileges, never follows a link or crosses a mount, and can be rerun after an interruption. |
 
-### Hardened on `main` since `0.1.0-alpha.4`
+### Hardened in `0.1.0-alpha.5`
 
-An outside review of the released code found four weaknesses. All are fixed on `main` and will ship in `0.1.0-alpha.5`; `0.1.0-alpha.4` has them.
+An outside review of the code released in `0.1.0-alpha.4` found four weaknesses. All are fixed in `0.1.0-alpha.5`; `0.1.0-alpha.4` has them.
 
 | | |
 |---|---|
@@ -433,7 +433,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 | Pod access | Operator-wide | Per member, by owner-signed grant |
 | Key custody | Operator and agent keys on the box | Member keys stay on member devices |
 | Build | Nix flake | Digest-pinned OCI images and Compose |
-| Status | Running | Steps 1 to 3b-2 released as `0.1.0-alpha.4`; 3b-3 built on `main` |
+| Status | Running | Steps 1 to 3b-3 released as `0.1.0-alpha.5`; 3b-3 not yet run on a host with real slots |
 
 **Federation with Agentbox is deferred.** Stratum's side is designed and will be proved against a fixture peer running Agentbox's unmodified bridge binary. The live exchange waits for changes on the Agentbox side: a peer relay, client mesh mode and an allowlist that can be reloaded at runtime.
 
@@ -460,7 +460,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 - [ ] **Step 3b · Isolated work and revocation.** Run the same application image for both members on a separate tenant daemon under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and that suspension stops running work. The [contract](docs/expectations/step-3b.md) is settled after an [independent design review](docs/expectations/step-3b-design-review.md) and measurements on the host:
   - **3b-1 · Keys behind the signer:** Released in `0.1.0-alpha.3`, passing end to end against all real binaries (`stratum-signer`, `stratumd`, `stratum-gate`, `solid-pod-rs-server`, `stratum`), with an [independent code review](docs/expectations/step-3b1-code-review.md) answered. [Run on the target host](docs/evidence/step-3/host-trial.md), including the upgrade from a Step 2 deployment.
   - **3b-2 · Isolated work:** `stratum-pod-proxy`, `stratum-runner`, the installation, job and lease flows and the rootless tenant daemon. Released in `0.1.0-alpha.4`, passing end to end against the real binaries, with an [independent code review](docs/evidence/step-3/step-3b2-review.md) answered. [Run on the target host](docs/evidence/step-3/step-3b2-host-trial.md) against a real tenant daemon: two members at once, the container profile, each limit attributed, isolation from inside a job, three crash points, withdrawal and suspension mid-job.
-  - **3b-3 · Workspace slots:** Fixed-size ext4 slots mounted at `/workspace`, markers, quarantine after a restore, and `wipe-workspace`. Built on `main` and passing end to end against a stand-in container engine. Both reviews are answered. Still to do before release: run on the target host with real slots, then release as `0.1.0-alpha.5`.
+  - **3b-3 · Workspace slots:** Fixed-size ext4 slots mounted at `/workspace`, markers, quarantine after a restore, and `wipe-workspace`. Released in `0.1.0-alpha.5`, passing end to end against a stand-in container engine. Both reviews are answered. Still to do: run on the target host with real slots.
 - [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
 - [ ] **Step 4b · Sessions, instructions and skills.** Per-member agent sessions with `stratum attach` over an authenticated stream.
 - [ ] **Step 4c · Memory and model routing.** One memory sidecar per member; the model gateway with budgets.
@@ -473,7 +473,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 
 ## Crates
 
-Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.4`. The others are internal to the node.
+Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.5`. The others are internal to the node.
 
 | Crate | Purpose | |
 |---|---|---|
