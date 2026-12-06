@@ -108,6 +108,19 @@ if [ "$WORKHORSE" = 1 ]; then
   mkdir -p /workspace/.stratum
 fi
 
+# Sidecars are reached by name through the in-container bridge, never through
+# the egress proxy (it only tunnels to public hosts): every sidecar name joins
+# NO_PROXY. Names, not address ranges, because Node ignores CIDRs there.
+NO_PROXY_LIST="localhost,127.0.0.1"
+if [ -d "$SIDECAR_DIR" ]; then
+  for sock in "$SIDECAR_DIR"/*.sock; do
+    [ -S "$sock" ] || continue
+    name="$(basename "$sock" .sock)"
+    name="${name%-*}"
+    case ",$NO_PROXY_LIST," in *",$name,"*) ;; *) NO_PROXY_LIST="$NO_PROXY_LIST,$name" ;; esac
+  done
+fi
+
 # 2. In-container loopback egress bridge (network_mode: none -> allowlist proxy)
 PROXY_ENV_ARGS=()
 if [ -S "$EGRESS_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
@@ -119,12 +132,13 @@ if [ -S "$EGRESS_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
   export HTTPS_PROXY="http://127.0.0.1:8118"
   export http_proxy="http://127.0.0.1:8118"
   export https_proxy="http://127.0.0.1:8118"
-  export NO_PROXY="localhost,127.0.0.1"
-  export no_proxy="localhost,127.0.0.1"
+  export NO_PROXY="$NO_PROXY_LIST"
+  export no_proxy="$NO_PROXY_LIST"
   PROXY_ENV_ARGS=(
     -e "HTTP_PROXY=http://127.0.0.1:8118"
     -e "HTTPS_PROXY=http://127.0.0.1:8118"
-    -e "NO_PROXY=localhost,127.0.0.1"
+    -e "NO_PROXY=$NO_PROXY_LIST"
+    -e "no_proxy=$NO_PROXY_LIST"
   )
 fi
 
@@ -259,7 +273,10 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   if [ -S "$EGRESS_SOCK" ]; then
     tmux -S "$TMUX_SOCK" set-environment -g HTTP_PROXY "http://127.0.0.1:8118"
     tmux -S "$TMUX_SOCK" set-environment -g HTTPS_PROXY "http://127.0.0.1:8118"
-    tmux -S "$TMUX_SOCK" set-environment -g NO_PROXY "localhost,127.0.0.1"
+    tmux -S "$TMUX_SOCK" set-environment -g NO_PROXY "$NO_PROXY_LIST"
+    tmux -S "$TMUX_SOCK" set-environment -g no_proxy "$NO_PROXY_LIST"
+    tmux -S "$TMUX_SOCK" set-environment -g http_proxy "http://127.0.0.1:8118"
+    tmux -S "$TMUX_SOCK" set-environment -g https_proxy "http://127.0.0.1:8118"
   fi
   tmux -S "$TMUX_SOCK" set-environment -g STRATUM_MEMORY_SOCKET "$MEMORY_SOCK"
   tmux -S "$TMUX_SOCK" set-environment -g PATH "$PATH"

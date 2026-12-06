@@ -20,6 +20,8 @@
 //! ```toml
 //! socket_dir = "/var/lib/stratum-sidecars"
 //! docker_socket = "/var/run/docker.sock"   # for container targets
+//! socket_owner = 327675                    # the workspace user as the host sees it
+//! socket_mode = "600"
 //!
 //! [[sidecar]]
 //! name = "systemone"
@@ -69,8 +71,20 @@ struct Config {
     socket_dir: PathBuf,
     #[serde(default = "default_docker")]
     docker_socket: PathBuf,
+    /// The host uid that owns each socket: the workspace worker's user as
+    /// the host sees it (the tenant daemon maps 65532 to it). With the mode
+    /// below, only that user and root can connect; another account on the
+    /// host cannot use the relay to reach a sidecar.
+    socket_owner: Option<u32>,
+    /// Socket permissions, octal; `600` with `socket_owner`.
+    #[serde(default = "default_mode")]
+    socket_mode: String,
     #[serde(default)]
     sidecar: Vec<Sidecar>,
+}
+
+fn default_mode() -> String {
+    "600".to_owned()
 }
 
 fn default_docker() -> PathBuf {
@@ -170,6 +184,11 @@ async fn main() -> Result<()> {
     fs::create_dir_all(&config.socket_dir)
         .with_context(|| format!("create {}", config.socket_dir.display()))?;
     fs::set_permissions(&config.socket_dir, fs::Permissions::from_mode(0o755))?;
+    let mode = u32::from_str_radix(config.socket_mode.trim_start_matches("0o"), 8)
+        .with_context(|| format!("socket_mode {:?} is not octal", config.socket_mode))?;
+    if config.socket_owner.is_none() && mode & 0o077 != 0 {
+        tracing::warn!("no socket_owner: every host account can connect to the sidecar sockets");
+    }
     let cache = Arc::new(PidCache::default());
     let docker = Arc::new(config.docker_socket.clone());
     let mut tasks = Vec::new();
@@ -180,9 +199,12 @@ async fn main() -> Result<()> {
         }
         let listener =
             UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
-        // The directory is the access boundary: only the workspace worker
-        // mounts it, and its user is not the socket owner.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
+        // Each socket belongs to the workspace user alone (and root).
+        if let Some(uid) = config.socket_owner {
+            std::os::unix::fs::chown(&path, Some(uid), None)
+                .with_context(|| format!("chown {} to {uid}", path.display()))?;
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
         tracing::info!(socket = %path.display(), ?target, "relay listening");
         let cache = Arc::clone(&cache);
         let docker = Arc::clone(&docker);

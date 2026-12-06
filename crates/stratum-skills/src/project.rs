@@ -8,9 +8,11 @@
 //!   (`~/.config/opencode/opencode.json`) and a plain `~/.mcp.json`, each in
 //!   that harness's own format. Servers the registry owns are replaced on
 //!   every run (so a changed endpoint reaches an existing workspace); servers
-//!   the owner added are left alone. `${VAR}` in the registry is resolved
-//!   from the environment at projection time, because not every harness
-//!   expands it.
+//!   the owner added are left alone. Which names are the registry's is kept
+//!   in a state file beside the configs, never as a key inside a harness's
+//!   own schema (some harnesses refuse unknown keys). `${VAR}` in the
+//!   registry is resolved from the environment at projection time, because
+//!   not every harness expands it.
 //! - Skills: each available Tier 0 skill is linked into every harness's
 //!   skill directory (`~/.claude/skills`, `~/.codex/skills`,
 //!   `~/.gemini/skills`, `~/.config/opencode/skill`) as a link into the
@@ -31,9 +33,6 @@ use serde_json::{json, Map, Value};
 use crate::catalogue::Index;
 use crate::check::{read_registry, Server};
 
-/// The key under which a registry-owned server is recorded in each JSON
-/// config, so later runs know which entries are theirs to replace.
-const OWNED_KEY: &str = "_stratumManaged";
 const BLOCK_BEGIN: &str = "<!-- stratum:skills:begin -->";
 const BLOCK_END: &str = "<!-- stratum:skills:end -->";
 
@@ -59,6 +58,7 @@ pub(crate) fn project(
     home: &Path,
     registry: &Path,
     store: &Path,
+    state: &Path,
     available: &[String],
 ) -> Result<Outcome> {
     let servers = read_registry(registry)?;
@@ -68,11 +68,23 @@ pub(crate) fn project(
         ..Outcome::default()
     };
 
-    write_claude(&home.join(".claude.json"), &servers)?;
-    write_plain(&home.join(".mcp.json"), &servers)?;
-    write_gemini(&home.join(".gemini/settings.json"), &servers)?;
-    write_opencode(&home.join(".config/opencode/opencode.json"), &servers)?;
-    write_codex(&home.join(".codex/config.toml"), &servers)?;
+    // Names projected last time: removed from every config before this
+    // run's are written, so a server dropped from the registry goes too.
+    let previous = read_owned(state);
+    write_claude(&home.join(".claude.json"), &servers, &previous)?;
+    write_claude(&home.join(".mcp.json"), &servers, &previous)?;
+    write_gemini(&home.join(".gemini/settings.json"), &servers, &previous)?;
+    write_opencode(
+        &home.join(".config/opencode/opencode.json"),
+        &servers,
+        &previous,
+    )?;
+    write_codex(&home.join(".codex/config.toml"), &servers, &previous)?;
+    let owned: Vec<&String> = servers.keys().collect();
+    write_file(
+        state,
+        &serde_json::to_string_pretty(&json!({ "servers": owned }))?,
+    )?;
 
     let catalogued: Vec<&str> = index.skills.iter().map(|s| s.name.as_str()).collect();
     let tier0: Vec<&str> = index
@@ -153,6 +165,15 @@ fn unique(path: &Path) -> PathBuf {
         .expect("an unused name")
 }
 
+/// The server names a previous run projected.
+fn read_owned(state: &Path) -> Vec<String> {
+    read_json(state)
+        .ok()
+        .and_then(|v| v.get("servers").cloned())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
 fn read_json(path: &Path) -> Result<Value> {
     match fs::read_to_string(path) {
         Ok(t) if !t.trim().is_empty() => {
@@ -176,16 +197,19 @@ fn write_file(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Replaces the registry-owned entries of one JSON object of servers.
+/// Replaces the registry-owned entries of one JSON object of servers:
+/// drops the names projected last time, then writes this run's.
 fn merge_servers(
     obj: &mut Map<String, Value>,
     servers: &BTreeMap<String, Server>,
+    previous: &[String],
     shape: impl Fn(&Server) -> Option<Value>,
 ) {
-    obj.retain(|_, v| v.get(OWNED_KEY).is_none());
+    for name in previous {
+        obj.remove(name);
+    }
     for (name, server) in servers {
-        if let Some(mut v) = shape(server) {
-            v[OWNED_KEY] = json!(true);
+        if let Some(v) = shape(server) {
             obj.insert(name.clone(), v);
         }
     }
@@ -206,43 +230,61 @@ fn servers_obj<'a>(root: &'a mut Value, key: &str) -> &'a mut Map<String, Value>
     slot.as_object_mut().expect("object")
 }
 
-fn write_claude(path: &Path, servers: &BTreeMap<String, Server>) -> Result<()> {
+fn write_claude(
+    path: &Path,
+    servers: &BTreeMap<String, Server>,
+    previous: &[String],
+) -> Result<()> {
     let mut root = read_json(path)?;
-    merge_servers(servers_obj(&mut root, "mcpServers"), servers, |s| {
-        Some(match s {
-            Server::Stdio { command, args, env } => {
-                json!({"type": "stdio", "command": command, "args": args, "env": env})
-            }
-            Server::Http { url, headers } => {
-                json!({"type": "http", "url": url, "headers": headers})
-            }
-            Server::Sse { url } => json!({"type": "sse", "url": url}),
-        })
-    });
+    merge_servers(
+        servers_obj(&mut root, "mcpServers"),
+        servers,
+        previous,
+        |s| {
+            Some(match s {
+                Server::Stdio { command, args, env } => {
+                    json!({"type": "stdio", "command": command, "args": args, "env": env})
+                }
+                Server::Http { url, headers } => {
+                    json!({"type": "http", "url": url, "headers": headers})
+                }
+                Server::Sse { url } => json!({"type": "sse", "url": url}),
+            })
+        },
+    );
     write_file(path, &serde_json::to_string_pretty(&root)?)
 }
 
-fn write_plain(path: &Path, servers: &BTreeMap<String, Server>) -> Result<()> {
-    write_claude(path, servers)
-}
-
-fn write_gemini(path: &Path, servers: &BTreeMap<String, Server>) -> Result<()> {
+fn write_gemini(
+    path: &Path,
+    servers: &BTreeMap<String, Server>,
+    previous: &[String],
+) -> Result<()> {
     let mut root = read_json(path)?;
-    merge_servers(servers_obj(&mut root, "mcpServers"), servers, |s| {
-        Some(match s {
-            Server::Stdio { command, args, env } => {
-                json!({"command": command, "args": args, "env": env})
-            }
-            Server::Http { url, headers } => json!({"httpUrl": url, "headers": headers}),
-            Server::Sse { url } => json!({"url": url}),
-        })
-    });
+    merge_servers(
+        servers_obj(&mut root, "mcpServers"),
+        servers,
+        previous,
+        |s| {
+            Some(match s {
+                Server::Stdio { command, args, env } => {
+                    json!({"command": command, "args": args, "env": env})
+                }
+                Server::Http { url, headers } => json!({"httpUrl": url, "headers": headers}),
+                Server::Sse { url } => json!({"url": url}),
+            })
+        },
+    );
     write_file(path, &serde_json::to_string_pretty(&root)?)
 }
 
-fn write_opencode(path: &Path, servers: &BTreeMap<String, Server>) -> Result<()> {
+fn write_opencode(
+    path: &Path,
+    servers: &BTreeMap<String, Server>,
+    previous: &[String],
+) -> Result<()> {
     let mut root = read_json(path)?;
-    merge_servers(servers_obj(&mut root, "mcp"), servers, |s| {
+    merge_servers(servers_obj(&mut root, "mcp"), servers, previous, |s| {
         Some(match s {
             Server::Stdio { command, args, env } => {
                 let mut cmd = vec![command.clone()];
@@ -255,53 +297,22 @@ fn write_opencode(path: &Path, servers: &BTreeMap<String, Server>) -> Result<()>
             Server::Sse { url } => json!({"type": "remote", "url": url, "enabled": true}),
         })
     });
-    // OpenCode rejects unknown keys inside a server entry, so the ownership
-    // marker lives in a list beside them instead.
-    let owned: Vec<String> = servers.keys().cloned().collect();
-    if let Some(mcp) = root.get_mut("mcp").and_then(Value::as_object_mut) {
-        for v in mcp.values_mut() {
-            if let Some(o) = v.as_object_mut() {
-                o.remove(OWNED_KEY);
-            }
-        }
-    }
-    let previous: Vec<String> = root
-        .get("_stratumManagedMcp")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(mcp) = root.get_mut("mcp").and_then(Value::as_object_mut) {
-        for name in previous.iter().filter(|n| !owned.contains(n)) {
-            mcp.remove(name);
-        }
-    }
-    root["_stratumManagedMcp"] = json!(owned);
     write_file(path, &serde_json::to_string_pretty(&root)?)
 }
 
-fn write_codex(path: &Path, servers: &BTreeMap<String, Server>) -> Result<()> {
+fn write_codex(path: &Path, servers: &BTreeMap<String, Server>, previous: &[String]) -> Result<()> {
     let text = fs::read_to_string(path).unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .with_context(|| format!("parse {}", path.display()))?;
-    let owned_key = "_stratum_managed";
     let table = doc
         .entry("mcp_servers")
         .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
         .as_table_mut()
         .context("mcp_servers is not a table")?;
     table.set_implicit(true);
-    let stale: Vec<String> = table
-        .iter()
-        .filter(|(_, v)| v.as_table().is_some_and(|t| t.contains_key(owned_key)))
-        .map(|(k, _)| k.to_owned())
-        .collect();
-    for k in stale {
-        table.remove(&k);
+    for name in previous {
+        table.remove(name);
     }
     for (name, server) in servers {
         let mut t = toml_edit::Table::new();
@@ -335,7 +346,6 @@ fn write_codex(path: &Path, servers: &BTreeMap<String, Server>) -> Result<()> {
             // transport.
             Server::Sse { .. } => continue,
         }
-        t[owned_key] = toml_edit::value(true);
         table.insert(name, toml_edit::Item::Table(t));
     }
     write_file(path, &doc.to_string())
@@ -391,8 +401,12 @@ mod tests {
     fn claude_config_keeps_owner_servers_and_replaces_its_own() {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join(".claude.json");
-        fs::write(&p, r#"{"mcpServers":{"mine":{"command":"x"},"old":{"command":"y","_stratumManaged":true}},"other":1}"#).expect("write");
-        write_claude(&p, &registry()).expect("merge");
+        fs::write(
+            &p,
+            r#"{"mcpServers":{"mine":{"command":"x"},"old":{"command":"y"}},"other":1}"#,
+        )
+        .expect("write");
+        write_claude(&p, &registry(), &["old".to_owned()]).expect("merge");
         let v: Value = serde_json::from_str(&fs::read_to_string(&p).expect("read")).expect("json");
         let s = v["mcpServers"].as_object().expect("servers");
         assert!(s.contains_key("mine"), "the owner's server stays");
@@ -407,8 +421,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join("config.toml");
         fs::write(&p, "model = \"o\"\n[mcp_servers.mine]\ncommand = \"x\"\n").expect("write");
-        write_codex(&p, &registry()).expect("merge");
-        write_codex(&p, &registry()).expect("idempotent");
+        write_codex(&p, &registry(), &[]).expect("merge");
+        let owned: Vec<String> = registry().keys().cloned().collect();
+        write_codex(&p, &registry(), &owned).expect("idempotent");
         let doc: toml_edit::DocumentMut =
             fs::read_to_string(&p).expect("read").parse().expect("toml");
         assert_eq!(doc["model"].as_str(), Some("o"));
@@ -431,11 +446,24 @@ mod tests {
     fn opencode_entries_carry_no_unknown_keys() {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join("opencode.json");
-        write_opencode(&p, &registry()).expect("merge");
+        write_opencode(&p, &registry(), &[]).expect("merge");
         let v: Value = serde_json::from_str(&fs::read_to_string(&p).expect("read")).expect("json");
-        assert!(v["mcp"]["skills"].get(OWNED_KEY).is_none());
         assert_eq!(v["mcp"]["skills"]["type"], "local");
-        assert_eq!(v["_stratumManagedMcp"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["mcp".to_owned()]),
+            "no key of ours at the top level"
+        );
+        let keys: Vec<&String> = v["mcp"]["skills"]
+            .as_object()
+            .expect("entry")
+            .keys()
+            .collect();
+        assert_eq!(
+            keys,
+            ["command", "enabled", "environment", "type"],
+            "only OpenCode's own keys"
+        );
     }
 
     #[test]

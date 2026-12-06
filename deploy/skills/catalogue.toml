@@ -107,7 +107,7 @@ node = []
 sidecars = []
 mcp = []
 credentials = []
-egress_hosts = ["data.cityofnewyork.us", "a841-dotweb01.nyc.gov", "zola.planning.nyc.gov", "codelibrary.amlegal.com", "up.codes", "cdn.jsdelivr.net", "docs.google.com"]
+egress_hosts = ["data.cityofnewyork.us", "a841-dotweb01.nyc.gov", "zola.planning.nyc.gov", "codelibrary.amlegal.com", "up.codes", "cdn.jsdelivr.net"]
 rewrites = ["/opt/agentbox/skills/architecture-studio -> $SKILL_DIR", "~/.claude/skills/<nested> and ~/.claude/plugins/skills-for-architects/hooks paths -> $SKILL_DIR/plugins/... and $SKILL_DIR/hooks", "drop mcp__google__sheets_* steps (no Google MCP in target); export CSV to /workspace instead", "hooks/ are Claude Code settings.json hooks: wire only for Claude or drop", "NYC_SOCRATA_TOKEN is optional (raises rate limit); leave as optional env"]
 notes = "Large AEC suite (36 nested skills, 7 agents); NYC open-data and code-library lookups need egress. rembg pulls onnxruntime and a model download (heavy, optional); hooks are Claude-only."
 
@@ -1203,7 +1203,7 @@ node = []
 sidecars = ["browsercontainer"]
 mcp = []
 credentials = []
-egress_hosts = ["www.youtube.com", "googlevideo.com", "fonts.googleapis.com", "fonts.gstatic.com"]
+egress_hosts = ["www.youtube.com", "*.googlevideo.com", "fonts.googleapis.com", "fonts.gstatic.com"]
 rewrites = ["drop ./agentbox.sh browsercontainer up wording: ask the operator if CDP does not answer", "yt-dlp is optional: without it say a holding track was not available", "outputs under /workspace and /cache"]
 notes = "Draws frames in the shared Chrome over CDP (motion-render binary, or node scripts/render.mjs fallback), then ffmpeg-masters to -14 LUFS. Sidecar Chrome loads Google Fonts, so it needs its own outbound access; yt-dlp holding-track step is optional."
 
@@ -1783,7 +1783,7 @@ node = ["archiver"]
 sidecars = []
 mcp = []
 credentials = []
-egress_hosts = ["overpass-api.de", "nominatim.openstreetmap.org", "s3.amazonaws.com"]
+egress_hosts = ["overpass-api.de", "nominatim.openstreetmap.org"]
 rewrites = ["/home/devuser/.claude/skills/terracraft/pipeline -> $SKILL_DIR/pipeline", "tools/terracraft.sh: output worlds to /workspace, caches to /cache", "drop the localhost:9600 and LLM-enrichment key text unless an LLM endpoint is configured", "npm install archiver at image build (no vendored node_modules)"]
 notes = "Headless OSM-to-Minecraft pipeline: Overpass and Nominatim fetch, Terrarium elevation, arnis Rust binary, optional GDAL GeoTIFF DEM. arnis must be built and baked; LLM building enrichment is optional."
 
@@ -2072,6 +2072,6 @@ node = []
 sidecars = ["agentbox-hub"]
 mcp = ["perplexity"]
 credentials = []
-egress_hosts = ["www.youtube.com", "youtu.be", "i.ytimg.com", "googlevideo.com"]
+egress_hosts = ["www.youtube.com", "youtu.be", "i.ytimg.com", "*.googlevideo.com"]
 rewrites = ["Replace the `yt-transcript-archive` / `youtube-archive` Rust binary with an explicit yt-dlp recipe (--dump-json for metadata, --write-auto-subs --convert-subs srt for transcripts) and a small python3 or jq assembly step", "Remove the ~/.local/lib/python3.12 yt-dlp path", "Remove 'Haiku' and the Claude-only/Codex notes; enrichment cross-check is just a sub-agent or model call", "Absorb podcast-bulk-ingest's date-range backfill and resume-state notes"]
 notes = "Survivor of the merge with podcast-bulk-ingest. yt-dlp against YouTube from a proxied container may be blocked or rate-limited; googlevideo.com host is a guess for subtitle/media fetches."

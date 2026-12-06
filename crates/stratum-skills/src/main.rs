@@ -104,6 +104,13 @@ enum Cmd {
         /// The sidecar relay socket directory.
         #[arg(long, default_value = "/run/sidecars")]
         sidecars: PathBuf,
+        /// Where the names of the servers this projected are kept, beside
+        /// the persistent harness configs.
+        #[arg(
+            long,
+            default_value = "/workspace/.stratum-auth/.stratum-projected.json"
+        )]
+        state: PathBuf,
     },
     /// Stage the workhorse workspace image's build context from the tools
     /// on this host's PATH.
@@ -168,7 +175,8 @@ fn main() -> Result<()> {
             mcp,
             store,
             sidecars,
-        } => run_project(&home, &mcp, &store, &sidecars),
+            state,
+        } => run_project(&home, &mcp, &store, &sidecars, &state),
         Cmd::Bundle {
             tools,
             template,
@@ -285,7 +293,7 @@ fn run_check(
     Ok(())
 }
 
-fn run_project(home: &Path, mcp: &Path, store: &Path, sidecars: &Path) -> Result<()> {
+fn run_project(home: &Path, mcp: &Path, store: &Path, sidecars: &Path, state: &Path) -> Result<()> {
     let index = catalogue::Index::read(store)?;
     let available: Vec<String> = index
         .skills
@@ -302,7 +310,7 @@ fn run_project(home: &Path, mcp: &Path, store: &Path, sidecars: &Path) -> Result
         })
         .map(|s| s.name.clone())
         .collect();
-    let out = project::project(home, mcp, store, &available)?;
+    let out = project::project(home, mcp, store, state, &available)?;
     writeln!(
         io::stdout().lock(),
         "projected {} MCP servers; tier 0 linked: {}; unavailable: {}; retired copies: {}",

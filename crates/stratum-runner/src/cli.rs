@@ -523,9 +523,9 @@ mod tests {
             "/var/lib/stratum/skills",
             "--workspace-cache-root",
             "/var/lib/stratum-cache",
-            "--workspace-extra-host=systemone:127.0.0.11,comfyui:127.0.0.12",
+            "--workspace-extra-host=systemone:127.0.10.1,comfyui:127.0.10.2",
             "--workspace-extra-host",
-            "loom:127.0.0.13",
+            "loom:127.0.10.3",
             "--workspace-cpus",
             "32",
             "--workspace-memory-bytes",
@@ -554,9 +554,9 @@ mod tests {
         assert_eq!(
             extras.extra_hosts,
             [
-                "systemone:127.0.0.11",
-                "comfyui:127.0.0.12",
-                "loom:127.0.0.13"
+                "systemone:127.0.10.1",
+                "comfyui:127.0.10.2",
+                "loom:127.0.10.3"
             ]
         );
         assert_eq!(extras.sizing.cpus_milli, 32_000);

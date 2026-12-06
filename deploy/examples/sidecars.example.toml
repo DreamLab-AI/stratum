@@ -12,6 +12,11 @@
 
 socket_dir = "/var/lib/stratum-sidecars"
 docker_socket = "/var/run/docker.sock"
+# The workspace worker's user as the host sees it: the tenant user's first
+# subordinate uid + 65532 (the host script prints it as "tenant-mapped 65532").
+# Only that user and root can connect.
+socket_owner = 327675
+socket_mode = "600"
 
 [[sidecar]]
 name = "systemone"

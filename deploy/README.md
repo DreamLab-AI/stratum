@@ -297,7 +297,7 @@ $B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/D
 ### Host side
 
 1. Copy the store to the host (`/var/lib/stratum/skills`, root-owned, world-readable) and point the egress proxy at the hosts the skills need: add `--allowlist-file /var/lib/stratum/skills/egress-allowlist.txt` to `stratum-egress-proxy`.
-2. Install `stratum-sidecar-relay` (static binary) and its unit, write `/etc/stratum/sidecars.toml` from the example with your addresses, and start it.
+2. Install `stratum-sidecar-relay` (static binary) and its unit, write `/etc/stratum/sidecars.toml` from the example with your addresses and the tenant-mapped 65532 as `socket_owner` (so only the workspace user can connect), and start it.
 3. Make the slot's cache directory, owned by the tenant-mapped 65532 and mode 0700: `<cache-root>/<slot>`.
 4. Add to the tenant env file, then recreate the runner with the three tenant files and `deploy/tenant-compose.defaults.yml`:
 
@@ -305,7 +305,7 @@ $B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/D
    STRATUM_WORKSPACE_SIDECAR_DIR=/var/lib/stratum-sidecars
    STRATUM_WORKSPACE_SKILLS_DIR=/var/lib/stratum/skills
    STRATUM_WORKSPACE_CACHE_ROOT=/var/lib/stratum-cache
-   STRATUM_WORKSPACE_EXTRA_HOSTS=systemone:127.0.0.11,comfyui:127.0.0.12,...   # one per sidecar name
+   STRATUM_WORKSPACE_EXTRA_HOSTS=systemone:127.0.10.1,comfyui:127.0.10.2,...   # one per sidecar name (avoid 127.0.0.11, Docker's DNS)
    STRATUM_WORKSPACE_CPUS=32  STRATUM_RUNNER_MAX_CPUS=32                      # and the memory, pids and tmp pairs
    ```
 
