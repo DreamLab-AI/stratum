@@ -1,0 +1,29 @@
+[package]
+name = "stratum-egress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+description = "Allowlisting HTTP CONNECT egress proxy over Unix sockets and in-container workspace socket bridge."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tokio = { workspace = true, features = ["io-util", "io-std"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "stratum-egress-proxy"
+path = "src/bin/stratum_egress_proxy.rs"
+
+[[bin]]
+name = "stratum-ws-bridge"
+path = "src/bin/stratum_ws_bridge.rs"

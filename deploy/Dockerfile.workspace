@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Stratum interactive workspace worker image (Step 4b Slice 1).
+# Stratum interactive workspace worker image (Step 4b/4c).
 #
 # Built for the tenant Docker daemon and referenced by local image ID
 # (`sha256:<64 hex>`) via `--workspace-image` / `STRATUM_WORKSPACE_IMAGE`.
@@ -19,14 +19,24 @@ RUN apt-get update \
       bash \
       ca-certificates \
       coreutils \
+      curl \
+      fish \
+      git \
+      jq \
       less \
       procps \
+      ripgrep \
       tmux \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 65532 stratum \
- && useradd --uid 65532 --gid 65532 --home-dir /home/stratum --shell /bin/bash --no-create-home stratum \
- && install -d -m 0755 -o 65532 -g 65532 /workspace \
- && install -d -m 0700 -o 65532 -g 65532 /run/tmux /home/stratum
+ && useradd --uid 65532 --gid 65532 --home-dir /home/stratum --shell /usr/bin/fish --no-create-home stratum \
+ && install -d -m 0755 -o 65532 -g 65532 /workspace /etc/stratum \
+ && install -d -m 0700 -o 65532 -g 65532 /run/tmux /run/egress /run/memory /run/telemetry /home/stratum
+
+COPY deploy/workspace/tmux.conf /etc/stratum/tmux.conf
+COPY deploy/workspace/stratum-workspace-attach.sh /usr/local/bin/stratum-workspace-attach
+RUN chmod 0644 /etc/stratum/tmux.conf \
+ && chmod 0755 /usr/local/bin/stratum-workspace-attach
 
 USER 65532:65532
 WORKDIR /workspace

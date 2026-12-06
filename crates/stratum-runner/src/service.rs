@@ -241,6 +241,14 @@ pub struct Runner<B, C> {
     pub(crate) slots: Option<SlotStore>,
     /// Optional image ID for persistent interactive workspace workers (Step 4b).
     pub(crate) workspace_image: Option<ImageId>,
+    /// Optional host path to the allowlisting egress proxy Unix socket.
+    pub(crate) workspace_egress_socket: Option<String>,
+    /// Optional host directory containing per-tenant memory MCP sockets
+    /// (`<dir>/<owner_hex>/memory.sock`).
+    pub(crate) workspace_memory_dir: Option<String>,
+    /// Optional host directory containing read-only federated hardware
+    /// telemetry snapshots (`<host>.json`).
+    pub(crate) workspace_telemetry_dir: Option<String>,
 }
 
 impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
@@ -271,6 +279,9 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             slots_config: SlotsConfig::none(),
             slots: None,
             workspace_image: None,
+            workspace_egress_socket: None,
+            workspace_memory_dir: None,
+            workspace_telemetry_dir: None,
         })
     }
 
@@ -311,6 +322,30 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     #[must_use]
     pub fn with_workspace_image(mut self, image: Option<ImageId>) -> Self {
         self.workspace_image = image;
+        self
+    }
+
+    /// Configures the host path of the allowlisting egress proxy Unix socket
+    /// bind-mounted into `workspace/1` containers at `/run/egress/egress.sock`.
+    #[must_use]
+    pub fn with_workspace_egress_socket(mut self, socket: Option<String>) -> Self {
+        self.workspace_egress_socket = socket;
+        self
+    }
+
+    /// Configures the host directory of per-tenant memory MCP Unix sockets
+    /// (`<dir>/<owner_hex>/memory.sock`), bind-mounted at `/run/memory/memory.sock`.
+    #[must_use]
+    pub fn with_workspace_memory_dir(mut self, dir: Option<String>) -> Self {
+        self.workspace_memory_dir = dir;
+        self
+    }
+
+    /// Configures the host directory of read-only federated hardware telemetry
+    /// JSON snapshots, bind-mounted read-only at `/run/telemetry`.
+    #[must_use]
+    pub fn with_workspace_telemetry_dir(mut self, dir: Option<String>) -> Self {
+        self.workspace_telemetry_dir = dir;
         self
     }
 

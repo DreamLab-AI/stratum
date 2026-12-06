@@ -80,6 +80,21 @@ pub struct ServeArgs {
     /// interactive workspace attach.
     #[arg(long, default_value = "")]
     pub workspace_image: String,
+    /// Optional host path to the allowlisting `stratum-egress-proxy` Unix
+    /// socket, bind-mounted into `workspace/1` containers at
+    /// `/run/egress/egress.sock` while keeping `network_mode: none`.
+    #[arg(long, default_value = "")]
+    pub workspace_egress_socket: String,
+    /// Optional host directory holding per-tenant memory MCP Unix sockets
+    /// (`<dir>/<owner_hex>/memory.sock`), bind-mounted exclusively into that
+    /// owner's `workspace/1` container at `/run/memory/memory.sock`.
+    #[arg(long, default_value = "")]
+    pub workspace_memory_dir: String,
+    /// Optional host directory holding federated hardware telemetry JSON
+    /// snapshots (`<host>.json`), bind-mounted read-only into `workspace/1`
+    /// containers at `/run/telemetry` for `systemscape --federation`.
+    #[arg(long, default_value = "")]
+    pub workspace_telemetry_dir: String,
 }
 
 impl ServeArgs {
@@ -289,7 +304,22 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         Runner::start_with_slots(config, backend, cgroup, store).await
     }
     .context("the runner refuses to start")?
-    .with_workspace_image(workspace_image);
+    .with_workspace_image(workspace_image)
+    .with_workspace_egress_socket(if args.workspace_egress_socket.is_empty() {
+        None
+    } else {
+        Some(args.workspace_egress_socket)
+    })
+    .with_workspace_memory_dir(if args.workspace_memory_dir.is_empty() {
+        None
+    } else {
+        Some(args.workspace_memory_dir)
+    })
+    .with_workspace_telemetry_dir(if args.workspace_telemetry_dir.is_empty() {
+        None
+    } else {
+        Some(args.workspace_telemetry_dir)
+    });
     let runner = Arc::new(runner);
     let listener =
         bind_socket(&args.socket).with_context(|| format!("bind {}", args.socket.display()))?;

@@ -1,0 +1,29 @@
+# Stratum default external memory sidecar (Step 4c / R13):
+# RuVector Postgres on an internal-only Docker network (zero published ports).
+# Each tenant gets their own database and least-privilege Postgres role,
+# accessed exclusively through that tenant's stratum-memory MCP Unix socket.
+
+services:
+  ruvector-postgres:
+    image: ruvnet/ruvector-postgres:2.0.5@sha256:7fb09d439d82fccbe6e0035d09f91c9dce456bb2d70cb2e8d6afb12a6afa2051
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: stratum_admin
+      POSTGRES_PASSWORD: ${STRATUM_MEMORY_ADMIN_PASSWORD:?set STRATUM_MEMORY_ADMIN_PASSWORD}
+    volumes:
+      - memory-pg-data:/var/lib/postgresql/data
+    networks:
+      - memory-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stratum_admin -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  memory-pg-data:
+
+networks:
+  memory-net:
+    internal: true

@@ -1,0 +1,36 @@
+# Additive override for deploy/tenant-compose.yml + deploy/tenant-compose.workspace.yml
+# wiring the default allowlist egress proxy socket and per-tenant external
+# memory MCP socket directory into workspace/1 containers (while keeping
+# workspace containers on `network_mode: none`).
+
+services:
+  runner:
+    command:
+      - serve
+      - --socket
+      - /run/runner/runner.sock
+      - --docker-socket
+      - /var/run/docker.sock
+      - --node
+      - ${STRATUM_NODE_DID:?set STRATUM_NODE_DID to the node's did:nostr}
+      - --lease-bridge
+      - ${STRATUM_LEASE_BRIDGE:?set STRATUM_LEASE_BRIDGE to <bridge-parent>/<project>/lease}
+      - --cgroup-root
+      - /run/cgroup-tenant
+      - --max-cpus
+      - ${STRATUM_RUNNER_MAX_CPUS:-4}
+      - --max-memory-bytes
+      - ${STRATUM_RUNNER_MAX_MEMORY_BYTES:-4294967296}
+      - --max-pids
+      - ${STRATUM_RUNNER_MAX_PIDS:-512}
+      - --max-tmp-bytes
+      - ${STRATUM_RUNNER_MAX_TMP_BYTES:-1073741824}
+      - --workspace-root
+      - /run/workspaces
+      - --workspace-source
+      - ${STRATUM_WORKSPACE_ROOT:?set STRATUM_WORKSPACE_ROOT to the host script's --workspace-root}
+      - --slots=${STRATUM_SLOTS:?set STRATUM_SLOTS to the slot names, such as slot0,slot1}
+      - --workspace-image=${STRATUM_WORKSPACE_IMAGE:-}
+      - --workspace-egress-socket=${STRATUM_WORKSPACE_EGRESS_SOCKET:-}
+      - --workspace-memory-dir=${STRATUM_WORKSPACE_MEMORY_DIR:-}
+      - --workspace-telemetry-dir=${STRATUM_WORKSPACE_TELEMETRY_DIR:-}

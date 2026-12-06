@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::backend::{ExecSpec, PtySession, RuntimeBackend};
 use crate::cgroup::CgroupReader;
-use crate::profile::{workspace_container_name, workspace_spec, JOB_USER};
+use crate::profile::{workspace_container_name, workspace_spec, WorkspaceSockets, JOB_USER};
 use crate::refusal::Refusal;
 use crate::service::Runner;
 
@@ -138,6 +138,18 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             let _ = self.backend.remove(&existing.id).await;
         }
 
+        let memory_socket = self.workspace_memory_dir.as_ref().map(|dir| {
+            format!(
+                "{}/{}/memory.sock",
+                dir.trim_end_matches('/'),
+                request.owner.to_hex()
+            )
+        });
+        let sockets = WorkspaceSockets {
+            egress_socket: self.workspace_egress_socket.clone(),
+            memory_socket,
+            telemetry_dir: self.workspace_telemetry_dir.clone(),
+        };
         let spec = workspace_spec(
             &self.node,
             &request.owner,
@@ -146,6 +158,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             &slot_source,
             &image_id,
             self.ceilings(),
+            &sockets,
         );
         let handle = self.backend.create(&spec).await?;
         if let Err(err) = self.backend.start(&handle.id).await {
@@ -212,15 +225,17 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 "TMUX_TMPDIR=/run/tmux".to_owned(),
             ],
             cmd: vec![
-                "tmux".to_owned(),
-                "-S".to_owned(),
-                TMUX_SOCKET_PATH.to_owned(),
-                "new-session".to_owned(),
-                "-A".to_owned(),
-                "-s".to_owned(),
-                args.session.clone(),
+                "/bin/sh".to_owned(),
                 "-c".to_owned(),
-                WORKSPACE_TARGET.to_owned(),
+                format!(
+                    "if [ -x /usr/local/bin/stratum-workspace-attach ]; then \
+                       exec /usr/local/bin/stratum-workspace-attach \"$1\"; \
+                     else \
+                       exec tmux -S {TMUX_SOCKET_PATH} new-session -A -s \"$1\" -c {WORKSPACE_TARGET}; \
+                     fi"
+                ),
+                "_".to_owned(),
+                args.session.clone(),
             ],
         };
         let pty = self.backend.exec_pty(&existing.id, &spec).await?;

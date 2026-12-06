@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Stratum interactive workspace launcher (Step 4b/4c).
+#
+# Runs inside the hardened workspace/1 container (UID/GID 65532, read-only
+# rootfs, network_mode: none, /workspace mounted rw) on `stratum attach`.
+#
+# 1. Wires persistent per-tenant auth in /workspace/.stratum-auth (mode 0700).
+# 2. Starts the in-container loopback egress bridge if /run/egress/egress.sock
+#    is mounted, exporting HTTP_PROXY/HTTPS_PROXY=http://127.0.0.1:8118.
+# 3. Auto-configures the per-tenant external memory MCP server
+#    (`stratum-memory`) for claude, codex, agy, and opencode if
+#    /run/memory/memory.sock is mounted.
+# 4. Seeds the default 7-tab tmux layout (3 monitoring: System, Sessions,
+#    Activity + 4 work: alpha, beta, gamma, delta) on first attach without
+#    disturbing existing sessions or ad-hoc user tabs on reconnect.
+
+set -euo pipefail
+
+SESSION="${1:-main}"
+TMUX_SOCK="/run/tmux/stratum.sock"
+TMUX_CONF="/etc/stratum/tmux.conf"
+AUTH_ROOT="/workspace/.stratum-auth"
+EGRESS_SOCK="/run/egress/egress.sock"
+MEMORY_SOCK="/run/memory/memory.sock"
+BRIDGE_BIN="/usr/local/bin/stratum-ws-bridge"
+
+export HOME="/home/stratum"
+export TERM="${TERM:-xterm-256color}"
+export TMUX_TMPDIR="/run/tmux"
+export PATH="/usr/local/bin:/usr/bin:/bin"
+
+# 1. Persistent per-tenant auth directories inside /workspace/.stratum-auth
+umask 077
+mkdir -p \
+  "$AUTH_ROOT/claude" \
+  "$AUTH_ROOT/codex" \
+  "$AUTH_ROOT/gemini" \
+  "$AUTH_ROOT/opencode-config" \
+  "$AUTH_ROOT/opencode-data" \
+  "$AUTH_ROOT/gh" \
+  "$HOME/.config" \
+  "$HOME/.local/share"
+chmod 700 "$AUTH_ROOT"
+
+link_auth() {
+  local src="$1" dst="$2"
+  if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+    ln -s "$src" "$dst"
+  fi
+}
+
+link_auth "$AUTH_ROOT/claude"          "$HOME/.claude"
+link_auth "$AUTH_ROOT/codex"           "$HOME/.codex"
+link_auth "$AUTH_ROOT/gemini"          "$HOME/.gemini"
+link_auth "$AUTH_ROOT/opencode-config" "$HOME/.config/opencode"
+link_auth "$AUTH_ROOT/opencode-data"   "$HOME/.local/share/opencode"
+link_auth "$AUTH_ROOT/gh"              "$HOME/.config/gh"
+
+if [ ! -f "$AUTH_ROOT/claude/claude.json" ]; then
+  printf '{}\n' > "$AUTH_ROOT/claude/claude.json"
+fi
+link_auth "$AUTH_ROOT/claude/claude.json" "$HOME/.claude.json"
+
+# 2. In-container loopback egress bridge (network_mode: none -> allowlist proxy)
+PROXY_ENV_ARGS=()
+if [ -S "$EGRESS_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
+  if ! pgrep -f "stratum-ws-bridge egress" >/dev/null 2>&1; then
+    nohup "$BRIDGE_BIN" egress --listen 127.0.0.1:8118 --socket "$EGRESS_SOCK" \
+      >/tmp/stratum-egress-bridge.log 2>&1 </dev/null &
+  fi
+  export HTTP_PROXY="http://127.0.0.1:8118"
+  export HTTPS_PROXY="http://127.0.0.1:8118"
+  export http_proxy="http://127.0.0.1:8118"
+  export https_proxy="http://127.0.0.1:8118"
+  export NO_PROXY="localhost,127.0.0.1"
+  export no_proxy="localhost,127.0.0.1"
+  PROXY_ENV_ARGS=(
+    -e "HTTP_PROXY=http://127.0.0.1:8118"
+    -e "HTTPS_PROXY=http://127.0.0.1:8118"
+    -e "NO_PROXY=localhost,127.0.0.1"
+  )
+fi
+
+# 3. Auto-wire per-tenant external memory MCP sidecar into all 4 harnesses
+if [ -S "$MEMORY_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
+  # Standard .mcp.json in $HOME (Claude Code & compatible harnesses)
+  if [ ! -f "$HOME/.mcp.json" ]; then
+    cat > "$HOME/.mcp.json" << 'JSON'
+{
+  "mcpServers": {
+    "stratum-memory": {
+      "command": "/usr/local/bin/stratum-ws-bridge",
+      "args": ["stdio", "--socket", "/run/memory/memory.sock"]
+    }
+  }
+}
+JSON
+  fi
+
+  # Antigravity CLI (agy) settings
+  if [ ! -f "$AUTH_ROOT/gemini/settings.json" ]; then
+    cat > "$AUTH_ROOT/gemini/settings.json" << 'JSON'
+{
+  "mcpServers": {
+    "stratum-memory": {
+      "command": "/usr/local/bin/stratum-ws-bridge",
+      "args": ["stdio", "--socket", "/run/memory/memory.sock"]
+    }
+  }
+}
+JSON
+  fi
+
+  # Codex CLI config.toml
+  if [ ! -f "$AUTH_ROOT/codex/config.toml" ]; then
+    cat > "$AUTH_ROOT/codex/config.toml" << 'TOML'
+[mcp_servers.stratum-memory]
+command = "/usr/local/bin/stratum-ws-bridge"
+args = ["stdio", "--socket", "/run/memory/memory.sock"]
+TOML
+  fi
+
+  # OpenCode v2 config
+  if [ ! -f "$AUTH_ROOT/opencode-config/opencode.json" ]; then
+    cat > "$AUTH_ROOT/opencode-config/opencode.json" << 'JSON'
+{
+  "mcp": {
+    "stratum-memory": {
+      "type": "local",
+      "command": ["/usr/local/bin/stratum-ws-bridge", "stdio", "--socket", "/run/memory/memory.sock"],
+      "enabled": true
+    }
+  }
+}
+JSON
+  fi
+fi
+
+# Helper: choose default interactive shell (fish if installed, else bash)
+SHELL_BIN="/bin/bash"
+if [ -x /usr/bin/fish ]; then
+  SHELL_BIN="/usr/bin/fish"
+fi
+
+TMUX_ARGS=(-S "$TMUX_SOCK")
+if [ -f "$TMUX_CONF" ]; then
+  TMUX_ARGS+=(-f "$TMUX_CONF")
+fi
+
+# 4. Seed default 7-tab layout if session does not exist yet
+if ! tmux -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
+  # Tab 0: System (systemscape or top)
+  if [ -x /usr/local/bin/systemscape ]; then
+    SYS_CMD="exec /usr/local/bin/systemscape"
+  else
+    SYS_CMD="exec top"
+  fi
+  tmux "${TMUX_ARGS[@]}" new-session -d -s "$SESSION" -n "System" -c /workspace \
+    "${PROXY_ENV_ARGS[@]}" "/bin/bash -lc '$SYS_CMD || exec $SHELL_BIN'"
+  tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:0" @stratum-owned 1
+
+  # Export proxy & auth env globally into the tmux server for all windows/panes
+  if [ -S "$EGRESS_SOCK" ]; then
+    tmux -S "$TMUX_SOCK" set-environment -g HTTP_PROXY "http://127.0.0.1:8118"
+    tmux -S "$TMUX_SOCK" set-environment -g HTTPS_PROXY "http://127.0.0.1:8118"
+    tmux -S "$TMUX_SOCK" set-environment -g NO_PROXY "localhost,127.0.0.1"
+  fi
+  tmux -S "$TMUX_SOCK" set-environment -g STRATUM_MEMORY_SOCKET "$MEMORY_SOCK"
+
+  # Tab 1: Sessions (workspace tab overview & switcher)
+  SESS_CMD="while :; do clear; echo '=== Stratum Workspace Sessions ==='; tmux -S $TMUX_SOCK list-windows -t $SESSION -F '  #I: #W  (#{window_panes} panes)  cmd=#{pane_current_command}  #{?window_active,[active],}'; echo; echo 'Harnesses: claude | codex | agy | opencode --standalone --auto'; echo 'Memory MCP: $([ -S $MEMORY_SOCK ] && echo connected || echo unavailable)  |  Egress Proxy: $([ -S $EGRESS_SOCK ] && echo allowlist-active || echo offline)'; sleep 3; done"
+  tmux -S "$TMUX_SOCK" new-window -t "${SESSION}:1" -n "Sessions" -c /workspace \
+    "/bin/bash -lc \"$SESS_CMD\""
+  tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:1" @stratum-owned 1
+
+  # Tab 2: Activity (systemscape --activity or live workspace watcher)
+  if [ -x /usr/local/bin/systemscape ]; then
+    ACT_CMD="exec /usr/local/bin/systemscape --activity"
+  else
+    ACT_CMD="while :; do clear; echo '=== Stratum Workspace Activity ==='; ps -eo pid,pcpu,pmem,etime,comm --sort=-pcpu | head -20; sleep 3; done"
+  fi
+  tmux -S "$TMUX_SOCK" new-window -t "${SESSION}:2" -n "Activity" -c /workspace \
+    "/bin/bash -lc '$ACT_CMD || exec $SHELL_BIN'"
+  tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:2" @stratum-owned 1
+
+  # Tab 3: Federation (systemscape --federation /run/telemetry across LAN peers)
+  if [ -x /usr/local/bin/systemscape ] && [ -d /run/telemetry ]; then
+    FED_CMD="exec /usr/local/bin/systemscape --federation /run/telemetry"
+  else
+    FED_CMD="while :; do clear; echo '=== Stratum Federation Hardware Monitor ==='; ls -la /run/telemetry 2>/dev/null || echo 'no /run/telemetry mount'; sleep 3; done"
+  fi
+  tmux -S "$TMUX_SOCK" new-window -t "${SESSION}:3" -n "Federation" -c /workspace \
+    "/bin/bash -lc '$FED_CMD || exec $SHELL_BIN'"
+  tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:3" @stratum-owned 1
+
+  # Tabs 4..7: Default work shells (alpha, beta, gamma, delta)
+  IDX=4
+  for NAME in alpha beta gamma delta; do
+    tmux -S "$TMUX_SOCK" new-window -t "${SESSION}:${IDX}" -n "$NAME" -c /workspace "$SHELL_BIN"
+    tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:${IDX}" @stratum-owned 1
+    IDX=$((IDX + 1))
+  done
+
+  # Focus 'alpha' (tab 4) on first attach
+  tmux -S "$TMUX_SOCK" select-window -t "${SESSION}:4"
+fi
+
+exec tmux -S "$TMUX_SOCK" attach-session -t "$SESSION"

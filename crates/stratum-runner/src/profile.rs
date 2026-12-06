@@ -242,12 +242,27 @@ pub fn workspace_container_name(node: &DidNostr, owner: &DidNostr, generation: u
 /// Default interactive workspace worker ceilings (clamped to the runner's own
 /// configured ceilings): 2 CPUs, 2 GiB memory (no swap), 256 processes,
 /// 256 MiB `/tmp`, 16 MiB `/run/tmux`, 64 MiB `/home/stratum`.
-const WORKSPACE_DEFAULT_CPUS_MILLI: u32 = 2_000;
-const WORKSPACE_DEFAULT_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const WORKSPACE_DEFAULT_PIDS: u64 = 256;
-const WORKSPACE_DEFAULT_TMP_BYTES: u64 = 256 * 1024 * 1024;
+const WORKSPACE_DEFAULT_CPUS_MILLI: u32 = 4_000;
+const WORKSPACE_DEFAULT_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const WORKSPACE_DEFAULT_PIDS: u64 = 512;
+const WORKSPACE_DEFAULT_TMP_BYTES: u64 = 512 * 1024 * 1024;
 const WORKSPACE_TMUX_TMPFS_BYTES: u64 = 16 * 1024 * 1024;
-const WORKSPACE_HOME_TMPFS_BYTES: u64 = 64 * 1024 * 1024;
+const WORKSPACE_HOME_TMPFS_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Optional host-prepared Unix sockets bind-mounted into a `workspace/1`
+/// container while keeping `network_mode: none`.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceSockets {
+    /// Host path to the allowlisting `stratum-egress-proxy` Unix socket
+    /// (mounted at `/run/egress/egress.sock`).
+    pub egress_socket: Option<String>,
+    /// Host path to this owner's per-tenant memory MCP Unix socket
+    /// (mounted at `/run/memory/memory.sock`).
+    pub memory_socket: Option<String>,
+    /// Host path to the read-only federated hardware telemetry directory
+    /// (mounted read-only at `/run/telemetry`).
+    pub telemetry_dir: Option<String>,
+}
 
 /// Builds the hardened `workspace/1` container specification for a member's
 /// persistent interactive workspace worker (Step 4b).
@@ -259,6 +274,7 @@ const WORKSPACE_HOME_TMPFS_BYTES: u64 = 64 * 1024 * 1024;
 /// only this owner's assigned workspace slot mounted read-write at
 /// `/workspace`. Its idle PID 1 traps `SIGTERM`/`SIGINT` so suspension stops
 /// the worker immediately without waiting for the 10 s stop grace.
+#[expect(clippy::too_many_arguments, reason = "every workspace spec field is explicit")]
 pub fn workspace_spec(
     node: &DidNostr,
     owner: &DidNostr,
@@ -267,6 +283,7 @@ pub fn workspace_spec(
     slot_source: &str,
     image: &ImageId,
     ceilings: &Ceilings,
+    sockets: &WorkspaceSockets,
 ) -> ContainerSpec {
     let cpus_milli = ceilings.cpus_milli.min(WORKSPACE_DEFAULT_CPUS_MILLI);
     let nano_cpus = signed(u64::from(cpus_milli).saturating_mul(1_000_000));
@@ -299,6 +316,32 @@ pub fn workspace_spec(
             format!("size={WORKSPACE_HOME_TMPFS_BYTES},nosuid,nodev,uid=65532,gid=65532,mode=0700"),
         ),
     ]);
+    let mut mounts = vec![BindMount {
+        source: slot_source.to_owned(),
+        target: WORKSPACE_TARGET.to_owned(),
+        read_only: false,
+    }];
+    if let Some(ref egress) = sockets.egress_socket {
+        mounts.push(BindMount {
+            source: egress.clone(),
+            target: "/run/egress/egress.sock".to_owned(),
+            read_only: false,
+        });
+    }
+    if let Some(ref memory) = sockets.memory_socket {
+        mounts.push(BindMount {
+            source: memory.clone(),
+            target: "/run/memory/memory.sock".to_owned(),
+            read_only: false,
+        });
+    }
+    if let Some(ref telemetry) = sockets.telemetry_dir {
+        mounts.push(BindMount {
+            source: telemetry.clone(),
+            target: "/run/telemetry".to_owned(),
+            read_only: true,
+        });
+    }
     ContainerSpec {
         name: workspace_container_name(node, owner, generation),
         image: image.clone(),
@@ -317,11 +360,7 @@ pub fn workspace_spec(
         ipc_mode: "private".to_owned(),
         pid_mode: String::new(),
         cgroupns_mode: "private".to_owned(),
-        mounts: vec![BindMount {
-            source: slot_source.to_owned(),
-            target: WORKSPACE_TARGET.to_owned(),
-            read_only: false,
-        }],
+        mounts,
         tmpfs,
         memory,
         memory_swap: memory,

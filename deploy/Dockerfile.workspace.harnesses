@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+#
+# Full default Stratum interactive workspace image with pinned coding harnesses
+# (claude, codex, agy, opencode), monitoring TUIs (systemscape,
+# agentbox-sessions), and the in-container Unix-socket bridge
+# (stratum-ws-bridge).
+#
+# Build context is staged by `deploy/workspace-bundle.sh`:
+#   deploy/workspace-bundle.sh /tmp/ws-ctx /path/to/stratum-ws-bridge
+#   docker build -f deploy/Dockerfile.workspace.harnesses -t stratum-workspace:0.1.0-alpha.6 /tmp/ws-ctx
+#
+# Preserves all workspace/1 invariants: digest-pinned base, UID/GID 65532,
+# read-only rootfs, network_mode: none, zero declared VOLUMEs.
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      coreutils \
+      curl \
+      fish \
+      git \
+      jq \
+      less \
+      procps \
+      ripgrep \
+      tmux \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 65532 stratum \
+ && useradd --uid 65532 --gid 65532 --home-dir /home/stratum --shell /usr/bin/fish --no-create-home stratum \
+ && install -d -m 0755 -o 65532 -g 65532 /workspace /etc/stratum /nix/store \
+ && install -d -m 0700 -o 65532 -g 65532 /run/tmux /run/egress /run/memory /run/telemetry /home/stratum
+
+COPY nix-store/ /nix/store/
+COPY bin/ /usr/local/bin/
+COPY etc/tmux.conf /etc/stratum/tmux.conf
+COPY etc/stratum-workspace-attach.sh /usr/local/bin/stratum-workspace-attach
+RUN chmod 0644 /etc/stratum/tmux.conf \
+ && chmod 0755 /usr/local/bin/stratum-workspace-attach /usr/local/bin/stratum-ws-bridge
+
+USER 65532:65532
+WORKDIR /workspace

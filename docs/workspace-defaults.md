@@ -1,0 +1,162 @@
+# Default Interactive Workspace Environment (Step 4b/4c)
+
+Every interactive Stratum workspace (`stratum attach`) now ships with the full
+Agentbox-derived daily-driver coding environment inside the hardened
+`workspace/1` tenant container boundary (`--read-only`, `--cap-drop=ALL`,
+`no-new-privileges`, `network_mode: none`, private IPC/cgroup namespaces,
+UID/GID `65532:65532`, fixed-size ext4 slot mounted at `/workspace`).
+
+This document specifies each default feature as it moves into Stratum.
+
+---
+
+## 1. Coding Harnesses Included by Default
+
+The workspace image (`deploy/Dockerfile.workspace`, assembled with pinned Nix
+closures via `deploy/workspace-bundle.sh`) ships the four primary coding
+harnesses plus core CLI tooling:
+
+| Command | Package | Role |
+|---|---|---|
+| `claude` | Claude Code | Interactive Anthropic coding agent |
+| `codex` | OpenAI Codex CLI | Interactive OpenAI coding agent |
+| `agy` | Antigravity CLI | Interactive Google Antigravity coding agent |
+| `opencode` | OpenCode v2 (`--standalone --auto`) | Multi-LLM coding agent (per-tab `OPENCODE_CONFIG_CONTENT` prevents daemon collisions) |
+| `systemscape` | Systemscape TUI | Tenant-scoped live system & activity monitor (`systemscape` and `systemscape --activity`) |
+| `agentbox-sessions` | Session picker TUI | Fast switching across workspace tabs and worktrees |
+| `fish`, `bash`, `tmux`, `git`, `rg`, `jq`, `curl`, `less` | Core shell & dev utilities | Interactive shell environment |
+
+All binaries live on the immutable read-only root filesystem (`/usr/local/bin`
+and `/nix/store`). No tenant can modify them, and no `VOLUME` is declared in
+the image (preserving the runner's `image_has_volumes` contract).
+
+---
+
+## 2. Default 7-Tab `tmux` Layout
+
+On first `stratum attach` (when the tenant's private tmux server at
+`/run/tmux/stratum.sock` has no session yet), `/usr/local/bin/stratum-workspace-attach`
+seeds seven named tabs inside the tenant's isolated tmux server and focuses
+`alpha`:
+
+### Monitoring Tabs (4)
+
+| Index | Tab | Command | Purpose |
+|---|---|---|---|
+| `0` | `System` | `systemscape` (falls back to `top` if absent) | Live CPU, memory, and process view scoped strictly to the tenant container |
+| `1` | `Sessions` | Workspace tab overview & switcher | Overview and quick switching across workspace tabs |
+| `2` | `Activity` | `systemscape --activity` (falls back to live activity tail) | Live agent and workspace event stream scoped strictly to `/workspace` |
+| `3` | `Federation` | `systemscape --federation /run/telemetry` | Cross-federation hardware monitor comparing local and federated peer hosts (CPU, RAM, GPU, disk) synced over Stratum's TLS 1.3 `X25519MLKEM768` NIP-59 transport (`Tab` / `1-9` zooms into any host, `v` toggles comparison view) |
+
+### Default Work Tabs (4)
+
+| Index | Tab | Working Directory | Purpose |
+|---|---|---|---|
+| `4` | `alpha` | `/workspace` | Default focused shell — ready to launch `claude`, `codex`, `agy`, or `opencode` |
+| `5` | `beta` | `/workspace` | Parallel task / second harness shell |
+| `6` | `gamma` | `/workspace` | Parallel task / third harness shell |
+| `7` | `delta` | `/workspace` | Parallel task / fourth harness shell |
+
+### Persistence & Non-Destructive Reconnect
+
+- Detaching (`Ctrl-b d`) or losing SSH leaves all seven tabs and running
+  processes alive inside the tenant's container.
+- Re-running `stratum attach` reattaches to the existing tmux session without
+  disturbing any ad-hoc manual tabs or panes the tenant created.
+- Suspending the tenant (`stratum member suspend`) stops the workspace
+  container immediately, terminating the tmux server and all child processes.
+
+---
+
+## 3. Persistent Per-Tenant Auth (`/workspace/.stratum-auth`)
+
+Because `/home/stratum` is a fresh `tmpfs` per container start, interactive
+subscription/OAuth logins for coding harnesses are persisted in a private,
+owner-only directory inside the tenant's workspace slot:
+
+```text
+/workspace/.stratum-auth/   (mode 0700, owned by 65532:65532)
+├── claude/                 -> symlinked from ~/.claude (+ ~/.claude.json)
+├── codex/                  -> symlinked from ~/.codex
+├── gemini/                 -> symlinked from ~/.gemini (Antigravity CLI)
+├── opencode-config/        -> symlinked from ~/.config/opencode
+├── opencode-data/          -> symlinked from ~/.local/share/opencode
+└── gh/                     -> symlinked from ~/.config/gh
+```
+
+Security properties:
+- Stored inside the tenant's own fixed-size ext4 slot — never shared across
+  tenants, never included in `stratum backup` (workspaces are excluded from
+  backups), and wiped on `stratum member wipe-workspace`.
+- Locked out immediately when the tenant is suspended (their workspace
+  container is stopped and reattachment is refused).
+
+---
+
+## 4. Allowlist Egress Proxy Over Unix Socket (`stratum-egress-proxy`)
+
+Workspace containers keep **`network_mode: none`** (zero IP interfaces other
+than loopback `lo`). Outbound HTTPS for coding harnesses and package/git tools
+flows exclusively through `stratum-egress-proxy`:
+
+```text
+[workspace container: network_mode=none]
+  claude / codex / agy / opencode / git / curl
+    │  HTTPS_PROXY=http://127.0.0.1:8118
+    ▼
+  stratum-egress-bridge (in-container loopback -> /run/egress/egress.sock)
+    │  Unix domain socket bind-mounted into container
+    ▼
+[host/node boundary: stratum-egress-proxy]
+  - Parses HTTP CONNECT host:port (port 443 only by default)
+  - Checks host against strict domain allowlist (exact or *.suffix)
+  - Resolves DNS on the proxy side and REFUSES all loopback, RFC 1918
+    private, link-local, ULA, and cloud-metadata IP addresses (anti-SSRF)
+  - Tunnels opaque TLS bytes to approved destinations only
+```
+
+### Default Allowlist Domains
+
+- **Anthropic (Claude Code):** `api.anthropic.com`, `claude.ai`, `console.anthropic.com`, `statsig.anthropic.com`
+- **OpenAI (Codex):** `api.openai.com`, `auth.openai.com`, `chatgpt.com`
+- **Google (Antigravity / Gemini):** `*.googleapis.com`, `accounts.google.com`, `oauth2.googleapis.com`, `cloudcode-pa.googleapis.com`
+- **OpenCode / Multi-LLM:** `openrouter.ai`, `api.opencode.ai`, `models.dev`
+- **Code & Package Registries:** `github.com`, `api.github.com`, `raw.githubusercontent.com`, `objects.githubusercontent.com`, `crates.io`, `static.crates.io`, `index.crates.io`, `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`
+
+Operators can extend or restrict this list with `--allow <domain>` or
+`--allowlist-file <path>`. Any disallowed host or private/LAN IP is refused
+with `HTTP/1.1 403 Forbidden` and logged by the proxy.
+
+---
+
+## 5. Default External Memory Sidecar (RuVector Postgres + Per-Tenant MCP)
+
+External vector memory is enabled by default via `deploy/compose.memory.yml`
+and per-tenant MCP bridges:
+
+- **Database engine:** `ruvnet/ruvector-postgres:2.0.5` pinned by digest on an
+  internal-only Docker network (`memory-net: internal: true`, zero published
+  host ports).
+- **Per-tenant isolation (Step 4c / R13):** Each admitted member receives their
+  own Postgres database (`stratum_t_<short_pk>`) and least-privilege Postgres
+  role (`stratum_t_<short_pk>`) with access only to their own database. No
+  cross-tenant queries or shared credentials exist.
+- **Per-tenant MCP socket:** A lightweight `stratum-memory` MCP bridge connects
+  as that tenant's role and serves JSON-RPC MCP over a per-tenant Unix socket
+  bind-mounted into that tenant's workspace container at
+  `/run/memory/memory.sock` (mounted only into that owner's container).
+- **Zero-config harness wiring:** At attach time,
+  `/usr/local/bin/stratum-workspace-attach` writes the local stdio MCP shim
+  (`stratum-memory-mcp`, which bridges stdio ↔ `/run/memory/memory.sock`) into
+  the tenant's harness MCP configurations (`claude`, `codex`, `agy`,
+  `opencode`), exposing:
+  - `memory_store(key, value, namespace?, tags?)`
+  - `memory_search(query, namespace?, limit?)`
+  - `memory_retrieve(key, namespace?)`
+  - `memory_list(namespace?, limit?)`
+  - `memory_delete(key, namespace?)`
+  - `memory_health()`
+- **Degraded behavior:** If an embedding endpoint is unavailable, `memory_store`
+  still commits durable source text with full-text search (`tsvector`/trigram)
+  and `memory_health` visibly reports `embeddings: degraded` without silently
+  switching backends.
