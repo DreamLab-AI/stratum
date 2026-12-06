@@ -7,7 +7,10 @@ use clap::Parser;
 use stratum_federation::{server_config, RelayServer};
 
 #[derive(Debug, Parser)]
-#[command(name = "stratum-relay", about = "Minimal TLS 1.3 Nostr relay for Stratum LAN federation")]
+#[command(
+    name = "stratum-relay",
+    about = "Minimal TLS 1.3 Nostr relay for Stratum LAN federation"
+)]
 struct Args {
     /// Socket address to bind (e.g. `10.10.10.1:7469`). Never bind `0.0.0.0` on a public host.
     #[arg(long)]

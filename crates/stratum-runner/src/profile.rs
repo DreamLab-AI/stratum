@@ -274,7 +274,10 @@ pub struct WorkspaceSockets {
 /// only this owner's assigned workspace slot mounted read-write at
 /// `/workspace`. Its idle PID 1 traps `SIGTERM`/`SIGINT` so suspension stops
 /// the worker immediately without waiting for the 10 s stop grace.
-#[expect(clippy::too_many_arguments, reason = "every workspace spec field is explicit")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "every workspace spec field is explicit"
+)]
 pub fn workspace_spec(
     node: &DidNostr,
     owner: &DidNostr,

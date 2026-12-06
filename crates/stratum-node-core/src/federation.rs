@@ -351,8 +351,14 @@ mod tests {
         assert!(is_valid_relay_url("wss://10.10.10.1:7469"), "wss IP:port");
         assert!(is_valid_relay_url("wss://relay.lan:7469/nostr"), "wss path");
         assert!(!is_valid_relay_url("ws://10.10.10.1:7469"), "ws refused");
-        assert!(!is_valid_relay_url("https://10.10.10.1:7469"), "https refused");
-        assert!(!is_valid_relay_url("wss://user@10.10.10.1:7469"), "userinfo refused");
+        assert!(
+            !is_valid_relay_url("https://10.10.10.1:7469"),
+            "https refused"
+        );
+        assert!(
+            !is_valid_relay_url("wss://user@10.10.10.1:7469"),
+            "userinfo refused"
+        );
     }
 
     #[test]

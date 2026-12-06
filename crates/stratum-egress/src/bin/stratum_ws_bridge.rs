@@ -15,7 +15,10 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, UnixStream};
 
 #[derive(Debug, Parser)]
-#[command(name = "stratum-ws-bridge", about = "In-container Unix socket bridge for Stratum workspaces")]
+#[command(
+    name = "stratum-ws-bridge",
+    about = "In-container Unix socket bridge for Stratum workspaces"
+)]
 struct Args {
     #[command(subcommand)]
     command: Command,

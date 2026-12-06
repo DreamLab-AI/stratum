@@ -250,10 +250,7 @@ fn row_to_inbox(row: &Row<'_>) -> Result<InboxEntry, DatabaseError> {
     let created_at: i64 = row.get(6)?;
     let received_at: i64 = row.get(7)?;
     let kind = u16::try_from(kind_raw).map_err(|_| DatabaseError::corrupt("federation kind"))?;
-    let recipient_member = recipient_member
-        .as_deref()
-        .map(did_from_sql)
-        .transpose()?;
+    let recipient_member = recipient_member.as_deref().map(did_from_sql).transpose()?;
     Ok(InboxEntry {
         sender: did_from_sql(&sender)?,
         recipient: did_from_sql(&recipient)?,
@@ -390,10 +387,7 @@ impl Store {
         let mut detail = mutation_detail(&bound);
         detail.insert("peer".to_owned(), peer.peer.to_string());
         detail.insert("relay_url".to_owned(), peer.relay_url.clone());
-        detail.insert(
-            "directions".to_owned(),
-            peer.directions.as_str().to_owned(),
-        );
+        detail.insert("directions".to_owned(), peer.directions.as_str().to_owned());
         detail.insert("allowed_kinds".to_owned(), kinds_json);
         detail.insert("outcome".to_owned(), PeerState::Trusted.as_str().to_owned());
         audit::append(
@@ -524,7 +518,10 @@ impl Store {
         detail.insert("peer".to_owned(), msg.peer.to_string());
         detail.insert("rumor_id".to_owned(), msg.rumor_id.clone());
         detail.insert("kind".to_owned(), msg.kind.to_string());
-        detail.insert("outcome".to_owned(), OutboxState::Queued.as_str().to_owned());
+        detail.insert(
+            "outcome".to_owned(),
+            OutboxState::Queued.as_str().to_owned(),
+        );
         audit::append(
             &tx,
             bound.now(),
@@ -532,7 +529,8 @@ impl Store {
             action::FEDERATION_MESSAGE_QUEUED,
             &detail,
         )?;
-        let value = fetch_outbox(&tx, &msg.rumor_id)?.ok_or(DatabaseError::corrupt("federation row"))?;
+        let value =
+            fetch_outbox(&tx, &msg.rumor_id)?.ok_or(DatabaseError::corrupt("federation row"))?;
         let response = respond(&value);
         mutation::record(&tx, &bound, action::FEDERATION_MESSAGE_QUEUED, &response)?;
         tx.commit()?;
@@ -819,9 +817,12 @@ mod tests {
         let m = Mutation::new(EventId::from_bytes([1; 32]), admin, now)
             .with_request_sha256(body.sha256());
         store
-            .claim(&m, &body, Some(b"bootstrap-token-for-federation-test"), |_| {
-                StoredResponse::new(200, b"{}".to_vec())
-            })
+            .claim(
+                &m,
+                &body,
+                Some(b"bootstrap-token-for-federation-test"),
+                |_| StoredResponse::new(200, b"{}".to_vec()),
+            )
             .unwrap();
         (dir, store, node, admin, peer)
     }

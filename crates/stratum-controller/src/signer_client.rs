@@ -745,9 +745,9 @@ impl SignerBridge {
         &self,
         wrap: &SignedEvent,
     ) -> Result<FederationUnwrapResponse, SignerBridgeError> {
-        Ok(self.client.unwrap_federation(&FederationUnwrapRequest {
-            wrap: wrap.clone(),
-        })?)
+        Ok(self
+            .client
+            .unwrap_federation(&FederationUnwrapRequest { wrap: wrap.clone() })?)
     }
 }
 

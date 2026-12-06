@@ -515,7 +515,11 @@ mod tests {
         assert!(!is_valid_session_name("-bad"), "leading hyphen invalid");
         assert!(!is_valid_session_name("Bad"), "uppercase invalid");
         assert!(!is_valid_session_name("a/b"), "slash invalid");
-        assert_eq!(clamp_term_size(0, 0), (80, 24), "zeros fall back to default");
+        assert_eq!(
+            clamp_term_size(0, 0),
+            (80, 24),
+            "zeros fall back to default"
+        );
         assert_eq!(clamp_term_size(5000, 99), (1000, 99), "oversize clamped");
         let req = AttachRequest::default();
         assert_eq!(req.session, "main", "default session name");

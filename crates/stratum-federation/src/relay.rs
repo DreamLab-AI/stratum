@@ -48,7 +48,9 @@ impl Filter {
         if let Some(ref p_tags) = self.p_tags {
             let matched = ev.tags().iter().any(|tag| {
                 tag.first().map(String::as_str) == Some("p")
-                    && tag.get(1).is_some_and(|val| p_tags.iter().any(|p| p == val))
+                    && tag
+                        .get(1)
+                        .is_some_and(|val| p_tags.iter().any(|p| p == val))
             });
             if !matched {
                 return false;
@@ -324,7 +326,11 @@ where
         }
         Some("CLOSE") => {
             if let Some(sub_id) = arr.get(1).and_then(Value::as_str) {
-                state.write().await.subs.remove(&(conn_id, sub_id.to_owned()));
+                state
+                    .write()
+                    .await
+                    .subs
+                    .remove(&(conn_id, sub_id.to_owned()));
             }
         }
         _ => {}
@@ -343,7 +349,9 @@ mod tests {
     use crate::client::{publish_event, subscribe_wraps};
     use crate::tls::{client_config, server_config};
 
-    fn make_test_certs(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    fn make_test_certs(
+        dir: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         let ca_key = dir.join("ca.key");
         let ca_pem = dir.join("ca.pem");
         let srv_key = dir.join("srv.key");
@@ -352,24 +360,59 @@ mod tests {
         let ext = dir.join("ext.cnf");
         std::fs::write(&ext, "subjectAltName=IP:127.0.0.1\n").expect("ext");
         let run = |args: &[&str]| {
-            let status = Command::new("openssl").args(args).status().expect("openssl");
+            let status = Command::new("openssl")
+                .args(args)
+                .status()
+                .expect("openssl");
             assert!(status.success(), "openssl {args:?} failed");
         };
         run(&[
-            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-            "-nodes", "-days", "1", "-subj", "/CN=stratum-test-ca",
-            "-keyout", ca_key.to_str().unwrap(), "-out", ca_pem.to_str().unwrap(),
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=stratum-test-ca",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_pem.to_str().unwrap(),
         ]);
         run(&[
-            "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-            "-nodes", "-subj", "/CN=127.0.0.1",
-            "-keyout", srv_key.to_str().unwrap(), "-out", srv_csr.to_str().unwrap(),
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-keyout",
+            srv_key.to_str().unwrap(),
+            "-out",
+            srv_csr.to_str().unwrap(),
         ]);
         run(&[
-            "x509", "-req", "-in", srv_csr.to_str().unwrap(),
-            "-CA", ca_pem.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(),
-            "-CAcreateserial", "-extfile", ext.to_str().unwrap(),
-            "-days", "1", "-out", srv_pem.to_str().unwrap(),
+            "x509",
+            "-req",
+            "-in",
+            srv_csr.to_str().unwrap(),
+            "-CA",
+            ca_pem.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-extfile",
+            ext.to_str().unwrap(),
+            "-days",
+            "1",
+            "-out",
+            srv_pem.to_str().unwrap(),
         ]);
         (ca_pem, srv_pem, srv_key)
     }
@@ -387,9 +430,7 @@ mod tests {
             .expect("start relay");
         let url = format!("wss://127.0.0.1:{}", handle.local_addr().port());
 
-        let recipient = NostrSecretKey::from_hex(&"44".repeat(32))
-            .unwrap()
-            .public();
+        let recipient = NostrSecretKey::from_hex(&"44".repeat(32)).unwrap().public();
         let ephemeral = NostrSecretKey::from_hex(&"55".repeat(32)).unwrap();
         let unsigned = UnsignedEvent::new(NIP59_GIFT_WRAP_KIND, UnixTime::from_secs(1_700_000_000))
             .with_tag(["p", &recipient.to_hex()])

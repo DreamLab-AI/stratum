@@ -157,12 +157,8 @@ async fn list_peers(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     blocking(app, move |app, now| {
         let core = app.core();
         ctx.authenticate_admin(&core.store, now)?;
-        let egress_enabled = !core.runtime.restored
-            && core
-                .runtime
-                .running
-                .config()
-                .federation_egress_enabled();
+        let egress_enabled =
+            !core.runtime.restored && core.runtime.running.config().federation_egress_enabled();
         let peers = core
             .store
             .federation_peers()
@@ -243,12 +239,8 @@ fn handle_send_message(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Res
                 "federation message content exceeds 4096 bytes",
             ));
         }
-        let egress = !core.runtime.restored
-            && core
-                .runtime
-                .running
-                .config()
-                .federation_egress_enabled();
+        let egress =
+            !core.runtime.restored && core.runtime.running.config().federation_egress_enabled();
         if !egress {
             return Err(ApiError::forbidden(
                 "federation egress is disabled (set federation.egress_enabled = true)",
@@ -290,8 +282,7 @@ fn handle_send_message(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Res
             ApiError::internal(&err)
         })?;
     let rumor_id = wrapped.rumor_id;
-    let wrap_json =
-        serde_json::to_string(&wrapped.wrap).map_err(|err| ApiError::internal(&err))?;
+    let wrap_json = serde_json::to_string(&wrapped.wrap).map_err(|err| ApiError::internal(&err))?;
 
     let mut mutation = Mutation::new(verified.event_id(), verified.signer(), now)
         .with_operation_id(req.operation_id);

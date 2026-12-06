@@ -258,7 +258,9 @@ fn ensure_assigned_slot(
         Finished::Pending => Err(runner_unavailable(
             "the workspace slot is not prepared yet; try again",
         )),
-        Finished::NoSlot => Err(workspace_unavailable("no usable workspace slot is available")),
+        Finished::NoSlot => Err(workspace_unavailable(
+            "no usable workspace slot is available",
+        )),
     }
 }
 
@@ -394,8 +396,7 @@ async fn stream_handshake(
     let verified = ctx.authenticate(now)?;
     let signer = verified.signer();
 
-    let upgrade = single_header_str(request.headers(), &header::UPGRADE)?
-        .unwrap_or_default();
+    let upgrade = single_header_str(request.headers(), &header::UPGRADE)?.unwrap_or_default();
     if !upgrade.trim().eq_ignore_ascii_case("websocket") {
         return Err(ApiError::bad_request("Upgrade: websocket is required"));
     }
@@ -561,11 +562,7 @@ async fn connect_runner_pty(
     Ok((stream, trailing))
 }
 
-async fn write_pty_frame(
-    stream: &mut UnixStream,
-    tag: u8,
-    payload: &[u8],
-) -> std::io::Result<()> {
+async fn write_pty_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> std::io::Result<()> {
     let len = u32::try_from(payload.len())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
     let mut header = [0u8; 5];

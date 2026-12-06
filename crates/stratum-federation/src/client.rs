@@ -145,7 +145,13 @@ impl From<WsIoError> for RelayError {
 async fn connect_ws(
     endpoint: &RelayEndpoint,
     tls_config: Arc<ClientConfig>,
-) -> Result<(WsStream<tokio_rustls::client::TlsStream<TcpStream>>, HandshakeInfo), RelayError> {
+) -> Result<
+    (
+        WsStream<tokio_rustls::client::TlsStream<TcpStream>>,
+        HandshakeInfo,
+    ),
+    RelayError,
+> {
     let tcp = TcpStream::connect(endpoint.socket_addr()).await?;
     let connector = TlsConnector::from(tls_config);
     let server_name = endpoint.server_name()?;
@@ -186,11 +192,8 @@ pub async fn publish_event(
                             && arr.get(1).and_then(Value::as_str) == Some(expected_id.as_str())
                         {
                             let accepted = arr.get(2).and_then(Value::as_bool).unwrap_or(false);
-                            let message = arr
-                                .get(3)
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
+                            let message =
+                                arr.get(3).and_then(Value::as_str).unwrap_or("").to_owned();
                             let _ = ws.send_close().await;
                             return Ok(PublishOutcome {
                                 accepted,
@@ -229,10 +232,9 @@ pub async fn subscribe_wraps(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<HandshakeInfo, RelayError> {
     let endpoint = RelayEndpoint::parse(relay_url)?;
-    let (mut ws, handshake) =
-        timeout(Duration::from_secs(10), connect_ws(&endpoint, tls_config))
-            .await
-            .map_err(|_| RelayError::Timeout)??;
+    let (mut ws, handshake) = timeout(Duration::from_secs(10), connect_ws(&endpoint, tls_config))
+        .await
+        .map_err(|_| RelayError::Timeout)??;
     tracing::info!(
         relay = %relay_url,
         protocol = %handshake.protocol,

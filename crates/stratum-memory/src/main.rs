@@ -58,7 +58,11 @@ struct Args {
     #[arg(long, default_value = "666")]
     mode: String,
     /// Postgres host (on the internal memory network).
-    #[arg(long, env = "STRATUM_MEMORY_PG_HOST", default_value = "ruvector-postgres")]
+    #[arg(
+        long,
+        env = "STRATUM_MEMORY_PG_HOST",
+        default_value = "ruvector-postgres"
+    )]
     pg_host: String,
     /// Postgres port.
     #[arg(long, env = "STRATUM_MEMORY_PG_PORT", default_value_t = 5432)]
@@ -275,12 +279,7 @@ async fn write_json_line(
     Ok(())
 }
 
-async fn handle_rpc(
-    state: &MemoryState,
-    id: Value,
-    method: &str,
-    params: Option<&Value>,
-) -> Value {
+async fn handle_rpc(state: &MemoryState, id: Value, method: &str, params: Option<&Value>) -> Value {
     match method {
         "initialize" => json!({
             "jsonrpc": "2.0",
@@ -901,7 +900,10 @@ async fn fetch_embedding_http(url: &str, model: &str, text: &str) -> anyhow::Res
     if !status.contains(" 200 ") {
         anyhow::bail!("embedding endpoint returned {status}");
     }
-    let body_json = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let body_json = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         decode_chunked(body_raw)?
     } else {
         body_raw.to_owned()

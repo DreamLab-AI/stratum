@@ -102,14 +102,10 @@ where
             }
         }
         let Some(key) = ws_key else {
-            return Err(WsIoError::Handshake(
-                "missing Sec-WebSocket-Key".to_owned(),
-            ));
+            return Err(WsIoError::Handshake("missing Sec-WebSocket-Key".to_owned()));
         };
         if !is_valid_client_key(key) {
-            return Err(WsIoError::Handshake(
-                "invalid Sec-WebSocket-Key".to_owned(),
-            ));
+            return Err(WsIoError::Handshake("invalid Sec-WebSocket-Key".to_owned()));
         }
         let accept = accept_key(key);
         let response = format!(

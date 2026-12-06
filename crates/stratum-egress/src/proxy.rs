@@ -62,10 +62,7 @@ pub async fn serve_unix(
     Ok(())
 }
 
-async fn handle_client(
-    mut client: UnixStream,
-    allowlist: Arc<Allowlist>,
-) -> anyhow::Result<()> {
+async fn handle_client(mut client: UnixStream, allowlist: Arc<Allowlist>) -> anyhow::Result<()> {
     let head = timeout(HANDSHAKE_TIMEOUT, read_http_head(&mut client)).await??;
     let req_line = head.lines().next().unwrap_or("");
     let mut parts = req_line.split_whitespace();

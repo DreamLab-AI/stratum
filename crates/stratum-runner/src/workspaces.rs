@@ -192,10 +192,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         args: &WorkspaceAttachArgs,
     ) -> Result<PtySession, Refusal> {
         if !is_valid_session_name(&args.session) {
-            return Err(Refusal::bad_request(
-                "session",
-                "session name is malformed",
-            ));
+            return Err(Refusal::bad_request("session", "session name is malformed"));
         }
         let _turn = self.owner_turn(args.owner).await;
         let (_slot_source, _facts) =

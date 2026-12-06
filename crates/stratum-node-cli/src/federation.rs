@@ -56,10 +56,7 @@ impl Session {
     ///
     /// Returns [`CliError`] if the node is unreachable, the key is missing,
     /// confirmation is declined, or the node refuses the request.
-    pub fn federation_peer_add(
-        &self,
-        options: &FederationAddPeerOptions,
-    ) -> Result<u8, CliError> {
+    pub fn federation_peer_add(&self, options: &FederationAddPeerOptions) -> Result<u8, CliError> {
         let op = operation_id(options.operation_id.as_deref())?;
         let key = self.key()?;
         let client = self.client()?;

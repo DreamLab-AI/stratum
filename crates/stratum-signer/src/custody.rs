@@ -1096,8 +1096,7 @@ impl Custody {
                 .map_err(|_| invalid())?;
         let rumor_bytes =
             crate::nip44::decrypt(&seal_conv, seal.content()).map_err(|_| invalid())?;
-        let rumor: FederationRumor =
-            serde_json::from_slice(&rumor_bytes).map_err(|_| invalid())?;
+        let rumor: FederationRumor = serde_json::from_slice(&rumor_bytes).map_err(|_| invalid())?;
         if rumor.pubkey != seal.author().to_hex() || !rumor.has_valid_id() {
             return Err(invalid());
         }

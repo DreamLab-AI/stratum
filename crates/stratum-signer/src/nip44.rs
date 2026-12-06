@@ -62,7 +62,11 @@ fn calc_padded_len(unpadded_len: usize) -> usize {
         return 32;
     }
     let next_power = 1usize << ((unpadded_len - 1).ilog2() + 1);
-    let chunk = if next_power <= 256 { 32 } else { next_power / 8 };
+    let chunk = if next_power <= 256 {
+        32
+    } else {
+        next_power / 8
+    };
     chunk * (((unpadded_len - 1) / chunk) + 1)
 }
 
@@ -90,7 +94,11 @@ fn message_keys(conv_key: &[u8; 32], nonce: &[u8; 32]) -> Result<MessageKeys, Ni
     })
 }
 
-fn hmac_sha256(key: &[u8; 32], nonce: &[u8; 32], ciphertext: &[u8]) -> Result<[u8; 32], Nip44Error> {
+fn hmac_sha256(
+    key: &[u8; 32],
+    nonce: &[u8; 32],
+    ciphertext: &[u8],
+) -> Result<[u8; 32], Nip44Error> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| Nip44Error::InvalidKey)?;
     mac.update(nonce);
     mac.update(ciphertext);

@@ -132,11 +132,7 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     let seg0 = ip.segments()[0];
     let is_ula = (seg0 & 0xfe00) == 0xfc00;
     let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-    !ip.is_loopback()
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && !is_ula
-        && !is_link_local
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !is_ula && !is_link_local
 }
 
 #[cfg(test)]

@@ -67,12 +67,8 @@ async fn deliver_due(app: &App, tls: &Arc<ClientConfig>) {
     let now = app.clock.now();
     let due = {
         let core = app.core();
-        let egress = !core.runtime.restored
-            && core
-                .runtime
-                .running
-                .config()
-                .federation_egress_enabled();
+        let egress =
+            !core.runtime.restored && core.runtime.running.config().federation_egress_enabled();
         if !egress {
             return;
         }
@@ -94,13 +90,8 @@ async fn deliver_due(app: &App, tls: &Arc<ClientConfig>) {
             }
         };
         let attempt_now = app.clock.now();
-        match stratum_federation::publish_event(
-            &relay_url,
-            Arc::clone(tls),
-            &wrap,
-            PUBLISH_TIMEOUT,
-        )
-        .await
+        match stratum_federation::publish_event(&relay_url, Arc::clone(tls), &wrap, PUBLISH_TIMEOUT)
+            .await
         {
             Ok(outcome) if outcome.accepted => {
                 tracing::info!(
@@ -156,11 +147,7 @@ async fn deliver_due(app: &App, tls: &Arc<ClientConfig>) {
     }
 }
 
-async fn run_subscriptions(
-    app: App,
-    tls: Arc<ClientConfig>,
-    in_tx: mpsc::Sender<SignedEvent>,
-) {
+async fn run_subscriptions(app: App, tls: Arc<ClientConfig>, in_tx: mpsc::Sender<SignedEvent>) {
     let mut shutdown = app.shutdown.subscribe();
     let node_hex = app.node_did.to_hex();
     let mut active: HashMap<String, (watch::Sender<bool>, JoinHandle<()>)> = HashMap::new();
@@ -266,10 +253,8 @@ async fn run_inbox_processor(app: App, mut in_rx: mpsc::Receiver<SignedEvent>) {
             }
         };
         let app_clone = app.clone();
-        let unwrap_res = tokio::task::spawn_blocking(move || {
-            app_clone.signer.unwrap_federation(&wrap)
-        })
-        .await;
+        let unwrap_res =
+            tokio::task::spawn_blocking(move || app_clone.signer.unwrap_federation(&wrap)).await;
         let unwrapped = match unwrap_res {
             Ok(Ok(resp)) => resp,
             Ok(Err(err)) => {
