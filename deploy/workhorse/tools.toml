@@ -17,7 +17,7 @@ tools = ["gcc", "g++", "cc", "c++", "clang", "clang++", "make", "cmake", "pkg-co
 
 [[layer]]
 name = "rust"
-tools = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver", "rust-analyzer", "wasm-pack", "wasm-bindgen", "cargo-leptos"]
+tools = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver", "wasm-pack", "wasm-bindgen", "cargo-leptos"]
 
 [[layer]]
 name = "node"
@@ -44,7 +44,7 @@ tools = ["ffmpeg=.ffmpeg-wrapped", "ffprobe=.ffprobe-wrapped", "magick", "conver
 
 [[layer]]
 name = "developer"
-tools = ["gh", "jj", "gitleaks", "trivy", "semgrep", "manim", "splat-transform", "arnis", "mmdc", "sqlite3", "psql", "fd", "shellcheck", "tokei", "hyperfine", "just", "delta", "bat", "tree", "htop"]
+tools = ["gh", "jj", "rust-analyzer", "gitleaks", "trivy", "semgrep", "manim", "splat-transform", "arnis", "mmdc", "sqlite3", "psql", "fd", "shellcheck", "tokei", "hyperfine", "just", "delta", "bat", "tree", "htop"]
 
 [[layer]]
 name = "agentbox-tools"

@@ -284,6 +284,16 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   fi
   tmux -S "$TMUX_SOCK" set-environment -g STRATUM_MEMORY_SOCKET "$MEMORY_SOCK"
   tmux -S "$TMUX_SOCK" set-environment -g PATH "$PATH"
+  # The projected harness configs name secrets as ${VAR}, which each harness
+  # expands from its own environment: push every name in the secrets file
+  # into the server, so panes see a value changed since the server started.
+  if [ -f "$AUTH_ROOT/env" ]; then
+    while IFS='=' read -r key _; do
+      key=${key#export }
+      case "$key" in '' | \#* | *[!A-Za-z0-9_]*) continue ;; esac
+      tmux -S "$TMUX_SOCK" set-environment -g "$key" "${!key-}"
+    done < "$AUTH_ROOT/env"
+  fi
   if [ "${TMPDIR:-}" ]; then
     tmux -S "$TMUX_SOCK" set-environment -g TMPDIR "$TMPDIR"
   fi
