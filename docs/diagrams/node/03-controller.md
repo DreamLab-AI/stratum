@@ -58,7 +58,7 @@ Every handler runs on a blocking thread (`crates/stratum-controller/src/api/mod.
 
 Not covered here: the bootstrap claim end to end, including the token file and the client's local checks (FLOW-01); backup building, restore and `verify-restore` (FLOW-02); the container wiring, the `--bind-private-network` flag as deployed and `/readyz` image digests (DEP-01). The store's transaction semantics and the signer's keystore are NODE-01 and NODE-02. The gate is NODE-04 and the pod server's entrypoint NODE-05. Admission end to end, the reconciler, the quiesced backup with pods and the offline restore of pod data are FLOW-03. A member's life from invitation to purge is FLOW-04, key custody behind the signer is FLOW-05 and the system as a whole is FLOW-06.
 
-Step 3b-2's additions to the controller, the catalogue and installation routes, the proxy socket, the work engine, enforcement and the readiness fields, are drawn in NODE-09 and FLOW-07; they are built on main and not yet proven end to end or on the host.
+Step 3b-2's additions to the controller, the catalogue and installation routes, the proxy socket, the work engine, enforcement and the readiness fields, are drawn in NODE-09 and FLOW-07; they are released in alpha.4 and exercised on the target host.
 
 ## For the business
 

@@ -2,7 +2,7 @@
 
 A stand-in for the tenant daemon's Docker API, and its binary, `stratum-fake-docker`. Unpublished (`publish = false`) and test-only: it is never shipped in an image.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host. This crate is part of how it is proven here, without Docker.
+Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks. This crate is part of how it is proven here, without Docker.
 
 Diagrams: [NODE-06.9, the fake container engine](../diagrams/node/06-runner.md#node-069-the-fake-container-engine)
 

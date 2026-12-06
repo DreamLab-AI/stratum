@@ -2,7 +2,7 @@
 
 The reference application, `stratum-report`, and the test application, `stratum-probe`, both built on `stratum-node-sdk`. Unpublished (`publish = false`): each binary is built from this repository into a job image (`report`, `probe`), loaded into the tenant daemon by hand and approved with its manifest in `crates/stratum-report/manifests/`.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host.
+Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.
 
 Diagrams: [NODE-08, the job library and the report](../diagrams/node/08-sdk-report.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md)
 

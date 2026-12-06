@@ -6,7 +6,7 @@ Diagrams and the findings recorded against this crate: [NODE-01, the store](../d
 
 ## What it is for
 
-Everything the node must remember across a restart is held here: the node DID, the digest of the single-use bootstrap token, outstanding bootstrap challenges, the administrator binding, every configuration revision as exact TOML text, which revision is active, a replay table of committed requests and their responses, a hash-chained audit log, every invitation and membership with its generation, suspension, removal, purge progress and quota flag, and the application key records. Schema 4 also holds the applications, installations with their grant rows, jobs and leases that Step 3b-2 operates, and a workspace slot table that Step 3b-3 will. Step 3b-2 is built on main and not yet proven end to end or on the host. The store is authoritative. The `stratum.toml` file on disk is a projection the controller writes from it, so a missing or hand-edited file never changes the node's state.
+Everything the node must remember across a restart is held here: the node DID, the digest of the single-use bootstrap token, outstanding bootstrap challenges, the administrator binding, every configuration revision as exact TOML text, which revision is active, a replay table of committed requests and their responses, a hash-chained audit log, every invitation and membership with its generation, suspension, removal, purge progress and quota flag, and the application key records. Schema 4 also holds the applications, installations with their grant rows, jobs and leases that Step 3b-2 operates, and the workspace slot table used by Step 3b-3. Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks. The store is authoritative. The `stratum.toml` file on disk is a projection the controller writes from it, so a missing or hand-edited file never changes the node's state.
 
 The crate is a synchronous library with no clock, no network, no key material and no signature verification. The controller verifies a signed request with `stratum-node-core` and passes the verified facts in; every time is a parameter. Configuration text is opaque: the caller validates it before storing it.
 
@@ -55,7 +55,7 @@ The crate is a synchronous library with no clock, no network, no key material an
 - It does not key the audit chain. Someone who can rewrite the whole file can build a fresh valid chain; the defence is a checkpoint held elsewhere (in the signed backup manifest, or printed by `stratum audit checkpoint` for the operator to keep).
 - It does not audit challenge creation or the purge of expired challenges, which are reachable without authentication.
 - It does not read the filesystem, so whether pod data exists, and the deletion of it, are the caller's; it records only the begin and the end of a purge. It does not store the enforcement state of a suspension.
-- It does not yet read or write the workspace slot table (Step 3b-3).
+- The store records slot assignment, quarantine and wipe progress across restarts.
 - It does not audit a provisioning failure; it keeps the last one on the member row, so a retrying reconciler cannot grow the log.
 - It does not store an invitation's `expired` state; that is derived from its expiry when read.
 
@@ -70,4 +70,4 @@ No schema change: schema 4 already had every table. New operations, each one imm
 - **Revocation** is one function over three scopes (installation, owner, application), called by withdrawal, disable, and the member's suspension and removal inside their own transactions.
 - Twenty new reserved audit names (46 in all): `application.*`, `installation.*`, `consent.recorded`, `grant.cleanup_reported`, `job.*`, `lease.*`. New error types: `ApplicationError`, `InstallationError`, `JobError`.
 
-Known limits: the crate documentation still names schema version 3 as current (it is 4); the schedule bounds and the eight-container limit are defined here and again in `stratum-node-core`; the store accepts any workspace mode, leaving the refusal of all but `none` to the controller.
+Known limits: the crate documentation still names schema version 3 as current (it is 4); the schedule bounds and the eight-container limit are defined here and again in `stratum-node-core`.

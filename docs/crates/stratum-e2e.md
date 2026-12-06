@@ -79,7 +79,7 @@ Shared helpers live under `tests/e2e/support/`: locating the binaries (`binaries
 ## What it deliberately does not do
 
 - It does not run Docker, so the networks, the read-only mounts and the isolation of the signer and worker containers are checked here as text in the compose files and against `stratum-fake-docker`; real container isolation and cgroup attribution are proven in the host trial.
-- It does not exercise Step 3b-3 (workspaces).
+- The `step3b3_workspace` and `step3b3_restore` suites exercise workspace and restore flows with the fake engine. Host mount and filesystem checks are recorded in the [real-slot trial](../evidence/step-3/step-3b3-host-trial.md).
 - It does not build the pod server; a run without `STRATUM_TEST_POD_SERVER` fails.
 
 ## Step 3b-2 scenarios

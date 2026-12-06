@@ -2,7 +2,7 @@
 
 The process that creates, verifies, stops and removes job containers on the tenant daemon, and its binary, `stratum-runner`. Unpublished (`publish = false`): it is built from this repository into the `runner` image and run by the tenant Compose project, never installed from crates.io. It is the only crate in the workspace that links `bollard`.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host. The runner has been exercised against `stratum-fake-docker` and its own in-process fake backend, not against a real rootless daemon.
+Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks. The test suite also exercises the runner against `stratum-fake-docker` and its in-process fake backend.
 
 Diagrams: [NODE-06, the runner and the fake engine](../diagrams/node/06-runner.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md) · [the Step 3b-2 deployment](../diagrams/deploy/02-step3b2-deployment.md)
 
@@ -39,7 +39,7 @@ The library exposes the pieces the binary is made of: `RuntimeBackend` (the only
 
 - **The profile is fixed.** User `65532:65532`; read-only root; every capability dropped; `no-new-privileges`; network `none`; private IPC, PID and cgroup namespaces; one read-only bind of the lease's own directory at `/run/stratum`; a `noexec,nosuid,nodev` tmpfs at `/tmp` sized `tmp_bytes`; memory with swap equal to memory; `NanoCpus` from millicpus; a pids limit; logging `none`; restart `no`. Mounts are sent as `HostConfig.Mounts`, never `Binds`, and `StorageOpt` is never set.
 - **Only this node's containers.** The runner acts only on a container whose `org.stratum.node` label is its node DID, and lists only by that label. A container is named `stratum-<first 16 hex of the node key>-<lease>`.
-- **A create is checked before anything is begun.** The body is at most 64 KiB, parsed strictly with unknown members refused, and zeroised before the create runs; an environment name outside the fixed list, a zero limit, a limit above a ceiling, `tmp_bytes` at or above `memory_bytes`, or any workspace is 400. A create received past its `not_after` (`CLOCK_MONOTONIC`) is 409 `create_expired` with nothing begun.
+- **A create is checked before anything is begun.** The body is at most 64 KiB, parsed strictly with unknown members refused, and zeroised before the create runs; an environment name outside the fixed list, a zero limit, a limit above a ceiling, `tmp_bytes` at or above `memory_bytes` is 400. A create received past its `not_after` (`CLOCK_MONOTONIC`) is 409 `create_expired` with nothing begun.
 - **Calls for one owner run in arrival order.** Create, stop, stop-owner, delete and a list for that owner take one first-in-first-out lock; a create is registered before it waits, so a list never misses a container being made; a list of the whole node waits for every owner.
 - **Limits are verified, or the container is killed.** After start the runner reads `cpu.max`, `memory.max`, `memory.swap.max` (expected `0`) and `pids.max` from the container's own scope; any mismatch or unreadable file kills the container before the answer, so `limits_verified: false` means it is already stopped. A failed kill is returned as an error, never as a stopped container.
 - **Daemon trouble is an unknown outcome.** An unreachable daemon is 503 `daemon_unavailable`; a refusal or an unreadable answer is 502 `daemon_error`. The controller never takes either as evidence that a container is stopped.
@@ -50,7 +50,7 @@ The library exposes the pieces the binary is made of: `RuntimeBackend` (the only
 - No network, no published port and no signing. It holds no key.
 - It does not decide concurrency or check the node's configured ceilings; it refuses only what exceeds its own flags. The controller counts concurrent jobs.
 - It does not restart itself with its daemon; the tenant Compose project's `restart: unless-stopped` does.
-- It does not make or wipe workspace slots: those routes are Step 3b-3, and any create naming a slot is refused.
+- The host installer provisions the ext4 slots. The runner checks the mount and ownership marker before attaching a slot to a job and runs the wipe container when authorised.
 
 ## Known limits
 

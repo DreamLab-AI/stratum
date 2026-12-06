@@ -32,7 +32,7 @@ The SDK has no typed get, put or delete: a job builds a `Request` and calls `sen
 
 Read this topic to learn: which environment names a job reads and what it refuses; how one answer is classified; how retries are paced and when they stop; what the report does step by step and how it exits; what each probe checks; and what the two manifests grant.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host. Not covered here: the proxy behind the lease socket (NODE-07), the runner that sets the environment (NODE-06), and the flow that schedules the job (FLOW-07).
+Step 3b-2 is released in alpha.4 and exercised on the target host. Not covered here: the proxy behind the lease socket (NODE-07), the runner that sets the environment (NODE-06), and the flow that schedules the job (FLOW-07).
 
 ## For the business
 

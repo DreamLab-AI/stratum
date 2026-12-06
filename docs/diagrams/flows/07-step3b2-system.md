@@ -44,7 +44,7 @@ This topic follows one application through the whole node as Step 3b-2 built it:
 
 Each panel names the crate that holds the step and its line, and points to the node topic that draws the step in detail: the controller's work engine and enforcement (NODE-09), the proxy (NODE-07), the runner (NODE-06), the job library and the report (NODE-08), the gate's forwarding of the tenant routes (NODE-04.18), the store's rows (NODE-01) and the client's commands (PUB-03). FLOW-06 is the Step 3 map before this part; DEP-02 is the deployment.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host: the build plan's wave 2 (end to end in this repository without Docker) and wave 3 (a host trial with a real tenant daemon) have not run at this revision (`docs/evidence/step-3/step-3b2-plan.md:486`, `docs/evidence/step-3/step-3b2-plan.md:494`). Workspaces are Step 3b-3, so every installation here uses workspace `none` (`crates/stratum-controller/src/api/installations.rs:448`).
+Step 3b-2 shipped in alpha.4 and ran on two rootless daemons in the [host trial](../../evidence/step-3/step-3b2-host-trial.md). Workspaces are Step 3b-3, so every installation here uses workspace `none` (`crates/stratum-controller/src/api/installations.rs:448`).
 
 ## For the business
 

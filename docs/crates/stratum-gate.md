@@ -10,7 +10,7 @@ The gate is the only listener a remote caller reaches on a node that has members
 
 It is trusted for three things only: the membership check, confining callers to pod and admission routes, and filtering headers. The pod server verifies every signature and access rule again. It is a separate binary so that a controller restart does not interrupt pod traffic.
 
-It has two listeners. The member listener serves members, admission and the one unsigned request, the read of a member's public profile card. The optional proxy listener (`--proxy-listen`) is for the pod proxy of Step 3b-2 and admits only application keys listed in the directory, each on its owner's pod. Step 3b-2 is built on main and not yet proven end to end or on the host.
+It has two listeners. The member listener serves members, admission and the one unsigned request, the read of a member's public profile card. The optional proxy listener (`--proxy-listen`) is for the pod proxy of Step 3b-2 and admits only application keys listed in the directory, each on its owner's pod. Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.
 
 It speaks to two upstreams. Pod requests go over plain HTTP to the pod server's `host:port`. Admission requests go over a Unix socket (`tenant.sock`) to the controller, which authenticates them itself. A third socket (`gate.sock`) carries the member directory from the controller to the gate.
 

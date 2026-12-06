@@ -107,7 +107,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 
 ## Step 3b-2 additions
 
-Step 3b-2 is built on main and not yet proven end to end or on the host. The node image installs the published client at a pinned version (`STRATUM_VERSION`, checked against a committed checksum), so these commands are in the image only if that version carries them.
+Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks. The node image installs the published client at a pinned version (`STRATUM_VERSION`, checked against a committed checksum), so these commands are in the image only if that version carries them.
 
 **Administrator commands** (loopback API): `stratum application add <manifest>` (at most 256 KiB, checked locally against the widest ceilings the schema allows, then approved by the node, which checks it against its own; an answer naming another image is refused), `application list`, `application withdraw <id>`, `application approve <id>` (re-approve a withdrawn one), `application disable <id>` (asks for confirmation; final), and `stratum installations` (every installation).
 
@@ -117,4 +117,4 @@ Step 3b-2 is built on main and not yet proven end to end or on the host. The nod
 
 **Restricted WAC.** The client evaluates only `acl:Authorization` statements with `acl:agent` (an IRI), `acl:agentClass foaf:Agent`, `acl:accessTo` and `acl:default` within the same pod and origin, and the modes Read, Write, Append and Control; anything else is refused with exit 44 rather than guessed at. It copies every inherited rule whose `acl:default` covers the container, never gives the application `Control`, and never gives everyone `Control`. `oxttl` is now a normal dependency, used for this parsing only.
 
-Known limits: the exit-code documentation gives `invalid` as HTTP 422, while an invalid manifest is 400; twelve job-only codes have no exit of their own and exit 21; the `workspace_unavailable` hint says no slot exists in this release.
+Known limits: the exit-code documentation gives `invalid` as HTTP 422, while an invalid manifest is 400; twelve job-only codes have no exit of their own and exit 21.

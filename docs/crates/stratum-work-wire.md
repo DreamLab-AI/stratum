@@ -2,7 +2,7 @@
 
 The wire types and blocking clients for the node's two internal Step 3b-2 sockets, `runner.sock` and `proxy.sock`, and the lease secret. Unpublished (`publish = false`): a library shared by the controller, the proxy, the runner and the job library, never installed from crates.io.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host.
+Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.
 
 Diagrams: [NODE-06, the runner](../diagrams/node/06-runner.md) · [NODE-07, the pod proxy](../diagrams/node/07-pod-proxy.md) · [NODE-09, the work engine](../diagrams/node/09-work-engine.md)
 

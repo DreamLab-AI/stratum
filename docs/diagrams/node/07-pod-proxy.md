@@ -32,7 +32,7 @@ The proxy reuses the gate's request grammar, upstream exchange and token buckets
 
 Read this topic to learn: what the proxy touches; how the lease view is polled and when an answer renews it; when a lease socket is made and removed; the order a job's pod request is decided in; how signing and forwarding map the signer's and the gate's answers; the result route; and the limits each lease and the whole proxy run under.
 
-The Wave 2 suites exercise the real binaries against a fake Docker engine. The real-daemon host trial is pending. Not covered here: the controller's side of the view and of results (NODE-09), the gate's proxy listener (NODE-04), the signer's application socket (NODE-02, FLOW-05), the job library that talks to the lease socket (NODE-08), and the whole flow (FLOW-07).
+The Wave 2 suites exercise the real binaries against a fake Docker engine. The [host trial](../../evidence/step-3/step-3b2-host-trial.md) exercised the proxy on the real deployment. Not covered here: the controller's side of the view and of results (NODE-09), the gate's proxy listener (NODE-04), the signer's application socket (NODE-02, FLOW-05), the job library that talks to the lease socket (NODE-08), and the whole flow (FLOW-07).
 
 ## For the business
 

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/stratum-hero.svg" alt="Stratum: a multi-tenant sovereign node. Five stacked layers: tenants, gate, pods, signer, workers. Pre-release 0.1.0-alpha.6, loopback only. Build steps 1 to 3b-3 are released; 3b-3, workspace slots, has not yet run on a host with real slots." width="100%">
+  <img src="assets/stratum-hero.svg" alt="Stratum: a multi-tenant sovereign node. Five stacked layers: tenants, gate, pods, signer, workers. Pre-release 0.1.0-alpha.6, loopback only. Steps 1 through 3b-3 are released. Workspace slots passed the host trial with the corrected installer." width="100%">
 </p>
 
 <p align="center">
@@ -13,8 +13,8 @@
   <img alt="Solid pods with WAC" src="https://img.shields.io/badge/Solid-pods%20%2B%20WAC-7c4dff?style=flat-square&logo=solid&logoColor=white">
   <img alt="Identity: did:nostr" src="https://img.shields.io/badge/identity-did%3Anostr-8e44ad?style=flat-square">
   <img alt="Auth: NIP-98" src="https://img.shields.io/badge/auth-NIP--98-8e44ad?style=flat-square">
-  <img alt="Federation: NIP-59" src="https://img.shields.io/badge/federation-NIP--59-8e44ad?style=flat-square">
-  <img alt="TLS 1.3 with hybrid ML-KEM key exchange" src="https://img.shields.io/badge/TLS%201.3-hybrid%20ML--KEM-2e86c1?style=flat-square">
+  <img alt="Federation: NIP-59 planned" src="https://img.shields.io/badge/federation-NIP--59%20planned-8e44ad?style=flat-square">
+  <img alt="Public TLS with hybrid ML-KEM planned" src="https://img.shields.io/badge/public%20TLS-hybrid%20ML--KEM%20planned-2e86c1?style=flat-square">
   <img alt="Workers: rootless OCI" src="https://img.shields.io/badge/workers-rootless%20OCI-2496ed?style=flat-square&logo=docker&logoColor=white">
   <img alt="Obsidian vault sync, planned" src="https://img.shields.io/badge/Obsidian-vault%20sync%20planned-7c3aed?style=flat-square&logo=obsidian&logoColor=white">
   <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.6" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.6-b7410e?style=flat-square&logo=rust"></a>
@@ -22,7 +22,7 @@
   <img alt="Open issues" src="https://img.shields.io/github/issues/DreamLab-AI/stratum?style=flat-square">
 </p>
 
-Stratum is a small, self-hosted node that several people share without sharing authority. One administrator runs the host, approves software and admits members by invitation. Each member owns a [Solid](https://solidproject.org/) pod, holds their own keys, and decides which approved applications and agents may read or write their data.
+Stratum is a small, self-hosted node that several people share without sharing authority. One administrator runs the host, approves software and admits members by invitation. Each member owns a [Solid](https://solidproject.org/) pod, holds their own keys, and decides which approved applications may read or write their data.
 
 It is the multi-tenant sibling of [Agentbox](https://github.com/DreamLab-AI/agentbox), which gives one operator a sovereign agent container. Agentbox answers "how does one person run their agents on their own terms?" Stratum asks the next question: how do a handful of people do that on one machine, when none of them should have to trust the others, and the operator's power should be stated plainly instead of hidden.
 
@@ -37,11 +37,11 @@ It is the multi-tenant sibling of [Agentbox](https://github.com/DreamLab-AI/agen
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** The current release is `0.1.0-alpha.6`, and it runs on loopback only: there is no public origin yet. What is built is listed under [What works today](#what-works-today); each part passes end to end against the real binaries, has had an independent code review answered, and has run on the target host. Build the images from the `v0.1.0-alpha.6` tag or later: the `v0.1.0-alpha.4` tag has three deployment defects the host run found, and the weaknesses listed under [Hardened in `0.1.0-alpha.5`](#hardened-in-010-alpha5); the `v0.1.0-alpha.5` tag leaves the tenant runner unable to start on a freshly prepared host (see [Fixed in `0.1.0-alpha.6`](#fixed-in-010-alpha6)). Everything else in this document is design: sections describing later steps say what the design commits to building, and interfaces may change.
+> **Stratum is a pre-release.** The current release, `0.1.0-alpha.6`, serves members and administrators on loopback. Host trials exercised [member pods and isolated jobs](docs/evidence/step-3/step-3b2-host-trial.md) and [real workspace slots](docs/evidence/step-3/step-3b3-host-trial.md). To reproduce the slot trial, use alpha.6 images and the corrected host installer from commit `94ce9b6` or later. The next build step is LAN federation. Public ingress is parked.
 
 ## What works today
 
-A node you can start, claim, configure, back up and restore; members admitted by invitation, each with a pod only they can reach; suspension and departure without a member's key; keys held by an isolated signer; and approved applications run as locked-down jobs on a separate rootless daemon. All of it is reachable only from the machine it runs on.
+A node you can start, claim, configure, back up and restore; members admitted by invitation, each with a pod whose application access they control; suspension and departure without a member's key; keys held by an isolated signer; and approved applications run as locked-down jobs on a separate rootless daemon. All of it is reachable only from the machine it runs on.
 
 ### The node (Step 1)
 
@@ -108,7 +108,7 @@ The second part of the [Step 3b contract](docs/expectations/step-3b.md), release
 
 ### Workspace slots (Step 3b-3, released in `0.1.0-alpha.5`)
 
-The last part of Step 3b is released in `0.1.0-alpha.5` and passes against the real binaries with a stand-in container engine. Two independent reviews ([security](docs/expectations/step-3b3-code-review-security.md), [correctness](docs/expectations/step-3b3-code-review-correctness.md)) found no way for one member's data to reach another, and every finding they did raise is fixed. It has **not** yet run on a host with real slots.
+The last part of Step 3b is released in `0.1.0-alpha.5` and passes against the real binaries with a stand-in container engine. Two independent reviews ([security](docs/expectations/step-3b3-code-review-security.md), [correctness](docs/expectations/step-3b3-code-review-correctness.md)) found no way for one member's data to reach another, and every finding they did raise is fixed. The [host trial](docs/evidence/step-3/step-3b3-host-trial.md) exercised three 1 GiB slots with alpha.6 images and the corrected installer. Filling one slot left its neighbour’s available space unchanged. The trial also verified quarantine after restore, wipe and reuse. The main node was subsequently provisioned with eight 10 GiB slots.
 
 | | |
 |---|---|
@@ -412,7 +412,7 @@ The gate and the controller are separate processes on purpose. The gate carries 
 | `solid-pod-rs` | The unmodified upstream pod server (`0.5.0-alpha.26`), launched by `stratum-pod-launch`, reachable only from inside the node, with open registration disabled. |
 | `stratum-signer` | Networkless isolated key custody (`network_mode: none`) for the node key and per-installation application keys in keystore v2 behind `signer-admin.sock` and `signer-app.sock`. |
 | `stratum-pod-proxy` | Per-lease pod proxy bridging job containers' Unix sockets to `stratum-signer`'s `signer-app.sock` and `stratum-gate`'s `proxy-gate` listener. |
-| `stratum-runner` | Creates each job container on the rootless tenant daemon from one fixed profile and verifies its limits on the cgroup. Checks, reserves, mounts and wipes workspace slots (Step 3b-3, on `main`). |
+| `stratum-runner` | Creates each job container on the rootless tenant daemon from one fixed profile and verifies its limits on the cgroup. Checks, reserves, mounts and wipes workspace slots (Step 3b-3, released in alpha.5). |
 | `stratum-sessions` | *(Step 4b)* Per-member agent sessions in tmux, with layered instructions and three tiers of skills. |
 | `stratum-memory` | *(Step 4c)* One memory sidecar per member, over that member's own database. |
 | `stratum-model-gateway` | *(Step 4c)* Authorises model routes by member, provider and data class, and enforces budgets on the routes it carries. |
@@ -426,12 +426,12 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 | Project | What it is | How Stratum relates |
 |---|---|---|
 | [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) | Distributed coordination platform for governed agent meshes | The estate Stratum belongs to; Stratum supplies multi-tenant nodes for it. |
-| [Agentbox](https://github.com/DreamLab-AI/agentbox) | Nix-built sovereign agent container for a single operator | Sibling and federation peer. Stratum reuses its protocols and several of its design lessons; it makes no feature-parity promise. |
+| [Agentbox](https://github.com/DreamLab-AI/agentbox) | Nix-built sovereign agent container for a single operator | Sibling and planned federation peer. Stratum reuses its protocols and several of its design lessons; it makes no feature-parity promise. |
 | [solid-pod-rs](https://github.com/DreamLab-AI/solid-pod-rs) | Rust-native Solid pod server with NIP-98 authentication | Runs unmodified inside every Stratum node as the pod store. |
-| [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) | Obsidian-vault knowledge graph engine with 3D and XR | Consumes each member's vault changes, isolated per member. |
-| [nostr-rust-forum](https://github.com/DreamLab-AI/nostr-rust-forum) | Decentralised Nostr forum in Rust | Carries the governance decisions that approve shared ontology changes. |
+| [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) | Obsidian-vault knowledge graph engine with 3D and XR | Planned consumer of each member’s vault changes in Step 5. |
+| [nostr-rust-forum](https://github.com/DreamLab-AI/nostr-rust-forum) | Decentralised Nostr forum in Rust | Planned forum for decisions on shared ontology changes in Step 5. |
 | [ontomark](https://github.com/DreamLab-AI/ontomark) | Ontologies in Markdown with OWL 2 EL reasoning | The format for the formal knowledge a node's members agree on. |
-| [loom](https://github.com/DreamLab-AI/loom) | Ontology node for the estate | A model endpoint a node can route to. |
+| [loom](https://github.com/DreamLab-AI/loom) | Ontology node for the estate | Candidate endpoint for the planned model gateway. |
 | [visioncraft](https://github.com/DreamLab-AI/visioncraft) | Engineering guidance and evidence-bound quality gates | The quality bar Stratum's code will be built to. |
 
 ### Stratum and Agentbox, side by side
@@ -443,7 +443,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 | Pod access | Operator-wide | Per member, by owner-signed grant |
 | Key custody | Operator and agent keys on the box | Member keys stay on member devices |
 | Build | Nix flake | Digest-pinned OCI images and Compose |
-| Status | Running | Steps 1 to 3b-3 released; `0.1.0-alpha.6` is current; 3b-3 not yet run on a host with real slots |
+| Status | Running | Steps 1 to 3b-3 released; `0.1.0-alpha.6` is current; real workspace slots verified with the corrected installer |
 
 **Federation with Agentbox is deferred.** Stratum's side is designed and will be proved against a fixture peer running Agentbox's unmodified bridge binary. The live exchange waits for changes on the Agentbox side: a peer relay, client mesh mode and an allowlist that can be reloaded at runtime.
 
@@ -454,6 +454,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 - **Backups.** Signing keys are archived only as `age`-encrypted files to post-quantum hybrid recipients. A restore is not accepted until every restored key answers a signing challenge.
 - **Audit.** Records are hash-chained, and the chain's tail is pinned in each backup so truncation shows.
 - **Workers.** Job containers run on a rootless daemon reserved for tenant workloads, under a different user from the node, with no network, no capabilities, a read-only root and no Docker socket anywhere a tenant process can reach. Built, and [checked from inside a job on the target host](docs/evidence/step-3/step-3b2-host-trial.md).
+- **Outbound access.** Job containers have no direct LAN or Internet route. The controller and gate also join edge networks. Host firewall policy governs their outbound access.
 - **Model traffic (planned).** API-key providers and local models go through the gateway with budgets. Subscription logins such as Claude Code talk to their vendor directly; the design confines them with an egress allowlist and reports them as unmetered.
 
 The full reasoning is in [ADR.md](docs/design/ADR.md), decisions D12 to D14.
@@ -467,11 +468,11 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 - [x] **Step 2 · Membership and pods.** Admit two test members by invitation behind the gate and prove they cannot reach each other's data. Released in `0.1.0-alpha.2`: [contract](docs/expectations/step-2.md).
 - [ ] **Public origin.** Serve the canonical name through a tunnel with TLS, and give the client a TLS transport. Until then everything runs on loopback.
 - [x] **Step 3a · Suspension and departure.** Suspend, resume, archive and remove a member without their key; a public profile document per pod; a size limit per pod. Released in `0.1.0-alpha.3`: [contract](docs/expectations/step-3a.md), [independent code review](docs/expectations/step-3a-code-review.md) answered, [run on the target host](docs/evidence/step-3/host-trial.md).
-- [ ] **Step 3b · Isolated work and revocation.** Run the same application image for both members on a separate tenant daemon under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and that suspension stops running work. The [contract](docs/expectations/step-3b.md) is settled after an [independent design review](docs/expectations/step-3b-design-review.md) and measurements on the host:
+- [x] **Step 3b · Isolated work and revocation.** Run the same application image for both members on a separate tenant daemon under owner-signed grants. Prove crash recovery, mid-flight grant withdrawal and that suspension stops running work. The [contract](docs/expectations/step-3b.md) is settled after an [independent design review](docs/expectations/step-3b-design-review.md) and measurements on the host:
   - **3b-1 · Keys behind the signer:** Released in `0.1.0-alpha.3`, passing end to end against all real binaries (`stratum-signer`, `stratumd`, `stratum-gate`, `solid-pod-rs-server`, `stratum`), with an [independent code review](docs/expectations/step-3b1-code-review.md) answered. [Run on the target host](docs/evidence/step-3/host-trial.md), including the upgrade from a Step 2 deployment.
   - **3b-2 · Isolated work:** `stratum-pod-proxy`, `stratum-runner`, the installation, job and lease flows and the rootless tenant daemon. Released in `0.1.0-alpha.4`, passing end to end against the real binaries, with an [independent code review](docs/evidence/step-3/step-3b2-review.md) answered. [Run on the target host](docs/evidence/step-3/step-3b2-host-trial.md) against a real tenant daemon: two members at once, the container profile, each limit attributed, isolation from inside a job, three crash points, withdrawal and suspension mid-job.
-  - **3b-3 · Workspace slots:** Fixed-size ext4 slots mounted at `/workspace`, markers, quarantine after a restore, and `wipe-workspace`. Released in `0.1.0-alpha.5`, passing end to end against a stand-in container engine. Both reviews are answered. Still to do: run on the target host with real slots.
-- [ ] **Step 4a · Federation transport.** Exchange messages node to node with a fixture peer; test outage, replay and trust withdrawal.
+  - **3b-3 · Workspace slots:** Fixed-size ext4 slots mounted at `/workspace`, markers, quarantine after a restore, and `wipe-workspace`. Released in `0.1.0-alpha.5`, passing end to end against a stand-in container engine. Both reviews are answered. The [real-slot trial](docs/evidence/step-3/step-3b3-host-trial.md) passed with the corrected host installer.
+- [ ] **Step 4a · Federation transport.** Start on the LAN. Exchange messages with a fixture peer over TLS and test outage, replay and trust withdrawal.
 - [ ] **Step 4b · Sessions, instructions and skills.** Per-member agent sessions with `stratum attach` over an authenticated stream.
 - [ ] **Step 4c · Memory and model routing.** One memory sidecar per member; the model gateway with budgets.
 - [ ] **Step 4e · Memory access from a federated node.** A member grants a named principal on a trusted peer access to chosen memory collections, carried over the federation transport. Needs 4a and 4c.

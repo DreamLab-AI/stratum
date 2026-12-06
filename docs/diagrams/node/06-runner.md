@@ -39,7 +39,7 @@ Read this topic to learn: what `serve` checks before it binds its socket; which 
 
 The wire types and the blocking client for `runner.sock` live in `stratum-work-wire`, which the controller links instead of the runner (`crates/stratum-work-wire/src/runner.rs:580`). The 32-hex identifiers it shares with the proxy and the controller (boot identifiers, epochs, leases) are one macro (`crates/stratum-work-wire/src/ids.rs:62`, `crates/stratum-work-wire/src/lease.rs:14`).
 
-Step 3b-2 is built on main and not yet proven end to end or on the host: the runner has been exercised against the fake engine and its in-process fake backend, not against a real tenant daemon. Not covered here: the controller's side of each call (NODE-09), the proxy the job talks to (NODE-07), the job library inside the container (NODE-08), the end-to-end flow (FLOW-07), and the tenant Compose project and host installer (DEP-02).
+Step 3b-2 shipped in alpha.4 and ran on two rootless daemons in the [host trial](../../evidence/step-3/step-3b2-host-trial.md). Not covered here: the controller's side of each call (NODE-09), the proxy the job talks to (NODE-07), the job library inside the container (NODE-08), the end-to-end flow (FLOW-07), and the tenant Compose project and host installer (DEP-02).
 
 ## For the business
 

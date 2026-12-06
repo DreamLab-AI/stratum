@@ -21,7 +21,7 @@ Step 3b-2 adds three things to the deployment of DEP-01. The node project in `de
 
 Read this topic to learn: which image each binary ships in and how the workspace build gets the new crates; who mounts which volume and which bind; which networks each service joins; what the tenant project runs and with which mounts; what each installer command does; and the order a fresh start and an upgrade must follow.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host: the installer's `check` on the target host, the tenant project and the bridges under Docker are the build plan's host wave (`docs/expectations/step-3b.md:625`). DEP-01 stays the record of the Step 3b-1 deployment; its panels on images, code sources, mounts and networks are frozen and succeeded here. The system the deployment carries is FLOW-07.
+Step 3b-2 shipped in alpha.4 and ran on two rootless daemons in the [host trial](../../evidence/step-3/step-3b2-host-trial.md). DEP-01 stays the record of the Step 3b-1 deployment; its panels on images, code sources, mounts and networks are frozen and succeeded here. The system the deployment carries is FLOW-07.
 
 ## For the business
 

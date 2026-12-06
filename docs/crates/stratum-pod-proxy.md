@@ -2,7 +2,7 @@
 
 The proxy between job containers and the gate, and its binary, `stratum-pod-proxy`. Unpublished (`publish = false`): it is built from this repository into the `pod-proxy` image and runs as the `proxy` service of the node's Compose project.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host.
+Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.
 
 Diagrams: [NODE-07, the pod proxy](../diagrams/node/07-pod-proxy.md) · [NODE-09, the proxy view](../diagrams/node/09-work-engine.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md) · [the Step 3b-2 deployment](../diagrams/deploy/02-step3b2-deployment.md)
 

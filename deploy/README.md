@@ -1,4 +1,4 @@
-# Running Stratum in containers (Step 3b-2)
+# Running Stratum in containers (through Step 3b-3)
 
 Two Compose projects on two Docker daemons:
 
@@ -189,6 +189,8 @@ stratum --key-file ./operator.nsec application add <manifest out>
 The probe, run with no command (as the runner runs every job), reads `reports-input/probe-plan.json` from the owner's pod, a JSON list of probe argument lists such as `[["mountinfo"], ["net"], ["refusals"], ["exit-with", "0"]]`, and writes each outcome to `probe/<installation>-<period>-<n>.json`, because a job container's output is not kept (logging is off). The report pauses between its read and its write while `reports-input/stratum-report.pause` exists (for the withdrawal tests), and between its write and its result report while `reports-input/stratum-report.pause-result` exists (for the crash after the result write).
 
 ## Workspace slots (3b-3)
+
+The [real-slot trial](../docs/evidence/step-3/step-3b3-host-trial.md) used alpha.6 images with the host installer from `94ce9b6`. For new slots on btrfs use that installer or later so ext4 formatting preserves the preallocated backing file.
 
 A workspace is a directory a member's jobs keep between runs: one slot per member, of a fixed usable size, mounted into that member's job containers at `/workspace` and into nobody else's. A node has none until root makes them. Without slots everything above runs unchanged, and an installation that asks for a workspace is refused with `workspace_unavailable`.
 

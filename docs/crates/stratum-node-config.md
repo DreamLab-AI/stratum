@@ -64,7 +64,7 @@ The six membership and pod settings above were added in Step 2, and `membership.
 
 ## Step 3b-2 additions
 
-Step 3b-2 is built on main and not yet proven end to end or on the host. Six fields, each applied live, in schema version 1 (the public configuration hash changes through its field list):
+Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks. Six fields, each applied live, in schema version 1 (the public configuration hash changes through its field list):
 
 | Setting | Range | Default | Meaning |
 |---|---|---|---|
@@ -75,4 +75,4 @@ Step 3b-2 is built on main and not yet proven end to end or on the host. Six fie
 | `limits.job_max_timeout_secs` | 240 to 43,200 | 3600 | The run-time ceiling |
 | `runner.max_concurrent_jobs` | 1 to 256 | 4 | How many leases may be current at once, counted by the controller at claim |
 
-The runner's own ceilings are its flags, set separately in the tenant Compose file; nothing keeps the two in step. `limits.workspace_bytes_per_tenant` is Step 3b-3 and not in the schema.
+The runner's own ceilings are its flags, set separately in the tenant Compose file; nothing keeps the two in step. Step 3b-3 adds `limits.workspace_bytes_per_tenant`, which defaults to 10 GiB of usable capacity.

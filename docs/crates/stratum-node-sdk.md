@@ -2,7 +2,7 @@
 
 The library a job links to talk to its lease socket. Unpublished (`publish = false`) at this step: it is built from this repository into job images such as `stratum-report`.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host.
+Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.
 
 Diagrams: [NODE-08, the job library and the report](../diagrams/node/08-sdk-report.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md)
 

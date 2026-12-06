@@ -44,7 +44,7 @@ The engine drives the store's job and lease rows (NODE-01), speaks to the runner
 
 Read this topic to learn: how the workers are woken; how a period becomes a job and a job a claimed lease; the order of a launch; what reconcile concludes from a list and when an empty list proves anything; the job and lease states the engine moves; how a result is recorded once; how the proxy view tracks one proxy and decides when it holds a lease; what `enforced` is made of; what the enforcement worker does for each cause; how a withdrawn key is destroyed; and what readiness adds.
 
-Step 3b-2 is built on main and not yet proven end to end or on the host; the engine has been tested against the work-wire doubles and the fake engine. The rest of the controller is NODE-03; the processes on the other side are NODE-06 (runner) and NODE-07 (proxy); the flow end to end is FLOW-07.
+Step 3b-2 is released in alpha.4 and exercised on the target host; the engine has been tested against the work-wire doubles and the fake engine. The rest of the controller is NODE-03; the processes on the other side are NODE-06 (runner) and NODE-07 (proxy); the flow end to end is FLOW-07.
 
 ## For the business
 
