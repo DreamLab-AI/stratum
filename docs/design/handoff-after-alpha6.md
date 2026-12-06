@@ -1,6 +1,6 @@
 # Handoff after `0.1.0-alpha.6`
 
-The target node runs `0.1.0-alpha.6` on loopback. Steps 1 through 3b-3 have shipped. The next implementation target is federation between two LAN peers.
+The target node runs `0.1.0-alpha.6` on loopback. Steps 1 through 3b-3 have shipped. The next trial is a local member working inside a Stratum container on the single-operator host. Run the two-node LAN federation test last. This trial order supersedes the earlier federation-first sequence.
 
 ## Release and host evidence
 
@@ -8,9 +8,23 @@ The target node runs `0.1.0-alpha.6` on loopback. Steps 1 through 3b-3 have ship
 - The single-operator upgrade trial verified claim, configuration, runner restart and the alpha.5 to alpha.6 upgrade. Separate host trials covered [membership, backup and restore](../evidence/step-3/host-trial.md) and [jobs on two rootless daemons](../evidence/step-3/step-3b2-host-trial.md). The latter report identifies the timed withdrawal probe and installation-restore scenario omitted from that trial.
 - The [workspace trial](../evidence/step-3/step-3b3-host-trial.md) passed E3b.36a and E3b.37a with three 1 GiB slots, including per-member mounts, disk exhaustion, quarantine after restore and wipe. The main node subsequently passed the installer checks with eight 10 GiB slots. Review the alpha.5 hardening scope before admitting another operational member.
 
-## Next build: Step 4a
+## Pick up here: local interactive workspace (Step 4b)
 
-Draft the federation contract around a fixture peer and the Agentbox wire profile. Exercise delivery, outage, replay and trust withdrawal. The first two-node deployment is planned for the LAN with a TLS relay trusted by both peers. Public ingress is parked. Live Agentbox exchange has separate upstream dependencies.
+The operator wants to work from the host terminal in persistent tmux panes inside their own Stratum workspace, as they do in Agentbox. Alpha.6 has batch jobs and workspace storage. The member CLI, runner and workspace worker still need the interactive attach path described in the [session design](agent-runtime.md#direct-tmux-attach-and-session-plane).
+
+Start with one admitted trial member on the single-operator deployment. Check local readiness and the member’s workspace allocation before changing the deployment. Use the member identity for the workflow. Keep the administrator API on loopback and public ingress disabled.
+
+The first slice is complete when these checks pass on the trial host:
+
+1. From a host terminal the member runs `stratum attach`. It authenticates the member and starts or resumes a private tmux server inside that member’s workspace worker. The shell opens in the member’s mounted `/workspace`.
+2. In one pane the member creates a file and starts a long-running command. They open a second pane, detach, and reconnect from a fresh terminal. Both panes, the file and the original process are still there.
+3. A different member cannot attach to that workspace or read its panes. Suspending its owner closes the live attachment, stops the workspace worker and refuses reattachment. After resumption the member can open a fresh session and read the saved file.
+
+Record the host-side invocation and observed results so the operator can repeat the workflow. The shell and tmux must run inside the tenant boundary. A host tmux session running the CLI is useful for administration but does not exercise this feature.
+
+## Final deployment test: LAN federation (Step 4a)
+
+After the local workflows, exercise the federation transport against a fixture peer, then run the two-node LAN test with a TLS relay trusted by both peers. Cover delivery, outage, replay and trust withdrawal. Live Agentbox exchange has separate upstream dependencies.
 
 Two design proposals still need a decision: use administrator-signed peer introduction and withdrawal requests that bind both node identities, and keep peer agreements and their audit history in SQLite with global federation settings in node configuration.
 
