@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets/stratum-hero.svg" alt="Stratum: a multi-tenant sovereign node. Five stacked layers: tenants, gate, pods, signer, workers. Pre-release 0.1.0-alpha.5, loopback only. Build steps 1 to 3b-3 are released; 3b-3, workspace slots, has not yet run on a host with real slots." width="100%">
+  <img src="assets/stratum-hero.svg" alt="Stratum: a multi-tenant sovereign node. Five stacked layers: tenants, gate, pods, signer, workers. Pre-release 0.1.0-alpha.6, loopback only. Build steps 1 to 3b-3 are released; 3b-3, workspace slots, has not yet run on a host with real slots." width="100%">
 </p>
 
 <p align="center">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-e8a86b?style=for-the-badge">
-  <img alt="Release: 0.1.0-alpha.5" src="https://img.shields.io/badge/release-0.1.0--alpha.5-f4d9a0?style=for-the-badge">
+  <img alt="Release: 0.1.0-alpha.6" src="https://img.shields.io/badge/release-0.1.0--alpha.6-f4d9a0?style=for-the-badge">
   <a href="LICENSE"><img alt="Licence: AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-3fb8a5?style=for-the-badge"></a>
 </p>
 
@@ -17,7 +17,7 @@
   <img alt="TLS 1.3 with hybrid ML-KEM key exchange" src="https://img.shields.io/badge/TLS%201.3-hybrid%20ML--KEM-2e86c1?style=flat-square">
   <img alt="Workers: rootless OCI" src="https://img.shields.io/badge/workers-rootless%20OCI-2496ed?style=flat-square&logo=docker&logoColor=white">
   <img alt="Obsidian vault sync, planned" src="https://img.shields.io/badge/Obsidian-vault%20sync%20planned-7c3aed?style=flat-square&logo=obsidian&logoColor=white">
-  <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.5" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.5-b7410e?style=flat-square&logo=rust"></a>
+  <a href="https://crates.io/crates/stratum-node-cli"><img alt="crates.io: 0.1.0-alpha.6" src="https://img.shields.io/badge/crates.io-0.1.0--alpha.6-b7410e?style=flat-square&logo=rust"></a>
   <img alt="Last commit" src="https://img.shields.io/github/last-commit/DreamLab-AI/stratum?style=flat-square">
   <img alt="Open issues" src="https://img.shields.io/github/issues/DreamLab-AI/stratum?style=flat-square">
 </p>
@@ -37,7 +37,7 @@ It is the multi-tenant sibling of [Agentbox](https://github.com/DreamLab-AI/agen
 </p>
 
 > [!WARNING]
-> **Stratum is a pre-release.** The current release is `0.1.0-alpha.5`, and it runs on loopback only: there is no public origin yet. What is built is listed under [What works today](#what-works-today); each part passes end to end against the real binaries, has had an independent code review answered, and has run on the target host. Build the images from the `v0.1.0-alpha.5` tag or later: the `v0.1.0-alpha.4` tag has three deployment defects the host run found, and the weaknesses listed under [Hardened in `0.1.0-alpha.5`](#hardened-in-010-alpha5). Everything else in this document is design: sections describing later steps say what the design commits to building, and interfaces may change.
+> **Stratum is a pre-release.** The current release is `0.1.0-alpha.6`, and it runs on loopback only: there is no public origin yet. What is built is listed under [What works today](#what-works-today); each part passes end to end against the real binaries, has had an independent code review answered, and has run on the target host. Build the images from the `v0.1.0-alpha.6` tag or later: the `v0.1.0-alpha.4` tag has three deployment defects the host run found, and the weaknesses listed under [Hardened in `0.1.0-alpha.5`](#hardened-in-010-alpha5); the `v0.1.0-alpha.5` tag leaves the tenant runner unable to start on a freshly prepared host (see [Fixed in `0.1.0-alpha.6`](#fixed-in-010-alpha6)). Everything else in this document is design: sections describing later steps say what the design commits to building, and interfaces may change.
 
 ## What works today
 
@@ -127,6 +127,16 @@ An outside review of the code released in `0.1.0-alpha.4` found four weaknesses.
 | **Administrator requests** | Application approve, withdraw, reapprove and disable now name the node in the signed body, like every other administrator request, so one captured on one node cannot be replayed on another. This changes the request types in `stratum-node-core`. |
 | **Signer stalls** | No member or installation route holds the node's main lock while it waits for the signer, so a stalled signer no longer freezes readiness and every other request. |
 
+### Fixed in `0.1.0-alpha.6`
+
+A trial run on a second host found one deployment defect and four rough edges. They are the only changes from `0.1.0-alpha.5`; the code changes are in the runner and the node's setup page, and the host script and its documentation.
+
+| | |
+|---|---|
+| **Tenant cgroup slice** | The runner bind-mounts the tenant manager's `user.slice` cgroup, which systemd creates only when a unit first lands in it, so a freshly prepared host (and a host after a reboot) could not start the runner. `stratum-host.sh prepare` now writes a drop-in that starts the slice before the tenant daemon, and `check` and `undo` cover it. Running `prepare` again repairs a host prepared with `0.1.0-alpha.5`. |
+| **Runner socket** | A runner that stops cleanly removes its own `runner.sock`, so `stratum-host.sh undo` finds the bridge empty. A killed runner still leaves it; the next start replaces it. |
+| **Setup page** | The node DID wraps at phone width instead of scrolling the page sideways; a preview that finds problems with the values withholds the printed commands until the next edit; `/favicon.ico` answers with an empty 204 instead of a 404. |
+
 Not here yet: federation, agent sessions/memory/model routing, Obsidian sync, TLS or any remote access. See the [roadmap](#roadmap).
 
 <p align="center">
@@ -210,9 +220,9 @@ dc restart node
 **7. Start the runner.** It runs on the tenant daemon, as the tenant daemon user, and needs the node's identity. Build its image and the report application's, and save both where the tenant daemon user can read them:
 
 ```sh
-docker build -f deploy/Dockerfile --target runner -t stratum-runner:0.1.0-alpha.5 .
-docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.5 .
-docker save -o <archives>/images.tar stratum-runner:0.1.0-alpha.5 stratum-report:0.1.0-alpha.5
+docker build -f deploy/Dockerfile --target runner -t stratum-runner:0.1.0-alpha.6 .
+docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.6 .
+docker save -o <archives>/images.tar stratum-runner:0.1.0-alpha.6 stratum-report:0.1.0-alpha.6
 cp deploy/tenant-compose.yml deploy/examples/tenant.env.example <archives>/
 ```
 
@@ -222,7 +232,7 @@ Then, as the tenant daemon user (with `DOCKER_HOST` pointing at that user's own 
 docker load -i <archives>/images.tar
 cp <archives>/tenant-compose.yml <archives>/tenant.env.example . && mv tenant.env.example tenant.env   # then edit it
 docker compose -f tenant-compose.yml --env-file tenant.env up -d
-docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.5    # keep this for step 10
+docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.6    # keep this for step 10
 ```
 
 Until the runner answers, the node reports `degraded`: that is expected. Now, back as the node's administrator, check:
@@ -433,7 +443,7 @@ Stratum is part of the [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) e
 | Pod access | Operator-wide | Per member, by owner-signed grant |
 | Key custody | Operator and agent keys on the box | Member keys stay on member devices |
 | Build | Nix flake | Digest-pinned OCI images and Compose |
-| Status | Running | Steps 1 to 3b-3 released as `0.1.0-alpha.5`; 3b-3 not yet run on a host with real slots |
+| Status | Running | Steps 1 to 3b-3 released; `0.1.0-alpha.6` is current; 3b-3 not yet run on a host with real slots |
 
 **Federation with Agentbox is deferred.** Stratum's side is designed and will be proved against a fixture peer running Agentbox's unmodified bridge binary. The live exchange waits for changes on the Agentbox side: a peer relay, client mesh mode and an allowlist that can be reloaded at runtime.
 
@@ -473,7 +483,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 
 ## Crates
 
-Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.5`. The others are internal to the node.
+Three crates are on [crates.io](https://crates.io/) at `0.1.0-alpha.6`. The others are internal to the node.
 
 | Crate | Purpose | |
 |---|---|---|

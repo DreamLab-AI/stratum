@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.5 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.6 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -128,6 +128,14 @@ curl -s http://127.0.0.1:7460/readyz
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
 
+## Upgrading from `0.1.0-alpha.5`
+
+`0.1.0-alpha.6` changes the runner, the node's setup page and `deploy/host/stratum-host.sh`; the state volumes, keys and configuration are untouched, so the node keeps its identity and revision.
+
+1. Load the new images: the node project's into the node daemon, the tenant project's (`stratum-runner`, `stratum-report`) into the tenant daemon. `stratum-host.sh prepare --image <alpha.6 tenant archive>` does the second; without it item 8 reports the old archive as present.
+2. Re-run `stratum-host.sh prepare` from the alpha.6 export. It writes the `docker.service` drop-in that starts the tenant manager's `user.slice` (item 5, "tenant cgroup slice") and changes nothing else on a host that already passes `check`.
+3. Bring both projects up from the alpha.6 `deploy/` directory. `/readyz` then reports `0.1.0-alpha.6` and the build lock of the new `deploy/Cargo.lock`.
+
 ## Host preparation (3b-2)
 
 The bridges, the tenant daemon user and its rootless daemon are prepared by root on the host with `deploy/host/stratum-host.sh`: `check`, then `prepare --dry-run`, then `prepare`, then `check` again. [`deploy/host/README.md`](host/README.md) has the arguments, what each item creates and how `undo` reverses it; its "Paths the script derives" table gives the two bridge paths the env files above must use. Nothing host-specific (users, UIDs, the bridge parent, the tenant runtime directory) is written in either Compose file: each is a variable.
@@ -162,19 +170,19 @@ The runner refuses to start if the tenant daemon reports `live-restore` on, a cg
 The report application and the test probe are job images, built from this repository on the node's daemon and loaded into the tenant daemon by the administrator, as the tenant daemon user (contract, "Catalogue, manifest, consent"; host preparation item 8, which `prepare --image` also does):
 
 ```sh
-docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.5 .
-docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.5 .
-docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.5
-docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.5
+docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.6 .
+docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.6 .
+docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.6
+docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.6
 # then, as the tenant daemon user:
 docker load -i <archives>/report.tar
-docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.5   # the image ID to approve
+docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.6   # the image ID to approve
 ```
 
 Neither image declares a `VOLUME` (the runner and approval refuse one that does). Each has a manifest in `crates/stratum-report/manifests/` (`report.json`, `probe.json`); its `image_id` is a zero digest until the image is built. Put the loaded image's ID in before approving:
 
 ```sh
-jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.5)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
+jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.6)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
 stratum --key-file ./operator.nsec application add <manifest out>
 ```
 

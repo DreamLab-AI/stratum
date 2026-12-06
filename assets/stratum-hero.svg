@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-labelledby="t d">
   <title id="t">Stratum: a multi-tenant sovereign node</title>
-  <desc id="d">Five stacked layers labelled tenants, gate, pods, signer and workers, with a request travelling down through them. Pre-release 0.1.0-alpha.5, loopback only. Build steps 1, 2, 3a, 3b-1, 3b-2 and 3b-3 are released; 3b-3 awaits its host run on real slots; 4 and 5 are to come.</desc>
+  <desc id="d">Five stacked layers labelled tenants, gate, pods, signer and workers, with a request travelling down through them. Pre-release 0.1.0-alpha.6, loopback only. Build steps 1, 2, 3a, 3b-1, 3b-2 and 3b-3 are released; 3b-3 awaits its host run on real slots; 4 and 5 are to come.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
