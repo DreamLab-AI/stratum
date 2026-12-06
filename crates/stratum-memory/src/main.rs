@@ -1,19 +1,49 @@
 //! `stratum-memory`: per-tenant MCP memory server over a Unix domain socket,
-//! backed by that tenant's dedicated database and role in `RuVector` Postgres
-//! (Step 4c / R13).
+//! backed by `RuVector` Postgres (Step 4c / R13).
+//!
+//! Supports both Stratum's standalone per-tenant `memory_entries` schema and
+//! shared `AgentBox` `ruvector-postgres` databases (`id`, `value jsonb`,
+//! `metadata jsonb`, `embedding ruvector(384)`), with optional OpenAI-compatible
+//! `/v1/embeddings` (e.g. local Xinference `bge-small-en-v1.5`) for HNSW vector
+//! search.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio_postgres::{Client, NoTls};
 
 const SERVER_NAME: &str = "stratum-memory";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SchemaArg {
+    /// Detect `AgentBox` (`embedding ruvector`) vs Stratum standalone schema.
+    Auto,
+    /// Stratum standalone per-tenant `memory_entries` table.
+    Stratum,
+    /// Existing `AgentBox` `ruvector-postgres` `public.memory_entries` table.
+    Agentbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaMode {
+    Stratum,
+    AgentBox,
+}
+
+impl SchemaMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stratum => "stratum",
+            Self::AgentBox => "agentbox",
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -33,21 +63,42 @@ struct Args {
     /// Postgres port.
     #[arg(long, env = "STRATUM_MEMORY_PG_PORT", default_value_t = 5432)]
     pg_port: u16,
-    /// Tenant's dedicated Postgres database name.
+    /// Postgres database name.
     #[arg(long, env = "STRATUM_MEMORY_PG_DB")]
     pg_db: String,
-    /// Tenant's dedicated least-privilege Postgres user.
+    /// Postgres user.
     #[arg(long, env = "STRATUM_MEMORY_PG_USER")]
     pg_user: String,
-    /// Path to a 0600 file containing the tenant role's Postgres password.
+    /// Path to a 0600 file containing the Postgres password.
     #[arg(long, env = "STRATUM_MEMORY_PG_PASSWORD_FILE")]
     pg_password_file: PathBuf,
+    /// Table schema mode (`auto`, `stratum`, or `agentbox`).
+    #[arg(long, env = "STRATUM_MEMORY_SCHEMA", value_enum, default_value_t = SchemaArg::Auto)]
+    schema: SchemaArg,
+    /// Optional HTTP OpenAI-compatible embeddings endpoint
+    /// (e.g. `http://127.0.0.1:9997/v1/embeddings`).
+    #[arg(long, env = "STRATUM_MEMORY_EMBED_URL")]
+    embed_url: Option<String>,
+    /// Embedding model name sent to `--embed-url`.
+    #[arg(
+        long,
+        env = "STRATUM_MEMORY_EMBED_MODEL",
+        default_value = "bge-small-en-v1.5"
+    )]
+    embed_model: String,
+    /// `source_type` tag written on inserts in `agentbox` schema mode.
+    #[arg(long, env = "STRATUM_MEMORY_SOURCE_TYPE", default_value = "stratum")]
+    source_type: String,
 }
 
 struct MemoryState {
     db: Client,
     pg_db: String,
     ruvector_available: bool,
+    schema_mode: SchemaMode,
+    embed_url: Option<String>,
+    embed_model: String,
+    source_type: String,
 }
 
 #[tokio::main]
@@ -75,11 +126,15 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let ruvector_available = init_schema(&client).await?;
+    let (ruvector_available, schema_mode) = init_schema(&client, args.schema).await?;
     let state = Arc::new(MemoryState {
         db: client,
         pg_db: args.pg_db,
         ruvector_available,
+        schema_mode,
+        embed_url: args.embed_url,
+        embed_model: args.embed_model,
+        source_type: args.source_type,
     });
 
     if let Some(parent) = args.socket.parent() {
@@ -94,7 +149,9 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         socket = %args.socket.display(),
         db = %state.pg_db,
+        schema = state.schema_mode.as_str(),
         ruvector = state.ruvector_available,
+        embed_url = state.embed_url.as_deref().unwrap_or("none"),
         "stratum-memory MCP sidecar listening"
     );
 
@@ -119,7 +176,7 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn init_schema(db: &Client) -> anyhow::Result<bool> {
+async fn init_schema(db: &Client, requested: SchemaArg) -> anyhow::Result<(bool, SchemaMode)> {
     let ruvector_available: bool = db
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'ruvector')",
@@ -128,24 +185,51 @@ async fn init_schema(db: &Client) -> anyhow::Result<bool> {
         .await
         .is_ok_and(|row| row.get(0));
 
-    db.batch_execute(
-        "CREATE TABLE IF NOT EXISTS memory_entries (
-            namespace  TEXT NOT NULL DEFAULT 'default',
-            key        TEXT NOT NULL,
-            value      TEXT NOT NULL,
-            tags       TEXT[] NOT NULL DEFAULT '{}',
-            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-            tsv        tsvector GENERATED ALWAYS AS (
-                to_tsvector('english', coalesce(key, '') || ' ' || coalesce(value, ''))
-            ) STORED,
-            PRIMARY KEY (namespace, key)
-        );
-        CREATE INDEX IF NOT EXISTS memory_entries_tsv_idx ON memory_entries USING GIN (tsv);
-        CREATE INDEX IF NOT EXISTS memory_entries_updated_idx ON memory_entries (namespace, updated_at DESC);",
-    )
-    .await?;
-    Ok(ruvector_available)
+    let has_agentbox_embedding: bool = db
+        .query_one(
+            "SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'memory_entries'
+                  AND column_name = 'embedding'
+             )",
+            &[],
+        )
+        .await
+        .is_ok_and(|row| row.get(0));
+
+    let mode = match requested {
+        SchemaArg::Auto => {
+            if has_agentbox_embedding {
+                SchemaMode::AgentBox
+            } else {
+                SchemaMode::Stratum
+            }
+        }
+        SchemaArg::Stratum => SchemaMode::Stratum,
+        SchemaArg::Agentbox => SchemaMode::AgentBox,
+    };
+
+    if mode == SchemaMode::Stratum {
+        db.batch_execute(
+            "CREATE TABLE IF NOT EXISTS memory_entries (
+                namespace  TEXT NOT NULL DEFAULT 'default',
+                key        TEXT NOT NULL,
+                value      TEXT NOT NULL,
+                tags       TEXT[] NOT NULL DEFAULT '{}',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                tsv        tsvector GENERATED ALWAYS AS (
+                    to_tsvector('english', coalesce(key, '') || ' ' || coalesce(value, ''))
+                ) STORED,
+                PRIMARY KEY (namespace, key)
+            );
+            CREATE INDEX IF NOT EXISTS memory_entries_tsv_idx ON memory_entries USING GIN (tsv);
+            CREATE INDEX IF NOT EXISTS memory_entries_updated_idx ON memory_entries (namespace, updated_at DESC);",
+        )
+        .await?;
+    }
+    Ok((ruvector_available, mode))
 }
 
 async fn serve_connection(stream: UnixStream, state: Arc<MemoryState>) -> anyhow::Result<()> {
@@ -252,7 +336,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "memory_store",
-            "description": "Store or update a durable memory entry in this tenant's isolated RuVector Postgres database.",
+            "description": "Store or update a durable memory entry in RuVector Postgres.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -266,7 +350,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_search",
-            "description": "Search this tenant's isolated memory entries by keywords.",
+            "description": "Search memory entries semantically (when embeddings are enabled) or by keywords.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -291,7 +375,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_list",
-            "description": "List recent memory entries in this tenant's database.",
+            "description": "List recent memory entries in the connected RuVector database.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -314,7 +398,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_health",
-            "description": "Report tenant memory database status, entry count, RuVector extension state, and embedding status.",
+            "description": "Report memory database status, schema mode, entry count, RuVector extension state, and embedding status.",
             "inputSchema": { "type": "object", "properties": {} }
         }
     ])
@@ -349,17 +433,70 @@ async fn tool_store(state: &MemoryState, args: &Value) -> anyhow::Result<Value> 
                 .collect()
         })
         .unwrap_or_default();
-    state
-        .db
-        .execute(
-            "INSERT INTO memory_entries (namespace, key, value, tags) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (namespace, key) DO UPDATE SET \
-               value = EXCLUDED.value, tags = EXCLUDED.tags, updated_at = now()",
-            &[&ns, &key, &value, &tags],
-        )
-        .await?;
-    Ok(json!({ "stored": true, "namespace": ns, "key": key }))
+
+    match state.schema_mode {
+        SchemaMode::Stratum => {
+            state
+                .db
+                .execute(
+                    "INSERT INTO memory_entries (namespace, key, value, tags) \
+                     VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT (namespace, key) DO UPDATE SET \
+                       value = EXCLUDED.value, tags = EXCLUDED.tags, updated_at = now()",
+                    &[&ns, &key, &value, &tags],
+                )
+                .await?;
+            Ok(json!({ "stored": true, "namespace": ns, "key": key }))
+        }
+        SchemaMode::AgentBox => {
+            let id = format!("{}:{ns}:{key}", state.source_type);
+            let value_json = encode_jsonb_value(value);
+            let metadata_json = if tags.is_empty() {
+                "{}".to_owned()
+            } else {
+                serde_json::to_string(&json!({ "tags": tags }))?
+            };
+            let embed_input = format!("{ns} {key} {value}");
+            let embedding_literal = maybe_embed(state, &embed_input).await;
+            let embedded = embedding_literal.is_some();
+
+            if let Some(vec_str) = embedding_literal {
+                state
+                    .db
+                    .execute(
+                        "INSERT INTO memory_entries (id, namespace, key, value, source_type, metadata, embedding) \
+                         VALUES ($1, $2, $3, $4::text::jsonb, $5, $6::text::jsonb, $7::text::ruvector(384)) \
+                         ON CONFLICT (id) DO UPDATE SET \
+                           value = EXCLUDED.value, \
+                           metadata = EXCLUDED.metadata, \
+                           embedding = EXCLUDED.embedding, \
+                           updated_at = NOW()",
+                        &[&id, &ns, &key, &value_json, &state.source_type, &metadata_json, &vec_str],
+                    )
+                    .await?;
+            } else {
+                state
+                    .db
+                    .execute(
+                        "INSERT INTO memory_entries (id, namespace, key, value, source_type, metadata) \
+                         VALUES ($1, $2, $3, $4::text::jsonb, $5, $6::text::jsonb) \
+                         ON CONFLICT (id) DO UPDATE SET \
+                           value = EXCLUDED.value, \
+                           metadata = EXCLUDED.metadata, \
+                           updated_at = NOW()",
+                        &[&id, &ns, &key, &value_json, &state.source_type, &metadata_json],
+                    )
+                    .await?;
+            }
+            Ok(json!({
+                "stored": true,
+                "id": id,
+                "namespace": ns,
+                "key": key,
+                "embedded": embedded,
+            }))
+        }
+    }
 }
 
 async fn tool_retrieve(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
@@ -368,22 +505,53 @@ async fn tool_retrieve(state: &MemoryState, args: &Value) -> anyhow::Result<Valu
         .get("namespace")
         .and_then(Value::as_str)
         .unwrap_or("default");
-    let row = state
-        .db
-        .query_opt(
-            "SELECT namespace, key, value, tags FROM memory_entries WHERE namespace = $1 AND key = $2",
-            &[&ns, &key],
-        )
-        .await?;
-    match row {
-        Some(r) => Ok(json!({
-            "found": true,
-            "namespace": r.get::<_, String>(0),
-            "key": r.get::<_, String>(1),
-            "value": r.get::<_, String>(2),
-            "tags": r.get::<_, Vec<String>>(3),
-        })),
-        None => Ok(json!({ "found": false, "namespace": ns, "key": key })),
+
+    match state.schema_mode {
+        SchemaMode::Stratum => {
+            let row = state
+                .db
+                .query_opt(
+                    "SELECT namespace, key, value, tags FROM memory_entries WHERE namespace = $1 AND key = $2",
+                    &[&ns, &key],
+                )
+                .await?;
+            Ok(match row {
+                Some(r) => json!({
+                    "found": true,
+                    "namespace": r.get::<_, String>(0),
+                    "key": r.get::<_, String>(1),
+                    "value": r.get::<_, String>(2),
+                    "tags": r.get::<_, Vec<String>>(3),
+                }),
+                None => json!({ "found": false, "namespace": ns, "key": key }),
+            })
+        }
+        SchemaMode::AgentBox => {
+            let row = state
+                .db
+                .query_opt(
+                    "SELECT namespace, key, value::text, COALESCE(metadata::text, '{}'), COALESCE(source_type, '') \
+                     FROM memory_entries \
+                     WHERE namespace = $1 AND key = $2 \
+                     ORDER BY updated_at DESC LIMIT 1",
+                    &[&ns, &key],
+                )
+                .await?;
+            Ok(match row {
+                Some(r) => {
+                    let meta = parse_json_or_null(&r.get::<_, String>(3));
+                    json!({
+                        "found": true,
+                        "namespace": r.get::<_, String>(0),
+                        "key": r.get::<_, String>(1),
+                        "value": decode_jsonb_text(&r.get::<_, Option<String>>(2).unwrap_or_default()),
+                        "source_type": r.get::<_, String>(4),
+                        "metadata": meta,
+                    })
+                }
+                None => json!({ "found": false, "namespace": ns, "key": key }),
+            })
+        }
     }
 }
 
@@ -395,6 +563,19 @@ async fn tool_search(state: &MemoryState, args: &Value) -> anyhow::Result<Value>
         .and_then(Value::as_i64)
         .unwrap_or(10)
         .clamp(1, 50);
+
+    match state.schema_mode {
+        SchemaMode::Stratum => tool_search_stratum(state, query, ns, limit).await,
+        SchemaMode::AgentBox => tool_search_agentbox(state, query, ns, limit).await,
+    }
+}
+
+async fn tool_search_stratum(
+    state: &MemoryState,
+    query: &str,
+    ns: Option<&str>,
+    limit: i64,
+) -> anyhow::Result<Value> {
     let like = format!("%{query}%");
     let rows = if let Some(ns) = ns {
         state
@@ -434,7 +615,98 @@ async fn tool_search(state: &MemoryState, args: &Value) -> anyhow::Result<Value>
             })
         })
         .collect();
-    Ok(json!({ "count": results.len(), "results": results }))
+    Ok(json!({ "count": results.len(), "mode": "fulltext", "results": results }))
+}
+
+async fn tool_search_agentbox(
+    state: &MemoryState,
+    query: &str,
+    ns: Option<&str>,
+    limit: i64,
+) -> anyhow::Result<Value> {
+    if let Some(vec_str) = maybe_embed(state, query).await {
+        let rows = if let Some(ns) = ns {
+            state
+                .db
+                .query(
+                    "WITH ns AS ( \
+                        SELECT namespace, key, value, source_type, embedding \
+                        FROM memory_entries \
+                        WHERE embedding IS NOT NULL AND namespace = $2 \
+                     ) \
+                     SELECT namespace, key, value::text, COALESCE(source_type, ''), \
+                            (1.0 - (embedding <=> $1::text::ruvector(384)))::float8 AS score \
+                     FROM ns \
+                     ORDER BY embedding <=> $1::text::ruvector(384) \
+                     LIMIT $3",
+                    &[&vec_str, &ns, &limit],
+                )
+                .await?
+        } else {
+            state
+                .db
+                .query(
+                    "SELECT namespace, key, value::text, COALESCE(source_type, ''), \
+                            (1.0 - (embedding <=> $1::text::ruvector(384)))::float8 AS score \
+                     FROM memory_entries \
+                     WHERE embedding IS NOT NULL \
+                     ORDER BY embedding <=> $1::text::ruvector(384) \
+                     LIMIT $2",
+                    &[&vec_str, &limit],
+                )
+                .await?
+        };
+        let results: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "namespace": r.get::<_, String>(0),
+                    "key": r.get::<_, String>(1),
+                    "value": decode_jsonb_text(&r.get::<_, Option<String>>(2).unwrap_or_default()),
+                    "source_type": r.get::<_, String>(3),
+                    "score": r.get::<_, f64>(4),
+                })
+            })
+            .collect();
+        return Ok(json!({ "count": results.len(), "mode": "vector-hnsw", "results": results }));
+    }
+
+    let like = format!("%{query}%");
+    let rows = if let Some(ns) = ns {
+        state
+            .db
+            .query(
+                "SELECT namespace, key, value::text, COALESCE(source_type, '') \
+                 FROM memory_entries \
+                 WHERE namespace = $1 AND (key ILIKE $2 OR value::text ILIKE $2) \
+                 ORDER BY updated_at DESC LIMIT $3",
+                &[&ns, &like, &limit],
+            )
+            .await?
+    } else {
+        state
+            .db
+            .query(
+                "SELECT namespace, key, value::text, COALESCE(source_type, '') \
+                 FROM memory_entries \
+                 WHERE key ILIKE $1 OR value::text ILIKE $1 \
+                 ORDER BY updated_at DESC LIMIT $2",
+                &[&like, &limit],
+            )
+            .await?
+    };
+    let results: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "namespace": r.get::<_, String>(0),
+                "key": r.get::<_, String>(1),
+                "value": decode_jsonb_text(&r.get::<_, Option<String>>(2).unwrap_or_default()),
+                "source_type": r.get::<_, String>(3),
+            })
+        })
+        .collect();
+    Ok(json!({ "count": results.len(), "mode": "keyword-fallback", "results": results }))
 }
 
 async fn tool_list(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
@@ -444,37 +716,77 @@ async fn tool_list(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
         .and_then(Value::as_i64)
         .unwrap_or(20)
         .clamp(1, 100);
-    let rows = if let Some(ns) = ns {
-        state
-            .db
-            .query(
-                "SELECT namespace, key, value, tags FROM memory_entries \
-                 WHERE namespace = $1 ORDER BY updated_at DESC LIMIT $2",
-                &[&ns, &limit],
-            )
-            .await?
-    } else {
-        state
-            .db
-            .query(
-                "SELECT namespace, key, value, tags FROM memory_entries \
-                 ORDER BY updated_at DESC LIMIT $1",
-                &[&limit],
-            )
-            .await?
-    };
-    let entries: Vec<Value> = rows
-        .into_iter()
-        .map(|r| {
-            json!({
-                "namespace": r.get::<_, String>(0),
-                "key": r.get::<_, String>(1),
-                "value": r.get::<_, String>(2),
-                "tags": r.get::<_, Vec<String>>(3),
-            })
-        })
-        .collect();
-    Ok(json!({ "count": entries.len(), "entries": entries }))
+
+    match state.schema_mode {
+        SchemaMode::Stratum => {
+            let rows = if let Some(ns) = ns {
+                state
+                    .db
+                    .query(
+                        "SELECT namespace, key, value, tags FROM memory_entries \
+                         WHERE namespace = $1 ORDER BY updated_at DESC LIMIT $2",
+                        &[&ns, &limit],
+                    )
+                    .await?
+            } else {
+                state
+                    .db
+                    .query(
+                        "SELECT namespace, key, value, tags FROM memory_entries \
+                         ORDER BY updated_at DESC LIMIT $1",
+                        &[&limit],
+                    )
+                    .await?
+            };
+            let entries: Vec<Value> = rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "namespace": r.get::<_, String>(0),
+                        "key": r.get::<_, String>(1),
+                        "value": r.get::<_, String>(2),
+                        "tags": r.get::<_, Vec<String>>(3),
+                    })
+                })
+                .collect();
+            Ok(json!({ "count": entries.len(), "entries": entries }))
+        }
+        SchemaMode::AgentBox => {
+            let rows = if let Some(ns) = ns {
+                state
+                    .db
+                    .query(
+                        "SELECT namespace, key, value::text, COALESCE(source_type, '') \
+                         FROM memory_entries \
+                         WHERE namespace = $1 ORDER BY updated_at DESC LIMIT $2",
+                        &[&ns, &limit],
+                    )
+                    .await?
+            } else {
+                state
+                    .db
+                    .query(
+                        "SELECT namespace, key, value::text, COALESCE(source_type, '') \
+                         FROM memory_entries \
+                         ORDER BY updated_at DESC LIMIT $1",
+                        &[&limit],
+                    )
+                    .await?
+            };
+            let entries: Vec<Value> = rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "namespace": r.get::<_, String>(0),
+                        "key": r.get::<_, String>(1),
+                        "value": decode_jsonb_text(&r.get::<_, Option<String>>(2).unwrap_or_default()),
+                        "source_type": r.get::<_, String>(3),
+                    })
+                })
+                .collect();
+            Ok(json!({ "count": entries.len(), "entries": entries }))
+        }
+    }
 }
 
 async fn tool_delete(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
@@ -499,13 +811,131 @@ async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
         .query_one("SELECT count(*) FROM memory_entries", &[])
         .await?
         .get(0);
+    let embeddings = match &state.embed_url {
+        Some(url) => format!("active ({} via {url})", state.embed_model),
+        None => "degraded (full-text/keyword active; no embedding endpoint configured)".to_owned(),
+    };
     Ok(json!({
         "status": "ok",
         "database": state.pg_db,
+        "schema_mode": state.schema_mode.as_str(),
         "entries": count,
         "ruvector_extension": state.ruvector_available,
-        "embeddings": "degraded (full-text active; no external embedding endpoint configured)"
+        "embeddings": embeddings,
     }))
+}
+
+fn encode_jsonb_value(raw: &str) -> String {
+    if serde_json::from_str::<Value>(raw).is_ok() {
+        raw.to_owned()
+    } else {
+        serde_json::to_string(&Value::String(raw.to_owned())).unwrap_or_else(|_| "\"\"".to_owned())
+    }
+}
+
+fn decode_jsonb_text(raw: &str) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::String(s)) => s,
+        _ => raw.to_owned(),
+    }
+}
+
+fn parse_json_or_null(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or(Value::Null)
+}
+
+async fn maybe_embed(state: &MemoryState, text: &str) -> Option<String> {
+    let url = state.embed_url.as_deref()?;
+    match fetch_embedding_http(url, &state.embed_model, text).await {
+        Ok(vec) => {
+            let mut out = String::with_capacity(vec.len() * 12 + 2);
+            out.push('[');
+            for (i, v) in vec.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&v.to_string());
+            }
+            out.push(']');
+            Some(out)
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "embedding request failed; falling back to keyword mode");
+            None
+        }
+    }
+}
+
+/// Minimal HTTP/1.1 POST client for local OpenAI-compatible `/v1/embeddings`
+/// endpoints (such as Xinference on `http://127.0.0.1:9997/v1/embeddings`).
+async fn fetch_embedding_http(url: &str, model: &str, text: &str) -> anyhow::Result<Vec<f64>> {
+    let stripped = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("only http:// embed URLs are supported: {url}"))?;
+    let (host_port, path) = match stripped.find('/') {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, "/v1/embeddings"),
+    };
+    let body = serde_json::to_string(&json!({ "model": model, "input": text }))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host_port}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+
+    let mut stream = TcpStream::connect(host_port).await?;
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut raw_bytes = Vec::new();
+    stream.read_to_end(&mut raw_bytes).await?;
+    let text_resp = String::from_utf8(raw_bytes)?;
+    let (head, body_raw) = text_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("malformed HTTP response from {url}"))?;
+    let status = head.lines().next().unwrap_or("");
+    if !status.contains(" 200 ") {
+        anyhow::bail!("embedding endpoint returned {status}");
+    }
+    let body_json = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        decode_chunked(body_raw)?
+    } else {
+        body_raw.to_owned()
+    };
+    let parsed: Value = serde_json::from_str(&body_json)?;
+    let arr = parsed
+        .pointer("/data/0/embedding")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("missing data[0].embedding in response"))?;
+    let mut vec = Vec::with_capacity(arr.len());
+    for v in arr {
+        let f = v
+            .as_f64()
+            .ok_or_else(|| anyhow::anyhow!("non-numeric embedding value"))?;
+        vec.push(f);
+    }
+    Ok(vec)
+}
+
+fn decode_chunked(input: &str) -> anyhow::Result<String> {
+    let mut out = String::new();
+    let mut rem = input;
+    while let Some((len_line, after_len)) = rem.split_once("\r\n") {
+        let len = usize::from_str_radix(len_line.trim(), 16)?;
+        if len == 0 {
+            break;
+        }
+        if after_len.len() < len {
+            anyhow::bail!("truncated chunked HTTP response");
+        }
+        out.push_str(&after_len[..len]);
+        rem = after_len[len..].strip_prefix("\r\n").unwrap_or("");
+    }
+    Ok(out)
 }
 
 fn req_str<'a>(args: &'a Value, field: &str) -> anyhow::Result<&'a str> {
@@ -513,4 +943,23 @@ fn req_str<'a>(args: &'a Value, field: &str) -> anyhow::Result<&'a str> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("missing required string field '{field}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonb_value_roundtrip() {
+        assert_eq!(encode_jsonb_value("hello world"), "\"hello world\"");
+        assert_eq!(decode_jsonb_text("\"hello world\""), "hello world");
+        assert_eq!(encode_jsonb_value("{\"k\":1}"), "{\"k\":1}");
+        assert_eq!(decode_jsonb_text("{\"k\":1}"), "{\"k\":1}");
+    }
+
+    #[test]
+    fn chunked_decoder_parses_chunks() {
+        let decoded = decode_chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
+        assert_eq!(decoded, "hello world");
+    }
 }

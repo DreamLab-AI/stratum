@@ -157,6 +157,13 @@ and per-tenant MCP bridges:
   - `memory_delete(key, namespace?)`
   - `memory_health()`
 - **Degraded behavior:** If an embedding endpoint is unavailable, `memory_store`
-  still commits durable source text with full-text search (`tsvector`/trigram)
-  and `memory_health` visibly reports `embeddings: degraded` without silently
+  still commits durable source text with full-text/keyword search and
+  `memory_health` visibly reports `embeddings: degraded` without silently
   switching backends.
+- **Shared existing RuVector Postgres & local embeddings:** For single-user
+  hosts already running an `AgentBox` `ruvector-postgres` sidecar (with
+  `public.memory_entries` using `jsonb` values and `ruvector(384)` HNSW
+  embeddings), `stratum-memory` auto-detects the schema (`--schema auto|agentbox`)
+  and accepts `--embed-url <http://.../v1/embeddings>` + `--embed-model <name>`
+  (e.g. local Xinference `bge-small-en-v1.5`) to enable live HNSW cosine search
+  and embedded writes while keeping the workspace container `network_mode: none`.
