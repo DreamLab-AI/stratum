@@ -83,7 +83,30 @@ fi
 
 # 3. Auto-wire per-tenant external memory MCP sidecar into all 4 harnesses
 if [ -S "$MEMORY_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
-  # Standard .mcp.json in $HOME (Claude Code & compatible harnesses)
+  # Claude Code user-scoped MCP config (~/.claude.json -> $AUTH_ROOT/claude/claude.json)
+  if command -v jq >/dev/null 2>&1; then
+    CLAUDE_TMP="$(mktemp /tmp/claude-json.XXXXXX)"
+    if jq '.mcpServers = (.mcpServers // {}) | .mcpServers["stratum-memory"] = (.mcpServers["stratum-memory"] // {"type":"stdio","command":"/usr/local/bin/stratum-ws-bridge","args":["stdio","--socket","/run/memory/memory.sock"]})' \
+        "$AUTH_ROOT/claude/claude.json" > "$CLAUDE_TMP" 2>/dev/null; then
+      mv "$CLAUDE_TMP" "$AUTH_ROOT/claude/claude.json"
+    else
+      rm -f "$CLAUDE_TMP"
+    fi
+  elif [ "$(tr -d '[:space:]' < "$AUTH_ROOT/claude/claude.json")" = "{}" ]; then
+    cat > "$AUTH_ROOT/claude/claude.json" << 'JSON'
+{
+  "mcpServers": {
+    "stratum-memory": {
+      "type": "stdio",
+      "command": "/usr/local/bin/stratum-ws-bridge",
+      "args": ["stdio", "--socket", "/run/memory/memory.sock"]
+    }
+  }
+}
+JSON
+  fi
+
+  # Standard .mcp.json in $HOME for other compatible harnesses
   if [ ! -f "$HOME/.mcp.json" ]; then
     cat > "$HOME/.mcp.json" << 'JSON'
 {
