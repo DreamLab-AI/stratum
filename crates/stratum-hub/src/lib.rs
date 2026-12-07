@@ -1,0 +1,113 @@
+//! A host daemon that serves stdio MCP servers to workspace containers over
+//! Unix sockets, so the workspace holds no credentials and needs no network.
+//!
+//! A Stratum workspace is a container with `network_mode: none`. It reaches
+//! host services only through sockets in a directory bind-mounted into it.
+//! The hub runs on the host, holds each MCP server's credentials in a
+//! root-owned file, and exposes the servers on those sockets. Two kinds, both
+//! declared in one host-only TOML file:
+//!
+//! - **`resident`**: one long-lived stdio child per server, shared by every
+//!   client and served as MCP streamable HTTP at `POST /<name>/mcp` on one
+//!   listener, `<socket_dir>/stratum-hub-<port>.sock`. The in-workspace bridge
+//!   turns a socket named `<name>-<port>.sock` into `<name>:<port>`, so the
+//!   server is `http://stratum-hub:9720/<name>/mcp`. Resident servers must be
+//!   **stateless**: every client talks to the same process. The hub answers
+//!   `initialize` itself, so a client's handshake never reaches the child, and
+//!   it forwards no client notifications, since `notifications/cancelled`
+//!   would otherwise reach other clients' requests.
+//! - **`per_connection`**: one socket per server, `<socket_dir>/<name>.sock`.
+//!   Each connection starts the command and pipes the socket to its stdin and
+//!   stdout until either side closes, then stops the child. For stateful
+//!   servers, one process per session.
+//!
+//! # Trust
+//!
+//! The workspace is untrusted. Nothing it sends selects a command, argument,
+//! environment value, working directory or target: a request path chooses a
+//! configured name, and an unknown name is `404`. Children start with a
+//! cleared environment holding only `PATH`, `HOME` and `LANG`, the server's
+//! `env` table and its `env_file`. Request bodies, response bodies and
+//! environment values are never logged. Body size, request time, line length,
+//! requests in flight and sessions are all bounded; see [`Limits`].
+//!
+//! Each child runs in a process group of its own, and the whole group is
+//! killed when the child is stopped. A process that a child starts *outside*
+//! its group, such as the far side of `docker exec -i`, is reached only by the
+//! end of its input, which the hub always sends first.
+//!
+//! # Configuration
+//!
+//! ```toml
+//! socket_dir = "/var/lib/stratum-sidecars"
+//! socket_owner = 327675      # uid allowed to connect; unset keeps the daemon's own
+//! socket_mode = "600"
+//! port = 9720
+//!
+//! [limits]
+//! request_timeout_secs = 120
+//!
+//! [[server]]
+//! name = "web-researcher"
+//! kind = "resident"
+//! command = "/usr/local/bin/web-researcher-mcp"
+//! env_file = "/etc/stratum/hub/web-researcher.env"   # 0600, KEY=value
+//! env = { LOG_LEVEL = "warn" }
+//!
+//! [[server]]
+//! name = "estate-memory"
+//! kind = "per_connection"
+//! command = "/usr/bin/docker"
+//! args = ["exec", "-i", "example-container", "node", "/opt/example/memory-server.cjs"]
+//! max_connections = 16
+//! ```
+//!
+//! # Examples
+//!
+//! ```
+//! use stratum_hub::{Config, ServerKind};
+//!
+//! # fn main() -> Result<(), stratum_hub::ConfigError> {
+//! let config = Config::parse(
+//!     r#"
+//!     socket_dir = "/var/lib/stratum-sidecars"
+//!
+//!     [[server]]
+//!     name = "estate-memory"
+//!     kind = "per_connection"
+//!     command = "/usr/bin/memory-server"
+//!     max_connections = 4
+//!     "#,
+//! )?;
+//! assert_eq!(config.servers()[0].name(), "estate-memory");
+//! assert_eq!(
+//!     config.servers()[0].kind(),
+//!     ServerKind::PerConnection { max_connections: 4 }
+//! );
+//! // A name the bridge would mistake for `<name>-<port>` is refused.
+//! assert!(Config::parse(
+//!     r#"
+//!     socket_dir = "/var/lib/stratum-sidecars"
+//!     [[server]]
+//!     name = "memory-8080"
+//!     kind = "per_connection"
+//!     command = "/usr/bin/memory-server"
+//!     "#,
+//! )
+//! .is_err());
+//! # Ok(())
+//! # }
+//! ```
+
+mod config;
+mod http;
+mod hub;
+mod per_connection;
+mod proc;
+mod resident;
+mod rpc;
+mod socket;
+
+pub use config::{Config, ConfigError, Limits, Server, ServerKind, DEFAULT_PORT};
+pub use hub::{Hub, HubHandle};
+pub use socket::StartError;

@@ -1,0 +1,48 @@
+[package]
+name = "stratum-hub"
+description = "Host daemon that serves stdio MCP servers to network-less workspace containers over Unix sockets, holding the credentials so the workspace holds none"
+keywords = ["mcp", "unix-socket", "sandbox", "stratum", "json-rpc"]
+categories = ["command-line-utilities", "network-programming"]
+readme = "README.md"
+documentation = "https://docs.rs/stratum-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+# Ship what builds the library, the binary and the README doctests; the
+# integration tests and their shell fixtures stay in the repository.
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[lib]
+name = "stratum_hub"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stratum-hub"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

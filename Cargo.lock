@@ -2739,6 +2739,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-hub"
+version = "0.1.0-alpha.8"
+dependencies = [
+ "anyhow",
+ "clap",
+ "getrandom 0.3.4",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "stratum-memory"
 version = "0.1.0-alpha.8"
 dependencies = [

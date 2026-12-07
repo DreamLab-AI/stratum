@@ -1,0 +1,44 @@
+# Stratum hub: serves stdio MCP servers to workspace containers over Unix
+# sockets in the sidecar directory, so a workspace on `network_mode: none`
+# holds no credentials and gains no route. The config holds the node's own
+# commands and stays on the host: /etc/stratum/hub.toml (example:
+# deploy/examples/hub.example.toml). Env files named in it are root-owned 0600.
+#
+# Root, like the relay, for two reasons: it gives each socket to the workspace
+# user (`socket_owner`), and it reads root-owned env files. The unit shares
+# StateDirectory=stratum-sidecars with stratum-sidecar-relay.service; both
+# must run as the same user, or systemd re-owns the directory at each start.
+# To run unprivileged instead, leave `socket_owner` unset, use a socket
+# directory that user owns, and drop CapabilityBoundingSet.
+#
+# Children (the MCP servers) run inside this sandbox. Add what a server needs
+# to ReadWritePaths= and CapabilityBoundingSet=; a `docker exec` child needs
+# the Docker socket, which ProtectSystem=strict leaves reachable.
+[Unit]
+Description=Stratum hub for workspace MCP servers
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/stratum-hub --config /etc/stratum/hub.toml
+Restart=on-failure
+RestartSec=2
+# Stops the hub's own children itself; give it time to, then kill the rest.
+KillMode=mixed
+TimeoutStopSec=30
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateTmp=yes
+StateDirectory=stratum-sidecars stratum-hub
+StateDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

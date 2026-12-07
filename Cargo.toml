@@ -38,6 +38,7 @@ bollard = { version = "0.22", default-features = false, features = ["pipe", "tim
 clap = { version = "4.6", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.3"
+http-body-util = { version = "0.1", default-features = false }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 # Directory open events: the telemetry daemon's "someone is watching" signal.
