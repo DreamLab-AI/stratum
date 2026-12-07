@@ -14,12 +14,11 @@
 #                                   regular file, not a symlink, 1 byte to 64 KiB,
 #                                   not group- or world-writable), mounted read-only
 #                                   in workspaces only at /etc/claude-code/CLAUDE.md
-#                                   and /etc/stratum/floor.md. The runner, itself
-#                                   in a container, checks it through the bind
-#                                   in tenant-compose.yml at /run/floor/floor.md;
-#                                   there it sees a symlink's target, so the
-#                                   symlink refusal does not hold under Compose:
-#                                   keep the file root-owned, mode 0644
+#                                   and /etc/stratum/floor.md
+#   STRATUM_WORKSPACE_FLOOR_CHECK_PATH  where the runner, itself in a container,
+#                                   examines that file: /run/floor/floor.md with
+#                                   deploy/tenant-compose.floor.yml, which adds
+#                                   the mount. Set both or neither
 #   STRATUM_WORKSPACE_CACHE_ROOT    host dir holding one cache dir per slot,
 #                                   mounted at /cache
 #   STRATUM_WORKSPACE_AUTH_ROOT     host dir holding one credential dir per slot,
@@ -64,7 +63,7 @@ services:
       - --workspace-sidecar-dir=${STRATUM_WORKSPACE_SIDECAR_DIR:-}
       - --workspace-skills-dir=${STRATUM_WORKSPACE_SKILLS_DIR:-}
       - --workspace-floor-file=${STRATUM_WORKSPACE_FLOOR_FILE:-}
-      - --workspace-floor-check-path=/run/floor/floor.md
+      - --workspace-floor-check-path=${STRATUM_WORKSPACE_FLOOR_CHECK_PATH:-}
       - --workspace-cache-root=${STRATUM_WORKSPACE_CACHE_ROOT:-}
       - --workspace-auth-root=${STRATUM_WORKSPACE_AUTH_ROOT:-}
       - --workspace-extra-host=${STRATUM_WORKSPACE_EXTRA_HOSTS:-}

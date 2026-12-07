@@ -98,18 +98,6 @@ services:
         target: /run/runner
         bind:
           create_host_path: false
-      # Read-only: the runner examines the workspace floor file here before it
-      # names the host path to the tenant daemon (--workspace-floor-check-path).
-      # With STRATUM_WORKSPACE_FLOOR_FILE unset this is /dev/null, which the
-      # runner ignores because the floor file is empty. Through a bind mount
-      # the runner sees the link's target, so the symlink refusal does not
-      # hold here: keep the file root-owned and mode 0644.
-      - type: bind
-        source: ${STRATUM_WORKSPACE_FLOOR_FILE:-/dev/null}
-        target: /run/floor/floor.md
-        read_only: true
-        bind:
-          create_host_path: false
       # Read-only: the runner reads each job container's cpu.max,
       # memory.max, memory.swap.max and pids.max here.
       - type: bind

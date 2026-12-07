@@ -2303,6 +2303,43 @@ fn e3b_33_workspace_override_adds_only_the_workspace_root_and_its_flags() {
     );
 }
 
+/// The floor override (Step 4b) gives the runner one more mount and nothing
+/// else: the floor file, read-only, from a variable with no default, at the
+/// path the runner examines it by.
+#[test]
+fn the_floor_override_adds_one_read_only_mount_from_a_variable() {
+    let text = deploy_file("tenant-compose.floor.yml");
+    let (overlay, _) = parse_project(&text).expect("floor override");
+    assert_eq!(
+        overlay.services.keys().collect::<Vec<_>>(),
+        ["runner"],
+        "only the runner is touched"
+    );
+    let mounts: Vec<String> = overlay.services["runner"]
+        .mounts
+        .iter()
+        .map(|mount| {
+            format!(
+                "{:?} {} at {} ro={}",
+                mount.kind, mount.source, mount.target, mount.read_only
+            )
+        })
+        .collect();
+    assert_eq!(
+        mounts,
+        ["Bind ${STRATUM_WORKSPACE_FLOOR_FILE} at /run/floor/floor.md ro=true"]
+    );
+    assert!(
+        text.contains("source: ${STRATUM_WORKSPACE_FLOOR_FILE:?"),
+        "the source is required, never defaulted to a literal host path"
+    );
+    assert!(text.contains("create_host_path: false"));
+    assert!(
+        !text.contains("command:"),
+        "an override that restated the command would drop the other files' flags"
+    );
+}
+
 /// E3b.33 (runner, 3b-3): layered as Compose layers them, the runner has
 /// the base file's three mounts and the workspace root, and nothing else.
 #[test]

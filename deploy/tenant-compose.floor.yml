@@ -1,0 +1,31 @@
+# Stratum, Step 4b: the floor override for the tenant project. Use it only on
+# a node that sets a floor instruction file, after the other tenant files:
+#
+#   docker compose -f deploy/tenant-compose.yml \
+#     -f deploy/tenant-compose.workspace.yml \
+#     -f deploy/tenant-compose.defaults.yml \
+#     -f deploy/tenant-compose.floor.yml --env-file <env file> up -d
+#
+# It gives the runner one more mount, read-only: the floor file, so the
+# runner can examine it before naming the host path to the tenant daemon.
+# The runner never mounts it anywhere itself; workspace containers get the
+# host path, read-only, and job containers never get it.
+#
+# Two variables, both in the tenant env file; Compose refuses to start while
+# the first is unset:
+#   STRATUM_WORKSPACE_FLOOR_FILE        the floor file's host path
+#   STRATUM_WORKSPACE_FLOOR_CHECK_PATH  /run/floor/floor.md, the target below
+#
+# Through a bind mount the runner sees a symlink's target, so its symlink
+# refusal does not hold here: keep the file root-owned and mode 0644. The
+# size, emptiness, regular-file and mode checks hold through the mount.
+
+services:
+  runner:
+    volumes:
+      - type: bind
+        source: ${STRATUM_WORKSPACE_FLOOR_FILE:?set STRATUM_WORKSPACE_FLOOR_FILE to the floor file's host path}
+        target: /run/floor/floor.md
+        read_only: true
+        bind:
+          create_host_path: false
