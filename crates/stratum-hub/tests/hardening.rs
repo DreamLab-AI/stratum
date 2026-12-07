@@ -181,6 +181,33 @@ async fn a_client_that_disconnects_mid_request_is_cancelled_in_the_child() {
     hub.hub.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_stops_dispatching_once_its_deadline_has_passed() {
+    let hub = start(
+        "",
+        &format!(
+            "{}\n[limits]\nrequest_timeout_secs = 1\n",
+            fake_resident("fake", "")
+        ),
+    )
+    .await;
+    let socket = hub.resident();
+    let batch = json!([call(1, "hang"), call(2, "pong"), call(3, "pong")]);
+    let answers = rpc(&socket, "fake", &batch).await.json();
+    let answers = answers.as_array().expect("array");
+    assert_eq!(answers.len(), 3);
+    for answer in answers {
+        assert_eq!(answer["error"]["message"], "server timed out", "{answer}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        cancels_seen(&socket).await,
+        "1",
+        "only the first item was ever sent"
+    );
+    hub.hub.shutdown().await;
+}
+
 // #3
 
 #[tokio::test(flavor = "multi_thread")]
