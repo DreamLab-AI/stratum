@@ -161,8 +161,12 @@ impl Entries {
     pub(crate) fn union(&self, other: &Self) -> Self {
         let mut u = self.clone();
         u.servers.extend(other.servers.clone());
+        // Per record, the larger count of the two: identical groups are told
+        // apart only by how many were recorded.
+        let count = |hooks: &[HookRecord], h: &HookRecord| hooks.iter().filter(|x| *x == h).count();
         for h in &other.hooks {
-            if !u.hooks.contains(h) {
+            let (have, want) = (count(&u.hooks, h), count(&other.hooks, h));
+            if have < want {
                 u.hooks.push(h.clone());
             }
         }
@@ -377,5 +381,25 @@ mod tests {
         for t in [Target::ClaudeJson, Target::McpJson, Target::GeminiSettings, Target::OpenCodeConfig] {
             assert!(l.entries(t).servers.contains_key("browser-gpu"), "{t:?} did");
         }
+    }
+
+    #[test]
+    fn h3_the_union_keeps_the_larger_count_of_identical_hook_records() {
+        let rec = |feature: &str| HookRecord {
+            feature: feature.to_owned(),
+            event: "Stop".to_owned(),
+            hash: "aa".to_owned(),
+        };
+        let one = Entries {
+            hooks: vec![rec("a")],
+            ..Entries::default()
+        };
+        let two = Entries {
+            hooks: vec![rec("a"), rec("a")],
+            ..Entries::default()
+        };
+        assert_eq!(one.union(&two).hooks.len(), 2);
+        assert_eq!(two.union(&one).hooks.len(), 2);
+        assert_eq!(two.union(&two).hooks.len(), 2);
     }
 }

@@ -15,8 +15,9 @@
 //!   owner's and is left alone and reported. (The previous value is not
 //!   saved and restored: an owner-set key is never overwritten, so there is
 //!   nothing to restore.)
-//! - A hook is identified by the hash of the matcher group written, and only
-//!   such groups are ever removed.
+//! - A hook is identified by its event and the hash of the matcher group
+//!   written, with a count of copies: no more copies are removed than the
+//!   ledger records, and a group the owner already has is left to them.
 //!
 //! `serde_json` here keeps object keys sorted, so a JSON file the projector
 //! rewrites comes back with sorted keys. Values are untouched.
@@ -490,7 +491,15 @@ fn edit_settings<T: Tree>(
 // ---- hooks ----------------------------------------------------------------
 
 fn edit_hooks(root: &mut Value, desired: &[HookEntry], old: &[HookRecord], acc: &mut Acc<'_>) {
-    let ours: BTreeSet<&str> = old.iter().map(|h| h.hash.as_str()).collect();
+    // How many copies of each group, per event, the ledger says were added.
+    // Two identical groups in one list cannot be told apart, so the ledger's
+    // count says how many of them are ours; the rest are the owner's.
+    let mut recorded: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for h in old {
+        *recorded
+            .entry((h.event.as_str(), h.hash.as_str()))
+            .or_default() += 1;
+    }
     let events: BTreeSet<&str> = desired
         .iter()
         .map(|h| h.event.as_str())
@@ -513,17 +522,53 @@ fn edit_hooks(root: &mut Value, desired: &[HookEntry], old: &[HookRecord], acc: 
             }
             continue;
         };
+        // Ours are appended after the owner's, so of equal groups the last
+        // ones are ours, and never more than the ledger recorded.
+        let hashes: Vec<String> = list.iter().map(hash_json).collect();
+        let mut budget: BTreeMap<&str, usize> = recorded
+            .iter()
+            .filter(|((e, _), _)| *e == event)
+            .map(|((_, hash), n)| (*hash, *n))
+            .collect();
+        let mut is_ours = vec![false; list.len()];
+        for (i, hash) in hashes.iter().enumerate().rev() {
+            if let Some(n) = budget.get_mut(hash.as_str()).filter(|n| **n > 0) {
+                *n -= 1;
+                is_ours[i] = true;
+            }
+        }
+        let owners: BTreeSet<&str> = hashes
+            .iter()
+            .zip(&is_ours)
+            .filter(|(_, ours)| !**ours)
+            .map(|(h, _)| h.as_str())
+            .collect();
+        let mut to_add: Vec<&HookEntry> = Vec::new();
+        for h in wanted {
+            if owners.contains(h.hash().as_str()) {
+                acc.refuse(
+                    &h.feature,
+                    format!("hook {event}"),
+                    "the owner already has an identical hook group; it is theirs and is not duplicated",
+                );
+            } else {
+                to_add.push(h);
+            }
+        }
         let present: Vec<&Value> = list
             .iter()
-            .filter(|g| ours.contains(hash_json(g).as_str()))
+            .zip(&is_ours)
+            .filter(|(_, ours)| **ours)
+            .map(|(g, _)| g)
             .collect();
-        let unchanged = present.len() == wanted.len()
-            && present.iter().zip(&wanted).all(|(a, b)| **a == b.group);
+        let unchanged =
+            present.len() == to_add.len() && present.iter().zip(&to_add).all(|(a, b)| **a == b.group);
         if !unchanged {
-            list.retain(|g| !ours.contains(hash_json(g).as_str()));
-            list.extend(wanted.iter().map(|h| h.group.clone()));
+            let mut keep = is_ours.iter().map(|ours| !ours);
+            list.retain(|_| keep.next().unwrap_or(true));
+            list.extend(to_add.iter().map(|h| h.group.clone()));
         }
-        for h in wanted {
+        for h in to_add {
             acc.entries.hooks.push(HookRecord {
                 feature: h.feature.clone(),
                 event: event.to_owned(),

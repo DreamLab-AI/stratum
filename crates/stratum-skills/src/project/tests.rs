@@ -1111,3 +1111,79 @@ fn h2_a_ledger_that_lists_servers_never_removes_the_owners_table() {
         "theirs"
     );
 }
+
+fn hook_profile(features: &[(&str, &str, &str)]) -> String {
+    let mut out = String::from("schema = \"stratum-profile/1\"\n");
+    for (name, event, command) in features {
+        out.push_str(&format!(
+            "\n[[feature]]\nname = \"{name}\"\n\n[[feature.hook]]\nharness = \"claude\"\nevent = \"{event}\"\ncommand = \"{command}\"\ntimeout = 5\n"
+        ));
+    }
+    out
+}
+
+const OWNER_STOP: &str =
+    r#"{"hooks":{"Stop":[{"hooks":[{"command":"/bin/h","timeout":5,"type":"command"}]}]}}"#;
+const OWNER_PRE: &str =
+    r#"{"hooks":{"PreToolUse":[{"hooks":[{"command":"/bin/h","timeout":5,"type":"command"}]}]}}"#;
+
+fn hook_count(fx: &Fx, event: &str) -> usize {
+    fx.json(".claude/settings.json")["hooks"][event]
+        .as_array()
+        .map_or(0, Vec::len)
+}
+
+#[test]
+fn h3_a_hook_group_the_owner_already_has_is_left_to_them_reported_and_never_duplicated() {
+    let fx = Fx::new();
+    fx.put(".claude/settings.json", OWNER_STOP);
+    let profile = hook_profile(&[("alpha", "Stop", "/bin/h")]);
+    let out = fx.run(Some(&profile), &[]);
+    assert!(
+        out.report.refused.iter().any(|r| r.what == "hook Stop"),
+        "{:?}",
+        out.report.refused
+    );
+    assert_eq!(hook_count(&fx, "Stop"), 1);
+    let first = fx.snapshot();
+    fx.run(Some(&profile), &[]);
+    assert_eq!(fx.snapshot(), first, "run 2 is byte-identical to run 1");
+    fx.run(None, &[]);
+    assert_eq!(hook_count(&fx, "Stop"), 1, "the owner's hook survives the feature");
+    assert_eq!(
+        fx.json(".claude/settings.json")["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "/bin/h"
+    );
+}
+
+#[test]
+fn h3_an_identical_group_under_another_event_is_not_ours() {
+    let fx = Fx::new();
+    fx.put(".claude/settings.json", OWNER_PRE);
+    // alpha's Stop group is byte-identical to the owner's PreToolUse group,
+    // and alpha also has a PreToolUse hook, so that event is visited.
+    let profile = hook_profile(&[("alpha", "Stop", "/bin/h"), ("beta", "PreToolUse", "/bin/x")]);
+    fx.run(Some(&profile), &[]);
+    assert_eq!(hook_count(&fx, "Stop"), 1);
+    assert_eq!(hook_count(&fx, "PreToolUse"), 2);
+    let first = fx.snapshot();
+    fx.run(Some(&profile), &[]);
+    assert_eq!(fx.snapshot(), first);
+    assert_eq!(hook_count(&fx, "PreToolUse"), 2, "the owner's PreToolUse hook stays");
+    fx.run(None, &[]);
+    assert_eq!(hook_count(&fx, "PreToolUse"), 1);
+    assert_eq!(hook_count(&fx, "Stop"), 0);
+}
+
+#[test]
+fn h3_dropping_one_of_two_identical_declarations_removes_exactly_one_copy() {
+    let fx = Fx::new();
+    fx.put(".claude/settings.json", "{}");
+    let both = hook_profile(&[("alpha", "Stop", "/bin/h"), ("beta", "Stop", "/bin/h")]);
+    fx.run(Some(&both), &[]);
+    assert_eq!(hook_count(&fx, "Stop"), 2);
+    fx.run(Some(&hook_profile(&[("alpha", "Stop", "/bin/h")])), &[]);
+    assert_eq!(hook_count(&fx, "Stop"), 1, "one copy goes, one stays");
+    fx.run(None, &[]);
+    assert_eq!(hook_count(&fx, "Stop"), 0);
+}
