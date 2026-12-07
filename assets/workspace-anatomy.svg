@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 640" width="800" height="640" role="img" aria-labelledby="t d">
   <title id="t">Inside a workspace</title>
-  <desc id="d">A member's workspace container has no network interface, a read-only root and no capabilities, with the member's files on a fixed-size slot. It runs four coding harnesses in tmux tabs: claude, codex, agy and opencode; this part is verified on a host. On every attach the profile projector reads the workspace profile and writes each harness's MCP servers, hooks, settings and instructions, and keeps a ledger so it removes only what it wrote. Bridges inside the container turn loopback ports and stdio into connections on four Unix sockets in the container wall, its only way out. On the host they reach the egress proxy, which allows HTTPS to listed hosts and refuses private addresses; the sidecar relay; the MCP hub, which keeps server credentials in root-only files and lets a request name a configured server and nothing else, and serves shared memory through its one governed writer; and the member's own memory server. The projector and the hub are built in 0.1.0-alpha.9 and await their host run. The egress proxy, sidecar relay and member memory are built, with no host-run record in this repository.</desc>
+  <desc id="d">A member's workspace container has no network interface, a read-only root and no capabilities, with the member's files on a fixed-size slot. The container, attach, persistence, isolation between members and suspension are verified on a host. Its image carries four coding harnesses in tmux tabs: claude, codex, agy and opencode, built with no host-run record in this repository. On every attach the profile projector reads the workspace profile and writes each harness's MCP servers, hooks, settings and instructions, and keeps a ledger so it removes only what it wrote. Bridges inside the container turn loopback ports and stdio into connections on four Unix sockets in the container wall, its only way out. On the host they reach the egress proxy, which allows HTTPS to listed hosts and refuses private addresses; the sidecar relay; the MCP hub, which keeps server credentials in root-only files and lets a request name a configured server and nothing else, and serves shared memory through its one governed writer; and the member's own memory server. The projector and the hub are built in 0.1.0-alpha.9 and await their host run. The harnesses, egress proxy, sidecar relay and member memory are built, with no host-run record in this repository.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -58,13 +58,13 @@
   <text x="40" y="110" class="sans h">Workspace container</text>
   <text x="40" y="130" class="sans s">no network · read-only root · no capabilities</text>
   <text x="40" y="147" class="sans s">member's files on a fixed-size /workspace slot</text>
-  <text x="40" y="168" class="sans" font-size="13" font-weight="700" fill="#9fe6d6">four harnesses, in tmux tabs</text>
+  <text x="40" y="168" class="sans" font-size="13" font-weight="700" fill="#a9b6d3">four harnesses, in tmux tabs</text>
 
-  <g class="mono" font-size="14" font-weight="700" fill="#9fe6d6" text-anchor="middle">
-    <rect x="40" y="178" width="84" height="32" rx="8" class="ver"/><text x="82" y="199">claude</text>
-    <rect x="130" y="178" width="84" height="32" rx="8" class="ver"/><text x="172" y="199">codex</text>
-    <rect x="220" y="178" width="84" height="32" rx="8" class="ver"/><text x="262" y="199">agy</text>
-    <rect x="310" y="178" width="84" height="32" rx="8" class="ver"/><text x="352" y="199">opencode</text>
+  <g class="mono" font-size="14" font-weight="700" fill="#c9d3ea" text-anchor="middle">
+    <rect x="40" y="178" width="84" height="32" rx="8" class="rec"/><text x="82" y="199">claude</text>
+    <rect x="130" y="178" width="84" height="32" rx="8" class="rec"/><text x="172" y="199">codex</text>
+    <rect x="220" y="178" width="84" height="32" rx="8" class="rec"/><text x="262" y="199">agy</text>
+    <rect x="310" y="178" width="84" height="32" rx="8" class="rec"/><text x="352" y="199">opencode</text>
   </g>
   
   <!-- projector writes into each harness -->
