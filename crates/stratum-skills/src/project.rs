@@ -235,7 +235,7 @@ fn judge_features(
             .filter_map(|r| reach(r).err().map(|why| format!("{r}: {why}")))
             .collect();
         let env_missing = f
-            .env
+            .referenced_env()
             .iter()
             .filter(|n| std::env::var(n).map_or(true, |v| v.is_empty()))
             .cloned()

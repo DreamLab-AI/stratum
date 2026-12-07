@@ -51,7 +51,7 @@ name = "beta"
 [feature.mcp.beta-http]
 type = "http"
 url = "https://beta.example.org/mcp"
-headers = { X-Key = "k" }
+headers = { X-Key = "${STRATUM_TEST_SURELY_UNSET_BETA_KEY}" }
 
 [[feature.instruction]]
 harness = "codex"
@@ -325,13 +325,13 @@ fn removing_a_feature_removes_exactly_its_entries() {
     fx.run(Some(TWO_FEATURES), &[ALPHA_SOCK]);
     let both = fx.snapshot();
     fx.run(Some(ALPHA_ONLY), &[ALPHA_SOCK]);
-    // The result is what a fresh workspace with only alpha would hold.
+    // The result is what a fresh workspace with only alpha would hold, the
+    // ledger included.
     let fresh = Fx::seeded();
     fresh.run(Some(ALPHA_ONLY), &[ALPHA_SOCK]);
     for ((rel, got), (_, want)) in fx.snapshot().iter().zip(fresh.snapshot()) {
-        if rel != "ledger.json" {
-            assert_eq!(got, &want, "{rel}");
-        }
+        // The ledger too: the same files and the same record of them.
+        assert_eq!(got, &want, "{rel}");
     }
     // Beta's marks are gone; alpha's and the owner's are not.
     let ours = fx.read(".claude/settings.json");
@@ -363,15 +363,16 @@ fn removing_a_feature_removes_exactly_its_entries() {
     // JSON the projector has rewritten comes back with sorted keys and
     // indentation, so compare it as values; everything else as bytes.
     for ((rel, got), (_, want)) in fx.snapshot().iter().zip(bare.snapshot()) {
-        if std::path::Path::new(rel)
+        if rel == "ledger.json" {
+            assert_eq!(got, &want, "the ledger after the profile is dropped");
+        } else if std::path::Path::new(rel)
             .extension()
             .is_some_and(|e| e == "json")
-            && rel != "ledger.json"
         {
             let got: Value = serde_json::from_str(got).expect("json");
             let want: Value = serde_json::from_str(&want).expect("json");
             assert_eq!(got, want, "{rel} after the profile is dropped");
-        } else if rel != "ledger.json" {
+        } else {
             assert_eq!(got, &want, "{rel} after the profile is dropped");
         }
     }
@@ -510,7 +511,15 @@ fn an_omitted_owner_leaves_the_slot_empty_and_says_so() {
 fn a_feature_whose_service_does_not_answer_is_omitted_whole_and_returns_when_it_does() {
     let fx = Fx::seeded();
     let sock = fx.dir.path().join("alpha.sock");
-    let profile = TWO_FEATURES.replace("/run/sidecars/alpha.sock", &sock.display().to_string());
+    // A real value for a variable the omitted feature's server references.
+    let secret = "t1-surely-set-secret-9f3a7c";
+    std::env::set_var("STRATUM_TEST_T1_SECRET", secret);
+    let profile = TWO_FEATURES
+        .replace("/run/sidecars/alpha.sock", &sock.display().to_string())
+        .replace(
+            "[feature.mcp.alpha-memory]\n",
+            "[feature.mcp.alpha-memory]\nenv = { TOKEN = \"${STRATUM_TEST_T1_SECRET}\" }\n",
+        );
     let reach = |r: &Requirement| crate::reach::probe(&fx.dir.path().join("sidecars"), r);
     let out = fx.run_with(Some(&profile), &reach).expect("project");
     let alpha = out
@@ -552,10 +561,11 @@ fn a_feature_whose_service_does_not_answer_is_omitted_whole_and_returns_when_it_
         .advisories()
         .iter()
         .any(|l| l.contains("feature `alpha` omitted")));
-    assert!(
-        !report.to_string().contains("surely-set-secret"),
-        "values never appear"
-    );
+    for rel in WRITTEN {
+        assert!(!fx.read(rel).contains(secret), "{rel} holds the value");
+    }
+    assert!(!fx.read("../report.json").contains(secret));
+    assert!(!out.advisories().join("\n").contains(secret));
 
     let _listener = UnixListener::bind(&sock).expect("bind");
     let out = fx.run_with(Some(&profile), &reach).expect("project");
@@ -566,6 +576,13 @@ fn a_feature_whose_service_does_not_answer_is_omitted_whole_and_returns_when_it_
         .all(|f| f.status == Status::Applied));
     assert!(fx.read(".claude.json").contains("alpha-memory"));
     assert!(fx.read(".claude/settings.json").contains("alpha-stop"));
+    // Once applied the value is projected into the server's own entry, which
+    // shows the check above could have failed; the report and ledger still
+    // hold names only.
+    assert!(fx.read(".claude.json").contains(secret));
+    assert!(!fx.read("../report.json").contains(secret));
+    assert!(!fx.read("ledger.json").contains(secret));
+    assert!(!out.advisories().join("\n").contains(secret));
 }
 
 #[test]
@@ -1186,4 +1203,41 @@ fn h3_dropping_one_of_two_identical_declarations_removes_exactly_one_copy() {
     assert_eq!(hook_count(&fx, "Stop"), 1, "one copy goes, one stays");
     fx.run(None, &[]);
     assert_eq!(hook_count(&fx, "Stop"), 0);
+}
+
+#[test]
+fn m1_names_referenced_by_a_servers_headers_and_env_are_reported_when_unset() {
+    let fx = Fx::new();
+    let profile = r#"
+schema = "stratum-profile/1"
+
+[[feature]]
+name = "gamma"
+env = ["STRATUM_TEST_GAMMA_DECLARED", "STRATUM_TEST_GAMMA_BOTH"]
+
+[feature.mcp.gamma-http]
+type = "http"
+url = "https://gamma.example.org/mcp"
+headers = { Authorization = "Bearer ${STRATUM_TEST_GAMMA_HEADER}", X = "${STRATUM_TEST_GAMMA_BOTH}" }
+
+[feature.mcp.gamma-local]
+command = "/bin/gamma"
+env = { TOKEN = "${STRATUM_TEST_GAMMA_ENV}" }
+"#;
+    let out = fx.run(Some(profile), &[]);
+    let gamma = out
+        .report
+        .features
+        .iter()
+        .find(|f| f.name == "gamma")
+        .expect("gamma");
+    assert_eq!(
+        gamma.env_missing,
+        [
+            "STRATUM_TEST_GAMMA_DECLARED",
+            "STRATUM_TEST_GAMMA_BOTH",
+            "STRATUM_TEST_GAMMA_ENV",
+            "STRATUM_TEST_GAMMA_HEADER"
+        ]
+    );
 }

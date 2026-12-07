@@ -1,6 +1,6 @@
 {
   "schema": "stratum-projection-report/1",
-  "profile_sha256": "343c46827acf49dcb5c506bb16814da71f14e891d2c9644d5ea347ffc5be6f0c",
+  "profile_sha256": "79ae7beba963b26796aa2bc28583466028741107abeac90e1e5f7d787898269e",
   "registry_sha256": "1930b96cabcafdc00288f7a257c1ce383727d980f0e886d868aea8257f7289a2",
   "features": [
     {
@@ -16,7 +16,10 @@
     },
     {
       "name": "beta",
-      "status": "applied"
+      "status": "applied",
+      "env_missing": [
+        "STRATUM_TEST_SURELY_UNSET_BETA_KEY"
+      ]
     }
   ],
   "clashes": [],
