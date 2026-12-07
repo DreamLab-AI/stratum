@@ -80,3 +80,36 @@ The pod grant/revocation design is now resolved (client-signed `.acl` + per-inst
 **Agent runtime context.** A tenant owns agent profiles and a private per-tenant tmux session plane (`stratum-sessions` running on an isolated socket inside that tenant's workspace, accessed via authenticated `stratum attach` / `stratum sessions`). Each session tab binds one tenant DID, delegate, workspace, harness revision, instruction snapshot, skill set, model policy and lease generation (`@stratum-lease-gen`). A memory collection has an owner, permitted readers/writers and retention policy. A model budget reservation belongs to a tenant and job. The session never becomes a tenant principal merely by selecting a model, and a tmux tab name alone never grants authority. Attach, launch, resume, programmatic send, tool invocation and memory access revalidate current membership and grants; suspension tears down the tenant's tmux server immediately. R11–R14. [Detailed contract](agent-runtime.md)
 
 **Knowledge and provenance contexts.** A WorkingVault is owned by a tenant DID and contains versioned resources. In the deferred history design, a GitMark identifies a restorable content revision when its objects are retained; a Blocktrail supplies a separately verifiable commitment. A VisionClaw projection is keyed by owner DID, vault and source revision. A FormalCorpus exposes one conditional apply contract shared by authorised executors. A Proposal binds a disclosed evidence revision and patch to its formal target. A ForumDecision binds the authorised reviewer DID to the proposal and outcome. An ApplicationReceipt records the formal revision produced. A forum administrator decides. The forum or an explicitly write-gated VisionClaw agent records application against a unique decision ID. A proposal grant permits only submission. R15–R18. [Contracts and invariants](knowledge-and-history.md)
+
+## Workspace profile context
+
+**Language.** A *profile* declares a workspace's agent environment as *features*. The *projector* writes a profile into each harness on attach and records every entry in its *ledger*. An *owner entry* is anything in a harness configuration the projector did not write. The *hub* runs MCP servers outside the workspace: a *resident server* once for all callers, a *per-connection server* once for each. *Shared memory* is an operator's existing corpus, written only by its own governed server. D15, D16. [Contract](../expectations/step-4b-profile.md)
+
+```mermaid
+flowchart LR
+    Admin[Administrator] -->|writes| Profile[Profile document]
+    Admin -->|writes, host only| HubCfg[Hub config and credential files]
+    subgraph Host
+        Runner[Runner] -->|tier 1: policy at creation| WS
+        Hub[stratum-hub] -->|one process, shared| Resident[Resident MCP servers]
+        Hub -->|one process per connection| PerConn[Governed memory server]
+        Relay[Sidecar relay] --> Sidecars[Named sidecars]
+        PerConn --> SharedDB[(Shared memory corpus)]
+        TenantMem[stratum-memory] --> TenantDB[(Tenant memory, one database per member)]
+        HubCfg --> Hub
+    end
+    subgraph WS[Workspace container, no network]
+        Projector[Projector, on every attach] -->|tier 2: writes and records| Harness[Harness configs]
+        Projector --> Ledger[Ownership ledger]
+        Harness --> Bridge[stratum-ws-bridge]
+    end
+    Profile --> Projector
+    Bridge -->|Unix socket| Hub
+    Bridge -->|Unix socket| Relay
+    Bridge -->|Unix socket| TenantMem
+    TenantMem -. read-only, never writes .-> SharedDB
+```
+
+**Invariants.** The projector removes only what its ledger records and never edits an owner entry. A request to the hub selects a configured name; no request field reaches a command line, an environment or a path. A hub child starts with a cleared environment. The workspace holds no credential for anything the hub serves. A shared corpus has one writer implementation; `stratum-memory` reads it and refuses to write it. A feature whose required service does not answer is absent, never half-applied.
+
+**Lifecycle.** On attach the projector reads the profile, probes each required service, resolves single-slot claims, writes each harness and then the ledger. A dropped feature's entries go on the next attach. A resident server that dies is restarted by the hub; a per-connection server ends with its connection.
