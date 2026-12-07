@@ -927,3 +927,32 @@ fn h1_an_owner_file_that_cannot_be_read_stops_its_projection_and_is_left_as_it_w
     assert!(fx.run_with(None, &up).is_err());
     assert!(fx.path(".claude.json").is_dir(), "left as it was");
 }
+
+#[test]
+fn l5_an_owner_files_mode_is_kept_and_a_new_file_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    fx.put(".claude/CLAUDE.md", "# Mine\n");
+    fs::set_permissions(
+        fx.path(".claude/CLAUDE.md"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .expect("chmod");
+    fx.run(None, &[]);
+    let mode = |rel: &str| fs::metadata(fx.path(rel)).expect("meta").permissions().mode() & 0o777;
+    assert_eq!(mode(".claude/CLAUDE.md"), 0o644, "the owner's mode is kept");
+    assert!(fx.read(".claude/CLAUDE.md").contains("stratum:skills"));
+    assert_eq!(mode(".codex/AGENTS.md"), 0o600, "a file we create is private");
+    assert_eq!(mode("ledger.json"), 0o600);
+}
+
+#[test]
+fn m2_the_temporary_name_is_not_a_fixed_one_another_run_could_share() {
+    let fx = Fx::new();
+    // Where the old code put its temporary file for `.claude.json` and the ledger.
+    fs::create_dir(fx.path(".claude.stratum-tmp")).expect("dir");
+    fs::create_dir(fx.dir.path().join("ledger.stratum-tmp")).expect("dir");
+    fx.run(None, &[]);
+    assert!(fx.read(".claude.json").contains("skills"));
+    assert!(fx.path(".claude.stratum-tmp").is_dir(), "not used, not removed");
+}

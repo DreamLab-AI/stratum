@@ -663,17 +663,54 @@ fn unique(path: &Path) -> PathBuf {
 }
 
 /// Writes through any symlink (the harness homes are links into the
-/// persistent auth directory), atomically, mode 0600.
+/// persistent auth directory), atomically.
+///
+/// The temporary file is created exclusively, under a name no other write
+/// shares, and with the mode it will keep from the first byte: the mode of
+/// the file it replaces, or 0600 for a new one. Content that may hold
+/// expanded secrets is never readable by more than the final file is.
 fn write_file(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
     let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(parent) = real.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = real.with_extension("stratum-tmp");
-    fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, &real).with_context(|| format!("place {}", real.display()))?;
-    Ok(())
+    let mode = fs::metadata(&real).map_or(0o600, |m| m.permissions().mode() & 0o7777);
+    let name = real
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    let (tmp, mut file) = loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = real.with_file_name(format!(".{name}.{}.{n}.stratum-tmp", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("create {}", tmp.display())),
+        }
+    };
+    let written = file
+        .write_all(text.as_bytes())
+        // The process umask may have narrowed the mode at creation.
+        .and_then(|()| file.set_permissions(fs::Permissions::from_mode(mode)))
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
+    fs::rename(&tmp, &real).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("place {}", real.display()))
+    })
 }
 
 #[cfg(test)]
