@@ -10,6 +10,7 @@ keep it there.
 | [node.env.example](node.env.example) | `docker compose -f deploy/compose.yml --env-file …` | the node daemon user |
 | [tenant.env.example](tenant.env.example) | `docker compose -f deploy/tenant-compose.yml --env-file …`, with `-f deploy/tenant-compose.workspace.yml` as well on a host with workspace slots | the tenant daemon user |
 | [telemetry.example.env](telemetry.example.env) | `deploy/host/stratum-telemetry.service` (`/etc/stratum/telemetry.env`) | root installs it; the operator account runs the daemon |
+| [profile.example.toml](profile.example.toml) | `stratum-skills project --profile` (see [stratum-skills](../../docs/crates/stratum-skills.md)) | the workspace operator |
 
 The repository [README](../../README.md#quick-start) uses them in order, and
 [deploy/README.md](../README.md) and [deploy/host/README.md](../host/README.md)

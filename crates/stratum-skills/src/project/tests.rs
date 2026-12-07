@@ -898,3 +898,11 @@ fn the_managed_block_is_replaced_not_repeated() {
     assert_eq!(t.matches(begin).count(), 1);
     assert!(t.contains("two") && !t.contains("one"));
 }
+
+#[test]
+fn the_shipped_example_profile_is_valid() {
+    let text = include_str!("../../../../deploy/examples/profile.example.toml");
+    let profile = crate::profile::Profile::parse(text).expect("example parses");
+    assert_eq!(profile.analyse(&BTreeSet::new()).clashes, []);
+    assert_eq!(profile.features.len(), 2);
+}
