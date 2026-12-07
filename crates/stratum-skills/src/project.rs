@@ -428,7 +428,12 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
         })
         .transpose()?;
     let index = Index::read(inputs.paths.store)?;
-    let mut ledger = Ledger::read(inputs.paths.ledger)?;
+    let sse: BTreeSet<String> = servers
+        .iter()
+        .filter(|(_, s)| matches!(s, Server::Sse { .. }))
+        .map(|(n, _)| n.clone())
+        .collect();
+    let mut ledger = Ledger::read(inputs.paths.ledger, &sse)?;
     let on_disk = fs::read_to_string(inputs.paths.ledger).unwrap_or_default();
 
     let mut plan = plan(

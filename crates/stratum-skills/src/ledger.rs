@@ -12,7 +12,7 @@
 //! it is taken to be owned by the feature `registry` in every file that
 //! carries servers, which is what the code that wrote it assumed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -210,14 +210,15 @@ impl Default for Ledger {
 
 impl Ledger {
     /// Reads the ledger, migrating the first format. A missing or empty
-    /// file is an empty ledger.
+    /// file is an empty ledger. `codex_unwritable` names the registry servers
+    /// Codex cannot hold (see [`Ledger::migrate`]).
     ///
     /// # Errors
     ///
     /// When the file exists but is neither format, or is a newer schema. It
     /// is not guessed at: a ledger read wrongly would claim, or disclaim,
     /// entries that are the owner's.
-    pub(crate) fn read(path: &Path) -> Result<Self> {
+    pub(crate) fn read(path: &Path, codex_unwritable: &BTreeSet<String>) -> Result<Self> {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -235,13 +236,17 @@ impl Ledger {
                 "ledger {} has schema `{other}`; this build reads `{SCHEMA}`",
                 path.display()
             ),
-            None => Self::migrate(&v)
+            None => Self::migrate(&v, codex_unwritable)
                 .with_context(|| format!("{} is not a projection ledger", path.display())),
         }
     }
 
     /// The first format: `{"servers": ["name", …]}`.
-    fn migrate(v: &Value) -> Result<Self> {
+    ///
+    /// `codex_unwritable` is the registry names the old code never wrote into
+    /// Codex's file (the SSE servers): it listed them in its state file but
+    /// they were not in Codex's, so Codex's file is not given them.
+    pub(crate) fn migrate(v: &Value, codex_unwritable: &BTreeSet<String>) -> Result<Self> {
         let names: Vec<String> = serde_json::from_value(
             v.get("servers")
                 .cloned()
@@ -257,6 +262,7 @@ impl Ledger {
                 Entries {
                     servers: names
                         .iter()
+                        .filter(|n| target != Target::CodexConfig || !codex_unwritable.contains(*n))
                         .map(|n| (n.clone(), REGISTRY_FEATURE.to_owned()))
                         .collect(),
                     ..Entries::default()
@@ -300,7 +306,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join("state.json");
         fs::write(&p, r#"{"servers":["a","b"]}"#).expect("write");
-        let l = Ledger::read(&p).expect("read");
+        let l = Ledger::read(&p, &BTreeSet::new()).expect("read");
         assert_eq!(l.files.len(), 5, "claude, mcp, gemini, opencode, codex");
         assert_eq!(l.entries(Target::CodexConfig).servers["a"], "registry");
         assert!(!l.files.contains_key(Target::ClaudeSettings.rel()));
@@ -326,18 +332,33 @@ mod tests {
         );
         let text = l.to_text().expect("text");
         fs::write(&p, &text).expect("write");
-        let back = Ledger::read(&p).expect("read");
+        let back = Ledger::read(&p, &BTreeSet::new()).expect("read");
         assert_eq!(back, l);
         assert_eq!(back.to_text().expect("text"), text);
         fs::write(&p, r#"{"schema":"stratum-ledger/9"}"#).expect("write");
-        assert!(Ledger::read(&p).is_err());
+        assert!(Ledger::read(&p, &BTreeSet::new()).is_err());
         fs::write(&p, r#"{"other":1}"#).expect("write");
-        assert!(Ledger::read(&p).is_err());
+        assert!(Ledger::read(&p, &BTreeSet::new()).is_err());
         fs::write(&p, "not json").expect("write");
-        assert!(Ledger::read(&p).is_err());
+        assert!(Ledger::read(&p, &BTreeSet::new()).is_err());
         assert_eq!(
-            Ledger::read(&dir.path().join("absent")).expect("absent"),
+            Ledger::read(&dir.path().join("absent"), &BTreeSet::new()).expect("absent"),
             Ledger::default()
         );
+    }
+
+    #[test]
+    fn m3_migration_does_not_give_codex_the_registry_names_it_never_received() {
+        let v: Value = serde_json::from_str(r#"{"servers":["skills","browser-gpu"]}"#).expect("json");
+        let sse = BTreeSet::from(["browser-gpu".to_owned()]);
+        let l = Ledger::migrate(&v, &sse).expect("migrate");
+        assert!(
+            !l.entries(Target::CodexConfig).servers.contains_key("browser-gpu"),
+            "codex never got an SSE server, so it cannot own one"
+        );
+        assert!(l.entries(Target::CodexConfig).servers.contains_key("skills"));
+        for t in [Target::ClaudeJson, Target::McpJson, Target::GeminiSettings, Target::OpenCodeConfig] {
+            assert!(l.entries(t).servers.contains_key("browser-gpu"), "{t:?} did");
+        }
     }
 }

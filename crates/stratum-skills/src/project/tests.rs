@@ -661,8 +661,14 @@ fn the_old_state_file_is_migrated_without_losing_ownership() {
         r#"{"mcp":{"skills":{"type":"local","command":["flat"]},"mine":{"type":"local","command":["theirs"]}}}"#,
     );
     fx.put(
+        ".codex/config.toml",
+        "[mcp_servers.browser-gpu]\ncommand = \"theirs\"\n",
+    );
+    // `browser-gpu` is SSE in the registry: the old state file listed it, but
+    // Codex never received it.
+    fx.put(
         "ledger.json",
-        r#"{"servers":["skills","dropped","email-gateway"]}"#,
+        r#"{"servers":["skills","dropped","email-gateway","browser-gpu"]}"#,
     );
     let out = fx.run(None, &[]);
     assert!(out.report.refused.is_empty(), "{:?}", out.report.refused);
@@ -694,6 +700,14 @@ fn the_old_state_file_is_migrated_without_losing_ownership() {
             .get("browser-gpu")
             .is_none(),
         "codex never got the SSE server"
+    );
+    assert_eq!(
+        ledger["files"][".claude.json"]["servers"]["browser-gpu"], "registry",
+        "the files that did get it still own it"
+    );
+    assert!(
+        fx.read(".codex/config.toml").contains("command = \"theirs\""),
+        "the owner's Codex table of that name survives the migration"
     );
 }
 
@@ -838,8 +852,19 @@ fn codex_keeps_an_owner_entry_that_shares_a_name_with_an_sse_registry_server() {
     let dir = tempfile::tempdir().expect("tempdir");
     let p = dir.path().join("config.toml");
     fs::write(&p, "[mcp_servers.browser-gpu]\ncommand = \"theirs\"\n").expect("write");
-    // Codex never received `browser-gpu`, so it is not in the ledger there.
-    write_servers(&p, Target::CodexConfig, &["skills".to_owned()]);
+    // The old state listed `browser-gpu`; what migration gives Codex is the
+    // ledger there, not a hand-made list.
+    let old_state: Value =
+        serde_json::from_str(r#"{"servers":["skills","browser-gpu"]}"#).expect("json");
+    let sse = BTreeSet::from(["browser-gpu".to_owned()]);
+    let migrated = crate::ledger::Ledger::migrate(&old_state, &sse).expect("migrate");
+    let previous: Vec<String> = migrated
+        .entries(Target::CodexConfig)
+        .servers
+        .into_keys()
+        .collect();
+    assert_eq!(previous, ["skills"]);
+    write_servers(&p, Target::CodexConfig, &previous);
     assert!(fs::read_to_string(&p).expect("read").contains("theirs"));
 }
 
@@ -976,4 +1001,24 @@ fn m2_a_second_run_waits_for_the_first_to_release_the_lock() {
         run.join().expect("thread").expect("project");
     });
     assert!(fx.read(".claude.json").contains("skills"));
+}
+
+#[test]
+fn m3_the_first_run_after_migration_keeps_an_owner_codex_table_that_shares_an_sse_name() {
+    let fx = Fx::new();
+    // The old code listed every registry name, the SSE one too, in its state
+    // file, but never wrote the SSE one into Codex.
+    fx.put("ledger.json", r#"{"servers":["skills","browser-gpu"]}"#);
+    fx.put(
+        ".codex/config.toml",
+        "[mcp_servers.browser-gpu]\ncommand = \"theirs\"\n",
+    );
+    fx.run(None, &[]);
+    assert!(
+        fx.read(".codex/config.toml").contains("command = \"theirs\""),
+        "{}",
+        fx.read(".codex/config.toml")
+    );
+    fx.run(None, &[]);
+    assert!(fx.read(".codex/config.toml").contains("command = \"theirs\""));
 }
