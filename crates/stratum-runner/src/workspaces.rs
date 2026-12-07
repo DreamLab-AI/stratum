@@ -193,6 +193,10 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 .cache_root
                 .as_ref()
                 .map(|root| format!("{}/{}", root.trim_end_matches('/'), slot)),
+            auth_source: extras
+                .auth_root
+                .as_ref()
+                .map(|root| format!("{}/{}", root.trim_end_matches('/'), slot)),
             extra_hosts: extras.extra_hosts.clone(),
         }
     }

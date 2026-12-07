@@ -110,6 +110,13 @@ pub struct ServeArgs {
     /// tenant-mapped 65532), bind-mounted at `/cache`.
     #[arg(long, default_value = "")]
     pub workspace_cache_root: String,
+    /// Optional host directory holding one credential directory per slot
+    /// (`<root>/<slot>`, made in advance by root, owned by the tenant-mapped
+    /// 65532, mode 0700), mounted over `/workspace/.stratum-auth` in
+    /// workspace workers only. Without it, harness logins live in the slot,
+    /// where a job granted that slot can read them.
+    #[arg(long, default_value = "")]
+    pub workspace_auth_root: String,
     /// `/etc/hosts` entries for workspace workers, `name:ip`, where `ip` is an
     /// IPv4 loopback address (`127.0.0.0/8`); repeat the flag or separate
     /// entries with commas. Empty entries are ignored.
@@ -226,6 +233,7 @@ impl ServeArgs {
             sidecar_dir: path("workspace-sidecar-dir", &self.workspace_sidecar_dir)?,
             skills_dir: path("workspace-skills-dir", &self.workspace_skills_dir)?,
             cache_root: path("workspace-cache-root", &self.workspace_cache_root)?,
+            auth_root: path("workspace-auth-root", &self.workspace_auth_root)?,
             extra_hosts,
             sizing: WorkspaceSizing {
                 cpus_milli,
@@ -504,6 +512,7 @@ mod tests {
         assert_eq!(extras.sidecar_dir, None);
         assert_eq!(extras.skills_dir, None);
         assert_eq!(extras.cache_root, None);
+        assert_eq!(extras.auth_root, None);
         assert_eq!(extras.extra_hosts, Vec::<String>::new());
         assert_eq!(extras.sizing, crate::profile::WorkspaceSizing::default());
         // Compose passes an empty value when the variable is unset.
@@ -523,6 +532,8 @@ mod tests {
             "/var/lib/stratum/skills",
             "--workspace-cache-root",
             "/var/lib/stratum-cache",
+            "--workspace-auth-root",
+            "/var/lib/stratum-auth/",
             "--workspace-extra-host=systemone:127.0.10.1,comfyui:127.0.10.2",
             "--workspace-extra-host",
             "loom:127.0.10.3",
@@ -551,6 +562,7 @@ mod tests {
             Some("/var/lib/stratum/skills")
         );
         assert_eq!(extras.cache_root.as_deref(), Some("/var/lib/stratum-cache"));
+        assert_eq!(extras.auth_root.as_deref(), Some("/var/lib/stratum-auth"));
         assert_eq!(
             extras.extra_hosts,
             [

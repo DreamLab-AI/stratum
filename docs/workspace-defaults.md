@@ -91,6 +91,15 @@ Security properties:
 - Locked out immediately when the tenant is suspended (their workspace
   container is stopped and reattachment is refused).
 
+A job granted the tenant's slot (Step 3b-3) runs as the same 65532, so with
+the directory inside the slot such a job can read these logins. A node that
+grants jobs workspace access should set the runner's `--workspace-auth-root`
+(`STRATUM_WORKSPACE_AUTH_ROOT`): each slot's credentials then live in
+`<root>/<slot>` on the host, mounted over `/workspace/.stratum-auth` in the
+interactive worker only, and a job sees the slot's empty directory. That
+directory is outside the slot, so `stratum member wipe-workspace` no longer
+clears it; the operator removes `<root>/<slot>` when retiring the slot.
+
 ---
 
 ## 4. Allowlist Egress Proxy Over Unix Socket (`stratum-egress-proxy`)

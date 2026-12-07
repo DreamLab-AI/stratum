@@ -261,6 +261,10 @@ pub const WORKSPACE_SIDECARS_TARGET: &str = "/run/sidecars";
 pub const WORKSPACE_SKILLS_TARGET: &str = "/run/skills";
 /// See [`WORKSPACE_SIDECARS_TARGET`].
 pub const WORKSPACE_CACHE_TARGET: &str = "/cache";
+/// Where a slot's credential directory appears inside a workspace worker:
+/// over the slot's own `.stratum-auth`, so the attach script's paths stay
+/// the same while the files live outside the slot that jobs can mount.
+pub const WORKSPACE_AUTH_TARGET: &str = "/workspace/.stratum-auth";
 
 /// A workspace worker's sizes before the runner's ceilings clamp them. The
 /// default is the `workspace/1` contract's; a node that runs heavier
@@ -321,6 +325,11 @@ pub struct WorkspaceSockets {
     /// `/cache`), for toolchain caches and build output kept out of the
     /// fixed-size workspace slot.
     pub cache_source: Option<String>,
+    /// Host path to this slot's credential directory (mounted read-write at
+    /// [`WORKSPACE_AUTH_TARGET`]). Kept outside the slot because a job
+    /// granted the slot runs as the same user as the worker: with this set,
+    /// harness logins and the secrets file never enter the slot a job sees.
+    pub auth_source: Option<String>,
     /// `name:ip` entries for the container's `/etc/hosts`: each sidecar's
     /// name on its own loopback address, where the in-container bridge
     /// listens.
@@ -467,6 +476,14 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
         mounts.push(BindMount {
             source: dir.clone(),
             target: WORKSPACE_CACHE_TARGET.to_owned(),
+            read_only: false,
+        });
+    }
+    // After the slot's own mount, which it sits inside.
+    if let Some(ref dir) = sockets.auth_source {
+        mounts.push(BindMount {
+            source: dir.clone(),
+            target: WORKSPACE_AUTH_TARGET.to_owned(),
             read_only: false,
         });
     }

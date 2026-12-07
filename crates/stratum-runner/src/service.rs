@@ -266,6 +266,9 @@ pub struct WorkspaceExtras {
     pub skills_dir: Option<String>,
     /// Host directory holding one cache directory per slot (`<root>/<slot>`).
     pub cache_root: Option<String>,
+    /// Host directory holding one credential directory per slot
+    /// (`<root>/<slot>`), mounted over the slot's `.stratum-auth`.
+    pub auth_root: Option<String>,
     /// `name:ip` entries for the worker's `/etc/hosts`.
     pub extra_hosts: Vec<String>,
     /// Sizes before the runner's ceilings clamp them.

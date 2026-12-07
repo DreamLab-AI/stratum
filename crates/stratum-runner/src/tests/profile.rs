@@ -376,6 +376,7 @@ fn a_workspace_with_every_extra_mounts_them_and_stays_within_the_ceilings() {
         sidecar_dir: Some("/var/lib/stratum-sidecars".into()),
         skills_dir: Some("/var/lib/stratum/skills".into()),
         cache_source: Some("/var/lib/stratum-cache/slot0".into()),
+        auth_source: Some("/var/lib/stratum-auth/slot0".into()),
         extra_hosts: vec!["systemone:127.0.10.1".into()],
         ..WorkspaceSockets::default()
     };
@@ -409,6 +410,14 @@ fn a_workspace_with_every_extra_mounts_them_and_stays_within_the_ceilings() {
     assert!(!find("/run/sidecars").read_only);
     assert_eq!(find("/cache").source, "/var/lib/stratum-cache/slot0");
     assert!(!find("/cache").read_only);
+    let auth = find("/workspace/.stratum-auth");
+    assert_eq!(auth.source, "/var/lib/stratum-auth/slot0");
+    assert!(!auth.read_only);
+    let at = |t: &str| spec.mounts.iter().position(|m| m.target == t).expect(t);
+    assert!(
+        at("/workspace") < at("/workspace/.stratum-auth"),
+        "the auth directory is mounted over the slot, so after it"
+    );
     assert_eq!(spec.extra_hosts, ["systemone:127.0.10.1"]);
     assert_eq!(spec.nofile, Some(1 << 20));
     assert_eq!(spec.nano_cpus, 16_000_000_000, "clamped to the ceiling");

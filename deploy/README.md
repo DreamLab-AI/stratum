@@ -300,19 +300,20 @@ $B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/D
 
 1. Copy the store to the host (`/var/lib/stratum/skills`, root-owned, world-readable) and point the egress proxy at the hosts the skills need: add `--allowlist-file /var/lib/stratum/skills/egress-allowlist.txt` to `stratum-egress-proxy`.
 2. Install `stratum-sidecar-relay` (static binary) and its unit, write `/etc/stratum/sidecars.toml` from the example with your addresses and the tenant-mapped 65532 as `socket_owner` (so only the workspace user can connect), and start it.
-3. Make the slot's cache directory, owned by the tenant-mapped 65532 and mode 0700: `<cache-root>/<slot>`.
+3. Make the slot's cache and credential directories, each owned by the tenant-mapped 65532 and mode 0700: `<cache-root>/<slot>` and `<auth-root>/<slot>`. Move anything already in the slot's `.stratum-auth` into the credential directory and leave the slot's copy empty.
 4. Add to the tenant env file, then recreate the runner with the three tenant files and `deploy/tenant-compose.defaults.yml`:
 
    ```sh
    STRATUM_WORKSPACE_SIDECAR_DIR=/var/lib/stratum-sidecars
    STRATUM_WORKSPACE_SKILLS_DIR=/var/lib/stratum/skills
    STRATUM_WORKSPACE_CACHE_ROOT=/var/lib/stratum-cache
+   STRATUM_WORKSPACE_AUTH_ROOT=/var/lib/stratum-auth                          # harness logins and secrets, outside the slot
    STRATUM_WORKSPACE_EXTRA_HOSTS=systemone:127.0.10.1,comfyui:127.0.10.2,...   # one per sidecar name (avoid 127.0.0.11, Docker's DNS)
    STRATUM_WORKSPACE_CPUS=32  STRATUM_RUNNER_MAX_CPUS=32                      # and the memory, pids and tmp pairs
    ```
 
    The worker sizes are still capped by the runner's own `STRATUM_RUNNER_MAX_*` ceilings, so raise both.
-5. Credentials a skill or MCP server needs (an API key, the email gateway's token) go in `/workspace/.stratum-auth/env` as `KEY=value` lines, mode 0600. The attach script loads it; nothing is baked into the image.
+5. Credentials a skill or MCP server needs (an API key, the email gateway's token) go in `<auth-root>/<slot>/env` (the worker's `/workspace/.stratum-auth/env`) as `KEY=value` lines, mode 0600. The attach script loads it and passes the names to the tmux panes; nothing is baked into the image.
 
 A running worker keeps its old image and mounts until it is recreated: stopping it ends its tmux sessions and empties its `/tmp` and home, while `/workspace` and `/cache` stay.
 
