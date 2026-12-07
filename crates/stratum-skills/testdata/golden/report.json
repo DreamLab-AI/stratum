@@ -1,0 +1,25 @@
+{
+  "schema": "stratum-projection-report/1",
+  "profile_sha256": "343c46827acf49dcb5c506bb16814da71f14e891d2c9644d5ea347ffc5be6f0c",
+  "registry_sha256": "1930b96cabcafdc00288f7a257c1ce383727d980f0e886d868aea8257f7289a2",
+  "features": [
+    {
+      "name": "registry",
+      "status": "applied"
+    },
+    {
+      "name": "alpha",
+      "status": "applied",
+      "env_missing": [
+        "STRATUM_TEST_SURELY_UNSET_VARIABLE"
+      ]
+    },
+    {
+      "name": "beta",
+      "status": "applied"
+    }
+  ],
+  "clashes": [],
+  "refused": [],
+  "notes": []
+}

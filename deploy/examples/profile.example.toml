@@ -1,0 +1,60 @@
+# Example workspace profile, read by `stratum-skills project --profile`.
+#
+# A feature is data: it runs nothing itself. Names only for environment
+# variables, never values. Check a profile offline with
+#   stratum-skills profile check --profile profile.example.toml
+schema = "stratum-profile/1"
+
+# A memory service reached through a relay socket. If the socket does not
+# answer when the workspace attaches, the whole feature is left out and the
+# report says so; it returns on the next attach once the service is back.
+[[feature]]
+name = "shared-memory"
+requires = ["sidecar:memory:8080"]   # /run/sidecars/memory-8080.sock
+env = ["MEMORY_TOKEN"]               # reported if unset; the value is never read into any file
+
+[feature.mcp.memory]
+command = "/usr/local/bin/example-bridge"
+args = ["stdio", "--socket", "/run/sidecars/memory-8080.sock"]
+
+[[feature.instruction]]
+harness = ["claude", "codex"]
+text = "Durable notes go through the `memory` tools, not into files in the workspace."
+
+[[feature.hook]]
+harness = "claude"
+event = "UserPromptSubmit"
+command = "/usr/local/bin/example-recall"
+timeout = 10
+
+[[feature.setting]]
+harness = "codex"
+key = "notify"
+value = ["/usr/local/bin/example-notify"]
+
+# A reviewer that needs a command on PATH, with a status line.
+[[feature]]
+name = "review-notes"
+requires = ["command:git"]
+
+[[feature.instruction]]
+text = "Before finishing a change, summarise what was reviewed and what was not."
+
+[[feature.hook]]
+harness = "claude"
+event = "PreToolUse"
+matcher = "Bash"
+command = "/usr/local/bin/example-command-guard"
+timeout = 5
+
+[[feature.setting]]
+harness = "claude"
+key = "statusLine"
+value = { type = "command", command = "/usr/local/bin/example-status" }
+
+# If two features set the same key in one harness, say who owns it:
+#
+# [[resolve]]
+# harness = "codex"
+# key = "notify"
+# owner = "shared-memory"        # or: chain = ["a", "b"] for a list-valued key

@@ -1,0 +1,117 @@
+{
+  "schema": "stratum-ledger/1",
+  "profile_sha256": "343c46827acf49dcb5c506bb16814da71f14e891d2c9644d5ea347ffc5be6f0c",
+  "registry_sha256": "1930b96cabcafdc00288f7a257c1ce383727d980f0e886d868aea8257f7289a2",
+  "files": {
+    ".claude.json": {
+      "servers": {
+        "alpha-memory": "alpha",
+        "beta-http": "beta",
+        "browser-gpu": "registry",
+        "email-gateway": "registry",
+        "skills": "registry"
+      }
+    },
+    ".claude/CLAUDE.md": {
+      "blocks": {
+        "alpha": {
+          "sha256": "b13d16e2a3f499e132055454c814363cd8c083ab0bd4d6517101fc99fde595c2",
+          "sep": 1
+        }
+      }
+    },
+    ".claude/settings.json": {
+      "hooks": [
+        {
+          "feature": "alpha",
+          "event": "Stop",
+          "hash": "4efc73f6150926cf58e61b61ccc3c7f620452eecab9df7b333fa0a8100f2124d"
+        },
+        {
+          "feature": "beta",
+          "event": "PreToolUse",
+          "hash": "ebe57cdb347bb97cc97bed426d4d162aa8b51a9f0eebb851404f3b28ff3a713c"
+        }
+      ],
+      "settings": {
+        "statusLine": {
+          "features": [
+            "alpha"
+          ],
+          "sha256": "d9234172aa7ab5580acf33ececc2b9849f114e69832194ffc726ea45d7dccdeb"
+        }
+      }
+    },
+    ".codex/AGENTS.md": {
+      "blocks": {
+        "alpha": {
+          "sha256": "b13d16e2a3f499e132055454c814363cd8c083ab0bd4d6517101fc99fde595c2",
+          "sep": 1
+        },
+        "beta": {
+          "sha256": "fc879b0ebbf8603441b004228a778d35d7e48b6365cb7bdfa3954d659b14166f",
+          "sep": 1
+        }
+      }
+    },
+    ".codex/config.toml": {
+      "servers": {
+        "alpha-memory": "alpha",
+        "beta-http": "beta",
+        "email-gateway": "registry",
+        "skills": "registry"
+      },
+      "settings": {
+        "notify": {
+          "features": [
+            "alpha"
+          ],
+          "sha256": "3ce387950ccc7d764440fed2771c9998a58111a235af4e7b9e7266817f55c29e"
+        }
+      }
+    },
+    ".config/opencode/opencode.json": {
+      "servers": {
+        "alpha-memory": "alpha",
+        "beta-http": "beta",
+        "browser-gpu": "registry",
+        "email-gateway": "registry",
+        "skills": "registry"
+      },
+      "settings": {
+        "theme": {
+          "features": [
+            "beta"
+          ],
+          "sha256": "aca89214f1220d4eb23801b3f99abf16be00cd91cfcf5ca4f9ea84cd201ea9d8"
+        }
+      }
+    },
+    ".gemini/settings.json": {
+      "servers": {
+        "alpha-memory": "alpha",
+        "beta-http": "beta",
+        "browser-gpu": "registry",
+        "email-gateway": "registry",
+        "skills": "registry"
+      },
+      "settings": {
+        "ui.theme": {
+          "features": [
+            "beta"
+          ],
+          "sha256": "7b9365c5e1321c0b8b2e1c980c2859b4515849c848e059f6789ff9ab5c89b2d3"
+        }
+      }
+    },
+    ".mcp.json": {
+      "servers": {
+        "alpha-memory": "alpha",
+        "beta-http": "beta",
+        "browser-gpu": "registry",
+        "email-gateway": "registry",
+        "skills": "registry"
+      }
+    }
+  }
+}

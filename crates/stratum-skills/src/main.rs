@@ -12,12 +12,17 @@
 //! - `bundle` stages the workhorse workspace image from Nix store closures.
 
 mod audit;
+mod blocks;
 mod build;
 mod bundle;
 mod catalogue;
 mod check;
 mod closure;
+mod edit;
+mod ledger;
+mod profile;
 mod project;
+mod reach;
 mod serve;
 mod stdlib;
 
@@ -104,13 +109,21 @@ enum Cmd {
         /// The sidecar relay socket directory.
         #[arg(long, default_value = "/run/sidecars")]
         sidecars: PathBuf,
-        /// Where the names of the servers this projected are kept, beside
-        /// the persistent harness configs.
+        /// Where the ownership ledger (what this projected, per file) is
+        /// kept, beside the persistent harness configs. The older list of
+        /// server names found there is migrated.
         #[arg(
             long,
             default_value = "/workspace/.stratum-auth/.stratum-projected.json"
         )]
         state: PathBuf,
+        /// The workspace profile (TOML); without it only the registry is
+        /// projected.
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Write the machine-readable report here.
+        #[arg(long)]
+        report: Option<PathBuf>,
     },
     /// Stage the workhorse workspace image's build context from the tools
     /// on this host's PATH.
@@ -135,6 +148,11 @@ enum Cmd {
         #[arg(long)]
         tar: bool,
     },
+    /// Work with a workspace profile.
+    Profile {
+        #[command(subcommand)]
+        cmd: ProfileCmd,
+    },
     /// Serve `skills_search` / `skills_load` / `skills_list` over stdio MCP.
     Serve {
         /// The skill store.
@@ -143,6 +161,21 @@ enum Cmd {
         /// The sidecar relay socket directory.
         #[arg(long, default_value = "/run/sidecars")]
         sidecars: PathBuf,
+    },
+}
+
+/// What `stratum-skills profile` can do.
+#[derive(Debug, Subcommand)]
+enum ProfileCmd {
+    /// Validate a profile offline (schema, names, clashes) and print its
+    /// sha256. Exits non-zero on any error.
+    Check {
+        /// The profile (TOML).
+        #[arg(long)]
+        profile: PathBuf,
+        /// The MCP registry, to include its server names in the clash check.
+        #[arg(long)]
+        mcp: Option<PathBuf>,
     },
 }
 
@@ -170,13 +203,28 @@ fn main() -> Result<()> {
             markdown,
         } => run_check(&store, &sidecars, &mcp, json, markdown),
         Cmd::Serve { store, sidecars } => serve::serve(&store, &sidecars),
+        Cmd::Profile {
+            cmd: ProfileCmd::Check { profile, mcp },
+        } => run_profile_check(&profile, mcp.as_deref()),
         Cmd::Project {
             home,
             mcp,
             store,
             sidecars,
             state,
-        } => run_project(&home, &mcp, &store, &sidecars, &state),
+            profile,
+            report,
+        } => run_project(
+            &project::Paths {
+                home: &home,
+                registry: &mcp,
+                profile: profile.as_deref(),
+                store: &store,
+                ledger: &state,
+                report: report.as_deref(),
+            },
+            &sidecars,
+        ),
         Cmd::Bundle {
             tools,
             template,
@@ -293,8 +341,8 @@ fn run_check(
     Ok(())
 }
 
-fn run_project(home: &Path, mcp: &Path, store: &Path, sidecars: &Path, state: &Path) -> Result<()> {
-    let index = catalogue::Index::read(store)?;
+fn run_project(paths: &project::Paths<'_>, sidecars: &Path) -> Result<()> {
+    let index = catalogue::Index::read(paths.store)?;
     let available: Vec<String> = index
         .skills
         .iter()
@@ -310,10 +358,22 @@ fn run_project(home: &Path, mcp: &Path, store: &Path, sidecars: &Path, state: &P
         })
         .map(|s| s.name.clone())
         .collect();
-    let out = project::project(home, mcp, store, state, &available)?;
+    let reach = |r: &profile::Requirement| reach::probe(sidecars, r);
+    let out = project::project(&project::Inputs {
+        paths,
+        available: &available,
+        reach: &reach,
+    })?;
+    let mut stdout = io::stdout().lock();
+    let omitted = out
+        .report
+        .features
+        .iter()
+        .filter(|f| f.status == project::Status::Omitted)
+        .count();
     writeln!(
-        io::stdout().lock(),
-        "projected {} MCP servers; tier 0 linked: {}; unavailable: {}; retired copies: {}",
+        stdout,
+        "projected {} MCP servers; tier 0 linked: {}; unavailable: {}; retired copies: {}; features omitted: {omitted}",
         out.servers,
         if out.linked.is_empty() {
             "none".to_owned()
@@ -326,6 +386,30 @@ fn run_project(home: &Path, mcp: &Path, store: &Path, sidecars: &Path, state: &P
             out.unavailable_tier0.join(", ")
         },
         out.retired.len()
+    )?;
+    for line in out.advisories() {
+        writeln!(stdout, "{line}")?;
+    }
+    // A clash writes nothing for its slot but does not stop the rest; the
+    // run still fails so that the attach log shows it.
+    if !out.report.clashes.is_empty() {
+        let mut stderr = io::stderr().lock();
+        for c in &out.report.clashes {
+            writeln!(stderr, "clash: {c}")?;
+        }
+        anyhow::bail!(
+            "{} unresolved clash(es); nothing was written for them",
+            out.report.clashes.len()
+        );
+    }
+    Ok(())
+}
+
+fn run_profile_check(path: &Path, registry: Option<&Path>) -> Result<()> {
+    writeln!(
+        io::stdout().lock(),
+        "{}",
+        profile::check_file(path, registry)?
     )?;
     Ok(())
 }
