@@ -534,8 +534,14 @@ fn apply_target(
         return Ok(Vec::new());
     }
     let path = home.join(target.rel());
-    let existed = path.exists();
-    let text = fs::read_to_string(&path).unwrap_or_default();
+    // Only a file that is not there is empty. One that is there and cannot
+    // be read (not UTF-8, no permission, a directory) is the owner's, and
+    // treating it as empty would overwrite it with only our content.
+    let (existed, text) = match fs::read_to_string(&path) {
+        Ok(t) => (true, t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
     let mut edited: Edited = match target {
         Target::CodexConfig => edit_codex(&text, desired, &old)?,
         Target::ClaudeMd | Target::CodexMd => {

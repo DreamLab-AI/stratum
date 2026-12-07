@@ -906,3 +906,24 @@ fn the_shipped_example_profile_is_valid() {
     assert_eq!(profile.analyse(&BTreeSet::new()).clashes, []);
     assert_eq!(profile.features.len(), 2);
 }
+
+// ---- review fixes ---------------------------------------------------------------------------
+
+#[test]
+fn h1_an_owner_file_that_cannot_be_read_stops_its_projection_and_is_left_as_it_was() {
+    // Not UTF-8: a Latin-1 byte in the owner's notes.
+    let fx = Fx::new();
+    let notes: &[u8] = b"# Notes caf\xe9\n";
+    fs::create_dir_all(fx.path(".claude")).expect("dir");
+    fs::write(fx.path(".claude/CLAUDE.md"), notes).expect("write");
+    let up = |_: &Requirement| Ok(());
+    let err = fx.run_with(None, &up).expect_err("an unreadable file stops the run");
+    assert!(format!("{err:#}").contains("CLAUDE.md"), "{err:#}");
+    assert_eq!(fs::read(fx.path(".claude/CLAUDE.md")).expect("read"), notes);
+
+    // Not a file at all: the read fails with something other than NotFound.
+    let fx = Fx::new();
+    fs::create_dir(fx.path(".claude.json")).expect("dir");
+    assert!(fx.run_with(None, &up).is_err());
+    assert!(fx.path(".claude.json").is_dir(), "left as it was");
+}
