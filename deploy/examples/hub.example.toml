@@ -1,0 +1,65 @@
+# /etc/stratum/hub.toml: the MCP servers the hub serves to workspace
+# containers, for stratum-hub (deploy/host/stratum-hub.service). The file
+# stays on the host; the workspace never sees it, the commands or the
+# credentials in the env files.
+#
+# Every table refuses a key it does not know. Check a file without starting
+# anything:  stratum-hub --check --config /etc/stratum/hub.toml
+#
+# The addresses, names and paths below are examples; use your host's.
+
+# The directory bind-mounted into workspaces as their sidecar sockets. Share
+# it with stratum-sidecar-relay (deploy/examples/sidecars.example.toml). It
+# must be a real directory owned by root or the hub's user and not writable
+# by anyone else; a symlink is refused.
+socket_dir = "/var/lib/stratum-sidecars"
+
+# The workspace worker's user as the host sees it: the same value as in
+# sidecars.example.toml. Only that user and root can connect. Changing a
+# socket's owner needs root or CAP_CHOWN; leave it unset to run as an
+# ordinary user (the sockets then belong to that user).
+socket_owner = 327675
+socket_mode = "600"
+
+# The port label of the resident listener. Its socket is
+# <socket_dir>/stratum-hub-<port>.sock, which the in-workspace bridge exposes
+# as http://stratum-hub:9720/<name>/mcp. The workspace's extra hosts must name
+# `stratum-hub`.
+port = 9720
+
+# Bounds, all optional. Shown with their defaults.
+[limits]
+max_body_bytes = 8388608        # request body, 8 MiB; over it is 413
+max_line_bytes = 8388608        # one line from a resident child; over it restarts the child
+request_timeout_secs = 120      # one HTTP request in all, including the child's answer
+init_timeout_secs = 60          # a resident child's `initialize`
+header_timeout_secs = 10        # receiving a request head
+body_timeout_secs = 30          # receiving a request body
+max_in_flight = 16              # requests in flight per resident server; over it is 503
+max_http_connections = 64       # connections on the resident listener at once
+stop_grace_secs = 2             # a child's grace after stdin closes, and again after SIGTERM
+
+# A resident server: ONE long-lived child shared by every client. Stateless
+# servers only. Served at POST /web-researcher/mcp on the resident listener.
+[[server]]
+name = "web-researcher"          # [a-z0-9][a-z0-9-]{0,62}
+kind = "resident"
+command = "/usr/local/bin/web-researcher-mcp"   # absolute: no PATH lookup
+args = []
+# KEY=value lines, one per line; # comments and blank lines are skipped.
+# Root-owned, mode 0600, a regular file: anything else is refused at start.
+env_file = "/etc/stratum/hub/web-researcher.env"
+# Not secret: set after the allowlist (PATH, HOME, LANG), before env_file.
+env = { LOG_LEVEL = "warn" }
+working_dir = "/var/lib/stratum-hub/web-researcher"
+
+# A per-connection server: its own socket, <socket_dir>/estate-memory.sock,
+# and ONE child per connection, stopped when the connection closes. For
+# stateful servers. The name must not end in -<digits>, or the workspace
+# bridge would mistake the socket for a TCP service.
+[[server]]
+name = "estate-memory"
+kind = "per_connection"
+command = "/usr/bin/docker"
+args = ["exec", "-i", "example-container", "node", "/opt/example/memory-server.cjs"]
+max_connections = 16             # a connection over this is closed at once
