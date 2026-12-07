@@ -14,7 +14,7 @@ Left out, with where it goes:
 
 | Left out | Goes to |
 |---|---|
-| The floor instruction tier written at container creation (D15 tier 1) | Next slice of Step 4b, with the runner. |
+| Recording a decline in the tenant's store (D13) | Next slice of Step 4b. The floor tier itself is delivered: see F1 to F3. |
 | `stratum-sessions` and declarative tabs (D09) | Its own slice of Step 4b. |
 | A hub per member with that member's credentials | With the D05 package contract. The alpha.9 hub is node-shared, for a single-operator node. |
 | Harness plugins installed from the skill store | Open under D15. |
@@ -59,6 +59,14 @@ Left out, with where it goes:
 | H6 | An oversized request is refused. Logs carry names, sizes and durations and no request or response content. | tests |
 | H7 | Only the configured uid can connect to a hub socket. | host |
 | H8 | From inside a workspace, every server the profile names answers a tool listing, and no projected entry points at a service outside the node's own hub and relay. | host |
+
+## Floor tier (`stratum-runner`)
+
+| # | Expectation | Checked by |
+|---|---|---|
+| F1 | With a floor file set, every workspace container has it read-only at the managed-policy path and the neutral path; a job container has neither; nothing else about the container changes. | tests |
+| F2 | The runner refuses to start on a floor file that is missing, empty, over 64 KiB, not a regular file, or writable by group or others, and never prints its content. | tests |
+| F3 | In a real workspace the harness loads the floor in a session and a subagent, and the member cannot change or unmount it. | host |
 
 ## Shared memory
 
