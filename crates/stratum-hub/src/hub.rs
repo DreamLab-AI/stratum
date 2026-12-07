@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 use crate::config::{Config, ServerKind};
 use crate::http::{self, HttpState};
 use crate::per_connection::PerConnection;
+use crate::proc;
 use crate::resident::Resident;
 use crate::socket::{Binder, StartError};
 
@@ -65,12 +66,21 @@ impl Hub {
         if config.socket_owner.is_none() && config.socket_mode & 0o077 != 0 {
             tracing::warn!("no socket_owner: every host account the mode admits can connect");
         }
+        // Refused before any socket exists: a server that cannot run as its
+        // user must not leave the hub half up.
+        for server in &config.servers {
+            proc::resolve_identity(server).map_err(|reason| StartError::Identity {
+                server: server.name.clone(),
+                reason,
+            })?;
+        }
         let mut binder = Binder::prepare(config)?;
         let mut sockets = Vec::new();
-        match bind_all(config, &mut binder, &mut sockets) {
+        let state_dir = proc::state_dir(std::env::var("STATE_DIRECTORY").ok().as_deref());
+        match bind_all(config, state_dir.as_deref(), &mut binder, &mut sockets) {
             Ok(bound) => {
                 binder.finish();
-                Ok(run(config, bound, sockets))
+                Ok(run(config, state_dir.as_deref(), bound, sockets))
             }
             Err(error) => {
                 for path in &sockets {
@@ -90,6 +100,7 @@ struct Bound {
 
 fn bind_all(
     config: &Config,
+    state_dir: Option<&Path>,
     binder: &mut Binder,
     sockets: &mut Vec<PathBuf>,
 ) -> Result<Bound, StartError> {
@@ -110,7 +121,11 @@ fn bind_all(
             let listener = binder.bind(&path)?;
             sockets.push(path);
             per_connection.push((
-                Arc::new(PerConnection::new(server.clone(), &config.limits)),
+                Arc::new(PerConnection::new(
+                    server.clone(),
+                    &config.limits,
+                    state_dir.map(Path::to_path_buf),
+                )),
                 listener,
             ));
         }
@@ -121,7 +136,12 @@ fn bind_all(
     })
 }
 
-fn run(config: &Config, bound: Bound, sockets: Vec<PathBuf>) -> HubHandle {
+fn run(
+    config: &Config,
+    state_dir: Option<&Path>,
+    bound: Bound,
+    sockets: Vec<PathBuf>,
+) -> HubHandle {
     let (stop, shutdown) = watch::channel(false);
     let mut tasks = Vec::new();
 
@@ -132,7 +152,11 @@ fn run(config: &Config, bound: Bound, sockets: Vec<PathBuf>) -> HubHandle {
         .map(|s| {
             (
                 s.name.clone(),
-                Arc::new(Resident::new(s.clone(), config.limits.clone())),
+                Arc::new(Resident::new(
+                    s.clone(),
+                    config.limits.clone(),
+                    state_dir.map(Path::to_path_buf),
+                )),
             )
         })
         .collect();

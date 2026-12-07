@@ -4,7 +4,8 @@
 //! resident server. The hub answers `initialize` itself from the child's
 //! cached result, answers every client notification `202 Accepted` without
 //! forwarding it (the child is shared, so a client's `notifications/cancelled`
-//! would reach other clients' requests), forwards requests under a remapped id, and
+//! would reach other clients' requests), forwards the allowlisted requests
+//! under a remapped id (anything else is `-32601`, whatever its id), and
 //! returns each reply as `application/json` with the client's id restored.
 //! `GET /<name>/mcp` is `405` (the hub offers no server-initiated stream) and
 //! `DELETE` is `200`. `GET /healthz` reports every server's state.
@@ -32,10 +33,8 @@ use tokio::time::Instant;
 use crate::config::{is_valid_name, Limits};
 use crate::per_connection::PerConnection;
 use crate::resident::{Failure, Resident};
-use crate::rpc::{self, Kind};
+use crate::rpc::{self, BodyError, Kind};
 
-/// Most messages one batch may carry.
-const MAX_BATCH: usize = 64;
 /// Largest request head hyper will buffer, in bytes.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// Time added to the sum of the request limits for the whole connection, to
@@ -188,6 +187,34 @@ fn healthz(state: &HttpState) -> Reply {
     )
 }
 
+/// The request's body, within the size and time limits, or the refusal to
+/// send.
+async fn read_body(limits: &Limits, request: Request<Incoming>) -> Result<Bytes, Reply> {
+    let collected = tokio::time::timeout(
+        limits.body_timeout(),
+        Limited::new(request.into_body(), limits.max_body_bytes).collect(),
+    )
+    .await;
+    match collected {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(error)) if error.downcast_ref::<LengthLimitError>().is_some() => Err(rpc_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            -32600,
+            "request body too large",
+        )),
+        Ok(Err(_)) => Err(rpc_error(
+            StatusCode::BAD_REQUEST,
+            -32600,
+            "unreadable request body",
+        )),
+        Err(_) => Err(rpc_error(
+            StatusCode::REQUEST_TIMEOUT,
+            -32600,
+            "request body too slow",
+        )),
+    }
+}
+
 async fn post(limits: &Limits, resident: &Resident, request: Request<Incoming>) -> Reply {
     let declared = request
         .headers()
@@ -201,12 +228,6 @@ async fn post(limits: &Limits, resident: &Resident, request: Request<Incoming>) 
             "request body too large",
         );
     }
-    let Some(_admitted) = resident.try_admit() else {
-        let mut busy = rpc_error(StatusCode::SERVICE_UNAVAILABLE, SERVER_ERROR, "server busy");
-        busy.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-        return busy;
-    };
     let session = request
         .headers()
         .get(SESSION_HEADER)
@@ -214,32 +235,30 @@ async fn post(limits: &Limits, resident: &Resident, request: Request<Incoming>) 
         .filter(|s| s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()))
         .map(str::to_owned);
 
-    let collected = tokio::time::timeout(
-        limits.body_timeout(),
-        Limited::new(request.into_body(), limits.max_body_bytes).collect(),
-    )
-    .await;
-    let body = match collected {
-        Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(error)) if error.downcast_ref::<LengthLimitError>().is_some() => {
-            return rpc_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                -32600,
-                "request body too large",
-            );
+    // The body comes first: a place among the requests in flight is taken
+    // only by a caller that has delivered a whole request, so slow bodies
+    // cannot hold every place.
+    let body = match read_body(limits, request).await {
+        Ok(body) => body,
+        Err(refusal) => return refusal,
+    };
+    let (messages, batch) = match rpc::parse_body(&body) {
+        Ok(parsed) => parsed,
+        Err(BodyError::Syntax) => return rpc_error(StatusCode::BAD_REQUEST, -32700, "parse error"),
+        Err(BodyError::Batch) => {
+            return rpc_error(StatusCode::BAD_REQUEST, -32600, "empty or oversized batch")
         }
-        Ok(Err(_)) => return rpc_error(StatusCode::BAD_REQUEST, -32600, "unreadable request body"),
-        Err(_) => return rpc_error(StatusCode::REQUEST_TIMEOUT, -32600, "request body too slow"),
     };
-
-    let (messages, batch) = match serde_json::from_slice::<Value>(&body) {
-        Ok(Value::Array(list)) => (list, true),
-        Ok(other) => (vec![other], false),
-        Err(_) => return rpc_error(StatusCode::BAD_REQUEST, -32700, "parse error"),
+    drop(body);
+    let Some(admitted) = resident.try_admit() else {
+        let mut busy = rpc_error(StatusCode::SERVICE_UNAVAILABLE, SERVER_ERROR, "server busy");
+        busy.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return busy;
     };
-    if messages.is_empty() || messages.len() > MAX_BATCH {
-        return rpc_error(StatusCode::BAD_REQUEST, -32600, "empty or oversized batch");
-    }
+    // Kept until the child answers or an abandoned request's cancellation is
+    // sent: the resident takes it for that.
+    let mut permit = Some(admitted);
 
     let deadline = Instant::now() + limits.request_timeout();
     let mut session = session;
@@ -264,23 +283,29 @@ async fn post(limits: &Limits, resident: &Resident, request: Request<Incoming>) 
                 // hub's id space and cancel another client's call; the
                 // others (roots, progress) mean nothing to a shared child.
                 // The hub sent its own `notifications/initialized` already.
+                // The method is the client's text and is not logged.
+                tracing::debug!("client notification not forwarded");
+            }
+            Kind::Request(id) => {
                 let method = message
                     .get("method")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                // The method is the client's text: log a bounded prefix.
-                let method: String = method.chars().take(64).collect();
-                tracing::debug!(%method, "client notification not forwarded");
-            }
-            Kind::Request(id) => match resident.request(message, deadline).await {
-                Ok(mut answer) => {
-                    if let Some(object) = answer.as_object_mut() {
-                        object.insert("id".into(), id);
-                    }
-                    replies.push(answer);
+                if !rpc::is_allowed_method(method) {
+                    // Includes a `notifications/*` method that carries an id.
+                    replies.push(rpc::error_response(&id, -32601, "method not found"));
+                    continue;
                 }
-                Err(failure) => replies.push(failed(&id, failure)),
-            },
+                match resident.request(message, deadline, &mut permit).await {
+                    Ok(mut answer) => {
+                        if let Some(object) = answer.as_object_mut() {
+                            object.insert("id".into(), id);
+                        }
+                        replies.push(answer);
+                    }
+                    Err(failure) => replies.push(failed(&id, failure)),
+                }
+            }
             // A client answering a server request: the hub never sends one.
             Kind::Response => {}
             Kind::Invalid(why) => replies.push(rpc::error_response(&Value::Null, -32600, why)),

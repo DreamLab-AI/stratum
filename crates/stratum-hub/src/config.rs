@@ -63,7 +63,7 @@ fn invalid(message: impl Into<String>) -> ConfigError {
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Limits {
-    /// Largest accepted request body in bytes (default 8 MiB). A larger
+    /// Largest accepted request body in bytes (default 1 MiB). A larger
     /// `Content-Length` is refused with 413 before any of it is read.
     pub max_body_bytes: usize,
     /// Longest line read from a resident child, in bytes (default 8 MiB). A
@@ -87,12 +87,17 @@ pub struct Limits {
     /// Seconds a child gets, after its stdin closes and again after
     /// `SIGTERM`, before the next, harder stop (default 2).
     pub stop_grace_secs: u64,
+    /// Seconds a resident child must stay up before a later exit counts as a
+    /// one-off (default 30). A child that dies sooner than this after its
+    /// start is restarted only after the back-off for consecutive failures,
+    /// which a stable run resets.
+    pub restart_stable_secs: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_body_bytes: 8 * 1024 * 1024,
+            max_body_bytes: 1024 * 1024,
             max_line_bytes: 8 * 1024 * 1024,
             request_timeout_secs: 120,
             init_timeout_secs: 60,
@@ -101,6 +106,7 @@ impl Default for Limits {
             max_in_flight: 16,
             max_http_connections: 64,
             stop_grace_secs: 2,
+            restart_stable_secs: 30,
         }
     }
 }
@@ -117,6 +123,7 @@ impl Limits {
             ("max_in_flight", widen(self.max_in_flight)),
             ("max_http_connections", widen(self.max_http_connections)),
             ("stop_grace_secs", self.stop_grace_secs),
+            ("restart_stable_secs", self.restart_stable_secs),
         ];
         for (name, value) in positive {
             if value == 0 {
@@ -145,6 +152,10 @@ impl Limits {
     pub(crate) fn stop_grace(&self) -> Duration {
         Duration::from_secs(self.stop_grace_secs)
     }
+
+    pub(crate) fn restart_stable(&self) -> Duration {
+        Duration::from_secs(self.restart_stable_secs)
+    }
 }
 
 /// How a configured server is served.
@@ -162,8 +173,32 @@ pub enum ServerKind {
     },
 }
 
-/// One validated server entry.
+/// A user or group a server runs as: a number, or a name the hub looks up in
+/// `/etc/passwd` or `/etc/group` when it starts the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdSpec {
+    /// A numeric uid or gid.
+    Id(u32),
+    /// A name to resolve.
+    Name(String),
+}
+
+/// What the hub does with a child's standard error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StderrMode {
+    /// Read and discard it, logging only how many lines and bytes there were.
+    Count,
+    /// Copy each line into the hub's own log. A server's stderr often holds
+    /// request content or credentials, so this is opt-in.
+    Journal,
+}
+
+/// One validated server entry.
+///
+/// `Debug` shows environment values as `***`, so a server can be logged
+/// without leaking what the operator put in `env`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Server {
     pub(crate) name: String,
     pub(crate) kind: ServerKind,
@@ -172,6 +207,29 @@ pub struct Server {
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) env_file: Option<PathBuf>,
     pub(crate) working_dir: Option<PathBuf>,
+    pub(crate) user: Option<IdSpec>,
+    pub(crate) group: Option<IdSpec>,
+    pub(crate) stderr: StderrMode,
+    pub(crate) idle_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: BTreeMap<&str, &str> = self.env.keys().map(|k| (k.as_str(), "***")).collect();
+        f.debug_struct("Server")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &env)
+            .field("env_file", &self.env_file)
+            .field("working_dir", &self.working_dir)
+            .field("user", &self.user)
+            .field("group", &self.group)
+            .field("stderr", &self.stderr)
+            .field("idle_timeout", &self.idle_timeout)
+            .finish()
+    }
 }
 
 impl Server {
@@ -191,7 +249,8 @@ impl Server {
 /// A validated hub configuration.
 ///
 /// Built only by [`Config::parse`] or [`Config::load`], so holding one means
-/// the checks in the module documentation have passed.
+/// the checks in the module documentation have passed. Its `Debug` output
+/// shows environment values as `***` (see [`Server`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub(crate) socket_dir: PathBuf,
@@ -202,7 +261,8 @@ pub struct Config {
     pub(crate) servers: Vec<Server>,
 }
 
-#[derive(Debug, Deserialize)]
+// No `Debug` on the raw tables: they hold `env` values as written.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     socket_dir: PathBuf,
@@ -232,7 +292,15 @@ enum RawKind {
     PerConnection,
 }
 
-#[derive(Debug, Deserialize)]
+/// A number, or text that is a name or a number.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawId {
+    Num(u32),
+    Text(String),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawServer {
     name: String,
@@ -245,6 +313,15 @@ struct RawServer {
     env_file: Option<PathBuf>,
     working_dir: Option<PathBuf>,
     max_connections: Option<usize>,
+    user: Option<RawId>,
+    group: Option<RawId>,
+    #[serde(default = "default_stderr")]
+    stderr: StderrMode,
+    idle_timeout_secs: Option<u64>,
+}
+
+fn default_stderr() -> StderrMode {
+    StderrMode::Count
 }
 
 /// The default `max_connections` of a `per_connection` server.
@@ -475,6 +552,18 @@ fn validate_server(raw: RawServer) -> Result<Server, ConfigError> {
         // Checked now so a bad file fails `--check`, and again at every start.
         read_env_file(file).map_err(|e| invalid(format!("server {name}: {e}")))?;
     }
+    let user = raw.user.map(|id| id_spec(&name, "user", id)).transpose()?;
+    let group = raw
+        .group
+        .map(|id| id_spec(&name, "group", id))
+        .transpose()?;
+    if group.is_some() && user.is_none() {
+        return Err(invalid(format!(
+            "server {name}: group needs user; a group alone would leave the child running as \
+             the hub's own user"
+        )));
+    }
+    let idle_timeout = idle_timeout(&name, raw.idle_timeout_secs, kind)?;
     Ok(Server {
         name,
         kind,
@@ -483,7 +572,56 @@ fn validate_server(raw: RawServer) -> Result<Server, ConfigError> {
         env: raw.env,
         env_file: raw.env_file,
         working_dir: raw.working_dir,
+        user,
+        group,
+        stderr: raw.stderr,
+        idle_timeout,
     })
+}
+
+/// The `idle_timeout_secs` setting: positive, and for `per_connection` only.
+fn idle_timeout(
+    name: &str,
+    secs: Option<u64>,
+    kind: ServerKind,
+) -> Result<Option<Duration>, ConfigError> {
+    match (secs, kind) {
+        (None, _) => Ok(None),
+        (Some(0), _) => Err(invalid(format!(
+            "server {name}: idle_timeout_secs must be at least 1"
+        ))),
+        (Some(secs), ServerKind::PerConnection { .. }) => Ok(Some(Duration::from_secs(secs))),
+        (Some(_), ServerKind::Resident) => Err(invalid(format!(
+            "server {name}: idle_timeout_secs applies only to per_connection servers"
+        ))),
+    }
+}
+
+/// A `user` or `group` value: a number (or digits in text) is an id, anything
+/// else a name that must be plain.
+fn id_spec(server: &str, key: &str, raw: RawId) -> Result<IdSpec, ConfigError> {
+    match raw {
+        RawId::Num(n) => Ok(IdSpec::Id(n)),
+        RawId::Text(text) if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => text
+            .parse()
+            .map(IdSpec::Id)
+            .map_err(|_| invalid(format!("server {server}: {key} {text:?} is not a valid id"))),
+        RawId::Text(text) => {
+            let plain = !text.is_empty()
+                && text.len() <= 64
+                && !text.starts_with('-')
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'$'));
+            if plain {
+                Ok(IdSpec::Name(text))
+            } else {
+                Err(invalid(format!(
+                    "server {server}: {key} {text:?} is not a plain user or group name"
+                )))
+            }
+        }
+    }
 }
 
 fn is_valid_env_key(key: &str) -> bool {
@@ -778,6 +916,83 @@ mod tests {
         let error = read_env_file(&path).expect_err("malformed");
         assert!(error.contains("line 2"), "{error}");
         assert!(!error.contains("SECRET"), "{error}");
+    }
+
+    #[test]
+    fn debug_output_never_shows_an_environment_value() {
+        let config = Config::parse(&resident("env = { API_KEY = \"hunter2\" }\n")).expect("valid");
+        for shown in [format!("{config:?}"), format!("{:?}", config.servers()[0])] {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(
+                shown.contains("API_KEY") && shown.contains("***"),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_for_the_hardened_settings() {
+        let limits = Limits::default();
+        assert_eq!(limits.max_body_bytes, 1024 * 1024);
+        assert_eq!(limits.restart_stable_secs, 30);
+        let config = Config::parse(&resident("")).expect("valid");
+        let server = &config.servers()[0];
+        assert_eq!(server.stderr, StderrMode::Count);
+        assert_eq!((&server.user, &server.group), (&None, &None));
+        assert_eq!(server.idle_timeout, None);
+    }
+
+    #[test]
+    fn users_and_groups_are_numbers_or_plain_names() {
+        let config = Config::parse(&resident("user = 1000\ngroup = \"docker\"\n")).expect("valid");
+        let server = &config.servers()[0];
+        assert_eq!(server.user, Some(IdSpec::Id(1000)));
+        assert_eq!(server.group, Some(IdSpec::Name("docker".to_owned())));
+        let digits = Config::parse(&resident("user = \"1000\"\n")).expect("valid");
+        assert_eq!(
+            digits.servers()[0].user,
+            Some(IdSpec::Id(1000)),
+            "digits are an id"
+        );
+        for bad in [
+            "user = \"\"",
+            "user = \"a:b\"",
+            "user = \"a b\"",
+            "user = \"-x\"",
+            "user = 4294967296",
+        ] {
+            assert!(
+                Config::parse(&resident(&format!("{bad}\n"))).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            Config::parse(&resident("group = 5\n")).is_err(),
+            "group alone"
+        );
+        assert!(
+            Config::parse(&resident("user = 1\ngroups = [1]\n")).is_err(),
+            "no groups key"
+        );
+    }
+
+    #[test]
+    fn stderr_and_idle_timeout_are_validated() {
+        let ok = Config::parse(&resident("stderr = \"journal\"\n")).expect("valid");
+        assert_eq!(ok.servers()[0].stderr, StderrMode::Journal);
+        assert!(Config::parse(&resident("stderr = \"all\"\n")).is_err());
+        assert!(
+            Config::parse(&resident("idle_timeout_secs = 5\n")).is_err(),
+            "resident"
+        );
+        let per = |extra: &str| {
+            base(&format!(
+                "[[server]]\nname = \"a\"\nkind = \"per_connection\"\ncommand = \"/bin/sh\"\n{extra}"
+            ))
+        };
+        let idle = Config::parse(&per("idle_timeout_secs = 5\n")).expect("valid");
+        assert_eq!(idle.servers()[0].idle_timeout, Some(Duration::from_secs(5)));
+        assert!(Config::parse(&per("idle_timeout_secs = 0\n")).is_err());
     }
 
     #[test]

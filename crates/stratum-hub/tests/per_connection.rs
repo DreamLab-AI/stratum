@@ -151,3 +151,63 @@ async fn the_socket_is_named_without_a_port_and_is_private() {
     );
     hub.hub.shutdown().await;
 }
+
+fn eof_reply_server(extra: &str) -> String {
+    format!(
+        "[[server]]\nname = \"late\"\nkind = \"per_connection\"\ncommand = \"/bin/sh\"\n\
+         args = [\"{}\"]\n{extra}\n",
+        common::fixture("eof_reply.sh")
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn output_written_after_the_client_half_closes_is_delivered() {
+    let hub = start("", &eof_reply_server("")).await;
+    let mut stream = UnixStream::connect(hub.socket("late.sock"))
+        .await
+        .expect("connect");
+    stream.shutdown().await.expect("half-close");
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out))
+        .await
+        .expect("the child finishes")
+        .expect("read");
+    assert_eq!(out, b"bye\n", "what the child wrote after end of input");
+    hub.hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_session_is_closed_after_the_idle_timeout() {
+    let hub = start("", &session_server("memory", "idle_timeout_secs = 1")).await;
+    let mut session = open(&hub.socket("memory.sock")).await;
+    let (leader, background) = (session.leader, session.background);
+    let mut rest = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        session.reader.read_to_end(&mut rest),
+    )
+    .await
+    .expect("the hub closes the idle connection")
+    .expect("read");
+    assert!(
+        eventually(Duration::from_secs(10), || !is_running(leader)
+            && !is_running(background))
+        .await,
+        "and stops the child"
+    );
+    hub.hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_session_is_not_idle() {
+    let hub = start("", &session_server("memory", "idle_timeout_secs = 2")).await;
+    let mut session = open(&hub.socket("memory.sock")).await;
+    for round in 0..4 {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        session.writer.write_all(b"ping\n").await.expect("write");
+        let mut line = String::new();
+        session.reader.read_line(&mut line).await.expect("read");
+        assert_eq!(line, "ping\n", "round {round}");
+    }
+    hub.hub.shutdown().await;
+}

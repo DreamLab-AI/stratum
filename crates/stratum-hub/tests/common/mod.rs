@@ -7,6 +7,10 @@
     unreachable_pub,
     reason = "each test binary uses part of the harness"
 )]
+#![allow(
+    clippy::unused_async,
+    reason = "starting the hub needs a running Tokio runtime, which only an async caller has"
+)]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
