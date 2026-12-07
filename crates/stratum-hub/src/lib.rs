@@ -60,6 +60,7 @@
 //! command = "/usr/local/bin/web-researcher-mcp"
 //! env_file = "/etc/stratum/hub/web-researcher.env"   # 0600, KEY=value
 //! env = { LOG_LEVEL = "warn" }
+//! user = "stratum-mcp"          # an unprivileged user; a server left as root can read the host
 //!
 //! [[server]]
 //! name = "estate-memory"
@@ -67,6 +68,8 @@
 //! command = "/usr/bin/docker"
 //! args = ["exec", "-i", "example-container", "node", "/opt/example/memory-server.cjs"]
 //! max_connections = 16
+//! user = "stratum-docker"       # `docker exec` is as powerful as the Docker socket:
+//! group = "docker"               # its group, and host root; use a dedicated user
 //! ```
 //!
 //! # Examples

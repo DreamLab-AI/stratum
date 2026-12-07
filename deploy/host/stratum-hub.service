@@ -20,8 +20,10 @@
 # directory) to their owners; CAP_SETUID and CAP_SETGID let the hub drop to a
 # server's `user` and `group` before it executes the command. A child never
 # keeps them: it holds no capability after the change of user, and
-# NoNewPrivileges stops it regaining any. Remove CAP_SETUID and CAP_SETGID
-# only if no [[server]] has a `user`.
+# NoNewPrivileges stops it regaining any. The hub refuses to start a server
+# whose user differs from its own without both, since the standard library
+# ignores a failed clearing of supplementary groups. Remove them only if no
+# [[server]] has a `user`.
 #
 # Children run inside this sandbox. Add what a server needs to ReadWritePaths=;
 # a `docker exec` child also needs `group = "docker"` (the Docker socket's

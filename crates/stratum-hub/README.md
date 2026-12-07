@@ -52,6 +52,7 @@ kind = "resident"
 command = "/usr/local/bin/web-researcher-mcp"
 env_file = "/etc/stratum/hub/web-researcher.env"   # root-owned, 0600, KEY=value
 env = { LOG_LEVEL = "warn" }
+user = "stratum-mcp"          # an unprivileged user; a server left as root can read the host
 working_dir = "/var/lib/stratum-hub/web-researcher"
 
 [[server]]
@@ -60,6 +61,8 @@ kind = "per_connection"
 command = "/usr/bin/docker"
 args = ["exec", "-i", "example-container", "node", "/opt/example/memory-server.cjs"]
 max_connections = 16
+user = "stratum-docker"       # `docker exec` is as powerful as the Docker socket:
+group = "docker"               # its group, and host root; use a dedicated user
 ```
 
 Every table refuses unknown keys. Names match `[a-z0-9][a-z0-9-]{0,62}`;
