@@ -1,0 +1,164 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" width="800" height="600" role="img" aria-labelledby="t d">
+  <title id="t">How a grant works</title>
+  <desc id="d">One application run. First, the member's own client signs a grant: a change to an access-control document in their pod, letting this installation read the input folder and write the reports folder. The private key never leaves the member's device. Then every request the job makes travels from the job container, which has no network, over a per-run lease socket to the pod proxy. The proxy checks the lease secret and asks the signer to sign the request with the key held for this installation. The gate admits the application key only on the member's own pod and never on an access-control path. The pod server enforces the grant itself. On withdrawal the node revokes the lease and disables the key at once, the next request is refused at the proxy and the job's container is stopped; the member's client removes the access-control entry so the pod refuses the key too. Verified on a host in step 3b.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a0f1e"/>
+      <stop offset="1" stop-color="#131c33"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#ffffff" opacity="0.05"/>
+    </pattern>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c9d3ea"/>
+    </marker>
+    <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#f4d9a0"/>
+    </marker>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="0.4" stop-color="#ffe2a8" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffe2a8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <style>
+    .sans { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .box { fill: #111a30; stroke: #3fb8a5; stroke-width: 1.5; }
+    .h { font-size: 16px; font-weight: 700; fill: #e6eaf4; }
+    .s { font-size: 13px; fill: #a9b6d3; }
+    .flow { stroke: #c9d3ea; stroke-width: 1.6; fill: none; }
+    .anim { opacity: 0; }
+    @media (prefers-reduced-motion: no-preference) {
+      .tok { animation: tok 16s linear infinite; }
+      .sig { animation: sig 16s linear infinite; }
+      .tok2 { animation: tok2 16s linear infinite; }
+      .stop { animation: stop 16s linear infinite; }
+      .wd { animation: wd 16s linear infinite; }
+      @keyframes tok {
+        0% { transform: translateX(0); opacity: 0; }
+        3% { transform: translateX(0); opacity: 1; }
+        13% { transform: translateX(114px); opacity: 1; }
+        30% { transform: translateX(114px); opacity: 1; }
+        40% { transform: translateX(321px); opacity: 1; }
+        46% { transform: translateX(321px); opacity: 1; }
+        55% { transform: translateX(520px); opacity: 1; }
+        57%, 100% { transform: translateX(520px); opacity: 0; }
+      }
+      @keyframes sig {
+        0%, 14% { transform: translateY(0); opacity: 0; }
+        15% { transform: translateY(0); opacity: 1; }
+        22% { transform: translateY(62px); opacity: 1; }
+        29% { transform: translateY(0); opacity: 1; }
+        30%, 100% { transform: translateY(0); opacity: 0; }
+      }
+      @keyframes wd {
+        0%, 60% { opacity: 0; }
+        63%, 94% { opacity: 1; }
+        98%, 100% { opacity: 0; }
+      }
+      @keyframes tok2 {
+        0%, 66% { transform: translateX(0); opacity: 0; }
+        67% { transform: translateX(0); opacity: 1; }
+        73% { transform: translateX(26px); opacity: 1; }
+        80% { transform: translateX(26px); opacity: 1; }
+        84%, 100% { transform: translateX(26px); opacity: 0; }
+      }
+      @keyframes stop {
+        0%, 73% { opacity: 0; }
+        75%, 94% { opacity: 1; }
+        98%, 100% { opacity: 0; }
+      }
+    }
+  </style>
+
+  <rect width="800" height="600" rx="18" fill="url(#bg)"/>
+  <rect width="800" height="600" rx="18" fill="url(#dots)"/>
+
+  <text x="24" y="40" class="sans" font-size="22" font-weight="800" fill="#f4d9a0">How a grant works</text>
+  <text x="24" y="62" class="sans" font-size="14" fill="#a9b6d3">One application run, from consent to withdrawal</text>
+  <rect x="560" y="24" width="216" height="30" rx="15" fill="#17403f" stroke="#3fb8a5"/>
+  <text x="668" y="44" class="sans" font-size="13" font-weight="700" fill="#9fe6d6" text-anchor="middle">Verified on a host · step 3b</text>
+
+  <!-- 1 consent -->
+  <text x="24" y="88" class="sans" font-size="14" font-weight="700" fill="#f4d9a0">1 · Consent, once</text>
+  <rect x="24" y="98" width="220" height="60" rx="10" class="box"/>
+  <text x="40" y="124" class="sans h">Member's device</text>
+  <text x="40" y="144" class="sans s">the private key never leaves it</text>
+  <path d="M244 128 H616" class="flow" stroke="#f4d9a0" marker-end="url(#ahg)"/>
+  <text x="262" y="120" class="sans s" fill="#f4d9a0">signs the grant: a change to the folder's .acl</text>
+  <text x="262" y="148" class="sans s">its client shows the exact change first</text>
+
+  <!-- 2 every request -->
+  <text x="24" y="210" class="sans" font-size="14" font-weight="700" fill="#f4d9a0">2 · Every request a run makes</text>
+
+  <rect x="24" y="222" width="146" height="104" rx="10" class="box"/>
+  <text x="38" y="246" class="sans h">Job container</text>
+  <text x="38" y="290" class="sans s">tenant daemon</text>
+  <text x="38" y="306" class="sans s">no network</text>
+
+  <rect x="206" y="222" width="156" height="104" rx="10" class="box"/>
+  <text x="220" y="246" class="sans h">Pod proxy</text>
+  <text x="220" y="290" class="sans s">checks the lease</text>
+  <text x="220" y="306" class="sans s">secret for this run</text>
+
+  <rect x="398" y="222" width="186" height="104" rx="10" class="box"/>
+  <text x="412" y="246" class="sans h">Gate</text>
+  <text x="412" y="286" class="sans s">admits the app key only</text>
+  <text x="412" y="302" class="sans s">on its owner's pod, and</text>
+  <text x="412" y="318" class="sans s">never on an .acl path</text>
+
+  <rect x="620" y="98" width="156" height="228" rx="10" class="box"/>
+  <text x="636" y="124" class="sans h">Pod server</text>
+  <text x="636" y="144" class="sans s">Solid, WAC</text>
+  <text x="636" y="184" class="sans s" fill="#e6eaf4">enforces the grant:</text>
+  <text x="636" y="202" class="mono s">read  input/</text>
+  <text x="636" y="220" class="mono s">write reports/</text>
+  <text x="636" y="300" class="sans s">refuses the rest</text>
+
+  <path d="M170 266 H202" class="flow" marker-end="url(#ah)"/>
+  <path d="M362 266 H394" class="flow" marker-end="url(#ah)"/>
+  <path d="M584 266 H616" class="flow" marker-end="url(#ah)"/>
+
+  <!-- signer side call -->
+  <path d="M272 326 V388" class="flow" marker-end="url(#ah)"/>
+  <path d="M298 388 V330" class="flow" marker-end="url(#ah)"/>
+  <text x="264" y="362" class="sans s" text-anchor="end">sign this request</text>
+  <text x="306" y="362" class="sans s">signed with the</text>
+  <text x="306" y="378" class="sans s">installation key</text>
+  <rect x="180" y="392" width="208" height="62" rx="10" class="box"/>
+  <text x="196" y="416" class="sans h">Signer</text>
+  <text x="196" y="436" class="sans s">one key per installation</text>
+  <text x="404" y="420" class="sans s">no network; the node never</text>
+  <text x="404" y="436" class="sans s">holds a member's key</text>
+
+  <!-- animated request token and signer round trip -->
+  <g class="anim tok"><circle cx="170" cy="266" r="12" fill="url(#glow)"/><circle cx="170" cy="266" r="3.5" fill="#fff"/></g>
+  <g class="anim sig"><circle cx="285" cy="328" r="10" fill="url(#glow)"/><circle cx="285" cy="328" r="3" fill="#fff"/></g>
+
+  <!-- withdrawal overlays, shown only while animating -->
+  <g class="anim wd">
+    <text x="262" y="176" class="sans" font-size="13" font-weight="700" fill="#f08a78">withdrawn: the client removes the .acl entry</text>
+    <line x1="578" y1="120" x2="594" y2="136" stroke="#f08a78" stroke-width="2.5"/>
+    <line x1="594" y1="120" x2="578" y2="136" stroke="#f08a78" stroke-width="2.5"/>
+  </g>
+  <g class="anim tok2"><circle cx="170" cy="266" r="12" fill="url(#glow)"/><circle cx="170" cy="266" r="3.5" fill="#fff"/></g>
+  <g class="anim stop">
+    <rect x="24" y="222" width="146" height="104" rx="10" fill="none" stroke="#f08a78" stroke-width="2.5" stroke-dasharray="6 4"/>
+    <rect x="200" y="246" width="6" height="40" rx="2" fill="#f08a78"/>
+    <text x="97" y="274" class="sans" font-size="13" font-weight="700" fill="#f08a78" text-anchor="middle">stopped</text>
+    <text x="284" y="272" class="sans" font-size="13" font-weight="700" fill="#f08a78" text-anchor="middle">refused</text>
+  </g>
+
+  <!-- 3 withdrawal -->
+  <rect x="24" y="474" width="752" height="108" rx="12" fill="#f08a78" fill-opacity=".07" stroke="#f08a78" stroke-opacity=".7"/>
+  <text x="44" y="498" class="sans" font-size="14" font-weight="700" fill="#f08a78">3 · Withdrawal</text>
+  <text x="44" y="522" class="sans" font-size="13" font-weight="700" fill="#e6eaf4">On the node, at once</text>
+  <text x="44" y="541" class="sans s">the lease is revoked and the key disabled,</text>
+  <text x="44" y="558" class="sans s">the next request is refused at the proxy,</text>
+  <text x="44" y="575" class="sans s">and the job's container is stopped.</text>
+  <text x="414" y="522" class="sans" font-size="13" font-weight="700" fill="#e6eaf4">In the pod</text>
+  <text x="414" y="541" class="sans s">the member's client removes the .acl entry,</text>
+  <text x="414" y="558" class="sans s">so the pod server refuses the key as well.</text>
+  <text x="414" y="575" class="sans s">The node itself can never read a grant.</text>
+</svg>

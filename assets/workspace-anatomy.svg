@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 640" width="800" height="640" role="img" aria-labelledby="t d">
+  <title id="t">Inside a workspace</title>
+  <desc id="d">A member's workspace container has no network interface, a read-only root and no capabilities, with the member's files on a fixed-size slot. The container, attach, persistence, isolation between members and suspension are verified on a host. Its image carries four coding harnesses in tmux tabs: claude, codex, agy and opencode, built with no host-run record in this repository. On every attach the profile projector reads the workspace profile and writes each harness's MCP servers, hooks, settings and instructions, and keeps a ledger so it removes only what it wrote. Bridges inside the container turn loopback ports and stdio into connections on four Unix sockets in the container wall, its only way out. On the host they reach the egress proxy, which allows HTTPS to listed hosts and refuses private addresses; the sidecar relay; the MCP hub, which keeps server credentials in root-only files and lets a request name a configured server and nothing else, and serves shared memory through its one governed writer; and the member's own memory server. The projector and the hub are built in 0.1.0-alpha.9 and await their host run. The harnesses, egress proxy, sidecar relay and member memory are built, with no host-run record in this repository.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a0f1e"/>
+      <stop offset="1" stop-color="#131c33"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#ffffff" opacity="0.05"/>
+    </pattern>
+    <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#e8a86b"/>
+    </marker>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c9d3ea"/>
+    </marker>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="0.4" stop-color="#ffe2a8" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffe2a8" stop-opacity="0"/>
+    </radialGradient>
+    <g id="tok"><circle r="11" fill="url(#glow)"/><circle r="3.5" fill="#fff"/></g>
+  </defs>
+  <style>
+    .sans { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .h { font-size: 16px; font-weight: 700; fill: #e6eaf4; }
+    .s { font-size: 13px; fill: #a9b6d3; }
+    .ver { fill: #17403f; stroke: #3fb8a5; stroke-width: 1.5; }
+    .blt { fill: #2a2418; stroke: #e8a86b; stroke-width: 2; }
+    .rec { fill: #111a30; stroke: #7d8bab; stroke-width: 1.5; }
+    .bus { stroke: #e8a86b; stroke-width: 1.6; fill: none; stroke-dasharray: 5 4; }
+    .wire { stroke: #c9d3ea; stroke-width: 1.4; fill: none; }
+    .anim { opacity: 0; }
+    @media (prefers-reduced-motion: no-preference) {
+      .bus { animation: up 2.4s linear infinite; }
+      .t { animation: out 16s linear infinite; }
+      .t2 { animation-delay: 4s; } .t3 { animation-delay: 8s; } .t4 { animation-delay: 12s; }
+      @keyframes up { to { stroke-dashoffset: 18; } }
+      @keyframes out {
+        0% { transform: translateX(0); opacity: 0; }
+        2% { opacity: 1; }
+        20% { transform: translateX(88px); opacity: 1; }
+        24%, 100% { transform: translateX(88px); opacity: 0; }
+      }
+    }
+  </style>
+
+  <rect width="800" height="640" rx="18" fill="url(#bg)"/>
+  <rect width="800" height="640" rx="18" fill="url(#dots)"/>
+
+  <text x="24" y="40" class="sans" font-size="22" font-weight="800" fill="#f4d9a0">Inside a workspace</text>
+  <text x="24" y="62" class="sans" font-size="14" fill="#a9b6d3">No network interface. Unix sockets in the wall are the only way out.</text>
+
+  <!-- container -->
+  <rect x="24" y="84" width="400" height="460" rx="14" fill="#0f1729" stroke="#3fb8a5" stroke-width="2"/>
+  <text x="40" y="110" class="sans h">Workspace container</text>
+  <text x="40" y="130" class="sans s">no network · read-only root · no capabilities</text>
+  <text x="40" y="147" class="sans s">member's files on a fixed-size /workspace slot</text>
+  <text x="40" y="168" class="sans" font-size="13" font-weight="700" fill="#a9b6d3">four harnesses, in tmux tabs</text>
+
+  <g class="mono" font-size="14" font-weight="700" fill="#c9d3ea" text-anchor="middle">
+    <rect x="40" y="178" width="84" height="32" rx="8" class="rec"/><text x="82" y="199">claude</text>
+    <rect x="130" y="178" width="84" height="32" rx="8" class="rec"/><text x="172" y="199">codex</text>
+    <rect x="220" y="178" width="84" height="32" rx="8" class="rec"/><text x="262" y="199">agy</text>
+    <rect x="310" y="178" width="84" height="32" rx="8" class="rec"/><text x="352" y="199">opencode</text>
+  </g>
+  
+  <!-- projector writes into each harness -->
+  <path d="M185 262 V244 M82 244 H352" class="bus"/>
+  <path d="M82 244 V214" class="bus" marker-end="url(#ahg)"/>
+  <path d="M172 244 V214" class="bus" marker-end="url(#ahg)"/>
+  <path d="M262 244 V214" class="bus" marker-end="url(#ahg)"/>
+  <path d="M352 244 V214" class="bus" marker-end="url(#ahg)"/>
+
+  <rect x="40" y="262" width="300" height="118" rx="10" class="blt"/>
+  <text x="56" y="286" class="sans h" fill="#f4d9a0">Profile projector</text>
+  <text x="56" y="306" class="sans s">runs on every attach, reads the</text>
+  <text x="56" y="322" class="sans s">profile, writes each harness's MCP</text>
+  <text x="56" y="338" class="sans s">servers, hooks, settings and notes</text>
+  <text x="56" y="364" class="sans" font-size="13" font-weight="700" fill="#f4d9a0">ledger: removes only what it wrote</text>
+
+  <rect x="40" y="400" width="300" height="80" rx="10" class="rec"/>
+  <text x="56" y="424" class="sans h">Bridges</text>
+  <text x="56" y="444" class="sans s">turn loopback ports and stdio into</text>
+  <text x="56" y="460" class="sans s">connections on the wall's sockets</text>
+
+  <!-- bridges fan out to the sockets -->
+  <path d="M340 440 C 380 440, 390 166, 424 166" class="wire"/>
+  <path d="M340 440 C 380 440, 390 261, 424 261" class="wire"/>
+  <path d="M340 440 C 380 440, 390 378, 424 378" class="wire"/>
+  <path d="M340 440 C 380 440, 390 495, 424 495" class="wire"/>
+
+  <text x="40" y="510" class="sans s">Harness logins can be kept outside</text>
+  <text x="40" y="527" class="sans s">the slot, out of a job's reach.</text>
+
+  <!-- host -->
+  <rect x="496" y="84" width="288" height="460" rx="14" fill="#0c1324" stroke="#54617f" stroke-dasharray="4 4"/>
+  <text x="512" y="108" class="sans" font-size="14" font-weight="700" fill="#c9d3ea">On the host</text>
+
+  <rect x="520" y="124" width="248" height="84" rx="10" class="rec"/>
+  <text x="536" y="148" class="sans h">Egress proxy</text>
+  <text x="536" y="168" class="sans s">HTTPS to allowlisted hosts;</text>
+  <text x="536" y="184" class="sans s">refuses private addresses</text>
+
+  <rect x="520" y="228" width="248" height="66" rx="10" class="rec"/>
+  <text x="536" y="252" class="sans h">Sidecar relay</text>
+  <text x="536" y="272" class="sans s">one socket per sidecar port</text>
+
+  <rect x="520" y="314" width="248" height="128" rx="10" class="blt"/>
+  <text x="536" y="338" class="sans h" fill="#f4d9a0">MCP hub</text>
+  <text x="536" y="358" class="sans s">runs MCP servers; keeps their</text>
+  <text x="536" y="374" class="sans s">credentials in root-only files</text>
+  <text x="536" y="390" class="sans s">a request only names a server</text>
+  <text x="536" y="414" class="sans" font-size="13" font-weight="700" fill="#f4d9a0">shared memory: one writer,</text>
+  <text x="536" y="430" class="sans" font-size="13" font-weight="700" fill="#f4d9a0">its own governed server</text>
+
+  <rect x="520" y="462" width="248" height="66" rx="10" class="rec"/>
+  <text x="536" y="486" class="sans h">Member memory</text>
+  <text x="536" y="506" class="sans s">its own database per member</text>
+
+  <!-- the sockets in the wall and their links -->
+  <g class="mono" font-size="13" fill="#c9d3ea">
+    <path d="M428 166 H516" class="wire" marker-end="url(#ah)"/><text x="436" y="158">egress</text>
+    <path d="M428 261 H516" class="wire" marker-end="url(#ah)"/><text x="436" y="253">sidecar</text>
+    <path d="M428 378 H516" class="wire" marker-end="url(#ah)"/><text x="436" y="370">hub</text>
+    <path d="M428 495 H516" class="wire" marker-end="url(#ah)"/><text x="436" y="487">memory</text>
+  </g>
+  <g fill="#0a0f1e" stroke="#9fe6d6" stroke-width="2">
+    <circle cx="424" cy="166" r="5"/><circle cx="424" cy="261" r="5"/>
+    <circle cx="424" cy="378" r="5"/><circle cx="424" cy="495" r="5"/>
+  </g>
+
+  <!-- a request leaving through each socket in turn -->
+  <use href="#tok" x="428" y="166" class="anim t"/>
+  <use href="#tok" x="428" y="261" class="anim t t2"/>
+  <use href="#tok" x="428" y="378" class="anim t t3"/>
+  <use href="#tok" x="428" y="495" class="anim t t4"/>
+
+  <!-- legend -->
+  <g class="sans" font-size="13">
+    <rect x="24" y="564" width="16" height="16" rx="4" class="ver"/>
+    <text x="48" y="577" fill="#9fe6d6">verified on a host (step 4b slice 1)</text>
+    <rect x="330" y="564" width="16" height="16" rx="4" class="blt"/>
+    <text x="354" y="577" fill="#f4d9a0">built in 0.1.0-alpha.9, awaiting its host run</text>
+    <rect x="24" y="592" width="16" height="16" rx="4" class="rec"/>
+    <text x="48" y="605" fill="#a9b6d3">built; no host-run record in this repository</text>
+  </g>
+</svg>

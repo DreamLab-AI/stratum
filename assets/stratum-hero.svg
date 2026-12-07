@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-labelledby="t d">
-  <title id="t">Stratum — personal data pods on a shared host</title>
-  <desc id="d">Data pods, interactive workspaces and LAN federation across five coloured layers: members, gate, pods, signer and workers. Pre-release 0.1.0-alpha.6+, loopback and LAN. Build steps 1, 2, 3a, 3b-1, 3b-2, 3b-3, 4a and 4b are verified on host; 4c and 5 are planned.</desc>
+  <title id="t">Stratum: personal data pods on a shared host</title>
+  <desc id="d">Five coloured layers: members, gate, pods, signer and workers. Pre-release 0.1.0-alpha.9, loopback and LAN only. Verified on a host: steps 0 to 4a and step 4b slice 1. Built in 0.1.0-alpha.9 and awaiting its host run: the workspace profile with its ownership ledger, the MCP hub and the shared-memory single-writer rule. Planned: the model gateway, the public origin and step 5.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -22,30 +22,28 @@
     <clipPath id="card"><rect width="1200" height="420" rx="22"/></clipPath>
     <!-- one isometric slab, centred on 0,0; colour comes from currentColor -->
     <g id="slab">
-      <polygon points="-170,0 0,46 0,62 -170,16" fill="currentColor"/>
-      <polygon points="-170,0 0,46 0,62 -170,16" fill="#000" opacity="0.42"/>
-      <polygon points="0,46 170,0 170,16 0,62" fill="currentColor"/>
-      <polygon points="0,46 170,0 170,16 0,62" fill="#000" opacity="0.24"/>
-      <polygon points="-170,0 0,-46 170,0 0,46" fill="currentColor"/>
-      <polygon points="-170,0 0,-46 170,0 0,46" fill="none" stroke="#fff" stroke-opacity="0.35" stroke-width="1"/>
+      <polygon points="-140,0 0,38 0,52 -140,14" fill="currentColor"/>
+      <polygon points="-140,0 0,38 0,52 -140,14" fill="#000" opacity="0.42"/>
+      <polygon points="0,38 140,0 140,14 0,52" fill="currentColor"/>
+      <polygon points="0,38 140,0 140,14 0,52" fill="#000" opacity="0.24"/>
+      <polygon points="-140,0 0,-38 140,0 0,38" fill="currentColor"/>
+      <polygon points="-140,0 0,-38 140,0 0,38" fill="none" stroke="#fff" stroke-opacity="0.35" stroke-width="1"/>
     </g>
   </defs>
   <style>
     .sans { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .layer { animation: bob 7s ease-in-out infinite; }
-    .l2 { animation-delay: -1.2s; } .l3 { animation-delay: -2.4s; }
-    .l4 { animation-delay: -3.6s; } .l5 { animation-delay: -4.8s; }
-    .packet { animation: fall 5s cubic-bezier(.45,.05,.55,.95) infinite; }
-    .seam { stroke-dasharray: 6 10; animation: drift 9s linear infinite; }
-    .pill { animation: breathe 3.2s ease-in-out infinite; }
-    @keyframes bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
-    @keyframes fall { 0% { transform: translateY(0); opacity: 0; } 8% { opacity: 1; } 88% { opacity: 1; } 100% { transform: translateY(292px); opacity: 0; } }
-    @keyframes drift { to { stroke-dashoffset: -160; } }
-    @keyframes breathe { 0%,100% { opacity: 1; } 50% { opacity: .68; } }
-    @media (prefers-reduced-motion: reduce) {
-      .layer, .packet, .seam, .pill { animation: none; }
-      .packet { opacity: 0; }
+    .seam { stroke-dasharray: 6 10; }
+    .packet { opacity: 0; }
+    @media (prefers-reduced-motion: no-preference) {
+      .layer { animation: bob 7s ease-in-out infinite; }
+      .l2 { animation-delay: -1.2s; } .l3 { animation-delay: -2.4s; }
+      .l4 { animation-delay: -3.6s; } .l5 { animation-delay: -4.8s; }
+      .packet { animation: fall 6s cubic-bezier(.45,.05,.55,.95) infinite; }
+      .seam { animation: drift 9s linear infinite; }
+      @keyframes bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
+      @keyframes fall { 0% { transform: translateY(0); opacity: 0; } 8% { opacity: 1; } 88% { opacity: 1; } 100% { transform: translateY(256px); opacity: 0; } }
+      @keyframes drift { to { stroke-dashoffset: -160; } }
     }
   </style>
 
@@ -55,65 +53,57 @@
 
     <!-- rock seams behind the wordmark -->
     <g fill="none" stroke-width="1.4" stroke-linecap="round">
-      <path class="seam" stroke="#e8a86b" stroke-opacity=".30" d="M-20 318 C 140 296, 300 338, 470 312 S 640 300, 700 316"/>
-      <path class="seam" stroke="#7fd4c1" stroke-opacity=".24" d="M-20 344 C 160 326, 320 366, 480 342 S 650 330, 700 346" style="animation-duration:12s"/>
-      <path class="seam" stroke="#8fa8ff" stroke-opacity=".20" d="M-20 370 C 150 354, 330 392, 490 370 S 640 360, 700 374" style="animation-duration:15s"/>
+      <path class="seam" stroke="#e8a86b" stroke-opacity=".22" d="M-20 400 C 140 384, 300 414, 470 396 S 640 388, 700 400"/>
+      <path class="seam" stroke="#7fd4c1" stroke-opacity=".18" d="M-20 412 C 160 398, 320 426, 480 410 S 650 404, 700 414" style="animation-duration:12s"/>
     </g>
 
-    <text x="64" y="154" class="sans" font-size="96" font-weight="800" letter-spacing="8" fill="url(#word)">STRATUM</text>
-    <text x="68" y="204" class="sans" font-size="25" font-weight="500" fill="#e6eaf4">Personal data pods on a shared host.</text>
-    <text x="68" y="234" class="sans" font-size="18" fill="#9aa8c7">Isolated workspaces, owner-signed grants and LAN federation.</text>
+    <text x="62" y="128" class="sans" font-size="96" font-weight="800" letter-spacing="8" fill="url(#word)">STRATUM</text>
+    <text x="66" y="176" class="sans" font-size="28" font-weight="500" fill="#e6eaf4">Personal data pods on a shared host.</text>
+    <text x="66" y="210" class="sans" font-size="20" fill="#a9b6d3">Signed grants, isolated workspaces, LAN federation.</text>
 
     <!-- pre-release pill -->
-    <g class="pill">
-      <rect x="66" y="258" width="490" height="34" rx="17" fill="#e8a86b" fill-opacity=".14" stroke="#e8a86b" stroke-opacity=".8"/>
-      <circle cx="86" cy="275" r="5" fill="#e8a86b"/>
-      <text x="102" y="280" class="mono" font-size="13.5" font-weight="700" letter-spacing="1.5" fill="#f4d9a0">PRE-RELEASE · 0.1.0-ALPHA.6+ · LOOPBACK &amp; LAN</text>
-    </g>
+    <rect x="64" y="230" width="590" height="38" rx="19" fill="#e8a86b" fill-opacity=".14" stroke="#e8a86b" stroke-opacity=".8"/>
+    <circle cx="86" cy="249" r="6" fill="#e8a86b"/>
+    <text x="102" y="256" class="sans" font-size="20" font-weight="700" fill="#f4d9a0">PRE-RELEASE · 0.1.0-alpha.9 · LOOPBACK &amp; LAN</text>
 
-    <!-- build steps: filled = verified on host; dashed = planned -->
-    <g class="mono" font-size="11.5" font-weight="700" text-anchor="middle">
-      <rect x="66"  y="310" width="32" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="82"  y="326" fill="#9fe6d6">1</text>
-      <rect x="104" y="310" width="32" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="120" y="326" fill="#9fe6d6">2</text>
-      <rect x="142" y="310" width="38" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="161" y="326" fill="#9fe6d6">3a</text>
-      <rect x="186" y="310" width="50" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="211" y="326" fill="#9fe6d6">3b-1</text>
-      <rect x="242" y="310" width="50" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="267" y="326" fill="#9fe6d6">3b-2</text>
-      <rect x="298" y="310" width="50" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="323" y="326" fill="#9fe6d6">3b-3</text>
-      <rect x="354" y="310" width="38" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="373" y="326" fill="#9fe6d6">4a</text>
-      <rect x="398" y="310" width="38" height="24" rx="6" fill="#17403f" stroke="#3fb8a5"/><text x="417" y="326" fill="#9fe6d6">4b</text>
-      <rect x="442" y="310" width="38" height="24" rx="6" fill="#111a30" stroke="#54617f" stroke-dasharray="3 3"/><text x="461" y="326" fill="#8291b3">4c</text>
-      <rect x="486" y="310" width="32" height="24" rx="6" fill="#111a30" stroke="#54617f" stroke-dasharray="3 3"/><text x="502" y="326" fill="#8291b3">5</text>
+    <!-- status in three states: filled teal, gold outline, dashed grey -->
+    <g class="sans" font-size="20">
+      <rect x="66" y="294" width="20" height="20" rx="5" fill="#3fb8a5" stroke="#3fb8a5"/>
+      <text x="98" y="311" fill="#9fe6d6"><tspan font-weight="700">Verified on a host:</tspan> steps 0 to 4a, step 4b slice 1</text>
+      <rect x="67" y="329" width="18" height="18" rx="5" fill="#e8a86b" fill-opacity=".18" stroke="#e8a86b" stroke-width="2"/>
+      <text x="98" y="345" fill="#f4d9a0"><tspan font-weight="700">Built, awaiting host run:</tspan> workspace profile, MCP hub</text>
+      <rect x="67" y="363" width="18" height="18" rx="5" fill="none" stroke="#7d8bab" stroke-width="2" stroke-dasharray="4 3"/>
+      <text x="98" y="379" fill="#a9b6d3"><tspan font-weight="700">Planned:</tspan> model gateway, public origin, step 5</text>
     </g>
-    <text x="68" y="358" class="mono" font-size="12" fill="#9aa8c7">build steps · filled: verified on host · dashed: planned</text>
 
     <!-- the stack -->
-    <g transform="translate(850 0)">
-      <g class="layer l5" color="#5b6fd6"><use xlink:href="#slab" href="#slab" y="338"/></g>
-      <g class="layer l4" color="#4f9fd1"><use xlink:href="#slab" href="#slab" y="274"/></g>
-      <g class="layer l3" color="#3fb8a5"><use xlink:href="#slab" href="#slab" y="210"/></g>
-      <g class="layer l2" color="#e8a86b"><use xlink:href="#slab" href="#slab" y="146"/></g>
-      <g class="layer"    color="#f4d9a0"><use xlink:href="#slab" href="#slab" y="82"/></g>
+    <g transform="translate(830 0)">
+      <g class="layer l5" color="#5b6fd6"><use xlink:href="#slab" href="#slab" y="334"/></g>
+      <g class="layer l4" color="#4f9fd1"><use xlink:href="#slab" href="#slab" y="270"/></g>
+      <g class="layer l3" color="#3fb8a5"><use xlink:href="#slab" href="#slab" y="206"/></g>
+      <g class="layer l2" color="#e8a86b"><use xlink:href="#slab" href="#slab" y="142"/></g>
+      <g class="layer"    color="#f4d9a0"><use xlink:href="#slab" href="#slab" y="78"/></g>
       <!-- a request descending through the layers -->
       <g class="packet">
-        <circle cx="0" cy="52" r="22" fill="url(#glow)"/>
-        <circle cx="0" cy="52" r="4" fill="#fff"/>
+        <circle cx="0" cy="60" r="20" fill="url(#glow)"/>
+        <circle cx="0" cy="60" r="4" fill="#fff"/>
       </g>
     </g>
 
     <!-- layer labels -->
-    <g class="mono" font-size="13" font-weight="700" letter-spacing="1.4">
-      <g> <circle cx="1040" cy="78"  r="3" fill="#f4d9a0"/><text x="1052" y="82"  fill="#f4d9a0">MEMBERS</text></g>
-      <g> <circle cx="1040" cy="142" r="3" fill="#e8a86b"/><text x="1052" y="146" fill="#e8a86b">GATE</text></g>
-      <g> <circle cx="1040" cy="206" r="3" fill="#3fb8a5"/><text x="1052" y="210" fill="#3fb8a5">PODS</text></g>
-      <g> <circle cx="1040" cy="270" r="3" fill="#4f9fd1"/><text x="1052" y="274" fill="#4f9fd1">SIGNER</text></g>
-      <g> <circle cx="1040" cy="334" r="3" fill="#8fa0f0"/><text x="1052" y="338" fill="#8fa0f0">WORKERS</text></g>
+    <g class="mono" font-size="20" font-weight="700" letter-spacing="1">
+      <circle cx="990" cy="64" r="4" fill="#f4d9a0"/><text x="1002" y="71" fill="#f4d9a0">MEMBERS</text>
+      <circle cx="990" cy="128" r="4" fill="#e8a86b"/><text x="1002" y="135" fill="#e8a86b">GATE</text>
+      <circle cx="990" cy="192" r="4" fill="#3fb8a5"/><text x="1002" y="199" fill="#3fb8a5">PODS</text>
+      <circle cx="990" cy="256" r="4" fill="#4f9fd1"/><text x="1002" y="263" fill="#4f9fd1">SIGNER</text>
+      <circle cx="990" cy="320" r="4" fill="#8fa0f0"/><text x="1002" y="327" fill="#8fa0f0">WORKERS</text>
     </g>
-    <g class="mono" font-size="11" fill="#9aa8c7">
-      <text x="1052" y="99">did:nostr keys</text>
-      <text x="1052" y="163">NIP-98 · members</text>
-      <text x="1052" y="227">Solid · WAC</text>
-      <text x="1052" y="291">node + app · NIP-59</text>
-      <text x="1052" y="355">rootless jobs · tmux</text>
+    <g class="sans" font-size="20" fill="#a9b6d3">
+      <text x="1002" y="95">Nostr keys</text>
+      <text x="1002" y="159">membership</text>
+      <text x="1002" y="223">Solid · WAC</text>
+      <text x="1002" y="287">app keys</text>
+      <text x="1002" y="351">jobs · tmux</text>
     </g>
 
     <rect x=".5" y=".5" width="1199" height="419" rx="22" fill="none" stroke="#ffffff" stroke-opacity=".10"/>
