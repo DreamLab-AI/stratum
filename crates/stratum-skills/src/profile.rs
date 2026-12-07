@@ -927,6 +927,13 @@ impl Feature {
         }
         for (server, def) in &raw.mcp {
             ensure!(
+                server != RESERVED_SERVER_NAME,
+                "{}",
+                ctx(&format!(
+                    "mcp server name `{server}` is reserved (OpenCode keeps its servers in a table of that name)"
+                ))
+            );
+            ensure!(
                 valid_server_name(server),
                 "{}",
                 ctx(&format!(

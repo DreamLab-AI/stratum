@@ -10,7 +10,11 @@
 //!
 //! The first format, `{"servers": [...]}`, is read and migrated: every name in
 //! it is taken to be owned by the feature `registry` in every file that
-//! carries servers, which is what the code that wrote it assumed.
+//! carries servers, which is what the code that wrote it assumed, except that
+//! Codex's file is not given the registry's SSE servers (it never received
+//! them). For `OpenCode`'s file the migrated entry also lists the names the old
+//! code wrote in the flat `mcp.<name>` shape (`legacy_flat`), which the next
+//! run removes once; the settled ledger carries none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

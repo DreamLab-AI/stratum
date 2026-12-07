@@ -1291,3 +1291,22 @@ env = { TOKEN = "${STRATUM_TEST_GAMMA_ENV}" }
         ]
     );
 }
+
+#[test]
+fn h4_the_parents_we_made_are_recorded_in_the_ledger_and_survive_a_second_run() {
+    let fx = Fx::new();
+    fx.put(".claude/settings.json", "{}");
+    let profile = "schema = \"stratum-profile/1\"\n\n[[feature]]\nname = \"a\"\n\n[[feature.setting]]\nharness = \"claude\"\nkey = \"permissions.defaultMode\"\nvalue = \"plan\"\n";
+    fx.run(Some(profile), &[]);
+    let created = &fx.json("ledger.json")["files"][".claude/settings.json"]["settings"]
+        ["permissions.defaultMode"]["created_parents"];
+    assert_eq!(created, &serde_json::json!(["permissions"]));
+    let first = fx.snapshot();
+    fx.run(Some(profile), &[]);
+    assert_eq!(fx.snapshot(), first, "run 2 equals run 1, parents recorded");
+    fx.run(None, &[]);
+    assert_eq!(
+        fx.read(".claude/settings.json").replace([' ', '\n'], ""),
+        "{}"
+    );
+}

@@ -710,9 +710,10 @@ fn unique(path: &Path) -> PathBuf {
 /// persistent auth directory), atomically.
 ///
 /// The temporary file is created exclusively, under a name no other write
-/// shares, and with the mode it will keep from the first byte: the mode of
-/// the file it replaces, or 0600 for a new one. Content that may hold
-/// expanded secrets is never readable by more than the final file is.
+/// shares, with mode 0600 from the first byte, so content that may hold
+/// expanded secrets is never readable by anyone else while it is written. Just
+/// before the rename it is given the mode of the file it replaces (0600 for a
+/// new file).
 fn write_file(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -733,7 +734,7 @@ fn write_file(path: &Path, text: &str) -> Result<()> {
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(mode)
+            .mode(0o600)
             .open(&tmp)
         {
             Ok(f) => break (tmp, f),
@@ -743,7 +744,7 @@ fn write_file(path: &Path, text: &str) -> Result<()> {
     };
     let written = file
         .write_all(text.as_bytes())
-        // The process umask may have narrowed the mode at creation.
+        // The mode the final file is to have: the replaced file's, if any.
         .and_then(|()| file.set_permissions(fs::Permissions::from_mode(mode)))
         .and_then(|()| file.sync_all());
     drop(file);
