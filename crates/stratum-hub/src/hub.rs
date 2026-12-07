@@ -26,14 +26,14 @@ const SESSION_DRAIN: Duration = Duration::from_secs(10);
 /// use stratum_hub::{Config, Hub};
 ///
 /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-/// let dir = std::env::temp_dir().join("stratum-hub-doc-example");
+/// let dir = tempfile::tempdir()?;
 /// let config = Config::parse(&format!(
 ///     "socket_dir = {:?}\n\
 ///      [[server]]\n\
 ///      name = \"echo\"\n\
 ///      kind = \"per_connection\"\n\
 ///      command = \"/bin/cat\"\n",
-///     dir.display().to_string(),
+///     dir.path().display().to_string(),
 /// ))?;
 /// let hub = Hub::start(&config)?;
 /// assert_eq!(hub.socket_paths().len(), 1);

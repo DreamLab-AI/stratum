@@ -2,13 +2,13 @@
 
 use std::os::unix::fs::{symlink, PermissionsExt as _};
 
-use stratum_hub::{Config, Hub, StartError};
+use stratum_hub::{Config, Hub, Server, StartError};
 
 fn text(dir: &std::path::Path, server: &str) -> String {
     format!("socket_dir = {:?}\n{server}", dir.display().to_string())
 }
 
-const GOOD: &str = "[[server]]\nname = \"a\"\nkind = \"resident\"\ncommand = \"/bin/sh\"\n";
+const GOOD: &str = "[[server]]\nname = \"a\"\nkind = \"resident\"\ncommand = \"/bin/true\"\n";
 
 #[test]
 fn a_bad_name_a_missing_command_and_a_relative_command_are_refused() {
@@ -129,16 +129,22 @@ async fn a_failed_start_leaves_no_sockets_behind() {
 
 #[test]
 fn the_shipped_example_parses() {
-    let path = format!("{}/../../deploy/examples/hub.example.toml", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/../../deploy/examples/hub.example.toml",
+        env!("CARGO_MANIFEST_DIR")
+    );
     let example = std::fs::read_to_string(&path).expect("the example file");
     // Its env file lives on the operator's host, not here.
-    let without_env_file: String = example
+    let kept: Vec<&str> = example
         .lines()
         .filter(|line| !line.starts_with("env_file"))
-        .map(|line| format!("{line}\n"))
         .collect();
+    let without_env_file = kept.join(
+        "
+",
+    );
     let config = Config::parse(&without_env_file).unwrap_or_else(|e| panic!("{e}"));
-    let names: Vec<&str> = config.servers().iter().map(|s| s.name()).collect();
+    let names: Vec<&str> = config.servers().iter().map(Server::name).collect();
     assert_eq!(names, ["web-researcher", "estate-memory"]);
     assert_eq!(config.socket_paths().len(), 2);
 }

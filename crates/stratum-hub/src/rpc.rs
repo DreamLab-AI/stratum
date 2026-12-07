@@ -42,13 +42,6 @@ pub(crate) fn classify(msg: &Value) -> Kind {
     }
 }
 
-/// True for the client's `notifications/initialized`. The hub initialises
-/// each child once itself, so a client's copy is not forwarded.
-pub(crate) fn is_initialized_notification(msg: &Value) -> bool {
-    msg.get("method").and_then(Value::as_str) == Some("notifications/initialized")
-        && msg.get("id").is_none()
-}
-
 /// A JSON-RPC error object addressed to `id`.
 pub(crate) fn error_response(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
@@ -182,19 +175,6 @@ mod tests {
         ] {
             assert!(matches!(classify(&bad), Kind::Invalid(_)), "{bad}");
         }
-    }
-
-    #[test]
-    fn initialized_notification_is_recognised_only_without_an_id() {
-        assert!(is_initialized_notification(
-            &json!({"method": "notifications/initialized"})
-        ));
-        assert!(!is_initialized_notification(
-            &json!({"id": 1, "method": "notifications/initialized"})
-        ));
-        assert!(!is_initialized_notification(
-            &json!({"method": "notifications/progress"})
-        ));
     }
 
     #[test]

@@ -13,7 +13,9 @@
 //!   turns a socket named `<name>-<port>.sock` into `<name>:<port>`, so the
 //!   server is `http://stratum-hub:9720/<name>/mcp`. Resident servers must be
 //!   **stateless**: every client talks to the same process. The hub answers
-//!   `initialize` itself, so a client's handshake never reaches the child.
+//!   `initialize` itself, so a client's handshake never reaches the child, and
+//!   it forwards no client notifications, since `notifications/cancelled`
+//!   would otherwise reach other clients' requests.
 //! - **`per_connection`**: one socket per server, `<socket_dir>/<name>.sock`.
 //!   Each connection starts the command and pipes the socket to its stdin and
 //!   stdout until either side closes, then stops the child. For stateful
@@ -97,7 +99,7 @@
 //! # }
 //! ```
 
-pub mod config;
+mod config;
 mod http;
 mod hub;
 mod per_connection;

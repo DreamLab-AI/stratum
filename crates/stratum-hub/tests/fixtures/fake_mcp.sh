@@ -1,8 +1,9 @@
 #!/bin/sh
 # A stateless stdio MCP server for the hub's tests: newline-delimited JSON-RPC.
 # Tools: pong, slow (answers after a second, out of order), pid, env,
-# hang (never answers), flood (one very long line), echo (returns its text).
+# cancels (how many notifications/cancelled it received), hang (never answers), flood (one very long line), echo (returns its text).
 reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+cancels=0
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
   case "$line" in
@@ -22,9 +23,11 @@ while IFS= read -r line; do
           text=$(printf '%s' "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
           reply "$id" "{\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}" ;;
         *'"name":"flood"'*) head -c 300000 /dev/zero | tr '\0' 'x'; printf '\n' ;;
+        *'"name":"cancels"'*) reply "$id" "{\"content\":[{\"type\":\"text\",\"text\":\"$cancels\"}]}" ;;
         *'"name":"hang"'*) ;;
         *) reply "$id" '{}' ;;
       esac ;;
+    *'"method":"notifications/cancelled"'*) cancels=$((cancels + 1)) ;;
     *) ;;
   esac
 done

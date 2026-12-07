@@ -265,12 +265,6 @@ impl Resident {
         Ok(running.init_result.get().cloned().unwrap_or(Value::Null))
     }
 
-    /// Forwards a notification.
-    pub(crate) async fn notify(&self, msg: &Value, deadline: Instant) -> Result<(), Failure> {
-        let running = self.ensure(deadline).await?;
-        running.notify(msg, deadline).await.map_err(failure)
-    }
-
     /// Forwards a request and returns the child's raw reply, which carries
     /// the hub's id; the caller restores the client's.
     ///

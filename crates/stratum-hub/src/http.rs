@@ -2,8 +2,9 @@
 //!
 //! `POST /<name>/mcp` carries one JSON-RPC message or a batch for the named
 //! resident server. The hub answers `initialize` itself from the child's
-//! cached result, swallows the client's `notifications/initialized`, forwards
-//! other notifications (`202 Accepted`) and requests under a remapped id, and
+//! cached result, answers every client notification `202 Accepted` without
+//! forwarding it (the child is shared, so a client's `notifications/cancelled`
+//! would reach other clients' requests), forwards requests under a remapped id, and
 //! returns each reply as `application/json` with the client's id restored.
 //! `GET /<name>/mcp` is `405` (the hub offers no server-initiated stream) and
 //! `DELETE` is `200`. `GET /healthz` reports every server's state.
@@ -258,14 +259,18 @@ async fn post(limits: &Limits, resident: &Resident, request: Request<Incoming>) 
                 }
             }
             Kind::Notification => {
-                if rpc::is_initialized_notification(&message) {
-                    continue;
-                }
-                // A notification has no reply to carry a failure; the log
-                // has the class.
-                if let Err(failure) = resident.notify(&message, deadline).await {
-                    tracing::warn!(failure = failure.message(), "notification dropped");
-                }
+                // Never forwarded. The child is shared, so a client's
+                // `notifications/cancelled` would name a request id in the
+                // hub's id space and cancel another client's call; the
+                // others (roots, progress) mean nothing to a shared child.
+                // The hub sent its own `notifications/initialized` already.
+                let method = message
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                // The method is the client's text: log a bounded prefix.
+                let method: String = method.chars().take(64).collect();
+                tracing::debug!(%method, "client notification not forwarded");
             }
             Kind::Request(id) => match resident.request(message, deadline).await {
                 Ok(mut answer) => {

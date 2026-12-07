@@ -134,6 +134,24 @@ async fn a_killed_child_is_restarted_and_the_next_call_succeeds() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn client_notifications_never_reach_the_shared_child() {
+    let hub = start("", &fake_resident("fake", "")).await;
+    let socket = hub.resident();
+    // A client names request id 1 in the hub's id space: forwarded, it would
+    // cancel whichever client's call holds that id.
+    for method in [
+        "notifications/cancelled",
+        "notifications/roots/list_changed",
+    ] {
+        let note = json!({"jsonrpc": "2.0", "method": method, "params": {"requestId": 1}});
+        assert_eq!(rpc(&socket, "fake", &note).await.status, 202, "{method}");
+    }
+    let seen = rpc(&socket, "fake", &call(1, "cancels")).await;
+    assert_eq!(text(&seen), "0", "the child saw no cancellation");
+    hub.hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unknown_and_malformed_names_are_404() {
     let hub = start("", &fake_resident("fake", "")).await;
     let socket = hub.resident();

@@ -61,6 +61,7 @@ fn invalid(message: impl Into<String>) -> ConfigError {
 /// Every field has a default; the `[limits]` table overrides any of them.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
 pub struct Limits {
     /// Largest accepted request body in bytes (default 8 MiB). A larger
     /// `Content-Length` is refused with 413 before any of it is read.

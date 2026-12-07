@@ -24,7 +24,7 @@ ExecStart=/usr/local/bin/stratum-hub --config /etc/stratum/hub.toml
 Restart=on-failure
 RestartSec=2
 # Stops the hub's own children itself; give it time to, then kill the rest.
-KillMode=control-group
+KillMode=mixed
 TimeoutStopSec=30
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_CHOWN
