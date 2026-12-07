@@ -105,6 +105,19 @@ pub struct ServeArgs {
     /// into `workspace/1` containers at `/run/skills`.
     #[arg(long, default_value = "")]
     pub workspace_skills_dir: String,
+    /// Optional host path to the floor instruction file: one regular file,
+    /// not a symlink, not empty, at most 64 KiB, not writable by group or
+    /// others. Bind-mounted read-only into `workspace/1` containers (never
+    /// jobs) at `/etc/claude-code/CLAUDE.md` and `/etc/stratum/floor.md`.
+    #[arg(long, default_value = "")]
+    pub workspace_floor_file: String,
+    /// Where the runner itself sees the floor file, when it runs in a
+    /// container and the host path is not visible to it (the Compose file
+    /// mounts the file at `/run/floor/floor.md`). The checks run there; the
+    /// mount source stays `--workspace-floor-file`. Ignored when that is
+    /// empty.
+    #[arg(long, default_value = "")]
+    pub workspace_floor_check_path: String,
     /// Optional host directory holding one cache directory per slot
     /// (`<root>/<slot>`, made in advance by root and owned by the
     /// tenant-mapped 65532), bind-mounted at `/cache`.
@@ -180,7 +193,9 @@ impl ServeArgs {
     /// # Errors
     ///
     /// When a path is not absolute, an `/etc/hosts` entry is malformed, its
-    /// address is not IPv4 loopback or a name repeats, or a size is zero.
+    /// address is not IPv4 loopback or a name repeats, a size is zero, or
+    /// the floor file is missing, is not a regular file, is a symlink, is
+    /// empty, is over 64 KiB or is writable by group or others.
     pub fn workspace_extras(&self) -> anyhow::Result<WorkspaceExtras> {
         let path = |flag: &str, value: &str| -> anyhow::Result<Option<String>> {
             if value.is_empty() {
@@ -191,6 +206,14 @@ impl ServeArgs {
             }
             Ok(Some(value.trim_end_matches('/').to_owned()))
         };
+        let floor_file = path("workspace-floor-file", &self.workspace_floor_file)?;
+        if let Some(ref file) = floor_file {
+            let seen = path(
+                "workspace-floor-check-path",
+                &self.workspace_floor_check_path,
+            )?;
+            check_floor_file(file, seen.as_deref().unwrap_or(file))?;
+        }
         let mut names = std::collections::BTreeSet::new();
         let mut extra_hosts = Vec::with_capacity(self.workspace_extra_hosts.len());
         for entry in self.workspace_extra_hosts.iter().filter(|e| !e.is_empty()) {
@@ -232,6 +255,7 @@ impl ServeArgs {
         Ok(WorkspaceExtras {
             sidecar_dir: path("workspace-sidecar-dir", &self.workspace_sidecar_dir)?,
             skills_dir: path("workspace-skills-dir", &self.workspace_skills_dir)?,
+            floor_file,
             cache_root: path("workspace-cache-root", &self.workspace_cache_root)?,
             auth_root: path("workspace-auth-root", &self.workspace_auth_root)?,
             extra_hosts,
@@ -274,6 +298,52 @@ pub enum ProbeKind {
     /// (`--fake-slot-facts`): `stratum-runner-fake-slots` only.
     #[cfg(any(test, feature = "fake"))]
     FakeFacts(PathBuf),
+}
+
+/// The most a floor file may hold: it is a short operating contract, and
+/// the harness loads all of it into every session.
+const FLOOR_FILE_MAX_BYTES: u64 = 64 * 1024;
+
+/// Refuses a floor file that a member or a stray edit could turn into
+/// something other than the node's own text. The content is never read, so
+/// it cannot reach a log or an error.
+///
+/// `host` is the path that is mounted and named in errors; `seen` is where
+/// this process can examine it (the same path unless it runs in a container).
+/// Through a bind mount a symlink on the host is already resolved, so the
+/// symlink refusal holds only when `seen` is the host path itself.
+fn check_floor_file(host: &str, seen: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = if host == seen {
+        host.to_owned()
+    } else {
+        format!("{host} (seen by the runner at {seen})")
+    };
+    let path = path.as_str();
+    // `symlink_metadata` so a symlink is seen as one, not followed.
+    let meta = std::fs::symlink_metadata(seen)
+        .with_context(|| format!("--workspace-floor-file {path}: cannot be examined"))?;
+    if meta.file_type().is_symlink() {
+        bail!("--workspace-floor-file {path}: is a symlink; name the file itself");
+    }
+    if !meta.is_file() {
+        bail!("--workspace-floor-file {path}: is not a regular file");
+    }
+    if meta.len() == 0 {
+        bail!("--workspace-floor-file {path}: is empty");
+    }
+    if meta.len() > FLOOR_FILE_MAX_BYTES {
+        bail!(
+            "--workspace-floor-file {path}: is {} bytes, over the 64 KiB limit",
+            meta.len()
+        );
+    }
+    if meta.permissions().mode() & 0o022 != 0 {
+        bail!(
+            "--workspace-floor-file {path}: is writable by group or others; run chmod go-w on it"
+        );
+    }
+    Ok(())
 }
 
 /// Turns a subcommand's result into the process's exit code, writing an
@@ -511,6 +581,7 @@ mod tests {
         let extras = args.workspace_extras().expect("defaults are valid");
         assert_eq!(extras.sidecar_dir, None);
         assert_eq!(extras.skills_dir, None);
+        assert_eq!(extras.floor_file, None);
         assert_eq!(extras.cache_root, None);
         assert_eq!(extras.auth_root, None);
         assert_eq!(extras.extra_hosts, Vec::<String>::new());
@@ -675,5 +746,150 @@ mod tests {
             check_probe(&ProbeKind::FakeFacts(dir.path().join("missing"))).is_err(),
             "a missing directory"
         );
+    }
+
+    /// A scratch directory for floor-file cases.
+    fn floor_dir() -> tempfile::TempDir {
+        tempfile::tempdir().expect("scratch directory")
+    }
+
+    fn floor_file(dir: &tempfile::TempDir, name: &str, bytes: &[u8], mode: u32) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        path.to_str().expect("utf-8").to_owned()
+    }
+
+    fn floor_error(path: &str) -> String {
+        let args = parse(&["--workspace-floor-file", path]).expect("parses");
+        format!("{:#}", args.workspace_extras().expect_err("refused"))
+    }
+
+    #[test]
+    fn a_valid_floor_file_is_accepted() {
+        let dir = floor_dir();
+        for mode in [0o644, 0o640 & !0o070, 0o600, 0o444] {
+            let path = floor_file(&dir, "floor.md", b"floor\n", mode);
+            let args = parse(&["--workspace-floor-file", &path]).expect("parses");
+            let extras = args.workspace_extras().expect("valid");
+            assert_eq!(
+                extras.floor_file.as_deref(),
+                Some(path.as_str()),
+                "{mode:o}"
+            );
+        }
+        // The size limit is inclusive.
+        let path = floor_file(&dir, "max.md", &vec![b'a'; 64 * 1024], 0o644);
+        let args = parse(&["--workspace-floor-file", &path]).expect("parses");
+        assert!(args.workspace_extras().is_ok());
+        // Compose passes an empty value when the variable is unset.
+        let args = parse(&["--workspace-floor-file="]).expect("empty");
+        assert_eq!(args.workspace_extras().expect("off").floor_file, None);
+    }
+
+    #[test]
+    fn the_floor_file_is_refused_unless_it_is_a_safe_regular_file() {
+        use std::os::unix::fs::symlink;
+        let dir = floor_dir();
+        let good = floor_file(&dir, "good.md", b"secret-floor-text", 0o644);
+        let link = dir.path().join("link.md");
+        symlink(&good, &link).expect("symlink");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("dir");
+        let cases = [
+            ("relative/floor.md".to_owned(), "absolute"),
+            (format!("{}/missing.md", dir.path().display()), "missing"),
+            (sub.to_str().expect("utf-8").to_owned(), "regular file"),
+            (link.to_str().expect("utf-8").to_owned(), "symlink"),
+            (floor_file(&dir, "empty.md", b"", 0o644), "empty"),
+            (
+                floor_file(&dir, "big.md", &vec![b'a'; 64 * 1024 + 1], 0o644),
+                "64 KiB",
+            ),
+            (
+                floor_file(&dir, "g.md", b"x", 0o664),
+                "writable by group or others",
+            ),
+            (
+                floor_file(&dir, "o.md", b"x", 0o646),
+                "writable by group or others",
+            ),
+        ];
+        for (path, expect) in cases {
+            let message = floor_error(&path);
+            assert!(message.contains(expect), "{path}: {message}");
+            assert!(
+                !message.contains("secret-floor-text"),
+                "the content never appears in an error"
+            );
+        }
+    }
+
+    #[test]
+    fn the_check_path_is_examined_while_the_floor_path_is_mounted() {
+        let dir = floor_dir();
+        let seen = floor_file(&dir, "seen.md", b"floor\n", 0o644);
+        let args = parse(&[
+            "--workspace-floor-file",
+            "/etc/stratum/not-visible-here.md",
+            "--workspace-floor-check-path",
+            &seen,
+        ])
+        .expect("parses");
+        let extras = args.workspace_extras().expect("checked at the check path");
+        assert_eq!(
+            extras.floor_file.as_deref(),
+            Some("/etc/stratum/not-visible-here.md"),
+            "the mount source stays the floor path"
+        );
+    }
+
+    #[test]
+    fn a_check_path_is_ignored_when_the_floor_file_is_empty() {
+        for check in ["/dev/null", "/missing/nowhere.md", "relative"] {
+            let args = parse(&["--workspace-floor-check-path", check]).expect("parses");
+            let extras = args.workspace_extras().expect("ignored");
+            assert_eq!(extras.floor_file, None, "{check}");
+            let args = parse(&[
+                "--workspace-floor-file=",
+                "--workspace-floor-check-path",
+                check,
+            ])
+            .expect("parses");
+            assert_eq!(args.workspace_extras().expect("ignored").floor_file, None);
+        }
+    }
+
+    #[test]
+    fn a_refusal_through_the_check_path_names_both_paths() {
+        let dir = floor_dir();
+        let seen = floor_file(&dir, "bad.md", b"", 0o644);
+        let args = parse(&[
+            "--workspace-floor-file",
+            "/etc/stratum/host-floor.md",
+            "--workspace-floor-check-path",
+            &seen,
+        ])
+        .expect("parses");
+        let message = format!("{:#}", args.workspace_extras().expect_err("empty"));
+        assert!(message.contains("--workspace-floor-file /etc/stratum/host-floor.md"));
+        assert!(
+            message.contains(&format!("(seen by the runner at {seen})")),
+            "{message}"
+        );
+        assert!(message.contains("is empty"));
+        // Same path: no parenthetical.
+        let message = floor_error(&seen);
+        assert!(!message.contains("seen by the runner"), "{message}");
+        // A relative check path is refused too.
+        let args = parse(&[
+            "--workspace-floor-file",
+            "/etc/stratum/host-floor.md",
+            "--workspace-floor-check-path",
+            "rel/x",
+        ])
+        .expect("parses");
+        assert!(args.workspace_extras().is_err());
     }
 }

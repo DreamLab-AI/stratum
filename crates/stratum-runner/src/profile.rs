@@ -259,6 +259,13 @@ const WORKSPACE_HOME_TMPFS_BYTES: u64 = 128 * 1024 * 1024;
 pub const WORKSPACE_SIDECARS_TARGET: &str = "/run/sidecars";
 /// See [`WORKSPACE_SIDECARS_TARGET`].
 pub const WORKSPACE_SKILLS_TARGET: &str = "/run/skills";
+/// Claude Code's managed-policy path, which every session and subagent
+/// loads and a member cannot exclude: where the floor file appears in a
+/// workspace worker.
+pub const WORKSPACE_FLOOR_POLICY_TARGET: &str = "/etc/claude-code/CLAUDE.md";
+/// A harness-neutral path for the same floor file, which other harnesses'
+/// projected instructions can point at.
+pub const WORKSPACE_FLOOR_TARGET: &str = "/etc/stratum/floor.md";
 /// See [`WORKSPACE_SIDECARS_TARGET`].
 pub const WORKSPACE_CACHE_TARGET: &str = "/cache";
 /// Where a slot's credential directory appears inside a workspace worker:
@@ -321,6 +328,9 @@ pub struct WorkspaceSockets {
     /// Host path to the node's content-addressed skill store (mounted
     /// read-only at `/run/skills`).
     pub skills_dir: Option<String>,
+    /// Host path to the node's floor instruction file (mounted read-only at
+    /// [`WORKSPACE_FLOOR_POLICY_TARGET`] and [`WORKSPACE_FLOOR_TARGET`]).
+    pub floor_file: Option<String>,
     /// Host path to this slot's cache directory (mounted read-write at
     /// `/cache`), for toolchain caches and build output kept out of the
     /// fixed-size workspace slot.
@@ -471,6 +481,15 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             target: WORKSPACE_SKILLS_TARGET.to_owned(),
             read_only: true,
         });
+    }
+    if let Some(ref file) = sockets.floor_file {
+        for target in [WORKSPACE_FLOOR_POLICY_TARGET, WORKSPACE_FLOOR_TARGET] {
+            mounts.push(BindMount {
+                source: file.clone(),
+                target: target.to_owned(),
+                read_only: true,
+            });
+        }
     }
     if let Some(ref dir) = sockets.cache_source {
         mounts.push(BindMount {
