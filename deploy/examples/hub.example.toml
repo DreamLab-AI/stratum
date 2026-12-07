@@ -29,7 +29,7 @@ port = 9720
 
 # Bounds, all optional. Shown with their defaults.
 [limits]
-max_body_bytes = 8388608        # request body, 8 MiB; over it is 413
+max_body_bytes = 1048576        # request body, 1 MiB; over it is 413
 max_line_bytes = 8388608        # one line from a resident child; over it restarts the child
 request_timeout_secs = 120      # one HTTP request in all, including the child's answer
 init_timeout_secs = 60          # a resident child's `initialize`
@@ -38,9 +38,14 @@ body_timeout_secs = 30          # receiving a request body
 max_in_flight = 16              # requests in flight per resident server; over it is 503
 max_http_connections = 64       # connections on the resident listener at once
 stop_grace_secs = 2             # a child's grace after stdin closes, and again after SIGTERM
+restart_stable_secs = 30        # a resident child that dies sooner than this after
+                                # starting is restarted only after a growing back-off
 
 # A resident server: ONE long-lived child shared by every client. Stateless
 # servers only. Served at POST /web-researcher/mcp on the resident listener.
+# Only tools/*, resources/*, prompts/*, completion/complete and ping reach it.
+# If working_dir is unset, HOME is a private directory for the server under
+# the hub's StateDirectory (stratum-hub), else /.
 [[server]]
 name = "web-researcher"          # [a-z0-9][a-z0-9-]{0,62}
 kind = "resident"
@@ -52,6 +57,18 @@ env_file = "/etc/stratum/hub/web-researcher.env"
 # Not secret: set after the allowlist (PATH, HOME, LANG), before env_file.
 env = { LOG_LEVEL = "warn" }
 working_dir = "/var/lib/stratum-hub/web-researcher"
+# Run the child as an unprivileged user (a name from /etc/passwd, or a number).
+# The hub, running as root, switches to it before it executes the command and
+# gives that user the primary group of its passwd entry unless `group` is set.
+# A child left as root can read every root-readable file on the host. Create
+# the user first:  useradd --system --no-create-home --shell /usr/sbin/nologin stratum-mcp
+# working_dir must be one that user may write to; the hub does not chown it.
+user = "stratum-mcp"
+# What the hub does with the child's standard error. "count" (the default)
+# reads and discards it and logs only how many lines and bytes there were,
+# because a server's stderr often holds tool arguments or credentials and the
+# hub's log must not. "journal" copies each line into the log.
+stderr = "count"
 
 # A per-connection server: its own socket, <socket_dir>/estate-memory.sock,
 # and ONE child per connection, stopped when the connection closes. For
@@ -63,3 +80,10 @@ kind = "per_connection"
 command = "/usr/bin/docker"
 args = ["exec", "-i", "example-container", "node", "/opt/example/memory-server.cjs"]
 max_connections = 16             # a connection over this is closed at once
+idle_timeout_secs = 3600         # optional: a session with no traffic for this long is closed
+# `docker exec` needs the Docker socket's group. Membership of that group is
+# host root: whoever controls this server's process controls the host. Run it
+# as its own user, and prefer a Docker socket proxy that allows `exec` into
+# this one container only.
+user = "stratum-docker"
+group = "docker"

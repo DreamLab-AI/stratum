@@ -21,6 +21,15 @@ use crate::config::Config;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StartError {
+    /// A server's `user` or `group` cannot be used: it does not resolve, or
+    /// the hub is not privileged to become it.
+    #[error("server {server}: {reason}")]
+    Identity {
+        /// The server's name.
+        server: String,
+        /// What is wrong, without any environment value.
+        reason: String,
+    },
     /// The socket directory is not one the hub will use.
     #[error("socket_dir {path}: {reason}")]
     SocketDir {

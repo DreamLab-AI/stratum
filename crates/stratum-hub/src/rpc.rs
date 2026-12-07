@@ -7,9 +7,33 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
-/// Protocol versions the hub will echo to a client that asks for them. Any
-/// other request gets the child's own version.
+/// Protocol versions the hub will echo to a client that asks for them, when
+/// the child negotiated that version or a newer one. Any other request gets
+/// the child's own version.
 const KNOWN_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+
+/// The requests a client may send to a shared child, besides `initialize`,
+/// which the hub answers itself. Anything else, `logging/setLevel`,
+/// `resources/subscribe` and every `notifications/*` method included, would
+/// change the shared child's state for every other client or name a request
+/// in the hub's id space, and is refused with `-32601`.
+const ALLOWED_METHODS: [&str; 9] = [
+    "tools/list",
+    "tools/call",
+    "resources/list",
+    "resources/read",
+    "resources/templates/list",
+    "prompts/list",
+    "prompts/get",
+    "completion/complete",
+    "ping",
+];
+
+/// True if a client request with this method may be forwarded to a resident
+/// child.
+pub(crate) fn is_allowed_method(method: &str) -> bool {
+    ALLOWED_METHODS.contains(&method)
+}
 
 /// What one incoming JSON-RPC message is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,16 +71,51 @@ pub(crate) fn error_response(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-/// The `initialize` reply: the child's cached result, with the protocol
-/// version set to the client's own request when the hub knows it, so a client
-/// pinned to an older revision is not told a version it did not ask for.
+/// The `initialize` reply: the child's cached result.
+///
+/// The protocol version is the client's own request when the hub knows it and
+/// it is not newer than the version the child negotiated, so a client pinned
+/// to an older revision is not told one it did not ask for, and a client is
+/// never promised a revision the child does not speak. Capabilities the hub
+/// cannot deliver (see [`strip_undeliverable`]) are removed.
 pub(crate) fn initialize_reply(id: &Value, mut result: Value, requested: Option<&str>) -> Value {
-    if let (Some(requested), Some(obj)) = (requested, result.as_object_mut()) {
-        if KNOWN_PROTOCOL_VERSIONS.contains(&requested) {
-            obj.insert("protocolVersion".into(), json!(requested));
+    if let Some(obj) = result.as_object_mut() {
+        let negotiated = obj
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let (Some(requested), Some(negotiated)) = (requested, negotiated) {
+            // Versions are dates, so text order is time order.
+            if KNOWN_PROTOCOL_VERSIONS.contains(&requested) && requested <= negotiated.as_str() {
+                obj.insert("protocolVersion".into(), json!(requested));
+            }
+        }
+        if let Some(capabilities) = obj.get_mut("capabilities") {
+            strip_undeliverable(capabilities);
         }
     }
     json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+/// Removes what the hub cannot do from a child's capabilities: it offers no
+/// stream to a client (so no `listChanged` or `subscribe`) and forwards no
+/// `logging/setLevel`.
+fn strip_undeliverable(capabilities: &mut Value) {
+    let Some(map) = capabilities.as_object_mut() else {
+        return;
+    };
+    map.remove("logging");
+    for (feature, keys) in [
+        ("tools", &["listChanged"][..]),
+        ("prompts", &["listChanged"]),
+        ("resources", &["listChanged", "subscribe"]),
+    ] {
+        if let Some(inner) = map.get_mut(feature).and_then(Value::as_object_mut) {
+            for key in keys {
+                inner.remove(*key);
+            }
+        }
+    }
 }
 
 /// Which hub id a message answers, if it is a response.
@@ -135,12 +194,70 @@ impl Pending {
     }
 }
 
-/// `msg` with its `id` replaced by `id`.
-pub(crate) fn with_id(mut msg: Value, id: u64) -> Value {
+/// Replaces `msg`'s `id` with `id`, in place.
+pub(crate) fn set_id(msg: &mut Value, id: u64) {
     if let Some(obj) = msg.as_object_mut() {
         obj.insert("id".into(), json!(id));
     }
-    msg
+}
+
+/// How a request body failed to parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyError {
+    /// Not JSON.
+    Syntax,
+    /// A batch with no message, or with more than the allowed number.
+    Batch,
+}
+
+/// A top-level array that refuses to hold more than [`MAX_BATCH`] elements,
+/// so a flat array of millions of values is never materialised.
+struct BoundedList(Vec<Value>);
+
+impl<'de> serde::Deserialize<'de> for BoundedList {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BoundedList;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a batch of JSON-RPC messages")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut list = Vec::new();
+                while let Some(message) = seq.next_element::<Value>()? {
+                    if list.len() == MAX_BATCH {
+                        return Err(serde::de::Error::custom("batch too long"));
+                    }
+                    list.push(message);
+                }
+                Ok(BoundedList(list))
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
+/// Most messages one batch may carry.
+pub(crate) const MAX_BATCH: usize = 64;
+
+/// Parses a request body into its messages and whether it was a batch. A
+/// batch longer than [`MAX_BATCH`] is refused after reading that many
+/// elements, not after parsing the rest.
+pub(crate) fn parse_body(body: &[u8]) -> Result<(Vec<Value>, bool), BodyError> {
+    if body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+        return match serde_json::from_slice::<BoundedList>(body) {
+            Ok(BoundedList(list)) if !list.is_empty() => Ok((list, true)),
+            Ok(_) => Err(BodyError::Batch),
+            Err(error) if error.is_data() => Err(BodyError::Batch),
+            Err(_) => Err(BodyError::Syntax),
+        };
+    }
+    serde_json::from_slice::<Value>(body)
+        .map(|message| (vec![message], false))
+        .map_err(|_| BodyError::Syntax)
 }
 
 #[cfg(test)]
@@ -184,6 +301,12 @@ mod tests {
         assert_eq!(older["id"], 7);
         assert_eq!(older["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(older["result"]["capabilities"]["tools"], json!({}));
+        let newer = json!({"protocolVersion": "2024-11-05", "capabilities": {}});
+        let told = initialize_reply(&json!(7), newer, Some("2025-06-18"));
+        assert_eq!(
+            told["result"]["protocolVersion"], "2024-11-05",
+            "a client newer than the child is told the child's version"
+        );
         let unknown = initialize_reply(&json!(7), base.clone(), Some("1999-01-01"));
         assert_eq!(unknown["result"]["protocolVersion"], "2025-06-18");
         let absent = initialize_reply(&json!(7), base, None);
@@ -233,11 +356,81 @@ mod tests {
     }
 
     #[test]
-    fn with_id_replaces_only_the_id() {
-        let out = with_id(
-            json!({"id": "client", "method": "m", "params": {"a": 1}}),
-            42,
+    fn only_the_listed_client_methods_are_forwarded() {
+        for method in [
+            "tools/list",
+            "tools/call",
+            "resources/list",
+            "resources/read",
+            "resources/templates/list",
+            "prompts/list",
+            "prompts/get",
+            "completion/complete",
+            "ping",
+        ] {
+            assert!(is_allowed_method(method), "{method}");
+        }
+        for method in [
+            "initialize",
+            "notifications/cancelled",
+            "notifications/initialized",
+            "logging/setLevel",
+            "resources/subscribe",
+            "resources/unsubscribe",
+            "sampling/createMessage",
+            "roots/list",
+            "tools/call ",
+            "Tools/call",
+            "",
+        ] {
+            assert!(!is_allowed_method(method), "{method:?}");
+        }
+    }
+
+    #[test]
+    fn capabilities_the_hub_cannot_deliver_are_removed() {
+        let result = json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {
+                "tools": {"listChanged": true},
+                "resources": {"subscribe": true, "listChanged": true},
+                "prompts": {"listChanged": true},
+                "logging": {},
+                "completions": {}
+            }
+        });
+        let caps = &initialize_reply(&json!(1), result, None)["result"]["capabilities"];
+        assert_eq!(
+            *caps,
+            json!({"tools": {}, "resources": {}, "prompts": {}, "completions": {}})
         );
+    }
+
+    #[test]
+    fn a_batch_is_bounded_while_it_is_read() {
+        assert_eq!(parse_body(b" [] "), Err(BodyError::Batch));
+        let at_limit = format!("[{}]", vec!["{}"; MAX_BATCH].join(","));
+        assert_eq!(
+            parse_body(at_limit.as_bytes()).map(|(l, b)| (l.len(), b)),
+            Ok((MAX_BATCH, true))
+        );
+        let over = format!("[{}]", vec!["0"; MAX_BATCH + 1].join(","));
+        assert_eq!(parse_body(over.as_bytes()), Err(BodyError::Batch));
+        let flat = format!("[{}]", vec!["0"; 2_000_000].join(","));
+        assert_eq!(parse_body(flat.as_bytes()), Err(BodyError::Batch));
+        assert_eq!(parse_body(b"[1,"), Err(BodyError::Syntax));
+        assert_eq!(parse_body(b"nope"), Err(BodyError::Syntax));
+        assert_eq!(
+            parse_body(b"{\"a\":1}").map(|(l, b)| (l.len(), b)),
+            Ok((1, false))
+        );
+        assert_eq!(parse_body(b"7"), Ok((vec![json!(7)], false)));
+    }
+
+    #[test]
+    fn set_id_replaces_only_the_id() {
+        let mut out = json!({"id": "client", "method": "m", "params": {"a": 1}});
+        set_id(&mut out, 42);
         assert_eq!(out["id"], 42);
         assert_eq!(out["method"], "m");
         assert_eq!(out["params"]["a"], 1);

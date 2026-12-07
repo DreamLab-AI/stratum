@@ -146,6 +146,17 @@ async fn client_notifications_never_reach_the_shared_child() {
         let note = json!({"jsonrpc": "2.0", "method": method, "params": {"requestId": 1}});
         assert_eq!(rpc(&socket, "fake", &note).await.status, 202, "{method}");
     }
+    // The same methods with an id are requests, which the allowlist refuses.
+    for method in [
+        "notifications/cancelled",
+        "notifications/roots/list_changed",
+    ] {
+        let with_id = json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": {"requestId": 1}
+        });
+        let answer = rpc(&socket, "fake", &with_id).await.json();
+        assert_eq!(answer["error"]["code"], -32601, "{method}: {answer}");
+    }
     let seen = rpc(&socket, "fake", &call(1, "cancels")).await;
     assert_eq!(text(&seen), "0", "the child saw no cancellation");
     hub.hub.shutdown().await;

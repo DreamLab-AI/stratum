@@ -52,6 +52,7 @@ kind = "resident"
 command = "/usr/local/bin/web-researcher-mcp"
 env_file = "/etc/stratum/hub/web-researcher.env"   # root-owned, 0600, KEY=value
 env = { LOG_LEVEL = "warn" }
+user = "stratum-mcp"          # an unprivileged user; a server left as root can read the host
 working_dir = "/var/lib/stratum-hub/web-researcher"
 
 [[server]]
@@ -60,6 +61,8 @@ kind = "per_connection"
 command = "/usr/bin/docker"
 args = ["exec", "-i", "example-container", "node", "/opt/example/memory-server.cjs"]
 max_connections = 16
+user = "stratum-docker"       # `docker exec` is as powerful as the Docker socket:
+group = "docker"               # its group, and host root; use a dedicated user
 ```
 
 Every table refuses unknown keys. Names match `[a-z0-9][a-z0-9-]{0,62}`;
@@ -72,11 +75,22 @@ its default.
 
 - **Names select, nothing else.** An unknown name is `404`.
 - **A cleared environment.** A child gets `PATH`, `LANG` and a `HOME` of its
-  `working_dir` (or `/`), then the `env` table, then the `env_file`, and
-  nothing of the daemon's. An `env_file` that is not a regular file, or is
+  `working_dir` (else a private directory under the hub's `STATE_DIRECTORY`,
+  else `/`), then the `env` table, then the `env_file`, and nothing of the
+  daemon's. An `env_file` that is not a regular file, or is
   readable by group or others, stops the server from starting.
 - **Bounded.** Request body, request time, line length from a child, requests
   in flight, HTTP connections and sessions all have limits.
+- **Shared children are protected from their callers.** A resident server
+  receives only `tools/*`, `resources/list|read|templates/list`, `prompts/*`,
+  `completion/complete` and `ping`; any other method, including a
+  `notifications/*` method carrying an id, is `-32601` and never reaches the
+  child. A client that leaves cannot orphan a starting child, and timeouts
+  alone do not restart one.
+- **Servers can run unprivileged.** `user` and `group` (a name or a number)
+  drop each child to an unprivileged user. A server left as root with the
+  Docker socket reachable is host root; give every server a `user`. There is
+  no supplementary-group list: the toolchain offers none without `unsafe`.
 - **No orphans.** Each child runs in its own process group; the group is killed
   when the child is stopped. A process the child starts *outside* its group,
   such as the far end of `docker exec -i`, ends only when its input does, which
@@ -84,7 +98,9 @@ its default.
 - **No window at socket creation.** A socket is created in a private staging
   directory, given its owner and mode, then renamed into place.
 - **Nothing sensitive in logs.** Names, sizes, durations and error classes only;
-  never bodies or environment values.
+  never bodies, method names or environment values. A child's standard error is
+  read and discarded, and only its line and byte counts are logged, unless the
+  server sets `stderr = "journal"`.
 
 `GET /healthz` on the resident socket reports each server's name, state,
 restart count and last error class, and nothing else.

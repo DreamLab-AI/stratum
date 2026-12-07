@@ -15,7 +15,10 @@
 //!   **stateless**: every client talks to the same process. The hub answers
 //!   `initialize` itself, so a client's handshake never reaches the child, and
 //!   it forwards no client notifications, since `notifications/cancelled`
-//!   would otherwise reach other clients' requests.
+//!   would otherwise reach other clients' requests. Only an allowlist of
+//!   request methods (`tools/*`, `resources/list|read|templates/list`,
+//!   `prompts/*`, `completion/complete`, `ping`) reaches the child; any other
+//!   method is `-32601`.
 //! - **`per_connection`**: one socket per server, `<socket_dir>/<name>.sock`.
 //!   Each connection starts the command and pipes the socket to its stdin and
 //!   stdout until either side closes, then stops the child. For stateful
@@ -27,8 +30,12 @@
 //! environment value, working directory or target: a request path chooses a
 //! configured name, and an unknown name is `404`. Children start with a
 //! cleared environment holding only `PATH`, `HOME` and `LANG`, the server's
-//! `env` table and its `env_file`. Request bodies, response bodies and
-//! environment values are never logged. Body size, request time, line length,
+//! `env` table and its `env_file`, and run as the server's own `user` and
+//! `group` when it names them. A server left as root with the Docker socket
+//! reachable is host root, so name an unprivileged `user` for every server.
+//! Request bodies, response bodies, a client's method names and environment
+//! values are never logged, and a child's standard error is counted, not copied,
+//! unless the server sets `stderr = "journal"`. Body size, request time, line length,
 //! requests in flight and sessions are all bounded; see [`Limits`].
 //!
 //! Each child runs in a process group of its own, and the whole group is
@@ -53,6 +60,7 @@
 //! command = "/usr/local/bin/web-researcher-mcp"
 //! env_file = "/etc/stratum/hub/web-researcher.env"   # 0600, KEY=value
 //! env = { LOG_LEVEL = "warn" }
+//! user = "stratum-mcp"          # an unprivileged user; a server left as root can read the host
 //!
 //! [[server]]
 //! name = "estate-memory"
@@ -60,6 +68,8 @@
 //! command = "/usr/bin/docker"
 //! args = ["exec", "-i", "example-container", "node", "/opt/example/memory-server.cjs"]
 //! max_connections = 16
+//! user = "stratum-docker"       # `docker exec` is as powerful as the Docker socket:
+//! group = "docker"               # its group, and host root; use a dedicated user
 //! ```
 //!
 //! # Examples
