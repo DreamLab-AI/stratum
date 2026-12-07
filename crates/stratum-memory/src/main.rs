@@ -118,7 +118,11 @@ struct Args {
     /// Bypass decision D16 and allow `memory_store` / `memory_delete` against the
     /// shared `agentbox` table. Unsupported: the governed memory service is the
     /// supported write route.
-    #[arg(long, env = "STRATUM_MEMORY_UNSAFE_SHARED_WRITES")]
+    #[arg(
+        long,
+        env = "STRATUM_MEMORY_UNSAFE_SHARED_WRITES",
+        value_parser = clap::builder::FalseyValueParser::new()
+    )]
     unsafe_shared_writes: bool,
     /// Comma-separated namespaces that `"*"` excludes in `agentbox` mode
     /// (default `ruvnet-kb,governance-precedents`; an empty value means the default).
@@ -972,6 +976,34 @@ fn req_str<'a>(args: &'a Value, field: &str) -> anyhow::Result<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BASE: [&str; 9] = [
+        "stratum-memory",
+        "--socket",
+        "s",
+        "--pg-db",
+        "d",
+        "--pg-user",
+        "u",
+        "--pg-password-file",
+        "p",
+    ];
+
+    #[test]
+    fn unsafe_flag_defaults_off_and_parses_on() {
+        let off = Args::try_parse_from(BASE).expect("base args parse");
+        assert!(!off.unsafe_shared_writes, "default is read-only");
+        let on = Args::try_parse_from(BASE.into_iter().chain(["--unsafe-shared-writes"]))
+            .expect("flag parses");
+        assert!(on.unsafe_shared_writes, "flag turns it on");
+    }
+
+    #[test]
+    fn protected_namespaces_split_on_commas() {
+        let args = Args::try_parse_from(BASE.into_iter().chain(["--protected-namespaces", "a,b"]))
+            .expect("parses");
+        assert_eq!(args.protected_namespaces, ["a", "b"], "two names");
+    }
 
     #[test]
     fn jsonb_value_roundtrip() {
