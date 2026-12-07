@@ -16,6 +16,7 @@ Every feature carries one of three states. **Verified** means it passed an accep
 | Interactive workspaces | `stratum attach` opens a persistent, private `tmux` session in the member's own container, which has a read-only root and no network interface. Another member is refused; suspension closes the session at once. | Verified: [step 4b slice 1](docs/evidence/step-4/step-4b-slice1-host-trial.md) |
 | Coding harnesses | The workspace image carries `claude`, `codex`, `agy` and `opencode` in a default 8-tab layout, with logins that persist. [Workspace defaults](docs/workspace-defaults.md) | Built. The roadmap reports a host run; its record is not in this repository |
 | Workspace profile | One TOML document declares the MCP (Model Context Protocol) servers, hooks, settings and instructions a workspace gets. On every attach a projector writes them into each harness and records what it wrote in a ledger, so it removes only its own entries. | Built: [contract](docs/expectations/step-4b-profile.md) |
+| Workspace floor file | The operator can set one instruction file that the runner mounts read-only into every workspace, never into a job. It sits at Claude Code's managed-policy path, so every Claude Code session and subagent loads it, and at a neutral path that other harnesses' instructions can point to. A member cannot change or unmount it. Recording a session's decline is not built. | Built: [runner](docs/crates/stratum-runner.md), [deploy step 7](deploy/README.md) |
 | MCP hub | `stratum-hub` runs MCP servers on the host and serves them to workspaces over Unix sockets. Their credentials stay in root-only files on the host. | Built: [contract](docs/expectations/step-4b-profile.md) |
 | Memory | Each member can have a memory server (`stratum-memory`) with a database of their own. An operator's existing shared memory is reached through the hub, and its own governed server stays the only writer. | Built. Shared memory awaits its host run. For the per-member server the roadmap reports a host run; its record is not in this repository |
 | Egress | An allowlisting HTTPS proxy, reached over a Unix socket, lets harnesses reach named hosts. It refuses private and loopback addresses. | Built. The roadmap reports a host run; its record is not in this repository |
@@ -71,7 +72,7 @@ Stratum runs on a headless Linux host over SSH. The host needs systemd, cgroup v
 | State | What |
 |---|---|
 | Verified on a host | Fresh install, membership and pods, suspension and departure, isolated jobs and grants, workspace slots, LAN federation, interactive workspaces |
-| Built, awaiting host run | Workspace profile with its ownership ledger, `stratum-hub`, the shared-memory single-writer rule |
+| Built, awaiting host run | Workspace profile with its ownership ledger, `stratum-hub`, the shared-memory single-writer rule, the workspace floor file |
 | Planned | Model gateway with per-member budgets (completes step 4c), public origin, multi-repo workspaces with meta, skills added at run time, service nodes and governed corpus packages, memory access from a peer, scheduled jobs with egress, knowledge sync and full restore |
 
 [Full roadmap](docs/design/roadmap.md)
