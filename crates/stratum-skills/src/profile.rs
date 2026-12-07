@@ -25,7 +25,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -33,7 +34,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::check::{expand, Server};
+use crate::check::{expand, read_registry, Server};
 
 /// The only schema string this build reads.
 pub(crate) const SCHEMA: &str = "stratum-profile/1";
@@ -536,6 +537,38 @@ fn reject_toml_datetime(v: &Value, what: &str) -> Result<()> {
     }
 }
 
+/// The `profile check` command: reads, validates and checks the profile at
+/// `path` offline, and returns the line to print.
+///
+/// With `registry`, its server names count in the clash check.
+///
+/// # Errors
+///
+/// When the file cannot be read, does not validate, or has an unresolved
+/// clash (all of them are listed in the error).
+pub(crate) fn check_file(path: &Path, registry: Option<&Path>) -> Result<String> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let profile = Profile::parse(&text)?;
+    let names: BTreeSet<String> = match registry {
+        Some(r) => read_registry(r)?.into_keys().collect(),
+        None => BTreeSet::new(),
+    };
+    let analysis = profile.analyse(&names);
+    if !analysis.clashes.is_empty() {
+        let lines: Vec<String> = analysis
+            .clashes
+            .iter()
+            .map(|c| format!("clash: {c}"))
+            .collect();
+        bail!("{}\n{} unresolved clash(es)", lines.join("\n"), lines.len());
+    }
+    Ok(format!(
+        "profile ok: {} feature(s), sha256 {}",
+        profile.features.len(),
+        profile.sha256
+    ))
+}
+
 impl Profile {
     /// Parses and validates a profile.
     ///
@@ -709,6 +742,97 @@ impl Profile {
     }
 }
 
+impl Instruction {
+    fn from_raw(i: RawInstruction) -> Result<Self> {
+        ensure!(!i.text.trim().is_empty(), "instruction text is empty");
+        ensure!(
+            !i.text.contains("<!-- stratum:"),
+            "instruction text may not contain a stratum block marker"
+        );
+        let mut harnesses = match i.harness {
+            None => vec![Harness::Claude, Harness::Codex],
+            Some(h) => h
+                .into_vec()
+                .iter()
+                .map(|s| s.parse::<Harness>())
+                .collect::<Result<Vec<_>>>()?,
+        };
+        for h in &harnesses {
+            ensure!(
+                matches!(h, Harness::Claude | Harness::Codex),
+                "instructions are written for claude and codex only, not {h}"
+            );
+        }
+        harnesses.sort();
+        harnesses.dedup();
+        ensure!(!harnesses.is_empty(), "instruction names no harness");
+        Ok(Self {
+            harnesses,
+            text: i.text,
+        })
+    }
+}
+
+impl Hook {
+    fn from_raw(h: RawHook) -> Result<Self> {
+        ensure!(
+            h.harness.parse::<Harness>()? == Harness::Claude,
+            "hooks are written for claude only, not {}",
+            h.harness
+        );
+        ensure!(
+            HOOK_EVENTS.contains(&h.event.as_str()),
+            "unknown hook event `{}` (one of {})",
+            h.event,
+            HOOK_EVENTS.join(", ")
+        );
+        ensure!(!h.command.trim().is_empty(), "hook command is empty");
+        ensure!(h.timeout != Some(0), "hook timeout of 0 seconds");
+        Ok(Self {
+            event: h.event,
+            matcher: h.matcher.filter(|m| !m.is_empty()),
+            command: h.command,
+            timeout: h.timeout,
+        })
+    }
+}
+
+impl Setting {
+    fn from_raw(s: RawSetting) -> Result<Self> {
+        let harness: Harness = s.harness.parse()?;
+        let path = key_path(&s.key);
+        ensure!(
+            path.iter().all(|seg| !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))),
+            "setting key `{}` is not a dotted path of plain segments",
+            s.key
+        );
+        ensure!(
+            !harness.reserved_root().contains(&path[0]),
+            "setting key `{}` is under `{}`, which the projector accounts for itself \
+             (use [feature.mcp] or [[feature.hook]])",
+            s.key,
+            path[0]
+        );
+        reject_toml_datetime(&s.value, &format!("setting {harness}:{}", s.key))?;
+        Ok(Self {
+            harness,
+            key: s.key,
+            value: s.value,
+        })
+    }
+
+    /// Does `other` set this key, or a key inside it, or one it lies inside?
+    fn overlaps(&self, other: &Self) -> bool {
+        self.harness == other.harness
+            && (self.key == other.key
+                || other.key.starts_with(&format!("{}.", self.key))
+                || self.key.starts_with(&format!("{}.", other.key)))
+    }
+}
+
 impl Feature {
     fn from_raw(raw: RawFeature) -> Result<Self> {
         let name = raw.name;
@@ -747,99 +871,24 @@ impl Feature {
         let instructions = raw
             .instruction
             .into_iter()
-            .map(|i| {
-                ensure!(!i.text.trim().is_empty(), "instruction text is empty");
-                ensure!(
-                    !i.text.contains("<!-- stratum:"),
-                    "instruction text may not contain a stratum block marker"
-                );
-                let mut harnesses = match i.harness {
-                    None => vec![Harness::Claude, Harness::Codex],
-                    Some(h) => h
-                        .into_vec()
-                        .iter()
-                        .map(|s| s.parse::<Harness>())
-                        .collect::<Result<Vec<_>>>()?,
-                };
-                for h in &harnesses {
-                    ensure!(
-                        matches!(h, Harness::Claude | Harness::Codex),
-                        "instructions are written for claude and codex only, not {h}"
-                    );
-                }
-                harnesses.sort();
-                harnesses.dedup();
-                ensure!(!harnesses.is_empty(), "instruction names no harness");
-                Ok(Instruction {
-                    harnesses,
-                    text: i.text,
-                })
-            })
+            .map(Instruction::from_raw)
             .collect::<Result<Vec<_>>>()
             .with_context(|| ctx("instruction"))?;
         let hooks = raw
             .hook
             .into_iter()
-            .map(|h| {
-                ensure!(
-                    h.harness.parse::<Harness>()? == Harness::Claude,
-                    "hooks are written for claude only, not {}",
-                    h.harness
-                );
-                ensure!(
-                    HOOK_EVENTS.contains(&h.event.as_str()),
-                    "unknown hook event `{}` (one of {})",
-                    h.event,
-                    HOOK_EVENTS.join(", ")
-                );
-                ensure!(!h.command.trim().is_empty(), "hook command is empty");
-                ensure!(h.timeout != Some(0), "hook timeout of 0 seconds");
-                Ok(Hook {
-                    event: h.event,
-                    matcher: h.matcher.filter(|m| !m.is_empty()),
-                    command: h.command,
-                    timeout: h.timeout,
-                })
-            })
+            .map(Hook::from_raw)
             .collect::<Result<Vec<_>>>()
             .with_context(|| ctx("hook"))?;
         let settings = raw
             .setting
             .into_iter()
-            .map(|s| {
-                let harness: Harness = s.harness.parse()?;
-                let path = key_path(&s.key);
-                ensure!(
-                    path.iter().all(|seg| !seg.is_empty()
-                        && seg
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))),
-                    "setting key `{}` is not a dotted path of plain segments",
-                    s.key
-                );
-                ensure!(
-                    !harness.reserved_root().contains(&path[0]),
-                    "setting key `{}` is under `{}`, which the projector accounts for itself \
-                     (use [feature.mcp] or [[feature.hook]])",
-                    s.key,
-                    path[0]
-                );
-                reject_toml_datetime(&s.value, &format!("setting {harness}:{}", s.key))?;
-                Ok(Setting {
-                    harness,
-                    key: s.key,
-                    value: s.value,
-                })
-            })
+            .map(Setting::from_raw)
             .collect::<Result<Vec<_>>>()
             .with_context(|| ctx("setting"))?;
         for (i, a) in settings.iter().enumerate() {
-            for b in &settings[i + 1..] {
-                ensure!(
-                    a.harness != b.harness
-                        || !(a.key == b.key
-                            || b.key.starts_with(&format!("{}.", a.key))
-                            || a.key.starts_with(&format!("{}.", b.key))),
+            if let Some(b) = settings[i + 1..].iter().find(|b| a.overlaps(b)) {
+                bail!(
                     "{}",
                     ctx(&format!(
                         "settings `{}` and `{}` overlap in {}",
@@ -925,7 +974,7 @@ value = ["/bin/other"]
         let a = Profile::parse(&owner)
             .expect("parse")
             .analyse(&BTreeSet::new());
-        assert!(a.clashes.is_empty());
+        assert_eq!(a.clashes, []);
         assert_eq!(
             a.slots[&(Harness::Codex, "notify".into())].verdict,
             Verdict::Owner("beta".into())
@@ -964,8 +1013,10 @@ value = ["/bin/other"]
             format!("{:#}", Profile::parse(&nobody).expect_err("rejected"))
                 .contains("no feature sets")
         );
-        let scalar = GOOD.replace("value = [\"/bin/other\"]", "value = \"/bin/other\"")
-            + "\n[[resolve]]\nharness = \"codex\"\nkey = \"notify\"\nchain = [\"alpha\", \"beta\"]\n";
+        let scalar = format!(
+            "{}\n[[resolve]]\nharness = \"codex\"\nkey = \"notify\"\nchain = [\"alpha\", \"beta\"]\n",
+            GOOD.replace("value = [\"/bin/other\"]", "value = \"/bin/other\"")
+        );
         assert!(
             format!("{:#}", Profile::parse(&scalar).expect_err("rejected"))
                 .contains("not an array")

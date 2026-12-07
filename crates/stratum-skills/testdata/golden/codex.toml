@@ -1,0 +1,21 @@
+model = "theirs"
+notify = ["/usr/local/bin/alpha-notify"]
+
+[mcp_servers.mine]
+command = "theirs"
+
+[mcp_servers.alpha-memory]
+command = "/usr/local/bin/alpha-bridge"
+args = ["stdio", "--socket", "/run/sidecars/alpha.sock"]
+
+[mcp_servers.beta-http]
+url = "https://beta.example.org/mcp"
+http_headers = { X-Key = "k" }
+
+[mcp_servers.email-gateway]
+url = "http://email-mcp-gateway:8765/mcp"
+http_headers = { Authorization = "Bearer x" }
+
+[mcp_servers.skills]
+command = "stratum-skills"
+args = ["serve"]
