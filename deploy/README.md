@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.7 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.8 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -128,6 +128,14 @@ curl -s http://127.0.0.1:7460/readyz
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
 
+## Upgrading from `0.1.0-alpha.7`
+
+`0.1.0-alpha.8` bounds federation storage. The controller keeps sent and received federation messages for 7 days, refuses inbound wraps older than 6 days (a relay replays everything it holds on every reconnect), and lists at most the newest 1024 rows and 1 MiB per direction. Only the node project's images change; the runner, workspace images, schema (v5) and published crates' interfaces are the same.
+
+1. Load the new node-project images into the node daemon.
+2. Bring the node project up from the alpha.8 `deploy/` directory with the same env file and overlays. The tenant project can stay on its alpha.7 directory, so running workspaces are not restarted.
+3. A node offline for more than 6 days misses the federation messages sent to it in that time.
+
 ## Upgrading from `0.1.0-alpha.6`
 
 `0.1.0-alpha.7` carries LAN federation, interactive workspace attach and the memory sidecar (steps 4a to 4c), and the runner's optional workspace extras: sidecar and skill-store mounts, a per-slot `/cache`, extra host names and sizing flags, all off unless their `STRATUM_WORKSPACE_*` variables are set (see [Workhorse profile](#workhorse-profile-single-operator-workstation)). The published crates gain the attach and federation types; nothing existing changes shape. The state volumes, keys and configuration are untouched, so the node keeps its identity and revision.
@@ -172,19 +180,19 @@ The runner refuses to start if the tenant daemon reports `live-restore` on, a cg
 The report application and the test probe are job images, built from this repository on the node's daemon and loaded into the tenant daemon by the administrator, as the tenant daemon user (contract, "Catalogue, manifest, consent"; host preparation item 8, which `prepare --image` also does):
 
 ```sh
-docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.7 .
-docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.7 .
-docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.7
-docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.7
+docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.8 .
+docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.8 .
+docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.8
+docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.8
 # then, as the tenant daemon user:
 docker load -i <archives>/report.tar
-docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.7   # the image ID to approve
+docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.8   # the image ID to approve
 ```
 
 Neither image declares a `VOLUME` (the runner and approval refuse one that does). Each has a manifest in `crates/stratum-report/manifests/` (`report.json`, `probe.json`); its `image_id` is a zero digest until the image is built. Put the loaded image's ID in before approving:
 
 ```sh
-jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.7)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
+jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.8)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
 stratum --key-file ./operator.nsec application add <manifest out>
 ```
 
