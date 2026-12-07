@@ -187,6 +187,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             telemetry_dir: self.workspace_telemetry_dir.clone(),
             sidecar_dir: extras.sidecar_dir.clone(),
             skills_dir: extras.skills_dir.clone(),
+            floor_file: extras.floor_file.clone(),
             // One cache directory per slot, as one slot per owner: the
             // cache follows the slot, never another owner's.
             cache_source: extras

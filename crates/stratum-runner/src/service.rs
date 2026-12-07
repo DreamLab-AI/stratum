@@ -264,6 +264,9 @@ pub struct WorkspaceExtras {
     pub sidecar_dir: Option<String>,
     /// Host path to the read-only skill store.
     pub skills_dir: Option<String>,
+    /// Host path to the floor instruction file, mounted read-only into
+    /// workspaces only.
+    pub floor_file: Option<String>,
     /// Host directory holding one cache directory per slot (`<root>/<slot>`).
     pub cache_root: Option<String>,
     /// Host directory holding one credential directory per slot

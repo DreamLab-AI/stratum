@@ -430,3 +430,67 @@ fn a_workspace_with_every_extra_mounts_them_and_stays_within_the_ceilings() {
     assert!(spec.tmpfs["/home/stratum"].starts_with("size=1073741824,"));
     assert_eq!(spec.network_mode, "none", "still no network");
 }
+
+/// The floor file is mounted read-only at both fixed targets in a
+/// workspace, and a job never gets it.
+#[test]
+fn the_floor_file_is_mounted_read_only_at_both_targets_in_a_workspace_only() {
+    use crate::profile::{workspace_spec, WorkspaceSizing, WorkspaceSockets};
+    use crate::validate::Ceilings;
+    let ceilings = Ceilings {
+        cpus_milli: 16_000,
+        memory_bytes: 32 << 30,
+        pids: 4096,
+        tmp_bytes: 2 << 30,
+    };
+    let build = |floor: Option<&str>| {
+        let sockets = WorkspaceSockets {
+            floor_file: floor.map(str::to_owned),
+            ..WorkspaceSockets::default()
+        };
+        workspace_spec(
+            &node(),
+            &super::did(2),
+            1,
+            "slot0",
+            "/srv/ws/slot0",
+            &super::image(0xcd),
+            &ceilings,
+            &sockets,
+            &WorkspaceSizing::default(),
+        )
+    };
+    let off = build(None);
+    assert!(
+        off.mounts.iter().all(
+            |m| m.target != "/etc/claude-code/CLAUDE.md" && m.target != "/etc/stratum/floor.md"
+        ),
+        "off by default"
+    );
+    let on = build(Some("/etc/stratum/node-floor.md"));
+    for target in ["/etc/claude-code/CLAUDE.md", "/etc/stratum/floor.md"] {
+        let mounts: Vec<_> = on.mounts.iter().filter(|m| m.target == target).collect();
+        assert_eq!(mounts.len(), 1, "{target} once");
+        assert_eq!(mounts[0].source, "/etc/stratum/node-floor.md");
+        assert!(mounts[0].read_only, "{target} read-only");
+    }
+    assert_eq!(on.network_mode, "none");
+    assert_eq!(on.mounts.len(), off.mounts.len() + 2, "nothing else added");
+    let hardening = |s: &crate::backend::ContainerSpec| {
+        (
+            s.network_mode.clone(),
+            s.readonly_rootfs,
+            s.security_opt.clone(),
+            s.cap_drop.clone(),
+            s.user.clone(),
+        )
+    };
+    assert_eq!(hardening(&on), hardening(&off), "hardening unchanged");
+    let job = spec();
+    assert!(
+        job.mounts.iter().all(
+            |m| m.target != "/etc/claude-code/CLAUDE.md" && m.target != "/etc/stratum/floor.md"
+        ),
+        "a job never gets the floor"
+    );
+}
