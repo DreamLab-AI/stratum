@@ -4,7 +4,11 @@
 //! - `GET /api/v1/federation/peers`
 //! - `POST /api/v1/federation/peers/{peer}/withdraw`
 //! - `POST /api/v1/federation/messages`
-//! - `GET /api/v1/federation/messages`
+//! - `GET /api/v1/federation/messages`: the newest messages each way, at most
+//!   [`LIST_ROWS`] rows and [`LIST_BYTES_PER_DIRECTION`] serialized bytes per
+//!   direction, so the whole answer stays well under a client's 4 MiB
+//!   response limit however full the store is (older rows age out through
+//!   the federation worker's prune).
 
 use std::sync::Arc;
 
@@ -309,28 +313,149 @@ fn handle_send_message(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Res
     Ok(from_stored(outcome.response().clone()))
 }
 
+/// Most rows read from the store per direction for one listing.
+pub(crate) const LIST_ROWS: usize = 1024;
+
+/// Most serialized bytes of messages returned per direction in one listing:
+/// two directions together stay near 2 MiB, half the CLI's response limit,
+/// even when every message is 4 KiB of content that JSON escaping doubles.
+pub(crate) const LIST_BYTES_PER_DIRECTION: usize = 1024 * 1024;
+
+/// Keeps the leading items (newest first) whose serialized sizes fit in
+/// `budget` bytes.
+fn newest_within<T: serde::Serialize>(items: Vec<T>, budget: usize) -> Vec<T> {
+    let mut used = 0usize;
+    let mut kept = Vec::new();
+    for item in items {
+        // A comma or bracket per item on top of its own encoding.
+        let size = serde_json::to_vec(&item).map_or(usize::MAX, |v| v.len().saturating_add(1));
+        if used.saturating_add(size) > budget {
+            break;
+        }
+        used += size;
+        kept.push(item);
+    }
+    kept
+}
+
+/// Builds the listing from the newest stored rows, capped per direction.
+fn capped_list(outbox: &[OutboxEntry], inbox: &[InboxEntry]) -> FederationMessageList {
+    FederationMessageList {
+        outbox: newest_within(
+            outbox.iter().map(outbox_view).collect(),
+            LIST_BYTES_PER_DIRECTION,
+        ),
+        inbox: newest_within(
+            inbox.iter().map(inbox_view).collect(),
+            LIST_BYTES_PER_DIRECTION,
+        ),
+    }
+}
+
 async fn list_messages(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     blocking(app, move |app, now| {
         let core = app.core();
         ctx.authenticate_admin(&core.store, now)?;
         let outbox = core
             .store
-            .federation_outbox()
+            .federation_outbox(LIST_ROWS)
             .map_err(|e| ApiError::internal(&e))?;
         let inbox = core
             .store
-            .federation_inbox()
+            .federation_inbox(LIST_ROWS)
             .map_err(|e| ApiError::internal(&e))?;
-        Ok(json(
-            StatusCode::OK,
-            &FederationMessageList {
-                outbox: outbox.iter().map(outbox_view).collect(),
-                inbox: inbox.iter().map(inbox_view).collect(),
-            },
-        ))
+        Ok(json(StatusCode::OK, &capped_list(&outbox, &inbox)))
     })
     .await
 }
 
 /// Ensures `Arc` import stays used if needed by `Ctx` alias.
 const _: Option<Arc<RequestCtx>> = None;
+
+#[cfg(test)]
+mod tests {
+    use stratum_node_core::{
+        DidNostr, NostrSecretKey, OutboxState, UnixTime, MAX_FEDERATION_CONTENT_BYTES,
+    };
+    use stratum_store::{InboxEntry, OutboxEntry};
+
+    use super::{capped_list, LIST_ROWS};
+
+    /// The CLI's response limit (`stratum-node-cli` `MAX_RESPONSE_BYTES`).
+    const CLI_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+    fn did(byte: u8) -> DidNostr {
+        NostrSecretKey::from_hex(&format!("{byte:02x}").repeat(32))
+            .expect("key")
+            .public()
+    }
+
+    /// A full store of the worst case, maximum-size content made of quotes
+    /// and backslashes that JSON escaping doubles, still lists under the CLI
+    /// limit with room to spare.
+    #[test]
+    fn a_full_store_of_worst_case_messages_lists_under_the_cli_limit() {
+        let content = "\"\\".repeat(MAX_FEDERATION_CONTENT_BYTES / 2);
+        assert_eq!(content.len(), MAX_FEDERATION_CONTENT_BYTES);
+        let inbox: Vec<InboxEntry> = (0..LIST_ROWS)
+            .map(|i| InboxEntry {
+                sender: did(1),
+                recipient: did(2),
+                rumor_id: format!("{i:064x}"),
+                kind: 14,
+                content: content.clone(),
+                recipient_member: Some(did(3)),
+                created_at: UnixTime::from_secs(1_700_000_000),
+                received_at: UnixTime::from_secs(1_700_000_000),
+            })
+            .collect();
+        let outbox: Vec<OutboxEntry> = (0..LIST_ROWS)
+            .map(|i| OutboxEntry {
+                rumor_id: format!("{i:064x}"),
+                peer: did(1),
+                kind: 14,
+                wrap_json: content.clone(),
+                state: OutboxState::Failed,
+                attempts: 9,
+                relay_ok: false,
+                last_error: Some(content.clone()),
+                next_retry_at: UnixTime::from_secs(1_700_000_000),
+                created_at: UnixTime::from_secs(1_700_000_000),
+                updated_at: UnixTime::from_secs(1_700_000_000),
+            })
+            .collect();
+        let list = capped_list(&outbox, &inbox);
+        let body = serde_json::to_vec(&list).expect("json");
+        assert!(
+            body.len() < CLI_MAX_RESPONSE_BYTES / 2 + 4096,
+            "{} bytes is over the budget",
+            body.len()
+        );
+        assert!(
+            !list.inbox.is_empty() && list.inbox.len() < LIST_ROWS,
+            "capped, not emptied"
+        );
+        assert_eq!(
+            list.inbox[0].rumor_id,
+            format!("{:064x}", 0),
+            "the newest stays first"
+        );
+    }
+
+    #[test]
+    fn a_small_store_lists_whole() {
+        let inbox = vec![InboxEntry {
+            sender: did(1),
+            recipient: did(2),
+            rumor_id: "ab".repeat(32),
+            kind: 14,
+            content: "hello".to_owned(),
+            recipient_member: None,
+            created_at: UnixTime::from_secs(1),
+            received_at: UnixTime::from_secs(1),
+        }];
+        let list = capped_list(&[], &inbox);
+        assert_eq!(list.inbox.len(), 1);
+        assert_eq!(list.outbox.len(), 0);
+    }
+}

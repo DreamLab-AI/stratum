@@ -740,21 +740,22 @@ impl Store {
         }))
     }
 
-    /// Lists outbound federation messages ordered newest first.
+    /// Lists at most `limit` outbound federation messages, newest first.
     ///
     /// # Errors
     ///
     /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
-    pub fn federation_outbox(&self) -> Result<Vec<OutboxEntry>, DatabaseError> {
+    pub fn federation_outbox(&self, limit: usize) -> Result<Vec<OutboxEntry>, DatabaseError> {
         if self.schema < DB_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
+        let limit = to_sql_int(u64::try_from(limit).map_err(|_| DatabaseError::out_of_range())?)?;
         let mut stmt = self.conn.prepare(
             "SELECT rumor_id, peer, kind, wrap_json, state, attempts, relay_ok, \
                     last_error, next_retry_at, created_at, updated_at \
-             FROM federation_outbox ORDER BY created_at DESC, rumor_id ASC",
+             FROM federation_outbox ORDER BY created_at DESC, rumor_id ASC LIMIT ?1",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query(params![limit])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             out.push(row_to_outbox(row)?);
@@ -762,26 +763,70 @@ impl Store {
         Ok(out)
     }
 
-    /// Lists committed inbound federation messages ordered newest first.
+    /// Lists at most `limit` committed inbound federation messages, newest
+    /// first.
     ///
     /// # Errors
     ///
     /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
-    pub fn federation_inbox(&self) -> Result<Vec<InboxEntry>, DatabaseError> {
+    pub fn federation_inbox(&self, limit: usize) -> Result<Vec<InboxEntry>, DatabaseError> {
         if self.schema < DB_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
+        let limit = to_sql_int(u64::try_from(limit).map_err(|_| DatabaseError::out_of_range())?)?;
         let mut stmt = self.conn.prepare(
             "SELECT sender, recipient, rumor_id, kind, content, recipient_member, \
                     created_at, received_at \
-             FROM federation_inbox ORDER BY received_at DESC, rumor_id ASC",
+             FROM federation_inbox ORDER BY received_at DESC, rumor_id ASC LIMIT ?1",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query(params![limit])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             out.push(row_to_inbox(row)?);
         }
         Ok(out)
+    }
+
+    /// Deletes at most `batch` inbound messages received before `cutoff`
+    /// and at most `batch` outbound messages in a final state (`published`
+    /// or `failed`) last updated before `cutoff`, returning how many of
+    /// each went. A queued message is never deleted, whatever its age.
+    ///
+    /// Call it repeatedly until both counts are below `batch`; each call is
+    /// one short write transaction. The caller must refuse inbound wraps
+    /// older than its replay window, which must be shorter than the
+    /// retention behind `cutoff`, or a pruned message replayed by a relay
+    /// would be committed again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails.
+    pub fn prune_federation(
+        &mut self,
+        cutoff: UnixTime,
+        batch: usize,
+    ) -> Result<(usize, usize), DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok((0, 0));
+        }
+        let cutoff = time_to_sql(cutoff)?;
+        let batch = to_sql_int(u64::try_from(batch).map_err(|_| DatabaseError::out_of_range())?)?;
+        let tx = self.write()?;
+        let inbox = tx.execute(
+            "DELETE FROM federation_inbox WHERE rowid IN \
+             (SELECT rowid FROM federation_inbox WHERE received_at < ?1 \
+              ORDER BY received_at LIMIT ?2)",
+            params![cutoff, batch],
+        )?;
+        let outbox = tx.execute(
+            "DELETE FROM federation_outbox WHERE rowid IN \
+             (SELECT rowid FROM federation_outbox \
+              WHERE state IN ('published', 'failed') AND updated_at < ?1 \
+              ORDER BY updated_at LIMIT ?2)",
+            params![cutoff, batch],
+        )?;
+        tx.commit()?;
+        Ok((inbox, outbox))
     }
 }
 
@@ -923,7 +968,7 @@ mod tests {
             store.commit_federation_inbox(&in_msg, now).unwrap(),
             InboxCommit::Duplicate
         );
-        assert_eq!(store.federation_inbox().unwrap().len(), 1);
+        assert_eq!(store.federation_inbox(100).unwrap().len(), 1);
 
         let m3 = Mutation::new(EventId::from_bytes([4; 32]), admin, later);
         store
@@ -960,7 +1005,114 @@ mod tests {
                 reason: "peer_withdrawn".to_owned()
             }
         );
-        assert_eq!(store.federation_inbox().unwrap().len(), 1);
+        assert_eq!(store.federation_inbox(100).unwrap().len(), 1);
         store.verify_audit().expect("audit chain valid");
+    }
+
+    #[test]
+    fn prune_removes_old_final_rows_in_batches_and_keeps_the_rest() {
+        let (_dir, mut store, node, admin, peer) = bound_store();
+        let old = UnixTime::from_secs(1_700_000_100);
+        let recent = UnixTime::from_secs(1_700_900_000);
+        let cutoff = UnixTime::from_secs(1_700_500_000);
+
+        let m1 = Mutation::new(EventId::from_bytes([2; 32]), admin, old);
+        store
+            .upsert_federation_peer(
+                &m1,
+                &NewPeer {
+                    peer,
+                    relay_url: "wss://192.0.2.1:7469".to_owned(),
+                    directions: FederationDirection::Both,
+                    allowed_kinds: vec![14],
+                },
+                |_| StoredResponse::new(200, b"ok".to_vec()),
+            )
+            .unwrap();
+        // Three outbound: two published long ago, one still queued.
+        for (i, publish) in [(10u8, true), (11, true), (12, false)] {
+            let rumor_id = format!("{i:02x}").repeat(32);
+            let m = Mutation::new(EventId::from_bytes([i; 32]), admin, old);
+            store
+                .queue_federation_message(
+                    &m,
+                    &NewOutboxMessage {
+                        rumor_id: rumor_id.clone(),
+                        peer,
+                        kind: 14,
+                        wrap_json: "{}".to_owned(),
+                    },
+                    |_| StoredResponse::new(202, b"queued".to_vec()),
+                )
+                .unwrap();
+            if publish {
+                store.mark_federation_published(&rumor_id, old).unwrap();
+            }
+        }
+        // Four inbound: three old, one recent.
+        for (i, at) in [(20u8, old), (21, old), (22, old), (23, recent)] {
+            let msg = NewInboxMessage {
+                sender: peer,
+                recipient: node,
+                rumor_id: format!("{i:02x}").repeat(32),
+                kind: 14,
+                content: "x".to_owned(),
+                recipient_member: None,
+                created_at: at,
+            };
+            store.commit_federation_inbox(&msg, at).unwrap();
+        }
+
+        assert_eq!(store.prune_federation(cutoff, 2).unwrap(), (2, 2));
+        assert_eq!(store.prune_federation(cutoff, 2).unwrap(), (1, 0));
+        assert_eq!(store.prune_federation(cutoff, 2).unwrap(), (0, 0));
+
+        let inbox = store.federation_inbox(100).unwrap();
+        assert_eq!(inbox.len(), 1, "the recent message stays");
+        assert_eq!(inbox[0].rumor_id, "17".repeat(32));
+        let outbox = store.federation_outbox(100).unwrap();
+        assert_eq!(outbox.len(), 1, "a queued message is never pruned");
+        assert_eq!(outbox[0].state, OutboxState::Queued);
+        store.verify_audit().expect("audit chain valid");
+    }
+
+    #[test]
+    fn listing_returns_at_most_the_limit_newest_first() {
+        let (_dir, mut store, node, admin, peer) = bound_store();
+        let m1 = Mutation::new(
+            EventId::from_bytes([2; 32]),
+            admin,
+            UnixTime::from_secs(1_700_000_000),
+        );
+        store
+            .upsert_federation_peer(
+                &m1,
+                &NewPeer {
+                    peer,
+                    relay_url: "wss://192.0.2.1:7469".to_owned(),
+                    directions: FederationDirection::Both,
+                    allowed_kinds: vec![14],
+                },
+                |_| StoredResponse::new(200, b"ok".to_vec()),
+            )
+            .unwrap();
+        for i in 0..5u8 {
+            let at = UnixTime::from_secs(1_700_000_000 + u64::from(i));
+            let msg = NewInboxMessage {
+                sender: peer,
+                recipient: node,
+                rumor_id: format!("{:02x}", 0x30 + i).repeat(32),
+                kind: 14,
+                content: format!("m{i}"),
+                recipient_member: None,
+                created_at: at,
+            };
+            store.commit_federation_inbox(&msg, at).unwrap();
+        }
+        let inbox = store.federation_inbox(2).unwrap();
+        assert_eq!(
+            inbox.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            ["m4", "m3"]
+        );
     }
 }

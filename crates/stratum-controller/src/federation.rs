@@ -3,6 +3,13 @@
 //! - Inbound NIP-59 kind `1059` subscriptions per configured peer relay,
 //!   unwrapping in `stratum-signer` and committing to SQLite with live trust
 //!   enforcement and `(sender, recipient, rumor_id)` deduplication.
+//! - Retention: an hourly prune deletes delivered and received messages older
+//!   than [`RETENTION_SECS`]. A relay replays everything it still holds on
+//!   every reconnect and deduplication rests on the stored rows, so an
+//!   inbound wrap older than [`REPLAY_WINDOW_SECS`] (shorter than the
+//!   retention) is refused before it is unwrapped: a pruned message can never
+//!   come back as new. The cost is that a node offline for longer than the
+//!   window loses what was sent to it in that time.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -20,6 +27,15 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_BACKOFF_SECS: u64 = 30;
+/// How long delivered and received federation messages are kept: 7 days.
+pub(crate) const RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+/// Inbound wraps older than this are refused unread: 6 days, inside the
+/// retention, so a refused wrap is one whose row may already be pruned.
+pub(crate) const REPLAY_WINDOW_SECS: u64 = 6 * 24 * 60 * 60;
+/// How often the prune runs.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Rows deleted per table in one short write transaction.
+const PRUNE_BATCH: usize = 500;
 
 /// Runs the federation outbox delivery and inbound subscription workers until
 /// shutdown. Returns immediately when `--federation-ca-file` was not passed.
@@ -36,8 +52,53 @@ pub(crate) async fn run(app: App) {
     let outbox_task = tokio::spawn(run_outbox(outbox_app, outbox_tls));
     let inbox_task = tokio::spawn(run_inbox_processor(inbound_app, in_rx));
     let sub_task = tokio::spawn(run_subscriptions(sub_app, tls, in_tx));
+    let prune_task = tokio::spawn(run_prune(app.clone()));
 
-    let _ = tokio::join!(outbox_task, inbox_task, sub_task);
+    let _ = tokio::join!(outbox_task, inbox_task, sub_task, prune_task);
+}
+
+/// Whether an inbound wrap stamped `created_at` is too old to accept at
+/// `now` (see [`REPLAY_WINDOW_SECS`]).
+pub(crate) fn outside_replay_window(created_at: UnixTime, now: UnixTime) -> bool {
+    now.as_secs().saturating_sub(created_at.as_secs()) > REPLAY_WINDOW_SECS
+}
+
+/// Deletes messages past the retention in short batches, each its own brief
+/// hold of the core lock, then sleeps until the next pass.
+async fn run_prune(app: App) {
+    let shutdown = app.shutdown.subscribe();
+    loop {
+        let cutoff = UnixTime::from_secs(app.clock.now().as_secs().saturating_sub(RETENTION_SECS));
+        let (mut inbox, mut outbox) = (0usize, 0usize);
+        loop {
+            let app_clone = app.clone();
+            let pass = tokio::task::spawn_blocking(move || {
+                app_clone.core().store.prune_federation(cutoff, PRUNE_BATCH)
+            })
+            .await;
+            match pass {
+                Ok(Ok((i, o))) => {
+                    inbox += i;
+                    outbox += o;
+                    if i < PRUNE_BATCH && o < PRUNE_BATCH {
+                        break;
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "federation prune failed");
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if inbox + outbox > 0 {
+            tracing::info!(inbox, outbox, "pruned federation messages past retention");
+        }
+        tokio::select! {
+            () = until_shutdown(shutdown.clone()) => return,
+            () = tokio::time::sleep(PRUNE_INTERVAL) => {}
+        }
+    }
 }
 
 fn backoff_secs(attempts_after_failure: u64) -> u64 {
@@ -252,6 +313,13 @@ async fn run_inbox_processor(app: App, mut in_rx: mpsc::Receiver<SignedEvent>) {
                 None => return,
             }
         };
+        if outside_replay_window(wrap.created_at(), app.clock.now()) {
+            tracing::debug!(
+                created_at = wrap.created_at().as_secs(),
+                "ignored inbound federation wrap older than the replay window"
+            );
+            continue;
+        }
         let app_clone = app.clone();
         let unwrap_res =
             tokio::task::spawn_blocking(move || app_clone.signer.unwrap_federation(&wrap)).await;
@@ -316,5 +384,30 @@ async fn run_inbox_processor(app: App, mut in_rx: mpsc::Receiver<SignedEvent>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use stratum_node_core::UnixTime;
+
+    use super::{outside_replay_window, REPLAY_WINDOW_SECS, RETENTION_SECS};
+
+    // The window must stay inside the retention, checked at compile time.
+    const _: () = assert!(REPLAY_WINDOW_SECS < RETENTION_SECS);
+
+    #[test]
+    fn wraps_are_refused_only_past_the_window() {
+        let now = UnixTime::from_secs(10_000_000);
+        let edge = UnixTime::from_secs(10_000_000 - REPLAY_WINDOW_SECS);
+        assert!(!outside_replay_window(edge, now), "at the edge is accepted");
+        assert!(outside_replay_window(
+            UnixTime::from_secs(edge.as_secs() - 1),
+            now
+        ));
+        assert!(
+            !outside_replay_window(UnixTime::from_secs(10_000_100), now),
+            "a wrap from slightly ahead of our clock is accepted"
+        );
     }
 }
