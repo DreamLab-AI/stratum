@@ -105,6 +105,13 @@ pub(crate) struct SettingRecord {
     /// means the key is ours. Never present in a settled ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) previous_sha256: Option<String>,
+    /// Dotted paths of the parent tables or objects the projector created to
+    /// hold this key (`tui` for `tui.theme`), outermost first. Removing the
+    /// key prunes these, if they are empty then, and no other parent. A
+    /// record from a ledger that predates the field lists none: such a
+    /// parent is left in place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) created_parents: Vec<String>,
 }
 
 /// One instruction block the projector added.
