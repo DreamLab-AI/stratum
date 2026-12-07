@@ -198,9 +198,38 @@ fn own_identity() -> Identity {
     }
 }
 
+/// `CAP_SETGID`, in the capability bit mask.
+const CAP_SETGID: u32 = 6;
+/// `CAP_SETUID`, in the capability bit mask.
+const CAP_SETUID: u32 = 7;
+
+/// The effective capability mask, from the text of `/proc/self/status`.
+fn effective_capabilities(status: &str) -> Option<u64> {
+    let line = status.lines().find_map(|l| l.strip_prefix("CapEff:"))?;
+    u64::from_str_radix(line.trim(), 16).ok()
+}
+
+/// Whether a hub with the effective capabilities `caps` (`None` if they could
+/// not be read, when only root is trusted to have them) and user `own` may
+/// start a child as `target`.
+///
+/// Changing user needs `CAP_SETUID`, and `CAP_SETGID` is needed too: the
+/// standard library clears the child's supplementary groups, but ignores a
+/// refusal of that for want of `CAP_SETGID`, which would leave the child in
+/// the hub's own groups, so the hub does not start without it.
+fn may_become(caps: Option<u64>, own: Identity, target: Identity) -> bool {
+    let has = |cap: u32, mask: u64| mask & (1 << cap) != 0;
+    match caps {
+        Some(mask) => (target.uid == own.uid || has(CAP_SETUID, mask)) && has(CAP_SETGID, mask),
+        None => own.uid == 0,
+    }
+}
+
 /// Resolves `server`'s `user` and `group` against the system files, and
-/// checks the hub may become them: only root can change user, so any other
-/// target is refused unless it is the hub's own.
+/// checks the hub may become them: another user needs `CAP_SETUID` and
+/// `CAP_SETGID` (root under the shipped unit), so a hub without them refuses
+/// to start instead of failing at every spawn. The hub's own user and group
+/// need nothing.
 pub(crate) fn resolve_identity(server: &Server) -> Result<Option<Identity>, String> {
     if server.user.is_none() {
         return Ok(None);
@@ -209,10 +238,13 @@ pub(crate) fn resolve_identity(server: &Server) -> Result<Option<Identity>, Stri
     let group = fs::read_to_string("/etc/group").unwrap_or_default();
     let own = own_identity();
     let target = resolve_in(server, &passwd, &group, own)?;
-    if let Some(target) = target {
-        if target != own && own.uid != 0 {
+    if let Some(target) = target.filter(|t| *t != own) {
+        let caps = fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| effective_capabilities(&status));
+        if !may_become(caps, own, target) {
             return Err(format!(
-                "cannot run as uid {} gid {}: the hub runs as uid {} and only root can change user",
+                "cannot run as uid {} gid {}: the hub (uid {}) lacks CAP_SETUID and CAP_SETGID",
                 target.uid, target.gid, own.uid
             ));
         }
@@ -560,6 +592,48 @@ mod tests {
             "the hub's own uid keeps the hub's own gid"
         );
         assert_eq!(resolve_in(&who(None, None), PASSWD, GROUP, OWN), Ok(None));
+    }
+
+    #[test]
+    fn the_capability_mask_is_read_from_proc_status() {
+        let status = "Name:\thub\nCapPrm:\t00000000000000c0\nCapEff:\t00000000000000c0\n";
+        assert_eq!(effective_capabilities(status), Some(0xc0));
+        assert_eq!(effective_capabilities("CapEff:\tzz\n"), None);
+        assert_eq!(effective_capabilities("Name:\thub\n"), None);
+    }
+
+    #[test]
+    fn changing_user_needs_both_capabilities() {
+        let other = Identity { uid: 990, gid: 985 };
+        let both = Some((1 << CAP_SETUID) | (1 << CAP_SETGID));
+        assert!(may_become(both, OWN, other));
+        assert!(
+            !may_become(Some(1 << CAP_SETUID), OWN, other),
+            "no CAP_SETGID"
+        );
+        assert!(
+            !may_become(Some(1 << CAP_SETGID), OWN, other),
+            "no CAP_SETUID"
+        );
+        assert!(!may_become(Some(0), OWN, other));
+        let root = Identity { uid: 0, gid: 0 };
+        assert!(
+            !may_become(Some(1 << CAP_SETUID), root, other),
+            "root without them is refused"
+        );
+        assert!(
+            may_become(None, root, other),
+            "unreadable: only root is trusted"
+        );
+        assert!(!may_become(None, OWN, other));
+        let same_user = Identity {
+            uid: 1000,
+            gid: 985,
+        };
+        assert!(
+            may_become(Some(1 << CAP_SETGID), OWN, same_user),
+            "a new group alone needs only CAP_SETGID"
+        );
     }
 
     #[test]
