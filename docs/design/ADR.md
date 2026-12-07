@@ -53,3 +53,47 @@ This record covers the choices that shape the first deployable node. The operato
 **Residual risk.** If secp256k1 is broken, an attacker who can reach the origin can forge NIP-98 as any tenant. The compensations narrow who can reach it; they do not remove the dependency, and no version of Stratum on Nostr identity can.
 
 **Acceptance (with the public origin, after Step 2).** A test handshake against the canonical origin negotiates the hybrid group; the HP's own address exposes no Stratum listener; every key-carrying stanza in the keystore archive is post-quantum hybrid (`age` also writes one random `grease` stanza that wraps no key, which the check ignores); a token signed with an algorithm outside the allowlist is refused.
+
+**D15 · Workspace profile.** Proposed 7 December 2026; built in `0.1.0-alpha.9`; accepted only on the host run in the [contract](../expectations/step-4b-profile.md). A workspace's agent environment is declared in one **profile document** and applied by Stratum in three tiers. Agentbox's boot script is not ported. Extends D05, D09 and D13; replaces none.
+
+*Context.* Agentbox builds this environment in a 4,350-line entrypoint and about 55 supervised programs. An inventory sorted 146 of its steps by function: 118 fit the model below, 39 are dropped outright, and 28 do not fit a single attach-time projector. Those 28 are the reason for three tiers.
+
+1. **The profile** lists features. Each feature may declare MCP servers, hooks, instruction text, harness settings, the names of environment variables it expects, and the services it requires. A feature is data. It runs no code.
+2. **Tier 1, policy,** is applied by the runner when it creates the container. It covers what a non-root process on a read-only image cannot write, starting with the floor instruction tier (D13) at the harness's managed-policy path. Members cannot alter tier 1. *Not built in alpha.9.*
+3. **Tier 2, projection,** is applied on every attach by one projector, `stratum-skills project`. Its output is a function of the profile, the harness and the services that answer now, so two runs give the same bytes.
+   - It keeps an **ownership ledger** of every server entry, hook, settings key and instruction block it wrote. It removes what a dropped feature wrote and never edits what it does not own.
+   - Where a harness has one slot that several features claim, the profile names one owner or an explicit chain. The projector refuses an unresolved clash.
+   - A feature that `requires` a service is omitted while that service does not answer, and the report says so.
+4. **Tier 3, services,** run outside the workspace. The workspace reaches each over a bind-mounted Unix socket through `stratum-ws-bridge` and gains no network route.
+   - The first is the **MCP hub**, `stratum-hub`. It serves stateless stdio MCP servers as one resident process each, and stateful ones as one process per connection. Commands, arguments and credentials are fixed in a host-only file; a request selects a configured name and nothing else.
+   - In alpha.9 the hub is node-shared and meant for a single-operator node. A hub per member, holding that member's credentials, waits for the D05 package contract.
+   - Scheduled autonomous work is a job under Step 4f, never a workspace daemon.
+5. **Not carried** (dispositions under D13): repairs of Agentbox's own historical state; services that listen on a network interface with credentials minted at boot; boot-time reconciliation of outside state, which becomes each service's own health and migrate step under D05; the mobile session mirror (owner decision, 7 December 2026).
+
+*Alternatives considered.* Porting the entrypoint keeps order-dependent repairs that exist only because boot scripts and agents edit the same files. A general plugin API gives every plugin write access to harness configuration and returns the same problem. One attach-time layer alone cannot write the floor tier or own a service.
+
+*Consequences.* The projector is security-relevant and carries golden-file tests per harness. The hub is a host daemon that starts processes for an untrusted caller, so its limits and its cleared child environment are part of the contract. `stratum-sessions` (D09) is still unbuilt and D15 does not depend on it.
+
+*Open.* Harness plugins from the content-addressed store; a trust rule for new worktrees; host-to-workspace token convergence and voice (neither carried until decided).
+
+*Review trigger.* A feature that needs code at attach time, or a fourth tier.
+
+**D16 · Shared memory has one writer implementation.** Proposed 7 December 2026; built in `0.1.0-alpha.9`; accepted only on the host run in the [contract](../expectations/step-4b-profile.md). Where a node's operator already has a memory corpus written by a governed server, Stratum reaches that server as a tier 3 service (D15). `stratum-memory` does not write to that corpus.
+
+*Context.* `stratum-memory` has an `agentbox` schema mode for the table Agentbox's memory server writes. An inventory of that server found 39 behaviours, most of them invisible in the tool list: refusing a store when the embedding fails, digests, expiry as a read-time deadline, protected namespaces, typed metadata, wildcard namespace semantics, an embedding-identity pin, repair. In `agentbox` mode 37 of the 39 were missing or partial and 31 mattered. It could store a row with no vector and report success, keep an old vector against a new value, delete every row for a namespace and key whatever wrote it, return expired rows, and return nothing for the `"*"` namespace. The floor's decline recorder (D13) treats a store as failed only on `success === false`, which `stratum-memory` never returned.
+
+1. **Two memories, kept distinct.** *Tenant memory* is `stratum-memory` in its own schema, one database per member (D09). *Shared memory* is an operator's existing corpus. A profile grants either or both by name. No member profile grants shared memory on a multi-member node.
+2. **Shared memory is served by its own governed server, unmodified,** started by the hub once per connection. The database password and the embedding endpoint stay with that process. The workspace holds neither and has no route to the database.
+3. **`agentbox` mode is read-only.** `memory_store` and `memory_delete` are refused before any SQL runs unless the operator passes an explicitly unsupported flag. Reads apply the shared table's expiry and wildcard rules.
+4. **Every tool call says whether it worked.** A failed call returns `success: false` in both modes.
+5. **Names are an interface.** The profile registers shared memory under the tool names existing instructions, agents and hooks already use, so no caller changes on the day of a move.
+6. **A Rust replacement is a later, gated step.** It is admitted only when it passes a conformance suite written from the inventory, one executable case per behaviour and run against both implementations, and the recall gate for any change to embedded text. Until then there is no second writer.
+7. **Tenant memory gains semantic search on its own schedule.** The tenant schema has no vector column today. That is Step 4c work.
+
+*What the vector extension's own source says.* Read from the `ruvector-postgres` source at v2.0.6; each point needs checking against the version a node runs. Its tenancy is a session setting read by row-level-security policies, which any client that can run SQL can set, so it is not a boundary between members: members are separated by database. Filters run after the nearest-neighbour search, so a scoped search can return nothing while matching rows exist. Upstream guidance recommends concurrent and parallel index builds; one operator measured double insertion and about a fifth of rows unreachable from those, so index maintenance is an owned operation. Before upstream ADR-027 a parameterised query vector fell back to zeros or crashed the server; the conformance suite must include one.
+
+*Alternatives considered.* Extending `stratum-memory` to parity first leaves 31 gaps, each a chance of silent damage while two writers are live. Relaying Postgres into the workspace puts the password and every table within reach of any workspace process. Copying the corpus into a tenant database forks it.
+
+*Consequences.* Shared memory depends on the governed server's runtime until item 6 lands. Step 4e needs caller identity at the service socket, which neither implementation has. The learning loop (trajectories, aggregates, distilled patterns) stays out, as D13 already says: it is a later opt-in package with its own tables (owner decision, 7 December 2026).
+
+*Review trigger.* The conformance suite passing for a Rust implementation; a second node needing shared memory; any second writer appearing.
