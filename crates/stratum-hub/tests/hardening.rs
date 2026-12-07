@@ -81,7 +81,12 @@ async fn a_request_dropped_during_a_start_does_not_orphan_a_child() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     std::fs::write(&delay, "2").expect("delay");
     let stream = send_only(&socket, &call(1, "pid")).await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        eventually(Duration::from_secs(5), || pids_in(pids.path()).len() == 2).await,
+        "the request started a replacement: {:?}",
+        pids_in(pids.path())
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
     drop(stream);
     tokio::time::sleep(Duration::from_secs(3)).await;
 
@@ -102,6 +107,46 @@ async fn a_request_dropped_during_a_start_does_not_orphan_a_child() {
         .filter(|p| is_running(*p))
         .collect();
     assert!(left.is_empty(), "a clean stop leaves none: {left:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_during_a_start_stops_the_child_that_is_coming_up() {
+    let pids = tempfile::tempdir().expect("piddir");
+    let control = tempfile::tempdir().expect("control");
+    let delay = control.path().join("delay");
+    let extra = format!(
+        "env = {{ FAKE_PIDDIR = {:?}, FAKE_INIT_DELAY_FILE = {:?} }}",
+        pids.path().display().to_string(),
+        delay.display().to_string()
+    );
+    let hub = start("", &fake_resident("fake", &extra)).await;
+    let socket = hub.resident();
+    assert!(
+        eventually(Duration::from_secs(10), || pids_in(pids.path()).len() == 1).await,
+        "the warm-up child starts"
+    );
+    let first = child_pid(&socket).await.expect("first child answers");
+    std::process::Command::new("kill")
+        .args(["-9", &first.to_string()])
+        .status()
+        .expect("kill");
+    assert!(eventually(Duration::from_secs(5), || !is_running(first)).await);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    std::fs::write(&delay, "5").expect("delay");
+    let stream = send_only(&socket, &call(1, "pid")).await;
+    assert!(
+        eventually(Duration::from_secs(5), || pids_in(pids.path()).len() == 2).await,
+        "the replacement is starting: {:?}",
+        pids_in(pids.path())
+    );
+    drop(stream);
+    // The new child is still inside its initialise delay.
+    hub.hub.shutdown().await;
+    let left: Vec<u32> = pids_in(pids.path())
+        .into_iter()
+        .filter(|p| is_running(*p))
+        .collect();
+    assert!(left.is_empty(), "a child mid-start is reaped: {left:?}");
 }
 
 // #2

@@ -5,6 +5,8 @@
 reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
 cancels=0
 inits=0
+last_hang=
+cancelled_id=
 # Test hooks, all from the server's `env` table: FAKE_PIDDIR records this
 # process's pid in a directory; FAKE_INIT_DELAY_FILE holds a number of
 # seconds to sleep before answering `initialize`; FAKE_PROTOCOL is the version
@@ -33,7 +35,8 @@ while IFS= read -r line; do
         *'"name":"flood"'*) head -c 300000 /dev/zero | tr '\0' 'x'; printf '\n' ;;
         *'"name":"cancels"'*) reply "$id" "{\"content\":[{\"type\":\"text\",\"text\":\"$cancels\"}]}" ;;
         *'"name":"inits"'*) reply "$id" "{\"content\":[{\"type\":\"text\",\"text\":\"$inits\"}]}" ;;
-        *'"name":"hang"'*) ;;
+        *'"name":"cancelmatch"'*) reply "$id" "{\"content\":[{\"type\":\"text\",\"text\":\"$last_hang=$cancelled_id\"}]}" ;;
+        *'"name":"hang"'*) last_hang=$id ;;
         *'"name":"wedge"'*) sleep 600 ;;
         *'"name":"die"'*) exit 1 ;;
         *'"name":"home"'*) reply "$id" "{\"content\":[{\"type\":\"text\",\"text\":\"$HOME\"}]}" ;;
@@ -48,7 +51,9 @@ while IFS= read -r line; do
         *) reply "$id" '{}' ;;
       esac ;;
     *'"method":"notifications/initialized"'*) inits=$((inits + 1)) ;;
-    *'"method":"notifications/cancelled"'*) cancels=$((cancels + 1)) ;;
+    *'"method":"notifications/cancelled"'*)
+      cancels=$((cancels + 1))
+      cancelled_id=$(printf '%s' "$line" | grep -o '"requestId":[0-9]*' | head -1 | cut -d: -f2) ;;
     *) ;;
   esac
 done

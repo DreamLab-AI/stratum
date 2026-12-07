@@ -145,6 +145,16 @@ struct Signals {
     stop: Notify,
     /// Asks the writer to close the child's stdin: the first step of a stop.
     close_stdin: Notify,
+    /// When the child, or its output, was first seen gone.
+    ended_at: OnceLock<Instant>,
+}
+
+impl Signals {
+    /// Notes that the child is gone, and when.
+    fn mark_dead(&self) {
+        let _ = self.ended_at.set(Instant::now());
+        self.alive.store(false, Ordering::Release);
+    }
 }
 
 /// One live, initialised child.
@@ -488,7 +498,7 @@ impl Inner {
                 tracing::warn!(server = %self.server.name, "child is gone");
             }
             if let Some(dead) = slot.running.take() {
-                self.note_death(&mut slot);
+                self.note_death(&mut slot, &dead);
                 reap(&dead).await;
             }
             if let Some(starting) = &slot.starting {
@@ -524,23 +534,29 @@ impl Inner {
         }
     }
 
-    /// Applies the back-off to a child that died: at once if it had been up
-    /// for less than `restart_stable_secs`, so a child a caller can crash
-    /// with one request is not restarted at full speed. A long run resets it.
-    fn note_death(&self, slot: &mut Slot) {
+    /// Applies the back-off to a child that died: counted from the moment it
+    /// died, at once if it had been up for less than `restart_stable_secs`,
+    /// so a child a caller can crash with one request is not restarted at
+    /// full speed. A long run resets it.
+    fn note_death(&self, slot: &mut Slot, dead: &Running) {
         if *self.closed.borrow() {
             return;
         }
-        let stable = slot
-            .up_since
-            .take()
-            .is_some_and(|since| since.elapsed() >= self.limits.restart_stable());
+        let ended = dead
+            .signals
+            .ended_at
+            .get()
+            .copied()
+            .unwrap_or_else(Instant::now);
+        let stable = slot.up_since.take().is_some_and(|since| {
+            ended.saturating_duration_since(since) >= self.limits.restart_stable()
+        });
         if stable {
             slot.failures = 0;
             slot.retry_at = None;
         } else {
             slot.failures = slot.failures.saturating_add(1);
-            slot.retry_at = Some(Instant::now() + backoff(slot.failures));
+            slot.retry_at = Some(ended + backoff(slot.failures));
         }
     }
 
@@ -594,6 +610,7 @@ impl Inner {
             alive: AtomicBool::new(true),
             stop: Notify::new(),
             close_stdin: Notify::new(),
+            ended_at: OnceLock::new(),
         });
         let (writer, queue) = mpsc::channel(WRITE_QUEUE);
         let running = Arc::new(Running {
@@ -715,7 +732,7 @@ async fn supervise(
             proc::stop(&mut child, pid, grace).await;
         }
     }
-    running.signals.alive.store(false, Ordering::Release);
+    running.signals.mark_dead();
     running.pending.fail_all();
     // The group is gone, so the pipe ends; let the reader report its totals.
     let _ = tokio::time::timeout(grace, stderr_task).await;
@@ -750,7 +767,7 @@ async fn write_loop(
         };
         if written.is_err() {
             on_failure();
-            signals.alive.store(false, Ordering::Release);
+            signals.mark_dead();
             signals.stop.notify_one();
             return;
         }
@@ -780,7 +797,7 @@ async fn read_loop(
             }
         }
     }
-    running.signals.alive.store(false, Ordering::Release);
+    running.signals.mark_dead();
     running.pending.fail_all();
     running.signals.stop.notify_one();
 }
