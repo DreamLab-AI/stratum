@@ -180,18 +180,60 @@ pub(crate) fn namespace_bind(ns: Option<&str>, protected: &[String]) -> Namespac
 }
 
 /// SQL predicate (over the `metadata` column) that is true for rows not
-/// expired. A row is hidden only when `metadata.expires_at` is a string in the
-/// strict ISO-8601 shape below that Postgres is certain to cast, and that
-/// moment is not after `now()`. Anything else (absent, not a string, a shape
-/// outside the grammar) is shown, and the `CASE` guarantees the cast is never
-/// evaluated for such rows, so one bad row cannot fail a read.
+/// expired. It is the governed server's rule, copied so both readers hide the
+/// same rows: a row is hidden only when `metadata.expires_at` starts
+/// `YYYY-MM-DDT`, Postgres accepts it as a `timestamptz`
+/// (`pg_input_is_valid`, PostgreSQL 16 or later), and that moment is not
+/// after `now()`. Anything else (absent, not text, date-only, a value the
+/// cast would reject) is shown, and the `CASE` orders the guards before the
+/// cast, so one bad row cannot fail a read.
+pub(crate) const NOT_EXPIRED_SQL: &str = "(CASE \
+WHEN (metadata->>'expires_at') IS NULL THEN TRUE \
+WHEN (metadata->>'expires_at') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' THEN TRUE \
+WHEN NOT pg_input_is_valid(metadata->>'expires_at', 'timestamptz') THEN TRUE \
+ELSE (metadata->>'expires_at')::timestamptz > now() END)";
+
+/// The semantic search query for the shared schema. Parameters: `$1` the
+/// query vector as text, `$2` an exact namespace or NULL, `$3` namespaces to
+/// exclude, `$4` the limit.
 ///
-/// Grammar: `YYYY-MM-DD` with a real calendar day (29 February is outside it),
-/// year 0001 or later, optionally followed by `T` or a space and `HH:MM`,
-/// optional `:SS`, optional `.fraction`, optional `Z` or `±HH[:MM]` (to ±15).
-pub(crate) const NOT_EXPIRED_SQL: &str = "CASE WHEN jsonb_typeof(metadata->'expires_at') = 'string' \
-AND (metadata->>'expires_at') ~ '^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))([T ]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9]([.][0-9]+)?)?(Z|[+-](0[0-9]|1[0-5])(:[0-5][0-9])?)?)?$' \
-THEN (metadata->>'expires_at')::timestamptz > now() ELSE TRUE END";
+/// The vector index returns a fixed candidate set and a `WHERE` clause only
+/// thins it, so a filter that removes most of the corpus returns almost
+/// nothing. A filtered search therefore selects its rows first in a
+/// `MATERIALIZED` subquery and ranks them exactly; only the unfiltered search
+/// uses the index order, with the expiry predicate alone. This is the
+/// governed server's pair of forms.
+pub(crate) fn vector_search_sql(bind: &NamespaceBind) -> String {
+    const COLUMNS: &str = "namespace, key, value::text, COALESCE(source_type, ''), \
+        (1.0 - (embedding <=> $1::text::ruvector(384)))::float8 AS score";
+    if bind.filtered() {
+        format!(
+            "WITH ns AS MATERIALIZED (\
+               SELECT namespace, key, value, source_type, embedding FROM memory_entries \
+               WHERE embedding IS NOT NULL AND {NOT_EXPIRED_SQL} \
+                 AND ($2::text IS NULL OR namespace = $2) \
+                 AND NOT (namespace = ANY($3::text[]))) \
+             SELECT {COLUMNS} FROM ns \
+             ORDER BY embedding <=> $1::text::ruvector(384) LIMIT $4"
+        )
+    } else {
+        // $2 and $3 are still bound by the caller; name them so the statement
+        // has a type for each.
+        format!(
+            "SELECT {COLUMNS} FROM memory_entries \
+             WHERE embedding IS NOT NULL AND {NOT_EXPIRED_SQL} \
+               AND $2::text IS NULL AND cardinality($3::text[]) = 0 \
+             ORDER BY embedding <=> $1::text::ruvector(384) LIMIT $4"
+        )
+    }
+}
+
+impl NamespaceBind {
+    /// Whether this bind narrows the corpus (a named namespace or exclusions).
+    pub(crate) fn filtered(&self) -> bool {
+        self.exact.is_some() || !self.exclude.is_empty()
+    }
+}
 
 /// Whether a required embedding was obtained.
 ///
@@ -213,7 +255,9 @@ pub(crate) fn require_embedding<E: fmt::Display>(
 }
 
 /// Reference model of [`NOT_EXPIRED_SQL`] in Rust, used to test the rule
-/// (hidden, shown, absent, unparsable) without a database. Same grammar.
+/// (hidden, shown, absent, unparsable) without a database. It covers the
+/// shapes the governed writer produces (`toISOString`, with or without an
+/// offset); Postgres accepts more spellings than this model does.
 #[cfg(test)]
 pub(crate) mod expiry {
     use serde_json::Value;
@@ -243,15 +287,20 @@ pub(crate) mod expiry {
         (*b.get(4)? == b'-').then_some(())?;
         let month = digits(b, 5, 2).filter(|m| (1..=12).contains(m))?;
         (*b.get(7)? == b'-').then_some(())?;
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
         let dim = match month {
             1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
             4 | 6 | 9 | 11 => 30,
+            _ if leap => 29,
             _ => 28,
         };
         let day = digits(b, 8, 2).filter(|d| (1..=dim).contains(d))?;
-        let (mut hh, mut mm, mut ss, mut offset) = (0, 0, 0, 0);
-        if b.len() > 10 {
-            matches!(b.get(10)?, b'T' | b' ').then_some(())?;
+        let (hh, mm, mut ss, mut offset);
+        (ss, offset) = (0, 0);
+        {
+            // The governed rule needs the `T`: date-only and space-separated
+            // values are left visible.
+            (*b.get(10)? == b'T').then_some(())?;
             hh = digits(b, 11, 2).filter(|v| *v <= 23)?;
             (*b.get(13)? == b':').then_some(())?;
             mm = digits(b, 14, 2).filter(|v| *v <= 59)?;
@@ -462,9 +511,10 @@ mod tests {
             json!({ "expires_at": 12345 }),
             json!({ "expires_at": "never" }),
             json!({ "expires_at": "2026-13-01T00:00:00Z" }),
-            json!({ "expires_at": "2026-02-30" }),
-            json!({ "expires_at": "2020-01-01T00:00:00 UTC" }),
-            json!({ "expires_at": "0000-01-01" }),
+            json!({ "expires_at": "2026-02-30T00:00:00Z" }),
+            json!({ "expires_at": "2020-01-01" }),
+            json!({ "expires_at": "2020-01-01 00:00:00Z" }),
+            json!({ "expires_at": "0000-01-01T00:00:00Z" }),
         ] {
             assert!(!expiry::is_expired(&meta, NOW), "{meta} must be shown");
         }
@@ -473,7 +523,7 @@ mod tests {
     #[test]
     fn expiry_parser_handles_offsets_and_date_only() {
         assert_eq!(expiry::parse("1970-01-01T00:00:00Z"), Some(0), "epoch");
-        assert_eq!(expiry::parse("1970-01-01"), Some(0), "date only is UTC");
+        assert_eq!(expiry::parse("1970-01-01"), None, "date only stays visible");
         assert_eq!(
             expiry::parse("1970-01-01T01:00:00+01:00"),
             Some(0),
@@ -484,20 +534,50 @@ mod tests {
             Some(NOW),
             "known instant"
         );
+        assert!(
+            expiry::parse("2028-02-29T10:00:00.000Z").is_some(),
+            "a real leap day is a date"
+        );
         assert_eq!(
-            expiry::parse("2028-02-29"),
+            expiry::parse("2027-02-29T10:00:00.000Z"),
             None,
-            "29 Feb is outside the grammar"
+            "29 February in a common year is not"
         );
     }
 
     #[test]
     fn expiry_sql_guards_the_cast() {
-        let guard_at = NOT_EXPIRED_SQL.find("CASE WHEN").expect("CASE guard");
+        let valid = NOT_EXPIRED_SQL
+            .find("pg_input_is_valid")
+            .expect("validity guard");
+        let prefix = NOT_EXPIRED_SQL.find("!~").expect("prefix guard");
         let cast = NOT_EXPIRED_SQL.find("::timestamptz").expect("cast");
-        assert!(guard_at < cast, "cast only inside the CASE branch");
-        assert!(NOT_EXPIRED_SQL.contains("ELSE TRUE END"), "others shown");
+        assert!(
+            prefix < valid && valid < cast,
+            "guards come before the cast"
+        );
         assert!(NOT_EXPIRED_SQL.contains("> now()"), "future shown");
+    }
+
+    #[test]
+    fn a_filtered_vector_search_ranks_a_materialised_subset() {
+        let protected = effective_protected(Vec::new());
+        for ns in [Some("*"), Some("project-state")] {
+            let bind = namespace_bind(ns, &protected);
+            assert!(bind.filtered(), "{ns:?} narrows the corpus");
+            let sql = vector_search_sql(&bind);
+            assert!(sql.contains("AS MATERIALIZED"), "{ns:?}: subset first");
+            let subset_end = sql.find("FROM ns").expect("ranks the subset");
+            assert!(
+                sql.find("ANY($3").expect("exclusion") < subset_end,
+                "{ns:?}: the filter is inside the subset"
+            );
+        }
+        let none = namespace_bind(None, &protected);
+        assert!(!none.filtered(), "no namespace is unfiltered");
+        let sql = vector_search_sql(&none);
+        assert!(!sql.contains("MATERIALIZED"), "unfiltered keeps the index");
+        assert!(sql.contains(NOT_EXPIRED_SQL), "expiry still applies");
     }
 
     #[test]

@@ -44,7 +44,8 @@ In `agentbox` mode with the unsafe flag, a store embeds `namespace key value` fi
 
 Two of the governed server's read rules are followed in search, retrieve and list:
 
-- **Expiry.** A row whose `metadata.expires_at` is a string in strict ISO-8601 (`YYYY-MM-DD`, optionally `T` or a space then `HH:MM[:SS[.f]]` and `Z` or `±HH[:MM]`) that is not after `now()` is hidden. Absent, non-string or unparsable values are shown. Date-only and offset-less values are read in the database session's time zone. The SQL is a `CASE` guard, so a malformed value can never make the cast fail a read.
+- **Expiry.** The governed server's own rule: a row is hidden when `metadata.expires_at` starts `YYYY-MM-DDT`, Postgres accepts it as a `timestamptz` (`pg_input_is_valid`, so PostgreSQL 16 or later) and that moment is not after `now()`. Absent, non-text, date-only and space-separated values, and values the cast would reject, are shown. The guards sit in a `CASE` before the cast, so a malformed value can never fail a read.
+- **Semantic search.** The vector index returns a fixed candidate set and a filter only thins it, so a search narrowed to a namespace, or `"*"` with its exclusions, selects its rows first and ranks them exactly. Only a search with no namespace uses the index order.
 - **`"*"`.** The namespace `"*"` means every namespace except the protected list, `ruvnet-kb` and `governance-precedents`. Override with `--protected-namespaces` (`STRATUM_MEMORY_PROTECTED_NAMESPACES`, comma-separated; an empty value means the default, never "nothing protected"). A protected namespace is still readable when asked for by name.
 
 ## Known gaps against the governed server
@@ -55,9 +56,8 @@ Deliberately not closed (writes are refused by default, so most only matter with
 - An upsert replaces `metadata` wholesale.
 - A delete removes every row for (namespace, key) whatever wrote it, protected namespaces included.
 - An **omitted** namespace still reads protected namespaces.
-- An expiry on 29 February is outside the grammar above, so it is shown.
 - Access control, retention, audit and the governed server's other rules do not exist here.
 
 ## Verification status
 
-The policy, result shaping, namespace binding, expiry rule and embedding rule are unit-tested without a database (`cargo test -p stratum-memory`). The expiry rule is tested through a Rust model of the SQL grammar. The SQL itself, including the `agentbox` read queries as rewritten, has **not** been run against Postgres.
+The policy, result shaping, namespace binding, expiry rule and embedding rule are unit-tested without a database (`cargo test -p stratum-memory`). The expiry rule is tested through a Rust model of the shapes the governed writer produces. The three semantic search forms and the expiry predicate were run once, in a read-only transaction, against a shared corpus of about two million rows (7 December 2026): `"*"` returned a full page with no protected namespace in 1.8 s, a named namespace in under 0.1 s, and the unfiltered form in about 0.1 s. The retrieve, list and keyword queries, and every write path, have **not** been run against Postgres.

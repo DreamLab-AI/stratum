@@ -34,7 +34,7 @@
 //! configured; an upsert replaces `metadata` wholesale and, without an
 //! embedder, keeps the old vector against the new value; delete removes every
 //! row for (namespace, key) whatever wrote it; an omitted namespace still reads
-//! protected namespaces; a `29 February` expiry is not recognised; none of the
+//! protected namespaces; none of the
 //! governed server's other rules (access control, retention, audit) exist here.
 
 mod guard;
@@ -50,8 +50,8 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio_postgres::{Client, NoTls};
 
 use guard::{
-    admit, effective_protected, namespace_bind, require_embedding, tool_result, writes_enabled,
-    SchemaMode, SharedWrites, NOT_EXPIRED_SQL,
+    admit, effective_protected, namespace_bind, require_embedding, tool_result, vector_search_sql,
+    writes_enabled, SchemaMode, SharedWrites, NOT_EXPIRED_SQL,
 };
 
 const SERVER_NAME: &str = "stratum-memory";
@@ -671,14 +671,7 @@ async fn tool_search_agentbox(
         "($2::text IS NULL OR namespace = $2) AND NOT (namespace = ANY($3::text[])) AND {NOT_EXPIRED_SQL}"
     );
     if let Some(vec_str) = maybe_embed(state, query).await {
-        let sql = format!(
-            "SELECT namespace, key, value::text, COALESCE(source_type, ''), \
-                    (1.0 - (embedding <=> $1::text::ruvector(384)))::float8 AS score \
-             FROM memory_entries \
-             WHERE embedding IS NOT NULL AND {scope} \
-             ORDER BY embedding <=> $1::text::ruvector(384) \
-             LIMIT $4"
-        );
+        let sql = vector_search_sql(&bind);
         let rows = state
             .db
             .query(&sql, &[&vec_str, &bind.exact, &bind.exclude, &limit])
