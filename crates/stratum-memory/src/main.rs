@@ -6,6 +6,38 @@
 //! `metadata jsonb`, `embedding ruvector(384)`), with optional OpenAI-compatible
 //! `/v1/embeddings` (e.g. local Xinference `bge-small-en-v1.5`) for HNSW vector
 //! search.
+//!
+//! # Schema modes and write policy
+//!
+//! * `stratum`: this server's own per-tenant table. Reads and writes are allowed.
+//! * `agentbox`: a table **shared** with the older, governed memory server. Under
+//!   decision D16 it is **read-only** here: `memory_store` and `memory_delete`
+//!   are refused before any SQL runs (`success: false`, `isError: true`) and the
+//!   message points to the governed memory service. `--unsafe-shared-writes`
+//!   (`STRATUM_MEMORY_UNSAFE_SHARED_WRITES`) bypasses the decision; it is
+//!   unsupported. `--schema auto` resolves to `agentbox` whenever
+//!   `public.memory_entries.embedding` exists.
+//!
+//! Every tool result carries `"success": true` or `"success": false`.
+//!
+//! In `agentbox` mode reads also follow two of the governed server's rules:
+//! rows whose `metadata.expires_at` (ISO-8601) is not in the future are hidden
+//! (absent or unparsable means shown), and the namespace `"*"` means every
+//! namespace except the protected list (`ruvnet-kb`, `governance-precedents`;
+//! override with `STRATUM_MEMORY_PROTECTED_NAMESPACES`, comma-separated). A
+//! protected namespace is still readable when named.
+//!
+//! # Known gaps against the governed server (deliberately not closed)
+//!
+//! Writes are refused by default, so these matter only with the unsafe flag or
+//! for reads: a store can write a row with no embedding when no embedder is
+//! configured; an upsert replaces `metadata` wholesale and, without an
+//! embedder, keeps the old vector against the new value; delete removes every
+//! row for (namespace, key) whatever wrote it; an omitted namespace still reads
+//! protected namespaces; a `29 February` expiry is not recognised; none of the
+//! governed server's other rules (access control, retention, audit) exist here.
+
+mod guard;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
@@ -16,6 +48,11 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio_postgres::{Client, NoTls};
+
+use guard::{
+    admit, effective_protected, namespace_bind, require_embedding, tool_result, writes_enabled,
+    SchemaMode, SharedWrites, NOT_EXPIRED_SQL,
+};
 
 const SERVER_NAME: &str = "stratum-memory";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -28,21 +65,6 @@ enum SchemaArg {
     Stratum,
     /// Existing `AgentBox` `ruvector-postgres` `public.memory_entries` table.
     Agentbox,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SchemaMode {
-    Stratum,
-    AgentBox,
-}
-
-impl SchemaMode {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Stratum => "stratum",
-            Self::AgentBox => "agentbox",
-        }
-    }
 }
 
 #[derive(Debug, Parser)]
@@ -93,6 +115,19 @@ struct Args {
     /// `source_type` tag written on inserts in `agentbox` schema mode.
     #[arg(long, env = "STRATUM_MEMORY_SOURCE_TYPE", default_value = "stratum")]
     source_type: String,
+    /// Bypass decision D16 and allow `memory_store` / `memory_delete` against the
+    /// shared `agentbox` table. Unsupported: the governed memory service is the
+    /// supported write route.
+    #[arg(long, env = "STRATUM_MEMORY_UNSAFE_SHARED_WRITES")]
+    unsafe_shared_writes: bool,
+    /// Comma-separated namespaces that `"*"` excludes in `agentbox` mode
+    /// (default `ruvnet-kb,governance-precedents`; an empty value means the default).
+    #[arg(
+        long,
+        env = "STRATUM_MEMORY_PROTECTED_NAMESPACES",
+        value_delimiter = ','
+    )]
+    protected_namespaces: Vec<String>,
 }
 
 struct MemoryState {
@@ -103,6 +138,8 @@ struct MemoryState {
     embed_url: Option<String>,
     embed_model: String,
     source_type: String,
+    shared_writes: SharedWrites,
+    protected_namespaces: Vec<String>,
 }
 
 #[tokio::main]
@@ -139,7 +176,18 @@ async fn main() -> anyhow::Result<()> {
         embed_url: args.embed_url,
         embed_model: args.embed_model,
         source_type: args.source_type,
+        shared_writes: if args.unsafe_shared_writes {
+            SharedWrites::Unsafe
+        } else {
+            SharedWrites::Refused
+        },
+        protected_namespaces: effective_protected(args.protected_namespaces),
     });
+    if state.schema_mode == SchemaMode::AgentBox && state.shared_writes == SharedWrites::Unsafe {
+        tracing::warn!(
+            "--unsafe-shared-writes: writes to the shared table are enabled; unsupported"
+        );
+    }
 
     if let Some(parent) = args.socket.parent() {
         std::fs::create_dir_all(parent)?;
@@ -155,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
         db = %state.pg_db,
         schema = state.schema_mode.as_str(),
         ruvector = state.ruvector_available,
+        writes_enabled = writes_enabled(state.schema_mode, state.shared_writes),
         embed_url = state.embed_url.as_deref().unwrap_or("none"),
         "stratum-memory MCP sidecar listening"
     );
@@ -305,23 +354,8 @@ async fn handle_rpc(state: &MemoryState, id: Value, method: &str, params: Option
                 .and_then(|p| p.get("arguments"))
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match call_tool(state, name, &args).await {
-                Ok(payload) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }]
-                    }
-                }),
-                Err(err) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "isError": true,
-                        "content": [{ "type": "text", "text": err.to_string() }]
-                    }
-                }),
-            }
+            let result = tool_result(call_tool(state, name, &args).await);
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
         }
         _ => json!({
             "jsonrpc": "2.0",
@@ -404,6 +438,8 @@ fn tool_definitions() -> Value {
 }
 
 async fn call_tool(state: &MemoryState, name: &str, args: &Value) -> anyhow::Result<Value> {
+    // Policy first: a refused call never reaches argument parsing or a query.
+    admit(state.schema_mode, state.shared_writes, name)?;
     match name {
         "memory_store" => tool_store(state, args).await,
         "memory_retrieve" => tool_retrieve(state, args).await,
@@ -456,7 +492,8 @@ async fn tool_store(state: &MemoryState, args: &Value) -> anyhow::Result<Value> 
                 serde_json::to_string(&json!({ "tags": tags }))?
             };
             let embed_input = format!("{ns} {key} {value}");
-            let embedding_literal = maybe_embed(state, &embed_input).await;
+            // A configured embedder that fails refuses the store; nothing is written.
+            let embedding_literal = require_embedding(embed_text(state, &embed_input).await)?;
             let embedded = embedding_literal.is_some();
 
             if let Some(vec_str) = embedding_literal {
@@ -526,15 +563,17 @@ async fn tool_retrieve(state: &MemoryState, args: &Value) -> anyhow::Result<Valu
             })
         }
         SchemaMode::AgentBox => {
+            let bind = namespace_bind(Some(ns), &state.protected_namespaces);
+            let sql = format!(
+                "SELECT namespace, key, value::text, COALESCE(metadata::text, '{{}}'), COALESCE(source_type, '') \
+                 FROM memory_entries \
+                 WHERE key = $1 AND ($2::text IS NULL OR namespace = $2) \
+                   AND NOT (namespace = ANY($3::text[])) AND {NOT_EXPIRED_SQL} \
+                 ORDER BY updated_at DESC LIMIT 1"
+            );
             let row = state
                 .db
-                .query_opt(
-                    "SELECT namespace, key, value::text, COALESCE(metadata::text, '{}'), COALESCE(source_type, '') \
-                     FROM memory_entries \
-                     WHERE namespace = $1 AND key = $2 \
-                     ORDER BY updated_at DESC LIMIT 1",
-                    &[&ns, &key],
-                )
+                .query_opt(&sql, &[&key, &bind.exact, &bind.exclude])
                 .await?;
             Ok(match row {
                 Some(r) => {
@@ -623,38 +662,23 @@ async fn tool_search_agentbox(
     ns: Option<&str>,
     limit: i64,
 ) -> anyhow::Result<Value> {
+    let bind = namespace_bind(ns, &state.protected_namespaces);
+    let scope = format!(
+        "($2::text IS NULL OR namespace = $2) AND NOT (namespace = ANY($3::text[])) AND {NOT_EXPIRED_SQL}"
+    );
     if let Some(vec_str) = maybe_embed(state, query).await {
-        let rows = if let Some(ns) = ns {
-            state
-                .db
-                .query(
-                    "WITH ns AS ( \
-                        SELECT namespace, key, value, source_type, embedding \
-                        FROM memory_entries \
-                        WHERE embedding IS NOT NULL AND namespace = $2 \
-                     ) \
-                     SELECT namespace, key, value::text, COALESCE(source_type, ''), \
-                            (1.0 - (embedding <=> $1::text::ruvector(384)))::float8 AS score \
-                     FROM ns \
-                     ORDER BY embedding <=> $1::text::ruvector(384) \
-                     LIMIT $3",
-                    &[&vec_str, &ns, &limit],
-                )
-                .await?
-        } else {
-            state
-                .db
-                .query(
-                    "SELECT namespace, key, value::text, COALESCE(source_type, ''), \
-                            (1.0 - (embedding <=> $1::text::ruvector(384)))::float8 AS score \
-                     FROM memory_entries \
-                     WHERE embedding IS NOT NULL \
-                     ORDER BY embedding <=> $1::text::ruvector(384) \
-                     LIMIT $2",
-                    &[&vec_str, &limit],
-                )
-                .await?
-        };
+        let sql = format!(
+            "SELECT namespace, key, value::text, COALESCE(source_type, ''), \
+                    (1.0 - (embedding <=> $1::text::ruvector(384)))::float8 AS score \
+             FROM memory_entries \
+             WHERE embedding IS NOT NULL AND {scope} \
+             ORDER BY embedding <=> $1::text::ruvector(384) \
+             LIMIT $4"
+        );
+        let rows = state
+            .db
+            .query(&sql, &[&vec_str, &bind.exact, &bind.exclude, &limit])
+            .await?;
         let results: Vec<Value> = rows
             .into_iter()
             .map(|r| {
@@ -671,29 +695,17 @@ async fn tool_search_agentbox(
     }
 
     let like = format!("%{query}%");
-    let rows = if let Some(ns) = ns {
-        state
-            .db
-            .query(
-                "SELECT namespace, key, value::text, COALESCE(source_type, '') \
-                 FROM memory_entries \
-                 WHERE namespace = $1 AND (key ILIKE $2 OR value::text ILIKE $2) \
-                 ORDER BY updated_at DESC LIMIT $3",
-                &[&ns, &like, &limit],
-            )
-            .await?
-    } else {
-        state
-            .db
-            .query(
-                "SELECT namespace, key, value::text, COALESCE(source_type, '') \
-                 FROM memory_entries \
-                 WHERE key ILIKE $1 OR value::text ILIKE $1 \
-                 ORDER BY updated_at DESC LIMIT $2",
-                &[&like, &limit],
-            )
-            .await?
-    };
+    let sql = format!(
+        "SELECT namespace, key, value::text, COALESCE(source_type, '') \
+         FROM memory_entries \
+         WHERE (key ILIKE $1 OR value::text ILIKE $1) AND {scope} \
+         ORDER BY updated_at DESC LIMIT $4"
+    );
+    // `$1` is the pattern here; `$2`/`$3` stay the namespace binds shared with the vector query.
+    let rows = state
+        .db
+        .query(&sql, &[&like, &bind.exact, &bind.exclude, &limit])
+        .await?;
     let results: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -751,27 +763,18 @@ async fn tool_list(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
             Ok(json!({ "count": entries.len(), "entries": entries }))
         }
         SchemaMode::AgentBox => {
-            let rows = if let Some(ns) = ns {
-                state
-                    .db
-                    .query(
-                        "SELECT namespace, key, value::text, COALESCE(source_type, '') \
-                         FROM memory_entries \
-                         WHERE namespace = $1 ORDER BY updated_at DESC LIMIT $2",
-                        &[&ns, &limit],
-                    )
-                    .await?
-            } else {
-                state
-                    .db
-                    .query(
-                        "SELECT namespace, key, value::text, COALESCE(source_type, '') \
-                         FROM memory_entries \
-                         ORDER BY updated_at DESC LIMIT $1",
-                        &[&limit],
-                    )
-                    .await?
-            };
+            let bind = namespace_bind(ns, &state.protected_namespaces);
+            let sql = format!(
+                "SELECT namespace, key, value::text, COALESCE(source_type, '') \
+                 FROM memory_entries \
+                 WHERE ($1::text IS NULL OR namespace = $1) \
+                   AND NOT (namespace = ANY($2::text[])) AND {NOT_EXPIRED_SQL} \
+                 ORDER BY updated_at DESC LIMIT $3"
+            );
+            let rows = state
+                .db
+                .query(&sql, &[&bind.exact, &bind.exclude, &limit])
+                .await?;
             let entries: Vec<Value> = rows
                 .into_iter()
                 .map(|r| {
@@ -821,6 +824,14 @@ async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
         "entries": count,
         "ruvector_extension": state.ruvector_available,
         "embeddings": embeddings,
+        "writes_enabled": writes_enabled(state.schema_mode, state.shared_writes),
+        "read_only": !writes_enabled(state.schema_mode, state.shared_writes),
+        "unsafe_shared_writes": state.shared_writes == SharedWrites::Unsafe,
+        "protected_namespaces": if state.schema_mode == SchemaMode::AgentBox {
+            json!(state.protected_namespaces)
+        } else {
+            Value::Null
+        },
     }))
 }
 
@@ -843,21 +854,32 @@ fn parse_json_or_null(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or(Value::Null)
 }
 
-async fn maybe_embed(state: &MemoryState, text: &str) -> Option<String> {
+/// Embed `text` if an endpoint is configured: `None` when none is, otherwise
+/// the vector literal or the failure.
+async fn embed_text(state: &MemoryState, text: &str) -> Option<anyhow::Result<String>> {
     let url = state.embed_url.as_deref()?;
-    match fetch_embedding_http(url, &state.embed_model, text).await {
-        Ok(vec) => {
-            let mut out = String::with_capacity(vec.len() * 12 + 2);
-            out.push('[');
-            for (i, v) in vec.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+    Some(
+        fetch_embedding_http(url, &state.embed_model, text)
+            .await
+            .map(|vec| {
+                let mut out = String::with_capacity(vec.len() * 12 + 2);
+                out.push('[');
+                for (i, v) in vec.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&v.to_string());
                 }
-                out.push_str(&v.to_string());
-            }
-            out.push(']');
-            Some(out)
-        }
+                out.push(']');
+                out
+            }),
+    )
+}
+
+/// Search-side embedding: a failure falls back to keyword mode.
+async fn maybe_embed(state: &MemoryState, text: &str) -> Option<String> {
+    match embed_text(state, text).await? {
+        Ok(vec) => Some(vec),
         Err(err) => {
             tracing::warn!(error = %err, "embedding request failed; falling back to keyword mode");
             None
