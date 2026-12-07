@@ -436,7 +436,10 @@ impl Tree for toml_edit::DocumentMut {
     fn remove(&mut self, path: &[&str]) {
         let mut cur: &mut dyn toml_edit::TableLike = self.as_table_mut();
         for seg in &path[..path.len() - 1] {
-            match cur.get_mut(seg).and_then(toml_edit::Item::as_table_like_mut) {
+            match cur
+                .get_mut(seg)
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
                 Some(next) => cur = next,
                 None => return,
             }
@@ -447,14 +450,21 @@ impl Tree for toml_edit::DocumentMut {
     fn prune_empty(&mut self, path: &[&str]) -> bool {
         let mut cur: &mut dyn toml_edit::TableLike = self.as_table_mut();
         for seg in &path[..path.len() - 1] {
-            match cur.get_mut(seg).and_then(toml_edit::Item::as_table_like_mut) {
+            match cur
+                .get_mut(seg)
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
                 Some(next) => cur = next,
                 None => return true,
             }
         }
         match cur.get(path[path.len() - 1]) {
             None => true,
-            Some(item) if item.as_table_like().is_some_and(toml_edit::TableLike::is_empty) => {
+            Some(item)
+                if item
+                    .as_table_like()
+                    .is_some_and(toml_edit::TableLike::is_empty) =>
+            {
                 cur.remove(path[path.len() - 1]);
                 true
             }
@@ -501,7 +511,9 @@ fn edit_settings<T: Tree>(
                     continue;
                 }
                 let mut created: Vec<String> = if ours {
-                    old.get(key).map(|r| r.created_parents.clone()).unwrap_or_default()
+                    old.get(key)
+                        .map(|r| r.created_parents.clone())
+                        .unwrap_or_default()
                 } else {
                     Vec::new()
                 };
@@ -641,8 +653,8 @@ fn edit_hooks(root: &mut Value, desired: &[HookEntry], old: &[HookRecord], acc: 
             .filter(|(_, ours)| **ours)
             .map(|(g, _)| g)
             .collect();
-        let unchanged =
-            present.len() == to_add.len() && present.iter().zip(&to_add).all(|(a, b)| **a == b.group);
+        let unchanged = present.len() == to_add.len()
+            && present.iter().zip(&to_add).all(|(a, b)| **a == b.group);
         if !unchanged {
             let mut keep = is_ours.iter().map(|ours| !ours);
             list.retain(|_| keep.next().unwrap_or(true));
@@ -988,42 +1000,83 @@ mod tests {
         let owner = "[tui]\n# my tui prefs\n";
         let desired = settings(&[("tui.theme", json!("dark"))]);
         let e = edit_codex(owner, &desired, &Entries::default()).expect("edit");
-        assert!(e.entries.settings["tui.theme"].created_parents.is_empty());
+        assert_eq!(
+            e.entries.settings["tui.theme"].created_parents,
+            Vec::<String>::new()
+        );
         let gone = edit_codex(&e.text, &Desired::default(), &e.entries).expect("edit");
         let doc: toml_edit::DocumentMut = gone.text.parse().expect("toml");
-        assert!(doc["tui"].is_table(), "the owner's [tui] stays: {}", gone.text);
+        assert!(
+            doc["tui"].is_table(),
+            "the owner's [tui] stays: {}",
+            gone.text
+        );
         assert!(gone.text.contains("# my tui prefs"), "{}", gone.text);
-        assert!(doc["tui"].as_table().is_some_and(toml_edit::Table::is_empty));
+        assert!(doc["tui"]
+            .as_table()
+            .is_some_and(toml_edit::Table::is_empty));
     }
 
     #[test]
     fn h4_json_keeps_an_object_the_owner_made_when_our_key_in_it_goes() {
         let desired = settings(&[("permissions.defaultMode", json!("plan"))]);
-        let e = edit_json(Target::ClaudeSettings, r#"{"permissions":{}}"#, &desired, &Entries::default())
-            .expect("edit");
-        let gone = edit_json(Target::ClaudeSettings, &e.text, &Desired::default(), &e.entries)
-            .expect("edit");
+        let e = edit_json(
+            Target::ClaudeSettings,
+            r#"{"permissions":{}}"#,
+            &desired,
+            &Entries::default(),
+        )
+        .expect("edit");
+        let gone = edit_json(
+            Target::ClaudeSettings,
+            &e.text,
+            &Desired::default(),
+            &e.entries,
+        )
+        .expect("edit");
         let v: Value = serde_json::from_str(&gone.text).expect("json");
         assert_eq!(v, json!({"permissions": {}}));
     }
 
     #[test]
     fn h4_parents_we_made_go_with_the_last_key_in_them_in_either_order() {
-        let both = settings(&[("permissions.allow", json!(["a"])), ("permissions.deny", json!(["b"]))]);
+        let both = settings(&[
+            ("permissions.allow", json!(["a"])),
+            ("permissions.deny", json!(["b"])),
+        ]);
         let e = edit_json(Target::ClaudeSettings, "{}", &both, &Entries::default()).expect("edit");
         // Both at once.
-        let gone = edit_json(Target::ClaudeSettings, &e.text, &Desired::default(), &e.entries)
-            .expect("edit");
-        assert_eq!(serde_json::from_str::<Value>(&gone.text).expect("json"), json!({}));
+        let gone = edit_json(
+            Target::ClaudeSettings,
+            &e.text,
+            &Desired::default(),
+            &e.entries,
+        )
+        .expect("edit");
+        assert_eq!(
+            serde_json::from_str::<Value>(&gone.text).expect("json"),
+            json!({})
+        );
         // One, then the other: the parent is handed to the key that stays.
-        for (keep, drop) in [("permissions.deny", "permissions.allow"), ("permissions.allow", "permissions.deny")] {
+        for (keep, drop) in [
+            ("permissions.deny", "permissions.allow"),
+            ("permissions.allow", "permissions.deny"),
+        ] {
             let mut only = Desired::default();
-            only.settings.insert(keep.to_owned(), both.settings[keep].clone());
+            only.settings
+                .insert(keep.to_owned(), both.settings[keep].clone());
             let step = edit_json(Target::ClaudeSettings, &e.text, &only, &e.entries).expect("edit");
             let v: Value = serde_json::from_str(&step.text).expect("json");
-            assert!(v["permissions"].get(drop.rsplit('.').next().expect("leaf")).is_none());
-            let end = edit_json(Target::ClaudeSettings, &step.text, &Desired::default(), &step.entries)
-                .expect("edit");
+            assert!(v["permissions"]
+                .get(drop.rsplit('.').next().expect("leaf"))
+                .is_none());
+            let end = edit_json(
+                Target::ClaudeSettings,
+                &step.text,
+                &Desired::default(),
+                &step.entries,
+            )
+            .expect("edit");
             assert_eq!(
                 serde_json::from_str::<Value>(&end.text).expect("json"),
                 json!({}),
@@ -1034,18 +1087,18 @@ mod tests {
 
     #[test]
     fn h4_a_ledger_without_the_field_means_the_projector_created_no_parents() {
-        let rec: SettingRecord = serde_json::from_str(
-            r#"{"features":["a"],"sha256":"x"}"#,
-        )
-        .expect("an older ledger's record");
-        assert!(rec.created_parents.is_empty());
+        let rec: SettingRecord = serde_json::from_str(r#"{"features":["a"],"sha256":"x"}"#)
+            .expect("an older ledger's record");
+        assert_eq!(rec.created_parents, Vec::<String>::new());
         let desired = settings(&[("permissions.defaultMode", json!("plan"))]);
-        let e = edit_json(Target::ClaudeSettings, "{}", &desired, &Entries::default()).expect("edit");
+        let e =
+            edit_json(Target::ClaudeSettings, "{}", &desired, &Entries::default()).expect("edit");
         let mut old = e.entries.clone();
         if let Some(r) = old.settings.get_mut("permissions.defaultMode") {
             r.created_parents.clear();
         }
-        let gone = edit_json(Target::ClaudeSettings, &e.text, &Desired::default(), &old).expect("edit");
+        let gone =
+            edit_json(Target::ClaudeSettings, &e.text, &Desired::default(), &old).expect("edit");
         assert_eq!(
             serde_json::from_str::<Value>(&gone.text).expect("json"),
             json!({"permissions": {}}),

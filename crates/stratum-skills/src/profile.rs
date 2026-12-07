@@ -371,11 +371,8 @@ impl Feature {
     /// values reference. Names only; no duplicates.
     pub(crate) fn referenced_env(&self) -> Vec<String> {
         let mut names = self.env.clone();
-        let referenced: BTreeSet<String> = self
-            .mcp
-            .values()
-            .flat_map(McpDef::referenced_env)
-            .collect();
+        let referenced: BTreeSet<String> =
+            self.mcp.values().flat_map(McpDef::referenced_env).collect();
         names.extend(referenced.into_iter().filter(|n| !self.env.contains(n)));
         names
     }
@@ -1234,13 +1231,23 @@ value = ["/bin/other"]
         let literal_header = with_mcp(
             "type = \"http\"\nurl = \"https://x\"\nheaders = { Authorization = \"Bearer sk-live-abc\" }",
         );
-        let err = format!("{:#}", Profile::parse(&literal_header).expect_err("rejected"));
+        let err = format!(
+            "{:#}",
+            Profile::parse(&literal_header).expect_err("rejected")
+        );
         assert!(err.contains("secrets are referenced by name"), "{err}");
         assert!(err.contains("Authorization"), "{err}");
-        assert!(!err.contains("sk-live-abc"), "the value is not echoed: {err}");
-        let literal_env = with_mcp("command = \"/bin/x\"\nenv = { TOKEN = \"abc\", OTHER = \"${SET_ME}\" }");
+        assert!(
+            !err.contains("sk-live-abc"),
+            "the value is not echoed: {err}"
+        );
+        let literal_env =
+            with_mcp("command = \"/bin/x\"\nenv = { TOKEN = \"abc\", OTHER = \"${SET_ME}\" }");
         let err = format!("{:#}", Profile::parse(&literal_env).expect_err("rejected"));
-        assert!(err.contains("secrets are referenced by name") && err.contains("TOKEN"), "{err}");
+        assert!(
+            err.contains("secrets are referenced by name") && err.contains("TOKEN"),
+            "{err}"
+        );
         assert!(!err.contains("OTHER"), "{err}");
         let empty_ref = with_mcp("command = \"/bin/x\"\nenv = { TOKEN = \"${}\" }");
         assert!(Profile::parse(&empty_ref).is_err(), "`${{}}` names nothing");

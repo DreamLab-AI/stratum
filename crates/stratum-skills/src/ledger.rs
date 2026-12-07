@@ -377,16 +377,30 @@ mod tests {
 
     #[test]
     fn m3_migration_does_not_give_codex_the_registry_names_it_never_received() {
-        let v: Value = serde_json::from_str(r#"{"servers":["skills","browser-gpu"]}"#).expect("json");
+        let v: Value =
+            serde_json::from_str(r#"{"servers":["skills","browser-gpu"]}"#).expect("json");
         let sse = BTreeSet::from(["browser-gpu".to_owned()]);
         let l = Ledger::migrate(&v, &sse).expect("migrate");
         assert!(
-            !l.entries(Target::CodexConfig).servers.contains_key("browser-gpu"),
+            !l.entries(Target::CodexConfig)
+                .servers
+                .contains_key("browser-gpu"),
             "codex never got an SSE server, so it cannot own one"
         );
-        assert!(l.entries(Target::CodexConfig).servers.contains_key("skills"));
-        for t in [Target::ClaudeJson, Target::McpJson, Target::GeminiSettings, Target::OpenCodeConfig] {
-            assert!(l.entries(t).servers.contains_key("browser-gpu"), "{t:?} did");
+        assert!(l
+            .entries(Target::CodexConfig)
+            .servers
+            .contains_key("skills"));
+        for t in [
+            Target::ClaudeJson,
+            Target::McpJson,
+            Target::GeminiSettings,
+            Target::OpenCodeConfig,
+        ] {
+            assert!(
+                l.entries(t).servers.contains_key("browser-gpu"),
+                "{t:?} did"
+            );
         }
     }
 

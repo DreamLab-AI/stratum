@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::os::unix::net::UnixListener;
 
+use std::fmt::Write as _;
+
 use super::*;
 use crate::edit::Desired;
 
@@ -723,7 +725,8 @@ fn the_old_state_file_is_migrated_without_losing_ownership() {
         "the files that did get it still own it"
     );
     assert!(
-        fx.read(".codex/config.toml").contains("command = \"theirs\""),
+        fx.read(".codex/config.toml")
+            .contains("command = \"theirs\""),
         "the owner's Codex table of that name survives the migration"
     );
 }
@@ -928,9 +931,17 @@ fn opencode_drops_entries_it_projected_in_the_old_flat_shape() {
             .collect(),
         ..Desired::default()
     };
-    let edited = edit_json(Target::OpenCodeConfig, &fs::read_to_string(&p).expect("read"), &desired, &old)
-        .expect("edit");
-    assert!(edited.entries.legacy_flat.is_empty(), "the settled entries carry none");
+    let edited = edit_json(
+        Target::OpenCodeConfig,
+        &fs::read_to_string(&p).expect("read"),
+        &desired,
+        &old,
+    )
+    .expect("edit");
+    assert!(
+        edited.entries.legacy_flat.is_empty(),
+        "the settled entries carry none"
+    );
     fs::write(&p, edited.text).expect("write");
     let v: Value = serde_json::from_str(&fs::read_to_string(&p).expect("read")).expect("json");
     assert!(v["mcp"].get("skills").is_none(), "old flat entry removed");
@@ -974,7 +985,9 @@ fn h1_an_owner_file_that_cannot_be_read_stops_its_projection_and_is_left_as_it_w
     fs::create_dir_all(fx.path(".claude")).expect("dir");
     fs::write(fx.path(".claude/CLAUDE.md"), notes).expect("write");
     let up = |_: &Requirement| Ok(());
-    let err = fx.run_with(None, &up).expect_err("an unreadable file stops the run");
+    let err = fx
+        .run_with(None, &up)
+        .expect_err("an unreadable file stops the run");
     assert!(format!("{err:#}").contains("CLAUDE.md"), "{err:#}");
     assert_eq!(fs::read(fx.path(".claude/CLAUDE.md")).expect("read"), notes);
 
@@ -996,10 +1009,20 @@ fn l5_an_owner_files_mode_is_kept_and_a_new_file_is_private() {
     )
     .expect("chmod");
     fx.run(None, &[]);
-    let mode = |rel: &str| fs::metadata(fx.path(rel)).expect("meta").permissions().mode() & 0o777;
+    let mode = |rel: &str| {
+        fs::metadata(fx.path(rel))
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777
+    };
     assert_eq!(mode(".claude/CLAUDE.md"), 0o644, "the owner's mode is kept");
     assert!(fx.read(".claude/CLAUDE.md").contains("stratum:skills"));
-    assert_eq!(mode(".codex/AGENTS.md"), 0o600, "a file we create is private");
+    assert_eq!(
+        mode(".codex/AGENTS.md"),
+        0o600,
+        "a file we create is private"
+    );
     assert_eq!(mode("ledger.json"), 0o600);
 }
 
@@ -1011,7 +1034,10 @@ fn m2_the_temporary_name_is_not_a_fixed_one_another_run_could_share() {
     fs::create_dir(fx.dir.path().join("ledger.stratum-tmp")).expect("dir");
     fx.run(None, &[]);
     assert!(fx.read(".claude.json").contains("skills"));
-    assert!(fx.path(".claude.stratum-tmp").is_dir(), "not used, not removed");
+    assert!(
+        fx.path(".claude.stratum-tmp").is_dir(),
+        "not used, not removed"
+    );
 }
 
 #[test]
@@ -1027,7 +1053,10 @@ fn m2_a_second_run_waits_for_the_first_to_release_the_lock() {
             fx.run_with(None, &up).map(|_| ())
         });
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(!run.is_finished(), "the run goes on while another holds the lock");
+        assert!(
+            !run.is_finished(),
+            "the run goes on while another holds the lock"
+        );
         assert!(!fx.path(".claude.json").exists(), "and has written nothing");
         flock(&held, FlockOperation::Unlock).expect("release");
         run.join().expect("thread").expect("project");
@@ -1047,12 +1076,15 @@ fn m3_the_first_run_after_migration_keeps_an_owner_codex_table_that_shares_an_ss
     );
     fx.run(None, &[]);
     assert!(
-        fx.read(".codex/config.toml").contains("command = \"theirs\""),
+        fx.read(".codex/config.toml")
+            .contains("command = \"theirs\""),
         "{}",
         fx.read(".codex/config.toml")
     );
     fx.run(None, &[]);
-    assert!(fx.read(".codex/config.toml").contains("command = \"theirs\""));
+    assert!(fx
+        .read(".codex/config.toml")
+        .contains("command = \"theirs\""));
 }
 
 const OPENCODE_OWNER_SERVERS: &str =
@@ -1085,7 +1117,10 @@ fn h2_a_server_named_servers_is_rejected_so_it_cannot_delete_the_owners_table() 
     )
     .expect("registry");
     assert!(fx.run_with(None, &up).is_err());
-    assert_eq!(fx.read(".config/opencode/opencode.json"), OPENCODE_OWNER_SERVERS);
+    assert_eq!(
+        fx.read(".config/opencode/opencode.json"),
+        OPENCODE_OWNER_SERVERS
+    );
 }
 
 #[test]
@@ -1107,7 +1142,10 @@ fn h2_an_owner_flat_opencode_entry_is_a_conflict_and_survives_every_run() {
     assert_eq!(fx.snapshot(), first, "run 2 equals run 1");
     let mcp = &fx.json(".config/opencode/opencode.json")["mcp"];
     assert_eq!(mcp["foo"]["command"][0], "theirs");
-    assert!(mcp["servers"].get("foo").is_none(), "nothing shadows theirs");
+    assert!(
+        mcp["servers"].get("foo").is_none(),
+        "nothing shadows theirs"
+    );
     fx.run(None, &[]);
     assert_eq!(
         fx.json(".config/opencode/opencode.json")["mcp"]["foo"]["command"][0],
@@ -1132,9 +1170,10 @@ fn h2_a_ledger_that_lists_servers_never_removes_the_owners_table() {
 fn hook_profile(features: &[(&str, &str, &str)]) -> String {
     let mut out = String::from("schema = \"stratum-profile/1\"\n");
     for (name, event, command) in features {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "\n[[feature]]\nname = \"{name}\"\n\n[[feature.hook]]\nharness = \"claude\"\nevent = \"{event}\"\ncommand = \"{command}\"\ntimeout = 5\n"
-        ));
+        );
     }
     out
 }
@@ -1166,7 +1205,11 @@ fn h3_a_hook_group_the_owner_already_has_is_left_to_them_reported_and_never_dupl
     fx.run(Some(&profile), &[]);
     assert_eq!(fx.snapshot(), first, "run 2 is byte-identical to run 1");
     fx.run(None, &[]);
-    assert_eq!(hook_count(&fx, "Stop"), 1, "the owner's hook survives the feature");
+    assert_eq!(
+        hook_count(&fx, "Stop"),
+        1,
+        "the owner's hook survives the feature"
+    );
     assert_eq!(
         fx.json(".claude/settings.json")["hooks"]["Stop"][0]["hooks"][0]["command"],
         "/bin/h"
@@ -1179,14 +1222,21 @@ fn h3_an_identical_group_under_another_event_is_not_ours() {
     fx.put(".claude/settings.json", OWNER_PRE);
     // alpha's Stop group is byte-identical to the owner's PreToolUse group,
     // and alpha also has a PreToolUse hook, so that event is visited.
-    let profile = hook_profile(&[("alpha", "Stop", "/bin/h"), ("beta", "PreToolUse", "/bin/x")]);
+    let profile = hook_profile(&[
+        ("alpha", "Stop", "/bin/h"),
+        ("beta", "PreToolUse", "/bin/x"),
+    ]);
     fx.run(Some(&profile), &[]);
     assert_eq!(hook_count(&fx, "Stop"), 1);
     assert_eq!(hook_count(&fx, "PreToolUse"), 2);
     let first = fx.snapshot();
     fx.run(Some(&profile), &[]);
     assert_eq!(fx.snapshot(), first);
-    assert_eq!(hook_count(&fx, "PreToolUse"), 2, "the owner's PreToolUse hook stays");
+    assert_eq!(
+        hook_count(&fx, "PreToolUse"),
+        2,
+        "the owner's PreToolUse hook stays"
+    );
     fx.run(None, &[]);
     assert_eq!(hook_count(&fx, "PreToolUse"), 1);
     assert_eq!(hook_count(&fx, "Stop"), 0);

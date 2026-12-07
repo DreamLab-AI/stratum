@@ -48,7 +48,8 @@
 //! of the same name, or a settings key the owner set (or changed after it was
 //! written), is left alone and reported. The ledger is written before a file
 //! is changed (with both the old and the new entries) and again after, so an
-//! interrupted run can still be undone.
+//! interrupted run can still be undone. A run holds an exclusive lock beside
+//! the ledger, so two attaches never interleave.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

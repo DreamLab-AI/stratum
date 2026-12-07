@@ -83,10 +83,7 @@ fn connect(path: &Path) -> Result<(), String> {
         // Still open after the wait.
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(()),
         Err(e) if e.kind() == ErrorKind::Interrupted => Ok(()),
-        Err(e) => Err(format!(
-            "{} closed the connection ({e})",
-            path.display()
-        )),
+        Err(e) => Err(format!("{} closed the connection ({e})", path.display())),
     }
 }
 
@@ -164,7 +161,11 @@ mod tests {
         });
         let started = std::time::Instant::now();
         assert_eq!(probe(dir.path(), &Requirement::Socket(sock)), Ok(()));
-        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
         drop(done);
         relay.join().expect("relay");
     }
