@@ -1,7 +1,6 @@
 # Example settings
 
-Three env files, with placeholders, for the three things that need host
-values. Nothing host-specific is written in the Compose files or the scripts:
+Env files, with placeholders, for the things that need host values. Nothing host-specific is written in the Compose files or the scripts:
 each value is a variable. Copy a file out of the repository, fill it in, and
 keep it there.
 
@@ -10,6 +9,7 @@ keep it there.
 | [host.env.example](host.env.example) | `deploy/host/stratum-host.sh` (`check`, `prepare`, `undo`) | root, once |
 | [node.env.example](node.env.example) | `docker compose -f deploy/compose.yml --env-file …` | the node daemon user |
 | [tenant.env.example](tenant.env.example) | `docker compose -f deploy/tenant-compose.yml --env-file …`, with `-f deploy/tenant-compose.workspace.yml` as well on a host with workspace slots | the tenant daemon user |
+| [telemetry.example.env](telemetry.example.env) | `deploy/host/stratum-telemetry.service` (`/etc/stratum/telemetry.env`) | root installs it; the operator account runs the daemon |
 
 The repository [README](../../README.md#quick-start) uses them in order, and
 [deploy/README.md](../README.md) and [deploy/host/README.md](../host/README.md)

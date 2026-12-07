@@ -1,0 +1,28 @@
+# Stratum federated hardware telemetry, carried only while someone watches
+# (see deploy/README.md, "Federated telemetry"). Replaces the old
+# stratum-telemetry-sync timer and script.
+#
+# Host values stay on the host:
+#   /etc/stratum/telemetry.env   (example: deploy/examples/telemetry.example.env)
+#   a drop-in setting User= and Group= to the account that holds the operator
+#   key and the `stratum` CLI:  systemctl edit stratum-telemetry.service
+[Unit]
+Description=Stratum federated hardware telemetry
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/stratum/telemetry.env
+ExecStart=/usr/local/bin/stratum-telemetry
+Restart=always
+RestartSec=10
+# The telemetry directory is mounted read-only into workspaces; the state
+# directory holds the probe's private slot recording.
+StateDirectory=stratum-telemetry stratum-telemetry-state
+StateDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

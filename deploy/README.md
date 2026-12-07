@@ -329,6 +329,32 @@ A running worker keeps its old image and mounts until it is recreated: stopping 
 
 A slot's filesystem size is recorded in its marker, and the runner refuses a slot whose size changed (it reads that as a different filesystem). To grow one on purpose, as root, with the slot mounted: grow the image file, refresh the loop device and grow the filesystem online (`truncate -s <size> <image>`, `losetup -c <loop>`, `resize2fs <loop>`), then set the marker's `total_bytes` to the new filesystem size and add the same increase to its `usable_bytes`, and apply `limits.workspace_bytes_per_tenant` to match. The filesystem's identity does not change.
 
+## Federated telemetry
+
+`systemscape --federation /run/telemetry` (tab 3 of a workspace) shows the hardware of every federated node, and the runner mounts the host's telemetry directory there read-only when `STRATUM_WORKSPACE_TELEMETRY_DIR` is set. `stratum-telemetry` keeps that directory filled, and sends nothing while nobody is looking:
+
+- **Demand.** systemscape 0.5.1 reads `<host>.json` every two seconds while its tmux window is on screen, and not at all otherwise. The daemon watches the directory with inotify, which sees opens made through the workspace's bind mount. A read in the last 60 s means someone is watching.
+- **Want.** While someone watches, the daemon sends each peer `STRATUM_TELEMETRY_WANT:<name>:{"v":1,"since":T}` every two minutes, where `T` is the newest recorded slot it holds for that peer.
+- **Frames.** A peer whose newest want is under 330 s old sends a `STRATUM_TELEMETRY:` frame (the old timer's format) every 150 s, one per recorded slot, so a day of watching adds under 600 messages to each peer's inbox. Frames stop within about five minutes of the last viewer leaving.
+- **Catch-up.** Each host records its own 150 s slots all the time (`systemscape --probe --record`, private to the daemon). A want the peer has not seen before is answered with the slots that opened after `T`, at most two hours of them (what the view draws), packed into `STRATUM_TELEMETRY_HISTORY:` messages of up to 4 KiB, which is about three messages. The receiver merges them by slot into `<peer>.history.jsonl`, and the view fills its empty ridge slots from that file. A view opened after a quiet night therefore shows the last two hours within a minute or so, then live frames every 150 s.
+- **Idle cost.** With nobody watching on either side, the only activity is reading the local node's message list once a minute, plus the local probe recording to disk. `--no-record` stops the probe too, but then peers get no catch-up.
+
+Files in the telemetry directory, all written by renaming a dot-named temporary into place: `<host>.json` (its modification time is the time the frame was taken, so a viewer tells an old frame from a live one) and `<host>.history.jsonl` (24 hours kept). File names come from the configured peer name for the verified sender DID, never from message content.
+
+Install, as root:
+
+```sh
+install -m 0755 stratum-telemetry /usr/local/bin/
+install -m 0644 deploy/host/stratum-telemetry.service /etc/systemd/system/
+install -m 0644 deploy/examples/telemetry.example.env /etc/stratum/telemetry.env   # then fill it in
+systemctl edit stratum-telemetry.service    # [Service] User= and Group= of the operator account
+systemctl enable --now stratum-telemetry.service
+```
+
+A node with no telemetry mount still runs the daemon, so that its peers' viewers can see it; it only answers wants. The mount is runner-wide, so every workspace on a node that sets it sees host and peer hardware, and a multi-tenant node may prefer to leave it unset.
+
+Update every workspace's systemscape to 0.5.1 before starting the daemon. An older systemscape reads the files whether or not it is on screen, so an open federation tab would keep frames flowing all the time.
+
 ## Start order (3b-2)
 
 No `depends_on` in either project: each process waits for what it needs. The order that brings everything up without a refusal:

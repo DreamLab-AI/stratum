@@ -40,6 +40,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.3"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+# Directory open events: the telemetry daemon's "someone is watching" signal.
+# The default `stream` feature (tokio) is left off; reads are polled.
+inotify = { version = "0.11", default-features = false }
 # `time` adds `clock_gettime(Monotonic)` for the lease `not_after` reading.
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "time"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
