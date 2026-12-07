@@ -128,6 +128,17 @@ curl -s http://127.0.0.1:7460/readyz
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
 
+## Upgrading from `0.1.0-alpha.8`
+
+`0.1.0-alpha.9` adds the workspace profile and the MCP hub, and stops `stratum-memory` writing to a shared memory corpus it does not own. The controller, signer, gate, pod, runner, schema (v5) and the published crates' interfaces are unchanged, so a node with no workhorse workspace needs only the new images.
+
+1. Load the new images and bring both projects up from the alpha.9 `deploy/` directory with the same env files and overlays.
+2. **`stratum-memory` on a shared schema is now read-only.** Where the memory sidecar is pointed at an existing corpus (`agentbox` schema mode), `memory_store` and `memory_delete` are refused with `success: false`; reads hide expired rows, and the namespace `"*"` leaves out the protected namespaces. Writes belong to the corpus's own governed server, reached through the hub (below). `--unsafe-shared-writes` restores the old behaviour and logs a warning at start. A memory sidecar on its own `stratum` schema is unaffected. Reading a shared schema needs PostgreSQL 16 or later.
+3. **Workhorse workspaces** need a rebuilt workspace image (the projector, the attach script and `/etc/stratum/profile.toml` are baked in) and, for the servers the node's hub runs, `stratum-hub` on the host: see [Host side](#host-side), step 6. The eight servers that `deploy/workhorse/mcp.json` used to point at a relayed `agentbox-hub` are now the profile feature `hub-services` at `http://stratum-hub:9720/<name>/mcp`; the skill catalogue's sidecar name changed with it, so rebuild the skill store too. Until the hub answers, that feature is left out and `/workspace/.stratum/projection-report.json` says why.
+4. The projector's state file is migrated on the first attach: what the earlier version wrote stays owned by the projector, and what the member added stays theirs.
+
+The profile, the hub and the shared-memory rule are built and tested but have not had their run on a host; the contract and its open host cases are in [Step 4b slice 2 expectations](../docs/expectations/step-4b-profile.md).
+
 ## Upgrading from `0.1.0-alpha.7`
 
 `0.1.0-alpha.8` bounds federation storage. The controller keeps sent and received federation messages for 7 days, refuses inbound wraps older than 6 days (a relay replays everything it holds on every reconnect), and lists at most the newest 1024 rows and 1 MiB per direction. Only the node project's images change; the runner, workspace images, schema (v5) and published crates' interfaces are the same.
@@ -286,6 +297,8 @@ A node whose one operator works in their workspace all day (the machine an Agent
 | Discovery | Six pinned skills in every harness's own skill directory; the rest through the `stratum-skills` MCP server (`skills_search`, `skills_load`, `skills_list`), which leaves out a skill that cannot work here and says why | `stratum-skills project`, `stratum-skills serve` |
 | Sidecars | A host relay binds one socket per sidecar port; inside the worker, `stratum-ws-bridge sidecars` listens on each sidecar's own loopback address, so `http://comfyui:8188` works while the worker stays on `network_mode: none` | `stratum-sidecar-relay`, `deploy/host/stratum-sidecar-relay.service`, `deploy/examples/sidecars.example.toml` |
 | MCP registry | The servers every harness gets on attach, merged into each harness's own config without touching servers the owner added | `deploy/workhorse/mcp.json` |
+| Profile | Features that depend on a service on the node (the hub's servers, a shared memory), each with the servers, hooks, settings and instruction text it adds. Applied on attach under an ownership ledger; a feature whose service does not answer is left out whole and reported | `deploy/workhorse/profile.toml`, `stratum-skills project --profile`, [`stratum-skills`](../docs/crates/stratum-skills.md) |
+| Hub | A host daemon that runs stdio MCP servers and serves them over Unix sockets in the sidecar directory, so the credentials stay on the host. Shared servers answer at `http://stratum-hub:9720/<name>/mcp`; a stateful server gets its own socket and one process per connection | `stratum-hub`, `deploy/host/stratum-hub.service`, `deploy/examples/hub.example.toml`, [`stratum-hub`](../docs/crates/stratum-hub.md) |
 | Cache | A per-slot directory at `/cache` for cargo, npm, uv and pip caches and temporary build files, outside the fixed-size slot | `STRATUM_WORKSPACE_CACHE_ROOT` |
 | Check | Inside the worker, every skill is judged against what is really there: commands on `PATH`, each sidecar end to end, each MCP server's `initialize` and `tools/list`, credentials. The report is `/workspace/.stratum/skills-check.md` | `stratum-skills check` |
 
@@ -322,6 +335,7 @@ $B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/D
 
    The worker sizes are still capped by the runner's own `STRATUM_RUNNER_MAX_*` ceilings, so raise both.
 5. Credentials a skill or MCP server needs (an API key, the email gateway's token) go in `<auth-root>/<slot>/env` (the worker's `/workspace/.stratum-auth/env`) as `KEY=value` lines, mode 0600. The attach script loads it and passes the names to the tmux panes; nothing is baked into the image.
+6. For the profile's hub features, install `stratum-hub` (a static binary: `cargo build --release --target x86_64-unknown-linux-musl -p stratum-hub`) and `deploy/host/stratum-hub.service`. Write `/etc/stratum/hub.toml` from `deploy/examples/hub.example.toml` with the same `socket_dir` and `socket_owner` as the relay, check it with `stratum-hub --check --config /etc/stratum/hub.toml`, and start the unit. Add `stratum-hub:<a free 127.0.10.x>` to `STRATUM_WORKSPACE_EXTRA_HOSTS` and recreate the runner. Check the profile before it goes into an image, because an invalid profile stops projection in every workspace that carries it: `stratum-skills profile check --profile deploy/workhorse/profile.toml --mcp deploy/workhorse/mcp.json`.
 
 A running worker keeps its old image and mounts until it is recreated: stopping it ends its tmux sessions and empties its `/tmp` and home, while `/workspace` and `/cache` stay.
 
