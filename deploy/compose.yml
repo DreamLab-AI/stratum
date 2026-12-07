@@ -66,7 +66,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: node
-    image: stratum-node:0.1.0-alpha.8
+    image: stratum-node:0.1.0-alpha.9
     restart: unless-stopped
     command:
       - serve
@@ -130,7 +130,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: signer
-    image: stratum-signer:0.1.0-alpha.8
+    image: stratum-signer:0.1.0-alpha.9
     restart: unless-stopped
     network_mode: none
     entrypoint:
@@ -156,7 +156,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: gate
-    image: stratum-gate:0.1.0-alpha.8
+    image: stratum-gate:0.1.0-alpha.9
     restart: unless-stopped
     command:
       # Each listener binds only the gate's address on one network, through
@@ -201,7 +201,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: pod-proxy
-    image: stratum-pod-proxy:0.1.0-alpha.8
+    image: stratum-pod-proxy:0.1.0-alpha.9
     restart: unless-stopped
     command:
       - --controller-socket
@@ -231,7 +231,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: pod
-    image: stratum-pod:0.1.0-alpha.8
+    image: stratum-pod:0.1.0-alpha.9
     restart: unless-stopped
     # No environment: the launcher builds the pod server's environment from
     # nothing and refuses any flag it does not define.
@@ -269,7 +269,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: node
-    image: stratum-node:0.1.0-alpha.8
+    image: stratum-node:0.1.0-alpha.9
     restart: "no"
     network_mode: none
     command:
@@ -309,7 +309,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: signer
-    image: stratum-signer:0.1.0-alpha.8
+    image: stratum-signer:0.1.0-alpha.9
     restart: "no"
     network_mode: none
     entrypoint:
@@ -332,7 +332,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: node
-    image: stratum-node:0.1.0-alpha.8
+    image: stratum-node:0.1.0-alpha.9
     restart: "no"
     network_mode: none
     entrypoint:
@@ -361,7 +361,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: node
-    image: stratum-node:0.1.0-alpha.8
+    image: stratum-node:0.1.0-alpha.9
     restart: "no"
     network_mode: none
     command:
