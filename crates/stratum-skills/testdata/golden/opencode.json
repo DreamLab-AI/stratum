@@ -13,7 +13,7 @@
       },
       "beta-http": {
         "headers": {
-          "X-Key": "k"
+          "X-Key": ""
         },
         "type": "remote",
         "url": "https://beta.example.org/mcp"

@@ -247,7 +247,30 @@ impl McpDef {
             }
             other => bail!(ctx(&format!("unknown type `{other}`"))),
         }
+        // A profile holds the names of secrets, never the values: every
+        // header and environment value must say where its secret comes from.
+        for (what, map) in [("headers", &self.headers), ("env", &self.env)] {
+            for (key, value) in map {
+                ensure!(
+                    !env_refs(value).is_empty(),
+                    ctx(&format!(
+                        "`{what}.{key}` is a literal value; secrets are referenced by name, \
+                         so write `${{NAME}}` (alone or inside the text) and set NAME in the environment"
+                    ))
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// The environment variable names referenced from `headers` and `env`
+    /// values, sorted.
+    fn referenced_env(&self) -> BTreeSet<String> {
+        self.headers
+            .values()
+            .chain(self.env.values())
+            .flat_map(|v| env_refs(v))
+            .collect()
     }
 
     /// The server this declares, with `${VAR}` expanded from the environment.
@@ -270,6 +293,24 @@ impl McpDef {
             },
         }
     }
+}
+
+/// The names in the `${NAME}` references of a value (valid environment
+/// variable names only).
+fn env_refs(value: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut rest = value;
+    while let Some(i) = rest.find("${") {
+        let Some(j) = rest[i + 2..].find('}') else {
+            break;
+        };
+        let name = &rest[i + 2..i + 2 + j];
+        if valid_env_name(name) {
+            out.insert(name.to_owned());
+        }
+        rest = &rest[i + 3 + j..];
+    }
+    out
 }
 
 /// Instruction text for one or more harnesses.
@@ -322,6 +363,19 @@ pub(crate) struct Feature {
     pub(crate) hooks: Vec<Hook>,
     /// Harness settings.
     pub(crate) settings: Vec<Setting>,
+}
+
+impl Feature {
+    /// Every environment variable name the feature depends on: the ones it
+    /// declares in `env`, then the ones its servers' `headers` and `env`
+    /// values reference. Names only; no duplicates.
+    pub(crate) fn referenced_env(&self) -> Vec<String> {
+        let mut names = self.env.clone();
+        let referenced: BTreeSet<String> =
+            self.mcp.values().flat_map(McpDef::referenced_env).collect();
+        names.extend(referenced.into_iter().filter(|n| !self.env.contains(n)));
+        names
+    }
 }
 
 /// Who owns a contested settings slot.
@@ -506,9 +560,14 @@ pub(crate) fn valid_feature_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// `servers` is reserved: it is the table `OpenCode` keeps its servers in
+/// (`mcp.servers`), so a server of that name could not be told from it.
+pub(crate) const RESERVED_SERVER_NAME: &str = "servers";
+
 fn valid_server_name(name: &str) -> bool {
     let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+    name != RESERVED_SERVER_NAME
+        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && name.len() <= 64
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
@@ -868,6 +927,13 @@ impl Feature {
         }
         for (server, def) in &raw.mcp {
             ensure!(
+                server != RESERVED_SERVER_NAME,
+                "{}",
+                ctx(&format!(
+                    "mcp server name `{server}` is reserved (OpenCode keeps its servers in a table of that name)"
+                ))
+            );
+            ensure!(
                 valid_server_name(server),
                 "{}",
                 ctx(&format!(
@@ -1159,5 +1225,43 @@ value = ["/bin/other"]
             .expect("clash");
         assert_eq!(c.features, ["alpha", "registry"]);
         assert!(a.contested_servers.contains("alpha"));
+    }
+
+    fn with_mcp(body: &str) -> String {
+        format!(
+            "schema = \"stratum-profile/1\"\n\n[[feature]]\nname = \"a\"\n\n[feature.mcp.x]\n{body}\n"
+        )
+    }
+
+    #[test]
+    fn m1_a_literal_header_or_env_value_is_rejected_and_a_reference_is_accepted() {
+        let literal_header = with_mcp(
+            "type = \"http\"\nurl = \"https://x\"\nheaders = { Authorization = \"Bearer sk-live-abc\" }",
+        );
+        let err = format!(
+            "{:#}",
+            Profile::parse(&literal_header).expect_err("rejected")
+        );
+        assert!(err.contains("secrets are referenced by name"), "{err}");
+        assert!(err.contains("Authorization"), "{err}");
+        assert!(
+            !err.contains("sk-live-abc"),
+            "the value is not echoed: {err}"
+        );
+        let literal_env =
+            with_mcp("command = \"/bin/x\"\nenv = { TOKEN = \"abc\", OTHER = \"${SET_ME}\" }");
+        let err = format!("{:#}", Profile::parse(&literal_env).expect_err("rejected"));
+        assert!(
+            err.contains("secrets are referenced by name") && err.contains("TOKEN"),
+            "{err}"
+        );
+        assert!(!err.contains("OTHER"), "{err}");
+        let empty_ref = with_mcp("command = \"/bin/x\"\nenv = { TOKEN = \"${}\" }");
+        assert!(Profile::parse(&empty_ref).is_err(), "`${{}}` names nothing");
+        let ok = with_mcp(
+            "type = \"http\"\nurl = \"https://x\"\nheaders = { Authorization = \"Bearer ${X_TOKEN}\", Key = \"${X_KEY}\" }",
+        );
+        let p = Profile::parse(&ok).expect("references are accepted");
+        assert_eq!(p.features[0].referenced_env(), ["X_KEY", "X_TOKEN"]);
     }
 }

@@ -15,8 +15,9 @@
 //!   owner's and is left alone and reported. (The previous value is not
 //!   saved and restored: an owner-set key is never overwritten, so there is
 //!   nothing to restore.)
-//! - A hook is identified by the hash of the matcher group written, and only
-//!   such groups are ever removed.
+//! - A hook is identified by its event and the hash of the matcher group
+//!   written, with a count of copies: no more copies are removed than the
+//!   ledger records, and a group the owner already has is left to them.
 //!
 //! `serde_json` here keeps object keys sorted, so a JSON file the projector
 //! rewrites comes back with sorted keys. Values are untouched.
@@ -242,8 +243,14 @@ fn object_at<'a>(root: &'a mut Value, key: &str) -> &'a mut Map<String, Value> {
 /// A document that settings can be read from and written into by dotted path.
 trait Tree {
     fn get(&self, path: &[&str]) -> Option<Value>;
-    fn set(&mut self, path: &[&str], value: &Value) -> Result<()>;
+    /// Writes the value, making missing parents; returns the dotted paths of
+    /// the parents it had to make, outermost first.
+    fn set(&mut self, path: &[&str], value: &Value) -> Result<Vec<String>>;
+    /// Removes the key and nothing else.
     fn remove(&mut self, path: &[&str]);
+    /// Removes the table or object at `path` if it is empty. True when
+    /// nothing is left there (removed, or it was not there).
+    fn prune_empty(&mut self, path: &[&str]) -> bool;
 }
 
 impl Tree for Value {
@@ -255,7 +262,7 @@ impl Tree for Value {
         Some(cur.clone())
     }
 
-    fn set(&mut self, path: &[&str], value: &Value) -> Result<()> {
+    fn set(&mut self, path: &[&str], value: &Value) -> Result<Vec<String>> {
         if !self.is_object() {
             bail!("the file is not a JSON object");
         }
@@ -268,38 +275,56 @@ impl Tree for Value {
                 None => break,
             }
         }
+        let mut created = Vec::new();
         let mut cur = self;
-        for seg in &path[..path.len() - 1] {
+        for (i, seg) in path[..path.len() - 1].iter().enumerate() {
             let Some(map) = cur.as_object_mut() else {
                 bail!("`{seg}` is not an object")
             };
+            if !map.contains_key(*seg) {
+                created.push(path[..=i].join("."));
+            }
             cur = map.entry(*seg).or_insert_with(|| json!({}));
         }
         let Some(map) = cur.as_object_mut() else {
             bail!("the parent is not an object")
         };
         map.insert(path[path.len() - 1].to_owned(), value.clone());
-        Ok(())
+        Ok(created)
     }
 
     fn remove(&mut self, path: &[&str]) {
-        fn go(v: &mut Value, path: &[&str]) -> bool {
-            let Some(map) = v.as_object_mut() else {
-                return false;
-            };
-            if path.len() == 1 {
-                return map.remove(path[0]).is_some();
+        let mut cur = self;
+        for seg in &path[..path.len() - 1] {
+            match cur.as_object_mut().and_then(|o| o.get_mut(*seg)) {
+                Some(next) => cur = next,
+                None => return,
             }
-            let Some(child) = map.get_mut(path[0]) else {
-                return false;
-            };
-            let removed = go(child, &path[1..]);
-            if removed && child.as_object().is_some_and(Map::is_empty) {
-                map.remove(path[0]);
-            }
-            removed
         }
-        go(self, path);
+        if let Some(map) = cur.as_object_mut() {
+            map.remove(path[path.len() - 1]);
+        }
+    }
+
+    fn prune_empty(&mut self, path: &[&str]) -> bool {
+        let mut cur = self;
+        for seg in &path[..path.len() - 1] {
+            match cur.as_object_mut().and_then(|o| o.get_mut(*seg)) {
+                Some(next) => cur = next,
+                None => return true,
+            }
+        }
+        let Some(map) = cur.as_object_mut() else {
+            return true;
+        };
+        match map.get(path[path.len() - 1]) {
+            None => true,
+            Some(Value::Object(o)) if o.is_empty() => {
+                map.remove(path[path.len() - 1]);
+                true
+            }
+            Some(_) => false,
+        }
     }
 }
 
@@ -380,7 +405,7 @@ impl Tree for toml_edit::DocumentMut {
         cur.get(path[path.len() - 1]).map(item_to_json)
     }
 
-    fn set(&mut self, path: &[&str], value: &Value) -> Result<()> {
+    fn set(&mut self, path: &[&str], value: &Value) -> Result<Vec<String>> {
         let new = json_to_value(value)?;
         let mut probe: &dyn toml_edit::TableLike = self.as_table();
         for seg in &path[..path.len() - 1] {
@@ -392,10 +417,12 @@ impl Tree for toml_edit::DocumentMut {
                 None => break,
             }
         }
+        let mut created = Vec::new();
         let mut cur: &mut dyn toml_edit::TableLike = self.as_table_mut();
-        for seg in &path[..path.len() - 1] {
+        for (i, seg) in path[..path.len() - 1].iter().enumerate() {
             if cur.get(seg).is_none() {
                 cur.insert(seg, toml_edit::Item::Table(toml_edit::Table::new()));
+                created.push(path[..=i].join("."));
             }
             cur = cur
                 .get_mut(seg)
@@ -403,28 +430,51 @@ impl Tree for toml_edit::DocumentMut {
                 .context("not a table")?;
         }
         cur.insert(path[path.len() - 1], toml_edit::value(new));
-        Ok(())
+        Ok(created)
     }
 
     fn remove(&mut self, path: &[&str]) {
-        fn go(t: &mut dyn toml_edit::TableLike, path: &[&str]) -> bool {
-            if path.len() == 1 {
-                return t.remove(path[0]).is_some();
-            }
-            let Some(child) = t
-                .get_mut(path[0])
+        let mut cur: &mut dyn toml_edit::TableLike = self.as_table_mut();
+        for seg in &path[..path.len() - 1] {
+            match cur
+                .get_mut(seg)
                 .and_then(toml_edit::Item::as_table_like_mut)
-            else {
-                return false;
-            };
-            let removed = go(child, &path[1..]);
-            if removed && child.is_empty() {
-                t.remove(path[0]);
+            {
+                Some(next) => cur = next,
+                None => return,
             }
-            removed
         }
-        go(self.as_table_mut(), path);
+        cur.remove(path[path.len() - 1]);
     }
+
+    fn prune_empty(&mut self, path: &[&str]) -> bool {
+        let mut cur: &mut dyn toml_edit::TableLike = self.as_table_mut();
+        for seg in &path[..path.len() - 1] {
+            match cur
+                .get_mut(seg)
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                Some(next) => cur = next,
+                None => return true,
+            }
+        }
+        match cur.get(path[path.len() - 1]) {
+            None => true,
+            Some(item)
+                if item
+                    .as_table_like()
+                    .is_some_and(toml_edit::TableLike::is_empty) =>
+            {
+                cur.remove(path[path.len() - 1]);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+fn depth_first(prefix: &str) -> (usize, &str) {
+    (prefix.matches('.').count(), prefix)
 }
 
 fn edit_settings<T: Tree>(
@@ -433,6 +483,9 @@ fn edit_settings<T: Tree>(
     old: &BTreeMap<String, SettingRecord>,
     acc: &mut Acc<'_>,
 ) {
+    // Parents the projector made for keys that are going away: pruned at the
+    // end, once every key of this run is out, if nothing is left in them.
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
     let keys: BTreeSet<&String> = desired.keys().chain(old.keys()).collect();
     for key in keys {
         let path: Vec<&str> = key.split('.').collect();
@@ -457,24 +510,40 @@ fn edit_settings<T: Tree>(
                     acc.refuse(&who, format!("setting {key}"), reason);
                     continue;
                 }
+                let mut created: Vec<String> = if ours {
+                    old.get(key)
+                        .map(|r| r.created_parents.clone())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 if current.as_ref() != Some(&claim.value) {
-                    if let Err(e) = doc.set(&path, &claim.value) {
-                        acc.refuse(&who, format!("setting {key}"), &format!("{e:#}"));
-                        continue;
+                    match doc.set(&path, &claim.value) {
+                        Ok(made) => created.extend(made),
+                        Err(e) => {
+                            acc.refuse(&who, format!("setting {key}"), &format!("{e:#}"));
+                            continue;
+                        }
                     }
                 }
+                created.sort_by(|a, b| depth_first(a).cmp(&depth_first(b)));
+                created.dedup();
                 acc.entries.settings.insert(
                     key.clone(),
                     SettingRecord {
                         features: claim.features.clone(),
                         sha256: hash_json(&claim.value),
                         previous_sha256: None,
+                        created_parents: created,
                     },
                 );
             }
             None => {
                 if ours {
                     doc.remove(&path);
+                    if let Some(rec) = old.get(key) {
+                        candidates.extend(rec.created_parents.iter().cloned());
+                    }
                 } else if let (Some(rec), Some(_)) = (old.get(key), &current) {
                     acc.refuse(
                         &rec.features.join(","),
@@ -485,12 +554,44 @@ fn edit_settings<T: Tree>(
             }
         }
     }
+    let mut ordered: Vec<String> = candidates.into_iter().collect();
+    ordered.sort_by(|a, b| depth_first(b).cmp(&depth_first(a)));
+    for prefix in ordered {
+        let segs: Vec<&str> = prefix.split('.').collect();
+        if doc.prune_empty(&segs) {
+            continue;
+        }
+        // Something still lives in it. If one of our keys does, that key
+        // now answers for the parent; otherwise the owner's content does.
+        let inside = format!("{prefix}.");
+        if let Some(rec) = acc
+            .entries
+            .settings
+            .iter_mut()
+            .find(|(k, _)| k.starts_with(&inside))
+            .map(|(_, rec)| rec)
+        {
+            if !rec.created_parents.contains(&prefix) {
+                rec.created_parents.push(prefix);
+                rec.created_parents
+                    .sort_by(|a, b| depth_first(a).cmp(&depth_first(b)));
+            }
+        }
+    }
 }
 
 // ---- hooks ----------------------------------------------------------------
 
 fn edit_hooks(root: &mut Value, desired: &[HookEntry], old: &[HookRecord], acc: &mut Acc<'_>) {
-    let ours: BTreeSet<&str> = old.iter().map(|h| h.hash.as_str()).collect();
+    // How many copies of each group, per event, the ledger says were added.
+    // Two identical groups in one list cannot be told apart, so the ledger's
+    // count says how many of them are ours; the rest are the owner's.
+    let mut recorded: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for h in old {
+        *recorded
+            .entry((h.event.as_str(), h.hash.as_str()))
+            .or_default() += 1;
+    }
     let events: BTreeSet<&str> = desired
         .iter()
         .map(|h| h.event.as_str())
@@ -513,17 +614,53 @@ fn edit_hooks(root: &mut Value, desired: &[HookEntry], old: &[HookRecord], acc: 
             }
             continue;
         };
+        // Ours are appended after the owner's, so of equal groups the last
+        // ones are ours, and never more than the ledger recorded.
+        let hashes: Vec<String> = list.iter().map(hash_json).collect();
+        let mut budget: BTreeMap<&str, usize> = recorded
+            .iter()
+            .filter(|((e, _), _)| *e == event)
+            .map(|((_, hash), n)| (*hash, *n))
+            .collect();
+        let mut is_ours = vec![false; list.len()];
+        for (i, hash) in hashes.iter().enumerate().rev() {
+            if let Some(n) = budget.get_mut(hash.as_str()).filter(|n| **n > 0) {
+                *n -= 1;
+                is_ours[i] = true;
+            }
+        }
+        let owners: BTreeSet<&str> = hashes
+            .iter()
+            .zip(&is_ours)
+            .filter(|(_, ours)| !**ours)
+            .map(|(h, _)| h.as_str())
+            .collect();
+        let mut to_add: Vec<&HookEntry> = Vec::new();
+        for h in wanted {
+            if owners.contains(h.hash().as_str()) {
+                acc.refuse(
+                    &h.feature,
+                    format!("hook {event}"),
+                    "the owner already has an identical hook group; it is theirs and is not duplicated",
+                );
+            } else {
+                to_add.push(h);
+            }
+        }
         let present: Vec<&Value> = list
             .iter()
-            .filter(|g| ours.contains(hash_json(g).as_str()))
+            .zip(&is_ours)
+            .filter(|(_, ours)| **ours)
+            .map(|(g, _)| g)
             .collect();
-        let unchanged = present.len() == wanted.len()
-            && present.iter().zip(&wanted).all(|(a, b)| **a == b.group);
+        let unchanged = present.len() == to_add.len()
+            && present.iter().zip(&to_add).all(|(a, b)| **a == b.group);
         if !unchanged {
-            list.retain(|g| !ours.contains(hash_json(g).as_str()));
-            list.extend(wanted.iter().map(|h| h.group.clone()));
+            let mut keep = is_ours.iter().map(|ours| !ours);
+            list.retain(|_| keep.next().unwrap_or(true));
+            list.extend(to_add.iter().map(|h| h.group.clone()));
         }
-        for h in wanted {
+        for h in to_add {
             acc.entries.hooks.push(HookRecord {
                 feature: h.feature.clone(),
                 event: event.to_owned(),
@@ -591,25 +728,33 @@ pub(crate) fn edit_json(
             &mut acc,
         ),
         Target::OpenCodeConfig => {
-            // OpenCode 2 keeps servers under `mcp.servers`; entries projected
-            // in the older flat `mcp.<name>` shape are removed so they cannot
-            // shadow the new ones.
+            // OpenCode 2 keeps servers under `mcp.servers`. The flat
+            // `mcp.<name>` shape is the older one, and the projector wrote it
+            // only before the ledger existed: those names, which a migrated
+            // ledger lists, are removed from it once. Any other flat entry is
+            // the owner's: a wanted server of that name is left to them.
             let mcp = object_at(&mut root, "mcp");
-            for name in old.servers.keys() {
+            for name in old.legacy_flat.iter().filter(|n| *n != "servers") {
                 mcp.remove(name);
             }
+            let mut wanted = desired.servers.clone();
+            wanted.retain(|name, (feature, _)| {
+                let owner_has_it = mcp.contains_key(name);
+                if owner_has_it {
+                    acc.refuse(
+                        feature,
+                        format!("server {name}"),
+                        "the owner already defines a server of this name",
+                    );
+                }
+                !owner_has_it
+            });
             let slot = mcp.entry("servers").or_insert_with(|| json!({}));
             if !slot.is_object() {
                 *slot = json!({});
             }
             if let Some(table) = slot.as_object_mut() {
-                merge_servers(
-                    table,
-                    &desired.servers,
-                    &old.servers,
-                    opencode_shape,
-                    &mut acc,
-                );
+                merge_servers(table, &wanted, &old.servers, opencode_shape, &mut acc);
             }
         }
         _ => {}
@@ -838,5 +983,126 @@ mod tests {
         let theirs =
             edit_codex("notify = [\"mine\"]\n", &desired, &Entries::default()).expect("edit");
         assert!(theirs.text.contains("mine") && theirs.refused.len() == 1);
+    }
+
+    // ---- H4: parents the owner made are the owner's ---------------------------------
+
+    fn settings(keys: &[(&str, Value)]) -> Desired {
+        let mut d = Desired::default();
+        for (k, v) in keys {
+            d.settings.insert((*k).to_owned(), claim("a", v.clone()));
+        }
+        d
+    }
+
+    #[test]
+    fn h4_codex_keeps_a_table_the_owner_made_when_our_key_in_it_goes() {
+        let owner = "[tui]\n# my tui prefs\n";
+        let desired = settings(&[("tui.theme", json!("dark"))]);
+        let e = edit_codex(owner, &desired, &Entries::default()).expect("edit");
+        assert_eq!(
+            e.entries.settings["tui.theme"].created_parents,
+            Vec::<String>::new()
+        );
+        let gone = edit_codex(&e.text, &Desired::default(), &e.entries).expect("edit");
+        let doc: toml_edit::DocumentMut = gone.text.parse().expect("toml");
+        assert!(
+            doc["tui"].is_table(),
+            "the owner's [tui] stays: {}",
+            gone.text
+        );
+        assert!(gone.text.contains("# my tui prefs"), "{}", gone.text);
+        assert!(doc["tui"]
+            .as_table()
+            .is_some_and(toml_edit::Table::is_empty));
+    }
+
+    #[test]
+    fn h4_json_keeps_an_object_the_owner_made_when_our_key_in_it_goes() {
+        let desired = settings(&[("permissions.defaultMode", json!("plan"))]);
+        let e = edit_json(
+            Target::ClaudeSettings,
+            r#"{"permissions":{}}"#,
+            &desired,
+            &Entries::default(),
+        )
+        .expect("edit");
+        let gone = edit_json(
+            Target::ClaudeSettings,
+            &e.text,
+            &Desired::default(),
+            &e.entries,
+        )
+        .expect("edit");
+        let v: Value = serde_json::from_str(&gone.text).expect("json");
+        assert_eq!(v, json!({"permissions": {}}));
+    }
+
+    #[test]
+    fn h4_parents_we_made_go_with_the_last_key_in_them_in_either_order() {
+        let both = settings(&[
+            ("permissions.allow", json!(["a"])),
+            ("permissions.deny", json!(["b"])),
+        ]);
+        let e = edit_json(Target::ClaudeSettings, "{}", &both, &Entries::default()).expect("edit");
+        // Both at once.
+        let gone = edit_json(
+            Target::ClaudeSettings,
+            &e.text,
+            &Desired::default(),
+            &e.entries,
+        )
+        .expect("edit");
+        assert_eq!(
+            serde_json::from_str::<Value>(&gone.text).expect("json"),
+            json!({})
+        );
+        // One, then the other: the parent is handed to the key that stays.
+        for (keep, drop) in [
+            ("permissions.deny", "permissions.allow"),
+            ("permissions.allow", "permissions.deny"),
+        ] {
+            let mut only = Desired::default();
+            only.settings
+                .insert(keep.to_owned(), both.settings[keep].clone());
+            let step = edit_json(Target::ClaudeSettings, &e.text, &only, &e.entries).expect("edit");
+            let v: Value = serde_json::from_str(&step.text).expect("json");
+            assert!(v["permissions"]
+                .get(drop.rsplit('.').next().expect("leaf"))
+                .is_none());
+            let end = edit_json(
+                Target::ClaudeSettings,
+                &step.text,
+                &Desired::default(),
+                &step.entries,
+            )
+            .expect("edit");
+            assert_eq!(
+                serde_json::from_str::<Value>(&end.text).expect("json"),
+                json!({}),
+                "keeping {keep} then dropping it leaves nothing behind"
+            );
+        }
+    }
+
+    #[test]
+    fn h4_a_ledger_without_the_field_means_the_projector_created_no_parents() {
+        let rec: SettingRecord = serde_json::from_str(r#"{"features":["a"],"sha256":"x"}"#)
+            .expect("an older ledger's record");
+        assert_eq!(rec.created_parents, Vec::<String>::new());
+        let desired = settings(&[("permissions.defaultMode", json!("plan"))]);
+        let e =
+            edit_json(Target::ClaudeSettings, "{}", &desired, &Entries::default()).expect("edit");
+        let mut old = e.entries.clone();
+        if let Some(r) = old.settings.get_mut("permissions.defaultMode") {
+            r.created_parents.clear();
+        }
+        let gone =
+            edit_json(Target::ClaudeSettings, &e.text, &Desired::default(), &old).expect("edit");
+        assert_eq!(
+            serde_json::from_str::<Value>(&gone.text).expect("json"),
+            json!({"permissions": {}}),
+            "no record of creating it, so it is left"
+        );
     }
 }

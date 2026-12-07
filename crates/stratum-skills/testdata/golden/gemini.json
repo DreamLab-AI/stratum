@@ -11,7 +11,7 @@
     },
     "beta-http": {
       "headers": {
-        "X-Key": "k"
+        "X-Key": ""
       },
       "httpUrl": "https://beta.example.org/mcp"
     },

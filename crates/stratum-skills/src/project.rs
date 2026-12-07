@@ -48,7 +48,8 @@
 //! of the same name, or a settings key the owner set (or changed after it was
 //! written), is left alone and reported. The ledger is written before a file
 //! is changed (with both the old and the new entries) and again after, so an
-//! interrupted run can still be undone.
+//! interrupted run can still be undone. A run holds an exclusive lock beside
+//! the ledger, so two attaches never interleave.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -235,7 +236,7 @@ fn judge_features(
             .filter_map(|r| reach(r).err().map(|why| format!("{r}: {why}")))
             .collect();
         let env_missing = f
-            .env
+            .referenced_env()
             .iter()
             .filter(|n| std::env::var(n).map_or(true, |v| v.is_empty()))
             .cloned()
@@ -413,6 +414,9 @@ fn plan(
 /// [`Report::clashes`], nothing is written for its slot, and the caller
 /// decides what to do about it.
 pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
+    // Held until the run ends. Taken before anything is read, so a run that
+    // waited sees what the run before it left.
+    let _lock = RunLock::take(inputs.paths.ledger)?;
     let registry_bytes = fs::read(inputs.paths.registry)
         .with_context(|| format!("read {}", inputs.paths.registry.display()))?;
     let servers = read_registry(inputs.paths.registry)?;
@@ -425,7 +429,12 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
         })
         .transpose()?;
     let index = Index::read(inputs.paths.store)?;
-    let mut ledger = Ledger::read(inputs.paths.ledger)?;
+    let sse: BTreeSet<String> = servers
+        .iter()
+        .filter(|(_, s)| matches!(s, Server::Sse { .. }))
+        .map(|(n, _)| n.clone())
+        .collect();
+    let mut ledger = Ledger::read(inputs.paths.ledger, &sse)?;
     let on_disk = fs::read_to_string(inputs.paths.ledger).unwrap_or_default();
 
     let mut plan = plan(
@@ -499,6 +508,41 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
     Ok(out)
 }
 
+/// An exclusive `flock` on `<ledger>.lock`, beside the ledger, held for a
+/// whole run. Two attaches that start together would otherwise both read the
+/// same ledger, and the second would take what the first wrote for the
+/// owner's. The second run waits (blocking, not an error) and then starts from
+/// the first's result. The lock goes when the value is dropped or the process
+/// exits; the lock file is never removed.
+struct RunLock {
+    _file: fs::File,
+}
+
+impl RunLock {
+    fn take(ledger: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut name = ledger.as_os_str().to_owned();
+        name.push(".lock");
+        let path = PathBuf::from(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("lock {}", path.display()))?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// Writes the ledger when its text changes.
 struct LedgerSaver<'a> {
     path: &'a Path,
@@ -534,8 +578,14 @@ fn apply_target(
         return Ok(Vec::new());
     }
     let path = home.join(target.rel());
-    let existed = path.exists();
-    let text = fs::read_to_string(&path).unwrap_or_default();
+    // Only a file that is not there is empty. One that is there and cannot
+    // be read (not UTF-8, no permission, a directory) is the owner's, and
+    // treating it as empty would overwrite it with only our content.
+    let (existed, text) = match fs::read_to_string(&path) {
+        Ok(t) => (true, t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
     let mut edited: Edited = match target {
         Target::CodexConfig => edit_codex(&text, desired, &old)?,
         Target::ClaudeMd | Target::CodexMd => {
@@ -657,17 +707,55 @@ fn unique(path: &Path) -> PathBuf {
 }
 
 /// Writes through any symlink (the harness homes are links into the
-/// persistent auth directory), atomically, mode 0600.
+/// persistent auth directory), atomically.
+///
+/// The temporary file is created exclusively, under a name no other write
+/// shares, with mode 0600 from the first byte, so content that may hold
+/// expanded secrets is never readable by anyone else while it is written. Just
+/// before the rename it is given the mode of the file it replaces (0600 for a
+/// new file).
 fn write_file(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
     let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(parent) = real.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = real.with_extension("stratum-tmp");
-    fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, &real).with_context(|| format!("place {}", real.display()))?;
-    Ok(())
+    let mode = fs::metadata(&real).map_or(0o600, |m| m.permissions().mode() & 0o7777);
+    let name = real
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    let (tmp, mut file) = loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = real.with_file_name(format!(".{name}.{}.{n}.stratum-tmp", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("create {}", tmp.display())),
+        }
+    };
+    let written = file
+        .write_all(text.as_bytes())
+        // The mode the final file is to have: the replaced file's, if any.
+        .and_then(|()| file.set_permissions(fs::Permissions::from_mode(mode)))
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
+    fs::rename(&tmp, &real).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("place {}", real.display()))
+    })
 }
 
 #[cfg(test)]

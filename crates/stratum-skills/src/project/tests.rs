@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::os::unix::net::UnixListener;
 
+use std::fmt::Write as _;
+
 use super::*;
 use crate::edit::Desired;
 
@@ -51,7 +53,7 @@ name = "beta"
 [feature.mcp.beta-http]
 type = "http"
 url = "https://beta.example.org/mcp"
-headers = { X-Key = "k" }
+headers = { X-Key = "${STRATUM_TEST_SURELY_UNSET_BETA_KEY}" }
 
 [[feature.instruction]]
 harness = "codex"
@@ -325,13 +327,13 @@ fn removing_a_feature_removes_exactly_its_entries() {
     fx.run(Some(TWO_FEATURES), &[ALPHA_SOCK]);
     let both = fx.snapshot();
     fx.run(Some(ALPHA_ONLY), &[ALPHA_SOCK]);
-    // The result is what a fresh workspace with only alpha would hold.
+    // The result is what a fresh workspace with only alpha would hold, the
+    // ledger included.
     let fresh = Fx::seeded();
     fresh.run(Some(ALPHA_ONLY), &[ALPHA_SOCK]);
     for ((rel, got), (_, want)) in fx.snapshot().iter().zip(fresh.snapshot()) {
-        if rel != "ledger.json" {
-            assert_eq!(got, &want, "{rel}");
-        }
+        // The ledger too: the same files and the same record of them.
+        assert_eq!(got, &want, "{rel}");
     }
     // Beta's marks are gone; alpha's and the owner's are not.
     let ours = fx.read(".claude/settings.json");
@@ -363,15 +365,16 @@ fn removing_a_feature_removes_exactly_its_entries() {
     // JSON the projector has rewritten comes back with sorted keys and
     // indentation, so compare it as values; everything else as bytes.
     for ((rel, got), (_, want)) in fx.snapshot().iter().zip(bare.snapshot()) {
-        if std::path::Path::new(rel)
+        if rel == "ledger.json" {
+            assert_eq!(got, &want, "the ledger after the profile is dropped");
+        } else if std::path::Path::new(rel)
             .extension()
             .is_some_and(|e| e == "json")
-            && rel != "ledger.json"
         {
             let got: Value = serde_json::from_str(got).expect("json");
             let want: Value = serde_json::from_str(&want).expect("json");
             assert_eq!(got, want, "{rel} after the profile is dropped");
-        } else if rel != "ledger.json" {
+        } else {
             assert_eq!(got, &want, "{rel} after the profile is dropped");
         }
     }
@@ -510,7 +513,15 @@ fn an_omitted_owner_leaves_the_slot_empty_and_says_so() {
 fn a_feature_whose_service_does_not_answer_is_omitted_whole_and_returns_when_it_does() {
     let fx = Fx::seeded();
     let sock = fx.dir.path().join("alpha.sock");
-    let profile = TWO_FEATURES.replace("/run/sidecars/alpha.sock", &sock.display().to_string());
+    // A real value for a variable the omitted feature's server references.
+    let secret = "t1-surely-set-secret-9f3a7c";
+    std::env::set_var("STRATUM_TEST_T1_SECRET", secret);
+    let profile = TWO_FEATURES
+        .replace("/run/sidecars/alpha.sock", &sock.display().to_string())
+        .replace(
+            "[feature.mcp.alpha-memory]\n",
+            "[feature.mcp.alpha-memory]\nenv = { TOKEN = \"${STRATUM_TEST_T1_SECRET}\" }\n",
+        );
     let reach = |r: &Requirement| crate::reach::probe(&fx.dir.path().join("sidecars"), r);
     let out = fx.run_with(Some(&profile), &reach).expect("project");
     let alpha = out
@@ -552,10 +563,11 @@ fn a_feature_whose_service_does_not_answer_is_omitted_whole_and_returns_when_it_
         .advisories()
         .iter()
         .any(|l| l.contains("feature `alpha` omitted")));
-    assert!(
-        !report.to_string().contains("surely-set-secret"),
-        "values never appear"
-    );
+    for rel in WRITTEN {
+        assert!(!fx.read(rel).contains(secret), "{rel} holds the value");
+    }
+    assert!(!fx.read("../report.json").contains(secret));
+    assert!(!out.advisories().join("\n").contains(secret));
 
     let _listener = UnixListener::bind(&sock).expect("bind");
     let out = fx.run_with(Some(&profile), &reach).expect("project");
@@ -566,6 +578,13 @@ fn a_feature_whose_service_does_not_answer_is_omitted_whole_and_returns_when_it_
         .all(|f| f.status == Status::Applied));
     assert!(fx.read(".claude.json").contains("alpha-memory"));
     assert!(fx.read(".claude/settings.json").contains("alpha-stop"));
+    // Once applied the value is projected into the server's own entry, which
+    // shows the check above could have failed; the report and ledger still
+    // hold names only.
+    assert!(fx.read(".claude.json").contains(secret));
+    assert!(!fx.read("../report.json").contains(secret));
+    assert!(!fx.read("ledger.json").contains(secret));
+    assert!(!out.advisories().join("\n").contains(secret));
 }
 
 #[test]
@@ -661,8 +680,14 @@ fn the_old_state_file_is_migrated_without_losing_ownership() {
         r#"{"mcp":{"skills":{"type":"local","command":["flat"]},"mine":{"type":"local","command":["theirs"]}}}"#,
     );
     fx.put(
+        ".codex/config.toml",
+        "[mcp_servers.browser-gpu]\ncommand = \"theirs\"\n",
+    );
+    // `browser-gpu` is SSE in the registry: the old state file listed it, but
+    // Codex never received it.
+    fx.put(
         "ledger.json",
-        r#"{"servers":["skills","dropped","email-gateway"]}"#,
+        r#"{"servers":["skills","dropped","email-gateway","browser-gpu"]}"#,
     );
     let out = fx.run(None, &[]);
     assert!(out.report.refused.is_empty(), "{:?}", out.report.refused);
@@ -694,6 +719,15 @@ fn the_old_state_file_is_migrated_without_losing_ownership() {
             .get("browser-gpu")
             .is_none(),
         "codex never got the SSE server"
+    );
+    assert_eq!(
+        ledger["files"][".claude.json"]["servers"]["browser-gpu"], "registry",
+        "the files that did get it still own it"
+    );
+    assert!(
+        fx.read(".codex/config.toml")
+            .contains("command = \"theirs\""),
+        "the owner's Codex table of that name survives the migration"
     );
 }
 
@@ -838,8 +872,19 @@ fn codex_keeps_an_owner_entry_that_shares_a_name_with_an_sse_registry_server() {
     let dir = tempfile::tempdir().expect("tempdir");
     let p = dir.path().join("config.toml");
     fs::write(&p, "[mcp_servers.browser-gpu]\ncommand = \"theirs\"\n").expect("write");
-    // Codex never received `browser-gpu`, so it is not in the ledger there.
-    write_servers(&p, Target::CodexConfig, &["skills".to_owned()]);
+    // The old state listed `browser-gpu`; what migration gives Codex is the
+    // ledger there, not a hand-made list.
+    let old_state: Value =
+        serde_json::from_str(r#"{"servers":["skills","browser-gpu"]}"#).expect("json");
+    let sse = BTreeSet::from(["browser-gpu".to_owned()]);
+    let migrated = crate::ledger::Ledger::migrate(&old_state, &sse).expect("migrate");
+    let previous: Vec<String> = migrated
+        .entries(Target::CodexConfig)
+        .servers
+        .into_keys()
+        .collect();
+    assert_eq!(previous, ["skills"]);
+    write_servers(&p, Target::CodexConfig, &previous);
     assert!(fs::read_to_string(&p).expect("read").contains("theirs"));
 }
 
@@ -874,7 +919,30 @@ fn opencode_drops_entries_it_projected_in_the_old_flat_shape() {
         r#"{"mcp":{"skills":{"type":"local","command":["x"],"enabled":true},"mine":{"type":"local","command":["y"]}}}"#,
     )
     .expect("seed");
-    write_servers(&p, Target::OpenCodeConfig, &["skills".to_owned()]);
+    // Only a migrated ledger knows which flat entries were ours.
+    let old_state: Value = serde_json::from_str(r#"{"servers":["skills"]}"#).expect("json");
+    let old = crate::ledger::Ledger::migrate(&old_state, &BTreeSet::new())
+        .expect("migrate")
+        .entries(Target::OpenCodeConfig);
+    let desired = Desired {
+        servers: registry()
+            .into_iter()
+            .map(|(n, s)| (n, (REGISTRY_FEATURE.to_owned(), s)))
+            .collect(),
+        ..Desired::default()
+    };
+    let edited = edit_json(
+        Target::OpenCodeConfig,
+        &fs::read_to_string(&p).expect("read"),
+        &desired,
+        &old,
+    )
+    .expect("edit");
+    assert!(
+        edited.entries.legacy_flat.is_empty(),
+        "the settled entries carry none"
+    );
+    fs::write(&p, edited.text).expect("write");
     let v: Value = serde_json::from_str(&fs::read_to_string(&p).expect("read")).expect("json");
     assert!(v["mcp"].get("skills").is_none(), "old flat entry removed");
     assert_eq!(
@@ -905,4 +973,340 @@ fn the_shipped_example_profile_is_valid() {
     let profile = crate::profile::Profile::parse(text).expect("example parses");
     assert_eq!(profile.analyse(&BTreeSet::new()).clashes, []);
     assert_eq!(profile.features.len(), 2);
+}
+
+// ---- review fixes ---------------------------------------------------------------------------
+
+#[test]
+fn h1_an_owner_file_that_cannot_be_read_stops_its_projection_and_is_left_as_it_was() {
+    // Not UTF-8: a Latin-1 byte in the owner's notes.
+    let fx = Fx::new();
+    let notes: &[u8] = b"# Notes caf\xe9\n";
+    fs::create_dir_all(fx.path(".claude")).expect("dir");
+    fs::write(fx.path(".claude/CLAUDE.md"), notes).expect("write");
+    let up = |_: &Requirement| Ok(());
+    let err = fx
+        .run_with(None, &up)
+        .expect_err("an unreadable file stops the run");
+    assert!(format!("{err:#}").contains("CLAUDE.md"), "{err:#}");
+    assert_eq!(fs::read(fx.path(".claude/CLAUDE.md")).expect("read"), notes);
+
+    // Not a file at all: the read fails with something other than NotFound.
+    let fx = Fx::new();
+    fs::create_dir(fx.path(".claude.json")).expect("dir");
+    assert!(fx.run_with(None, &up).is_err());
+    assert!(fx.path(".claude.json").is_dir(), "left as it was");
+}
+
+#[test]
+fn l5_an_owner_files_mode_is_kept_and_a_new_file_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    fx.put(".claude/CLAUDE.md", "# Mine\n");
+    fs::set_permissions(
+        fx.path(".claude/CLAUDE.md"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .expect("chmod");
+    fx.run(None, &[]);
+    let mode = |rel: &str| {
+        fs::metadata(fx.path(rel))
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(".claude/CLAUDE.md"), 0o644, "the owner's mode is kept");
+    assert!(fx.read(".claude/CLAUDE.md").contains("stratum:skills"));
+    assert_eq!(
+        mode(".codex/AGENTS.md"),
+        0o600,
+        "a file we create is private"
+    );
+    assert_eq!(mode("ledger.json"), 0o600);
+}
+
+#[test]
+fn m2_the_temporary_name_is_not_a_fixed_one_another_run_could_share() {
+    let fx = Fx::new();
+    // Where the old code put its temporary file for `.claude.json` and the ledger.
+    fs::create_dir(fx.path(".claude.stratum-tmp")).expect("dir");
+    fs::create_dir(fx.dir.path().join("ledger.stratum-tmp")).expect("dir");
+    fx.run(None, &[]);
+    assert!(fx.read(".claude.json").contains("skills"));
+    assert!(
+        fx.path(".claude.stratum-tmp").is_dir(),
+        "not used, not removed"
+    );
+}
+
+#[test]
+fn m2_a_second_run_waits_for_the_first_to_release_the_lock() {
+    use rustix::fs::{flock, FlockOperation};
+    let fx = Fx::new();
+    let lock_path = fx.dir.path().join("ledger.json.lock");
+    let held = fs::File::create(&lock_path).expect("lock file");
+    flock(&held, FlockOperation::LockExclusive).expect("take the lock");
+    std::thread::scope(|s| {
+        let run = s.spawn(|| {
+            let up = |_: &Requirement| Ok(());
+            fx.run_with(None, &up).map(|_| ())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !run.is_finished(),
+            "the run goes on while another holds the lock"
+        );
+        assert!(!fx.path(".claude.json").exists(), "and has written nothing");
+        flock(&held, FlockOperation::Unlock).expect("release");
+        run.join().expect("thread").expect("project");
+    });
+    assert!(fx.read(".claude.json").contains("skills"));
+}
+
+#[test]
+fn m3_the_first_run_after_migration_keeps_an_owner_codex_table_that_shares_an_sse_name() {
+    let fx = Fx::new();
+    // The old code listed every registry name, the SSE one too, in its state
+    // file, but never wrote the SSE one into Codex.
+    fx.put("ledger.json", r#"{"servers":["skills","browser-gpu"]}"#);
+    fx.put(
+        ".codex/config.toml",
+        "[mcp_servers.browser-gpu]\ncommand = \"theirs\"\n",
+    );
+    fx.run(None, &[]);
+    assert!(
+        fx.read(".codex/config.toml")
+            .contains("command = \"theirs\""),
+        "{}",
+        fx.read(".codex/config.toml")
+    );
+    fx.run(None, &[]);
+    assert!(fx
+        .read(".codex/config.toml")
+        .contains("command = \"theirs\""));
+}
+
+const OPENCODE_OWNER_SERVERS: &str =
+    r#"{"mcp":{"servers":{"mine":{"type":"local","command":["theirs"]}}}}"#;
+
+fn one_server_profile(name: &str) -> String {
+    format!(
+        "schema = \"stratum-profile/1\"\n\n[[feature]]\nname = \"alpha\"\n\n[feature.mcp.{name}]\ncommand = \"/bin/x\"\n"
+    )
+}
+
+#[test]
+fn h2_a_server_named_servers_is_rejected_so_it_cannot_delete_the_owners_table() {
+    let fx = Fx::new();
+    fx.put(".config/opencode/opencode.json", OPENCODE_OWNER_SERVERS);
+    let up = |_: &Requirement| Ok(());
+    let err = fx
+        .run_with(Some(&one_server_profile("servers")), &up)
+        .expect_err("`servers` is reserved");
+    assert!(format!("{err:#}").contains("servers"), "{err:#}");
+    assert_eq!(
+        fx.read(".config/opencode/opencode.json"),
+        OPENCODE_OWNER_SERVERS,
+        "nothing was written"
+    );
+    // The registry may not use the name either.
+    fs::write(
+        fx.dir.path().join("registry.json"),
+        r#"{"mcpServers":{"servers":{"command":"x"}}}"#,
+    )
+    .expect("registry");
+    assert!(fx.run_with(None, &up).is_err());
+    assert_eq!(
+        fx.read(".config/opencode/opencode.json"),
+        OPENCODE_OWNER_SERVERS
+    );
+}
+
+#[test]
+fn h2_an_owner_flat_opencode_entry_is_a_conflict_and_survives_every_run() {
+    let fx = Fx::new();
+    let owner = r#"{"mcp":{"foo":{"type":"local","command":["theirs"]}}}"#;
+    fx.put(".config/opencode/opencode.json", owner);
+    let out = fx.run(Some(&one_server_profile("foo")), &[]);
+    assert!(
+        out.report
+            .refused
+            .iter()
+            .any(|r| r.what == "server foo" && r.file.contains("opencode")),
+        "{:?}",
+        out.report.refused
+    );
+    let first = fx.snapshot();
+    fx.run(Some(&one_server_profile("foo")), &[]);
+    assert_eq!(fx.snapshot(), first, "run 2 equals run 1");
+    let mcp = &fx.json(".config/opencode/opencode.json")["mcp"];
+    assert_eq!(mcp["foo"]["command"][0], "theirs");
+    assert!(
+        mcp["servers"].get("foo").is_none(),
+        "nothing shadows theirs"
+    );
+    fx.run(None, &[]);
+    assert_eq!(
+        fx.json(".config/opencode/opencode.json")["mcp"]["foo"]["command"][0],
+        "theirs",
+        "still theirs once the feature is gone"
+    );
+}
+
+#[test]
+fn h2_a_ledger_that_lists_servers_never_removes_the_owners_table() {
+    // An old state file from before the name was reserved.
+    let fx = Fx::new();
+    fx.put(".config/opencode/opencode.json", OPENCODE_OWNER_SERVERS);
+    fx.put("ledger.json", r#"{"servers":["servers"]}"#);
+    fx.run(None, &[]);
+    assert_eq!(
+        fx.json(".config/opencode/opencode.json")["mcp"]["servers"]["mine"]["command"][0],
+        "theirs"
+    );
+}
+
+fn hook_profile(features: &[(&str, &str, &str)]) -> String {
+    let mut out = String::from("schema = \"stratum-profile/1\"\n");
+    for (name, event, command) in features {
+        let _ = write!(
+            out,
+            "\n[[feature]]\nname = \"{name}\"\n\n[[feature.hook]]\nharness = \"claude\"\nevent = \"{event}\"\ncommand = \"{command}\"\ntimeout = 5\n"
+        );
+    }
+    out
+}
+
+const OWNER_STOP: &str =
+    r#"{"hooks":{"Stop":[{"hooks":[{"command":"/bin/h","timeout":5,"type":"command"}]}]}}"#;
+const OWNER_PRE: &str =
+    r#"{"hooks":{"PreToolUse":[{"hooks":[{"command":"/bin/h","timeout":5,"type":"command"}]}]}}"#;
+
+fn hook_count(fx: &Fx, event: &str) -> usize {
+    fx.json(".claude/settings.json")["hooks"][event]
+        .as_array()
+        .map_or(0, Vec::len)
+}
+
+#[test]
+fn h3_a_hook_group_the_owner_already_has_is_left_to_them_reported_and_never_duplicated() {
+    let fx = Fx::new();
+    fx.put(".claude/settings.json", OWNER_STOP);
+    let profile = hook_profile(&[("alpha", "Stop", "/bin/h")]);
+    let out = fx.run(Some(&profile), &[]);
+    assert!(
+        out.report.refused.iter().any(|r| r.what == "hook Stop"),
+        "{:?}",
+        out.report.refused
+    );
+    assert_eq!(hook_count(&fx, "Stop"), 1);
+    let first = fx.snapshot();
+    fx.run(Some(&profile), &[]);
+    assert_eq!(fx.snapshot(), first, "run 2 is byte-identical to run 1");
+    fx.run(None, &[]);
+    assert_eq!(
+        hook_count(&fx, "Stop"),
+        1,
+        "the owner's hook survives the feature"
+    );
+    assert_eq!(
+        fx.json(".claude/settings.json")["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "/bin/h"
+    );
+}
+
+#[test]
+fn h3_an_identical_group_under_another_event_is_not_ours() {
+    let fx = Fx::new();
+    fx.put(".claude/settings.json", OWNER_PRE);
+    // alpha's Stop group is byte-identical to the owner's PreToolUse group,
+    // and alpha also has a PreToolUse hook, so that event is visited.
+    let profile = hook_profile(&[
+        ("alpha", "Stop", "/bin/h"),
+        ("beta", "PreToolUse", "/bin/x"),
+    ]);
+    fx.run(Some(&profile), &[]);
+    assert_eq!(hook_count(&fx, "Stop"), 1);
+    assert_eq!(hook_count(&fx, "PreToolUse"), 2);
+    let first = fx.snapshot();
+    fx.run(Some(&profile), &[]);
+    assert_eq!(fx.snapshot(), first);
+    assert_eq!(
+        hook_count(&fx, "PreToolUse"),
+        2,
+        "the owner's PreToolUse hook stays"
+    );
+    fx.run(None, &[]);
+    assert_eq!(hook_count(&fx, "PreToolUse"), 1);
+    assert_eq!(hook_count(&fx, "Stop"), 0);
+}
+
+#[test]
+fn h3_dropping_one_of_two_identical_declarations_removes_exactly_one_copy() {
+    let fx = Fx::new();
+    fx.put(".claude/settings.json", "{}");
+    let both = hook_profile(&[("alpha", "Stop", "/bin/h"), ("beta", "Stop", "/bin/h")]);
+    fx.run(Some(&both), &[]);
+    assert_eq!(hook_count(&fx, "Stop"), 2);
+    fx.run(Some(&hook_profile(&[("alpha", "Stop", "/bin/h")])), &[]);
+    assert_eq!(hook_count(&fx, "Stop"), 1, "one copy goes, one stays");
+    fx.run(None, &[]);
+    assert_eq!(hook_count(&fx, "Stop"), 0);
+}
+
+#[test]
+fn m1_names_referenced_by_a_servers_headers_and_env_are_reported_when_unset() {
+    let fx = Fx::new();
+    let profile = r#"
+schema = "stratum-profile/1"
+
+[[feature]]
+name = "gamma"
+env = ["STRATUM_TEST_GAMMA_DECLARED", "STRATUM_TEST_GAMMA_BOTH"]
+
+[feature.mcp.gamma-http]
+type = "http"
+url = "https://gamma.example.org/mcp"
+headers = { Authorization = "Bearer ${STRATUM_TEST_GAMMA_HEADER}", X = "${STRATUM_TEST_GAMMA_BOTH}" }
+
+[feature.mcp.gamma-local]
+command = "/bin/gamma"
+env = { TOKEN = "${STRATUM_TEST_GAMMA_ENV}" }
+"#;
+    let out = fx.run(Some(profile), &[]);
+    let gamma = out
+        .report
+        .features
+        .iter()
+        .find(|f| f.name == "gamma")
+        .expect("gamma");
+    assert_eq!(
+        gamma.env_missing,
+        [
+            "STRATUM_TEST_GAMMA_DECLARED",
+            "STRATUM_TEST_GAMMA_BOTH",
+            "STRATUM_TEST_GAMMA_ENV",
+            "STRATUM_TEST_GAMMA_HEADER"
+        ]
+    );
+}
+
+#[test]
+fn h4_the_parents_we_made_are_recorded_in_the_ledger_and_survive_a_second_run() {
+    let fx = Fx::new();
+    fx.put(".claude/settings.json", "{}");
+    let profile = "schema = \"stratum-profile/1\"\n\n[[feature]]\nname = \"a\"\n\n[[feature.setting]]\nharness = \"claude\"\nkey = \"permissions.defaultMode\"\nvalue = \"plan\"\n";
+    fx.run(Some(profile), &[]);
+    let created = &fx.json("ledger.json")["files"][".claude/settings.json"]["settings"]
+        ["permissions.defaultMode"]["created_parents"];
+    assert_eq!(created, &serde_json::json!(["permissions"]));
+    let first = fx.snapshot();
+    fx.run(Some(profile), &[]);
+    assert_eq!(fx.snapshot(), first, "run 2 equals run 1, parents recorded");
+    fx.run(None, &[]);
+    assert_eq!(
+        fx.read(".claude/settings.json").replace([' ', '\n'], ""),
+        "{}"
+    );
 }

@@ -10,7 +10,7 @@ args = ["stdio", "--socket", "/run/sidecars/alpha.sock"]
 
 [mcp_servers.beta-http]
 url = "https://beta.example.org/mcp"
-http_headers = { X-Key = "k" }
+http_headers = { X-Key = "" }
 
 [mcp_servers.email-gateway]
 url = "http://email-mcp-gateway:8765/mcp"

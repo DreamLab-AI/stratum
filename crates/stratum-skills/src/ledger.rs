@@ -10,9 +10,13 @@
 //!
 //! The first format, `{"servers": [...]}`, is read and migrated: every name in
 //! it is taken to be owned by the feature `registry` in every file that
-//! carries servers, which is what the code that wrote it assumed.
+//! carries servers, which is what the code that wrote it assumed, except that
+//! Codex's file is not given the registry's SSE servers (it never received
+//! them). For `OpenCode`'s file the migrated entry also lists the names the old
+//! code wrote in the flat `mcp.<name>` shape (`legacy_flat`), which the next
+//! run removes once; the settled ledger carries none.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -105,6 +109,13 @@ pub(crate) struct SettingRecord {
     /// means the key is ours. Never present in a settled ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) previous_sha256: Option<String>,
+    /// Dotted paths of the parent tables or objects the projector created to
+    /// hold this key (`tui` for `tui.theme`), outermost first. Removing the
+    /// key prunes these, if they are empty then, and no other parent. A
+    /// record from a ledger that predates the field lists none: such a
+    /// parent is left in place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) created_parents: Vec<String>,
 }
 
 /// One instruction block the projector added.
@@ -134,6 +145,12 @@ pub(crate) struct Entries {
     /// Feature → instruction block.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) blocks: BTreeMap<String, BlockRecord>,
+    /// Only in a ledger migrated from the first format, only for `OpenCode`'s
+    /// file: names the old code wrote in the flat `mcp.<name>` shape. The
+    /// next run removes exactly these flat entries, once; the settled ledger
+    /// does not carry them. Nothing else is ever removed from the flat shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) legacy_flat: Vec<String>,
     /// The projector created this file (it did not exist before), so it
     /// removes the file again when nothing of the owner's is left in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -147,6 +164,7 @@ impl Entries {
             && self.hooks.is_empty()
             && self.settings.is_empty()
             && self.blocks.is_empty()
+            && self.legacy_flat.is_empty()
     }
 
     /// Everything either side records: what a crash between writing the
@@ -154,8 +172,12 @@ impl Entries {
     pub(crate) fn union(&self, other: &Self) -> Self {
         let mut u = self.clone();
         u.servers.extend(other.servers.clone());
+        // Per record, the larger count of the two: identical groups are told
+        // apart only by how many were recorded.
+        let count = |hooks: &[HookRecord], h: &HookRecord| hooks.iter().filter(|x| *x == h).count();
         for h in &other.hooks {
-            if !u.hooks.contains(h) {
+            let (have, want) = (count(&u.hooks, h), count(&other.hooks, h));
+            if have < want {
                 u.hooks.push(h.clone());
             }
         }
@@ -174,6 +196,9 @@ impl Entries {
             );
         }
         u.blocks.extend(other.blocks.clone());
+        u.legacy_flat.extend(other.legacy_flat.iter().cloned());
+        u.legacy_flat.sort();
+        u.legacy_flat.dedup();
         u.created |= other.created;
         u
     }
@@ -210,14 +235,15 @@ impl Default for Ledger {
 
 impl Ledger {
     /// Reads the ledger, migrating the first format. A missing or empty
-    /// file is an empty ledger.
+    /// file is an empty ledger. `codex_unwritable` names the registry servers
+    /// Codex cannot hold (see [`Ledger::migrate`]).
     ///
     /// # Errors
     ///
     /// When the file exists but is neither format, or is a newer schema. It
     /// is not guessed at: a ledger read wrongly would claim, or disclaim,
     /// entries that are the owner's.
-    pub(crate) fn read(path: &Path) -> Result<Self> {
+    pub(crate) fn read(path: &Path, codex_unwritable: &BTreeSet<String>) -> Result<Self> {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -235,13 +261,17 @@ impl Ledger {
                 "ledger {} has schema `{other}`; this build reads `{SCHEMA}`",
                 path.display()
             ),
-            None => Self::migrate(&v)
+            None => Self::migrate(&v, codex_unwritable)
                 .with_context(|| format!("{} is not a projection ledger", path.display())),
         }
     }
 
     /// The first format: `{"servers": ["name", …]}`.
-    fn migrate(v: &Value) -> Result<Self> {
+    ///
+    /// `codex_unwritable` is the registry names the old code never wrote into
+    /// Codex's file (the SSE servers): it listed them in its state file but
+    /// they were not in Codex's, so Codex's file is not given them.
+    pub(crate) fn migrate(v: &Value, codex_unwritable: &BTreeSet<String>) -> Result<Self> {
         let names: Vec<String> = serde_json::from_value(
             v.get("servers")
                 .cloned()
@@ -252,13 +282,21 @@ impl Ledger {
             return Ok(ledger);
         }
         for target in Target::ALL.into_iter().filter(|t| t.has_servers()) {
+            let legacy_flat = if target == Target::OpenCodeConfig {
+                // `servers` is the table the new shape lives in, not a name.
+                names.iter().filter(|n| *n != "servers").cloned().collect()
+            } else {
+                Vec::new()
+            };
             ledger.files.insert(
                 target.rel().to_owned(),
                 Entries {
                     servers: names
                         .iter()
+                        .filter(|n| target != Target::CodexConfig || !codex_unwritable.contains(*n))
                         .map(|n| (n.clone(), REGISTRY_FEATURE.to_owned()))
                         .collect(),
+                    legacy_flat,
                     ..Entries::default()
                 },
             );
@@ -300,7 +338,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join("state.json");
         fs::write(&p, r#"{"servers":["a","b"]}"#).expect("write");
-        let l = Ledger::read(&p).expect("read");
+        let l = Ledger::read(&p, &BTreeSet::new()).expect("read");
         assert_eq!(l.files.len(), 5, "claude, mcp, gemini, opencode, codex");
         assert_eq!(l.entries(Target::CodexConfig).servers["a"], "registry");
         assert!(!l.files.contains_key(Target::ClaudeSettings.rel()));
@@ -326,18 +364,67 @@ mod tests {
         );
         let text = l.to_text().expect("text");
         fs::write(&p, &text).expect("write");
-        let back = Ledger::read(&p).expect("read");
+        let back = Ledger::read(&p, &BTreeSet::new()).expect("read");
         assert_eq!(back, l);
         assert_eq!(back.to_text().expect("text"), text);
         fs::write(&p, r#"{"schema":"stratum-ledger/9"}"#).expect("write");
-        assert!(Ledger::read(&p).is_err());
+        assert!(Ledger::read(&p, &BTreeSet::new()).is_err());
         fs::write(&p, r#"{"other":1}"#).expect("write");
-        assert!(Ledger::read(&p).is_err());
+        assert!(Ledger::read(&p, &BTreeSet::new()).is_err());
         fs::write(&p, "not json").expect("write");
-        assert!(Ledger::read(&p).is_err());
+        assert!(Ledger::read(&p, &BTreeSet::new()).is_err());
         assert_eq!(
-            Ledger::read(&dir.path().join("absent")).expect("absent"),
+            Ledger::read(&dir.path().join("absent"), &BTreeSet::new()).expect("absent"),
             Ledger::default()
         );
+    }
+
+    #[test]
+    fn m3_migration_does_not_give_codex_the_registry_names_it_never_received() {
+        let v: Value =
+            serde_json::from_str(r#"{"servers":["skills","browser-gpu"]}"#).expect("json");
+        let sse = BTreeSet::from(["browser-gpu".to_owned()]);
+        let l = Ledger::migrate(&v, &sse).expect("migrate");
+        assert!(
+            !l.entries(Target::CodexConfig)
+                .servers
+                .contains_key("browser-gpu"),
+            "codex never got an SSE server, so it cannot own one"
+        );
+        assert!(l
+            .entries(Target::CodexConfig)
+            .servers
+            .contains_key("skills"));
+        for t in [
+            Target::ClaudeJson,
+            Target::McpJson,
+            Target::GeminiSettings,
+            Target::OpenCodeConfig,
+        ] {
+            assert!(
+                l.entries(t).servers.contains_key("browser-gpu"),
+                "{t:?} did"
+            );
+        }
+    }
+
+    #[test]
+    fn h3_the_union_keeps_the_larger_count_of_identical_hook_records() {
+        let rec = |feature: &str| HookRecord {
+            feature: feature.to_owned(),
+            event: "Stop".to_owned(),
+            hash: "aa".to_owned(),
+        };
+        let one = Entries {
+            hooks: vec![rec("a")],
+            ..Entries::default()
+        };
+        let two = Entries {
+            hooks: vec![rec("a"), rec("a")],
+            ..Entries::default()
+        };
+        assert_eq!(one.union(&two).hooks.len(), 2);
+        assert_eq!(two.union(&one).hooks.len(), 2);
+        assert_eq!(two.union(&two).hooks.len(), 2);
     }
 }
