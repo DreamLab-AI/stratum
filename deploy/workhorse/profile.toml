@@ -1,0 +1,63 @@
+# The workhorse workspace's profile (/etc/stratum/profile.toml), applied on
+# every attach by `stratum-skills project --profile`. The registry
+# (/etc/stratum/mcp.json) carries the servers that need nothing outside the
+# workspace; the features here each depend on a service on the node and are
+# left out whole, with the reason in the projection report, while that
+# service does not answer.
+#
+# Check it:  stratum-skills profile check --profile deploy/workhorse/profile.toml --mcp deploy/workhorse/mcp.json
+schema = "stratum-profile/1"
+
+# MCP servers the node's own hub runs (stratum-hub, /etc/stratum/hub.toml,
+# kind = "resident"). The hub's socket is stratum-hub-9720.sock in the sidecar
+# directory; the workspace's extra hosts must name `stratum-hub`.
+[[feature]]
+name = "hub-services"
+requires = ["sidecar:stratum-hub:9720"]
+
+[feature.mcp.perplexity]
+type = "http"
+url = "http://stratum-hub:9720/perplexity/mcp"
+
+[feature.mcp.web-researcher]
+type = "http"
+url = "http://stratum-hub:9720/web-researcher/mcp"
+
+[feature.mcp.ruvnet-brain]
+type = "http"
+url = "http://stratum-hub:9720/ruvnet-brain/mcp"
+
+[feature.mcp.harness-bridge]
+type = "http"
+url = "http://stratum-hub:9720/harness-bridge/mcp"
+
+[feature.mcp.consultant-codex]
+type = "http"
+url = "http://stratum-hub:9720/consultant-codex/mcp"
+
+[feature.mcp.consultant-antigravity]
+type = "http"
+url = "http://stratum-hub:9720/consultant-antigravity/mcp"
+
+[feature.mcp.consultant-deepseek]
+type = "http"
+url = "http://stratum-hub:9720/consultant-deepseek/mcp"
+
+[feature.mcp.consultant-perplexity]
+type = "http"
+url = "http://stratum-hub:9720/consultant-perplexity/mcp"
+
+# The operator's existing governed memory, written only by its own server
+# (decision D16). The hub starts one server process per connection
+# (kind = "per_connection", name "shared-memory"); the workspace holds no
+# database password and has no route to the database.
+[[feature]]
+name = "shared-memory"
+requires = ["socket:/run/sidecars/shared-memory.sock"]
+
+[feature.mcp.shared-memory]
+command = "/usr/local/bin/stratum-ws-bridge"
+args = ["stdio", "--socket", "/run/sidecars/shared-memory.sock"]
+
+[[feature.instruction]]
+text = "Durable project and personal facts go through the `shared-memory` tools (`memory_store`, `memory_search`, `memory_retrieve`), not into files in the workspace. A search hit is a snippet: retrieve the key before relying on it."

@@ -299,7 +299,7 @@ B=target/x86_64-unknown-linux-musl/release
 $B/stratum-skills build --source /opt/agentbox/skills --catalogue deploy/skills/catalogue.toml --out <store>
 $B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/Dockerfile.workspace.workhorse \
   --out <ctx> --binary $B/stratum-ws-bridge --binary $B/stratum-skills \
-  --etc deploy/workhorse/mcp.json --etc deploy/workspace/tmux.conf --etc deploy/workspace/stratum-workspace-attach.sh
+  --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml --etc deploy/workspace/tmux.conf --etc deploy/workspace/stratum-workspace-attach.sh
 ```
 
 `<ctx>/bundle-report.txt` lists each layer's size and any tool that was not found. Build the image in the tenant daemon from a copy of `<ctx>` it can read, and set `STRATUM_WORKSPACE_IMAGE` to its ID.

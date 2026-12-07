@@ -42,6 +42,7 @@ if [ -d /opt/stratum/bin ]; then
   export PATH="/opt/stratum/bin:$PATH"
 fi
 REGISTRY="/etc/stratum/mcp.json"
+PROFILE="/etc/stratum/profile.toml"
 SKILLS_STORE="/run/skills"
 SIDECAR_DIR="/run/sidecars"
 SKILLS_BIN="/usr/local/bin/stratum-skills"
@@ -157,8 +158,14 @@ if [ "$WORKHORSE" = 1 ]; then
     fi
   fi
   if [ -f "$SKILLS_STORE/index.json" ]; then
+    # The profile is optional: without one, only the registry is projected.
+    PROFILE_ARGS=""
+    [ -f "$PROFILE" ] && PROFILE_ARGS="--profile $PROFILE"
+    # shellcheck disable=SC2086
     "$SKILLS_BIN" project --home "$HOME" --mcp "$REGISTRY" --store "$SKILLS_STORE" \
-      --sidecars "$SIDECAR_DIR" >/workspace/.stratum/project.log 2>&1 || true
+      --sidecars "$SIDECAR_DIR" $PROFILE_ARGS \
+      --report /workspace/.stratum/projection-report.json \
+      >/workspace/.stratum/project.log 2>&1 || true
     if ! pgrep -f "stratum-skills check" >/dev/null 2>&1; then
       nohup "$SKILLS_BIN" check --store "$SKILLS_STORE" --sidecars "$SIDECAR_DIR" --mcp "$REGISTRY" \
         --json /workspace/.stratum/skills-check.json \
