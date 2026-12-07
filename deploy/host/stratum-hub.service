@@ -4,16 +4,28 @@
 # commands and stays on the host: /etc/stratum/hub.toml (example:
 # deploy/examples/hub.example.toml). Env files named in it are root-owned 0600.
 #
-# Root, like the relay, for two reasons: it gives each socket to the workspace
-# user (`socket_owner`), and it reads root-owned env files. The unit shares
+# Root, like the relay, for three reasons: it gives each socket to the workspace
+# user (`socket_owner`), it reads root-owned env files, and it starts each
+# child as the `user` and `group` its [[server]] names. The unit shares
 # StateDirectory=stratum-sidecars with stratum-sidecar-relay.service; both
 # must run as the same user, or systemd re-owns the directory at each start.
-# To run unprivileged instead, leave `socket_owner` unset, use a socket
-# directory that user owns, and drop CapabilityBoundingSet.
+# To run unprivileged instead, leave `socket_owner` and every `user` unset, use
+# a socket directory that user owns, and drop CapabilityBoundingSet.
 #
-# Children (the MCP servers) run inside this sandbox. Add what a server needs
-# to ReadWritePaths= and CapabilityBoundingSet=; a `docker exec` child needs
-# the Docker socket, which ProtectSystem=strict leaves reachable.
+# A child left as root is root: every file root can read, and the Docker
+# socket, which is host root, are open to it, and ProtectSystem=strict does
+# not stop a connect(2). Give every [[server]] an unprivileged `user`.
+#
+# CapabilityBoundingSet: CAP_CHOWN gives the sockets (and a server's home
+# directory) to their owners; CAP_SETUID and CAP_SETGID let the hub drop to a
+# server's `user` and `group` before it executes the command. A child never
+# keeps them: it holds no capability after the change of user, and
+# NoNewPrivileges stops it regaining any. Remove CAP_SETUID and CAP_SETGID
+# only if no [[server]] has a `user`.
+#
+# Children run inside this sandbox. Add what a server needs to ReadWritePaths=;
+# a `docker exec` child also needs `group = "docker"` (the Docker socket's
+# group), and so is as powerful as that socket.
 [Unit]
 Description=Stratum hub for workspace MCP servers
 After=network-online.target docker.service
@@ -27,12 +39,22 @@ RestartSec=2
 KillMode=mixed
 TimeoutStopSec=30
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_CHOWN
+CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
 ProtectHome=yes
 ProtectSystem=strict
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
 ProtectControlGroups=yes
+PrivateDevices=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+# Bounds on what every child together can take, whatever a caller asks of
+# them. Raise them for a heavy server.
+MemoryMax=2G
+TasksMax=512
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
