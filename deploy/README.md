@@ -322,11 +322,13 @@ $B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/D
 1. Copy the store to the host (`/var/lib/stratum/skills`, root-owned, world-readable) and point the egress proxy at the hosts the skills need: add `--allowlist-file /var/lib/stratum/skills/egress-allowlist.txt` to `stratum-egress-proxy`.
 2. Install `stratum-sidecar-relay` (static binary) and its unit, write `/etc/stratum/sidecars.toml` from the example with your addresses and the tenant-mapped 65532 as `socket_owner` (so only the workspace user can connect), and start it.
 3. Make the slot's cache and credential directories, each owned by the tenant-mapped 65532 and mode 0700: `<cache-root>/<slot>` and `<auth-root>/<slot>`. Move anything already in the slot's `.stratum-auth` into the credential directory and leave the slot's copy empty.
-4. Add to the tenant env file, then recreate the runner with the three tenant files and `deploy/tenant-compose.defaults.yml`:
+4. Optional: write the node's floor instruction file, for instance from `deploy/examples/floor.example.md`, as a root-owned regular file that is not a symlink, 1 byte to 64 KiB, mode 0644 (the runner refuses group- or world-writable files). Set `STRATUM_WORKSPACE_FLOOR_FILE` to its path in the next step. The runner mounts it read-only into every workspace container (never a job) at `/etc/claude-code/CLAUDE.md`, Claude Code's managed-policy path, which every session and subagent loads and a member cannot exclude, and at `/etc/stratum/floor.md` for other harnesses' instructions to point at. A member cannot alter or unmount it: the mount is read-only, the workspace user is 65532 without capabilities (so it cannot remount or unmount), the root filesystem is read-only and `no-new-privileges` is set. The runner checks the file when it starts and never logs its content. The mount follows the file's inode, so to change the floor, replace the file and recreate the workspace containers. The floor only carries the text: Stratum does not yet record declines, because the decline recorder in the tenant's store is not built.
+5. Add to the tenant env file, then recreate the runner with the three tenant files and `deploy/tenant-compose.defaults.yml`:
 
    ```sh
    STRATUM_WORKSPACE_SIDECAR_DIR=/var/lib/stratum-sidecars
    STRATUM_WORKSPACE_SKILLS_DIR=/var/lib/stratum/skills
+   STRATUM_WORKSPACE_FLOOR_FILE=/etc/stratum/floor.md                         # optional; see the floor step above
    STRATUM_WORKSPACE_CACHE_ROOT=/var/lib/stratum-cache
    STRATUM_WORKSPACE_AUTH_ROOT=/var/lib/stratum-auth                          # harness logins and secrets, outside the slot
    STRATUM_WORKSPACE_EXTRA_HOSTS=systemone:127.0.10.1,comfyui:127.0.10.2,...   # one per sidecar name (avoid 127.0.0.11, Docker's DNS)

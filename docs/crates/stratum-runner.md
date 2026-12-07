@@ -19,6 +19,12 @@ Before a job's signing window is opened, the runner reads the limits the kernel 
 | `stratum-runner serve` | `--socket <path>` (default `/run/runner/runner.sock`); `--docker-socket <path>` (default `/var/run/docker.sock`); `--node <did:nostr>` (required); `--lease-bridge <host path>` (required, named to the daemon for each job's mount, not mounted by the runner); `--cgroup-root <dir>` (default `/run/cgroup-tenant`); `--max-cpus <n>` (whole CPUs, default 4); `--max-memory-bytes <n>` (default 4 GiB); `--max-pids <n>` (default 512); `--max-tmp-bytes <n>` (default 1 GiB) | Refuses to start on a zero ceiling, a missing cgroup root, or a daemon with `live-restore` on, a cgroup version other than 2, a driver other than `systemd` or no seccomp. Then draws a boot identifier, binds the socket (a stale socket is replaced, any other file refused), sets it to mode 0660 and serves until SIGTERM or SIGINT. |
 | `stratum-runner normalise-profile` | none | Reads a `docker inspect` document on standard input and prints the normalised profile the runner compares containers by. A test and evidence aid. |
 
+## Workspace floor file
+
+`--workspace-floor-file <host path>` (Compose variable `STRATUM_WORKSPACE_FLOOR_FILE`, empty means off) names one file that the runner bind-mounts read-only into every `workspace/1` container at `/etc/claude-code/CLAUDE.md` (Claude Code's managed-policy path, loaded by every session and subagent) and `/etc/stratum/floor.md` (a harness-neutral path). A job container never gets it. This is tier 1 of D15.
+
+The runner refuses to start when the path is not absolute, or the file is missing, is not a regular file, is a symlink, is empty, is over 64 KiB, or is writable by group or others. It never reads the content into a log or an error. Nothing else about the container changes: read-only root, `no-new-privileges`, dropped capabilities and network `none` stay as they are. A member cannot alter or unmount the file because the mount is read-only and the workspace user is 65532 without capabilities. The check runs once at start, so a file changed to something unsafe afterwards is not noticed until the next start. The decline recorder that would store a `DECLINED:` report in the tenant's store is not built; the floor carries only the text.
+
 ## Routes on `runner.sock`
 
 | Route | Answer | Refusals |
