@@ -134,6 +134,12 @@ pub(crate) struct Entries {
     /// Feature → instruction block.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) blocks: BTreeMap<String, BlockRecord>,
+    /// Only in a ledger migrated from the first format, only for `OpenCode`'s
+    /// file: names the old code wrote in the flat `mcp.<name>` shape. The
+    /// next run removes exactly these flat entries, once; the settled ledger
+    /// does not carry them. Nothing else is ever removed from the flat shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) legacy_flat: Vec<String>,
     /// The projector created this file (it did not exist before), so it
     /// removes the file again when nothing of the owner's is left in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -147,6 +153,7 @@ impl Entries {
             && self.hooks.is_empty()
             && self.settings.is_empty()
             && self.blocks.is_empty()
+            && self.legacy_flat.is_empty()
     }
 
     /// Everything either side records: what a crash between writing the
@@ -174,6 +181,9 @@ impl Entries {
             );
         }
         u.blocks.extend(other.blocks.clone());
+        u.legacy_flat.extend(other.legacy_flat.iter().cloned());
+        u.legacy_flat.sort();
+        u.legacy_flat.dedup();
         u.created |= other.created;
         u
     }
@@ -257,6 +267,12 @@ impl Ledger {
             return Ok(ledger);
         }
         for target in Target::ALL.into_iter().filter(|t| t.has_servers()) {
+            let legacy_flat = if target == Target::OpenCodeConfig {
+                // `servers` is the table the new shape lives in, not a name.
+                names.iter().filter(|n| *n != "servers").cloned().collect()
+            } else {
+                Vec::new()
+            };
             ledger.files.insert(
                 target.rel().to_owned(),
                 Entries {
@@ -265,6 +281,7 @@ impl Ledger {
                         .filter(|n| target != Target::CodexConfig || !codex_unwritable.contains(*n))
                         .map(|n| (n.clone(), REGISTRY_FEATURE.to_owned()))
                         .collect(),
+                    legacy_flat,
                     ..Entries::default()
                 },
             );

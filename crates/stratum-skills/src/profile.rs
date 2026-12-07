@@ -506,9 +506,14 @@ pub(crate) fn valid_feature_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// `servers` is reserved: it is the table `OpenCode` keeps its servers in
+/// (`mcp.servers`), so a server of that name could not be told from it.
+pub(crate) const RESERVED_SERVER_NAME: &str = "servers";
+
 fn valid_server_name(name: &str) -> bool {
     let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+    name != RESERVED_SERVER_NAME
+        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && name.len() <= 64
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }

@@ -591,25 +591,33 @@ pub(crate) fn edit_json(
             &mut acc,
         ),
         Target::OpenCodeConfig => {
-            // OpenCode 2 keeps servers under `mcp.servers`; entries projected
-            // in the older flat `mcp.<name>` shape are removed so they cannot
-            // shadow the new ones.
+            // OpenCode 2 keeps servers under `mcp.servers`. The flat
+            // `mcp.<name>` shape is the older one, and the projector wrote it
+            // only before the ledger existed: those names, which a migrated
+            // ledger lists, are removed from it once. Any other flat entry is
+            // the owner's: a wanted server of that name is left to them.
             let mcp = object_at(&mut root, "mcp");
-            for name in old.servers.keys() {
+            for name in old.legacy_flat.iter().filter(|n| *n != "servers") {
                 mcp.remove(name);
             }
+            let mut wanted = desired.servers.clone();
+            wanted.retain(|name, (feature, _)| {
+                let owner_has_it = mcp.contains_key(name);
+                if owner_has_it {
+                    acc.refuse(
+                        feature,
+                        format!("server {name}"),
+                        "the owner already defines a server of this name",
+                    );
+                }
+                !owner_has_it
+            });
             let slot = mcp.entry("servers").or_insert_with(|| json!({}));
             if !slot.is_object() {
                 *slot = json!({});
             }
             if let Some(table) = slot.as_object_mut() {
-                merge_servers(
-                    table,
-                    &desired.servers,
-                    &old.servers,
-                    opencode_shape,
-                    &mut acc,
-                );
+                merge_servers(table, &wanted, &old.servers, opencode_shape, &mut acc);
             }
         }
         _ => {}

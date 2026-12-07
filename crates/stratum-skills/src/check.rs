@@ -250,6 +250,11 @@ pub(crate) fn read_registry(path: &Path) -> Result<BTreeMap<String, Server>> {
             .unwrap_or_default()
     };
     for (name, def) in servers {
+        anyhow::ensure!(
+            name != crate::profile::RESERVED_SERVER_NAME,
+            "{}: the server name `{name}` is reserved (OpenCode keeps its servers in a table of that name)",
+            path.display()
+        );
         let kind = def.get("type").and_then(Value::as_str).unwrap_or("stdio");
         let server = match kind {
             "http" | "streamable-http" => Server::Http {

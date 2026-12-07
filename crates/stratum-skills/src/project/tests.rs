@@ -899,7 +899,22 @@ fn opencode_drops_entries_it_projected_in_the_old_flat_shape() {
         r#"{"mcp":{"skills":{"type":"local","command":["x"],"enabled":true},"mine":{"type":"local","command":["y"]}}}"#,
     )
     .expect("seed");
-    write_servers(&p, Target::OpenCodeConfig, &["skills".to_owned()]);
+    // Only a migrated ledger knows which flat entries were ours.
+    let old_state: Value = serde_json::from_str(r#"{"servers":["skills"]}"#).expect("json");
+    let old = crate::ledger::Ledger::migrate(&old_state, &BTreeSet::new())
+        .expect("migrate")
+        .entries(Target::OpenCodeConfig);
+    let desired = Desired {
+        servers: registry()
+            .into_iter()
+            .map(|(n, s)| (n, (REGISTRY_FEATURE.to_owned(), s)))
+            .collect(),
+        ..Desired::default()
+    };
+    let edited = edit_json(Target::OpenCodeConfig, &fs::read_to_string(&p).expect("read"), &desired, &old)
+        .expect("edit");
+    assert!(edited.entries.legacy_flat.is_empty(), "the settled entries carry none");
+    fs::write(&p, edited.text).expect("write");
     let v: Value = serde_json::from_str(&fs::read_to_string(&p).expect("read")).expect("json");
     assert!(v["mcp"].get("skills").is_none(), "old flat entry removed");
     assert_eq!(
@@ -1021,4 +1036,78 @@ fn m3_the_first_run_after_migration_keeps_an_owner_codex_table_that_shares_an_ss
     );
     fx.run(None, &[]);
     assert!(fx.read(".codex/config.toml").contains("command = \"theirs\""));
+}
+
+const OPENCODE_OWNER_SERVERS: &str =
+    r#"{"mcp":{"servers":{"mine":{"type":"local","command":["theirs"]}}}}"#;
+
+fn one_server_profile(name: &str) -> String {
+    format!(
+        "schema = \"stratum-profile/1\"\n\n[[feature]]\nname = \"alpha\"\n\n[feature.mcp.{name}]\ncommand = \"/bin/x\"\n"
+    )
+}
+
+#[test]
+fn h2_a_server_named_servers_is_rejected_so_it_cannot_delete_the_owners_table() {
+    let fx = Fx::new();
+    fx.put(".config/opencode/opencode.json", OPENCODE_OWNER_SERVERS);
+    let up = |_: &Requirement| Ok(());
+    let err = fx
+        .run_with(Some(&one_server_profile("servers")), &up)
+        .expect_err("`servers` is reserved");
+    assert!(format!("{err:#}").contains("servers"), "{err:#}");
+    assert_eq!(
+        fx.read(".config/opencode/opencode.json"),
+        OPENCODE_OWNER_SERVERS,
+        "nothing was written"
+    );
+    // The registry may not use the name either.
+    fs::write(
+        fx.dir.path().join("registry.json"),
+        r#"{"mcpServers":{"servers":{"command":"x"}}}"#,
+    )
+    .expect("registry");
+    assert!(fx.run_with(None, &up).is_err());
+    assert_eq!(fx.read(".config/opencode/opencode.json"), OPENCODE_OWNER_SERVERS);
+}
+
+#[test]
+fn h2_an_owner_flat_opencode_entry_is_a_conflict_and_survives_every_run() {
+    let fx = Fx::new();
+    let owner = r#"{"mcp":{"foo":{"type":"local","command":["theirs"]}}}"#;
+    fx.put(".config/opencode/opencode.json", owner);
+    let out = fx.run(Some(&one_server_profile("foo")), &[]);
+    assert!(
+        out.report
+            .refused
+            .iter()
+            .any(|r| r.what == "server foo" && r.file.contains("opencode")),
+        "{:?}",
+        out.report.refused
+    );
+    let first = fx.snapshot();
+    fx.run(Some(&one_server_profile("foo")), &[]);
+    assert_eq!(fx.snapshot(), first, "run 2 equals run 1");
+    let mcp = &fx.json(".config/opencode/opencode.json")["mcp"];
+    assert_eq!(mcp["foo"]["command"][0], "theirs");
+    assert!(mcp["servers"].get("foo").is_none(), "nothing shadows theirs");
+    fx.run(None, &[]);
+    assert_eq!(
+        fx.json(".config/opencode/opencode.json")["mcp"]["foo"]["command"][0],
+        "theirs",
+        "still theirs once the feature is gone"
+    );
+}
+
+#[test]
+fn h2_a_ledger_that_lists_servers_never_removes_the_owners_table() {
+    // An old state file from before the name was reserved.
+    let fx = Fx::new();
+    fx.put(".config/opencode/opencode.json", OPENCODE_OWNER_SERVERS);
+    fx.put("ledger.json", r#"{"servers":["servers"]}"#);
+    fx.run(None, &[]);
+    assert_eq!(
+        fx.json(".config/opencode/opencode.json")["mcp"]["servers"]["mine"]["command"][0],
+        "theirs"
+    );
 }
