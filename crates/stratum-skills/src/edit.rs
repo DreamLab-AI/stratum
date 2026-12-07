@@ -86,7 +86,7 @@ pub(crate) struct Desired {
 }
 
 impl Desired {
-    /// Wants nothing but servers.
+    /// Does the plan want anything besides servers (hooks, settings, blocks)?
     pub(crate) fn has_profile_content(&self) -> bool {
         !self.hooks.is_empty() || !self.settings.is_empty() || !self.blocks.is_empty()
     }
@@ -438,7 +438,10 @@ fn edit_settings<T: Tree>(
         let path: Vec<&str> = key.split('.').collect();
         let current = doc.get(&path);
         let ours = match (old.get(key), &current) {
-            (Some(rec), Some(cur)) => hash_json(cur) == rec.sha256,
+            (Some(rec), Some(cur)) => {
+                let h = hash_json(cur);
+                h == rec.sha256 || rec.previous_sha256.as_deref() == Some(h.as_str())
+            }
             _ => false,
         };
         match desired.get(key) {
@@ -465,6 +468,7 @@ fn edit_settings<T: Tree>(
                     SettingRecord {
                         features: claim.features.clone(),
                         sha256: hash_json(&claim.value),
+                        previous_sha256: None,
                     },
                 );
             }
@@ -757,6 +761,24 @@ mod tests {
         let r =
             edit_json(Target::ClaudeSettings, owner, &desired, &Entries::default()).expect("edit");
         assert!(r.text.contains("theirs") && r.refused.len() == 1);
+    }
+
+    #[test]
+    fn a_setting_survives_an_interrupted_run() {
+        let mut was = Desired::default();
+        was.settings.insert("k".into(), claim("a", json!("old")));
+        let first =
+            edit_json(Target::ClaudeSettings, "{}", &was, &Entries::default()).expect("edit");
+        let mut now = Desired::default();
+        now.settings.insert("k".into(), claim("a", json!("new")));
+        let attempt =
+            edit_json(Target::ClaudeSettings, &first.text, &now, &first.entries).expect("edit");
+        // The run died after saving the union ledger and before writing the file.
+        let union = first.entries.union(&attempt.entries);
+        let again = edit_json(Target::ClaudeSettings, &first.text, &now, &union).expect("edit");
+        assert_eq!(again.refused, []);
+        assert!(again.text.contains("\"new\""));
+        assert_eq!(again.entries.settings["k"].previous_sha256, None);
     }
 
     #[test]

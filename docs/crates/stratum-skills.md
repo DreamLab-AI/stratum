@@ -52,6 +52,7 @@ timeout = 10                                # optional, seconds
 harness = "codex"                           # claude | codex | antigravity | opencode
 key = "notify"
 value = ["/usr/local/bin/example-notify"]
+# slot = "single"                           # optional; every key is a single slot
 
 [[resolve]]                                 # who owns a key two features set
 harness = "codex"

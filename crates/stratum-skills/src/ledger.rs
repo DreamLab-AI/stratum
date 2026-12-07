@@ -100,6 +100,11 @@ pub(crate) struct SettingRecord {
     /// Hex sha256 of the compact JSON of the value written. A different
     /// value found later means the owner has taken the key over.
     pub(crate) sha256: String,
+    /// Only in the ledger written before a file changes: the hash of the
+    /// value the file may still hold if the run is interrupted. Either hash
+    /// means the key is ours. Never present in a settled ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_sha256: Option<String>,
 }
 
 /// One instruction block the projector added.
@@ -155,7 +160,19 @@ impl Entries {
             }
         }
         u.hooks.sort();
-        u.settings.extend(other.settings.clone());
+        for (key, rec) in &other.settings {
+            let previous = match u.settings.get(key) {
+                Some(old) if old.sha256 != rec.sha256 => Some(old.sha256.clone()),
+                _ => None,
+            };
+            u.settings.insert(
+                key.clone(),
+                SettingRecord {
+                    previous_sha256: previous,
+                    ..rec.clone()
+                },
+            );
+        }
         u.blocks.extend(other.blocks.clone());
         u.created |= other.created;
         u

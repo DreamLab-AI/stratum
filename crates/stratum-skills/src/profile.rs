@@ -480,6 +480,9 @@ struct RawHook {
 #[serde(deny_unknown_fields)]
 struct RawSetting {
     harness: String,
+    /// Accepted for compatibility with the design notes: `"single"` is what
+    /// every key is.
+    slot: Option<String>,
     key: String,
     value: Value,
 }
@@ -800,6 +803,11 @@ impl Hook {
 impl Setting {
     fn from_raw(s: RawSetting) -> Result<Self> {
         let harness: Harness = s.harness.parse()?;
+        ensure!(
+            s.slot.as_deref().is_none_or(|slot| slot == "single"),
+            "setting slot must be \"single\" (every key is a single slot), not `{}`",
+            s.slot.as_deref().unwrap_or_default()
+        );
         let path = key_path(&s.key);
         ensure!(
             path.iter().all(|seg| !seg.is_empty()
@@ -1071,6 +1079,53 @@ value = ["/bin/other"]
         }
         let top = format!("{GOOD}\nextra = 1\n");
         assert!(Profile::parse(&top).is_err());
+    }
+
+    #[test]
+    fn slot_single_is_accepted_and_anything_else_is_not() {
+        let with = |slot: &str| {
+            GOOD.replacen(
+                "key = \"notify\"",
+                &format!("key = \"notify\"\nslot = \"{slot}\""),
+                1,
+            )
+        };
+        assert!(Profile::parse(&with("single")).is_ok());
+        assert!(Profile::parse(&with("many")).is_err());
+    }
+
+    #[test]
+    fn check_file_rejects_a_typo_and_prints_the_hash_of_a_good_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let good = dir.path().join("good.toml");
+        let bad = dir.path().join("bad.toml");
+        fs::write(
+            &good,
+            GOOD.replace(
+                "name = \"beta\"",
+                "name = \"beta\"\n\n[feature.mcp.b]\ncommand = \"x\"",
+            ),
+        )
+        .expect("write");
+        fs::write(
+            &bad,
+            GOOD.replacen("name = \"alpha\"", "name = \"alpha\"\nnmae = 1", 1),
+        )
+        .expect("write");
+        let e = format!("{:#}", check_file(&bad, None).expect_err("typo"));
+        assert!(e.contains("unknown field"), "{e}");
+        // GOOD leaves `codex:notify` unresolved, so even the good one fails here, naming both.
+        let e = format!("{:#}", check_file(&good, None).expect_err("clash"));
+        assert!(e.contains("`alpha` and `beta`"), "{e}");
+        let ok = format!(
+            "{GOOD}\n[[resolve]]\nharness = \"codex\"\nkey = \"notify\"\nowner = \"alpha\"\n"
+        );
+        fs::write(&good, &ok).expect("write");
+        let line = check_file(&good, None).expect("ok");
+        assert!(
+            line.contains(&hex::encode(Sha256::digest(ok.as_bytes()))),
+            "{line}"
+        );
     }
 
     #[test]

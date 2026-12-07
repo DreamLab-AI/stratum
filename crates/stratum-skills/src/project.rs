@@ -564,9 +564,11 @@ fn apply_target(
             // The projector made this file and nothing of the owner's is in it.
             ledger.set(target, old.union(&edited.entries));
             saver.save(ledger)?;
-            if existed {
-                let real = fs::canonicalize(&path).unwrap_or(path);
-                fs::remove_file(&real).with_context(|| format!("remove {}", real.display()))?;
+            // Remove the file only if it is still a regular file: if the
+            // member has swapped in a link, it is theirs and is left.
+            let is_file = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
+            if is_file {
+                fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
             }
             edited.entries.created = false;
             ledger.set(target, edited.entries);
