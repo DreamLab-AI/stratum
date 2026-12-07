@@ -1,37 +1,82 @@
 <p align="center">
-  <img src="assets/stratum-hero.svg" alt="Stratum — personal data pods on a shared host" width="100%">
+  <img src="assets/stratum-hero.svg" alt="Stratum, personal data pods on a shared host. Pre-release 0.1.0-alpha.9, loopback and LAN only. Verified on a host: steps 0 to 4a and step 4b slice 1. Built and awaiting its host run: the workspace profile and the MCP hub. Planned: the model gateway, the public origin and step 5." width="100%">
 </p>
 
-Stratum lets a group run applications and interactive workspaces on one machine while each member controls access to their own data. The operator invites members and approves the software the node can run. Each member brings a Nostr key, gets a personal [Solid pod](https://solidproject.org/), and decides which applications may read or write which parts of it.
+Stratum lets a group run applications and interactive coding workspaces on one machine while each member controls access to their own data. The operator invites members and approves the software the node can run. Each member brings a Nostr key, gets a personal [Solid pod](https://solidproject.org/), and decides which applications may read or write which parts of it. Stratum is written in Rust and is in alpha: it runs on loopback, and nodes talk to each other only over a private LAN.
+
+## What you get
+
+Every feature carries one of three states. **Verified** means it passed an acceptance run on a real host, and the run's record is linked. **Built** means it is in `0.1.0-alpha.9` and passes its automated tests, but has not yet had its host run. **Planned** means it is on the roadmap and not built.
+
+| Feature | What it does | State |
+|---|---|---|
+| Pods and grants | Each member gets a pod behind a gate that checks membership on every request. Access is granted by the member's own client, which signs a change to the pod's access-control list (ACL). The node never holds a member's key. | Verified: [step 2](docs/evidence/step-2/host-trial.md), [step 3a](docs/evidence/step-3/host-trial.md) |
+| Isolated jobs | Approved container images run on a separate rootless Docker daemon, with no network. Each installation gets its own key, held by the node's signer. Withdrawing a grant or suspending a member stops running work. | Verified: [step 3b-2](docs/evidence/step-3/step-3b2-host-trial.md) |
+| Workspace slots | A fixed-size disk area per member, mounted at `/workspace` for jobs and workspaces. A slot is quarantined after a restore and can be wiped. | Verified: [step 3b-3](docs/evidence/step-3/step-3b3-host-trial.md) |
+| Interactive workspaces | `stratum attach` opens a persistent 8-tab `tmux` session in the member's own container, which has no network interface. Four coding harnesses are installed: `claude`, `codex`, `agy` and `opencode`. Another member is refused; suspension closes the session. | Verified: [step 4b slice 1](docs/evidence/step-4/step-4b-slice1-host-trial.md) |
+| Workspace profile | One TOML document declares the MCP (Model Context Protocol) servers, hooks, settings and instructions a workspace gets. On every attach a projector writes them into each harness and records what it wrote in a ledger, so it removes only its own entries. | Built: [contract](docs/expectations/step-4b-profile.md) |
+| MCP hub | `stratum-hub` runs MCP servers on the host and serves them to workspaces over Unix sockets. Their credentials stay in root-only files on the host. | Built: [contract](docs/expectations/step-4b-profile.md) |
+| Memory | Each member can have a memory server (`stratum-memory`) with a database of their own. An operator's existing shared memory is reached through the hub, and its own governed server stays the only writer. | Built. Shared memory awaits its host run; the per-member server has no host-run record in this repository |
+| Egress | An allowlisting HTTPS proxy, reached over a Unix socket, lets harnesses reach named hosts. It refuses private and loopback addresses. | Built, with no host-run record in this repository |
+| Federation | Two nodes on a LAN exchange gift-wrapped Nostr events through a TLS 1.3 relay, with outbox retries, inbox de-duplication and audited trust withdrawal. | Verified: [step 4a](docs/evidence/step-4/step-4a-lan-federation-trial.md) |
+| Backup and audit | Backups of the store, configuration and pods are encrypted with `age`; the signer's keys go only to post-quantum hybrid recipients. Administrative changes leave a hash-chained audit trail. Restore runs offline and is verified before the node starts. | Verified: [step 3](docs/evidence/step-3/host-trial.md) |
 
 ## How it works
 
-Take the report application that ships with Stratum. The operator approves its container image. When a member installs it, the client shows the exact changes it will make to their pod’s access rules. The member signs a grant allowing the application to read the input directory and write to the reports directory.
+### A grant, from consent to withdrawal
 
-Each run starts an isolated job on a separate rootless container daemon. The job has no direct network access. Its connection to the pod goes through a proxy that checks the grant and asks the node’s signer to sign the request with a key specific to that installation. The member’s private key stays on their device. Withdrawing the grant stops running work and removes the application’s access.
+<p align="center"><img src="assets/how-a-grant-works.svg" alt="Diagram: the member's device signs a change to a folder's ACL in their pod. A job container with no network sends each request over a lease socket to the pod proxy, which checks the lease secret and asks the signer to sign with the installation's key. The gate admits that key only on its owner's pod and never on an ACL path, and the pod server enforces the grant. On withdrawal the node revokes the lease and stops the job, and the member's client removes the ACL entry." width="800"></p>
 
-Applications that need scratch space can also request a fixed-size workspace. A member can grant read-only or writable access, and can attach interactively to their own persistent 8-tab `tmux` workspace (`System`, `Sessions`, `Activity`, `Federation`, plus `alpha`, `beta`, `gamma`, `delta`) with `claude`, `codex`, `agy`, and `opencode` pre-installed, persistent per-tenant auth in `/workspace/.stratum-auth`, an allowlisting HTTPS egress proxy over a Unix socket (keeping `network_mode: none`), cross-federation hardware telemetry (`systemscape --federation`), and a per-tenant RuVector Postgres external memory MCP sidecar enabled by default. Filling one member’s workspace leaves the others’ capacity intact, and suspending a member immediately closes live attachments and stops their workspace container. [Workspace defaults](docs/workspace-defaults.md) · [Workspace trial](docs/evidence/step-3/step-3b3-host-trial.md) · [Interactive workspace trial](docs/evidence/step-4/step-4b-slice1-host-trial.md)
+Take the report application that ships with Stratum. The operator approves its container image. When a member installs it, the node mints a key for that installation, held only by the signer. The member's client shows the exact change it will make to the pod's access rules, and signs a grant that lets the application read the input folder and write to the reports folder.
 
-Two Stratum nodes on a LAN can federate without exposing their administrator APIs or member gates. Operators exchange administrator-signed peer introductions (`stratum federation peer add`), enable egress (`federation.egress_enabled = true`), and exchange NIP-59 gift-wrapped events wrapped inside `stratum-signer` over a TLS 1.3 (`rustls` + `aws-lc-rs`, preferring `X25519MLKEM768`) LAN relay, with durable outbox retries, inbox deduplication, and audited trust withdrawal. [LAN federation trial](docs/evidence/step-4/step-4a-lan-federation-trial.md)
+Each run starts a job on the separate tenant daemon. The job's only route to the pod is a socket opened for that run. Behind it, the pod proxy checks the run's lease secret and asks the signer to sign each request with the installation's key. The gate admits that key only on its owner's pod. The pod server enforces the grant itself: the node cannot read a member's grants. Withdrawal takes effect on the node at once and in the pod when the member's client removes the entry.
+
+### Inside a workspace
+
+<p align="center"><img src="assets/workspace-anatomy.svg" alt="Diagram: a workspace container with no network runs claude, codex, agy and opencode. The profile projector writes each harness's configuration on attach and keeps a ledger. Bridges connect to four Unix sockets in the container wall, which lead to the host's egress proxy, sidecar relay, MCP hub and member memory server. The hub holds server credentials and serves shared memory through its one governed writer." width="800"></p>
+
+A workspace is a container with a read-only root, no capabilities and no network interface. The member's files live on their workspace slot. Bridges inside the container turn loopback ports and stdio into connections on Unix sockets, which are mounted from the host and are the only way out. Behind the sockets sit the egress proxy, a relay to the node's own services, the MCP hub and the member's memory server. Harness logins persist in the slot, or outside it when the operator sets a separate credentials directory. [Workspace defaults](docs/workspace-defaults.md) · [hub](docs/crates/stratum-hub.md) · [projector](docs/crates/stratum-skills.md) · [memory](docs/crates/stratum-memory.md)
+
+### Federation
+
+<p align="center"><img src="assets/federation.svg" alt="Diagram: node A's outbox holds a message until the relay acknowledges it. Node A's signer seals and gift-wraps it, the TLS relay on the LAN carries it, node B's signer unwraps it and checks the sender is a trusted peer, and node B's inbox keeps one row per sender, recipient and rumor ID, so a replay adds nothing." width="800"></p>
+
+Each administrator first signs a peer introduction (`stratum federation peer add`) naming the other node, the directions and the message kinds. Messages are NIP-59 gift wraps, a Nostr format in which only the recipient can open the envelope and see the true sender. The signer does all the wrapping and unwrapping; the controller never holds a private key. The relay link uses TLS 1.3 with hybrid post-quantum key exchange (`X25519MLKEM768`). Administrator APIs and member gates stay on loopback.
 
 ## Who you trust
 
-Members control their pod permissions and can export their data. The operator can suspend a member, back up the node and restore it. Administrative changes leave a hash-chained audit trail. The operator also has root access to the host and can read data stored there. Members who need confidentiality from the operator must encrypt that data on their own devices.
+Members control their pod permissions and can export their data. The operator can suspend a member, back up the node and restore it. Administrative changes leave a hash-chained audit trail.
 
-Node backups encrypt pod data, configuration and key material. Workspaces are scratch storage and are excluded from backups. [Deployment and recovery guide](deploy/README.md)
+The operator also has root on the host and can read data stored there. Members who need confidentiality from the operator must encrypt that data on their own devices. Backups hold every pod. Workspaces are scratch storage and are left out of backups.
+
+Some limits of this release:
+
+- The `0.1.0-alpha.9` hub is shared by the whole node and meant for a node with one operator. It authenticates callers only by socket owner and file mode. A hub per member waits for the package contract.
+- A job granted a member's workspace slot can read harness logins stored in it, unless the operator keeps them outside the slot (`--workspace-auth-root`).
+- Federation payloads are encrypted with NIP-44 on a classical curve inside the hybrid TLS link, so they are designed to carry no secrets or private member content.
+
+[Deployment and recovery guide](deploy/README.md) · [Design decisions](docs/design/ADR.md)
 
 ## Quick start
 
-Stratum is in alpha. The administrator and member endpoints bind to loopback, and node-to-node federation runs over a private LAN TLS relay (`deploy/compose.federation.yml`). You can run Stratum on a headless Linux host over SSH. The host needs systemd, cgroup v2 and Docker Compose with separate rootless daemons for the node and its jobs.
+Stratum runs on a headless Linux host over SSH. The host needs systemd, cgroup v2 and Docker Compose, with separate rootless daemons for the node and its jobs. The administrator and member endpoints bind to loopback.
 
-**[Set up a node and run your first application](docs/quick-start.md)** walks through preparing the host, claiming the node, configuring backups, inviting a member and running the report job. For workspace slots on btrfs, use the corrected host installer from commit `94ce9b6` or later.
+**[Set up a node and run your first application](docs/quick-start.md)** walks through preparing the host, claiming the node, configuring backups, inviting a member and running the report job. For workspace slots on btrfs, use the host installer from commit `94ce9b6` or later.
 
-## Roadmap
+## Status and roadmap
 
-Local pods, isolated jobs, per-member interactive workspaces with default harnesses and federated hardware monitoring (`stratum attach`, Step 4b Slice 1), per-member RuVector Postgres memory sidecars (`stratum-memory`) with allowlisting HTTPS egress (`stratum-egress`), and two-node LAN federation (`stratum federation`, Step 4a) are verified on host today. Public ingress remains parked. The model gateway with per-member budgets (completing Step 4c), scheduled jobs with opt-in egress, and Obsidian vault sync (Step 5) are next. [Full roadmap](docs/design/roadmap.md)
+<p align="center"><img src="assets/roadmap-strata.svg" alt="Roadmap as layers, oldest at the bottom. Verified on a host: steps 0 and 1, 2, 3a, 3b, 4a and 4b slice 1. Built in 0.1.0-alpha.9 and awaiting its host run: step 4b slice 2, the workspace profile, MCP hub and shared-memory rule. Planned: the step 4c model gateway, the public origin, steps 4d to 4f, multi-repo workspaces, skills added at run time, service nodes and governed corpus packages, and step 5." width="800"></p>
+
+| State | What |
+|---|---|
+| Verified on a host | Fresh install, membership and pods, suspension and departure, isolated jobs and grants, workspace slots, LAN federation, interactive workspaces |
+| Built, awaiting host run | Workspace profile with its ownership ledger, `stratum-hub`, the shared-memory single-writer rule |
+| Planned | Model gateway with per-member budgets (completes step 4c), public origin, multi-repo workspaces with meta, skills added at run time, service nodes and governed corpus packages, memory access from a peer, scheduled jobs with egress, knowledge sync and full restore |
+
+[Full roadmap](docs/design/roadmap.md)
 
 ## Project resources
 
-- [Architecture diagrams in VisionFlow](https://github.com/DreamLab-AI/VisionFlow/tree/main/docs/diagrams/stratum) and [design decisions](docs/design/ADR.md)
-- [Command-line reference](crates/stratum-node-cli/README.md) and [releases](https://github.com/DreamLab-AI/stratum/tags)
+- [Architecture diagrams in VisionFlow](https://github.com/DreamLab-AI/VisionFlow/tree/main/docs/diagrams/stratum), [design decisions](docs/design/ADR.md) and [domain model](docs/design/DDD.md)
+- [Command-line reference](crates/stratum-node-cli/README.md), [crate documentation](docs/crates/) and [releases](https://github.com/DreamLab-AI/stratum/tags)
 - [Private security reporting](SECURITY.md) and [AGPL-3.0-only licence](LICENSE)
