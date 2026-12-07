@@ -291,6 +291,12 @@ async fn post(limits: &Limits, resident: &Resident, request: Request<Incoming>) 
                     .get("method")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if Instant::now() >= deadline {
+                    // The batch's time is spent: what is left is reported as
+                    // timed out and never sent, so it is not executed too.
+                    replies.push(failed(&id, Failure::Timeout));
+                    continue;
+                }
                 if !rpc::is_allowed_method(method) {
                     // Includes a `notifications/*` method that carries an id.
                     replies.push(rpc::error_response(&id, -32601, "method not found"));
