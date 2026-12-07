@@ -413,6 +413,9 @@ fn plan(
 /// [`Report::clashes`], nothing is written for its slot, and the caller
 /// decides what to do about it.
 pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
+    // Held until the run ends. Taken before anything is read, so a run that
+    // waited sees what the run before it left.
+    let _lock = RunLock::take(inputs.paths.ledger)?;
     let registry_bytes = fs::read(inputs.paths.registry)
         .with_context(|| format!("read {}", inputs.paths.registry.display()))?;
     let servers = read_registry(inputs.paths.registry)?;
@@ -497,6 +500,41 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
         write_file(path, &serde_json::to_string_pretty(&out.report)?)?;
     }
     Ok(out)
+}
+
+/// An exclusive `flock` on `<ledger>.lock`, beside the ledger, held for a
+/// whole run. Two attaches that start together would otherwise both read the
+/// same ledger, and the second would take what the first wrote for the
+/// owner's. The second run waits (blocking, not an error) and then starts from
+/// the first's result. The lock goes when the value is dropped or the process
+/// exits; the lock file is never removed.
+struct RunLock {
+    _file: fs::File,
+}
+
+impl RunLock {
+    fn take(ledger: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut name = ledger.as_os_str().to_owned();
+        name.push(".lock");
+        let path = PathBuf::from(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("lock {}", path.display()))?;
+        Ok(Self { _file: file })
+    }
 }
 
 /// Writes the ledger when its text changes.

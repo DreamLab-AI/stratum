@@ -956,3 +956,24 @@ fn m2_the_temporary_name_is_not_a_fixed_one_another_run_could_share() {
     assert!(fx.read(".claude.json").contains("skills"));
     assert!(fx.path(".claude.stratum-tmp").is_dir(), "not used, not removed");
 }
+
+#[test]
+fn m2_a_second_run_waits_for_the_first_to_release_the_lock() {
+    use rustix::fs::{flock, FlockOperation};
+    let fx = Fx::new();
+    let lock_path = fx.dir.path().join("ledger.json.lock");
+    let held = fs::File::create(&lock_path).expect("lock file");
+    flock(&held, FlockOperation::LockExclusive).expect("take the lock");
+    std::thread::scope(|s| {
+        let run = s.spawn(|| {
+            let up = |_: &Requirement| Ok(());
+            fx.run_with(None, &up).map(|_| ())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!run.is_finished(), "the run goes on while another holds the lock");
+        assert!(!fx.path(".claude.json").exists(), "and has written nothing");
+        flock(&held, FlockOperation::Unlock).expect("release");
+        run.join().expect("thread").expect("project");
+    });
+    assert!(fx.read(".claude.json").contains("skills"));
+}

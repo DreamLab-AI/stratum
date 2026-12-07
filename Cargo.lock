@@ -2932,6 +2932,7 @@ dependencies = [
  "clap",
  "hex",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
