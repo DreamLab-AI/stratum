@@ -274,7 +274,8 @@ pub(crate) fn read_registry(path: &Path) -> Result<BTreeMap<String, Server>> {
     Ok(out)
 }
 
-fn expand(s: &str) -> String {
+/// Expands `${VAR}` from the environment (an unset variable becomes empty).
+pub(crate) fn expand(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find("${") {

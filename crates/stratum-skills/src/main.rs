@@ -17,6 +17,7 @@ mod bundle;
 mod catalogue;
 mod check;
 mod closure;
+mod profile;
 mod project;
 mod serve;
 mod stdlib;
@@ -135,6 +136,11 @@ enum Cmd {
         #[arg(long)]
         tar: bool,
     },
+    /// Work with a workspace profile.
+    Profile {
+        #[command(subcommand)]
+        cmd: ProfileCmd,
+    },
     /// Serve `skills_search` / `skills_load` / `skills_list` over stdio MCP.
     Serve {
         /// The skill store.
@@ -143,6 +149,21 @@ enum Cmd {
         /// The sidecar relay socket directory.
         #[arg(long, default_value = "/run/sidecars")]
         sidecars: PathBuf,
+    },
+}
+
+/// What `stratum-skills profile` can do.
+#[derive(Debug, Subcommand)]
+enum ProfileCmd {
+    /// Validate a profile offline (schema, names, clashes) and print its
+    /// sha256. Exits non-zero on any error.
+    Check {
+        /// The profile (TOML).
+        #[arg(long)]
+        profile: PathBuf,
+        /// The MCP registry, to include its server names in the clash check.
+        #[arg(long)]
+        mcp: Option<PathBuf>,
     },
 }
 
@@ -170,6 +191,9 @@ fn main() -> Result<()> {
             markdown,
         } => run_check(&store, &sidecars, &mcp, json, markdown),
         Cmd::Serve { store, sidecars } => serve::serve(&store, &sidecars),
+        Cmd::Profile {
+            cmd: ProfileCmd::Check { profile, mcp },
+        } => run_profile_check(&profile, mcp.as_deref()),
         Cmd::Project {
             home,
             mcp,
@@ -326,6 +350,33 @@ fn run_project(home: &Path, mcp: &Path, store: &Path, sidecars: &Path, state: &P
             out.unavailable_tier0.join(", ")
         },
         out.retired.len()
+    )?;
+    Ok(())
+}
+
+fn run_profile_check(path: &Path, registry: Option<&Path>) -> Result<()> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let profile = profile::Profile::parse(&text)?;
+    let names: std::collections::BTreeSet<String> = match registry {
+        Some(r) => check::read_registry(r)?.into_keys().collect(),
+        None => std::collections::BTreeSet::new(),
+    };
+    let analysis = profile.analyse(&names);
+    if !analysis.clashes.is_empty() {
+        for c in &analysis.clashes {
+            writeln!(io::stderr().lock(), "clash: {c}")?;
+        }
+        anyhow::bail!(
+            "{} unresolved clash(es) in {}",
+            analysis.clashes.len(),
+            path.display()
+        );
+    }
+    writeln!(
+        io::stdout().lock(),
+        "profile ok: {} feature(s), sha256 {}",
+        profile.features.len(),
+        profile.sha256
     )?;
     Ok(())
 }
