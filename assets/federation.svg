@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 560" width="800" height="560" role="img" aria-labelledby="t d">
+  <title id="t">LAN federation between two nodes</title>
+  <desc id="d">Each administrator first signs a peer introduction naming the other node, the directions and the message kinds. A message then leaves node A's outbox, where it is held until the relay acknowledges it and retried until then. Node A's signer seals it with the node key and gift-wraps it. The relay runs on the private LAN only, over TLS 1.3 with hybrid key exchange, and sees only wrapped events. Node B's signer unwraps it and checks that the sender is a trusted peer. Node B's inbox keeps one row per sender, recipient and rumor ID, so a replayed event adds no second row. Withdrawing trust is audited; afterwards that node rejects the peer's messages and refuses to send to it. Administrator APIs and member gates stay on loopback. The payload inside the wrap uses NIP-44 on a classical curve, so it carries no secrets. Verified on a host in step 4a.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a0f1e"/>
+      <stop offset="1" stop-color="#131c33"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#ffffff" opacity="0.05"/>
+    </pattern>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c9d3ea"/>
+    </marker>
+    <marker id="aht" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#7fd4c1"/>
+    </marker>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="0.4" stop-color="#ffe2a8" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffe2a8" stop-opacity="0"/>
+    </radialGradient>
+    <g id="env">
+      <circle r="13" fill="url(#glow)"/>
+      <rect x="-6" y="-4.5" width="12" height="9" rx="1.5" fill="#fff"/>
+      <path d="M-6 -4 L0 1 L6 -4" fill="none" stroke="#e8a86b" stroke-width="1.3"/>
+    </g>
+  </defs>
+  <style>
+    .sans { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .box { fill: #111a30; stroke: #3fb8a5; stroke-width: 1.5; }
+    .h { font-size: 16px; font-weight: 700; fill: #e6eaf4; }
+    .s { font-size: 13px; fill: #a9b6d3; }
+    .flow { stroke: #c9d3ea; stroke-width: 1.6; fill: none; }
+    .anim { opacity: 0; }
+    @media (prefers-reduced-motion: no-preference) {
+      .m1 { animation: m1 16s linear infinite; }
+      .ack { animation: ack 16s linear infinite; }
+      .m2 { animation: m2 16s linear infinite; }
+      .dup { animation: dup 16s linear infinite; }
+      @keyframes m1 {
+        0% { transform: translateX(0); opacity: 0; }
+        2% { transform: translateX(0); opacity: 1; }
+        9%, 14% { transform: translateX(154px); opacity: 1; }
+        22%, 27% { transform: translateX(308px); opacity: 1; }
+        35%, 40% { transform: translateX(462px); opacity: 1; }
+        48% { transform: translateX(616px); opacity: 1; }
+        51%, 100% { transform: translateX(616px); opacity: 0; }
+      }
+      @keyframes ack {
+        0%, 23% { transform: translate(0, 0); opacity: 0; }
+        24% { transform: translate(0, 0); opacity: 1; }
+        26% { transform: translate(0, 42px); opacity: 1; }
+        34% { transform: translate(-310px, 42px); opacity: 1; }
+        36% { transform: translate(-310px, 0); opacity: 1; }
+        38%, 100% { transform: translate(-310px, 0); opacity: 0; }
+      }
+      @keyframes m2 {
+        0%, 60% { transform: translateX(0); opacity: 0; }
+        62% { transform: translateX(0); opacity: 1; }
+        70%, 74% { transform: translateX(154px); opacity: 1; }
+        82% { transform: translateX(308px); opacity: 1; }
+        85%, 100% { transform: translateX(308px); opacity: 0; }
+      }
+      @keyframes dup {
+        0%, 81% { opacity: 0; }
+        84%, 95% { opacity: 1; }
+        99%, 100% { opacity: 0; }
+      }
+    }
+  </style>
+
+  <rect width="800" height="560" rx="18" fill="url(#bg)"/>
+  <rect width="800" height="560" rx="18" fill="url(#dots)"/>
+
+  <text x="24" y="40" class="sans" font-size="22" font-weight="800" fill="#f4d9a0">LAN federation</text>
+  <text x="24" y="62" class="sans" font-size="14" fill="#a9b6d3">Two nodes exchange gift-wrapped events through a relay on their LAN</text>
+  <rect x="560" y="24" width="216" height="30" rx="15" fill="#17403f" stroke="#3fb8a5"/>
+  <text x="668" y="44" class="sans" font-size="13" font-weight="700" fill="#9fe6d6" text-anchor="middle">Verified on a host · step 4a</text>
+
+  <text x="24" y="98" class="sans s">First, each administrator signs a peer introduction: which node, which directions</text>
+  <text x="24" y="116" class="sans s">and which message kinds. Shown one way here; the same path runs both ways.</text>
+
+  <!-- node frames -->
+  <rect x="14" y="142" width="310" height="204" rx="14" fill="none" stroke="#54617f" stroke-dasharray="4 4"/>
+  <text x="28" y="166" class="sans" font-size="14" font-weight="700" fill="#c9d3ea">Node A</text>
+  <rect x="476" y="142" width="310" height="204" rx="14" fill="none" stroke="#54617f" stroke-dasharray="4 4"/>
+  <text x="490" y="166" class="sans" font-size="14" font-weight="700" fill="#c9d3ea">Node B</text>
+
+  <!-- five stages -->
+  <rect x="22" y="182" width="140" height="146" rx="10" class="box"/>
+  <text x="34" y="206" class="sans h">Outbox</text>
+  <text x="34" y="276" class="sans s">held until the</text>
+  <text x="34" y="294" class="sans s">relay says OK,</text>
+  <text x="34" y="312" class="sans s">retried till then</text>
+
+  <rect x="176" y="182" width="140" height="146" rx="10" class="box"/>
+  <text x="188" y="206" class="sans h">Signer</text>
+  <text x="188" y="276" class="sans s">seals with the</text>
+  <text x="188" y="294" class="sans s">node key, then</text>
+  <text x="188" y="312" class="sans s">gift-wraps it</text>
+
+  <rect x="330" y="182" width="140" height="146" rx="10" fill="#17403f" stroke="#3fb8a5" stroke-width="1.5"/>
+  <text x="342" y="206" class="sans h">TLS relay</text>
+  <text x="342" y="276" class="sans s">private LAN only</text>
+  <text x="342" y="294" class="sans s">TLS 1.3, hybrid</text>
+  <text x="342" y="312" class="sans s">key exchange</text>
+
+  <rect x="484" y="182" width="140" height="146" rx="10" class="box"/>
+  <text x="496" y="206" class="sans h">Signer</text>
+  <text x="496" y="276" class="sans s">unwraps; checks</text>
+  <text x="496" y="294" class="sans s">the sender is a</text>
+  <text x="496" y="312" class="sans s">trusted peer</text>
+
+  <rect x="638" y="182" width="140" height="146" rx="10" class="box"/>
+  <text x="650" y="206" class="sans h">Inbox</text>
+  <text x="650" y="276" class="sans s">one row per</text>
+  <text x="650" y="294" class="sans s">sender, recipient</text>
+  <text x="650" y="312" class="sans s">and rumor ID</text>
+
+  <path d="M162 248 H172" class="flow" marker-end="url(#ah)"/>
+  <path d="M316 248 H326" class="flow" marker-end="url(#ah)"/>
+  <path d="M470 248 H480" class="flow" marker-end="url(#ah)"/>
+  <path d="M624 248 H634" class="flow" marker-end="url(#ah)"/>
+  <path d="M92 248 H708" stroke="#c9d3ea" stroke-opacity=".18" stroke-width="1" stroke-dasharray="2 5"/>
+
+  <!-- the relay's OK goes back to the outbox -->
+  <path d="M400 328 V370 H92 V332" fill="none" stroke="#7fd4c1" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#aht)"/>
+  <text x="112" y="390" class="sans s" fill="#7fd4c1">the relay's OK ends the retries</text>
+  <text x="484" y="372" class="sans s">a replayed event adds no second row</text>
+
+  <!-- animated message, acknowledgement and replay -->
+  <use href="#env" x="92" y="248" class="anim m1"/>
+  <use href="#env" x="400" y="328" class="anim ack"/>
+  <use href="#env" x="400" y="248" class="anim m2"/>
+  <g class="anim dup">
+    <rect x="644" y="226" width="128" height="26" rx="13" fill="#2a1a18" stroke="#f08a78"/>
+    <text x="708" y="244" class="sans" font-size="13" font-weight="700" fill="#f08a78" text-anchor="middle">replay: no row</text>
+  </g>
+
+  <!-- notes -->
+  <rect x="22" y="416" width="756" height="122" rx="12" fill="#0c1324" stroke="#54617f"/>
+  <text x="40" y="442" class="sans" font-size="13" font-weight="700" fill="#e6eaf4">Trust withdrawal</text>
+  <text x="40" y="461" class="sans s">is audited; afterwards that node rejects the peer's messages and refuses to send to it.</text>
+  <text x="40" y="487" class="sans" font-size="13" font-weight="700" fill="#e6eaf4">What is exposed</text>
+  <text x="40" y="506" class="sans s">Only the relay listens on the LAN; administrator APIs and member gates stay on loopback.</text>
+  <text x="40" y="524" class="sans s">The wrapped payload uses NIP-44 on a classical curve, so it carries no secrets.</text>
+</svg>
