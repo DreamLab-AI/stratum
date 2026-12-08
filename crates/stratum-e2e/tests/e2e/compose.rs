@@ -2378,6 +2378,42 @@ fn the_member_skill_store_is_one_flag_from_a_variable_and_no_runner_mount() {
     }
 }
 
+/// Model gateway contract G32: the gateway's socket directory reaches the
+/// runner as one flag from a variable that is off when unset. The runner
+/// gets no mount for it (it only names each member's directory to the
+/// tenant daemon), so E3b.33's four mounts stand.
+#[test]
+fn g32_the_gateway_directory_is_one_flag_from_a_variable_and_no_runner_mount() {
+    let text = deploy_file("tenant-compose.defaults.yml");
+    let (overlay, _) = parse_project(&text).expect("defaults override");
+    let runner = &overlay.services["runner"];
+    assert!(
+        runner.mounts.is_empty(),
+        "the defaults add no mount to the runner"
+    );
+    let flags: Vec<&String> = runner
+        .command
+        .iter()
+        .filter(|arg| arg.starts_with("--workspace-gateway-dir"))
+        .collect();
+    assert_eq!(
+        flags,
+        ["--workspace-gateway-dir=${STRATUM_WORKSPACE_GATEWAY_DIR:-}"],
+        "one flag, empty (off) unless the variable is set"
+    );
+    for file in [
+        "compose.yml",
+        "tenant-compose.yml",
+        "tenant-compose.workspace.yml",
+        "tenant-compose.floor.yml",
+    ] {
+        assert!(
+            !deploy_file(file).contains("GATEWAY"),
+            "{file} does not name the gateway: no service mounts its sockets or its keys"
+        );
+    }
+}
+
 /// E3b.33 (runner, 3b-3): layered as Compose layers them, the runner has
 /// the base file's three mounts and the workspace root, and nothing else.
 #[test]

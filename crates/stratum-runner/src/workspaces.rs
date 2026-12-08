@@ -171,16 +171,17 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     }
 
     /// The host-prepared mounts and `/etc/hosts` entries for one owner's
-    /// worker: the shared sockets and store, and this owner's memory socket
-    /// and slot cache.
+    /// worker: the shared sockets and store, and this owner's memory
+    /// socket, model gateway socket and slot cache.
     fn workspace_sockets(&self, owner: &DidNostr, slot: &str) -> WorkspaceSockets {
-        let memory_socket = self.workspace_memory_dir.as_ref().map(|dir| {
-            format!(
-                "{}/{}/memory.sock",
-                dir.trim_end_matches('/'),
-                owner.to_hex()
-            )
-        });
+        let memory_socket = self
+            .workspace_memory_dir
+            .as_ref()
+            .map(|dir| owner_socket(dir, owner, "memory.sock"));
+        let gateway_socket = self
+            .workspace_gateway_dir
+            .as_ref()
+            .map(|dir| owner_socket(dir, owner, "gateway.sock"));
         let extras = &self.workspace_extras;
         let member_dirs = extras.member_dirs(slot);
         let per_slot = |wanted: MemberDir| {
@@ -192,6 +193,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         WorkspaceSockets {
             egress_socket: self.workspace_egress_socket.clone(),
             memory_socket,
+            gateway_socket,
             telemetry_dir: self.workspace_telemetry_dir.clone(),
             sidecar_dir: extras.sidecar_dir.clone(),
             skills_dir: extras.skills_dir.clone(),
@@ -355,4 +357,37 @@ async fn write_pty_frame<W: AsyncWrite + Unpin>(
         writer.write_all(&head).await?;
     }
     writer.flush().await
+}
+
+/// One owner's socket in a directory of per-owner directories:
+/// `<dir>/<owner_hex>/<file>`. The owner's key is the directory's name, so
+/// a worker is given its own owner's socket and no other.
+fn owner_socket(dir: &str, owner: &DidNostr, file: &str) -> String {
+    format!("{}/{}/{file}", dir.trim_end_matches('/'), owner.to_hex())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_owners_socket_is_in_the_directory_named_for_the_owner() {
+        let hex = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let owner = DidNostr::from_hex(hex).expect("a valid key");
+        for dir in ["/var/lib/stratum-gateway", "/var/lib/stratum-gateway/"] {
+            assert_eq!(
+                owner_socket(dir, &owner, "gateway.sock"),
+                format!("/var/lib/stratum-gateway/{hex}/gateway.sock"),
+                "{dir}"
+            );
+        }
+        let other =
+            DidNostr::from_hex("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")
+                .expect("a valid key");
+        assert_ne!(
+            owner_socket("/d", &owner, "gateway.sock"),
+            owner_socket("/d", &other, "gateway.sock"),
+            "two owners never share a socket"
+        );
+    }
 }

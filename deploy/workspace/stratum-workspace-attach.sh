@@ -7,6 +7,9 @@
 # 1. Wires persistent per-tenant auth in /workspace/.stratum-auth (mode 0700).
 # 2. Starts the in-container loopback egress bridge if /run/egress/egress.sock
 #    is mounted, exporting HTTP_PROXY/HTTPS_PROXY=http://127.0.0.1:8118.
+#    If /run/gateway/gateway.sock is mounted (the member's own model
+#    gateway socket), bridges it to 127.0.0.1:8119 and exports
+#    STRATUM_MODEL_GATEWAY; no harness is pointed at it here.
 # 3. Auto-configures the per-tenant external memory MCP server
 #    (`stratum-memory`) for claude, codex, agy, and opencode if
 #    /run/memory/memory.sock is mounted.
@@ -32,6 +35,7 @@ TMUX_CONF="/etc/stratum/tmux.conf"
 AUTH_ROOT="/workspace/.stratum-auth"
 EGRESS_SOCK="/run/egress/egress.sock"
 MEMORY_SOCK="/run/memory/memory.sock"
+GATEWAY_SOCK="/run/gateway/gateway.sock"
 BRIDGE_BIN="/usr/local/bin/stratum-ws-bridge"
 SESSIONS_BIN="/usr/local/bin/stratum-sessions"
 
@@ -149,6 +153,19 @@ if [ -S "$EGRESS_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
     -e "NO_PROXY=$NO_PROXY_LIST"
     -e "no_proxy=$NO_PROXY_LIST"
   )
+fi
+
+# 2b. Model gateway bridge. The member's own gateway socket (stratum-gateway
+# on the node holds the keys; this workspace holds none) becomes a loopback
+# port. Nothing is pointed at it here: a harness uses it only when the
+# profile or the member configures that harness with this address, since
+# doing so takes the harness off its direct subscription route.
+if [ -S "$GATEWAY_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
+  if ! pgrep -f "stratum-ws-bridge gateway" >/dev/null 2>&1; then
+    nohup "$BRIDGE_BIN" gateway --listen 127.0.0.1:8119 --socket "$GATEWAY_SOCK" \
+      >/tmp/stratum-gateway-bridge.log 2>&1 </dev/null &
+  fi
+  export STRATUM_MODEL_GATEWAY="http://127.0.0.1:8119"
 fi
 
 # Workhorse: sidecars by name, then every registry MCP server and the
@@ -284,6 +301,9 @@ push_tmux_environment() {
     tmux -S "$TMUX_SOCK" set-environment -g https_proxy "http://127.0.0.1:8118"
   fi
   tmux -S "$TMUX_SOCK" set-environment -g STRATUM_MEMORY_SOCKET "$MEMORY_SOCK"
+  if [ -n "${STRATUM_MODEL_GATEWAY:-}" ]; then
+    tmux -S "$TMUX_SOCK" set-environment -g STRATUM_MODEL_GATEWAY "$STRATUM_MODEL_GATEWAY"
+  fi
   # The member skill store, when the runner mounted one: it set the variable
   # in the container, so this script has it; name it to the tmux server too,
   # so every pane's `stratum-skills` (serve, add, remove) reads the same store.

@@ -1,0 +1,57 @@
+# Stratum model gateway: holds the node's model API keys and gives each
+# member a Unix socket with the routes the operator granted them and the
+# budgets set for them. A workspace on `network_mode: none` holds no key and
+# gains no route. The configuration stays on the host:
+# /etc/stratum/gateway.toml (example: deploy/examples/gateway.example.toml),
+# the consent records beside it (deploy/examples/gateway-consent.example.toml)
+# and each key in a root-owned 0600 file.
+#
+# Root, like the hub, for two reasons: it gives each socket to the workspace
+# user (`socket_owner`), and it reads root-owned key files. To run
+# unprivileged instead, leave `socket_owner` unset, use directories and key
+# files that user owns, and drop CapabilityBoundingSet.
+#
+# The two state directories are separate on purpose: stratum-gateway holds
+# one directory per member, each mounted into that member's workspace, and
+# stratum-gateway-state holds the usage database, which no workspace sees.
+# `socket_dir` is /var/lib/stratum-gateway and `state_dir` is
+# /var/lib/stratum-gateway-state in the configuration.
+#
+# The gateway starts no process and needs no capability but CAP_CHOWN.
+# It opens outbound connections to the hosts its routes name and to no other.
+[Unit]
+Description=Stratum model gateway for workspace model routes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStartPre=/usr/local/bin/stratum-gateway check --config /etc/stratum/gateway.toml
+ExecStart=/usr/local/bin/stratum-gateway serve --config /etc/stratum/gateway.toml
+Restart=on-failure
+RestartSec=2
+# Requests in hand are settled and the usage database written on SIGTERM.
+TimeoutStopSec=30
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+MemoryMax=2G
+TasksMax=512
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateTmp=yes
+StateDirectory=stratum-gateway stratum-gateway-state
+StateDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

@@ -288,6 +288,9 @@ const WORKSPACE_HOME_TMPFS_BYTES: u64 = 128 * 1024 * 1024;
 pub const WORKSPACE_SIDECARS_TARGET: &str = "/run/sidecars";
 /// See [`WORKSPACE_SIDECARS_TARGET`].
 pub const WORKSPACE_SKILLS_TARGET: &str = "/run/skills";
+/// Where a member's model gateway directory appears inside that member's
+/// workspace worker; the socket in it is `gateway.sock`.
+pub const WORKSPACE_GATEWAY_TARGET: &str = "/run/gateway";
 /// Claude Code's managed-policy path, which every session and subagent
 /// loads and a member cannot exclude: where the floor file appears in a
 /// workspace worker.
@@ -368,6 +371,10 @@ pub struct WorkspaceSockets {
     /// Host path to this owner's per-tenant memory MCP Unix socket
     /// (mounted at `/run/memory/memory.sock`).
     pub memory_socket: Option<String>,
+    /// Host path to this owner's model gateway Unix socket (mounted at
+    /// [`WORKSPACE_GATEWAY_TARGET`]`/gateway.sock`). The socket is the
+    /// owner's identity to the gateway, so it is this owner's alone.
+    pub gateway_socket: Option<String>,
     /// Host path to the read-only federated hardware telemetry directory
     /// (mounted read-only at `/run/telemetry`).
     pub telemetry_dir: Option<String>,
@@ -523,6 +530,15 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
     }
     if let Some(ref memory) = sockets.memory_socket {
         let (source, target) = socket_dir_mount(memory, "/run/memory", "/run/memory/memory.sock");
+        mounts.push(BindMount {
+            source,
+            target,
+            read_only: false,
+        });
+    }
+    if let Some(ref gateway) = sockets.gateway_socket {
+        let file = format!("{WORKSPACE_GATEWAY_TARGET}/gateway.sock");
+        let (source, target) = socket_dir_mount(gateway, WORKSPACE_GATEWAY_TARGET, &file);
         mounts.push(BindMount {
             source,
             target,

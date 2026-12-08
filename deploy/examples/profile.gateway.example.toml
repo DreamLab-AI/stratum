@@ -1,0 +1,47 @@
+# Example profile features that point a harness at the node's model gateway,
+# read by `stratum-skills project --profile`. Not part of the shipped
+# workhorse profile: a harness sent to the gateway stops using its direct
+# subscription route, which is a choice for the member and the operator.
+#
+# The gateway's socket is the member's own (/run/gateway/gateway.sock); the
+# attach script bridges it to http://127.0.0.1:8119. No key is needed or
+# held in the workspace: the gateway ignores whatever a harness sends as one,
+# so the placeholders below are not secrets. The model names must be ones
+# the gateway's configuration offers this member (GET /v1/models lists them).
+#
+# These settings have been checked against the profile schema only. No
+# harness has yet been run against the gateway.
+#
+# Check it:  stratum-skills profile check --profile profile.gateway.example.toml
+schema = "stratum-profile/1"
+
+# OpenCode: an OpenAI-compatible provider named `stratum`.
+[[feature]]
+name = "model-gateway-opencode"
+requires = ["socket:/run/gateway/gateway.sock"]
+
+[[feature.setting]]
+harness = "opencode"
+key = "provider.stratum"
+value = { npm = "@ai-sdk/openai-compatible", name = "Stratum gateway", options = { baseURL = "http://127.0.0.1:8119/v1", apiKey = "held-by-the-gateway" }, models = { house-model = { name = "house-model" } } }
+
+# Claude Code: every request goes to the gateway's /v1/messages. Leave this
+# feature out to keep Claude Code on the member's own subscription.
+[[feature]]
+name = "model-gateway-claude"
+requires = ["socket:/run/gateway/gateway.sock"]
+
+[[feature.setting]]
+harness = "claude"
+key = "env.ANTHROPIC_BASE_URL"
+value = "http://127.0.0.1:8119"
+
+[[feature.setting]]
+harness = "claude"
+key = "env.ANTHROPIC_AUTH_TOKEN"
+value = "held-by-the-gateway"
+
+[[feature.setting]]
+harness = "claude"
+key = "env.ANTHROPIC_MODEL"
+value = "big"

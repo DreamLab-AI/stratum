@@ -247,6 +247,9 @@ pub struct Runner<B, C> {
     /// Optional host directory containing per-tenant memory MCP sockets
     /// (`<dir>/<owner_hex>/memory.sock`).
     pub(crate) workspace_memory_dir: Option<String>,
+    /// Optional host directory containing per-member model gateway sockets
+    /// (`<dir>/<owner_hex>/gateway.sock`).
+    pub(crate) workspace_gateway_dir: Option<String>,
     /// Optional host directory containing read-only federated hardware
     /// telemetry snapshots (`<host>.json`).
     pub(crate) workspace_telemetry_dir: Option<String>,
@@ -352,6 +355,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             workspace_image: None,
             workspace_egress_socket: None,
             workspace_memory_dir: None,
+            workspace_gateway_dir: None,
             workspace_telemetry_dir: None,
             workspace_extras: WorkspaceExtras::default(),
         })
@@ -410,6 +414,15 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     #[must_use]
     pub fn with_workspace_memory_dir(mut self, dir: Option<String>) -> Self {
         self.workspace_memory_dir = dir;
+        self
+    }
+
+    /// Configures the host directory of per-member model gateway Unix
+    /// sockets (`<dir>/<owner_hex>/gateway.sock`), bind-mounted at
+    /// `/run/gateway/gateway.sock` in that owner's workspace worker only.
+    #[must_use]
+    pub fn with_workspace_gateway_dir(mut self, dir: Option<String>) -> Self {
+        self.workspace_gateway_dir = dir;
         self
     }
 
