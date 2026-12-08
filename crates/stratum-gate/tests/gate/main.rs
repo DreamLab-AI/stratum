@@ -18,3 +18,4 @@ mod profile;
 mod proxy_listener;
 mod suspension;
 mod tenant;
+mod web;

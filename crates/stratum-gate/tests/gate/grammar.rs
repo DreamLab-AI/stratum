@@ -29,7 +29,10 @@ fn cases(h: &Harness) -> Vec<(String, Vec<u8>, u16, &'static str)> {
         "/proxy".to_owned(),
         "/.well-known/solid".to_owned(),
         "/.notifications".to_owned(),
-        "/".to_owned(),
+        // `/` itself is the front page (see `web.rs`); nothing beside it is.
+        "/index.html".to_owned(),
+        "/_stratum".to_owned(),
+        "/_stratum/".to_owned(),
         "/pods/".to_owned(),
         format!("/pods/{upper}/"),
         format!("/pods/{short}/"),

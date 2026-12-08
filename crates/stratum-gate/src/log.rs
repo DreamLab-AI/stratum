@@ -30,6 +30,10 @@ pub(crate) enum RouteClass {
     /// gate verified (Step 3b-2). Application keys are refused 403
     /// `app_forbidden`; suspended members are refused 403 `suspended`.
     Tenant,
+    /// The front page, `/`, and every path at or under `/_stratum`: answered
+    /// from what is embedded in the binary, or 404. Unsigned, so such a
+    /// line never names a requester, and never forwarded.
+    Web,
     /// Anything else (refused with 404).
     Other,
 }

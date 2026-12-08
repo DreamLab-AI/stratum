@@ -24,7 +24,8 @@ use crate::log::{Entry, RouteClass};
 use crate::ratelimit::AdmissionRoute;
 use crate::replay::{ReserveError, REPLAY_RETENTION_SECS};
 use crate::upstream::{exchange, read_limited, relay, Outgoing, Target, UpstreamError};
-use crate::{len_u64, Shared};
+use crate::web::{self, WebSurface, WebTarget};
+use crate::{len_u64, Shared, WEB_RESPONSE_DEADLINE};
 use stratum_node_core::{DirectoryMemberState, MemberState};
 
 /// Largest request body on an admission route: 64 KiB.
@@ -475,9 +476,26 @@ enum Route {
     Admission(AdmissionRoute),
     /// A tenant route path, forwarded to `tenant.sock` (Step 3b-2).
     Tenant,
+    /// The front page or one of its assets, answered from memory.
+    Web(WebTarget),
 }
 
-fn classify(path: &str, target: &str, entry: &mut Entry) -> Result<Route, Refusal> {
+fn classify(
+    path: &str,
+    target: &str,
+    web: &WebSurface,
+    entry: &mut Entry,
+) -> Result<Route, Refusal> {
+    // `/` and everything at or under `/_stratum` end here, served or 404:
+    // no later branch, and so no upstream, ever sees such a path. The
+    // target is matched as received, so a query names nothing.
+    if WebSurface::owns(path) {
+        entry.route = RouteClass::Web;
+        return web
+            .resolve(target)
+            .map(Route::Web)
+            .ok_or_else(|| Refusal::not_found("not_found"));
+    }
     if is_tenant_route(target) {
         entry.route = RouteClass::Tenant;
         return Ok(Route::Tenant);
@@ -545,7 +563,7 @@ async fn handle(
     entry: &mut Entry,
     listener: ListenerKind,
 ) -> Result<ConnectionEnd, Stop> {
-    let route = classify(head.path(), &head.target, entry)?;
+    let route = classify(head.path(), &head.target, &shared.web, entry)?;
     // Without a directory the canonical origin is unknown, so decision 2
     // cannot be taken and the request is refused as decision 3 would.
     let directory = shared
@@ -565,7 +583,77 @@ async fn handle(
             admission(shared, conn, head, entry, &directory, route).await
         }
         Route::Tenant => tenant(shared, conn, head, entry, &directory, listener).await,
+        Route::Web(target) => {
+            web_surface(shared, conn, head, entry, &directory, target, listener).await
+        }
     }
+}
+
+/// The front page (`/`) or one of its assets, answered from what is
+/// embedded in the binary. The grammar, the 404 for a target that names
+/// nothing, the directory (503) and `Host` and `Origin` (421, 403) have
+/// been decided. Then, in order:
+///
+/// 1. the proxy listener: 403 `app_forbidden`. The page is for a member's
+///    browser, which reaches the member listener only;
+/// 2. a method other than `GET` or `HEAD`: 405 with `Allow`;
+/// 3. the answer, from memory: the page with a policy built from the
+///    directory's canonical origin, or the asset, or 304 for an asset
+///    whose entity tag `If-None-Match` names. `HEAD` gets the same head and
+///    no body.
+///
+/// No `Authorization` is read, no signature checked, no token taken and no
+/// upstream contacted. The directory's lease is not tested: the page holds
+/// nothing a membership decision protects, and every request the page then
+/// makes is judged on its own. The answer must be written within
+/// [`WEB_RESPONSE_DEADLINE`], past which the connection is closed.
+async fn web_surface(
+    shared: &Arc<Shared>,
+    conn: &mut Conn<TcpStream>,
+    head: &RequestHead,
+    entry: &mut Entry,
+    directory: &Directory,
+    target: WebTarget,
+    listener: ListenerKind,
+) -> Result<ConnectionEnd, Stop> {
+    if listener == ListenerKind::Proxy {
+        return Err(Stop::Refuse(Refusal::app_forbidden(
+            "the front page is not served on the proxy listener",
+            "proxy_web_forbidden",
+        )));
+    }
+    if !matches!(head.method.as_str(), "GET" | "HEAD") {
+        return Err(Stop::Refuse(Refusal::method_not_allowed("GET, HEAD")));
+    }
+    let end = if head.close {
+        ConnectionEnd::Close
+    } else {
+        ConnectionEnd::KeepAlive
+    };
+    let response = match target {
+        WebTarget::Page => shared.web.page(&directory.origin.origin, end),
+        WebTarget::Asset(id) => shared.web.asset(id, head.all("if-none-match"), end),
+    };
+    let body = match Framing::for_method(&head.method) {
+        Framing::WithBody => response.body,
+        Framing::HeadOnly => &[],
+    };
+    let written = web::write(
+        conn,
+        &response.head,
+        body,
+        shared.timeouts.body,
+        WEB_RESPONSE_DEADLINE,
+    )
+    .await;
+    if written.is_err() {
+        entry.decision = "web_timeout";
+        return Ok(ConnectionEnd::Close);
+    }
+    entry.decision = response.decision;
+    entry.status = Some(response.status);
+    entry.bytes_out = len_u64(response.head.len()) + len_u64(body.len());
+    Ok(end)
 }
 
 /// The methods a tenant route path takes (contract, "Tenant routes"):
@@ -1066,7 +1154,36 @@ async fn pod(
             )))
         }
     };
+    let mut answer = answer;
+    confine_pod_answer(&mut answer.head);
     Ok(respond(shared, conn, head, entry, answer).await)
+}
+
+/// The fields the gate sets itself on every answer relayed from a pod,
+/// whatever the pod server sent under those names.
+const POD_ANSWER_FIELDS: [(&str, &str); 3] = [
+    ("X-Content-Type-Options", "nosniff"),
+    ("Content-Security-Policy", "sandbox"),
+    ("Cache-Control", "no-store"),
+];
+
+/// Confines an answer from a pod before it is relayed: a member's file
+/// shares its origin with the front page, so it is never to be sniffed into
+/// another type, never to run as a document with that origin, and never to
+/// be kept by a cache. The pod server's own values for those fields, and
+/// any report-only policy, are replaced by [`POD_ANSWER_FIELDS`]; the
+/// unsigned profile read sets the same three.
+fn confine_pod_answer(head: &mut crate::http::ResponseHead) {
+    head.headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case("content-security-policy-report-only")
+            && !POD_ANSWER_FIELDS
+                .iter()
+                .any(|(set, _)| name.eq_ignore_ascii_case(set))
+    });
+    for (name, value) in POD_ANSWER_FIELDS {
+        head.headers
+            .push((name.to_owned(), value.as_bytes().to_vec()));
+    }
 }
 
 /// An admission route: the method, the application-key refusal (E3b.9),

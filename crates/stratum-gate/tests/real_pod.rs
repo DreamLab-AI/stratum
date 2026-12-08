@@ -1041,3 +1041,169 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
         "stranger: same 404"
     );
 }
+
+/// Every value of field `name` in a reply.
+fn field_values<'a>(r: &'a Reply, name: &str) -> Vec<&'a str> {
+    r.headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// Stores a document holding a script as `name` in A's pod, then checks
+/// that an unsigned read is 401 whatever the fetch metadata, and that a
+/// signed read, and the pod server's refusal of B, come back confined.
+async fn assert_file_is_confined(fx: &Fixture, name: &str, content_type: &str) {
+    let pa = fx.pk_a();
+    let script = b"<!doctype html><script>document.title = 'ran'</script>";
+    let target = format!("/pods/{pa}/{name}");
+    let r = fx
+        .call(
+            "PUT",
+            &target,
+            Some(&fx.a),
+            Some(script),
+            &format!("Content-Type: {content_type}\r\n"),
+        )
+        .await;
+    assert!(is_success(r.status), "{name} written: {}", r.status);
+    for field in [
+        "content-security-policy",
+        "x-content-type-options",
+        "cache-control",
+    ] {
+        assert_eq!(field_values(&r, field).len(), 1, "{name} PUT: one {field}");
+    }
+
+    for dest in [
+        "document",
+        "script",
+        "style",
+        "iframe",
+        "serviceworker",
+        "image",
+    ] {
+        let r = fx
+            .call(
+                "GET",
+                &target,
+                None,
+                None,
+                &format!("Sec-Fetch-Dest: {dest}\r\nSec-Fetch-Site: same-origin\r\n"),
+            )
+            .await;
+        assert_eq!(r.status, 401, "{name} unsigned as {dest}");
+        assert!(
+            !r.body.windows(6).any(|w| w == b"script"),
+            "{name} unsigned as {dest}: none of the file"
+        );
+    }
+
+    for method in ["GET", "HEAD"] {
+        let r = fx.call(method, &target, Some(&fx.a), None, "").await;
+        assert_eq!(r.status, 200, "{name} signed {method}");
+        assert_eq!(
+            field_values(&r, "content-security-policy"),
+            ["sandbox"],
+            "{name} {method}: sandboxed"
+        );
+        assert_eq!(
+            field_values(&r, "x-content-type-options"),
+            ["nosniff"],
+            "{name} {method}: nosniff"
+        );
+        assert_eq!(
+            field_values(&r, "cache-control"),
+            ["no-store"],
+            "{name} {method}: no-store"
+        );
+        for gone in [
+            "service-worker-allowed",
+            "access-control-allow-origin",
+            "set-cookie",
+        ] {
+            assert!(
+                field_values(&r, gone).is_empty(),
+                "{name} {method}: no {gone}"
+            );
+        }
+        if method == "GET" {
+            assert_eq!(r.body, script, "{name}: the stored bytes");
+        }
+    }
+    // A refusal from the pod server is confined as well.
+    let r = fx.call("GET", &target, Some(&fx.b), None, "").await;
+    assert!(
+        matches!(r.status, 403 | 404),
+        "{name}: B is refused: {}",
+        r.status
+    );
+    assert_eq!(
+        field_values(&r, "content-security-policy"),
+        ["sandbox"],
+        "{name}: refusal sandboxed"
+    );
+}
+
+/// WS68, WS69 and WS61 against the real pod server: an HTML file with a
+/// script, stored in a member's pod, cannot be loaded by a browser as a
+/// document, a script or a worker (no signature, so 401 whatever the fetch
+/// metadata says); read with a signature it comes back sandboxed, not to be
+/// sniffed and not to be cached, whatever the pod server set; and the front
+/// page and its assets are answered by the gate while nothing under
+/// `/_stratum` is.
+#[tokio::test(flavor = "multi_thread")]
+async fn ws68_a_members_file_on_the_pages_origin_through_the_real_pod_server() {
+    let fx = Fixture::start().await;
+    for (name, content_type) in [("evil.html", "text/html"), ("evil.js", "text/javascript")] {
+        assert_file_is_confined(&fx, name, content_type).await;
+    }
+
+    // The front page is the gate's own, beside the real pod server.
+    let page = fx.call("GET", "/", None, None, "").await;
+    assert_eq!(page.status, 200, "the page");
+    assert_eq!(
+        page.header("content-type"),
+        Some("text/html; charset=utf-8"),
+        "html"
+    );
+    let policy = page.header("content-security-policy").expect("policy");
+    assert!(
+        policy.contains(&format!("script-src {ORIGIN}/_stratum/assets/ ")),
+        "the policy names the canonical origin: {policy}"
+    );
+    let body = String::from_utf8(page.body).expect("UTF-8");
+    let at = body.find("/_stratum/assets/").expect("an asset reference");
+    let reference: String = body[at..]
+        .chars()
+        .take_while(|c| !matches!(c, '"' | '\'' | ' ' | '>'))
+        .collect();
+    let asset = fx.call("GET", &reference, None, None, "").await;
+    assert_eq!(asset.status, 200, "{reference}");
+    for target in [
+        "/_stratum/x",
+        "/_stratum/assets/0000000000000000/app.css",
+        "/index.html",
+    ] {
+        let r = fx.call("GET", target, Some(&fx.a), None, "").await;
+        assert_eq!(r.status, 404, "{target}");
+        assert_eq!(
+            r.header("content-type"),
+            Some("application/json"),
+            "{target}: the gate's own 404"
+        );
+    }
+    let log = String::from_utf8(fx.log.0.lock().expect("lock").clone()).expect("utf-8");
+    let decisions: Vec<String> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|l| l["route"] == "web")
+        .map(|l| l["decision"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        decisions,
+        ["web_page", "web_asset", "not_found", "not_found"],
+        "the web routes were decided by the gate"
+    );
+}
