@@ -14,7 +14,7 @@ It draws the state [`stratum-web-core`](stratum-web-core.md) keeps and performs 
 scripts/build-web.sh
 ```
 
-The script needs the `wasm32-unknown-unknown` target, the `wasm-bindgen` command-line tool at exactly the version the workspace pins (`=0.2.129`) and `wasm-opt`. It builds with the `web` profile (optimised for size), runs `wasm-bindgen --target web` and `wasm-opt -Oz`, and writes exactly five files into `crates/stratum-gate/web-dist/`, which is committed and which the gate embeds:
+The script needs the `wasm32-unknown-unknown` target, the `wasm-bindgen` command-line tool at exactly the version the workspace pins (`=0.2.129`) and `wasm-opt` from binaryen 132. It builds with the `web` profile (optimised for size), runs `wasm-bindgen --target web` and `wasm-opt -Oz`, and writes exactly five files into `crates/stratum-gate/web-dist/`, which is committed and which the gate embeds:
 
 | File | From |
 |---|---|
@@ -22,14 +22,16 @@ The script needs the `wasm32-unknown-unknown` target, the `wasm-bindgen` command
 | `stratum_web.js` | Written by `wasm-bindgen` |
 | `stratum_web_bg.wasm` | The compiled module, after `wasm-opt` |
 
-It prints the sizes, refuses a module over 500 KiB, refuses a `wasm-bindgen` tool of another version, and refuses a bundle that contains a path of the build machine. It uses no JavaScript package.
+It prints the compiler it used and the sizes, refuses a module over 500 KiB, refuses a `wasm-bindgen` or a `wasm-opt` of another version, and refuses a bundle that contains a path of the build machine. It uses no JavaScript package.
+
+The committed bundle is checked against the source in two ways. `cargo test -p stratum-web` (`tests/dist.rs`) fails when one of the three copied files differs from its source. The `web-dist` job in CI builds the bundle again with Rust 1.99.1 and the same two tools and fails on any difference. Build with that compiler before committing the bundle, or the job fails; the contract says [what is and is not shown](../expectations/web-surface.md#reproducing-the-dist) about repeating the build.
 
 ## What is in it
 
 | Module | What it holds |
 |---|---|
 | `app` | The running page: the state, the five listeners (click, input and keydown on the page's root, change on the file input, `hashchange` on the window), the queue that lets one request at a time ask the extension, and each effect. |
-| `net` | One request: sign, verify the signed event, `fetch`, read the answer within its limit. |
+| `net` | One request: sign, verify the signed event against the key the request was planned for, `fetch`, read the answer within its limit. |
 | `nostr` | `window.nostr`: `getPublicKey` and `signEvent`, and reading an extension's refusal. |
 | `view` | One function per screen. |
 | `dom` | Elements, text and attributes. |
@@ -51,7 +53,8 @@ It prints the sizes, refuses a module over 500 KiB, refuses a `wasm-bindgen` too
 
 ## Known limits
 
-- No browser test exists in this repository. The browser cases are listed in the contract and have not been run.
-- With PodKey's automatic request signing on for the node's origin, PodKey repeats a request that was answered 401 with a signature of its own. The page sees only the second answer.
+- No browser test exists in this repository. Four of the contract's five browser cases were run once, in Chrome driven by automation with a test provider, on the first build: [host run](../evidence/web-surface/host-run.md).
+- With PodKey's automatic request signing on for the node's origin, PodKey, read from its source, signs a request the page sent unsigned and repeats a request that was answered 401 with a signature of its own. The page sees only the second answer. Not observed: the browser case for it (WS92) is open.
+- The address is rewritten with `history.replaceState`. If a browser refuses that call, the invitation stays in the address and the page carries on.
 - Focus returns to the same control after a redraw, with the caret at the end of a text field.
 - `getrandom` is a dependency only so that `k256`, reached through `stratum-node-core`, compiles for the browser.

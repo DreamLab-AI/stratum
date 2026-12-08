@@ -24,7 +24,8 @@ What else the doorway can say:
 | No signing extension was found | PodKey is not installed or not enabled for this site. Install or enable it, then **Check again**. |
 | PodKey is locked | Unlock PodKey, then continue. |
 | PodKey did not share a key | You, or the extension, declined. Nothing was sent. **Ask again** when you are ready. |
-| This key is not a member of this node | The node does not know this key. If you hold an invitation, join with it. If you meant another key, switch in PodKey and choose **Use another key**. |
+| This key is not a member of this node | The node does not know this key. If you hold an invitation, join with it. If you meant another key, switch in PodKey and choose **Use another key**. If you switch key in PodKey while the page is open, anything the page had already set out to do with the earlier key is dropped, not done with the new one. |
+| Joining with this key was started and is not finished | An earlier join stopped part-way. **Continue joining** finishes it: the page says what that will write before you press it, and does nothing until you do. |
 | The administrator has suspended this membership | Nothing can be done with this key here until the administrator resumes it. |
 | The node refused the signature | A signature is valid for 60 seconds. Either approval took longer than that, or this device's clock is wrong. The page says which when it can tell. |
 
@@ -38,7 +39,7 @@ Declining a prompt is final for that action. The page tells you nothing was sent
 
 ## Joining with an invitation
 
-An administrator issues an invitation for one key. They can send it as a link, `https://stratum.example/#/join/<invitation>`, or as the 32-character invitation alone, which you paste into the box on the join screen. The invitation is in the part of the address after `#`, which a browser does not send to the server.
+An administrator issues an invitation for one key. They can send it as a link, `https://stratum.example/#/join/<invitation>`, or as the 32-character invitation alone, which you paste into the box on the join screen. The invitation is in the part of the address after `#`, which a browser does not send to the server. Once the page has read it, the page takes it out of the address, so it is not left in the address bar or in the browser's history.
 
 1. Open the link, and **Continue with PodKey**.
 2. The page shows **the key about to be used**. Check that it is the key the invitation was issued for.
