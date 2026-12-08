@@ -58,6 +58,7 @@ use crate::profile::{build_spec, expected, mount_workspace, STOP_GRACE};
 use crate::refusal::Refusal;
 use crate::slots::{SlotStore, SlotsConfig, SlotsStartError};
 use crate::validate::{validate, Ceilings};
+use crate::wipe::MemberDir;
 
 /// What the runner is started with.
 #[derive(Debug, Clone)]
@@ -280,6 +281,45 @@ pub struct WorkspaceExtras {
     pub extra_hosts: Vec<String>,
     /// Sizes before the runner's ceilings clamp them.
     pub sizing: crate::profile::WorkspaceSizing,
+}
+
+impl WorkspaceExtras {
+    /// The member directories of `slot` that this runner is configured
+    /// with, each with its host path `<root>/<slot>`, in
+    /// [`MemberDir::ALL`]'s order.
+    ///
+    /// This is the one place that path is formed: the workspace worker
+    /// mounts these, a wipe of the slot empties these, and a reserve
+    /// checks these, so the three can never name different directories.
+    ///
+    /// ```
+    /// use stratum_runner::service::WorkspaceExtras;
+    /// use stratum_runner::wipe::MemberDir;
+    ///
+    /// let extras = WorkspaceExtras {
+    ///     cache_root: Some("/var/lib/stratum-cache/".to_owned()),
+    ///     ..WorkspaceExtras::default()
+    /// };
+    /// assert_eq!(
+    ///     extras.member_dirs("slot3"),
+    ///     [(MemberDir::Cache, "/var/lib/stratum-cache/slot3".to_owned())]
+    /// );
+    /// assert!(WorkspaceExtras::default().member_dirs("slot3").is_empty());
+    /// ```
+    pub fn member_dirs(&self, slot: &str) -> Vec<(MemberDir, String)> {
+        MemberDir::ALL
+            .into_iter()
+            .filter_map(|dir| {
+                let root = match dir {
+                    MemberDir::Auth => &self.auth_root,
+                    MemberDir::Cache => &self.cache_root,
+                    MemberDir::MemberSkills => &self.member_skills_root,
+                };
+                let root = root.as_deref()?;
+                Some((dir, format!("{}/{slot}", root.trim_end_matches('/'))))
+            })
+            .collect()
+    }
 }
 
 impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {

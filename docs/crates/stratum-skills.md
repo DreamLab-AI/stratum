@@ -196,7 +196,7 @@ Nothing inspects what a member skill says. A skill is instructions to an agent, 
 - **M7. A tolerant build can ship a short store.** Exit status 0 no longer means every catalogued skill was carried. A pipeline that must not ship without one uses `--strict` or reads standard error. A skipped skill's link and tree from an earlier build into the same `--out` stay on disk, unindexed.
 - **M8. Paths inside a member skill are not rewritten to the member store.** References to reviewed skills are rewritten to `/run/skills/<name>` as in a build; a member skill that refers to its own files by an absolute path must use the member store's path.
 
-- **M9. The store outlives a slot's wipe.** The member store is a directory per slot outside the slot's filesystem, and a wipe does not empty it. The operator empties it before the slot goes to another member.
+- **M9. The store lasts until its slot is wiped.** The member store is a directory per slot outside the slot's filesystem. A wipe of the slot empties it and the runner frees the slot only once it is empty, so the slot's next member starts with no skill of the previous member's ([`stratum-runner`](stratum-runner.md#member-directories-and-a-wipe)). Until the administrator wipes the slot, a member who has left keeps their store on the host.
 
 ### What is not built
 

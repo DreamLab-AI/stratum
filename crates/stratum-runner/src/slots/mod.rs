@@ -887,6 +887,7 @@ mod tests {
             fsid: Some("0123456789abcdef".to_owned()),
             root_attributes: Some(0),
             root_flags: Some(0),
+            directories: Vec::new(),
         }
     }
 

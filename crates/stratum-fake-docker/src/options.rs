@@ -31,8 +31,10 @@ pub struct Args {
     /// `<id>` is `sha256:` and 64 lower-case hex digits. A container of this
     /// image runs `<binary>` with the `arg=` values (or the create's `Cmd`),
     /// then `--lease-dir <source>` when a bind mount targets `/run/stratum`,
-    /// `--workspace-dir <source>` when one targets `/workspace` and
-    /// `--report <source>` when one targets `/run/stratum-wipe/report.json`.
+    /// `--workspace-dir <source>` when one targets `/workspace`,
+    /// `--report <source>` when one targets `/run/stratum-wipe/report.json`,
+    /// and `--auth-dir`, `--cache-dir` or `--member-skills-dir <source>` when
+    /// one targets that directory under `/run/stratum-wipe/member/`.
     /// Each `volume=` is declared in the image's configuration. Repeatable.
     #[arg(long = "image", value_name = "SPEC")]
     pub images: Vec<ImageSpec>,

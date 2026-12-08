@@ -97,8 +97,11 @@ grants jobs workspace access should set the runner's `--workspace-auth-root`
 (`STRATUM_WORKSPACE_AUTH_ROOT`): each slot's credentials then live in
 `<root>/<slot>` on the host, mounted over `/workspace/.stratum-auth` in the
 interactive worker only, and a job sees the slot's empty directory. That
-directory is outside the slot, so `stratum member wipe-workspace` no longer
-clears it; the operator removes `<root>/<slot>` when retiring the slot.
+directory is outside the slot; `stratum member wipe-workspace` empties it
+with the slot and frees the slot only once it is empty. The directory itself
+stays (the operator makes `<root>/<slot>` for every slot and does not remove
+it), and credentials written there for one member, such as its `env` file,
+go with the wipe.
 
 ---
 

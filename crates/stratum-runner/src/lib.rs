@@ -43,9 +43,9 @@
 //!   before every use of a slot ([`slots::SlotFacts`]) and the probe that
 //!   reads them ([`slots::SlotProbe`]).
 //! - [`wipe`]: `wipe-slot` and `check-slot`, the code that runs inside a
-//!   one-off container on one slot ([`wipe::wipe_main`],
-//!   [`wipe::check_main`]), and the report file it leaves
-//!   ([`wipe::Report`]).
+//!   one-off container on one slot and on that slot's member directories
+//!   ([`wipe::wipe_main`], [`wipe::check_main`], [`wipe::MemberDir`]), and
+//!   the report file it leaves ([`wipe::Report`]).
 //! - [`cli`]: the command line shared by `stratum-runner` and the
 //!   test-only `stratum-runner-fake-slots`.
 //! - `fake` (tests and the `fake` feature only): an in-process daemon and

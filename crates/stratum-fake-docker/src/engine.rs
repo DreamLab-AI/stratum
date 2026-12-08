@@ -37,6 +37,19 @@ pub(crate) const WORKSPACE_TARGET: &str = "/workspace";
 /// (`stratum_work_wire::runner::WIPE_REPORT_TARGET`).
 pub(crate) const REPORT_TARGET: &str = "/run/stratum-wipe/report.json";
 
+/// Where a bind mount must target for its source to be passed to the
+/// process as `--auth-dir`, `--cache-dir` or `--member-skills-dir`: a
+/// slot's member directories in a wipe or check container (the runner's
+/// `stratum_runner::wipe::MemberDir::target`), each with its flag.
+pub(crate) const MEMBER_TARGETS: [(&str, &str); 3] = [
+    ("/run/stratum-wipe/member/auth", "--auth-dir"),
+    ("/run/stratum-wipe/member/cache", "--cache-dir"),
+    (
+        "/run/stratum-wipe/member/member-skills",
+        "--member-skills-dir",
+    ),
+];
+
 /// The name of the file, in a container's directory, recording its
 /// process group while it runs.
 pub(crate) const PGID_FILE: &str = "pgid";
@@ -144,15 +157,22 @@ pub(crate) struct BindSources {
     pub(crate) workspace_dir: Option<PathBuf>,
     /// The source of the bind at [`REPORT_TARGET`]: `--report`.
     pub(crate) report: Option<PathBuf>,
+    /// The sources of the binds at [`MEMBER_TARGETS`], in that order: each
+    /// its own flag.
+    pub(crate) member_dirs: [Option<PathBuf>; 3],
 }
 
 impl BindSources {
     /// Notes `source` if `target` is one a process is told about.
     pub(crate) fn note(&mut self, target: &str, source: &str) {
-        let slot = match target {
-            LEASE_TARGET => &mut self.lease_dir,
-            WORKSPACE_TARGET => &mut self.workspace_dir,
-            REPORT_TARGET => &mut self.report,
+        let member = MEMBER_TARGETS
+            .iter()
+            .position(|(member_target, _)| *member_target == target);
+        let slot = match (target, member) {
+            (LEASE_TARGET, _) => &mut self.lease_dir,
+            (WORKSPACE_TARGET, _) => &mut self.workspace_dir,
+            (REPORT_TARGET, _) => &mut self.report,
+            (_, Some(index)) => &mut self.member_dirs[index],
             _ => return,
         };
         *slot = Some(PathBuf::from(source));
@@ -160,12 +180,17 @@ impl BindSources {
 
     /// The arguments appended to the process's own, in a fixed order.
     fn args(&self) -> Vec<String> {
+        let member_dirs = MEMBER_TARGETS
+            .iter()
+            .zip(&self.member_dirs)
+            .map(|((_, flag), source)| (*flag, source));
         [
             ("--lease-dir", &self.lease_dir),
             ("--workspace-dir", &self.workspace_dir),
             ("--report", &self.report),
         ]
         .into_iter()
+        .chain(member_dirs)
         .filter_map(|(flag, source)| Some((flag, source.as_ref()?)))
         .flat_map(|(flag, source)| [flag.to_owned(), source.to_string_lossy().into_owned()])
         .collect()
@@ -1095,6 +1120,31 @@ mod tests {
                 "/r/slot0.json"
             ],
             "the lease directory stays first"
+        );
+    }
+
+    #[test]
+    fn a_slots_member_directories_become_arguments_after_the_report() {
+        let mut sources = BindSources::default();
+        // Noted out of order; the cache is not mounted.
+        sources.note("/run/stratum-wipe/member/member-skills", "/s/slot0");
+        sources.note(REPORT_TARGET, "/r/slot0.json");
+        sources.note("/run/stratum-wipe/member/auth", "/a/slot0");
+        sources.note(WORKSPACE_TARGET, "/w/slot0");
+        sources.note("/run/stratum-wipe/member/other", "/elsewhere");
+        assert_eq!(
+            sources.args(),
+            [
+                "--workspace-dir",
+                "/w/slot0",
+                "--report",
+                "/r/slot0.json",
+                "--auth-dir",
+                "/a/slot0",
+                "--member-skills-dir",
+                "/s/slot0"
+            ],
+            "each mounted member directory under its own flag, in a fixed order"
         );
     }
 

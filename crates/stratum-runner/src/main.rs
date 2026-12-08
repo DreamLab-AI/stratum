@@ -12,10 +12,12 @@
 //!   never includes `Config.Env`. The host trial uses it so that no
 //!   evidence file can carry a lease secret.
 //! - `stratum-runner wipe-slot`: deletes every entry of the slot mounted
-//!   at `/workspace` and writes a report. The runner starts it in a
+//!   at `/workspace`, and of each of the slot's member directories named
+//!   with `--member-dirs`, and writes a report. The runner starts it in a
 //!   one-off container from its own image.
-//! - `stratum-runner check-slot`: counts the slot's entries and reads its
-//!   filesystem, changing nothing, and writes a report.
+//! - `stratum-runner check-slot`: counts the slot's entries, and those of
+//!   each member directory named, and reads the slot's filesystem,
+//!   changing nothing, and writes a report.
 
 use std::process::ExitCode;
 
