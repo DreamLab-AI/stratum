@@ -1,0 +1,1858 @@
+
+=== FILE: published/01-node-core.md ===
+---
+id: PUB-01
+title: stratum-node-core, identity, signed requests and the claim body
+area: published
+governing: [docs/expectations/step-1.md, docs/expectations/step-2.md, docs/expectations/step-3a.md, docs/design/ADR.md]
+adrs: [D02, D10, D14]
+sources:
+  - crates/stratum-node-core/src/lib.rs
+  - crates/stratum-node-core/src/did.rs
+  - crates/stratum-node-core/src/id.rs
+  - crates/stratum-node-core/src/event.rs
+  - crates/stratum-node-core/src/secret.rs
+  - crates/stratum-node-core/src/schnorr.rs
+  - crates/stratum-node-core/src/request.rs
+  - crates/stratum-node-core/src/claim.rs
+  - crates/stratum-node-core/src/pod_path.rs
+  - crates/stratum-node-core/src/admission.rs
+  - crates/stratum-node-core/src/members.rs
+  - crates/stratum-node-core/src/profile.rs
+  - crates/stratum-node-core/src/error_code.rs
+  - crates/stratum-pod-proxy/src/respond.rs
+  - crates/stratum-runner/src/refusal.rs
+  - crates/stratum-node-sdk/src/client.rs
+  - crates/stratum-node-core/Cargo.toml
+  - crates/stratum-gate/src/handler.rs
+  - crates/stratum-controller/src/api/error.rs
+  - docs/expectations/step-1.md
+  - docs/expectations/step-2.md
+  - docs/expectations/step-3a.md
+  - docs/expectations/step-3b.md
+  - docs/design/ADR.md
+verified_commit: 7b9c652
+---
+## For developers
+
+`stratum-node-core` is the zero-I/O vocabulary every other Stratum crate speaks: the `did:nostr` principal, the typed identifiers, NIP-01 events, the signed-request profile (a stricter NIP-98) and the bootstrap claim body. The controller verifies with it and the CLI signs with it, so both sides agree byte for byte (`crates/stratum-node-core/src/lib.rs:6`). It is published to crates.io, and the contract fixes its scope as "no I/O, no clock" (`docs/expectations/step-1.md:19`): time, the expected method and URL, the body bytes, the policy and even BIP-340 auxiliary randomness are parameters (`crates/stratum-node-core/src/lib.rs:68`).
+
+Step 2 adds three things here: verification in two halves, so a proxy can look up a request's claimed author before it spends a signature check and can verify a request whose body it never sees (`crates/stratum-node-core/src/lib.rs:25`, `crates/stratum-node-core/src/lib.rs:27`); `PodPath`, the gate's path rules as a type (`crates/stratum-node-core/src/lib.rs:31`); and the admission notice, claim and member states (`crates/stratum-node-core/src/lib.rs:35`).
+
+Step 3a adds the member-administration vocabulary on the same terms: two more member states with one predicate each for capacity, provisioning and the gate's directory, and a tolerant reading of a directory entry for the gate (`crates/stratum-node-core/src/lib.rs:35`); the request and response bodies of the administrator's suspend, resume, archive, remove and member-view routes (`crates/stratum-node-core/src/lib.rs:42`); the public profile document, its fixed path, the gate's byte-exact matcher and the card and ACL a client writes (`crates/stratum-node-core/src/lib.rs:62`); and one definition of the error codes that Steps 3a and 3b add (`crates/stratum-node-core/src/lib.rs:48`). The ACL test that the gate, signer, proxy and manifest validation share is now one function here (`crates/stratum-node-core/src/pod_path.rs:214`).
+
+Read this topic to know what the verifier checks and in what order, what a caller still has to do for itself (replay protection, the full claim procedure), how signing refuses to proceed if the curve library ever stops using the caller's randomness, and which contract rules live here as opposed to in the controller, and what the new member types promise.
+
+Its dependencies are `k256` (BIP-340), `sha2`, `bech32`, `base64`, `serde`/`serde_json`, `hex`, `thiserror` and `zeroize` (`crates/stratum-node-core/Cargo.toml:25`). No curve arithmetic is written here: `schnorr.rs` is a thin adapter over `k256::schnorr` (`crates/stratum-node-core/src/schnorr.rs:3`).
+
+Not covered: how the store applies the member transitions and how the controller and gate act on them (NODE-01, NODE-03, NODE-04, FLOW-04); where the client sends these bodies (PUB-03); where the controller rebuilds the trusted URL from `Host`, records event IDs, and checks `node` and `operation_id` in mutating bodies (NODE-03, FLOW-01). Those rules are in the contract's profile (`docs/expectations/step-1.md:33`) but are enforced by the caller, not by this crate.
+
+## For the business
+
+Every action an administrator takes on a node is a request signed with their Nostr key. This library is the piece that decides whether a signature is genuine, whether it was made for this exact request, and whether it is fresh. Because it is published, anyone can check how a Stratum node authenticates its owner, and any client (the official CLI, a browser extension, a third-party tool) can produce requests the node will accept.
+
+It also defines the one document a new owner signs to claim a node. The bytes the node hands out are the bytes that are signed and the bytes that come back; nothing is re-encoded in between, so there is no room for a client and server to disagree about what was agreed.
+
+The library does not, by itself, stop a captured request being sent twice within a minute. The node has to remember every request it has accepted. That split is deliberate, and it is why the node keeps a durable replay table.
+
+The same library defines what an administrator's request to suspend, resume, archive or remove a member looks like, and what the node answers, so the command-line tool and the node cannot disagree about it. It also defines the one public page each member has, the profile card: where it lives, exactly what it says, and the single address the gate will serve without a signature. A member who is suspended stays visible through that card and nothing else.
+
+## PUB-01.1 The public types and how they relate
+
+```mermaid
+classDiagram
+    class DidNostr {
+        +from_bytes() did.rs:47
+        +from_hex() did.rs:64
+        +from_npub() did.rs:79
+        32-byte x-only key, on the curve
+    }
+    class NostrSecretKey {
+        +public()
+        +sign_event()
+        +sign_request()
+        +sign_request_with_nonce()
+        secret.rs:52
+        no Clone, no Serialize, redacted Debug
+    }
+    class UnsignedEvent {
+        +new() event.rs:47
+        +with_tag() event.rs:65
+    }
+    class SignedEvent {
+        +from_json() event.rs:198
+        +author() event.rs:220
+        id and signature verified on parse
+    }
+    class ExpectedRequest {
+        +method
+        +url
+        +body
+        request.rs:36
+    }
+    class RequestPolicy {
+        +with_max_clock_skew() request.rs:115
+        +with_max_token_bytes() request.rs:128
+    }
+    class VerifiedRequest {
+        +signer() request.rs:161
+        +event_id() request.rs:166
+        +payload() request.rs:177
+    }
+    class ClaimBody {
+        +new() claim.rs:133
+        +parse() claim.rs:157
+        +check() claim.rs:198
+        +sha256() claim.rs:231
+        exact bytes kept, no serde
+    }
+    NostrSecretKey --> UnsignedEvent : signs
+    NostrSecretKey --> SignedEvent : produces
+    NostrSecretKey --> DidNostr : public principal
+    SignedEvent --> DidNostr : author
+    VerifiedRequest --> DidNostr : signer
+    ClaimBody --> DidNostr : node and claimant
+```
+
+**What it shows.** The crate's public surface (`crates/stratum-node-core/src/lib.rs:124`): one principal type, one secret-key type that can only sign, events in an unsigned and a verified form, the request-verification trio, and the claim body.
+
+**Why it is this way.** The contract asks the published crates to keep invariant-carrying fields private behind validated constructors with matching `Deserialize` and to expose no dependency-specific crypto type (`docs/expectations/step-1.md:59`). `DidNostr` can only be built from a valid curve point (`crates/stratum-node-core/src/did.rs:48`), and a `SignedEvent` can only be obtained by parsing JSON that verifies (`crates/stratum-node-core/src/event.rs:198`), so holding either is proof of validity.
+
+**Invariant:** the secret key cannot be cloned, serialised or displayed, and its `Debug` shows only the public principal (`crates/stratum-node-core/src/secret.rs:21`, `crates/stratum-node-core/src/secret.rs:276`, re-exported at `crates/stratum-node-core/src/lib.rs:173`), which is what E1.12's "secret bytes never appear in Debug output" rests on for the operator's key.
+
+**Open (ADR D14 vs core):** ADR D14 says to record a `key_suite` on every principal so a later signature migration can run two suites side by side (`docs/design/ADR.md:48`); `DidNostr` is a bare 32-byte x-only key with no suite field (`crates/stratum-node-core/src/did.rs:38`). Is the suite meant to live in the store beside each DID rather than in this type?
+
+## PUB-01.2 The signed-request verifier, check by check
+
+```mermaid
+flowchart TB
+    IN["Authorization header, expected request,<br/>now, policy<br/>request.rs:241"]
+    SZ{"header longer than<br/>max_token_bytes?<br/>request.rs:564"}
+    SC{"scheme Nostr,<br/>case-insensitive?<br/>request.rs:573"}
+    B64["standard padded base64 decode<br/>request.rs:576"]
+    EV["structural parse, then<br/>id recomputed, BIP-340 verified<br/>request.rs:450, request.rs:541"]
+    K{"kind 27235?<br/>request.rs:542"}
+    TG["collect u, method, payload,<br/>duplicate or extra value refused<br/>request.rs:545"]
+    UM{"u equals expected url and<br/>method equals expected method,<br/>byte for byte<br/>request.rs:548"}
+    PL{"body present?<br/>request.rs:485"}
+    PY["payload tag required,<br/>64 lowercase hex, equals SHA-256 of body<br/>request.rs:489"]
+    PN["payload tag refused<br/>request.rs:495"]
+    TM{"created_at within skew<br/>of now, inclusive<br/>request.rs:597"}
+    OK["VerifiedRequest:<br/>signer, event id, created_at, payload<br/>request.rs:499"]
+    ERR["VerifyRequestError, first failed check<br/>request.rs:653"]
+    IN --> SZ
+    SZ -- "yes" --> ERR
+    SZ -- "no" --> SC
+    SC -- "no" --> ERR
+    SC -- "yes" --> B64 --> EV --> K
+    K -- "no" --> ERR
+    K -- "yes" --> TG --> UM
+    UM -- "no" --> ERR
+    UM -- "yes" --> PL
+    PL -- "yes" --> PY --> TM
+    PL -- "no" --> PN --> TM
+    TM -- "no" --> ERR
+    TM -- "yes" --> OK
+```
+
+**What it shows.** `verify_request` refuses at the first failed check, cheapest first: a length bound on the unauthenticated header, the scheme, base64, then full event verification, kind, the three profile tags, URL and method, the body digest, and finally freshness.
+
+**Why it is this way.** The profile is the contract's (`docs/expectations/step-1.md:33`), and it is deliberately stricter than NIP-98: duplicates of `u`, `method` or `payload` are refused rather than first-wins (`crates/stratum-node-core/src/request.rs:636`). The `payload` rule was changed from "exactly one" to "mandatory with a body, refused without" because a body-less request has nothing to hash (`docs/expectations/step-1.md:93`). No error variant carries request text, so every refusal is safe to log (`crates/stratum-node-core/src/request.rs:650`).
+
+**Invariant:** the URL the verifier compares against is the caller's, never one copied from the token (`crates/stratum-node-core/src/request.rs:20`); a server that passed the token's own `u` back in would defeat the URL binding, and nothing in this crate can detect that.
+
+**Invariant:** a verified request is not single-use: the same header verifies again until it leaves the time window, and durable replay protection keyed by `event_id` belongs to the caller (`crates/stratum-node-core/src/request.rs:210`, `crates/stratum-node-core/src/lib.rs:79`).
+
+## PUB-01.3 The clock-skew window can narrow but never widen
+
+```mermaid
+flowchart TB
+    NEW["RequestPolicy new,<br/>skew 60 s, token cap 64 KiB<br/>request.rs:95"]
+    SET["with_max_clock_skew(skew)<br/>request.rs:115"]
+    CMP{"skew longer than 60 s,<br/>compared in nanoseconds?<br/>request.rs:116"}
+    REF["ClockSkewTooWide,<br/>caller keeps the old policy<br/>request.rs:117"]
+    NAR["policy with narrower window<br/>request.rs:122"]
+    TOK["with_max_token_bytes, no upper bound<br/>request.rs:128"]
+    NEW --> SET --> CMP
+    CMP -- "yes" --> REF
+    CMP -- "no" --> NAR
+    NEW --> TOK
+```
+
+**What it shows.** The only knob on freshness can tighten the ±60 s window and refuses anything wider, down to 60.5 s.
+
+**Why it is this way.** A contract change: "Clock-skew window can be tightened by policy but never widened past 60 s", because a setter that widens it contradicts the profile (`docs/expectations/step-1.md:97`). The comparison is exact on nanoseconds; within the limit, sub-second precision is ignored at verify time because `created_at` is whole seconds (`crates/stratum-node-core/src/request.rs:106`).
+
+**Invariant:** every `RequestPolicy` enforces at least the profile's freshness; the field is private and its only setter checks the bound (`crates/stratum-node-core/src/request.rs:80`, `crates/stratum-node-core/src/request.rs:116`).
+
+**Open:** the header-size cap has no upper bound on its setter (`crates/stratum-node-core/src/request.rs:128`), so a caller can widen the work spent on unauthenticated input without limit. The default is 64 KiB (`crates/stratum-node-core/src/request.rs:92`); is a ceiling intended, as for the skew?
+
+## PUB-01.4 Parsing an event: what "verified" means
+
+```mermaid
+flowchart TB
+    J["event JSON bytes<br/>event.rs:198"]
+    OBJ["a single JSON object only,<br/>unknown fields refused, trailing data refused<br/>event.rs:316"]
+    ID["id 64 lowercase hex<br/>event.rs:326"]
+    PK["pubkey is a valid x-only key<br/>event.rs:327"]
+    SG["sig 128 lowercase hex<br/>event.rs:329"]
+    ET["no empty tag<br/>event.rs:330"]
+    TX["no control character NIP-01 writes raw<br/>event.rs:333"]
+    RC["recompute SHA-256 of<br/>0, pubkey, created_at, kind, tags, content<br/>event.rs:361"]
+    EQ{"recomputed id equals claimed id?<br/>event.rs:368"}
+    VS{"BIP-340 verifies over the id?<br/>event.rs:371"}
+    OK["SignedEvent<br/>event.rs:374"]
+    BAD["ParseEventError<br/>event.rs:389"]
+    J --> OBJ --> ID --> PK --> SG --> ET --> TX --> RC --> EQ
+    EQ -- "no" --> BAD
+    EQ -- "yes" --> VS
+    VS -- "no" --> BAD
+    VS -- "yes" --> OK
+```
+
+**What it shows.** A `SignedEvent` exists only after its ID has been recomputed from the NIP-01 preimage (`crates/stratum-node-core/src/event.rs:481`) and the signature checked against that ID. The claimed `created_at` is carried as signed and not checked against any clock here (`crates/stratum-node-core/src/event.rs:224`).
+
+**Why it is this way.** The preimage is serialised with `serde_json`, which escapes some control characters differently from NIP-01; rather than hand-write a serialiser, the crate refuses those characters on both the signing and parsing sides (`crates/stratum-node-core/src/event.rs:473`; the signing side asks `crates/stratum-node-core/src/event.rs:103`, the parsing side `crates/stratum-node-core/src/event.rs:333`), so an ID it computes is always the ID any NIP-01 implementation computes.
+
+**Invariant:** each key and ID has exactly one accepted text form: lowercase hex only, uppercase refused (`crates/stratum-node-core/src/did.rs:57`), so equality of text is equality of value.
+
+## PUB-01.5 Signing a request: the order is fixed
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CL as caller
+    participant SR as sign_request, sign_request_with_nonce<br/>crates/stratum-node-core/src/secret.rs:254
+    participant SE as sign_event<br/>crates/stratum-node-core/src/secret.rs:130
+    participant SN as schnorr sign<br/>crates/stratum-node-core/src/schnorr.rs:52
+    CL->>SR: request, created_at, a 16-byte nonce or none, 32 bytes aux randomness (crates/stratum-node-core/src/secret.rs:242)
+    SR->>SR: kind 27235 with u then method tag (:261)
+    SR->>SR: payload tag only when a body is present, even empty (:264)
+    SR->>SR: nonce tag last, only when a nonce is given (:267)
+    SR->>SE: the unsigned event (:270)
+    SE->>SE: refuse empty tag or unsupported character (crates/stratum-node-core/src/event.rs:108)
+    SE->>SE: compute the event id for this key (crates/stratum-node-core/src/event.rs:114)
+    SE->>SN: sign the id with the caller's aux bytes (crates/stratum-node-core/src/schnorr.rs:52)
+    SN->>SN: one-shot aux source handed to k256 (:57)
+    SN-->>SE: signature only if exactly one 32-byte draw happened (:69)
+    SE-->>SR: SignedEvent
+    SR-->>CL: Nostr then base64 of event JSON (crates/stratum-node-core/src/secret.rs:272)
+```
+
+**What it shows.** The header a client sends is built in one direction: profile tags, then the event ID, then a BIP-340 signature over the ID with randomness the caller supplied. `sign_request` and `sign_request_with_nonce` share one body and differ only in the last tag (`crates/stratum-node-core/src/secret.rs:194`, `crates/stratum-node-core/src/secret.rs:249`).
+
+**Why it is this way.** The crate reads no random source (`crates/stratum-node-core/src/lib.rs:68`), so signing takes the auxiliary bytes as a parameter. `sign_request` produces exactly what `verify_request` accepts for the same request inside the window (`crates/stratum-node-core/src/secret.rs:157`), which is why the contract names it as the producer of the wire header (`docs/expectations/step-1.md:125`). The event ID covers the whole-second time and the tags but not the signature, so without a nonce two identical requests signed in one second are one event and a server that keeps event IDs refuses the second; a distinct nonce makes each signing a distinct event, and the nonce is a parameter for the same reason the auxiliary bytes are (`crates/stratum-node-core/src/secret.rs:201`, `crates/stratum-node-core/src/secret.rs:209`). The verifiers ignore tags outside the profile, so a nonce changes nothing they check (`crates/stratum-node-core/src/secret.rs:212`, `crates/stratum-node-core/src/lib.rs:177`, `docs/expectations/step-2.md:221`).
+
+**Invariant:** the method is signed exactly as given, with no case folding, matching the verifier's byte comparison (`crates/stratum-node-core/src/secret.rs:154`, `crates/stratum-node-core/src/secret.rs:263`; the verifier at `crates/stratum-node-core/src/request.rs:551`).
+
+## PUB-01.6 The one-shot auxiliary randomness adapter
+
+```mermaid
+stateDiagram-v2
+    [*] --> Fresh : AuxRand new
+    Fresh --> Drawn : fill_bytes of exactly 32
+    Fresh --> Refused : any other draw
+    Drawn --> Refused : any further draw
+    Refused --> Refused : any draw
+    Drawn --> [*] : finish gives the signature or ZeroNonce
+    Refused --> [*] : finish gives AuxRandNotUsed
+    Fresh --> [*] : finish gives AuxRandNotUsed
+    note right of Drawn
+        INVARIANT: no signature is returned unless
+        k256 took the caller's 32 bytes exactly once,
+        crates/stratum-node-core/src/schnorr.rs:69
+    end note
+```
+
+**What it shows.** `AuxRand` hands `k256` the caller's bytes for the first 32-byte request and refuses everything else; `finish` turns any state other than `Drawn` into an error even when `k256` returned a signature (`crates/stratum-node-core/src/schnorr.rs:67`).
+
+**Why it is this way.** A future `k256` that drew randomness differently would otherwise sign with substitute data without anyone noticing (`crates/stratum-node-core/src/schnorr.rs:47`). The adapter zeroises its copy of the bytes on drop (`crates/stratum-node-core/src/schnorr.rs:114`). Signing and verification are pinned to the published BIP-340 vectors, as E1.7 requires (`crates/stratum-node-core/src/schnorr.rs:154`, `docs/expectations/step-1.md:49`).
+
+**Debt:** zeroising the secret key is best effort: temporary copies made while parsing are not all reachable, and memory dumps and swap are out of reach (`crates/stratum-node-core/src/secret.rs:23`), consistent with the trust boundary's carve-out (`docs/expectations/step-1.md:13`).
+
+## PUB-01.7 Accepting a claim: what the crate checks and what the caller must
+
+```mermaid
+flowchart TB
+    subgraph LIB["checked by stratum-node-core"]
+        V["1 verify_request with the received body,<br/>payload equals SHA-256 of those bytes<br/>claim.rs:58"]
+        P["2 ClaimBody parse, version 1 only,<br/>unknown or duplicate fields refused<br/>claim.rs:157"]
+        C["4 check: expiry, then node,<br/>then claimant<br/>claim.rs:204"]
+    end
+    subgraph CALLER["left to the server"]
+        L["3 look up the outstanding challenge by nonce,<br/>compare stored bytes with received bytes<br/>claim.rs:62"]
+        T["5 one transaction: consume nonce, record event id,<br/>bind administrator, commit config hashing to config_sha256<br/>claim.rs:69"]
+    end
+    V --> P --> L --> C --> T
+```
+
+**What it shows.** The five-step procedure the type documents for accepting a claim. Steps 1, 2 and 4 are this crate's; the steps that prove the server issued this body and that make acceptance single-use are the server's.
+
+**Why it is this way.** The contract fixes "one immutable claim body": the server returns the exact bytes to sign and the client returns them verbatim (`docs/expectations/step-1.md:32`). `ClaimBody` therefore has no serde implementation, keeps its bytes, and compares by bytes (`crates/stratum-node-core/src/claim.rs:44`), so nothing is re-serialised for hashing.
+
+**Invariant:** `check` is partial by design and documented as such: a client-written body with any nonce, expiry, base revision or config digest passes it once signed (`crates/stratum-node-core/src/claim.rs:50`, `crates/stratum-node-core/src/claim.rs:184`); only the byte comparison against the stored challenge in step 3 proves origin.
+
+**Invariant:** a claim is live strictly before `expires_at` and refused at that second (`crates/stratum-node-core/src/claim.rs:204`).
+
+## PUB-01.8 Identifiers and their one canonical form
+
+```mermaid
+flowchart TB
+    subgraph HEX["lowercase hex, fixed length"]
+        E["EventId, 32 bytes<br/>id.rs:124"]
+        S["Sha256Digest, 32 bytes,<br/>of(data) hashes with sha2<br/>id.rs:146"]
+        CH["ChallengeId, 16 bytes<br/>id.rs:169"]
+        IV["InvitationId, 16 bytes,<br/>a name, not a credential<br/>id.rs:194"]
+    end
+    subgraph INT["integers"]
+        R["Revision u64, 0 means none<br/>id.rs:214"]
+        U["UnixTime u64 seconds,<br/>abs_diff used for skew<br/>id.rs:295"]
+    end
+    subgraph TXT["bounded text"]
+        O["OperationId: 1 to 64 chars of<br/>ASCII letters, digits, underscore, hyphen<br/>id.rs:345"]
+    end
+    D["DidNostr: did:nostr: then 64 hex,<br/>or npub, validated on the curve<br/>did.rs:122"]
+```
+
+**What it shows.** Every identifier that crosses the wire has a single text form, validated on construction and on deserialisation, so the controller, the CLI and the store never disagree about whether two values are equal.
+
+**Why it is this way.** The contract's wire shapes fix DIDs as `did:nostr:<64 hex>` and digests and IDs as lowercase hex (`docs/expectations/step-1.md:125`). ADR D10 makes `did:nostr` the principal for every authority relationship (`docs/design/ADR.md:20`).
+
+**Invariant:** an operation ID cannot carry spaces, separators or more than 64 characters (`crates/stratum-node-core/src/id.rs:349`, `crates/stratum-node-core/src/id.rs:352`), which bounds what the controller stores per operation in its replay table.
+
+## PUB-01.9 Verifying in two halves
+
+```mermaid
+flowchart TB
+    PA["UnverifiedRequest parse<br/>crates/stratum-node-core/src/request.rs:448"]
+    DH["size cap, scheme, base64<br/>crates/stratum-node-core/src/request.rs:449"]
+    SP["structural event parse only,<br/>no id or signature check yet<br/>crates/stratum-node-core/src/request.rs:450"]
+    CA["claimed_author, unverified<br/>crates/stratum-node-core/src/request.rs:458"]
+    LK["caller looks the author up,<br/>for example in a member directory"]
+    VB["verify, body known<br/>crates/stratum-node-core/src/request.rs:477"]
+    VW["verify_without_body<br/>crates/stratum-node-core/src/request.rs:517"]
+    CP["id, signature, kind, tags, url, method<br/>crates/stratum-node-core/src/request.rs:537"]
+    PD["payload tag equals SHA-256 of the body<br/>crates/stratum-node-core/src/request.rs:489"]
+    PF["payload tag only checked for form<br/>crates/stratum-node-core/src/request.rs:524"]
+    VR["VerifiedRequest<br/>crates/stratum-node-core/src/request.rs:499"]
+    BU["BodyUncheckedRequest, claimed payload<br/>crates/stratum-node-core/src/request.rs:526"]
+    PA --> DH --> SP --> CA --> LK
+    LK --> VB --> CP
+    LK --> VW --> CP
+    CP -- "verify" --> PD --> VR
+    CP -- "verify_without_body" --> PF --> BU
+```
+
+**What it shows.** `UnverifiedRequest` parses a header once and exposes the author and event ID the event claims, before any signature is checked (`crates/stratum-node-core/src/request.rs:427`). Either completion consumes it, and the time window is checked last in both (`crates/stratum-node-core/src/request.rs:498`, `crates/stratum-node-core/src/request.rs:525`). `verify_request` is now `parse` followed by `verify`, so the Step 1 checks and their order are unchanged (`crates/stratum-node-core/src/request.rs:247`). Tags other than `u`, `method` and `payload` are skipped, so a `nonce` tag is accepted by every verifier here (`crates/stratum-node-core/src/request.rs:634`).
+
+**Why it is this way.** The gate refuses, without verifying a signature, a key that is not in its directory, and forwards a body it does not hash; the pod server hashes it (`docs/expectations/step-2.md:50`, `docs/expectations/step-2.md:120`). The signed-request nonce is a contract change accepted by every verifier (`docs/expectations/step-2.md:221`).
+
+**Invariant:** `verify_without_body` never claims a body was checked: it returns a different type, whose payload is only the claimed one (`crates/stratum-node-core/src/request.rs:353`, `crates/stratum-node-core/src/request.rs:380`).
+
+**Invariant:** the claimed author is not a principal: `UnverifiedRequest` exposes no `signer`, only `claimed_author`, and a `VerifiedRequest` or `BodyUncheckedRequest` exists only after the signature verified (`crates/stratum-node-core/src/request.rs:458`, `crates/stratum-node-core/src/request.rs:541`).
+
+## PUB-01.10 `PodPath`: the allow-list and shape rules as a type
+
+```mermaid
+flowchart TB
+    IN["path, without the query<br/>crates/stratum-node-core/src/pod_path.rs:92"]
+    PF{"starts with /pods/, then 64 lowercase hex,<br/>then a slash or exactly .acl?<br/>crates/stratum-node-core/src/pod_path.rs:219"}
+    KY{"the hex is a valid x-only key?<br/>crates/stratum-node-core/src/pod_path.rs:231"}
+    NP["NotAPodPath, the gate's 404"]
+    CH{"every byte in A-Z a-z 0-9 - . _ ~ /?<br/>crates/stratum-node-core/src/pod_path.rs:94"}
+    DS{"a . or .. segment?<br/>crates/stratum-node-core/src/pod_path.rs:243"}
+    ES{"an empty segment, other than<br/>one trailing slash?<br/>crates/stratum-node-core/src/pod_path.rs:248"}
+    SH["ForbiddenCharacter, DotSegment<br/>or EmptySegment, the gate's 400"]
+    OK["PodPath with its owner<br/>crates/stratum-node-core/src/pod_path.rs:101"]
+    IN --> PF
+    PF -- "no" --> NP
+    PF -- "yes" --> KY
+    KY -- "no" --> NP
+    KY -- "yes" --> CH
+    CH -- "no" --> SH
+    CH -- "yes" --> DS
+    DS -- "yes" --> SH
+    DS -- "no" --> ES
+    ES -- "yes" --> SH
+    ES -- "no" --> OK
+```
+
+**What it shows.** A `PodPath` is either `/pods/<pk>/<rest>` or exactly `/pods/<pk>.acl`, the root ACL the pod server keeps beside the pod (`crates/stratum-node-core/src/pod_path.rs:22`). There is no percent-decoding, so the path the gate checks is the path the pod server acts on (`crates/stratum-node-core/src/pod_path.rs:33`). The helpers a client needs come with it: the owner, the container test, `join` re-validating the whole result, and the sibling ACL of a resource or container (`crates/stratum-node-core/src/pod_path.rs:150`, `crates/stratum-node-core/src/pod_path.rs:179`). A query string is checked separately and passed on verbatim (`crates/stratum-node-core/src/pod_path.rs:279`).
+
+**Why it is this way.** The contract limits pod paths to unreserved characters with no percent-encoding, because each extra form is another way for the gate and the pod server to read one path two ways (`docs/expectations/step-2.md:202`); outside the allow-list is 404 and a forbidden shape 400 (`docs/expectations/step-2.md:75`). The root ACL is `/pods/<pk>.acl` because that, not the copy inside the pod, is the one the pod server evaluates (`docs/expectations/step-2.md:197`).
+
+**Invariant:** the owner is taken from the path and is always a valid key, so a path can never name a pod of a malformed or uppercase key (`crates/stratum-node-core/src/pod_path.rs:225`, `crates/stratum-node-core/src/pod_path.rs:231`).
+
+**Invariant:** an access-control resource has no ACL of its own: `acl_path` returns `None` for the root ACL and for a resource whose name ends in `.acl` (`crates/stratum-node-core/src/pod_path.rs:180`), and what counts as an access-control resource is one function, `is_acl_path`: no trailing slash and a last segment ending in the four bytes `.acl`, case-sensitive (`crates/stratum-node-core/src/pod_path.rs:214`, `crates/stratum-node-core/src/pod_path.rs:215`). The gate, signer, proxy and manifest validation are documented to use it (`crates/stratum-node-core/src/pod_path.rs:164`).
+
+## PUB-01.11 The admission notice and claim
+
+```mermaid
+classDiagram
+    class AdmissionClaim {
+        +new() admission.rs:150
+        +parse() admission.rs:173
+        +check() admission.rs:206
+        +as_bytes() admission.rs:225
+        exact bytes kept
+    }
+    class AdmissionFields {
+        node DidNostr
+        subject DidNostr
+        invitation InvitationId
+        notice_sha256 Sha256Digest
+        admission.rs:51
+    }
+    class MemberState {
+        Reserved
+        Provisioned
+        Active
+        Cancelled
+        Suspended
+        Removed
+        admission.rs:348
+    }
+    AdmissionClaim *-- AdmissionFields
+    note for AdmissionClaim "purpose stratum.admission.v1, unknown members refused<br/>crates/stratum-node-core/src/admission.rs:295"
+```
+
+**What it shows.** The body a tenant signs to redeem an invitation: exactly `purpose`, `node`, `subject`, `invitation` and `notice_sha256`, with unknown members refused (`crates/stratum-node-core/src/admission.rs:296`). `parse` checks the purpose before the rest, so a body meant for something else is named as such (`crates/stratum-node-core/src/admission.rs:176`). `check` compares the node, the subject with the request's signer, and the notice digest (`crates/stratum-node-core/src/admission.rs:212`, `crates/stratum-node-core/src/admission.rs:215`, `crates/stratum-node-core/src/admission.rs:218`); the invitation itself is judged by the store. The notice is fixed text in this crate, with its digest computed from it (`crates/stratum-node-core/src/admission.rs:20`, `crates/stratum-node-core/src/admission.rs:39`).
+
+**Why it is this way.** The contract fixes the claim's members and the notice's three statements: the operator can read pod data at rest, backups hold it encrypted to the operator's recipients, and Cloudflare will read traffic in transit once the public origin is in use (`docs/expectations/step-2.md:159`). Binding the subject to the signer is what makes an invitation identifier a name rather than a credential (`docs/expectations/step-2.md:57`).
+
+**Invariant:** a signed claim names the notice its signer was shown: a different notice text gives a different digest and `check` refuses it (`crates/stratum-node-core/src/admission.rs:218`).
+
+## PUB-01.12 The six member states and their transitions
+
+```mermaid
+stateDiagram-v2
+    [*] --> Reserved : redemption
+    Cancelled --> Reserved : redemption, next generation
+    Removed --> Reserved : redemption after purge, next generation
+    Reserved --> Provisioned : pod created
+    Reserved --> Cancelled : administrator cancels
+    Provisioned --> Active : owner confirms
+    Provisioned --> Suspended : suspend
+    Active --> Suspended : suspend
+    Suspended --> Provisioned : resume, if it was provisioned
+    Suspended --> Active : resume, if it was active
+    Suspended --> Removed : remove
+    note right of Suspended
+        holds a slot, every signed request by or to the member is refused,
+        crates/stratum-node-core/src/admission.rs:358
+    end note
+```
+
+**What it shows.** `MemberState` has six states and one text form each, the lowercase name (`crates/stratum-node-core/src/admission.rs:348`, `crates/stratum-node-core/src/admission.rs:306`). `suspended` and `removed` are the Step 3a additions (`crates/stratum-node-core/src/admission.rs:361`, `crates/stratum-node-core/src/admission.rs:364`). The transition table sits in the type's documentation (`crates/stratum-node-core/src/admission.rs:315`). A suspended member remembers whether it was `provisioned` or `active`, and resume returns it there.
+
+**Why it is this way.** The contract adds the two states and exactly these transitions, and says no other transition into or out of them exists (`docs/expectations/step-3a.md:50`). `removed` and `cancelled` re-enter only at `reserved`, under the next generation, once the old pod data is gone (`docs/expectations/step-3a.md:101`). Parsing is strict, so another case or an unknown name is refused (`crates/stratum-node-core/src/admission.rs:308`, `crates/stratum-node-core/src/admission.rs:504`).
+
+**Invariant:** the six names are listed once, in `MemberState::ALL`, so a test can walk every state when it checks that two definitions agree (`crates/stratum-node-core/src/admission.rs:386`, `docs/expectations/step-3a.md:164`).
+
+**Debt:** the transitions are prose on the enum and nothing in this crate checks a move: there is no function that takes a from-state and a to-state (`crates/stratum-node-core/src/admission.rs:313`, `crates/stratum-node-core/src/admission.rs:367`), so a transition that the table forbids is stopped only by whichever component applies it (NODE-01).
+
+## PUB-01.13 Three predicates, and the gate's tolerant reading of a state
+
+```mermaid
+flowchart TB
+    subgraph PRED["one predicate per decision, so every component asks one place"]
+        HS["holds_slot: reserved, provisioned,<br/>active, suspended<br/>crates/stratum-node-core/src/admission.rs:430"]
+        MP["may_provision: reserved, provisioned,<br/>active<br/>crates/stratum-node-core/src/admission.rs:456"]
+        IL["is_listed: provisioned, active,<br/>suspended<br/>crates/stratum-node-core/src/admission.rs:480"]
+    end
+    subgraph DIR["the gate reads the directory"]
+        DS["DirectoryMemberState: Known or Unknown<br/>crates/stratum-node-core/src/admission.rs:573"]
+        VS["visit_str: an unparsable name becomes Unknown,<br/>the rest of the document is kept<br/>crates/stratum-node-core/src/admission.rs:650"]
+        AD["admits: provisioned or active only,<br/>suspended and Unknown give none<br/>crates/stratum-node-core/src/admission.rs:599"]
+        SR["Unknown serialises as the text unknown<br/>crates/stratum-node-core/src/admission.rs:634"]
+    end
+    HS --> CAP["capacity count"]
+    MP --> REP["repair and the reconciler"]
+    IL --> LST["members the directory lists"]
+    LST --> DS
+    VS --> DS
+    DS --> AD
+    DS --> SR
+```
+
+**What it shows.** The three sets of states the node acts on are three functions, each an exhaustive `match` with no wildcard arm, so a new state cannot be added without deciding all three (`crates/stratum-node-core/src/admission.rs:430`, `crates/stratum-node-core/src/admission.rs:456`, `crates/stratum-node-core/src/admission.rs:480`). `DirectoryMemberState` is the gate's own reading: a name this build does not know becomes `Unknown` and the other members survive (`crates/stratum-node-core/src/admission.rs:536`).
+
+**Why it is this way.** The contract wants one definition of which states hold a slot, used by the store's count and by the code, and wants repair and the reconciler to refuse `suspended` and `removed` members before any external call (`docs/expectations/step-3a.md:58`, `docs/expectations/step-3a.md:173`). A strict state parse would make one unknown member fail the whole directory document, so the gate has its own tolerant type (`docs/expectations/step-3a.md:75`, `crates/stratum-node-core/src/admission.rs:536`).
+
+**Invariant:** an unknown state fails closed, one member at a time: `admits` returns `None` for `Unknown` and for every known state other than `provisioned` and `active`, so the member is refused as requester and as owner (`crates/stratum-node-core/src/admission.rs:601`, `crates/stratum-node-core/src/admission.rs:602`, `docs/expectations/step-3a.md:178`).
+
+**Invariant:** a suspended member still holds its slot: `holds_slot` is true for `suspended`, false for `removed` and `cancelled` (`crates/stratum-node-core/src/admission.rs:432`, `crates/stratum-node-core/src/admission.rs:433`, `docs/expectations/step-3a.md:164`).
+
+**Debt:** `Unknown` is written back as the text `unknown`, which is not a state name and reads back as `Unknown`, and the original text is not kept (`crates/stratum-node-core/src/admission.rs:546`, `crates/stratum-node-core/src/admission.rs:634`). The type documents that nothing should store or produce one (`crates/stratum-node-core/src/admission.rs:542`), and nothing in this crate stops a caller doing so.
+
+## PUB-01.14 The member administration bodies
+
+```mermaid
+classDiagram
+    class MemberActionRequest {
+        node DidNostr
+        operation_id OperationId
+        members.rs:101
+        suspend, resume, archive, unknown members refused
+    }
+    class RemoveRequest {
+        node DidNostr
+        operation_id OperationId
+        require_archive bool, absent means true
+        members.rs:137
+    }
+    class SuspendResponse {
+        state MemberState
+        enforcement Enforcement
+        directory_rev u64
+        suspension u64
+        members.rs:177
+    }
+    class ResumeResponse {
+        state MemberState
+        members.rs:203
+    }
+    class ArchiveResponse {
+        directory String
+        entries u64
+        bytes u64
+        manifest EventId
+        members.rs:233
+    }
+    class RemoveResponse {
+        state MemberState
+        purge_not_before UnixTime
+        archive RemovalArchive
+        members.rs:352
+    }
+    class MemberView {
+        did, state, generation, suspension
+        times, enforcement, over_quota
+        pod_bytes, purge_not_before, archive
+        members.rs:399
+    }
+    class Enforcement {
+        Enforcing
+        Enforced
+        members.rs:42
+    }
+    class RemovalArchive {
+        Archive of EventId
+        Waived
+        members.rs:271
+    }
+    SuspendResponse --> Enforcement
+    MemberView --> Enforcement : current value
+    RemoveResponse --> RemovalArchive
+    ArchiveResponse ..> RemovalArchive : manifest is the reference
+```
+
+**What it shows.** The wire bodies of the five administrator routes. A request carries the node and an operation ID, and `remove` adds `require_archive` (`crates/stratum-node-core/src/members.rs:102`, `crates/stratum-node-core/src/members.rs:138`). The three answers that change state return the new state and what the action produced, and `MemberView` is the one read that is never stored (`crates/stratum-node-core/src/members.rs:178`, `crates/stratum-node-core/src/members.rs:353`, `crates/stratum-node-core/src/members.rs:362`).
+
+**Why it is this way.** The routes and their answers are the contract's table (`docs/expectations/step-3a.md:123`). Request types refuse unknown members and write their members in declaration order, so a client signs exactly the bytes it sends, while response types ignore members they do not name so that a newer node stays readable by an older client (`crates/stratum-node-core/src/members.rs:4`, `crates/stratum-node-core/src/members.rs:101`, `crates/stratum-node-core/src/members.rs:137`). The operation ID is bound by the node to the action, the member, its generation and the body, and a resend returns the stored response (`crates/stratum-node-core/src/members.rs:79`, `docs/expectations/step-3a.md:121`).
+
+**Invariant:** removing without an archive is the administrator's signed decision: `require_archive` is true when the member is absent, false only when written, and the client always writes it, so the signed bytes say which was chosen (`crates/stratum-node-core/src/members.rs:111`, `crates/stratum-node-core/src/members.rs:144`, `crates/stratum-node-core/src/members.rs:148`, `docs/expectations/step-3a.md:95`).
+
+**Invariant:** enforcement belongs to one suspension and is never stored: a suspend answer reports what was true when it committed, so a resend shows a historical value, and only `MemberView` carries the current one (`crates/stratum-node-core/src/members.rs:22`, `crates/stratum-node-core/src/members.rs:154`, `crates/stratum-node-core/src/members.rs:364`, `docs/expectations/step-3a.md:69`).
+
+**Invariant:** a removal records either an archive reference or the waiver, and the two cannot be mistaken: an event ID is 64 lowercase hex digits and never the text `waived` (`crates/stratum-node-core/src/members.rs:249`, `crates/stratum-node-core/src/members.rs:297`).
+
+**Debt:** `ArchiveResponse::directory` is a free `String` taken from the node's unsigned answer and is not validated as a name here (`crates/stratum-node-core/src/members.rs:236`); a client has to treat it as untrusted text (PUB-03.15).
+
+## PUB-01.15 The public profile path and the gate's exact matcher
+
+```mermaid
+flowchart TB
+    T["request target, raw bytes as received<br/>crates/stratum-node-core/src/profile.rs:131"]
+    PF{"starts with /pods/ and holds<br/>64 more bytes?<br/>crates/stratum-node-core/src/profile.rs:132"}
+    SF{"the rest is exactly /profile/card?<br/>no query, no suffix, no slash<br/>crates/stratum-node-core/src/profile.rs:134"}
+    LX{"all 64 bytes are 0-9 or a-f?<br/>crates/stratum-node-core/src/profile.rs:137"}
+    KY{"a valid x-only key?<br/>crates/stratum-node-core/src/profile.rs:141"}
+    NO["None, not the profile read"]
+    OK["Some owner"]
+    PATH["profile_card_path builds the same path<br/>from a key<br/>crates/stratum-node-core/src/profile.rs:90"]
+    T --> PF
+    PF -- "no" --> NO
+    PF -- "yes" --> SF
+    SF -- "no" --> NO
+    SF -- "yes" --> LX
+    LX -- "no" --> NO
+    LX -- "yes" --> KY
+    KY -- "no" --> NO
+    KY -- "yes" --> OK
+    PATH -.-> T
+```
+
+**What it shows.** There is exactly one public document per pod, `/pods/<pk>/profile/card`, and `profile_owner` returns its owner only for that exact byte string (`crates/stratum-node-core/src/profile.rs:22`, `crates/stratum-node-core/src/profile.rs:131`). Nothing is decoded or normalised: a query (even a bare `?`), a fragment, a `%`, a dot or empty segment, a trailing slash, a `.acl` suffix, upper case or an invalid key all give `None` (`crates/stratum-node-core/src/profile.rs:100`). It does not go through `PodPath` for this reason: the check is on the raw target, not on a validated path.
+
+**Why it is this way.** The pod server serves the same card under several equivalent spellings, so the gate compares the target byte for byte and confines the unsigned read to one resource per pod (`crates/stratum-node-core/src/profile.rs:104`, `docs/expectations/step-3a.md:84`). The refusal list the gate must hold includes `card.acl`, `profile//card`, `profile/%2e/card`, an upper-case key and a bare `?` (`docs/expectations/step-3a.md:167`).
+
+**Invariant:** the matcher is pure and accepts nothing the path builder would not produce: the same key always gives the same single target (`crates/stratum-node-core/src/profile.rs:90`, `crates/stratum-node-core/src/profile.rs:134`).
+
+**Invariant:** the largest card the gate serves unsigned is 64 KiB, and a larger one is 404 (`crates/stratum-node-core/src/profile.rs:35`, `crates/stratum-node-core/src/profile.rs:49`); this crate holds the number, and the gate applies it (NODE-04).
+
+## PUB-01.16 The card and ACL a client writes, and the check on an existing card
+
+```mermaid
+flowchart TB
+    CARD["profile_card: Turtle, subject me typed foaf:Person,<br/>one owl:sameAs naming the owner's did:nostr<br/>crates/stratum-node-core/src/profile.rs:165"]
+    ACL["profile_acl: two rules, the owner with read write control,<br/>everyone with read, no acl:default<br/>crates/stratum-node-core/src/profile.rs:198"]
+    CK["card_names_owner: does an existing card name this owner?<br/>crates/stratum-node-core/src/profile.rs:288"]
+    U8{"bytes are UTF-8 and tokenise<br/>inside the Turtle subset?<br/>crates/stratum-node-core/src/profile.rs:289"}
+    FD{"any did: IRI other than the owner's?<br/>crates/stratum-node-core/src/profile.rs:299"}
+    RD{"reader finds me owl:sameAs the owner,<br/>statements complete, no base directive?<br/>crates/stratum-node-core/src/profile.rs:312"}
+    FALSE["false, the client reports a conflict"]
+    TRUE["true, the card is left as it is"]
+    CK --> U8
+    U8 -- "no" --> FALSE
+    U8 -- "yes" --> FD
+    FD -- "yes" --> FALSE
+    FD -- "no" --> RD
+    RD -- "no" --> FALSE
+    RD -- "yes" --> TRUE
+```
+
+**What it shows.** The card and its ACL are produced by two pure functions, so the client and the node share one text (`crates/stratum-node-core/src/profile.rs:5`). The ACL names the card by its root-relative path and gives the pod server a rule that keeps the writer's control, because an ACL on one resource replaces the inherited one (`crates/stratum-node-core/src/profile.rs:177`). `card_names_owner` is the check `profile init` makes before it leaves an existing card alone.
+
+**Why it is this way.** The contract fixes the document, the two ACL rules, no `acl:default`, and that `profile init` never overwrites a card that names the owner (`docs/expectations/step-3a.md:80`, `docs/expectations/step-3a.md:81`, `docs/expectations/step-3a.md:82`). The check is deliberately conservative, since a wrong `true` would leave a card that does not name its owner as the public profile (`crates/stratum-node-core/src/profile.rs:217`).
+
+**Invariant:** `card_names_owner` never answers `true` for bytes that are not Turtle in the accepted subset or that do not state `owl:sameAs` the owner about `<#me>`, and any other `did:` IRI anywhere in the card, or a prefix whose IRI begins `did:`, makes it `false` (`crates/stratum-node-core/src/profile.rs:222`, `crates/stratum-node-core/src/profile.rs:250`, `crates/stratum-node-core/src/profile.rs:299`).
+
+**Debt:** the subset reader is this crate's own tokenizer and statement reader, and it may say `false` for a card a full Turtle parser accepts; the cost lands on the member as a reported conflict and a `--replace` (`crates/stratum-node-core/src/profile.rs:220`, `crates/stratum-node-core/src/profile.rs:335`).
+
+## PUB-01.17 The error codes the steps add, and who sends them
+
+> **Superseded** by PUB-01.18 at 7b9c652 (frozen at aff3114).
+
+```mermaid
+flowchart TB
+    subgraph CODES["ErrorCode constants, each a code string and a status"]
+        SU["suspended, 403<br/>crates/stratum-node-core/src/error_code.rs:41"]
+        AR["archive_required, 409<br/>crates/stratum-node-core/src/error_code.rs:56"]
+        PD["pod_data_present, 409<br/>crates/stratum-node-core/src/error_code.rs:71"]
+        AF["app_forbidden, 403<br/>crates/stratum-node-core/src/error_code.rs:79"]
+        RL["rate_limited, 429<br/>crates/stratum-node-core/src/error_code.rs:86"]
+    end
+    ALL["ALL lists all five, from_code is exact and case-sensitive<br/>crates/stratum-node-core/src/error_code.rs:100"]
+    GT["the gate builds its refusals from the constant<br/>crates/stratum-gate/src/handler.rs:173"]
+    CT["the controller builds its answers from the constant<br/>crates/stratum-controller/src/api/error.rs:57"]
+    SU --> ALL
+    AR --> ALL
+    PD --> ALL
+    AF --> ALL
+    RL --> ALL
+    ALL --> GT
+    ALL --> CT
+```
+
+**What it shows.** Five codes carry one definition each, shared by the two senders and the client that reads them (`crates/stratum-node-core/src/error_code.rs:8`). The gate takes the status and the string from the constant (`crates/stratum-gate/src/handler.rs:174`, `crates/stratum-gate/src/handler.rs:191`), and so does the controller (`crates/stratum-controller/src/api/error.rs:49`, `crates/stratum-controller/src/api/error.rs:57`).
+
+**Why it is this way.** The contract names `suspended` 403, `archive_required` 409 and `pod_data_present` 409 as Step 3a's new codes (`docs/expectations/step-3a.md:135`). `app_forbidden` and `rate_limited` are Step 3b-1's gate refusals: a key on the wrong listener, and a signed pod request over its bucket (`docs/expectations/step-3b.md:356`, `docs/expectations/step-3b.md:572`).
+
+**Drift (doc vs code):** the module and type documentation call this the set of codes Step 3a adds (`crates/stratum-node-core/src/error_code.rs` at aff3114, `crates/stratum-node-core/src/error_code.rs` at aff3114), but two of the five belong to Step 3b-1 (`crates/stratum-node-core/src/error_code.rs:82`, `crates/stratum-node-core/src/error_code.rs:89`).
+
+**Invariant:** `from_code` returns a constant only for an exact, case-sensitive match, and every constant in `ALL` round-trips through it (`crates/stratum-node-core/src/error_code.rs:260`, `crates/stratum-node-core/src/error_code.rs:261`).
+
+## PUB-01.18 The error codes Steps 3a and 3b add, and who sends them
+
+```mermaid
+flowchart TB
+    subgraph s3a["Step 3a and 3b-1"]
+        A1["suspended 403, archive_required 409,<br/>pod_data_present 409<br/>crates/stratum-node-core/src/error_code.rs:45"]
+        A2["app_forbidden 403, rate_limited 429<br/>crates/stratum-node-core/src/error_code.rs:83"]
+    end
+    subgraph job["proxy and signer, what a job sees"]
+        J1["lease_revoked, outside_grant, key_disabled,<br/>no_window, outside_pod 403<br/>crates/stratum-node-core/src/error_code.rs:96"]
+        J2["lease_starting, lease_expired, busy,<br/>pod_auth_refused 503<br/>crates/stratum-node-core/src/error_code.rs:108"]
+        J3["payload_rule 400<br/>crates/stratum-node-core/src/error_code.rs:150"]
+    end
+    subgraph cat["controller and runner"]
+        C1["application_unavailable, image_has_volumes,<br/>image_absent, workspace_unavailable 409<br/>crates/stratum-node-core/src/error_code.rs:156"]
+        C2["container_identity_conflict, create_expired 409<br/>crates/stratum-node-core/src/error_code.rs:180"]
+    end
+    ALL["ALL holds 21, from_code exact<br/>crates/stratum-node-core/src/error_code.rs:199"]
+    SEND["senders take status and string from the constant:<br/>gate, controller, proxy, runner<br/>crates/stratum-runner/src/refusal.rs:63"]
+    READ["readers: the client's exit codes, the job library's retry table<br/>crates/stratum-node-sdk/src/client.rs:35"]
+    s3a --> ALL
+    job --> ALL
+    cat --> ALL
+    ALL --> SEND
+    ALL --> READ
+```
+
+**What it shows.** Twenty-one codes with one definition each, from `suspended` to `create_expired` (`crates/stratum-node-core/src/error_code.rs:186`, `crates/stratum-node-core/src/lib.rs:48`). Signer-internal codes and outcomes that are never an HTTP answer are left out of the type (`crates/stratum-node-core/src/error_code.rs:12`). The proxy and the runner build their refusals from it (`crates/stratum-pod-proxy/src/respond.rs:98`, `crates/stratum-runner/src/refusal.rs:63`), and the job library's retried 503 codes are four of its constants plus two older codes (`crates/stratum-node-sdk/src/client.rs:35`). The status and the exact match are the same functions as before (`crates/stratum-node-core/src/error_code.rs:245`, `crates/stratum-node-core/src/error_code.rs:260`).
+
+**Why it is this way.** The contract's list of new codes for Step 3b (`docs/expectations/step-3b.md:558`), with revision 2 adding `lease_expired` and the runner's `create_expired` (`docs/expectations/step-3b.md:812`, `docs/expectations/step-3b.md:809`).
+
+**Tension (contract vs code):** `workspace_present` and `workspace_in_use` are in the contract's list (`docs/expectations/step-3b.md:558`) and not in the type; they belong to workspaces, Step 3b-3 (`crates/stratum-node-core/src/error_code.rs:199`).
+
+**Drift (doc vs code):** `lease_expired`'s documentation says it also answers a lease whose deadline has passed (`crates/stratum-node-core/src/error_code.rs:112`); the proxy answers that with `lease_revoked` (NODE-07.4).
+
+=== FILE: published/02-node-config.md ===
+---
+id: PUB-02
+title: stratum-node-config, the schema, preview and public hash
+area: published
+governing: [docs/expectations/step-1.md, docs/expectations/step-2.md, docs/expectations/step-3a.md, docs/design/ADR.md]
+adrs: [D02, D08, D14]
+sources:
+  - crates/stratum-node-config/src/lib.rs
+  - crates/stratum-node-config/src/schema.rs
+  - crates/stratum-node-config/src/document.rs
+  - crates/stratum-node-config/src/config.rs
+  - crates/stratum-node-config/src/edit.rs
+  - crates/stratum-node-config/src/public.rs
+  - crates/stratum-node-config/src/value.rs
+  - crates/stratum-node-config/src/rules.rs
+  - crates/stratum-node-config/src/recipient.rs
+  - crates/stratum-node-config/src/seed.rs
+  - crates/stratum-node-config/src/error.rs
+  - crates/stratum-node-config/Cargo.toml
+  - crates/stratum-controller/src/backup.rs
+  - crates/stratum-signer/src/backup.rs
+  - crates/stratum-controller/src/api/gate.rs
+  - crates/stratum-controller/src/api/members.rs
+  - crates/stratum-controller/src/quota.rs
+  - crates/stratum-controller/src/server.rs
+  - crates/stratum-store/src/lifecycle.rs
+  - docs/expectations/step-1.md
+  - docs/expectations/step-2.md
+  - docs/expectations/step-3a.md
+  - docs/expectations/step-3b.md
+  - docs/design/ADR.md
+  - docs/reviews/step-1-code-review-round-3b.md
+verified_commit: 7b9c652
+---
+## For developers
+
+`stratum-node-config` owns `stratum.toml`: one static schema table from which validation, the commented seed document, the typed `Config`, the public view and the serialised schema served over HTTP are all derived (`crates/stratum-node-config/src/lib.rs:9`). It also owns the change preview (a comment-preserving edit, a unified diff and a structured change list) and the public-configuration hash that `/readyz` reports. It is published, and the contract keeps it pure: "no network, no filesystem, no secret resolution" (`docs/expectations/step-1.md:20`). Its dependencies say the same: `bech32`, `serde`, `sha2`, `similar`, `thiserror` and `toml_edit` only (`crates/stratum-node-config/Cargo.toml:24`).
+
+Read this topic to know which fields exist in schema version 1 (eighteen, ten from Step 1 and eight added by Steps 2 and 3a without a new schema version) and when each takes effect, how a document is validated, how a preview edits text without losing comments or line endings, what goes into the public hash, and why the recipient limit is the same number in two crates.
+
+The crate is used on both sides of the wire. The controller validates and previews against stored revisions; the CLI recomputes the preview locally during `stratum setup` and refuses unless the node's text matches byte for byte (`docs/expectations/step-1.md:108`). That makes preview's determinism part of the security design, not a convenience.
+
+The two Step 3a fields are both live: `membership.removal_grace_days` and `limits.pod_bytes_per_tenant`, with `Config::removal_grace` and `Config::is_over_quota` as the one definition of each derived value (`docs/expectations/step-3a.md:137`, `crates/stratum-node-config/src/config.rs:252`, `crates/stratum-node-config/src/config.rs:349`). Step 3b-1 adds no field: its configuration items belong to the isolated-work half (`docs/expectations/step-3b.md:560`).
+
+Not covered: how the controller stores revisions, decides activation from apply classes, or projects the file to disk (NODE-01, NODE-03); the CLI's change parsing (PUB-03); how the controller measures pods and the store fixes the removal grace (FLOW-04).
+
+## For the business
+
+This library is the single definition of what a node can be configured to do. The setup page, the command-line tool and the node itself all read the same table, so a setting cannot exist in one place and be missing in another, and every setting comes with a description, a default and a statement of whether it takes effect at once, after a restart or only after redeployment.
+
+Before anything is changed, the operator sees exactly what will change: the edited file with their comments intact, a line-by-line difference, and a list of affected settings with any reference to a stored secret blanked out. Nothing is written by looking.
+
+The node publishes a fingerprint of its effective configuration. It changes whenever any setting changes, except references to secrets, so an outside observer can tell two nodes are configured identically without learning where their secrets are kept. The public web address, the member limits, the invitation lifetime, the removal grace and the per-member storage limit are all read by the node. Two settings are accepted and validated but nothing acts on them: the pod administration key reference, which is kept only so that older documents stay valid, and federation.
+
+## PUB-02.1 The public surface
+
+```mermaid
+classDiagram
+    class Schema {
+        +version() schema.rs:331
+        +fields() schema.rs:336
+        +field() schema.rs:343
+        +seed_text() seed.rs:39
+    }
+    class FieldDescriptor {
+        +path()
+        +value_type()
+        +default_value()
+        +description()
+        +apply_class()
+        +validate() schema.rs:270
+    }
+    class ConfigDocument {
+        +parse() document.rs:79
+        +text()
+        +config() document.rs:124
+        +public_config() document.rs:130
+        +public_hash() document.rs:136
+    }
+    class Config {
+        typed getters, infallible
+        +removal_grace() config.rs:240
+        +is_over_quota() config.rs:286
+        config.rs:53
+    }
+    class Preview {
+        +text()
+        +diff()
+        +changes()
+        +strictest_apply_class() edit.rs:209
+        +errors()
+        +into_document() edit.rs:230
+    }
+    class FieldChange {
+        +path()
+        +apply_class()
+        +old()
+        +new_value()
+        +is_redacted() edit.rs:142
+    }
+    class PublicConfig {
+        +canonical_text() public.rs:106
+        +hash() public.rs:125
+        Serialize only
+    }
+    class PublicHash {
+        +to_hex() public.rs:189
+        Serialize only
+    }
+    Schema --> FieldDescriptor : one per field
+    ConfigDocument --> Config : effective values
+    ConfigDocument --> PublicConfig : minus secret refs
+    PublicConfig --> PublicHash : versioned SHA-256
+    Preview --> FieldChange : schema order
+    Preview --> ConfigDocument : when valid
+```
+
+**What it shows.** The exported types (`crates/stratum-node-config/src/lib.rs:79`). A `ConfigDocument` can only be obtained by parsing or from a valid preview, so holding one proves the text passed every rule (`crates/stratum-node-config/src/document.rs:29`).
+
+**Why it is this way.** ADR D02 requires one versioned TOML owned by one semantic validator shared by the setup UI, the CLI and boot (`docs/design/ADR.md:8`), and E1.2 requires every field to carry a type, default, description and apply class read from one table (`docs/expectations/step-1.md:44`).
+
+**Tension (E1.17 vs code):** E1.17 asks the published crates for "matching `Deserialize`" on invariant-carrying types (`docs/expectations/step-1.md:59`), but `PublicConfig` and `PublicHash` derive or implement `Serialize` only (`crates/stratum-node-config/src/public.rs:38`, `crates/stratum-node-config/src/public.rs:211`); the round 3b review recorded this and rated it low because the types are output-only (`docs/reviews/step-1-code-review-round-3b.md:114`).
+
+**Invariant:** `ConfigDocument`'s `Debug` shows the typed config and public hash, never the raw text, and `SecretRef`'s `Debug` is redacted (`crates/stratum-node-config/src/document.rs:143`, `crates/stratum-node-config/src/config.rs:31`).
+
+## PUB-02.2 Schema version 1, grouped by apply class
+
+> **Superseded** by PUB-02.8 at ba06669 (frozen at d93cefc).
+
+```mermaid
+flowchart TB
+    subgraph LIVE["live: takes effect in the running node"]
+        L1["node.name, default stratum<br/>schema.rs:426"]
+        L2["backup.age_recipients, default empty<br/>schema.rs:479"]
+        L3["federation.egress_enabled, default false<br/>schema.rs:502"]
+        L4["limits.max_outstanding_challenges,<br/>1 to 64, default 16<br/>schema.rs:523"]
+    end
+    subgraph RESTART["restart: at the next controller start"]
+        R1["listen.address, loopback only,<br/>default port 7460<br/>schema.rs:448"]
+        R2["storage.state_dir<br/>schema.rs:458"]
+        R3["storage.backup_dir<br/>schema.rs:469"]
+        R4["secrets.pod_admin_key_ref, a secret reference<br/>schema.rs:491"]
+        R5["limits.max_body_bytes,<br/>1024 to 1048576, default 262144<br/>schema.rs:511"]
+    end
+    subgraph REDEPLOY["redeploy: after the deployment is rebuilt"]
+        D1["node.canonical_origin, https origin or empty<br/>schema.rs:436"]
+    end
+    LIVE --> RESTART --> REDEPLOY
+```
+
+**What it shows.** All ten fields of schema version 1 (`crates/stratum-node-config/src/schema.rs:16`), ordered by `ApplyClass`, whose variants run from least to most disruptive so the strictest class of a change set is their maximum (`crates/stratum-node-config/src/schema.rs:40`).
+
+**Why it is this way.** The contract's apply classes are `live`, `restart` and `redeploy` (`docs/expectations/step-1.md:44`). A document must carry `schema_version = 1` and any other value is refused (`crates/stratum-node-config/src/document.rs:237`), which is the "newer on-disk version refuses to start" rule from the versioned-formats choice (`docs/expectations/step-1.md:37`).
+
+**Drift (schema description vs contract):** the field description says `storage.state_dir` is the "directory holding the node's store, keystore and bootstrap token" (`crates/stratum-node-config/src/schema.rs:461`), but the contract records that the field has no effect in Step 1 and `--state-dir` is authoritative (`docs/expectations/step-1.md:117`); the description, which the setup page and `stratum config schema` both show, does not say so.
+
+**Open:** `node.canonical_origin`, `secrets.pod_admin_key_ref` and `federation.egress_enabled` are validated and carry apply classes (`crates/stratum-node-config/src/schema.rs:444`, `crates/stratum-node-config/src/schema.rs:499`, `crates/stratum-node-config/src/schema.rs:508`), but the public origin, pods and federation are out of scope for Step 1 (`docs/expectations/step-1.md:26`) and no Step 1 binary reads their getters (`crates/stratum-node-config/src/config.rs:133`, `crates/stratum-node-config/src/config.rs:163`, `crates/stratum-node-config/src/config.rs:168`). Should an apply that changes them report a class that promises an effect?
+
+## PUB-02.3 Validating a document
+
+```mermaid
+flowchart TB
+    T["stratum.toml text<br/>document.rs:79"]
+    SZ{"longer than 256 KiB?<br/>document.rs:80"}
+    TL["TooLarge, unparsed<br/>document.rs:81"]
+    PT["parse TOML, a syntax error<br/>reports line and column only<br/>document.rs:157"]
+    SV["schema_version must equal 1<br/>document.rs:228"]
+    UK["unknown tables and keys<br/>document.rs:252"]
+    FL["per field: absent takes default,<br/>wrong type, range, field rule<br/>document.rs:194"]
+    XF["cross-field: state_dir and backup_dir<br/>distinct and not nested<br/>document.rs:306"]
+    ER{"any error?<br/>document.rs:94"}
+    BAD["ValidationErrors, every problem found<br/>error.rs:98"]
+    OK["ConfigDocument: text, values, Config<br/>document.rs:105"]
+    T --> SZ
+    SZ -- "yes" --> TL
+    SZ -- "no" --> PT --> SV --> UK --> FL --> XF --> ER
+    ER -- "yes" --> BAD
+    ER -- "no" --> OK
+```
+
+**What it shows.** Parsing collects every error rather than the first, except a syntax error, which is reported alone because nothing else can be checked (`crates/stratum-node-config/src/document.rs:58`). Field rules include a loopback-only listen address (`crates/stratum-node-config/src/rules.rs:117`) and absolute normalised paths (`crates/stratum-node-config/src/rules.rs:127`).
+
+**Why it is this way.** Unknown config fields are rejected by the contract (`docs/expectations/step-1.md:37`), and E1.3 requires preview to report "every validation error" (`docs/expectations/step-1.md:45`). The size bound keeps parse, diff and validation small for an HTTP caller sending an oversized body (`crates/stratum-node-config/src/document.rs:19`).
+
+**Invariant:** a syntax error never quotes the input: the parser's own description is dropped because it can contain a secret-reference value (`crates/stratum-node-config/src/document.rs:155`, `crates/stratum-node-config/src/document.rs:162`).
+
+**Invariant:** a cross-field conflict is reported only when both directories are individually valid, so one bad path is reported once (`crates/stratum-node-config/src/document.rs:297`).
+
+## PUB-02.4 Preview: from base text and changes to a report
+
+```mermaid
+flowchart TB
+    IN["base text, changes<br/>edit.rs:344"]
+    RS["resolve each path in the schema,<br/>unknown or duplicate path is an error<br/>edit.rs:348"]
+    SO["sort into schema order<br/>edit.rs:360"]
+    PB["size check, parse base, analyse<br/>the base need only parse, not validate<br/>edit.rs:368"]
+    LP["for each change: skip if effective value unchanged,<br/>else set value keeping decoration<br/>edit.rs:374"]
+    FC["FieldChange, secret refs replaced by redacted<br/>edit.rs:378"]
+    TX{"any change took effect?<br/>edit.rs:381"}
+    SAME["base returned verbatim<br/>edit.rs:382"]
+    LE["re-serialise with the base's line ending<br/>edit.rs:384"]
+    DF["unified diff of base and new text<br/>edit.rs:389"]
+    VA["parse and validate the result,<br/>errors listed, document if valid<br/>edit.rs:390"]
+    OUT["Preview: text, diff, changes,<br/>strictest class, errors<br/>edit.rs:397"]
+    IN --> RS --> SO --> PB --> LP --> FC --> TX
+    TX -- "no" --> SAME --> DF
+    TX -- "yes" --> LE --> DF
+    DF --> VA --> OUT
+```
+
+**What it shows.** Preview is a pure function of its arguments (`crates/stratum-node-config/src/edit.rs:262`). It edits only values in place, appends missing fields and tables, and drops a change that leaves the effective value (defaults counted) unchanged (`crates/stratum-node-config/src/edit.rs:268`).
+
+**Why it is this way.** E1.3: preview writes no state and does no filesystem, network or secret-resolution work (`docs/expectations/step-1.md:45`); E1.6: an edit preserves comments and key order (`docs/expectations/step-1.md:48`). Accepting an invalid but parseable base lets a preview repair a broken document (`crates/stratum-node-config/src/edit.rs:282`).
+
+**Invariant:** the structured change list never holds a secret reference: a secret-reference field's old and new values are replaced with `<redacted>` when the entry is built (`crates/stratum-node-config/src/edit.rs:108`), while the text diff stays faithful and shows the reference, as the contract change for preview records (`docs/expectations/step-1.md:95`).
+
+**Invariant:** the claim's `config_sha256` is the SHA-256 of exactly the `text` this function returns (`docs/expectations/step-1.md:144`), and the CLI recomputes it locally (`docs/expectations/step-1.md:108`), so the same base and changes must yield the same bytes on both machines (`crates/stratum-node-config/src/edit.rs:263`).
+
+**Open:** the contract says the client and daemon "must ship the same `stratum-node-config` version" for that recomputation to match (`docs/expectations/step-1.md:108`), but `SCHEMA_VERSION` only changes with the field table (`crates/stratum-node-config/src/schema.rs:16`); a release that changed editing or diff output without changing the schema would make every `stratum setup` against a mismatched node refuse. Nothing here exposes an editing-format version to compare.
+
+## PUB-02.5 Line endings and list edits
+
+```mermaid
+flowchart TB
+    F["first line break of the base<br/>edit.rs:415"]
+    C{"ends with CR LF?<br/>edit.rs:417"}
+    CR["CrLf"]
+    LF["Lf, also when the base has no break"]
+    FOLD["fold every CR LF to LF<br/>edit.rs:432"]
+    EXP["expand every LF to CR LF<br/>edit.rs:439"]
+    F --> C
+    C -- "yes" --> CR --> FOLD --> EXP
+    C -- "no" --> LF --> FOLD
+    subgraph LIST["editing a string list in place<br/>edit.rs:516"]
+        M["match new elements to old by value,<br/>first unmatched equal element wins<br/>edit.rs:500"]
+        K["survivors keep their own comments once,<br/>removed elements take theirs with them<br/>edit.rs:301"]
+        U["an unchanged list is byte-identical<br/>edit.rs:310"]
+    end
+```
+
+**What it shows.** Every edited document keeps one line ending, chosen by its first line break; inside a list, comments travel with the element they sit above.
+
+**Why it is this way.** A contract change from the round 3 review: any edit to a CRLF document used to rewrite it with LF (`docs/expectations/step-1.md:111`). `toml_edit` writes LF after everything it emits, so the crate normalises after the fact; a carriage return can only appear in valid TOML as part of CRLF, and no string field accepts a line break, so values cannot change (`crates/stratum-node-config/src/edit.rs:424`).
+
+**Debt:** a base that mixes line endings has its unedited lines rewritten with the ending of its first break, so its diff shows lines the operator did not touch (`crates/stratum-node-config/src/edit.rs:277`); a preview with no effective change returns the base verbatim instead (`crates/stratum-node-config/src/edit.rs:279`).
+
+## PUB-02.6 The public configuration and its hash
+
+```mermaid
+flowchart TB
+    EFF["effective values in schema order,<br/>defaults filled<br/>public.rs:45"]
+    DROP["drop every secret-reference field<br/>public.rs:49"]
+    SORT["sort by dotted path, byte order<br/>public.rs:52"]
+    CAN["canonical text: schema_version line,<br/>then one path = value line per field<br/>public.rs:107"]
+    ENC["fixed value encoding, no TOML library,<br/>controls as backslash-u escapes<br/>value.rs:131"]
+    PRE["prefix line stratum.public-config.v1<br/>public.rs:127"]
+    H["SHA-256, 64 lowercase hex<br/>public.rs:129"]
+    EFF --> DROP --> SORT --> CAN --> PRE --> H
+    ENC --> CAN
+```
+
+**What it shows.** The hash `/readyz` reports is SHA-256 over a version line followed by a canonical text that is built by this crate's own encoder, not by `toml_edit`, so a TOML library upgrade cannot move it.
+
+**Why it is this way.** E1.13 defines the hash as SHA-256 over the version line followed by the canonical TOML of the effective config with defaults filled and secret-reference fields removed, with the canonical form defined in this crate (`docs/expectations/step-1.md:55`); the version line was added by a contract change so a later format cannot collide with an old hash (`docs/expectations/step-1.md:94`).
+
+**Invariant:** changing a secret reference never changes the hash, and changing any other effective value, the schema version or a default a document relies on always does (`crates/stratum-node-config/src/public.rs:122`); defaults are included because the view is built from effective values (`crates/stratum-node-config/src/document.rs:130`).
+
+**Invariant:** no encoded value contains a raw newline and every string is delimited and escaped, so distinct configurations give distinct canonical texts (`crates/stratum-node-config/src/public.rs:93`, `crates/stratum-node-config/src/value.rs:156`).
+
+## PUB-02.7 Backup recipients: post-quantum only, at most 32
+
+```mermaid
+flowchart TB
+    L["backup.age_recipients list<br/>rules.rs:174"]
+    N{"more than 32 entries?<br/>rules.rs:176"}
+    TM["must hold at most 32, found n<br/>rules.rs:177"]
+    E["each entry: check_post_quantum<br/>recipient.rs:101"]
+    CL{"hrp age?<br/>recipient.rs:107"}
+    CLR["classical recipient refused<br/>recipient.rs:109"]
+    PQ{"hrp age1pq and lowercase?<br/>recipient.rs:114"}
+    DEC["Bech32 checksum with no length cap,<br/>zero padding, 1216-byte X-Wing key<br/>recipient.rs:125"]
+    CFG["config limit 32<br/>schema.rs:36"]
+    SIG["signer limit 32<br/>crates/stratum-signer/src/backup.rs:26"]
+    AS["build fails if the two differ<br/>crates/stratum-controller/src/backup.rs:17"]
+    L --> N
+    N -- "yes" --> TM
+    N -- "no" --> E --> CL
+    CL -- "yes" --> CLR
+    CL -- "no" --> PQ --> DEC
+    CFG --> AS
+    SIG --> AS
+```
+
+**What it shows.** Recipients are checked structurally without depending on `age`: the count first, then each entry's prefix, case, checksum, padding and payload length (`crates/stratum-node-config/src/recipient.rs:3`). The count limit is a separate constant in this crate and in the signer, held equal by a compile-time assertion in the controller.
+
+**Why it is this way.** ADR D14 permits only post-quantum hybrid `age` recipients for the keystore archive (`docs/design/ADR.md:46`), and a contract change made the field enforce it (`docs/expectations/step-1.md:96`). The cap of 32 was added after the round 3 review found that a longer list validated and then failed every backup (`docs/expectations/step-1.md:106`). Validation messages never contain the recipient string (`crates/stratum-node-config/src/recipient.rs:52`).
+
+**Invariant:** the configuration cannot accept a recipient list the signer will refuse: `stratum_node_config::MAX_BACKUP_RECIPIENTS == stratum_signer::MAX_BACKUP_RECIPIENTS` is a `const` assertion (`crates/stratum-controller/src/backup.rs:18`), and the signer refuses more than its limit at encryption time (`crates/stratum-signer/src/backup.rs:157`).
+
+**Debt:** a structurally valid recipient can still be unusable: this crate cannot check that the ML-KEM coefficients are reduced or that the X25519 point is not of low order, so such a key passes validation and fails only when the first backup is attempted (`crates/stratum-node-config/src/recipient.rs:15`).
+
+## PUB-02.8 Schema version 1 at Step 3a, by section
+
+```mermaid
+flowchart TB
+    subgraph NODE["node"]
+        N1["node.name, live<br/>crates/stratum-node-config/src/schema.rs:426"]
+        N2["node.canonical_origin, redeploy<br/>crates/stratum-node-config/src/schema.rs:436"]
+    end
+    subgraph LISTEN["listen and storage, all restart"]
+        S1["listen.address, loopback only<br/>crates/stratum-node-config/src/schema.rs:448"]
+        S2["storage.state_dir<br/>crates/stratum-node-config/src/schema.rs:458"]
+        S3["storage.backup_dir<br/>crates/stratum-node-config/src/schema.rs:470"]
+    end
+    subgraph OTHER["backup, secrets, federation"]
+        B1["backup.age_recipients, live<br/>crates/stratum-node-config/src/schema.rs:480"]
+        B2["secrets.pod_admin_key_ref, restart, reserved and not read<br/>crates/stratum-node-config/src/schema.rs:492"]
+        B3["federation.egress_enabled, live<br/>crates/stratum-node-config/src/schema.rs:503"]
+    end
+    subgraph MEMBER["membership, all live"]
+        M1["max_tenants, 1 to 10000, default 8<br/>crates/stratum-node-config/src/schema.rs:512"]
+        M2["invitations_enabled, default true<br/>crates/stratum-node-config/src/schema.rs:527"]
+        M3["invitation_ttl_secs, 60 to 2592000<br/>crates/stratum-node-config/src/schema.rs:536"]
+        M4["removal_grace_days, 0 to 3650, default 30<br/>crates/stratum-node-config/src/schema.rs:548"]
+    end
+    subgraph LIMITS["limits"]
+        L1["max_body_bytes, restart<br/>crates/stratum-node-config/src/schema.rs:561"]
+        L2["max_outstanding_challenges, live<br/>crates/stratum-node-config/src/schema.rs:573"]
+        L3["max_pod_body_bytes, live<br/>crates/stratum-node-config/src/schema.rs:582"]
+        L4["admission_requests_per_minute, live<br/>crates/stratum-node-config/src/schema.rs:596"]
+        L5["min_pod_free_bytes, live, 0 is off<br/>crates/stratum-node-config/src/schema.rs:606"]
+        L6["pod_bytes_per_tenant, live, 0 is no limit<br/>crates/stratum-node-config/src/schema.rs:619"]
+    end
+    N1 --> S1 --> B1 --> M1 --> L1
+```
+
+**What it shows.** All eighteen fields of schema version 1, by section: ten from Step 1, six added by Step 2 (`membership.max_tenants`, `membership.invitations_enabled`, `membership.invitation_ttl_secs`, `limits.max_pod_body_bytes`, `limits.admission_requests_per_minute`, `limits.min_pod_free_bytes`) and two by Step 3a (`membership.removal_grace_days`, `limits.pod_bytes_per_tenant`). Every added field is live (`crates/stratum-node-config/src/schema.rs:16`, `crates/stratum-node-config/src/schema.rs:548`). `storage.state_dir`'s description now says the running state directory comes from the daemon's command line (`crates/stratum-node-config/src/schema.rs:464`), and `secrets.pod_admin_key_ref` says it is reserved and not read (`crates/stratum-node-config/src/schema.rs:495`).
+
+**Why it is this way.** Step 2 lists its six fields and states that the pod administration key reference is kept and not read (`docs/expectations/step-2.md:176`); Step 3a adds two, with the defaults 30 days and 10 GiB, and says both change the public configuration hash on upgrade (`docs/expectations/step-3a.md:137`). The schema version stays 1 (`crates/stratum-node-config/src/schema.rs:16`), and a document that omits an added field takes its default. Step 3b-1 adds no field (`docs/expectations/step-3b.md:560`).
+
+**Invariant:** a field added after Step 1 changes every node's public hash on upgrade, because the hash covers effective values with defaults filled in (`crates/stratum-node-config/src/document.rs:130`, `docs/expectations/step-3a.md:137`).
+
+**Open:** the contract left `storage.state_dir` to be dropped or checked against the running directory at start (`docs/expectations/step-1.md:117`); at this revision it is neither: the field is validated and kept, and the controller starts from its own `--state-dir` option (`crates/stratum-node-config/src/config.rs:143`, `crates/stratum-controller/src/server.rs:821`).
+
+**Open:** `federation.egress_enabled` is validated, carries the class `live`, and is read by no binary (`crates/stratum-node-config/src/schema.rs:503`, `crates/stratum-node-config/src/config.rs:168`). Should an apply that changes it report a class that promises an effect?
+
+## PUB-02.9 Two derived values with one definition each
+
+```mermaid
+flowchart TB
+    G["membership.removal_grace_days<br/>crates/stratum-node-config/src/schema.rs:548"]
+    RG["removal_grace: days times 86400 seconds,<br/>no floor in this crate<br/>crates/stratum-node-config/src/config.rs:252"]
+    FL["the store raises it to at least 120 seconds<br/>and fixes purge_not_before at removal<br/>crates/stratum-store/src/lifecycle.rs:68"]
+    CA["member cancel passes the grace to the store<br/>crates/stratum-controller/src/api/members.rs:418"]
+    Q["limits.pod_bytes_per_tenant<br/>crates/stratum-node-config/src/schema.rs:619"]
+    OQ["is_over_quota: limit above zero and size<br/>strictly above it<br/>crates/stratum-node-config/src/config.rs:349"]
+    QR["the controller's measurement sets the flag<br/>crates/stratum-controller/src/quota.rs:194"]
+    G --> RG --> CA --> FL
+    Q --> OQ --> QR
+```
+
+**What it shows.** The two Step 3a settings each have a getter that turns the stored number into the value the node uses, and the node's code calls that getter rather than redoing the arithmetic (`crates/stratum-node-config/src/config.rs:252`, `crates/stratum-node-config/src/config.rs:349`). A grace of zero days gives a zero duration here, and the store lifts it to 120 seconds when it fixes the time before which purge is refused (`crates/stratum-store/src/lifecycle.rs:57`, `crates/stratum-store/src/lifecycle.rs:68`).
+
+**Why it is this way.** The grace is fixed when a row becomes `removed` or `cancelled`, never less than 120 seconds, so a later change of the setting never shortens a grace already given (`docs/expectations/step-3a.md:96`). The quota is soft and sampled: a member is over quota only when the limit is above zero and the measured size is strictly above it (`docs/expectations/step-3a.md:108`).
+
+**Invariant:** `is_over_quota` is the one definition of over quota, so the controller's flag and the setting's documented meaning cannot differ: a limit of zero never sets it (`crates/stratum-node-config/src/config.rs:350`, `crates/stratum-controller/src/quota.rs:194`).
+
+**Debt:** the 120-second floor is not visible in this crate: the schema description states it (`crates/stratum-node-config/src/schema.rs:555`) but `removal_grace` returns the raw product and validation accepts `0` (`crates/stratum-node-config/src/config.rs:253`), so the number a reader gets from the config crate alone can be shorter than the grace the node gives.
+
+## PUB-02.10 The job ceilings and the runner section, Step 3b-2
+
+```mermaid
+flowchart TB
+    subgraph lim["limits, the ceilings approval and launch check"]
+        C1["job_max_cpus, whole CPUs 1 to 64, default 4<br/>crates/stratum-node-config/src/schema.rs:634"]
+        C2["job_max_memory_bytes, default 4 GiB<br/>crates/stratum-node-config/src/schema.rs:644"]
+        C3["job_max_pids, 1 to 65536<br/>crates/stratum-node-config/src/schema.rs:657"]
+        C4["job_max_tmp_bytes, default 1 GiB<br/>crates/stratum-node-config/src/schema.rs:669"]
+        C5["job_max_timeout_secs, 240 to 43200, default 3600<br/>crates/stratum-node-config/src/schema.rs:683"]
+    end
+    subgraph run["runner"]
+        R1["max_concurrent_jobs, 1 to 256, default 4<br/>crates/stratum-node-config/src/schema.rs:698"]
+    end
+    LV["all six apply live<br/>crates/stratum-node-config/src/schema.rs:704"]
+    AC["typed accessors, CPUs as whole numbers<br/>crates/stratum-node-config/src/config.rs:293"]
+    lim --> LV
+    run --> LV
+    LV --> AC
+```
+
+**What it shows.** Six fields, five ceilings under `limits` and one new `runner` section, each applied without a restart (`crates/stratum-node-config/src/schema.rs:704`, `crates/stratum-node-config/src/config.rs:320`). The CPU ceiling is whole CPUs here and millicpus in the manifest check, multiplied by 1000 (`crates/stratum-node-config/src/config.rs:293`).
+
+**Why it is this way.** The contract has approval refuse a manifest limit above the node's ceiling, and launch refuse it again (`docs/expectations/step-3b.md:417`). The build plan put concurrency in the controller, which counts current leases at claim (`crates/stratum-node-config/src/config.rs:320`).
+
+**Open:** the schema bounds the ceilings, 1 to 64 CPUs and 240 to 43,200 s of run time, where the contract states no bound (`crates/stratum-node-config/src/schema.rs:635`, `crates/stratum-node-config/src/schema.rs:683`).
+
+**Debt:** the schema version stays 1 although six fields were added; the public configuration hash changes through its field list instead (`crates/stratum-node-config/src/schema.rs:16`).
+
+=== FILE: published/03-node-cli.md ===
+---
+id: PUB-03
+title: The stratum operator client
+area: published
+governing: [docs/expectations/step-1.md, docs/expectations/step-2.md, docs/expectations/step-3a.md, docs/design/ADR.md, crates/stratum-node-cli/README.md]
+adrs: [D02, D03, D04, D08, D12, D14]
+sources:
+  - crates/stratum-node-cli/Cargo.toml
+  - crates/stratum-node-cli/README.md
+  - crates/stratum-node-cli/src/main.rs
+  - crates/stratum-node-cli/src/lib.rs
+  - crates/stratum-node-cli/src/exit.rs
+  - crates/stratum-node-cli/src/error.rs
+  - crates/stratum-node-cli/src/session.rs
+  - crates/stratum-node-cli/src/setup.rs
+  - crates/stratum-node-cli/src/client.rs
+  - crates/stratum-node-cli/src/url.rs
+  - crates/stratum-node-cli/src/wire.rs
+  - crates/stratum-node-cli/src/key.rs
+  - crates/stratum-node-cli/src/private_file.rs
+  - crates/stratum-node-cli/src/token.rs
+  - crates/stratum-node-cli/src/resume.rs
+  - crates/stratum-node-cli/src/redact.rs
+  - crates/stratum-node-cli/src/output.rs
+  - crates/stratum-node-cli/src/changes.rs
+  - crates/stratum-node-cli/src/admin.rs
+  - crates/stratum-node-cli/src/join.rs
+  - crates/stratum-node-cli/src/origin.rs
+  - crates/stratum-node-cli/src/gate.rs
+  - crates/stratum-node-cli/src/pod.rs
+  - crates/stratum-node-cli/src/export.rs
+  - crates/stratum-node-cli/src/listing.rs
+  - crates/stratum-node-cli/src/lifecycle.rs
+  - crates/stratum-node-cli/src/profile.rs
+  - crates/stratum-node-cli/src/app.rs
+  - crates/stratum-node-cli/src/application.rs
+  - crates/stratum-node-cli/src/acl.rs
+  - crates/stratum-gate/src/handler.rs
+  - crates/stratum-controller/src/main.rs
+  - crates/stratum-controller/src/api/error.rs
+  - docs/expectations/step-1.md
+  - docs/expectations/step-2.md
+  - docs/expectations/step-3a.md
+  - docs/expectations/step-3b.md
+  - docs/evidence/step-3/step-3b2-plan.md
+verified_commit: 7b9c652
+---
+## For developers
+
+`stratum-node-cli` is the published crate that installs the `stratum` binary: the operator's client for a node's loopback API. It holds the operator's Nostr key and never the node key; the only node-side file it reads is the bootstrap token the operator points it at (`crates/stratum-node-cli/src/lib.rs:8`). It depends on exactly two sibling crates, `stratum-node-core` and `stratum-node-config` (`crates/stratum-node-cli/Cargo.toml:28`, `crates/stratum-node-cli/Cargo.toml:29`), which is what lets it install from crates.io on any Unix machine and why the offline commands that need the store and signer live in `stratumd` instead (`docs/expectations/step-1.md:98`).
+
+`src/main.rs` only parses the command line with `clap` and hands each subcommand to a method on `Session` (`crates/stratum-node-cli/src/main.rs:883`); everything testable lives in the library. Every authenticated request is signed with `NostrSecretKey::sign_request_with_nonce` over the exact URL, method and body bytes sent, with the current time, a fresh 16-byte random nonce and fresh auxiliary randomness, so every signing is a new event and nothing waits for the clock (`crates/stratum-node-cli/src/client.rs:332`, `crates/stratum-node-cli/src/client.rs:339`, `crates/stratum-node-cli/src/client.rs:341`). A request that must be resent as the same event, the claim from a resume file or the single `join` resend, reuses the header it already has (`crates/stratum-node-cli/src/client.rs:329`). Each failure is a `CliError` that maps to a stable exit code (`crates/stratum-node-cli/src/error.rs:161`).
+
+Step 2 adds administrator commands for invitations and members on the same loopback API, and the tenant commands, `join`, `pod`, `export`, `profile` and `app`, that reach the node's gate over plain HTTP on a loopback address while signing URLs on the node's canonical origin (`crates/stratum-node-cli/src/main.rs:61`).
+
+Step 3a adds the administrator's `member suspend`, `resume`, `archive`, `remove` and `show`, and the tenant's `profile init` and `profile show`; `join` now also writes the member's public profile card before it confirms (`crates/stratum-node-cli/src/lifecycle.rs:212`, `crates/stratum-node-cli/src/lifecycle.rs:298`, `crates/stratum-node-cli/src/lifecycle.rs:367`, `crates/stratum-node-cli/src/lifecycle.rs:447`, `crates/stratum-node-cli/src/lifecycle.rs:548`, `crates/stratum-node-cli/src/profile.rs:398`, `crates/stratum-node-cli/src/profile.rs:474`, `crates/stratum-node-cli/src/join.rs:157`). The member bodies and answers are types from `stratum-node-core`, not from this crate's `wire.rs` (`crates/stratum-node-cli/src/lifecycle.rs:9`). Exit codes 34 to 38 name five more server codes, a server error can carry a `hint`, and a signed pod request refused with 429 is retried with a fresh signature (`crates/stratum-node-cli/src/exit.rs:152`, `crates/stratum-node-cli/src/error.rs:230`, `crates/stratum-node-cli/src/gate.rs:344`). Step 3b-1 adds no command here; the client's part of its contract is the 429 retry (`docs/expectations/step-3b.md:377`).
+
+After reading this topic you should be able to say which local checks the client applies before it signs anything during setup, how a lost claim response is recovered, how a backup response is verified before it is printed, which hosts the client will dial, which of its guarantees rest on an unsigned `/readyz`, how a tenant command chooses where to connect, what `join` checks before it signs, which listed children `export` follows, how its archive and manifest are put in place, what each member command signs and checks in the answer, how `suspend --wait` decides a suspension is enforced, what `profile init` will and will not overwrite, and which refusals are retried.
+
+Not covered here: the server side of each route (NODE-03, NODE-04), admission end to end (FLOW-03), the claim body and signed-request types themselves (PUB-01), the schema and preview engine the client embeds (PUB-02), and the end-to-end claim and backup flows (FLOW-01, FLOW-02), the member lifecycle across the controller, gate and store (FLOW-04), and the whole Step 3 system (FLOW-06).
+
+## For the business
+
+`stratum` is the tool an operator installs on the machine that administers a node. It creates the operator's key, claims a freshly started node, changes its configuration with a preview-and-confirm step, records a checkpoint of the audit log and asks for backups.
+
+It is deliberately suspicious of the node it talks to. Before the operator signs the claim that makes them administrator, the client works out for itself what configuration is being agreed to and refuses if the node disagrees; it checks that a backup really was signed by the node before reporting it. What it cannot do in this release is prove it is talking to the genuine node rather than an impostor that knows the node's public identity, because there is no encrypted, authenticated connection yet. An operator who skips the node-identity pin during setup trusts whatever answers on the local port with the one-time token that confers ownership.
+
+An administrator can also suspend a member, resume them, take an encrypted archive of their pod, remove them and read where a member stands. Suspending needs nothing from the member, and the tool can wait until the node reports the suspension as enforced. Removing without an archive is a choice the administrator makes on the command line, and the tool says so before it asks and signs it, so the node records who made it. A member has a public profile card the tool writes when they join, and anyone can read it with `stratum profile show`, with no key, even while the member is suspended.
+
+Exit codes are stable and documented, so the tool can be scripted. Its output never shows the operator's secret key or the bootstrap token, even if a hostile node echoes the token back.
+
+## PUB-03.1 What the crate is made of
+
+```mermaid
+flowchart TB
+    MAIN["stratum binary, clap parsing only<br/>crates/stratum-node-cli/src/main.rs:864"]
+    subgraph LIB["stratum_node_cli library"]
+        SES["Session, one node, one key, one output<br/>crates/stratum-node-cli/src/session.rs:132"]
+        SET["setup and its resume path<br/>crates/stratum-node-cli/src/setup.rs:77"]
+        CLI["blocking HTTP client, client.rs"]
+        GTC["gate client, canonical origin and<br/>loopback connect address<br/>crates/stratum-node-cli/src/origin.rs:257"]
+        TEN["join, pod, export, invite, member<br/>crates/stratum-node-cli/src/join.rs:117"]
+        LIF["member suspend, resume, archive, remove, show<br/>crates/stratum-node-cli/src/lifecycle.rs:212"]
+        PRF["profile init and show, shared with join<br/>crates/stratum-node-cli/src/profile.rs:180"]
+        URL["LoopbackUrl<br/>crates/stratum-node-cli/src/url.rs:51"]
+        KEY["operator key files<br/>crates/stratum-node-cli/src/key.rs:58"]
+        TOK["BootstrapToken<br/>crates/stratum-node-cli/src/token.rs:43"]
+        OUT["Output, sanitise and redact<br/>crates/stratum-node-cli/src/output.rs:130"]
+        CHG["parse_changes, typed by the schema<br/>crates/stratum-node-cli/src/changes.rs:50"]
+        EXIT["exit code table<br/>crates/stratum-node-cli/src/exit.rs:248"]
+    end
+    subgraph DEPS["published siblings only"]
+        CORE["stratum-node-core<br/>crates/stratum-node-cli/Cargo.toml:28"]
+        CONF["stratum-node-config<br/>crates/stratum-node-cli/Cargo.toml:29"]
+    end
+    MAIN --> SES
+    SES --> SET
+    SES --> CLI --> URL
+    SES --> KEY
+    SET --> TOK
+    SES --> OUT
+    SES --> CHG
+    SES --> EXIT
+    SES --> TEN --> GTC
+    SES --> LIF
+    TEN --> PRF
+    CHG --> CONF
+    SET --> CONF
+    KEY --> CORE
+    CLI --> CORE
+```
+
+**What it shows.** A thin binary over a library whose only Stratum dependencies are the two other published crates. `stratum-node-config` is used twice: to type `--set` values by the schema, and to derive the initial configuration locally during setup.
+
+**Why it is this way.** The contract change that made the CLI "a client only" (`docs/expectations/step-1.md:98`): a crate published to crates.io cannot depend on the unpublished store and signer. The crate refuses to build off Unix because key-file protection relies on Unix permission bits (`crates/stratum-node-cli/src/lib.rs:88`).
+
+**Invariant:** the client and the node must be built on the same `stratum-node-config` version, because setup compares the node's preview with its own derivation byte for byte (`crates/stratum-node-cli/src/setup.rs:129`, `docs/expectations/step-1.md:108`).
+
+## PUB-03.2 Commands and how each ends
+
+> **Superseded** by PUB-03.10 at 9137098 (frozen at d93cefc).
+
+```mermaid
+flowchart TB
+    P{"clap parse<br/>crates/stratum-node-cli/src/main.rs:242"}
+    P -- "usage error" --> E64["exit 64, plain text even under --json<br/>crates/stratum-node-cli/src/main.rs:246"]
+    P --> D["dispatch to Session<br/>crates/stratum-node-cli/src/main.rs:261"]
+    D --> K["key generate, key show<br/>no network"]
+    D --> ST["status<br/>crates/stratum-node-cli/src/session.rs:170"]
+    D --> CF["config schema, show, preview, apply<br/>crates/stratum-node-cli/src/session.rs:311"]
+    D --> SU["setup<br/>crates/stratum-node-cli/src/setup.rs:77"]
+    D --> SC["sign-challenge, offline<br/>crates/stratum-node-cli/src/session.rs:510"]
+    D --> AC["audit checkpoint<br/>crates/stratum-node-cli/src/session.rs:382"]
+    D --> BK["backup<br/>crates/stratum-node-cli/src/session.rs:419"]
+    ST --> SX["0 ready, 3 unconfigured, 4 degraded<br/>crates/stratum-node-cli/src/session.rs:175"]
+    CF --> E6["6 previewed, not confirmed<br/>crates/stratum-node-cli/src/error.rs:141"]
+    SU --> E7["7 a local check refused the answer<br/>crates/stratum-node-cli/src/error.rs:139"]
+    BK --> E7
+    D --> ERR["CliError to exit code<br/>crates/stratum-node-cli/src/error.rs:128"]
+    ERR --> E1["1 local, 2 unreachable, 5 protocol"]
+    ERR --> E10["10 to 20 one per server code<br/>21 unknown code<br/>crates/stratum-node-cli/src/exit.rs:94"]
+```
+
+**What it shows.** Seven command groups behind one `Session`; `status` encodes readiness in its exit code, and every failure path, local or remote, ends in one of a fixed set of codes. The `--json` flag shapes results and run-time errors but not `clap`'s own usage errors.
+
+**Why it is this way.** The exit table is part of the public surface and "stable across releases" (`crates/stratum-node-cli/src/exit.rs:1`), so scripts can branch on it. The README states the `--json` limit for usage errors explicitly (`crates/stratum-node-cli/README.md:38`).
+
+**Tension (contract vs CLI):** the contract's error-code list includes `request_timeout` 408 (`docs/expectations/step-1.md:140`), which the controller emits (`crates/stratum-controller/src/api/error.rs:111`), but the client's server-code table at `d93cefc` had no entry for it, so a timed-out request exited 21, "unknown server error code" (`for_server_code` in `crates/stratum-node-cli/src/exit.rs` at that revision).
+
+**Invariant:** a command that needs the operator key fails with `MissingKeyFile` before touching the network (`crates/stratum-node-cli/src/session.rs:601`, exit 64 at `crates/stratum-node-cli/src/error.rs:163`).
+
+## PUB-03.3 A fresh setup: what is checked before anything is signed
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant OP as operator
+    participant SU as fresh_setup<br/>crates/stratum-node-cli/src/setup.rs:91
+    participant LC as local derivation<br/>crates/stratum-node-cli/src/setup.rs:328
+    participant ND as node API
+    OP->>SU: setup with token file, optional set, optional expect-node
+    SU->>SU: read token, parse changes, empty list allowed (:107)
+    SU->>ND: GET readyz, unsigned (:110)
+    SU->>SU: node DID equals expect-node if given (:111)
+    SU->>SU: status unconfigured at revision 0, else refuse (:118)
+    SU->>LC: seed text plus changes (:127)
+    SU->>ND: unsigned preview of the same changes (:128)
+    SU->>SU: node text and diff equal the local ones byte for byte (:129)
+    SU->>ND: POST challenge for this key DID (:157)
+    SU->>SU: check claim body, URL, method, nonce, expiry, base, config hash (:159)
+    SU->>OP: show claim fields, ask or take yes (:169)
+    SU->>SU: sign body verbatim, save resume file before sending (:181)
+    SU->>ND: POST claim with token header (:186)
+    Note over SU,ND: INVARIANT: config_sha256 must hash the locally derived text,<br/>crates/stratum-node-cli/src/setup.rs:395
+```
+
+**What it shows.** The order the code fixes: identity pin, state check, local derivation and comparison, challenge, claim-body checks, confirmation, save, send. Nothing is signed until every check has passed, and the signed request is on disk before it leaves the machine.
+
+**Why it is this way.** Two round-3 contract changes. The first made the client recompute the previewed configuration from the seed and refuse unless the node's preview matches byte for byte, because the operator had been shown a diff but signed a hash of text supplied by the same untrusted response (`docs/expectations/step-1.md:108`). The second added the optional `--expect-node` (`docs/expectations/step-1.md:107`). The claim-body checks implement the contract rule that `config_sha256` is the SHA-256 of exactly the previewed text (`docs/expectations/step-1.md:144`).
+
+**Tension (contract vs CLI):** `--expect-node` is the only defence against a local impostor on the port, but it compares against an unsigned `/readyz` (`crates/stratum-node-cli/src/setup.rs:110`, `crates/stratum-node-cli/src/setup.rs:111`), so an impostor that has learned the node DID passes the pin and receives the bootstrap token; the contract accepts this because Step 1 has no TLS (`docs/expectations/step-1.md:107`).
+
+**Debt:** the pin is optional for `setup` (`crates/stratum-node-cli/src/main.rs:766`); without it the token goes to whatever answers on the loopback port, which the help text states but does not prevent (`crates/stratum-node-cli/src/main.rs:762`).
+
+## PUB-03.4 The resume file: recovering a lost claim response
+
+```mermaid
+stateDiagram-v2
+    [*] --> NoFile
+    NoFile --> Saved: signed claim and token written 0600, exclusive
+    Saved --> Sent: POST claim
+    Sent --> Deleted: 2xx with matching administrator and node
+    Sent --> Deleted: any 4xx, cannot succeed later
+    Sent --> Kept: transport failure, protocol error or 5xx
+    Kept --> Resent: rerun the same command
+    Resent --> Sent: identical bytes, same token header
+    Deleted --> [*]
+    note right of Saved
+        crates/stratum-node-cli/src/resume.rs:47
+        token kept because the node deletes
+        its token file once the claim commits
+        crates/stratum-node-cli/src/resume.rs:21
+    end note
+    note right of Kept
+        crates/stratum-node-cli/src/setup.rs:270
+        4xx discard at
+        crates/stratum-node-cli/src/setup.rs:275
+    end note
+```
+
+**What it shows.** The resume file holds everything needed to resend the identical claim request, token included. It survives exactly the failures after which the node may already have committed, and is removed after success or a definite refusal.
+
+**Why it is this way.** E1.8 requires that a client whose response was lost can repeat the same signed request and receive the stored result (`docs/expectations/step-1.md:50`), and the contract matches a repeat by event ID before any token or already-bound check (`docs/expectations/step-1.md:153`). The presence of the file alone selects the resume path (`crates/stratum-node-cli/src/setup.rs:84`).
+
+**Invariant:** a resend never mixes a saved claim with a different key or claim URL: the claimant must be this key (`crates/stratum-node-cli/src/setup.rs:216`) and the saved URL must equal this client's claim URL (`crates/stratum-node-cli/src/setup.rs:203`).
+
+**Open:** on the resume path `/readyz` is consulted only when `--expect-node` is given (`crates/stratum-node-cli/src/setup.rs:223`); a resend without the pin carries the saved token to whatever answers on the port. Is the pin meant to be required for a resend, as it is for `sign-challenge`?
+
+## PUB-03.5 Offline signing with sign-challenge
+
+```mermaid
+flowchart TB
+    U{"--url is an origin, or ends in<br/>the claim path?<br/>crates/stratum-node-cli/src/session.rs:541"}
+    U -- "other path" --> R64["usage error, nothing signed<br/>crates/stratum-node-cli/src/session.rs:546"]
+    U --> F["read claim body file, any mode, 64 KiB cap<br/>crates/stratum-node-cli/src/session.rs:550"]
+    F --> PB["ClaimBody parse<br/>crates/stratum-node-cli/src/session.rs:555"]
+    PB --> CL{"claimant is this key?<br/>crates/stratum-node-cli/src/session.rs:564"}
+    CL -- "no" --> RF["refused, exit 7"]
+    CL --> CH{"names --expect-node and not expired?<br/>crates/stratum-node-cli/src/session.rs:571"}
+    CH -- "no" --> RF
+    CH --> SG["sign POST for the claim URL<br/>crates/stratum-node-cli/src/session.rs:573"]
+    SG --> PR["print Authorization value"]
+    OPEN["OPEN: config hash and base revision<br/>are signed as issued, unchecked offline<br/>crates/stratum-node-cli/src/session.rs:516"]
+    CH -.-> OPEN
+```
+
+**What it shows.** The air-gapped path for an operator whose key never touches the node's host. The expected node DID is a required argument supplied by the operator, never read from the file, and only the claim route can be signed.
+
+**Why it is this way.** Round 3 found that offline signing compared the claim's node with itself; the contract change made `--expect-node` mandatory for `sign-challenge` (`docs/expectations/step-1.md:107`, `crates/stratum-node-cli/src/main.rs:121`). The README directs the operator to review the challenge response or use `setup` instead (`crates/stratum-node-cli/README.md:236`).
+
+**Debt:** a substituted claim file for the right node and claimant but a different configuration is signed: offline there is no seed comparison, so the configuration hash and base revision the operator signs are whatever the file says (`crates/stratum-node-cli/src/session.rs:516`, `crates/stratum-node-cli/src/session.rs:517`).
+
+## PUB-03.6 Backup: verifying the answer before printing it
+
+```mermaid
+flowchart TB
+    RZ["GET readyz, node DID<br/>crates/stratum-node-cli/src/session.rs:437"]
+    EX{"--expect-node given and different?<br/>crates/stratum-node-cli/src/session.rs:438"}
+    EX -- "yes" --> RF["refused, nothing signed"]
+    EX --> POST["signed POST backup with node and operation id<br/>crates/stratum-node-cli/src/session.rs:447"]
+    POST --> V1["manifest is a valid signed event<br/>crates/stratum-node-cli/src/session.rs:449"]
+    V1 --> V2["author is the readyz node DID<br/>crates/stratum-node-cli/src/session.rs:452"]
+    V2 --> V3["kind 30078, NIP-78<br/>crates/stratum-node-cli/src/session.rs:459"]
+    V3 --> V4["checkpoint text shape seq and 64 hex<br/>crates/stratum-node-cli/src/session.rs:465"]
+    V4 --> V5["content stratum-backup version 1, 2 or 3,<br/>any other refused, exit 7<br/>crates/stratum-node-cli/src/session.rs:755"]
+    V5 --> V6["names this node<br/>crates/stratum-node-cli/src/session.rs:775"]
+    V6 --> V7["signed audit_checkpoint equals response checkpoint<br/>crates/stratum-node-cli/src/session.rs:781"]
+    V7 --> V8["files exactly stratum.db, stratum.toml, node-key.age,<br/>or the .age forms of the first two in version 3,<br/>then pods.tar.zst.age when pod_archive is present<br/>crates/stratum-node-cli/src/session.rs:787"]
+    V8 --> PRT["print directory, checkpoint, revision, event id<br/>crates/stratum-node-cli/src/session.rs:482"]
+    PRT --> KR["keystore sealed to N signer recipient(s),<br/>when the manifest lists them<br/>crates/stratum-node-cli/src/session.rs:494"]
+```
+
+**What it shows.** Eight checks stand between the node's backup response and the operator's terminal. Every printed fact except the directory path comes from the signed manifest; the directory is the node's unsigned statement of where it wrote the files.
+
+**Why it is this way.** The contract makes the signed manifest one of the two checkpoints held outside the node (`docs/expectations/step-1.md:35`), so the value the operator copies down has to be the signed one. The rustdoc states the unsigned-directory exception (`crates/stratum-node-cli/src/session.rs:419`). A fresh random operation ID is minted unless the operator passes one, because reusing an ID for a different outcome is a 409 (`docs/expectations/step-1.md:121`, `crates/stratum-node-cli/src/session.rs:850`).
+
+**Invariant:** the client reads manifest format versions 1, 2 and 3 and refuses any other before parsing the rest, with "this client reads versions 1, 2 and 3". A `pod_archive` member must be absent in version 1 and present in version 2; in version 3 it is optional and decides whether the pod archive is listed (`crates/stratum-node-cli/src/session.rs:755`, `crates/stratum-node-cli/src/session.rs:760`, `crates/stratum-node-cli/src/session.rs:771`, `crates/stratum-node-cli/src/session.rs:788`). The signed `keystore_recipients` list is accepted in any version; `--json` reports it whole and the text output prints only its count (`crates/stratum-node-cli/src/session.rs:478`, `crates/stratum-node-cli/src/wire.rs:187`). The backup request waits up to 15 minutes, because the node may wait 90 s for the gate to drain before it builds anything (`crates/stratum-node-cli/src/session.rs:46`, `docs/expectations/step-2.md:217`).
+
+**Drift (doc vs code):** the rustdoc of `backup` still says the manifest must be version 1 and list the three backup files (`crates/stratum-node-cli/src/session.rs:417`), while the code accepts versions 2 and 3, with a fourth file and with sealed file names (`crates/stratum-node-cli/src/session.rs:756`, `crates/stratum-node-cli/src/session.rs:757`, `crates/stratum-node-cli/src/wire.rs:161`).
+
+**Open:** the per-file `sha256` and `size` in the manifest are parsed but not checked by the client, which leaves that to `stratumd restore` (`crates/stratum-node-cli/src/wire.rs:205`); nothing in the client confirms the files at the printed directory match the manifest it verified.
+
+## PUB-03.7 Which hosts the client dials, and how
+
+```mermaid
+flowchart TB
+    IN["--url or STRATUM_URL<br/>default loopback, port 7460<br/>crates/stratum-node-cli/src/main.rs:71"]
+    H{"host is canonical 127.0.0.0/8 IPv4,<br/>[::1] or localhost?<br/>crates/stratum-node-cli/src/url.rs:172"}
+    IN --> PS["http only, no user info,<br/>printable path, no query<br/>crates/stratum-node-cli/src/url.rs:135"]
+    PS --> H
+    H -- "no" --> RJ["refused, exit 64"]
+    H --> CN["connect host: localhost becomes 127.0.0.1,<br/>no name lookup<br/>crates/stratum-node-cli/src/url.rs:84"]
+    CN --> AG["agent: no proxy, no redirects,<br/>no compression, 30 s, 4 MiB body cap<br/>crates/stratum-node-cli/src/client.rs:117"]
+    AG --> HD["Host is host and port as written,<br/>signed URL keeps localhost<br/>crates/stratum-node-cli/src/client.rs:181"]
+    HD --> SAME{"request URL on this origin?<br/>crates/stratum-node-cli/src/client.rs:142"}
+    SAME -- "no" --> LF["local failure, never dialled"]
+```
+
+**What it shows.** The client refuses every host the node's `Host` policy would refuse, never resolves a name, and sends a `Host` header from which the node rebuilds exactly the URL that was signed.
+
+**Why it is this way.** The node verifies the signed `u` tag against `http://<Host><path>` (`docs/expectations/step-1.md:34`), and the contract widened `Host` to any `127.0.0.0/8` literal (`docs/expectations/step-1.md:104`). Dialling `localhost` as a literal keeps `/etc/hosts` or a resolver from sending the token off the machine (`crates/stratum-node-cli/src/url.rs:67`).
+
+**Invariant:** a signed request is never replayed to another URL: proxies are off and redirects are capped at zero (`crates/stratum-node-cli/src/client.rs:118`, `crates/stratum-node-cli/src/client.rs:119`).
+
+## PUB-03.8 Wire shapes the client reads and writes
+
+```mermaid
+classDiagram
+    class ChallengeRequest {
+        did DidNostr
+        base_revision u64
+        changes list of Change
+        crates/stratum-node-cli/src/wire.rs:24
+    }
+    class ChallengeResponse {
+        challenge_id ChallengeId
+        claim_body String
+        url String
+        method String
+        expires_at UnixTime
+        crates/stratum-node-cli/src/wire.rs:89
+    }
+    class ApplyRequest {
+        node DidNostr
+        operation_id OperationId
+        base_revision u64
+        changes list of Change
+        crates/stratum-node-cli/src/wire.rs:32
+    }
+    class Readyz {
+        status String
+        head_revision u64
+        node_did DidNostr
+        api_version u64
+        crates/stratum-node-cli/src/wire.rs:48
+    }
+    class BackupManifest {
+        format String
+        format_version u64
+        node_did DidNostr
+        audit_checkpoint String
+        files list of ManifestFile
+        pod_archive optional, format 2
+        crates/stratum-node-cli/src/wire.rs:173
+    }
+    class ErrorEnvelope {
+        error ErrorDetail
+        errors list of ValidationEntry
+        crates/stratum-node-cli/src/wire.rs:222
+    }
+    ChallengeRequest ..> ChallengeResponse : answered by
+    ApplyRequest ..> Readyz : node taken from
+```
+
+**What it shows.** Requests are serialised once in a fixed field order and those exact bytes are signed and sent; responses ignore members they do not name, except the backup manifest, which refuses unknown fields. The `node` in every mutating request is the DID `/readyz` reported (`crates/stratum-node-cli/src/session.rs:354`).
+
+**Why it is this way.** Signing the bytes sent avoids any re-serialisation mismatch (`crates/stratum-node-cli/src/wire.rs:4`); tolerating new response members keeps an older client readable against a node that adds one, such as `/readyz` `restored` and `image_digests`, which the client does not model (`docs/expectations/step-1.md:130`), and the Step 2 `pod` and `build` members, which it does not model either (`crates/stratum-node-cli/src/wire.rs:48`). The manifest's Step 2 `pod_archive` member is modelled and checked (`crates/stratum-node-cli/src/wire.rs:183`).
+
+**Drift (wire.rs vs contract):** the client's comment says the contract does not say at which level an `invalid` error's `errors` sits, and reads both (`crates/stratum-node-cli/src/wire.rs:219`), while the contract now states that `errors` sits inside the `error` object (`docs/expectations/step-1.md:155`).
+
+## PUB-03.9 Secret files and what the terminal can show
+
+```mermaid
+flowchart TB
+    subgraph FILES["files read through one checked open"]
+        RD["open once with O_NOFOLLOW, O_NONBLOCK, O_CLOEXEC,<br/>then type, mode, owner on the descriptor<br/>crates/stratum-node-cli/src/private_file.rs:87"]
+        KF["key file and resume file: OwnerOnly<br/>crates/stratum-node-cli/src/key.rs:92"]
+        TF["token file and claim body: any mode<br/>crates/stratum-node-cli/src/token.rs:59"]
+        MB["mode check is group and other bits only<br/>crates/stratum-node-cli/src/private_file.rs:19"]
+    end
+    subgraph OUTP["everything written"]
+        REG["token registered on read, hex any case<br/>and four base64 forms<br/>crates/stratum-node-cli/src/redact.rs:30"]
+        SIG["every Authorization value signed is registered,<br/>kept as digests, never forgotten<br/>crates/stratum-node-cli/src/redact.rs:123"]
+        SAN["node text has control characters escaped<br/>crates/stratum-node-cli/src/output.rs:184"]
+        RED["every line passes redact<br/>crates/stratum-node-cli/src/output.rs:145"]
+    end
+    RD --> KF
+    RD --> TF
+    KF --> MB
+    TF --> REG --> RED
+    SIG --> RED
+    SAN --> RED
+```
+
+**What it shows.** Secret-bearing files are opened once and checked on the open descriptor, so a symbolic link or FIFO swapped in at the path is refused without blocking. The token, once read, is replaced by `<redacted>` in everything the process writes, including text a hostile node sends back. Every `Authorization` value the process signs is registered too, for the life of the process however many follow; it is held only as digests of its first 64 characters and of the whole token, and an echoed header prints as `Nostr <redacted>` because the scheme word is not secret (`crates/stratum-node-cli/src/redact.rs:3`, `crates/stratum-node-cli/src/redact.rs:70`, `crates/stratum-node-cli/src/redact.rs:118`).
+
+**Why it is this way.** E1.12 requires that secret bytes never appear in CLI output, including error paths (`docs/expectations/step-1.md:54`). The operator key is never sent to the node, so it cannot be reflected, and is not registered for redaction (`crates/stratum-node-cli/src/redact.rs:10`).
+
+**Drift (key.rs vs private_file.rs):** the key loader's rustdoc and the error message both say a mode "wider than 0600" is refused (`crates/stratum-node-cli/src/key.rs:87`, `crates/stratum-node-cli/src/private_file.rs:37`), but the check clears only group and other bits, so an owner-executable `0700` key file is accepted (`crates/stratum-node-cli/src/private_file.rs:102`).
+
+**Drift (README vs stratumd):** the README tells the operator to read the node DID from a log line shaped `stratumd listening … node=did:nostr:…` (`crates/stratum-node-cli/README.md:166`); `stratumd` prints `listening on http://<addr> node <did>` with no `node=` (`crates/stratum-controller/src/main.rs:295`).
+
+**Invariant:** a new key or resume file is never readable by others and never replaces anything: its contents are written to a hidden temporary file created exclusively with mode `0600`, synced, and only then moved to the final name by a placement that refuses an existing target, so an existing file or link is never followed or overwritten and a process killed part-way leaves nothing under the final name (`crates/stratum-node-cli/src/private_file.rs:124`, `crates/stratum-node-cli/src/private_file.rs:152`, `crates/stratum-node-cli/src/private_file.rs:153`, `crates/stratum-node-cli/src/private_file.rs:161`, `crates/stratum-node-cli/src/private_file.rs:206`).
+
+## PUB-03.10 Commands and how each ends
+
+```mermaid
+flowchart TB
+    P{"clap parse<br/>crates/stratum-node-cli/src/main.rs:865"}
+    P -- "usage error" --> E64["exit 64, plain text even under --json<br/>crates/stratum-node-cli/src/main.rs:869"]
+    P --> D["dispatch to Session<br/>crates/stratum-node-cli/src/main.rs:884"]
+    D --> K["key generate, key show<br/>no network"]
+    D --> ST["status<br/>crates/stratum-node-cli/src/session.rs:180"]
+    D --> CF["config schema, show, preview, apply<br/>crates/stratum-node-cli/src/session.rs:321"]
+    D --> SU["setup<br/>crates/stratum-node-cli/src/setup.rs:77"]
+    D --> SC["sign-challenge, offline<br/>crates/stratum-node-cli/src/session.rs:535"]
+    D --> AC["audit checkpoint<br/>crates/stratum-node-cli/src/session.rs:392"]
+    D --> BK["backup<br/>crates/stratum-node-cli/src/session.rs:429"]
+    BK ~~~ D2["Step 2 and Step 3a commands"]
+    D2 --> IV["invite create, list, revoke<br/>member list, repair, cancel<br/>crates/stratum-node-cli/src/main.rs:924"]
+    D2 --> MV["member show, suspend, resume, archive, remove<br/>crates/stratum-node-cli/src/main.rs:989"]
+    D2 --> PF["profile init, show<br/>crates/stratum-node-cli/src/main.rs:941"]
+    D2 --> JN["join, through the gate<br/>crates/stratum-node-cli/src/main.rs:926"]
+    D2 --> PD["pod ls, get, put, rm, acl<br/>crates/stratum-node-cli/src/main.rs:940"]
+    D2 --> EX["export<br/>crates/stratum-node-cli/src/main.rs:945"]
+    JN --> E8["8 a bounded wait ran out: join --wait-secs<br/>or member suspend --wait<br/>crates/stratum-node-cli/src/exit.rs:13"]
+    EX --> E9["9 archive written, an entry changed,<br/>vanished or was skipped<br/>crates/stratum-node-cli/src/exit.rs:14"]
+    MV --> E8
+    JN --> E7
+    PF --> E7
+    ST --> SX["0 ready, 3 unconfigured, 4 degraded<br/>crates/stratum-node-cli/src/session.rs:185"]
+    CF --> E6["6 previewed, not confirmed<br/>crates/stratum-node-cli/src/error.rs:174"]
+    SU --> E7["7 a local check refused the answer<br/>crates/stratum-node-cli/src/error.rs:172"]
+    BK --> E7
+    D --> ERR["CliError to exit code<br/>crates/stratum-node-cli/src/error.rs:161"]
+    ERR --> E1["1 local, 2 unreachable, 5 protocol"]
+    ERR --> E10["10 to 38 one per server code,<br/>37 unassigned, 21 unknown code<br/>crates/stratum-node-cli/src/exit.rs:248"]
+```
+
+**What it shows.** The Step 1 command groups behind one `Session`, the Step 2 commands beside them, and the Step 3a commands: the administrator's invitation and member commands on the loopback API (`member` now also `show`, `suspend`, `resume`, `archive` and `remove`), and the tenant's `join`, `pod`, `export` and `profile` through the gate. `status` encodes readiness in its exit code, and every failure path, local or remote, ends in one of a fixed set of codes. The `--json` flag shapes results and run-time errors but not `clap`'s own usage errors.
+
+**Why it is this way.** The exit table is part of the public surface and "stable across releases" (`crates/stratum-node-cli/src/exit.rs:1`), so scripts can branch on it; every Step 2 error code has its own exit status, `request_timeout` included (`crates/stratum-node-cli/src/exit.rs:261`), and Step 3a gives `suspended`, `archive_required`, `pod_data_present`, `lease_expired` and `pod_unavailable` the statuses 34 to 38 (`crates/stratum-node-cli/src/exit.rs:273`, `crates/stratum-node-cli/src/exit.rs:276`). The `app_forbidden` code shares the status of `forbidden` and `rate_limited` that of `too_many_requests` (`crates/stratum-node-cli/src/exit.rs:252`, `crates/stratum-node-cli/src/exit.rs:266`). Exit 8 now also ends `member suspend --wait` (`crates/stratum-node-cli/src/exit.rs:78`). E2.27 names the Step 2 commands (`docs/expectations/step-2.md:92`). The README states the `--json` limit for usage errors explicitly (`crates/stratum-node-cli/README.md:38`).
+
+**Invariant:** a command that needs the operator key fails with `MissingKeyFile` before touching the network (`crates/stratum-node-cli/src/session.rs:601`, exit 64 at `crates/stratum-node-cli/src/error.rs:163`).
+
+## PUB-03.11 Where a tenant command connects, and what it signs
+
+```mermaid
+flowchart TB
+    OR["--origin, one spelling only: http or https,<br/>lowercase host, no default port, no path<br/>crates/stratum-node-cli/src/origin.rs:122"]
+    CA["--connect host and port, a loopback literal,<br/>port written, canonical form<br/>crates/stratum-node-cli/src/origin.rs:341"]
+    NT["GateTarget new<br/>crates/stratum-node-cli/src/origin.rs:271"]
+    HS{"https origin without --connect?<br/>crates/stratum-node-cli/src/origin.rs:275"}
+    RF["usage error: the remote transport<br/>arrives with the public origin"]
+    HL{"http origin without --connect<br/>on a loopback address?<br/>crates/stratum-node-cli/src/origin.rs:282"}
+    TG["requests sent to the connect address,<br/>Host is the origin's authority,<br/>URL signed is the origin plus path<br/>crates/stratum-node-cli/src/origin.rs:108"]
+    OR --> NT
+    CA --> NT
+    NT --> HS
+    HS -- "yes" --> RF
+    HS -- "no" --> HL
+    HL -- "no" --> RF
+    HL -- "yes" --> TG
+```
+
+**What it shows.** A tenant command holds two addresses: the canonical origin it signs for and whose authority it sends as `Host`, and the loopback address it actually dials (`crates/stratum-node-cli/src/origin.rs:94`, `crates/stratum-node-cli/src/origin.rs:301`). The origin is kept in the single spelling the node's configuration allows, because the gate compares the signed URL and `Host` with it byte for byte (`crates/stratum-node-cli/src/origin.rs:43`).
+
+**Why it is this way.** E2.27: tenant commands take the canonical origin and a `--connect` to reach it over plain HTTP on a local address, and refuse an `https://` origin without one (`docs/expectations/step-2.md:92`). The client has no TLS transport until the public origin step (`docs/expectations/step-2.md:22`).
+
+**Invariant:** a signed tenant request never leaves the machine in clear text: the connect address must be a loopback literal, and `localhost` is dialled as `127.0.0.1` without a name lookup (`crates/stratum-node-cli/src/origin.rs:230`, `crates/stratum-node-cli/src/origin.rs:345`).
+
+## PUB-03.12 What `join` checks before it signs
+
+```mermaid
+flowchart TB
+    NO["GET the admission notice, unsigned<br/>crates/stratum-node-cli/src/join.rs:370"]
+    N1{"notice names the node<br/>the invitation names?<br/>crates/stratum-node-cli/src/join.rs:374"}
+    N2{"notice origin is the canonical origin?<br/>crates/stratum-node-cli/src/join.rs:381"}
+    N3{"text hashes to the hash the node reports?<br/>crates/stratum-node-cli/src/join.rs:388"}
+    N4{"and to the notice this client was built with?<br/>crates/stratum-node-cli/src/join.rs:395"}
+    RF["refused, exit 7, nothing signed"]
+    SH["notice shown, confirmation asked<br/>crates/stratum-node-cli/src/join.rs:132"]
+    RD["redeem with the signed admission claim<br/>crates/stratum-node-cli/src/join.rs:230"]
+    OW{"caller's own operation says suspended?<br/>crates/stratum-node-cli/src/join.rs:430"}
+    PR["probe written, read back and deleted<br/>crates/stratum-node-cli/src/join.rs:316"]
+    PO["profile card and its ACL written if missing<br/>crates/stratum-node-cli/src/profile.rs:180"]
+    CF{"confirmation names this member<br/>at its own pod URL, active?<br/>crates/stratum-node-cli/src/join.rs:180"}
+    NO --> N1
+    N1 -- "no" --> RF
+    N1 -- "yes" --> N2
+    N2 -- "no" --> RF
+    N2 -- "yes" --> N3
+    N3 -- "no" --> RF
+    N3 -- "yes" --> N4
+    N4 -- "no" --> RF
+    N4 -- "yes" --> OW
+    OW -- "yes" --> RF
+    OW -- "no" --> SH --> RD --> PR --> PO --> CF
+    CF -- "no" --> RF
+```
+
+**What it shows.** The client-side half of admission. A caller who is already a member continues from where an earlier run stopped without redeeming again, and a lost redemption response is answered by resending the identical signed request once (`crates/stratum-node-cli/src/join.rs:76`, `crates/stratum-node-cli/src/join.rs:85`). A suspended caller is refused before the notice is shown, and a removed or cancelled key is treated as not yet a member, so the join goes on to redeem a new invitation and the node decides (`crates/stratum-node-cli/src/join.rs:307`, `crates/stratum-node-cli/src/join.rs:435`). After the probe the client writes the member's public profile and then confirms (`crates/stratum-node-cli/src/join.rs:157`). The whole exchange across the gate and the controller is FLOW-03.
+
+**Why it is this way.** E2.27 requires `join` to show the notice, check that the node reached is the node the invitation names, and write and read the probe before it confirms (`docs/expectations/step-2.md:92`); `active` records that statement by the owner (`docs/expectations/step-2.md:56`). Step 3a has the owner's client write the card while the member is still `provisioned`, before it confirms, because the controller has no pod access over HTTP (`docs/expectations/step-3a.md:79`, `docs/expectations/step-3a.md:165`). Comparing the notice with the one built into the client means a node cannot have a tenant sign a different notice from the one the client shows.
+
+**Invariant:** a suspended key signs nothing for redemption: the client reads its own operation first and stops on the `suspended` refusal, so no prompt is shown that the node would refuse after (`crates/stratum-node-cli/src/join.rs:418`, `docs/expectations/step-3a.md:74`).
+
+**Debt:** a card that exists and does not name the member does not stop the join: the profile step reports the conflict, writes no ACL, and the join confirms anyway, leaving a pod with no public profile until `profile init --replace` (`crates/stratum-node-cli/src/profile.rs:189`, `crates/stratum-node-cli/src/join.rs:160`).
+
+**Invariant:** every pod URL the node reports must be exactly the canonical origin, `/pods/`, the caller's key and a slash (`crates/stratum-node-cli/src/join.rs:104`, `crates/stratum-node-cli/src/join.rs:456`).
+
+## PUB-03.13 Which listed children `export` follows
+
+```mermaid
+flowchart TB
+    RA["root ACL fetched first<br/>crates/stratum-node-cli/src/export.rs:246"]
+    LS["container listed, breadth first<br/>crates/stratum-node-cli/src/export.rs:249"]
+    RD{"listing answered with a redirect?<br/>crates/stratum-node-cli/src/export.rs:314"}
+    SK["recorded as skipped, never followed<br/>crates/stratum-node-cli/src/export.rs:322"]
+    ID{"listed id: no query, fragment,<br/>percent-encoding or whitespace<br/>crates/stratum-node-cli/src/listing.rs:109"}
+    AB{"absolute URL on exactly the canonical origin,<br/>root-relative, or relative?<br/>crates/stratum-node-cli/src/listing.rs:112"}
+    PP{"parses as a PodPath<br/>crates/stratum-node-cli/src/listing.rs:131"}
+    SP{"same pod as the container?<br/>crates/stratum-node-cli/src/listing.rs:132"}
+    UN{"strictly under the container?<br/>crates/stratum-node-cli/src/listing.rs:138"}
+    FT["fetched, and its sibling ACL asked for<br/>crates/stratum-node-cli/src/export.rs:283"]
+    LM["stop at 100000 entries or 64 GiB<br/>crates/stratum-node-cli/src/export.rs:28"]
+    RA --> LS --> RD
+    RD -- "yes" --> SK
+    RD -- "no" --> ID
+    ID -- "no" --> SK
+    ID -- "yes" --> AB
+    AB -- "no" --> SK
+    AB -- "yes" --> PP
+    PP -- "no" --> SK
+    PP -- "yes" --> SP
+    SP -- "no" --> SK
+    SP -- "yes" --> UN
+    UN -- "no" --> SK
+    UN -- "yes" --> FT --> LM
+```
+
+**What it shows.** `export` walks the caller's own pod over signed requests and follows a listed child only if it resolves onto the canonical origin, obeys the gate's path rules and lies under the container it was listed in (`crates/stratum-node-cli/src/listing.rs:91`). Each container's and resource's sibling ACL is asked for (`crates/stratum-node-cli/src/export.rs:254`). After the walk every entry is checked again, and what changed or vanished is reported rather than hidden (`crates/stratum-node-cli/src/export.rs:454`); the manifest is written beside the archive (`crates/stratum-node-cli/src/export.rs:41`), and the two are put in place as PUB-03.14 shows.
+
+**Why it is this way.** E2.21 fixes the resolution rule, the refusal of redirects, the ACL walk and the limits (`docs/expectations/step-2.md:86`). The manifest sits beside the archive because a manifest inside it cannot hold the archive's hash (`docs/expectations/step-2.md:210`). The export is not a snapshot, an accepted limit (`docs/expectations/step-2.md:224`).
+
+**Invariant:** no dot segment is resolved away: a child is parsed as a `PodPath` as written, so `..` is refused rather than normalised into another pod (`crates/stratum-node-cli/src/listing.rs:96`, `crates/stratum-node-cli/src/listing.rs:131`).
+
+## PUB-03.14 How an export's two files are put in place
+
+```mermaid
+flowchart TB
+    CA{"without --force: archive or manifest<br/>name already taken?<br/>crates/stratum-node-cli/src/export.rs:864"}
+    TMP["archive and manifest written under hidden<br/>temporary names, mode 0600, synced<br/>crates/stratum-node-cli/src/export.rs:870"]
+    MD{"--force?<br/>crates/stratum-node-cli/src/export.rs:723"}
+    PA["archive placed by a rename that<br/>never replaces<br/>crates/stratum-node-cli/src/export.rs:747"]
+    PM["manifest placed the same way, last<br/>crates/stratum-node-cli/src/export.rs:749"]
+    WD["archive withdrawn if its name<br/>still holds the same file<br/>crates/stratum-node-cli/src/export.rs:752"]
+    AS["old manifest moved aside,<br/>directory synced<br/>crates/stratum-node-cli/src/export.rs:763"]
+    RA["archive renamed over the old one<br/>crates/stratum-node-cli/src/export.rs:776"]
+    RB["old manifest moved back,<br/>old pair unchanged<br/>crates/stratum-node-cli/src/export.rs:777"]
+    RM["old manifest discarded,<br/>new manifest renamed into place<br/>crates/stratum-node-cli/src/export.rs:794"]
+    SY["directory synced<br/>crates/stratum-node-cli/src/export.rs:727"]
+    RF["refused, exit with the name<br/>that already exists<br/>crates/stratum-node-cli/src/export.rs:735"]
+    CA -- "yes" --> RF
+    CA -- "no" --> TMP --> MD
+    MD -- "no" --> PA
+    PA -- "taken" --> RF
+    PA -- "placed" --> PM
+    PM -- "taken" --> WD --> RF
+    PM -- "placed" --> SY
+    MD -- "yes" --> AS --> RA
+    RA -- "fails" --> RB
+    RA -- "done" --> RM --> SY
+```
+
+**What it shows.** The manifest is the commit point: the archive is put in place first and the manifest last, so a manifest under its final name always describes the archive beside it, and an archive with no manifest is an export that did not finish (`crates/stratum-node-cli/src/export.rs:703`). Without `--force` both names are created by a placement that refuses an existing target, so a file that appears at either name after the early absence check is kept and the export fails; if the manifest's name was taken, the archive placed a moment before is removed only if its name still holds the same inode (`crates/stratum-node-cli/src/export.rs:707`, `crates/stratum-node-cli/src/private_file.rs:206`). With `--force` the old manifest is set aside before the archive is replaced and put back if the archive cannot be moved (`crates/stratum-node-cli/src/export.rs:713`).
+
+**Why it is this way.** E2.21 states the order and that without `--force` neither name is ever replaced (`docs/expectations/step-2.md:86`). The placement is one `renameat2` with `RENAME_NOREPLACE` on Linux, and falls back to a hard link and unlink where that is unsupported, never to a plain rename (`crates/stratum-node-cli/src/private_file.rs:200`, `crates/stratum-node-cli/src/private_file.rs:210`, `crates/stratum-node-cli/src/private_file.rs:222`).
+
+**Invariant:** no manifest is ever left beside an archive it does not describe: every path that places the archive either places the manifest after it, restores the old pair, or leaves the archive with no manifest (`crates/stratum-node-cli/src/export.rs:719`, `crates/stratum-node-cli/src/export.rs:796`).
+
+**Debt:** two renames cannot be one atomic step, so a failure or crash between them leaves an archive with no manifest and, under `--force`, possibly a hidden set-aside manifest; concurrent forced exports to one name are not coordinated (`crates/stratum-node-cli/src/export.rs:719`, `crates/stratum-node-cli/src/export.rs:721`).
+
+## PUB-03.15 The member commands: what is signed, what is checked in the answer
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant OP as operator
+    participant SA as send_action<br/>crates/stratum-node-cli/src/lifecycle.rs:562
+    participant ND as node API
+    participant WE as wait_enforced<br/>crates/stratum-node-cli/src/lifecycle.rs:600
+    OP->>SA: member suspend did, optionally wait
+    SA->>ND: GET readyz for the node DID (crates/stratum-node-cli/src/lifecycle.rs:573)
+    SA->>OP: ask for confirmation, or take yes (crates/stratum-node-cli/src/lifecycle.rs:574)
+    SA->>OP: print the operation id before sending (crates/stratum-node-cli/src/lifecycle.rs:577)
+    SA->>ND: POST members pk suspend, signed, body is node and operation id (crates/stratum-node-cli/src/lifecycle.rs:583)
+    ND-->>SA: state, enforcement, directory_rev, suspension
+    SA->>SA: refuse unless the state is suspended (crates/stratum-node-cli/src/lifecycle.rs:226)
+    SA->>WE: wait up to the limit for this suspension number (crates/stratum-node-cli/src/lifecycle.rs:242)
+    loop every 2 seconds until the deadline
+        WE->>ND: GET members pk, signed (crates/stratum-node-cli/src/lifecycle.rs:620)
+        ND-->>WE: current MemberView
+        WE->>WE: refuse if the state or the suspension number changed (crates/stratum-node-cli/src/lifecycle.rs:629)
+    end
+    WE-->>SA: enforced, or TimedOut which exits 8 (crates/stratum-node-cli/src/lifecycle.rs:610)
+    Note over SA,ND: INVARIANT: remove sends require_archive in the signed body,<br/>and the answer is refused if it contradicts the request,<br/>crates/stratum-node-cli/src/lifecycle.rs:476
+```
+
+**What it shows.** `suspend`, `resume`, `archive` and `remove` share one path: read `/readyz` for the node DID, confirm, print the operation ID, sign and send one body, and parse the answer into the core types (`crates/stratum-node-cli/src/lifecycle.rs:562`, `crates/stratum-node-cli/src/lifecycle.rs:657`). `suspend --wait` then polls the single-member view until the node reports that suspension `enforced`. `archive` allows 15 minutes, because the node pauses writes while it reads the pod (`crates/stratum-node-cli/src/lifecycle.rs:48`, `crates/stratum-node-cli/src/lifecycle.rs:585`). `show` reads one member and refuses an answer about another DID (`crates/stratum-node-cli/src/lifecycle.rs:548`, `crates/stratum-node-cli/src/lifecycle.rs:695`).
+
+**Why it is this way.** The routes, their bodies and the operation-ID binding are the contract's (`docs/expectations/step-3a.md:121`). Enforcement is per suspension and falls back to 310 seconds after the gate was last answered, so the default wait is 330 seconds, longer than that bound (`docs/expectations/step-3a.md:68`, `crates/stratum-node-cli/src/lifecycle.rs:35`). The operation ID is printed before the request so a retry after a lost response reuses it with the same request (`crates/stratum-node-cli/src/lifecycle.rs:577`). Archive is refused by the node unless the suspension is enforced (`docs/expectations/step-3a.md:170`).
+
+**Invariant:** the waiver is explicit at every step: `--no-archive` prints the waiver notice before the question, is written into the signed body, and is checked against the node's answer, so an answer that records an archive for a waived request, or a waiver for a required archive, is refused with exit 7 (`crates/stratum-node-cli/src/lifecycle.rs:460`, `crates/stratum-node-cli/src/lifecycle.rs:663`, `crates/stratum-node-cli/src/lifecycle.rs:478`, `crates/stratum-node-cli/src/lifecycle.rs:484`, `docs/expectations/step-3a.md:95`).
+
+**Invariant:** a wait never reports another suspension as enforced: it always reads the current view, since the stored answer of a resend may describe a suspension since resumed, and it stops with a refusal if the state is no longer `suspended` or the suspension number differs (`crates/stratum-node-cli/src/lifecycle.rs:232`, `crates/stratum-node-cli/src/lifecycle.rs:629`).
+
+**Open:** `member suspend` without `--wait` exits 0 while the suspension is still `enforcing`, and says only in its output that the gate may still admit requests for up to 310 seconds (`crates/stratum-node-cli/src/lifecycle.rs:264`, `crates/stratum-node-cli/src/lifecycle.rs:718`). Is the exit status meant to say that the member is already refused?
+
+**Debt:** the `directory` of an archive answer is the node's unsigned text, so it is escaped before printing and the reference the operator should keep is the manifest's event ID (`crates/stratum-node-cli/src/lifecycle.rs:395`, `crates/stratum-node-cli/src/lifecycle.rs:401`). Nothing in the command checks the archive's files; verification is `stratumd verify-archive` (`docs/expectations/step-3a.md:170`).
+
+## PUB-03.16 `profile init`, `profile show` and the card `join` writes
+
+```mermaid
+flowchart TB
+    G1["GET the card, signed<br/>crates/stratum-node-cli/src/profile.rs:215"]
+    A404{"404?<br/>crates/stratum-node-cli/src/profile.rs:220"}
+    PC["PUT the standard card, create only<br/>crates/stratum-node-cli/src/profile.rs:221"]
+    P412{"412, it appeared meanwhile?<br/>crates/stratum-node-cli/src/profile.rs:222"}
+    CP{"card_problem: stored as text/turtle,<br/>at most 64 KiB, names this owner?<br/>crates/stratum-node-cli/src/profile.rs:233"}
+    KEPT["Kept, left as is<br/>crates/stratum-node-cli/src/profile.rs:234"]
+    RPT{"--replace given?<br/>crates/stratum-node-cli/src/profile.rs:236"}
+    CONF["Conflict, nothing written, no ACL, exit 7<br/>crates/stratum-node-cli/src/profile.rs:237"]
+    ET{"the pod sent an entity tag?<br/>crates/stratum-node-cli/src/profile.rs:239"}
+    PI["PUT the standard card, If-Match that tag<br/>crates/stratum-node-cli/src/profile.rs:245"]
+    ACL["then the ACL: GET, create if 404, else keep<br/>crates/stratum-node-cli/src/profile.rs:272"]
+    SH["profile show: unsigned GET, 404 reports no public profile, exit 13<br/>crates/stratum-node-cli/src/profile.rs:479"]
+    G1 --> A404
+    A404 -- "yes" --> PC --> P412
+    P412 -- "yes, one more attempt" --> G1
+    P412 -- "no" --> ACL
+    A404 -- "no" --> CP
+    CP -- "no problem" --> KEPT --> ACL
+    CP -- "problem" --> RPT
+    RPT -- "no" --> CONF
+    RPT -- "yes" --> ET
+    ET -- "yes" --> PI --> ACL
+```
+
+**What it shows.** The same routine, `ensure_profile`, serves `join` and `profile init`, with the conflict policy as the only difference: `join` reports a conflict and goes on, `profile init` stops with exit 7 unless `--replace` is given (`crates/stratum-node-cli/src/profile.rs:180`, `crates/stratum-node-cli/src/profile.rs:409`, `crates/stratum-node-cli/src/profile.rs:416`). It reads first and creates only what is missing, with at most two attempts, so a resumed run neither fails nor writes twice (`crates/stratum-node-cli/src/profile.rs:214`). `profile show` signs nothing: it sends an unsigned `GET` of the one public path (`crates/stratum-node-cli/src/profile.rs:474`, `crates/stratum-node-cli/src/profile.rs:481`).
+
+**Why it is this way.** The contract has the owner's client write the card and ACL, never overwrite a card that names the owner, report one that does not unless `--replace` is given, and let `profile show` read any member's profile without a key (`docs/expectations/step-3a.md:82`, `docs/expectations/step-3a.md:165`). A card stored under another content type or over 64 KiB is never served publicly, so it counts as a problem even if it names the owner (`crates/stratum-node-cli/src/profile.rs:320`, `crates/stratum-node-cli/src/profile.rs:329`). The text and the owner check come from `stratum-node-core` (PUB-01.16).
+
+**Invariant:** nothing is replaced without the pod's entity tag: `--replace` sends `If-Match`, and a `412` means the card changed meanwhile, so nothing is written and the command asks to be run again (`crates/stratum-node-cli/src/profile.rs:239`, `crates/stratum-node-cli/src/profile.rs:245`, `crates/stratum-node-cli/src/profile.rs:246`).
+
+**Debt:** an existing ACL is kept whatever it says: it is compared with the standard text only to word the report, so a card whose ACL is private stays private and the command exits 0 (`crates/stratum-node-cli/src/profile.rs:290`, `crates/stratum-node-cli/src/profile.rs:153`).
+
+**Open:** `profile show` exits 13 for a missing profile although the node does not say whether the key is not a member, never wrote a card, deleted it or made it private (`crates/stratum-node-cli/src/profile.rs:489`, `crates/stratum-node-cli/src/profile.rs:493`). Is exit 13 meant to be read as "not found" in the server-error sense?
+
+## PUB-03.17 Which refusals are retried, and with what signature
+
+```mermaid
+flowchart TB
+    RQ["a gate request is sent, signed afresh each time<br/>crates/stratum-node-cli/src/gate.rs:433"]
+    S429{"signed, path under /pods/, status 429?<br/>crates/stratum-node-cli/src/gate.rs:344"}
+    CAP{"already retried 5 times?<br/>crates/stratum-node-cli/src/gate.rs:345"}
+    RA{"Retry-After present?<br/>crates/stratum-node-cli/src/gate.rs:348"}
+    DL["wait that many seconds, a date form waits 5 s,<br/>never more than 30 s<br/>crates/stratum-node-cli/src/gate.rs:351"]
+    S503{"busy retries on, status 503, Retry-After,<br/>fewer than 3 retries?<br/>crates/stratum-node-cli/src/gate.rs:370"}
+    FIN["the refusal is final: 429 is exit 27 with a hint<br/>crates/stratum-node-cli/src/exit.rs:266"]
+    RQ --> S429
+    S429 -- "yes" --> CAP
+    CAP -- "yes" --> FIN
+    CAP -- "no" --> RA
+    RA -- "no" --> FIN
+    RA -- "yes" --> DL --> RQ
+    S429 -- "no" --> S503
+    S503 -- "yes" --> DL
+    S503 -- "no" --> FIN
+```
+
+**What it shows.** A signed pod request refused with `429` and a `Retry-After` is sent again up to five times, each time with a new signature and nonce, and the wait is announced on the terminal (`crates/stratum-node-cli/src/gate.rs:284`, `crates/stratum-node-cli/src/gate.rs:358`). The older `503` retry, three attempts, is separate and applies where busy retries are enabled (`crates/stratum-node-cli/src/gate.rs:280`, `crates/stratum-node-cli/src/gate.rs:370`). Both loops sign inside the loop, so a retry is a new event and the gate's replay table does not refuse it (`crates/stratum-node-cli/src/gate.rs:433`, `crates/stratum-node-cli/src/gate.rs:484`).
+
+**Why it is this way.** The gate limits each member, all application keys together and the whole node, to keep the pod server's replay cache from filling, and the contract has a member's client wait `Retry-After` and resend with a new signature at most five times, then report the refusal (`docs/expectations/step-3b.md:377`, `docs/expectations/step-3b.md:597`). A `429` that the wire code names `rate_limited` shares the exit status of `too_many_requests` (`crates/stratum-node-cli/src/exit.rs:266`).
+
+**Invariant:** a retry never reuses a signed header: the signature is made at the top of each pass of the loop, and only the explicit resends of a claim and of a `join` redemption reuse one (`crates/stratum-node-cli/src/gate.rs:433`, `crates/stratum-node-cli/src/client.rs:329`).
+
+**Debt:** a `429` without `Retry-After` is not retried, and neither is the redemption route's `429`, which is not under `/pods/` (`crates/stratum-node-cli/src/gate.rs:348`, `crates/stratum-node-cli/src/gate.rs:344`).
+
+## PUB-03.18 Server codes added in Step 3a: exit status, hint and what the gate sends
+
+> **Superseded** by PUB-03.19 at a2ca3af (frozen at ba06669).
+
+```mermaid
+flowchart TB
+    subgraph WIRE["what the gate sends"]
+        W1["suspended, 403<br/>crates/stratum-gate/src/handler.rs:143"]
+        W2["a lease that has run out: 503 gate_unavailable,<br/>logged as the decision lease_expired<br/>crates/stratum-gate/src/handler.rs:128"]
+        W3["pod_unavailable, 503, unsigned profile read<br/>crates/stratum-gate/src/handler.rs:191"]
+    end
+    subgraph CLIENT["what the client maps"]
+        C1["suspended is exit 34, with a hint<br/>crates/stratum-node-cli/src/exit.rs:198"]
+        C2["gate_unavailable is exit 26<br/>crates/stratum-node-cli/src/exit.rs:190"]
+        C3["lease_expired is exit 37, with a hint<br/>crates/stratum-node-cli/src/exit.rs:201"]
+        C4["pod_unavailable is exit 38, with a hint<br/>crates/stratum-node-cli/src/exit.rs:202"]
+    end
+    W1 --> C1
+    W2 --> C2
+    W3 --> C4
+    W2 -.-> C3
+```
+
+**What it shows.** Five server codes have their own statuses, 34 to 38, and a `hint` line, also a member of the `--json` error object, for the codes that need advice (`crates/stratum-node-cli/src/exit.rs:152`, `crates/stratum-node-cli/src/error.rs:230`, `crates/stratum-node-cli/src/output.rs:139`). The `suspended` code comes from the core definition, which the client uses to recognise a suspended caller on the admission route (`crates/stratum-node-cli/src/gate.rs:179`, `crates/stratum-node-cli/src/gate.rs:183`).
+
+**Why it is this way.** The three Step 3a codes are the contract's (`docs/expectations/step-3a.md:135`), and the others were exit 21 before they were named, as the README recorded (`crates/stratum-node-cli/README.md` at ba06669).
+
+**Drift (contract vs code):** exit 37 and its hint describe a wire code `lease_expired` that the gate sends when its directory lease runs out (`LEASE_EXPIRED` in `crates/stratum-node-cli/src/exit.rs`, the hint in `crates/stratum-node-cli/src/error.rs` and the README, all at ba06669), but the contract says `lease_expired` was never a wire code, only the gate's name for the decision, and the gate answers 503 `gate_unavailable`, which exits 26 and has no hint (`docs/expectations/step-3a.md:257`, `crates/stratum-gate/src/handler.rs:152`, `crates/stratum-gate/src/handler.rs:159`, `crates/stratum-node-cli/src/exit.rs:265`).
+
+**Open:** the contract's table of what a job sees lists `lease_expired` among the proxy's 503 codes (`docs/expectations/step-3b.md:388`); if the proxy of Step 3b-2 is the sender, exit 37 is early rather than wrong. Which sender is it meant for?
+
+## PUB-03.19 Server codes added in Step 3a and 3b-1: exit status, hint and what the gate sends
+
+> **Superseded** by PUB-03.20 at 7b9c652 (frozen at aff3114).
+
+```mermaid
+flowchart TB
+    subgraph WIRE["what the gate sends"]
+        W1["suspended, 403<br/>crates/stratum-gate/src/handler.rs:173"]
+        W2["a lease that has run out: 503 gate_unavailable,<br/>logged as the decision lease_expired<br/>crates/stratum-gate/src/handler.rs:158"]
+        W3["pod_unavailable, 503, unsigned profile read<br/>crates/stratum-gate/src/handler.rs:221"]
+        W4["app_forbidden, 403, an application key<br/>where it may not go<br/>crates/stratum-gate/src/handler.rs:190"]
+    end
+    subgraph CLIENT["what the client maps"]
+        C1["suspended is exit 34, with a hint<br/>crates/stratum-node-cli/src/exit.rs:200"]
+        C2["gate_unavailable is exit 26, with a hint<br/>crates/stratum-node-cli/src/exit.rs:192<br/>crates/stratum-node-cli/src/error.rs:223"]
+        C4["pod_unavailable is exit 38, with a hint<br/>crates/stratum-node-cli/src/exit.rs:203"]
+        C5["app_forbidden is exit 12, as forbidden<br/>crates/stratum-node-cli/src/exit.rs:179"]
+        C6["any other code, lease_expired included,<br/>is exit 21<br/>crates/stratum-node-cli/src/exit.rs:204"]
+    end
+    W1 --> C1
+    W2 --> C2
+    W3 --> C4
+    W4 --> C5
+```
+
+**What it shows.** The Step 3a codes keep their own statuses, 34 to 36 and 38, and a `hint` line for the codes that need advice, now including `gate_unavailable` (`crates/stratum-node-cli/src/exit.rs:152`, `crates/stratum-node-cli/src/exit.rs:164`, `crates/stratum-node-cli/src/error.rs:230`). Exit 37 is unassigned: `lease_expired` falls to the unknown-code status 21, as the crate's own example asserts (`crates/stratum-node-cli/src/exit.rs:246`), and 38 was not renumbered. The 3b-1 code `app_forbidden` shares exit 12 with `forbidden`.
+
+**Why it is this way.** The 3b-1 review removed exit 37 because `lease_expired` was never a wire code, only the gate's name for the decision, and the gate sends 503 `gate_unavailable` for an expired lease (`docs/expectations/step-3a.md:257`, `crates/stratum-gate/src/handler.rs:152`). The README now records why 37 is empty (`crates/stratum-node-cli/README.md:502`) and that both 503 codes print a hint (`crates/stratum-node-cli/README.md:327`). `app_forbidden` is a 3b-1 contract code (`docs/expectations/step-3b.md:558`).
+
+**Open:** the contract has the Step 3b-2 proxy refuse job requests with 503 `lease_expired` on the wire once its view lease runs out (`docs/expectations/step-3b.md:350`, `docs/expectations/step-3b.md:388`); the client maps that code to 21 with no hint today. Whether the 3b-2 job client is meant to give it a status of its own is not said.
+
+## PUB-03.20 The application commands and exit codes 39 to 44
+
+```mermaid
+flowchart TB
+    subgraph adm["administrator, on the loopback API"]
+        AA["application add, list, withdraw, approve, disable<br/>crates/stratum-node-cli/src/main.rs:322"]
+        AI["installations, every installation<br/>crates/stratum-node-cli/src/main.rs:191"]
+    end
+    subgraph ten["member, through the gate"]
+        AP["app catalogue, install, list, show, jobs,<br/>run, withdraw, cleanup, resume<br/>crates/stratum-node-cli/src/main.rs:195"]
+        INS["install: grant re-rendered and compared, preview,<br/>ACLs written and read back, consent<br/>crates/stratum-node-cli/src/app.rs:882"]
+        WAC["restricted WAC: anything not evaluated refused<br/>crates/stratum-node-cli/src/acl.rs:21"]
+    end
+    subgraph ex["exit codes"]
+        E39["39 workspace_unavailable<br/>crates/stratum-node-cli/src/exit.rs:168"]
+        E40["40 application_unavailable<br/>crates/stratum-node-cli/src/exit.rs:171"]
+        E41["41 image_absent or image_has_volumes<br/>crates/stratum-node-cli/src/exit.rs:175"]
+        E42["42 grant not confirmed: consent refused,<br/>or ACL read back different<br/>crates/stratum-node-cli/src/exit.rs:181"]
+        E43["43 cleanup pending<br/>crates/stratum-node-cli/src/exit.rs:185"]
+        E44["44 an ACL the client does not evaluate<br/>crates/stratum-node-cli/src/exit.rs:190"]
+    end
+    AP --> INS --> WAC
+    AA --> E41
+    INS --> E39
+    INS --> E40
+    INS --> E42
+    WAC --> E44
+    AP --> E43
+```
+
+**What it shows.** The client writes the member's ACLs itself: it plans each container in manifest order, writes conditionally on the ETag it read, reads back and compares statements, and removes what it wrote if consent is refused (`crates/stratum-node-cli/src/app.rs:898`, `crates/stratum-node-cli/src/app.rs:1081`, `crates/stratum-node-cli/src/app.rs:1121`, `crates/stratum-node-cli/src/app.rs:999`). It never gives the application `Control`, nor `Control` to everyone (`crates/stratum-node-cli/src/acl.rs:531`). The server codes map to the new exits (`crates/stratum-node-cli/src/exit.rs:277`); 37 stays unassigned (`crates/stratum-node-cli/src/exit.rs:51`). Twelve job-only codes have no exit of their own and fall to 21 (`crates/stratum-node-cli/src/exit.rs:216`).
+
+**Why it is this way.** The build plan numbered the new exits from 39 and named the commands `stratum app`, `stratum application` and `stratum installations` (`docs/evidence/step-3/step-3b2-plan.md:259`). Contract revision 2 has materialisation copy every inherited rule whose `acl:default` covers the container (`docs/expectations/step-3b.md:819`).
+
+**Drift (doc vs code):** the exit-code documentation gives `invalid` as HTTP 422 (`crates/stratum-node-cli/src/exit.rs:98`), while an invalid manifest is 400 `invalid` (`docs/expectations/step-3b.md:812`).
+
+**Open:** `application add` checks a manifest locally against the widest ceilings the schema allows, so a manifest the client accepts can still be refused by the node (`crates/stratum-node-cli/src/application.rs:32`).

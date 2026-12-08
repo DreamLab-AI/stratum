@@ -1,0 +1,933 @@
+
+=== FILE: published/01-node-core.md ===
+---
+id: PUB-01
+title: stratum-node-core, identity, signed requests and the claim body
+area: published
+governing: [docs/expectations/step-1.md, docs/design/ADR.md]
+adrs: [D02, D10, D14]
+sources:
+  - crates/stratum-node-core/src/lib.rs
+  - crates/stratum-node-core/src/did.rs
+  - crates/stratum-node-core/src/id.rs
+  - crates/stratum-node-core/src/event.rs
+  - crates/stratum-node-core/src/secret.rs
+  - crates/stratum-node-core/src/schnorr.rs
+  - crates/stratum-node-core/src/request.rs
+  - crates/stratum-node-core/src/claim.rs
+  - crates/stratum-node-core/Cargo.toml
+  - docs/expectations/step-1.md
+  - docs/design/ADR.md
+verified_commit: d93cefc7c7cf8264b0d3ad6f0f49bdf1e9eee134
+---
+## For developers
+
+`stratum-node-core` is the zero-I/O vocabulary every other Stratum crate speaks: the `did:nostr` principal, the typed identifiers, NIP-01 events, the signed-request profile (a stricter NIP-98) and the bootstrap claim body. The controller verifies with it and the CLI signs with it, so both sides agree byte for byte (`crates/stratum-node-core/src/lib.rs:6`). It is published to crates.io, and the contract fixes its scope as "no I/O, no clock" (`docs/expectations/step-1.md:19`): time, the expected method and URL, the body bytes, the policy and even BIP-340 auxiliary randomness are parameters (`crates/stratum-node-core/src/lib.rs:25`).
+
+Read this topic to know what the verifier checks and in what order, what a caller still has to do for itself (replay protection, the full claim procedure), how signing refuses to proceed if the curve library ever stops using the caller's randomness, and which contract rules live here as opposed to in the controller.
+
+Its dependencies are `k256` (BIP-340), `sha2`, `bech32`, `base64`, `serde`/`serde_json`, `hex`, `thiserror` and `zeroize` (`crates/stratum-node-core/Cargo.toml:25`). No curve arithmetic is written here: `schnorr.rs` is a thin adapter over `k256::schnorr` (`crates/stratum-node-core/src/schnorr.rs:3`).
+
+Not covered: where the controller rebuilds the trusted URL from `Host`, records event IDs, and checks `node` and `operation_id` in mutating bodies (NODE-03, FLOW-01). Those rules are in the contract's profile (`docs/expectations/step-1.md:33`) but are enforced by the caller, not by this crate.
+
+## For the business
+
+Every action an administrator takes on a node is a request signed with their Nostr key. This library is the piece that decides whether a signature is genuine, whether it was made for this exact request, and whether it is fresh. Because it is published, anyone can check how a Stratum node authenticates its owner, and any client (the official CLI, a browser extension, a third-party tool) can produce requests the node will accept.
+
+It also defines the one document a new owner signs to claim a node. The bytes the node hands out are the bytes that are signed and the bytes that come back; nothing is re-encoded in between, so there is no room for a client and server to disagree about what was agreed.
+
+The library does not, by itself, stop a captured request being sent twice within a minute. The node has to remember every request it has accepted. That split is deliberate, and it is why the node keeps a durable replay table.
+
+## PUB-01.1 The public types and how they relate
+
+```mermaid
+classDiagram
+    class DidNostr {
+        +from_bytes() did.rs:47
+        +from_hex() did.rs:64
+        +from_npub() did.rs:79
+        32-byte x-only key, on the curve
+    }
+    class NostrSecretKey {
+        +public() secret.rs:109
+        +sign_event() secret.rs:130
+        +sign_request() secret.rs:182
+        no Clone, no Serialize, redacted Debug
+    }
+    class UnsignedEvent {
+        +new() event.rs:47
+        +with_tag() event.rs:65
+    }
+    class SignedEvent {
+        +from_json() event.rs:198
+        +author() event.rs:224
+        id and signature verified on parse
+    }
+    class ExpectedRequest {
+        +method
+        +url
+        +body
+        request.rs:36
+    }
+    class RequestPolicy {
+        +with_max_clock_skew() request.rs:115
+        +with_max_token_bytes() request.rs:128
+    }
+    class VerifiedRequest {
+        +signer() request.rs:161
+        +event_id() request.rs:166
+        +payload() request.rs:177
+    }
+    class ClaimBody {
+        +new() claim.rs:133
+        +parse() claim.rs:157
+        +check() claim.rs:198
+        +sha256() claim.rs:231
+        exact bytes kept, no serde
+    }
+    NostrSecretKey --> UnsignedEvent : signs
+    NostrSecretKey --> SignedEvent : produces
+    NostrSecretKey --> DidNostr : public principal
+    SignedEvent --> DidNostr : author
+    VerifiedRequest --> DidNostr : signer
+    ClaimBody --> DidNostr : node and claimant
+```
+
+**What it shows.** The crate's public surface (`crates/stratum-node-core/src/lib.rs:71`): one principal type, one secret-key type that can only sign, events in an unsigned and a verified form, the request-verification trio, and the claim body.
+
+**Why it is this way.** The contract asks the published crates to keep invariant-carrying fields private behind validated constructors with matching `Deserialize` and to expose no dependency-specific crypto type (`docs/expectations/step-1.md:59`). `DidNostr` can only be built from a valid curve point (`crates/stratum-node-core/src/did.rs:48`), and a `SignedEvent` can only be obtained by parsing JSON that verifies (`crates/stratum-node-core/src/event.rs:198`), so holding either is proof of validity.
+
+**Invariant:** the secret key cannot be cloned, serialised or displayed, and its `Debug` shows only the public principal (`crates/stratum-node-core/src/secret.rs:21`, `crates/stratum-node-core/src/secret.rs:200`), which is what E1.12's "secret bytes never appear in Debug output" rests on for the operator's key.
+
+**Open (ADR D14 vs core):** ADR D14 says to record a `key_suite` on every principal so a later signature migration can run two suites side by side (`docs/design/ADR.md:48`); `DidNostr` is a bare 32-byte x-only key with no suite field (`crates/stratum-node-core/src/did.rs:38`). Is the suite meant to live in the store beside each DID rather than in this type?
+
+## PUB-01.2 The signed-request verifier, check by check
+
+```mermaid
+flowchart TB
+    IN["Authorization header, expected request,<br/>now, policy<br/>request.rs:241"]
+    SZ{"header longer than<br/>max_token_bytes?<br/>request.rs:247"}
+    SC{"scheme Nostr,<br/>case-insensitive?<br/>request.rs:256"}
+    B64["standard padded base64 decode<br/>request.rs:259"]
+    EV["SignedEvent from_json:<br/>id recomputed, BIP-340 verified<br/>request.rs:262"]
+    K{"kind 27235?<br/>request.rs:264"}
+    TG["collect u, method, payload,<br/>duplicate or extra value refused<br/>request.rs:268"]
+    UM{"u equals expected url and<br/>method equals expected method,<br/>byte for byte<br/>request.rs:271"}
+    PL{"body present?<br/>request.rs:277"}
+    PY["payload tag required,<br/>64 lowercase hex, equals SHA-256 of body<br/>request.rs:283"]
+    PN["payload tag refused<br/>request.rs:289"]
+    TM{"created_at within skew<br/>of now, inclusive<br/>request.rs:295"}
+    OK["VerifiedRequest:<br/>signer, event id, created_at, payload<br/>request.rs:302"]
+    ERR["VerifyRequestError, first failed check<br/>request.rs:357"]
+    IN --> SZ
+    SZ -- "yes" --> ERR
+    SZ -- "no" --> SC
+    SC -- "no" --> ERR
+    SC -- "yes" --> B64 --> EV --> K
+    K -- "no" --> ERR
+    K -- "yes" --> TG --> UM
+    UM -- "no" --> ERR
+    UM -- "yes" --> PL
+    PL -- "yes" --> PY --> TM
+    PL -- "no" --> PN --> TM
+    TM -- "no" --> ERR
+    TM -- "yes" --> OK
+```
+
+**What it shows.** `verify_request` refuses at the first failed check, cheapest first: a length bound on the unauthenticated header, the scheme, base64, then full event verification, kind, the three profile tags, URL and method, the body digest, and finally freshness.
+
+**Why it is this way.** The profile is the contract's (`docs/expectations/step-1.md:33`), and it is deliberately stricter than NIP-98: duplicates of `u`, `method` or `payload` are refused rather than first-wins (`crates/stratum-node-core/src/request.rs:340`). The `payload` rule was changed from "exactly one" to "mandatory with a body, refused without" because a body-less request has nothing to hash (`docs/expectations/step-1.md:93`). No error variant carries request text, so every refusal is safe to log (`crates/stratum-node-core/src/request.rs:354`).
+
+**Invariant:** the URL the verifier compares against is the caller's, never one copied from the token (`crates/stratum-node-core/src/request.rs:20`); a server that passed the token's own `u` back in would defeat the URL binding, and nothing in this crate can detect that.
+
+**Invariant:** a verified request is not single-use: the same header verifies again until it leaves the time window, and durable replay protection keyed by `event_id` belongs to the caller (`crates/stratum-node-core/src/request.rs:210`, `crates/stratum-node-core/src/lib.rs:36`).
+
+## PUB-01.3 The clock-skew window can narrow but never widen
+
+```mermaid
+flowchart TB
+    NEW["RequestPolicy new,<br/>skew 60 s, token cap 64 KiB<br/>request.rs:95"]
+    SET["with_max_clock_skew(skew)<br/>request.rs:115"]
+    CMP{"skew longer than 60 s,<br/>compared in nanoseconds?<br/>request.rs:116"}
+    REF["ClockSkewTooWide,<br/>caller keeps the old policy<br/>request.rs:117"]
+    NAR["policy with narrower window<br/>request.rs:122"]
+    TOK["with_max_token_bytes, no upper bound<br/>request.rs:128"]
+    NEW --> SET --> CMP
+    CMP -- "yes" --> REF
+    CMP -- "no" --> NAR
+    NEW --> TOK
+```
+
+**What it shows.** The only knob on freshness can tighten the ±60 s window and refuses anything wider, down to 60.5 s.
+
+**Why it is this way.** A contract change: "Clock-skew window can be tightened by policy but never widened past 60 s", because a setter that widens it contradicts the profile (`docs/expectations/step-1.md:97`). The comparison is exact on nanoseconds; within the limit, sub-second precision is ignored at verify time because `created_at` is whole seconds (`crates/stratum-node-core/src/request.rs:106`).
+
+**Invariant:** every `RequestPolicy` enforces at least the profile's freshness; the field is private and its only setter checks the bound (`crates/stratum-node-core/src/request.rs:80`, `crates/stratum-node-core/src/request.rs:116`).
+
+**Open:** the header-size cap has no upper bound on its setter (`crates/stratum-node-core/src/request.rs:128`), so a caller can widen the work spent on unauthenticated input without limit. The default is 64 KiB (`crates/stratum-node-core/src/request.rs:92`); is a ceiling intended, as for the skew?
+
+## PUB-01.4 Parsing an event: what "verified" means
+
+```mermaid
+flowchart TB
+    J["event JSON bytes<br/>event.rs:198"]
+    OBJ["a single JSON object only,<br/>unknown fields refused, trailing data refused<br/>event.rs:200"]
+    ID["id 64 lowercase hex<br/>event.rs:256"]
+    PK["pubkey is a valid x-only key<br/>event.rs:257"]
+    SG["sig 128 lowercase hex<br/>event.rs:258"]
+    ET["no empty tag<br/>event.rs:260"]
+    TX["no control character NIP-01 writes raw<br/>event.rs:263"]
+    RC["recompute SHA-256 of<br/>0, pubkey, created_at, kind, tags, content<br/>event.rs:267"]
+    EQ{"recomputed id equals claimed id?<br/>event.rs:268"}
+    VS{"BIP-340 verifies over the id?<br/>event.rs:271"}
+    OK["SignedEvent<br/>event.rs:274"]
+    BAD["ParseEventError<br/>event.rs:330"]
+    J --> OBJ --> ID --> PK --> SG --> ET --> TX --> RC --> EQ
+    EQ -- "no" --> BAD
+    EQ -- "yes" --> VS
+    VS -- "no" --> BAD
+    VS -- "yes" --> OK
+```
+
+**What it shows.** A `SignedEvent` exists only after its ID has been recomputed from the NIP-01 preimage (`crates/stratum-node-core/src/event.rs:422`) and the signature checked against that ID. The claimed `created_at` is carried as signed and not checked against any clock here (`crates/stratum-node-core/src/event.rs:228`).
+
+**Why it is this way.** The preimage is serialised with `serde_json`, which escapes some control characters differently from NIP-01; rather than hand-write a serialiser, the crate refuses those characters on both the signing and parsing sides (`crates/stratum-node-core/src/event.rs:414`, `crates/stratum-node-core/src/secret.rs:138`), so an ID it computes is always the ID any NIP-01 implementation computes.
+
+**Invariant:** each key and ID has exactly one accepted text form: lowercase hex only, uppercase refused (`crates/stratum-node-core/src/did.rs:57`), so equality of text is equality of value.
+
+## PUB-01.5 Signing a request: the order is fixed
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CL as caller
+    participant SR as sign_request<br/>crates/stratum-node-core/src/secret.rs:182
+    participant SE as sign_event<br/>crates/stratum-node-core/src/secret.rs:130
+    participant SN as schnorr sign<br/>crates/stratum-node-core/src/schnorr.rs:52
+    CL->>SR: request, created_at, 32 bytes aux randomness
+    SR->>SR: kind 27235 with u then method tag (:188)
+    SR->>SR: payload tag only when a body is present, even empty (:191)
+    SR->>SE: the unsigned event (:194)
+    SE->>SE: refuse empty tag or unsupported character (crates/stratum-node-core/src/secret.rs:135)
+    SE->>SE: compute the event id for this key (crates/stratum-node-core/src/secret.rs:141)
+    SE->>SN: sign the id with the caller's aux bytes (crates/stratum-node-core/src/secret.rs:143)
+    SN->>SN: one-shot aux source handed to k256 (:57)
+    SN-->>SE: signature only if exactly one 32-byte draw happened (:69)
+    SE-->>SR: SignedEvent
+    SR-->>CL: Nostr then base64 of event JSON (crates/stratum-node-core/src/secret.rs:196)
+```
+
+**What it shows.** The header a client sends is built in one direction: profile tags, then the event ID, then a BIP-340 signature over the ID with randomness the caller supplied.
+
+**Why it is this way.** The crate reads no random source (`crates/stratum-node-core/src/lib.rs:25`), so signing takes the auxiliary bytes as a parameter. `sign_request` produces exactly what `verify_request` accepts for the same request inside the window (`crates/stratum-node-core/src/secret.rs:157`), which is why the contract names it as the producer of the wire header (`docs/expectations/step-1.md:124`).
+
+**Invariant:** the method is signed exactly as given, with no case folding, matching the verifier's byte comparison (`crates/stratum-node-core/src/secret.rs:154`, `crates/stratum-node-core/src/request.rs:274`).
+
+## PUB-01.6 The one-shot auxiliary randomness adapter
+
+```mermaid
+stateDiagram-v2
+    [*] --> Fresh : AuxRand new
+    Fresh --> Drawn : fill_bytes of exactly 32
+    Fresh --> Refused : any other draw
+    Drawn --> Refused : any further draw
+    Refused --> Refused : any draw
+    Drawn --> [*] : finish gives the signature or ZeroNonce
+    Refused --> [*] : finish gives AuxRandNotUsed
+    Fresh --> [*] : finish gives AuxRandNotUsed
+    note right of Drawn
+        INVARIANT: no signature is returned unless
+        k256 took the caller's 32 bytes exactly once,
+        crates/stratum-node-core/src/schnorr.rs:69
+    end note
+```
+
+**What it shows.** `AuxRand` hands `k256` the caller's bytes for the first 32-byte request and refuses everything else; `finish` turns any state other than `Drawn` into an error even when `k256` returned a signature (`crates/stratum-node-core/src/schnorr.rs:67`).
+
+**Why it is this way.** A future `k256` that drew randomness differently would otherwise sign with substitute data without anyone noticing (`crates/stratum-node-core/src/schnorr.rs:47`). The adapter zeroises its copy of the bytes on drop (`crates/stratum-node-core/src/schnorr.rs:114`). Signing and verification are pinned to the published BIP-340 vectors, as E1.7 requires (`crates/stratum-node-core/src/schnorr.rs:154`, `docs/expectations/step-1.md:49`).
+
+**Debt:** zeroising the secret key is best effort: temporary copies made while parsing are not all reachable, and memory dumps and swap are out of reach (`crates/stratum-node-core/src/secret.rs:23`), consistent with the trust boundary's carve-out (`docs/expectations/step-1.md:13`).
+
+## PUB-01.7 Accepting a claim: what the crate checks and what the caller must
+
+```mermaid
+flowchart TB
+    subgraph LIB["checked by stratum-node-core"]
+        V["1 verify_request with the received body,<br/>payload equals SHA-256 of those bytes<br/>claim.rs:58"]
+        P["2 ClaimBody parse, version 1 only,<br/>unknown or duplicate fields refused<br/>claim.rs:157"]
+        C["4 check: expiry, then node,<br/>then claimant<br/>claim.rs:204"]
+    end
+    subgraph CALLER["left to the server"]
+        L["3 look up the outstanding challenge by nonce,<br/>compare stored bytes with received bytes<br/>claim.rs:62"]
+        T["5 one transaction: consume nonce, record event id,<br/>bind administrator, commit config hashing to config_sha256<br/>claim.rs:69"]
+    end
+    V --> P --> L --> C --> T
+```
+
+**What it shows.** The five-step procedure the type documents for accepting a claim. Steps 1, 2 and 4 are this crate's; the steps that prove the server issued this body and that make acceptance single-use are the server's.
+
+**Why it is this way.** The contract fixes "one immutable claim body": the server returns the exact bytes to sign and the client returns them verbatim (`docs/expectations/step-1.md:32`). `ClaimBody` therefore has no serde implementation, keeps its bytes, and compares by bytes (`crates/stratum-node-core/src/claim.rs:44`), so nothing is re-serialised for hashing.
+
+**Invariant:** `check` is partial by design and documented as such: a client-written body with any nonce, expiry, base revision or config digest passes it once signed (`crates/stratum-node-core/src/claim.rs:50`, `crates/stratum-node-core/src/claim.rs:184`); only the byte comparison against the stored challenge in step 3 proves origin.
+
+**Invariant:** a claim is live strictly before `expires_at` and refused at that second (`crates/stratum-node-core/src/claim.rs:204`).
+
+## PUB-01.8 Identifiers and their one canonical form
+
+```mermaid
+flowchart TB
+    subgraph HEX["lowercase hex, fixed length"]
+        E["EventId, 32 bytes<br/>id.rs:124"]
+        S["Sha256Digest, 32 bytes,<br/>of(data) hashes with sha2<br/>id.rs:146"]
+        CH["ChallengeId, 16 bytes<br/>id.rs:169"]
+    end
+    subgraph INT["integers"]
+        R["Revision u64, 0 means none<br/>id.rs:189"]
+        U["UnixTime u64 seconds,<br/>abs_diff used for skew<br/>id.rs:270"]
+    end
+    subgraph TXT["bounded text"]
+        O["OperationId: 1 to 64 chars of<br/>ASCII letters, digits, underscore, hyphen<br/>id.rs:320"]
+    end
+    D["DidNostr: did:nostr: then 64 hex,<br/>or npub, validated on the curve<br/>did.rs:122"]
+```
+
+**What it shows.** Every identifier that crosses the wire has a single text form, validated on construction and on deserialisation, so the controller, the CLI and the store never disagree about whether two values are equal.
+
+**Why it is this way.** The contract's wire shapes fix DIDs as `did:nostr:<64 hex>` and digests and IDs as lowercase hex (`docs/expectations/step-1.md:124`). ADR D10 makes `did:nostr` the principal for every authority relationship (`docs/design/ADR.md:20`).
+
+**Invariant:** an operation ID cannot carry spaces, separators or more than 64 characters (`crates/stratum-node-core/src/id.rs:324`, `crates/stratum-node-core/src/id.rs:327`), which bounds what the controller stores per operation in its replay table.
+
+=== FILE: published/02-node-config.md ===
+---
+id: PUB-02
+title: stratum-node-config, the schema, preview and public hash
+area: published
+governing: [docs/expectations/step-1.md, docs/design/ADR.md]
+adrs: [D02, D08, D14]
+sources:
+  - crates/stratum-node-config/src/lib.rs
+  - crates/stratum-node-config/src/schema.rs
+  - crates/stratum-node-config/src/document.rs
+  - crates/stratum-node-config/src/config.rs
+  - crates/stratum-node-config/src/edit.rs
+  - crates/stratum-node-config/src/public.rs
+  - crates/stratum-node-config/src/value.rs
+  - crates/stratum-node-config/src/rules.rs
+  - crates/stratum-node-config/src/recipient.rs
+  - crates/stratum-node-config/src/seed.rs
+  - crates/stratum-node-config/src/error.rs
+  - crates/stratum-node-config/Cargo.toml
+  - crates/stratum-controller/src/backup.rs
+  - crates/stratum-signer/src/backup.rs
+  - docs/expectations/step-1.md
+  - docs/design/ADR.md
+  - docs/reviews/step-1-code-review-round-3b.md
+verified_commit: d93cefc7c7cf8264b0d3ad6f0f49bdf1e9eee134
+---
+## For developers
+
+`stratum-node-config` owns `stratum.toml`: one static schema table from which validation, the commented seed document, the typed `Config`, the public view and the serialised schema served over HTTP are all derived (`crates/stratum-node-config/src/lib.rs:9`). It also owns the change preview (a comment-preserving edit, a unified diff and a structured change list) and the public-configuration hash that `/readyz` reports. It is published, and the contract keeps it pure: "no network, no filesystem, no secret resolution" (`docs/expectations/step-1.md:20`). Its dependencies say the same: `bech32`, `serde`, `sha2`, `similar`, `thiserror` and `toml_edit` only (`crates/stratum-node-config/Cargo.toml:24`).
+
+Read this topic to know which fields exist in schema version 1 and when each takes effect, how a document is validated, how a preview edits text without losing comments or line endings, what goes into the public hash, and why the recipient limit is the same number in two crates.
+
+The crate is used on both sides of the wire. The controller validates and previews against stored revisions; the CLI recomputes the preview locally during `stratum setup` and refuses unless the node's text matches byte for byte (`docs/expectations/step-1.md:108`). That makes preview's determinism part of the security design, not a convenience.
+
+Not covered: how the controller stores revisions, decides activation from apply classes, or projects the file to disk (NODE-01, NODE-03); the CLI's change parsing (PUB-03).
+
+## For the business
+
+This library is the single definition of what a node can be configured to do. The setup page, the command-line tool and the node itself all read the same table, so a setting cannot exist in one place and be missing in another, and every setting comes with a description, a default and a statement of whether it takes effect at once, after a restart or only after redeployment.
+
+Before anything is changed, the operator sees exactly what will change: the edited file with their comments intact, a line-by-line difference, and a list of affected settings with any reference to a stored secret blanked out. Nothing is written by looking.
+
+The node publishes a fingerprint of its effective configuration. It changes whenever any setting changes, except references to secrets, so an outside observer can tell two nodes are configured identically without learning where their secrets are kept. Some settings in this first release (the public web address, the pod administration key, federation) are accepted and validated but have no effect yet.
+
+## PUB-02.1 The public surface
+
+```mermaid
+classDiagram
+    class Schema {
+        +version() schema.rs:331
+        +fields() schema.rs:336
+        +field() schema.rs:343
+        +seed_text() seed.rs:39
+    }
+    class FieldDescriptor {
+        +path()
+        +value_type()
+        +default_value()
+        +description()
+        +apply_class()
+        +validate() schema.rs:270
+    }
+    class ConfigDocument {
+        +parse() document.rs:79
+        +text()
+        +config() document.rs:124
+        +public_config() document.rs:130
+        +public_hash() document.rs:136
+    }
+    class Config {
+        typed getters, infallible
+        config.rs:53
+    }
+    class Preview {
+        +text()
+        +diff()
+        +changes()
+        +strictest_apply_class() edit.rs:209
+        +errors()
+        +into_document() edit.rs:230
+    }
+    class FieldChange {
+        +path()
+        +apply_class()
+        +old()
+        +new_value()
+        +is_redacted() edit.rs:142
+    }
+    class PublicConfig {
+        +canonical_text() public.rs:106
+        +hash() public.rs:125
+        Serialize only
+    }
+    class PublicHash {
+        +to_hex() public.rs:189
+        Serialize only
+    }
+    Schema --> FieldDescriptor : one per field
+    ConfigDocument --> Config : effective values
+    ConfigDocument --> PublicConfig : minus secret refs
+    PublicConfig --> PublicHash : versioned SHA-256
+    Preview --> FieldChange : schema order
+    Preview --> ConfigDocument : when valid
+```
+
+**What it shows.** The exported types (`crates/stratum-node-config/src/lib.rs:79`). A `ConfigDocument` can only be obtained by parsing or from a valid preview, so holding one proves the text passed every rule (`crates/stratum-node-config/src/document.rs:29`).
+
+**Why it is this way.** ADR D02 requires one versioned TOML owned by one semantic validator shared by the setup UI, the CLI and boot (`docs/design/ADR.md:8`), and E1.2 requires every field to carry a type, default, description and apply class read from one table (`docs/expectations/step-1.md:44`).
+
+**Tension (E1.17 vs code):** E1.17 asks the published crates for "matching `Deserialize`" on invariant-carrying types (`docs/expectations/step-1.md:59`), but `PublicConfig` and `PublicHash` derive or implement `Serialize` only (`crates/stratum-node-config/src/public.rs:38`, `crates/stratum-node-config/src/public.rs:211`); the round 3b review recorded this and rated it low because the types are output-only (`docs/reviews/step-1-code-review-round-3b.md:114`).
+
+**Invariant:** `ConfigDocument`'s `Debug` shows the typed config and public hash, never the raw text, and `SecretRef`'s `Debug` is redacted (`crates/stratum-node-config/src/document.rs:143`, `crates/stratum-node-config/src/config.rs:27`).
+
+## PUB-02.2 Schema version 1, grouped by apply class
+
+```mermaid
+flowchart TB
+    subgraph LIVE["live: takes effect in the running node"]
+        L1["node.name, default stratum<br/>schema.rs:426"]
+        L2["backup.age_recipients, default empty<br/>schema.rs:479"]
+        L3["federation.egress_enabled, default false<br/>schema.rs:502"]
+        L4["limits.max_outstanding_challenges,<br/>1 to 64, default 16<br/>schema.rs:523"]
+    end
+    subgraph RESTART["restart: at the next controller start"]
+        R1["listen.address, loopback only,<br/>default port 7460<br/>schema.rs:448"]
+        R2["storage.state_dir<br/>schema.rs:458"]
+        R3["storage.backup_dir<br/>schema.rs:469"]
+        R4["secrets.pod_admin_key_ref, a secret reference<br/>schema.rs:491"]
+        R5["limits.max_body_bytes,<br/>1024 to 1048576, default 262144<br/>schema.rs:511"]
+    end
+    subgraph REDEPLOY["redeploy: after the deployment is rebuilt"]
+        D1["node.canonical_origin, https origin or empty<br/>schema.rs:436"]
+    end
+    LIVE --> RESTART --> REDEPLOY
+```
+
+**What it shows.** All ten fields of schema version 1 (`crates/stratum-node-config/src/schema.rs:16`), ordered by `ApplyClass`, whose variants run from least to most disruptive so the strictest class of a change set is their maximum (`crates/stratum-node-config/src/schema.rs:40`).
+
+**Why it is this way.** The contract's apply classes are `live`, `restart` and `redeploy` (`docs/expectations/step-1.md:44`). A document must carry `schema_version = 1` and any other value is refused (`crates/stratum-node-config/src/document.rs:237`), which is the "newer on-disk version refuses to start" rule from the versioned-formats choice (`docs/expectations/step-1.md:37`).
+
+**Drift (schema description vs contract):** the field description says `storage.state_dir` is the "directory holding the node's store, keystore and bootstrap token" (`crates/stratum-node-config/src/schema.rs:461`), but the contract records that the field has no effect in Step 1 and `--state-dir` is authoritative (`docs/expectations/step-1.md:116`); the description, which the setup page and `stratum config schema` both show, does not say so.
+
+**Open:** `node.canonical_origin`, `secrets.pod_admin_key_ref` and `federation.egress_enabled` are validated and carry apply classes (`crates/stratum-node-config/src/schema.rs:444`, `crates/stratum-node-config/src/schema.rs:498`, `crates/stratum-node-config/src/schema.rs:507`), but the public origin, pods and federation are out of scope for Step 1 (`docs/expectations/step-1.md:26`) and no Step 1 binary reads their getters (`crates/stratum-node-config/src/config.rs:101`, `crates/stratum-node-config/src/config.rs:128`, `crates/stratum-node-config/src/config.rs:133`). Should an apply that changes them report a class that promises an effect?
+
+## PUB-02.3 Validating a document
+
+```mermaid
+flowchart TB
+    T["stratum.toml text<br/>document.rs:79"]
+    SZ{"longer than 256 KiB?<br/>document.rs:80"}
+    TL["TooLarge, unparsed<br/>document.rs:81"]
+    PT["parse TOML, a syntax error<br/>reports line and column only<br/>document.rs:157"]
+    SV["schema_version must equal 1<br/>document.rs:228"]
+    UK["unknown tables and keys<br/>document.rs:252"]
+    FL["per field: absent takes default,<br/>wrong type, range, field rule<br/>document.rs:194"]
+    XF["cross-field: state_dir and backup_dir<br/>distinct and not nested<br/>document.rs:306"]
+    ER{"any error?<br/>document.rs:94"}
+    BAD["ValidationErrors, every problem found<br/>error.rs:98"]
+    OK["ConfigDocument: text, values, Config<br/>document.rs:105"]
+    T --> SZ
+    SZ -- "yes" --> TL
+    SZ -- "no" --> PT --> SV --> UK --> FL --> XF --> ER
+    ER -- "yes" --> BAD
+    ER -- "no" --> OK
+```
+
+**What it shows.** Parsing collects every error rather than the first, except a syntax error, which is reported alone because nothing else can be checked (`crates/stratum-node-config/src/document.rs:58`). Field rules include a loopback-only listen address (`crates/stratum-node-config/src/rules.rs:117`) and absolute normalised paths (`crates/stratum-node-config/src/rules.rs:127`).
+
+**Why it is this way.** Unknown config fields are rejected by the contract (`docs/expectations/step-1.md:37`), and E1.3 requires preview to report "every validation error" (`docs/expectations/step-1.md:45`). The size bound keeps parse, diff and validation small for an HTTP caller sending an oversized body (`crates/stratum-node-config/src/document.rs:19`).
+
+**Invariant:** a syntax error never quotes the input: the parser's own description is dropped because it can contain a secret-reference value (`crates/stratum-node-config/src/document.rs:155`, `crates/stratum-node-config/src/document.rs:162`).
+
+**Invariant:** a cross-field conflict is reported only when both directories are individually valid, so one bad path is reported once (`crates/stratum-node-config/src/document.rs:297`).
+
+## PUB-02.4 Preview: from base text and changes to a report
+
+```mermaid
+flowchart TB
+    IN["base text, changes<br/>edit.rs:344"]
+    RS["resolve each path in the schema,<br/>unknown or duplicate path is an error<br/>edit.rs:348"]
+    SO["sort into schema order<br/>edit.rs:360"]
+    PB["size check, parse base, analyse<br/>the base need only parse, not validate<br/>edit.rs:368"]
+    LP["for each change: skip if effective value unchanged,<br/>else set value keeping decoration<br/>edit.rs:374"]
+    FC["FieldChange, secret refs replaced by redacted<br/>edit.rs:378"]
+    TX{"any change took effect?<br/>edit.rs:381"}
+    SAME["base returned verbatim<br/>edit.rs:382"]
+    LE["re-serialise with the base's line ending<br/>edit.rs:384"]
+    DF["unified diff of base and new text<br/>edit.rs:389"]
+    VA["parse and validate the result,<br/>errors listed, document if valid<br/>edit.rs:390"]
+    OUT["Preview: text, diff, changes,<br/>strictest class, errors<br/>edit.rs:397"]
+    IN --> RS --> SO --> PB --> LP --> FC --> TX
+    TX -- "no" --> SAME --> DF
+    TX -- "yes" --> LE --> DF
+    DF --> VA --> OUT
+```
+
+**What it shows.** Preview is a pure function of its arguments (`crates/stratum-node-config/src/edit.rs:262`). It edits only values in place, appends missing fields and tables, and drops a change that leaves the effective value (defaults counted) unchanged (`crates/stratum-node-config/src/edit.rs:268`).
+
+**Why it is this way.** E1.3: preview writes no state and does no filesystem, network or secret-resolution work (`docs/expectations/step-1.md:45`); E1.6: an edit preserves comments and key order (`docs/expectations/step-1.md:48`). Accepting an invalid but parseable base lets a preview repair a broken document (`crates/stratum-node-config/src/edit.rs:282`).
+
+**Invariant:** the structured change list never holds a secret reference: a secret-reference field's old and new values are replaced with `<redacted>` when the entry is built (`crates/stratum-node-config/src/edit.rs:108`), while the text diff stays faithful and shows the reference, as the contract change for preview records (`docs/expectations/step-1.md:95`).
+
+**Invariant:** the claim's `config_sha256` is the SHA-256 of exactly the `text` this function returns (`docs/expectations/step-1.md:143`), and the CLI recomputes it locally (`docs/expectations/step-1.md:108`), so the same base and changes must yield the same bytes on both machines (`crates/stratum-node-config/src/edit.rs:263`).
+
+**Open:** the contract says the client and daemon "must ship the same `stratum-node-config` version" for that recomputation to match (`docs/expectations/step-1.md:108`), but `SCHEMA_VERSION` only changes with the field table (`crates/stratum-node-config/src/schema.rs:16`); a release that changed editing or diff output without changing the schema would make every `stratum setup` against a mismatched node refuse. Nothing here exposes an editing-format version to compare.
+
+## PUB-02.5 Line endings and list edits
+
+```mermaid
+flowchart TB
+    F["first line break of the base<br/>edit.rs:415"]
+    C{"ends with CR LF?<br/>edit.rs:417"}
+    CR["CrLf"]
+    LF["Lf, also when the base has no break"]
+    FOLD["fold every CR LF to LF<br/>edit.rs:432"]
+    EXP["expand every LF to CR LF<br/>edit.rs:439"]
+    F --> C
+    C -- "yes" --> CR --> FOLD --> EXP
+    C -- "no" --> LF --> FOLD
+    subgraph LIST["editing a string list in place<br/>edit.rs:516"]
+        M["match new elements to old by value,<br/>first unmatched equal element wins<br/>edit.rs:500"]
+        K["survivors keep their own comments once,<br/>removed elements take theirs with them<br/>edit.rs:301"]
+        U["an unchanged list is byte-identical<br/>edit.rs:310"]
+    end
+```
+
+**What it shows.** Every edited document keeps one line ending, chosen by its first line break; inside a list, comments travel with the element they sit above.
+
+**Why it is this way.** A contract change from the round 3 review: any edit to a CRLF document used to rewrite it with LF (`docs/expectations/step-1.md:111`). `toml_edit` writes LF after everything it emits, so the crate normalises after the fact; a carriage return can only appear in valid TOML as part of CRLF, and no string field accepts a line break, so values cannot change (`crates/stratum-node-config/src/edit.rs:424`).
+
+**Debt:** a base that mixes line endings has its unedited lines rewritten with the ending of its first break, so its diff shows lines the operator did not touch (`crates/stratum-node-config/src/edit.rs:277`); a preview with no effective change returns the base verbatim instead (`crates/stratum-node-config/src/edit.rs:279`).
+
+## PUB-02.6 The public configuration and its hash
+
+```mermaid
+flowchart TB
+    EFF["effective values in schema order,<br/>defaults filled<br/>public.rs:45"]
+    DROP["drop every secret-reference field<br/>public.rs:49"]
+    SORT["sort by dotted path, byte order<br/>public.rs:52"]
+    CAN["canonical text: schema_version line,<br/>then one path = value line per field<br/>public.rs:107"]
+    ENC["fixed value encoding, no TOML library,<br/>controls as backslash-u escapes<br/>value.rs:131"]
+    PRE["prefix line stratum.public-config.v1<br/>public.rs:127"]
+    H["SHA-256, 64 lowercase hex<br/>public.rs:129"]
+    EFF --> DROP --> SORT --> CAN --> PRE --> H
+    ENC --> CAN
+```
+
+**What it shows.** The hash `/readyz` reports is SHA-256 over a version line followed by a canonical text that is built by this crate's own encoder, not by `toml_edit`, so a TOML library upgrade cannot move it.
+
+**Why it is this way.** E1.13 defines the hash as SHA-256 over the version line followed by the canonical TOML of the effective config with defaults filled and secret-reference fields removed, with the canonical form defined in this crate (`docs/expectations/step-1.md:55`); the version line was added by a contract change so a later format cannot collide with an old hash (`docs/expectations/step-1.md:94`).
+
+**Invariant:** changing a secret reference never changes the hash, and changing any other effective value, the schema version or a default a document relies on always does (`crates/stratum-node-config/src/public.rs:122`); defaults are included because the view is built from effective values (`crates/stratum-node-config/src/document.rs:130`).
+
+**Invariant:** no encoded value contains a raw newline and every string is delimited and escaped, so distinct configurations give distinct canonical texts (`crates/stratum-node-config/src/public.rs:93`, `crates/stratum-node-config/src/value.rs:156`).
+
+## PUB-02.7 Backup recipients: post-quantum only, at most 32
+
+```mermaid
+flowchart TB
+    L["backup.age_recipients list<br/>rules.rs:174"]
+    N{"more than 32 entries?<br/>rules.rs:176"}
+    TM["must hold at most 32, found n<br/>rules.rs:177"]
+    E["each entry: check_post_quantum<br/>recipient.rs:101"]
+    CL{"hrp age?<br/>recipient.rs:107"}
+    CLR["classical recipient refused<br/>recipient.rs:109"]
+    PQ{"hrp age1pq and lowercase?<br/>recipient.rs:114"}
+    DEC["Bech32 checksum with no length cap,<br/>zero padding, 1216-byte X-Wing key<br/>recipient.rs:125"]
+    CFG["config limit 32<br/>schema.rs:36"]
+    SIG["signer limit 32<br/>crates/stratum-signer/src/backup.rs:26"]
+    AS["build fails if the two differ<br/>crates/stratum-controller/src/backup.rs:14"]
+    L --> N
+    N -- "yes" --> TM
+    N -- "no" --> E --> CL
+    CL -- "yes" --> CLR
+    CL -- "no" --> PQ --> DEC
+    CFG --> AS
+    SIG --> AS
+```
+
+**What it shows.** Recipients are checked structurally without depending on `age`: the count first, then each entry's prefix, case, checksum, padding and payload length (`crates/stratum-node-config/src/recipient.rs:3`). The count limit is a separate constant in this crate and in the signer, held equal by a compile-time assertion in the controller.
+
+**Why it is this way.** ADR D14 permits only post-quantum hybrid `age` recipients for the keystore archive (`docs/design/ADR.md:46`), and a contract change made the field enforce it (`docs/expectations/step-1.md:96`). The cap of 32 was added after the round 3 review found that a longer list validated and then failed every backup (`docs/expectations/step-1.md:106`). Validation messages never contain the recipient string (`crates/stratum-node-config/src/recipient.rs:52`).
+
+**Invariant:** the configuration cannot accept a recipient list the signer will refuse: `stratum_node_config::MAX_BACKUP_RECIPIENTS == stratum_signer::MAX_BACKUP_RECIPIENTS` is a `const` assertion (`crates/stratum-controller/src/backup.rs:15`), and the signer refuses more than its limit at encryption time (`crates/stratum-signer/src/backup.rs:145`).
+
+**Debt:** a structurally valid recipient can still be unusable: this crate cannot check that the ML-KEM coefficients are reduced or that the X25519 point is not of low order, so such a key passes validation and fails only when the first backup is attempted (`crates/stratum-node-config/src/recipient.rs:15`).
+
+=== FILE: published/03-node-cli.md ===
+---
+id: PUB-03
+title: The stratum operator client
+area: published
+governing: [docs/expectations/step-1.md, docs/design/ADR.md, crates/stratum-node-cli/README.md]
+adrs: [D02, D08, D12, D14]
+sources:
+  - crates/stratum-node-cli/Cargo.toml
+  - crates/stratum-node-cli/README.md
+  - crates/stratum-node-cli/src/main.rs
+  - crates/stratum-node-cli/src/lib.rs
+  - crates/stratum-node-cli/src/exit.rs
+  - crates/stratum-node-cli/src/error.rs
+  - crates/stratum-node-cli/src/session.rs
+  - crates/stratum-node-cli/src/setup.rs
+  - crates/stratum-node-cli/src/client.rs
+  - crates/stratum-node-cli/src/url.rs
+  - crates/stratum-node-cli/src/wire.rs
+  - crates/stratum-node-cli/src/key.rs
+  - crates/stratum-node-cli/src/private_file.rs
+  - crates/stratum-node-cli/src/token.rs
+  - crates/stratum-node-cli/src/resume.rs
+  - crates/stratum-node-cli/src/redact.rs
+  - crates/stratum-node-cli/src/output.rs
+  - crates/stratum-node-cli/src/changes.rs
+  - crates/stratum-controller/src/main.rs
+  - crates/stratum-controller/src/api/error.rs
+  - docs/expectations/step-1.md
+verified_commit: d93cefc7c7cf8264b0d3ad6f0f49bdf1e9eee134
+---
+## For developers
+
+`stratum-node-cli` is the published crate that installs the `stratum` binary: the operator's client for a node's loopback API. It holds the operator's Nostr key and never the node key; the only node-side file it reads is the bootstrap token the operator points it at (`crates/stratum-node-cli/src/lib.rs:6`). It depends on exactly two sibling crates, `stratum-node-core` and `stratum-node-config` (`crates/stratum-node-cli/Cargo.toml:28`, `crates/stratum-node-cli/Cargo.toml:29`), which is what lets it install from crates.io on any Unix machine and why the offline commands that need the store and signer live in `stratumd` instead (`docs/expectations/step-1.md:98`).
+
+`src/main.rs` only parses the command line with `clap` and hands each subcommand to a method on `Session` (`crates/stratum-node-cli/src/main.rs:260`); everything testable lives in the library. Every authenticated request is signed with `NostrSecretKey::sign_request` over the exact URL, method and body bytes sent, with fresh auxiliary randomness (`crates/stratum-node-cli/src/client.rs:268`). Each failure is a `CliError` that maps to a stable exit code (`crates/stratum-node-cli/src/error.rs:128`).
+
+After reading this topic you should be able to say which local checks the client applies before it signs anything during setup, how a lost claim response is recovered, how a backup response is verified before it is printed, which hosts the client will dial, and which of its guarantees rest on an unsigned `/readyz`.
+
+Not covered here: the server side of each route (NODE-03), the claim body and signed-request types themselves (PUB-01), the schema and preview engine the client embeds (PUB-02), and the end-to-end claim and backup flows (FLOW-01, FLOW-02).
+
+## For the business
+
+`stratum` is the tool an operator installs on the machine that administers a node. It creates the operator's key, claims a freshly started node, changes its configuration with a preview-and-confirm step, records a checkpoint of the audit log and asks for backups.
+
+It is deliberately suspicious of the node it talks to. Before the operator signs the claim that makes them administrator, the client works out for itself what configuration is being agreed to and refuses if the node disagrees; it checks that a backup really was signed by the node before reporting it. What it cannot do in this release is prove it is talking to the genuine node rather than an impostor that knows the node's public identity, because there is no encrypted, authenticated connection yet. An operator who skips the node-identity pin during setup trusts whatever answers on the local port with the one-time token that confers ownership.
+
+Exit codes are stable and documented, so the tool can be scripted. Its output never shows the operator's secret key or the bootstrap token, even if a hostile node echoes the token back.
+
+## PUB-03.1 What the crate is made of
+
+```mermaid
+flowchart TB
+    MAIN["stratum binary, clap parsing only<br/>crates/stratum-node-cli/src/main.rs:241"]
+    subgraph LIB["stratum_node_cli library"]
+        SES["Session, one node, one key, one output<br/>crates/stratum-node-cli/src/session.rs:122"]
+        SET["setup and its resume path<br/>crates/stratum-node-cli/src/setup.rs:77"]
+        CLI["blocking HTTP client<br/>crates/stratum-node-cli/src/client.rs:105"]
+        URL["LoopbackUrl<br/>crates/stratum-node-cli/src/url.rs:51"]
+        KEY["operator key files<br/>crates/stratum-node-cli/src/key.rs:58"]
+        TOK["BootstrapToken<br/>crates/stratum-node-cli/src/token.rs:43"]
+        OUT["Output, sanitise and redact<br/>crates/stratum-node-cli/src/output.rs:128"]
+        CHG["parse_changes, typed by the schema<br/>crates/stratum-node-cli/src/changes.rs:50"]
+        EXIT["exit code table<br/>crates/stratum-node-cli/src/exit.rs:81"]
+    end
+    subgraph DEPS["published siblings only"]
+        CORE["stratum-node-core<br/>crates/stratum-node-cli/Cargo.toml:28"]
+        CONF["stratum-node-config<br/>crates/stratum-node-cli/Cargo.toml:29"]
+    end
+    MAIN --> SES
+    SES --> SET
+    SES --> CLI --> URL
+    SES --> KEY
+    SET --> TOK
+    SES --> OUT
+    SES --> CHG
+    SES --> EXIT
+    CHG --> CONF
+    SET --> CONF
+    KEY --> CORE
+    CLI --> CORE
+```
+
+**What it shows.** A thin binary over a library whose only Stratum dependencies are the two other published crates. `stratum-node-config` is used twice: to type `--set` values by the schema, and to derive the initial configuration locally during setup.
+
+**Why it is this way.** The contract change that made the CLI "a client only" (`docs/expectations/step-1.md:98`): a crate published to crates.io cannot depend on the unpublished store and signer. The crate refuses to build off Unix because key-file protection relies on Unix permission bits (`crates/stratum-node-cli/src/lib.rs:49`).
+
+**Invariant:** the client and the node must be built on the same `stratum-node-config` version, because setup compares the node's preview with its own derivation byte for byte (`crates/stratum-node-cli/src/setup.rs:129`, `docs/expectations/step-1.md:108`).
+
+## PUB-03.2 Commands and how each ends
+
+```mermaid
+flowchart TB
+    P{"clap parse<br/>crates/stratum-node-cli/src/main.rs:242"}
+    P -- "usage error" --> E64["exit 64, plain text even under --json<br/>crates/stratum-node-cli/src/main.rs:246"]
+    P --> D["dispatch to Session<br/>crates/stratum-node-cli/src/main.rs:261"]
+    D --> K["key generate, key show<br/>no network"]
+    D --> ST["status<br/>crates/stratum-node-cli/src/session.rs:170"]
+    D --> CF["config schema, show, preview, apply<br/>crates/stratum-node-cli/src/session.rs:311"]
+    D --> SU["setup<br/>crates/stratum-node-cli/src/setup.rs:77"]
+    D --> SC["sign-challenge, offline<br/>crates/stratum-node-cli/src/session.rs:510"]
+    D --> AC["audit checkpoint<br/>crates/stratum-node-cli/src/session.rs:382"]
+    D --> BK["backup<br/>crates/stratum-node-cli/src/session.rs:419"]
+    ST --> SX["0 ready, 3 unconfigured, 4 degraded<br/>crates/stratum-node-cli/src/session.rs:175"]
+    CF --> E6["6 previewed, not confirmed<br/>crates/stratum-node-cli/src/error.rs:141"]
+    SU --> E7["7 a local check refused the answer<br/>crates/stratum-node-cli/src/error.rs:139"]
+    BK --> E7
+    D --> ERR["CliError to exit code<br/>crates/stratum-node-cli/src/error.rs:128"]
+    ERR --> E1["1 local, 2 unreachable, 5 protocol"]
+    ERR --> E10["10 to 20 one per server code<br/>21 unknown code<br/>crates/stratum-node-cli/src/exit.rs:94"]
+```
+
+**What it shows.** Seven command groups behind one `Session`; `status` encodes readiness in its exit code, and every failure path, local or remote, ends in one of a fixed set of codes. The `--json` flag shapes results and run-time errors but not `clap`'s own usage errors.
+
+**Why it is this way.** The exit table is part of the public surface and "stable across releases" (`crates/stratum-node-cli/src/exit.rs:1`), so scripts can branch on it. The README states the `--json` limit for usage errors explicitly (`crates/stratum-node-cli/README.md:31`).
+
+**Tension (contract vs CLI):** the contract's error-code list includes `request_timeout` 408 (`docs/expectations/step-1.md:139`), which the controller emits (`crates/stratum-controller/src/api/error.rs:78`), but the client's server-code table has no entry for it, so a timed-out request exits 21, "unknown server error code" (`crates/stratum-node-cli/src/exit.rs:94`).
+
+**Invariant:** a command that needs the operator key fails with `MissingKeyFile` before touching the network (`crates/stratum-node-cli/src/session.rs:576`, exit 64 at `crates/stratum-node-cli/src/error.rs:130`).
+
+## PUB-03.3 A fresh setup: what is checked before anything is signed
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant OP as operator
+    participant SU as fresh_setup<br/>crates/stratum-node-cli/src/setup.rs:91
+    participant LC as local derivation<br/>crates/stratum-node-cli/src/setup.rs:328
+    participant ND as node API
+    OP->>SU: setup with token file, optional set, optional expect-node
+    SU->>SU: read token, parse changes, empty list allowed (:107)
+    SU->>ND: GET readyz, unsigned (:110)
+    SU->>SU: node DID equals expect-node if given (:111)
+    SU->>SU: status unconfigured at revision 0, else refuse (:118)
+    SU->>LC: seed text plus changes (:127)
+    SU->>ND: unsigned preview of the same changes (:128)
+    SU->>SU: node text and diff equal the local ones byte for byte (:129)
+    SU->>ND: POST challenge for this key DID (:157)
+    SU->>SU: check claim body, URL, method, nonce, expiry, base, config hash (:159)
+    SU->>OP: show claim fields, ask or take yes (:169)
+    SU->>SU: sign body verbatim, save resume file before sending (:181)
+    SU->>ND: POST claim with token header (:186)
+    Note over SU,ND: INVARIANT: config_sha256 must hash the locally derived text,<br/>crates/stratum-node-cli/src/setup.rs:395
+```
+
+**What it shows.** The order the code fixes: identity pin, state check, local derivation and comparison, challenge, claim-body checks, confirmation, save, send. Nothing is signed until every check has passed, and the signed request is on disk before it leaves the machine.
+
+**Why it is this way.** Two round-3 contract changes. The first made the client recompute the previewed configuration from the seed and refuse unless the node's preview matches byte for byte, because the operator had been shown a diff but signed a hash of text supplied by the same untrusted response (`docs/expectations/step-1.md:108`). The second added the optional `--expect-node` (`docs/expectations/step-1.md:107`). The claim-body checks implement the contract rule that `config_sha256` is the SHA-256 of exactly the previewed text (`docs/expectations/step-1.md:143`).
+
+**Tension (contract vs CLI):** `--expect-node` is the only defence against a local impostor on the port, but it compares against an unsigned `/readyz` (`crates/stratum-node-cli/src/setup.rs:110`, `crates/stratum-node-cli/src/setup.rs:111`), so an impostor that has learned the node DID passes the pin and receives the bootstrap token; the contract accepts this because Step 1 has no TLS (`docs/expectations/step-1.md:107`).
+
+**Debt:** the pin is optional for `setup` (`crates/stratum-node-cli/src/main.rs:197`); without it the token goes to whatever answers on the loopback port, which the help text states but does not prevent (`crates/stratum-node-cli/src/main.rs:193`).
+
+## PUB-03.4 The resume file: recovering a lost claim response
+
+```mermaid
+stateDiagram-v2
+    [*] --> NoFile
+    NoFile --> Saved: signed claim and token written 0600, exclusive
+    Saved --> Sent: POST claim
+    Sent --> Deleted: 2xx with matching administrator and node
+    Sent --> Deleted: any 4xx, cannot succeed later
+    Sent --> Kept: transport failure, protocol error or 5xx
+    Kept --> Resent: rerun the same command
+    Resent --> Sent: identical bytes, same token header
+    Deleted --> [*]
+    note right of Saved
+        crates/stratum-node-cli/src/resume.rs:47
+        token kept because the node deletes
+        its token file once the claim commits
+        crates/stratum-node-cli/src/resume.rs:21
+    end note
+    note right of Kept
+        crates/stratum-node-cli/src/setup.rs:270
+        4xx discard at
+        crates/stratum-node-cli/src/setup.rs:275
+    end note
+```
+
+**What it shows.** The resume file holds everything needed to resend the identical claim request, token included. It survives exactly the failures after which the node may already have committed, and is removed after success or a definite refusal.
+
+**Why it is this way.** E1.8 requires that a client whose response was lost can repeat the same signed request and receive the stored result (`docs/expectations/step-1.md:50`), and the contract matches a repeat by event ID before any token or already-bound check (`docs/expectations/step-1.md:151`). The presence of the file alone selects the resume path (`crates/stratum-node-cli/src/setup.rs:84`).
+
+**Invariant:** a resend never mixes a saved claim with a different key or claim URL: the claimant must be this key (`crates/stratum-node-cli/src/setup.rs:216`) and the saved URL must equal this client's claim URL (`crates/stratum-node-cli/src/setup.rs:203`).
+
+**Open:** on the resume path `/readyz` is consulted only when `--expect-node` is given (`crates/stratum-node-cli/src/setup.rs:223`); a resend without the pin carries the saved token to whatever answers on the port. Is the pin meant to be required for a resend, as it is for `sign-challenge`?
+
+## PUB-03.5 Offline signing with sign-challenge
+
+```mermaid
+flowchart TB
+    U{"--url is an origin, or ends in<br/>the claim path?<br/>crates/stratum-node-cli/src/session.rs:516"}
+    U -- "other path" --> R64["usage error, nothing signed<br/>crates/stratum-node-cli/src/session.rs:521"]
+    U --> F["read claim body file, any mode, 64 KiB cap<br/>crates/stratum-node-cli/src/session.rs:525"]
+    F --> PB["ClaimBody parse<br/>crates/stratum-node-cli/src/session.rs:530"]
+    PB --> CL{"claimant is this key?<br/>crates/stratum-node-cli/src/session.rs:539"}
+    CL -- "no" --> RF["refused, exit 7"]
+    CL --> CH{"names --expect-node and not expired?<br/>crates/stratum-node-cli/src/session.rs:546"}
+    CH -- "no" --> RF
+    CH --> SG["sign POST for the claim URL<br/>crates/stratum-node-cli/src/session.rs:548"]
+    SG --> PR["print Authorization value"]
+    OPEN["OPEN: config hash and base revision<br/>are signed as issued, unchecked offline<br/>crates/stratum-node-cli/src/session.rs:491"]
+    CH -.-> OPEN
+```
+
+**What it shows.** The air-gapped path for an operator whose key never touches the node's host. The expected node DID is a required argument supplied by the operator, never read from the file, and only the claim route can be signed.
+
+**Why it is this way.** Round 3 found that offline signing compared the claim's node with itself; the contract change made `--expect-node` mandatory for `sign-challenge` (`docs/expectations/step-1.md:107`, `crates/stratum-node-cli/src/main.rs:97`). The README directs the operator to review the challenge response or use `setup` instead (`crates/stratum-node-cli/README.md:159`).
+
+**Debt:** a substituted claim file for the right node and claimant but a different configuration is signed: offline there is no seed comparison, so the configuration hash and base revision the operator signs are whatever the file says (`crates/stratum-node-cli/src/session.rs:491`, `crates/stratum-node-cli/src/session.rs:492`).
+
+## PUB-03.6 Backup: verifying the answer before printing it
+
+```mermaid
+flowchart TB
+    RZ["GET readyz, node DID<br/>crates/stratum-node-cli/src/session.rs:427"]
+    EX{"--expect-node given and different?<br/>crates/stratum-node-cli/src/session.rs:428"}
+    EX -- "yes" --> RF["refused, nothing signed"]
+    EX --> POST["signed POST backup with node and operation id<br/>crates/stratum-node-cli/src/session.rs:437"]
+    POST --> V1["manifest is a valid signed event<br/>crates/stratum-node-cli/src/session.rs:438"]
+    V1 --> V2["author is the readyz node DID<br/>crates/stratum-node-cli/src/session.rs:441"]
+    V2 --> V3["kind 30078, NIP-78<br/>crates/stratum-node-cli/src/session.rs:448"]
+    V3 --> V4["checkpoint text shape seq and 64 hex<br/>crates/stratum-node-cli/src/session.rs:454"]
+    V4 --> V5["content stratum-backup v1, unknown fields refused<br/>crates/stratum-node-cli/src/wire.rs:150"]
+    V5 --> V6["names this node<br/>crates/stratum-node-cli/src/session.rs:736"]
+    V6 --> V7["signed audit_checkpoint equals response checkpoint<br/>crates/stratum-node-cli/src/session.rs:742"]
+    V7 --> V8["files exactly stratum.db, stratum.toml, node-key.age<br/>crates/stratum-node-cli/src/session.rs:748"]
+    V8 --> PRT["print directory, checkpoint, revision, event id<br/>crates/stratum-node-cli/src/session.rs:469"]
+```
+
+**What it shows.** Eight checks stand between the node's backup response and the operator's terminal. Every printed fact except the directory path comes from the signed manifest; the directory is the node's unsigned statement of where it wrote the files.
+
+**Why it is this way.** The contract makes the signed manifest one of the two checkpoints held outside the node (`docs/expectations/step-1.md:35`), so the value the operator copies down has to be the signed one. The rustdoc states the unsigned-directory exception (`crates/stratum-node-cli/src/session.rs:409`). A fresh random operation ID is minted unless the operator passes one, because reusing an ID for a different outcome is a 409 (`docs/expectations/step-1.md:120`, `crates/stratum-node-cli/src/session.rs:807`).
+
+**Invariant:** the client reads only manifest format version 1 and refuses any other before parsing the rest (`crates/stratum-node-cli/src/session.rs:726`).
+
+**Open:** the per-file `sha256` and `size` in the manifest are parsed but not checked by the client, which leaves that to `stratumd restore` (`crates/stratum-node-cli/src/wire.rs:166`); nothing in the client confirms the files at the printed directory match the manifest it verified.
+
+## PUB-03.7 Which hosts the client dials, and how
+
+```mermaid
+flowchart TB
+    IN["--url or STRATUM_URL<br/>default loopback, port 7460<br/>crates/stratum-node-cli/src/main.rs:48"]
+    H{"host is canonical 127.0.0.0/8 IPv4,<br/>[::1] or localhost?<br/>crates/stratum-node-cli/src/url.rs:172"}
+    IN --> PS["http only, no user info,<br/>printable path, no query<br/>crates/stratum-node-cli/src/url.rs:135"]
+    PS --> H
+    H -- "no" --> RJ["refused, exit 64"]
+    H --> CN["connect host: localhost becomes 127.0.0.1,<br/>no name lookup<br/>crates/stratum-node-cli/src/url.rs:84"]
+    CN --> AG["agent: no proxy, no redirects,<br/>no compression, 30 s, 4 MiB body cap<br/>crates/stratum-node-cli/src/client.rs:113"]
+    AG --> HD["Host is host and port as written,<br/>signed URL keeps localhost<br/>crates/stratum-node-cli/src/client.rs:162"]
+    HD --> SAME{"request URL on this origin?<br/>crates/stratum-node-cli/src/client.rs:138"}
+    SAME -- "no" --> LF["local failure, never dialled"]
+```
+
+**What it shows.** The client refuses every host the node's `Host` policy would refuse, never resolves a name, and sends a `Host` header from which the node rebuilds exactly the URL that was signed.
+
+**Why it is this way.** The node verifies the signed `u` tag against `http://<Host><path>` (`docs/expectations/step-1.md:34`), and the contract widened `Host` to any `127.0.0.0/8` literal (`docs/expectations/step-1.md:104`). Dialling `localhost` as a literal keeps `/etc/hosts` or a resolver from sending the token off the machine (`crates/stratum-node-cli/src/url.rs:67`).
+
+**Invariant:** a signed request is never replayed to another URL: proxies are off and redirects are capped at zero (`crates/stratum-node-cli/src/client.rs:114`, `crates/stratum-node-cli/src/client.rs:115`).
+
+## PUB-03.8 Wire shapes the client reads and writes
+
+```mermaid
+classDiagram
+    class ChallengeRequest {
+        did DidNostr
+        base_revision u64
+        changes list of Change
+        crates/stratum-node-cli/src/wire.rs:21
+    }
+    class ChallengeResponse {
+        challenge_id ChallengeId
+        claim_body String
+        url String
+        method String
+        expires_at UnixTime
+        crates/stratum-node-cli/src/wire.rs:86
+    }
+    class ApplyRequest {
+        node DidNostr
+        operation_id OperationId
+        base_revision u64
+        changes list of Change
+        crates/stratum-node-cli/src/wire.rs:29
+    }
+    class Readyz {
+        status String
+        head_revision u64
+        node_did DidNostr
+        api_version u64
+        crates/stratum-node-cli/src/wire.rs:45
+    }
+    class BackupManifest {
+        format String
+        format_version u64
+        node_did DidNostr
+        audit_checkpoint String
+        files list of ManifestFile
+        crates/stratum-node-cli/src/wire.rs:151
+    }
+    class ErrorEnvelope {
+        error ErrorDetail
+        errors list of ValidationEntry
+        crates/stratum-node-cli/src/wire.rs:183
+    }
+    ChallengeRequest ..> ChallengeResponse : answered by
+    ApplyRequest ..> Readyz : node taken from
+```
+
+**What it shows.** Requests are serialised once in a fixed field order and those exact bytes are signed and sent; responses ignore members they do not name, except the backup manifest, which refuses unknown fields. The `node` in every mutating request is the DID `/readyz` reported (`crates/stratum-node-cli/src/session.rs:344`).
+
+**Why it is this way.** Signing the bytes sent avoids any re-serialisation mismatch (`crates/stratum-node-cli/src/wire.rs:3`); tolerating new response members keeps an older client readable against a node that adds one, such as `/readyz` `restored` and `image_digests`, which the client does not model (`docs/expectations/step-1.md:129`).
+
+**Drift (wire.rs vs contract):** the client's comment says the contract does not say at which level an `invalid` error's `errors` sits, and reads both (`crates/stratum-node-cli/src/wire.rs:180`), while the contract now states that `errors` sits inside the `error` object (`docs/expectations/step-1.md:153`).
+
+## PUB-03.9 Secret files and what the terminal can show
+
+```mermaid
+flowchart TB
+    subgraph FILES["files read through one checked open"]
+        RD["open once with O_NOFOLLOW, O_NONBLOCK, O_CLOEXEC,<br/>then type, mode, owner on the descriptor<br/>crates/stratum-node-cli/src/private_file.rs:86"]
+        KF["key file and resume file: OwnerOnly<br/>crates/stratum-node-cli/src/key.rs:92"]
+        TF["token file and claim body: any mode<br/>crates/stratum-node-cli/src/token.rs:59"]
+        MB["mode check is group and other bits only<br/>crates/stratum-node-cli/src/private_file.rs:18"]
+    end
+    subgraph OUTP["everything written"]
+        REG["token registered on read, hex any case<br/>and four base64 forms<br/>crates/stratum-node-cli/src/redact.rs:27"]
+        SAN["node text has control characters escaped<br/>crates/stratum-node-cli/src/output.rs:178"]
+        RED["every line passes redact<br/>crates/stratum-node-cli/src/output.rs:142"]
+    end
+    RD --> KF
+    RD --> TF
+    KF --> MB
+    TF --> REG --> RED
+    SAN --> RED
+```
+
+**What it shows.** Secret-bearing files are opened once and checked on the open descriptor, so a symbolic link or FIFO swapped in at the path is refused without blocking. The token, once read, is replaced by `<redacted>` in everything the process writes, including text a hostile node sends back.
+
+**Why it is this way.** E1.12 requires that secret bytes never appear in CLI output, including error paths (`docs/expectations/step-1.md:54`). The operator key is never sent to the node, so it cannot be reflected, and is not registered for redaction (`crates/stratum-node-cli/src/redact.rs:9`).
+
+**Drift (key.rs vs private_file.rs):** the key loader's rustdoc and the error message both say a mode "wider than 0600" is refused (`crates/stratum-node-cli/src/key.rs:87`, `crates/stratum-node-cli/src/private_file.rs:36`), but the check clears only group and other bits, so an owner-executable `0700` key file is accepted (`crates/stratum-node-cli/src/private_file.rs:101`).
+
+**Drift (README vs stratumd):** the README tells the operator to read the node DID from a log line shaped `stratumd listening … node=did:nostr:…` (`crates/stratum-node-cli/README.md:89`); `stratumd` prints `listening on http://<addr> node <did>` with no `node=` (`crates/stratum-controller/src/main.rs:156`).
+
+**Invariant:** a new key file is created exclusively with mode `0600` set at creation, so an existing file or link is never followed or overwritten (`crates/stratum-node-cli/src/private_file.rs:129`, `crates/stratum-node-cli/src/private_file.rs:130`).

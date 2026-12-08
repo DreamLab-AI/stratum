@@ -57,7 +57,7 @@ Left out, with where it goes:
 | H4 | A resident server that dies is restarted and the next call succeeds. One that never answers produces a timeout, not a hung caller. | tests |
 | H5 | Closing a per-connection socket ends its child. Two connections get two processes. A connection over the configured limit is closed at once. | tests |
 | H6 | An oversized request is refused. Logs carry names, sizes and durations and no request or response content. | tests |
-| H7 | Only the configured uid can connect to a hub socket. | host |
+| H7 | Only the configured uid can connect to a hub socket. | host: passed, [record](../evidence/step-4b/hub-host-run.md) |
 | H8 | From inside a workspace, every server the profile names answers a tool listing, and no projected entry points at a service outside the node's own hub and relay. | host |
 
 ## Floor tier (`stratum-runner`)

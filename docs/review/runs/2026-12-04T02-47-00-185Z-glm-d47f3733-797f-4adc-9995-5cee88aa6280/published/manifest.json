@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "run_id": "d47f3733-797f-4adc-9995-5cee88aa6280",
+  "revision": "ed62ae275ccb6d99f10d39da0706c822e4d550ee",
+  "dirty": false,
+  "pack_sha256": "1f80e3bd76f020da8fb9c51b9edc2806ba6587a673f92fb7a505d4ecf2e9f7c8",
+  "topics": [
+    "published/01-node-core.md",
+    "published/02-node-config.md",
+    "published/03-node-cli.md"
+  ],
+  "model": "glm-5.3",
+  "complete": false,
+  "lenses": [],
+  "error": "glm 429: {\"type\":\"rate_limit_error\",\"code\":\"1309\",\"message\":\"[1309][Your GLM Coding Plan package has expired and is temporarily unavailable. You can resume using it after renewing the subscription on the official website. https://z.ai/subscribe。][202612041047136ae185e6f9c84fd7]\"}"
+}

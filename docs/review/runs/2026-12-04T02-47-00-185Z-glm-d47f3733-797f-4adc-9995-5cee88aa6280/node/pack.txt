@@ -1,0 +1,819 @@
+
+=== FILE: node/01-store.md ===
+---
+id: NODE-01
+title: The store, one SQLite file holding every durable fact
+area: node
+governing: [docs/expectations/step-1.md, docs/design/ADR.md, docs/design/DDD.md]
+adrs: [D06, D08, D13]
+sources:
+  - crates/stratum-store/src/lib.rs
+  - crates/stratum-store/src/store.rs
+  - crates/stratum-controller/src/api/context.rs
+  - crates/stratum-store/src/mutation.rs
+  - crates/stratum-store/src/audit.rs
+  - crates/stratum-store/src/schema.rs
+  - crates/stratum-store/src/snapshot.rs
+  - crates/stratum-controller/src/api/bootstrap.rs
+  - crates/stratum-controller/src/api/admin.rs
+  - crates/stratum-controller/src/boot.rs
+  - crates/stratum-controller/src/restore.rs
+  - docs/expectations/step-1.md
+  - docs/design/ADR.md
+verified_commit: d93cefc7c7cf8264b0d3ad6f0f49bdf1e9eee134
+---
+## For developers
+
+`stratum-store` is the node's authority. The contract fixes that SQLite is authoritative and `stratum.toml` on disk is only a projection (`docs/expectations/step-1.md:30`), so everything the node must remember across a restart lives in one file: the node DID, the hash of the bootstrap token, outstanding challenges, the administrator binding, every config revision as exact text, the active-revision marker, the replay table and the hash-chained audit log (`crates/stratum-store/src/lib.rs:12`).
+
+The crate is deliberately dumb about the outside world. It has no clock, no network, no key and no signature verification; the controller verifies a signed request with `stratum-node-core` and hands the verified facts in as a `Mutation` (`crates/stratum-store/src/lib.rs:3`, `crates/stratum-store/src/mutation.rs:34`). Config text is opaque here: the caller validates it first (`crates/stratum-store/src/lib.rs:8`).
+
+Read this topic to learn what each table holds and why most are single-row, the fixed order inside every request-driven transaction, how the replay table tells a retry from a conflict, how the audit chain is built and what it can and cannot detect, how a snapshot is published, and what an open refuses. It does not cover how the controller maps store errors to HTTP (NODE-03) or how backup and restore use snapshots end to end (FLOW-02).
+
+## For the business
+
+Everything the node knows about who owns it and how it is configured sits in one database file on the node's disk. That makes a backup a single consistent copy rather than a collection of files that might disagree, and it means a hand-edited configuration file can never quietly change what the node does.
+
+The file also keeps a tamper-evident log of every change. Anyone who edits, deletes or reorders an entry is caught. Someone with full control of the disk can still rewrite the whole log from scratch; the protection against that is a checkpoint the owner keeps elsewhere, which the backup carries and the client prints on request. Requests that are retried after a lost response get the original answer back instead of doing the work twice.
+
+## NODE-01.1 What the file holds
+
+```mermaid
+flowchart TB
+    subgraph ID["identity and bootstrap"]
+        NI["node_identity, one row<br/>the node DID, recorded once<br/>crates/stratum-store/src/schema.rs:46"]
+        BT["bootstrap_token, one row<br/>SHA-256 of the token, never the token<br/>crates/stratum-store/src/schema.rs:52"]
+        CH["challenge<br/>exact claim body bytes and initial config text<br/>crates/stratum-store/src/schema.rs:79"]
+        AD["administrator, one row<br/>bound DID and its first revision<br/>crates/stratum-store/src/schema.rs:72"]
+    end
+    subgraph CF["configuration"]
+        CR["config_revision from 1<br/>exact TOML text with SHA-256<br/>crates/stratum-store/src/schema.rs:58"]
+        CS["config_state, one row<br/>active revision marker<br/>crates/stratum-store/src/schema.rs:67"]
+    end
+    subgraph RP["replay"]
+        RQ["request<br/>event ID, unique operation ID,<br/>signer, body digest, action, stored response<br/>crates/stratum-store/src/schema.rs:88"]
+    end
+    subgraph AU["audit"]
+        AL["audit<br/>exact record bytes, prev hash, hash<br/>crates/stratum-store/src/schema.rs:99"]
+        MT["meta<br/>schema and audit encoding versions<br/>crates/stratum-store/src/schema.rs:41"]
+    end
+    ID --> CF --> RP --> AU
+    AD -. "revision references" .-> CR
+    CS -. "active revision references" .-> CR
+```
+
+**What it shows.** Nine strict tables. Four are constrained to a single row with `CHECK (id = 1)`, which turns "at most one node DID, one token, one administrator, one active marker" into schema facts rather than code paths. The head revision is not stored: it is the highest `config_revision` row (`crates/stratum-store/src/store.rs:1109`).
+
+**Why it is this way.** The contract makes the store authoritative for config revisions, the administrator binding, challenges, replay and audit (`docs/expectations/step-1.md:22`, `docs/expectations/step-1.md:30`). ADR D06 puts every transactional fact in one local SQLite database (`docs/design/ADR.md:12`).
+
+**Invariant:** a second administrator binding is impossible at the schema level: the `administrator` table admits only the row with `id = 1` (`crates/stratum-store/src/schema.rs:73`).
+
+**Drift (contract vs code):** the contract's scope row names "replay and operation tables" (`docs/expectations/step-1.md:22`); the code keeps one `request` table, where the operation ID is a unique column beside the event ID (`crates/stratum-store/src/schema.rs:90`).
+
+## NODE-01.2 The fixed order inside one claim transaction
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CT as controller claim handler<br/>crates/stratum-controller/src/api/bootstrap.rs:150
+    participant ST as Store claim<br/>crates/stratum-store/src/store.rs:592
+    participant MU as replay check<br/>crates/stratum-store/src/mutation.rs:222
+    participant AU as audit append<br/>crates/stratum-store/src/audit.rs:400
+    CT->>ST: verified mutation, claim body bytes, token
+    ST->>ST: BEGIN IMMEDIATE (crates/stratum-store/src/store.rs:602)
+    ST->>MU: seen event ID or retried operation ID?
+    MU-->>ST: Replayed returns the stored response (crates/stratum-store/src/store.rs:603)
+    ST->>ST: no administrator bound (crates/stratum-store/src/store.rs:609)
+    ST->>ST: token digest matches in constant time (crates/stratum-store/src/store.rs:615)
+    ST->>ST: challenge exists, unexpired, byte-identical body (crates/stratum-store/src/store.rs:622)
+    ST->>ST: signer is the claimant, node and base match (crates/stratum-store/src/store.rs:626)
+    ST->>ST: insert revision from the stored config text (crates/stratum-store/src/store.rs:647)
+    ST->>ST: bind administrator, delete token and challenges (crates/stratum-store/src/store.rs:664)
+    ST->>AU: bootstrap.administrator_bound (crates/stratum-store/src/store.rs:671)
+    ST->>MU: record response against the event ID (crates/stratum-store/src/store.rs:685)
+    ST->>ST: COMMIT (crates/stratum-store/src/store.rs:686)
+    ST-->>CT: Fresh receipt and response
+    CT->>ST: set_active_revision in a second transaction (crates/stratum-controller/src/api/bootstrap.rs:169)
+```
+
+**What it shows.** Every request-driven write runs the same three phases inside one immediate transaction: replay check, its own checks, then its writes plus the audit record plus the stored response. A failure anywhere rolls back all of it, including a failed audit or response insert. Activation of the first revision is a separate call made after the commit.
+
+**Why it is this way.** E1.8 requires the claim, the first revision, token consumption and the audit record to commit together (`docs/expectations/step-1.md:50`), and the wire rules require a resend to be matched by event ID before any token, freshness or already-bound check (`docs/expectations/step-1.md:151`). Nothing committed comes from an unsigned parameter: the administrator and the config text are read back from the stored challenge (`crates/stratum-store/src/store.rs:644`, `crates/stratum-store/src/store.rs:650`).
+
+**Invariant:** a repeat of a committed claim executes nothing and returns the stored bytes, because the replay check precedes every other check in the same transaction (`crates/stratum-store/src/store.rs:603`).
+
+**Tension (contract vs store API):** the contract says the claim activates revision 1 at once (`docs/expectations/step-1.md:147`), but activation is not part of the claim transaction: the controller calls `set_active_revision` afterwards (`crates/stratum-controller/src/api/bootstrap.rs:169`), so a crash between the two leaves a bound node with no active revision until the next boot activates the head (`crates/stratum-controller/src/boot.rs:162`).
+
+## NODE-01.3 Retry or conflict: the replay decision
+
+```mermaid
+flowchart TB
+    S["mutation arrives inside the write transaction<br/>crates/stratum-store/src/mutation.rs:222"]
+    E{"event ID already in request?<br/>crates/stratum-store/src/mutation.rs:227"}
+    O{"operation ID present?<br/>crates/stratum-store/src/mutation.rs:230"}
+    P{"operation ID already in request?<br/>crates/stratum-store/src/mutation.rs:248"}
+    M{"same signer, same body digest,<br/>same action?<br/>crates/stratum-store/src/mutation.rs:257"}
+    R1["Replayed, stored response<br/>crates/stratum-store/src/mutation.rs:228"]
+    R2["record the retry's event ID against<br/>the same response, then Replayed<br/>crates/stratum-store/src/mutation.rs:261"]
+    C["Conflict, the caller answers 409<br/>crates/stratum-store/src/mutation.rs:258"]
+    F["Fresh, run the operation's own checks<br/>crates/stratum-store/src/mutation.rs:249"]
+    S --> E
+    E -- "yes" --> R1
+    E -- "no" --> O
+    O -- "no" --> F
+    O -- "yes" --> P
+    P -- "no" --> F
+    P -- "yes" --> M
+    M -- "yes" --> R2
+    M -- "no" --> C
+```
+
+**What it shows.** An event ID seen before always replays. An operation ID seen before replays only for a re-signed retry of the same request by the same signer to the same action; any other reuse is a conflict. A missing body digest on either side never counts as a match (`crates/stratum-store/src/mutation.rs:252`).
+
+**Why it is this way.** The round 2 contract change made an operation ID belong to one action, so reusing it for a different outcome is a 409 (`docs/expectations/step-1.md:120`). Refused requests are not stored (`docs/expectations/step-1.md:103`, `crates/stratum-store/src/lib.rs:43`): only a commit writes a `request` row.
+
+**Invariant:** the replay check cannot be separated from the write it guards, because every mutating method takes the `Mutation` and runs the check in its own transaction (`crates/stratum-store/src/mutation.rs:12`, `crates/stratum-store/src/store.rs:917`).
+
+**Debt:** inside the store, `record_operation` and `apply_config` look up the stored response before they check the administrator (`crates/stratum-store/src/store.rs:917`, `crates/stratum-store/src/store.rs:921`, `crates/stratum-store/src/store.rs:743`, `crates/stratum-store/src/store.rs:749`). That is the reverse of the contract's order (`docs/expectations/step-1.md:148`). The route order still holds, because the controller authorises before its own lookup and before it calls the store (`crates/stratum-controller/src/api/context.rs:106`, `crates/stratum-controller/src/api/context.rs:107`). The store's inner order therefore only matters to a caller that skips the controller. An event ID commits to its signer, so even then no other key can reach a stored response.
+
+**Invariant:** the replay table is never pruned, including on restore, so a request recorded before a backup still replays after it (`crates/stratum-store/src/lib.rs:21`, `crates/stratum-store/src/store.rs:536`).
+
+## NODE-01.4 The audit chain and what verification checks
+
+```mermaid
+flowchart TB
+    subgraph APPEND["append, inside the caller's transaction"]
+        T["read the tail, next sequence and prev hash<br/>genesis gets 32 zero bytes<br/>crates/stratum-store/src/audit.rs:407"]
+        N["node DID from node_identity,<br/>null for genesis<br/>crates/stratum-store/src/audit.rs:418"]
+        B["compact JSON in fixed field order<br/>v, seq, time, node, actor, action, detail<br/>crates/stratum-store/src/audit.rs:423"]
+        H["hash = SHA-256 of domain, prev, record bytes<br/>crates/stratum-store/src/audit.rs:390"]
+        I["store exact bytes, prev hash, hash<br/>crates/stratum-store/src/audit.rs:434"]
+    end
+    subgraph VERIFY["verify, walk from sequence 0"]
+        V1["contiguous sequence<br/>crates/stratum-store/src/audit.rs:541"]
+        V2["stored prev equals running prev<br/>crates/stratum-store/src/audit.rs:547"]
+        V3["recomputed hash equals stored hash<br/>crates/stratum-store/src/audit.rs:551"]
+        V4["record decodes with its own seq,<br/>chain rules hold<br/>crates/stratum-store/src/audit.rs:555"]
+        V5["against a checkpoint: the record at that<br/>sequence must carry that hash<br/>crates/stratum-store/src/audit.rs:472"]
+    end
+    T --> N --> B --> H --> I
+    V1 --> V2 --> V3 --> V4 --> V5
+    I -. "re-read and re-hashed" .-> V1
+```
+
+**What it shows.** Each record is stored as the exact bytes that were hashed, so verification recomputes rather than re-encodes. Verification detects an edited, removed, inserted or reordered record; checking against a kept checkpoint adds detection of truncation and of a divergent rewrite of the prefix.
+
+**Why it is this way.** The contract fixes the construction `SHA-256("stratum.audit.v1" ‖ prev_hash ‖ record_bytes)`, the genesis record and the checkpoint defence (`docs/expectations/step-1.md:35`); the domain constant is `crates/stratum-store/src/audit.rs:21`. ADR D13 adopts Agentbox's hash-chained audit log here (`docs/design/ADR.md:30`).
+
+**Invariant:** the node DID enters the chain only through a single well-formed `node.did_recorded` record by `system` whose detail holds exactly that DID, and every later record must carry the same DID (`crates/stratum-store/src/audit.rs:506`, `crates/stratum-store/src/audit.rs:513`).
+
+**Invariant:** sequence 0 is genesis by `system` with no node and time 0, and no other record may be genesis (`crates/stratum-store/src/audit.rs:497`, `crates/stratum-store/src/audit.rs:503`).
+
+**Invariant:** callers cannot forge the store's own records: an action name the store reserves is refused from `append_audit` and `record_operation` (`crates/stratum-store/src/audit.rs:330`, `crates/stratum-store/src/store.rs:915`).
+
+**Open:** the chain is unkeyed (`crates/stratum-store/src/lib.rs:69`); between the operator's last kept checkpoint and the present, someone able to rewrite the file can replace the tail undetected. How often an operator is expected to take a checkpoint is not stated anywhere in the contract (`docs/expectations/step-1.md:35`).
+
+## NODE-01.5 A bootstrap challenge's life
+
+```mermaid
+stateDiagram-v2
+    [*] --> Outstanding: create_challenge
+    Outstanding --> Consumed: claim commits
+    Outstanding --> Expired: now reaches expires_at
+    Expired --> Purged: next create or purge
+    Outstanding --> Deleted: claim commits for another challenge
+    Outstanding --> Deleted: restore expires all
+    Consumed --> [*]
+    Purged --> [*]
+    Deleted --> [*]
+    note right of Outstanding
+        refused unless the body names the recorded node,
+        commits to the config text, expires after now,
+        is based on the head, and fewer than max are open
+        crates/stratum-store/src/store.rs:447
+        crates/stratum-store/src/store.rs:470
+    end note
+    note right of Expired
+        refused at claim whether purged or not
+        crates/stratum-store/src/store.rs:619
+    end note
+```
+
+**What it shows.** A challenge is stored with the exact claim body and initial config it commits to, and ends either consumed by its claim, deleted by another claim (every challenge is removed when one claim commits, `crates/stratum-store/src/store.rs:665`), expired, or expired en bloc after a restore (`crates/stratum-store/src/store.rs:549`).
+
+**Why it is this way.** Challenge creation is reachable without authentication, so it is capped and not audited; otherwise any local process could grow the log (`docs/expectations/step-1.md:102`, `crates/stratum-store/src/store.rs:432`). E1.16 requires a restore to expire every outstanding challenge while keeping the replay table (`docs/expectations/step-1.md:58`).
+
+**Invariant:** the outstanding-challenge cap is enforced inside the same immediate transaction that inserts, after purging expired rows, so concurrent creators cannot exceed it (`crates/stratum-store/src/store.rs:469`, `crates/stratum-store/src/store.rs:470`).
+
+**Debt:** a stored challenge is re-validated on every read: a body whose nonce or expiry disagrees with its row is reported as corruption (`crates/stratum-store/src/store.rs:1127`), and a stored config text whose digest no longer matches the issued body fails the claim as corruption rather than as a refusal (`crates/stratum-store/src/store.rs:641`).
+
+## NODE-01.6 Publishing a snapshot
+
+```mermaid
+flowchart TB
+    R["resolve destination, refuse file URI,<br/>memory name and NUL<br/>crates/stratum-store/src/snapshot.rs:65"]
+    D{"directory closed to group<br/>and other entirely?<br/>crates/stratum-store/src/snapshot.rs:84"}
+    X["refuse: destination exists<br/>crates/stratum-store/src/snapshot.rs:34"]
+    SC["refuse: a -wal, -shm or -journal<br/>of the destination exists<br/>crates/stratum-store/src/snapshot.rs:97"]
+    ST["create private staging file O_EXCL 0600<br/>crates/stratum-store/src/snapshot.rs:136"]
+    OW{"directory owned by us or root?<br/>crates/stratum-store/src/snapshot.rs:174"}
+    VI["VACUUM INTO the staging file<br/>crates/stratum-store/src/snapshot.rs:254"]
+    JM["switch copy to rollback journal,<br/>quick_check must be ok<br/>crates/stratum-store/src/snapshot.rs:264"]
+    SY["sync through the handle held since creation<br/>crates/stratum-store/src/snapshot.rs:201"]
+    LN["hard link to destination, never replaces<br/>crates/stratum-store/src/snapshot.rs:205"]
+    FN["same inode check, unlink staging,<br/>sync directory<br/>crates/stratum-store/src/snapshot.rs:220"]
+    RF["refuse insecure directory<br/>crates/stratum-store/src/snapshot.rs:85"]
+    R --> D
+    D -- "no" --> RF
+    D -- "yes" --> X --> SC --> ST --> OW
+    OW -- "no" --> RF
+    OW -- "yes" --> VI --> JM --> SY --> LN --> FN
+```
+
+**What it shows.** A snapshot appears at its destination name only when complete, checked and synced, and never by replacing a file. On failure the staging file and only the sidecars this call caused are removed (`crates/stratum-store/src/snapshot.rs:232`); after a failed finish the published link is removed again if it is still ours (`crates/stratum-store/src/snapshot.rs:213`).
+
+**Why it is this way.** Because config and bindings live in the store, one `VACUUM INTO` is the whole snapshot boundary (`docs/expectations/step-1.md:36`). The round 2 contract change requires snapshot directories closed to group and others (`docs/expectations/step-1.md:119`); the directory mode check masks `0o077`, not only the write bits (`crates/stratum-store/src/snapshot.rs:84`). A leftover sidecar beside the destination would make the published copy fail the store's own open checks or be read with a stale journal, so it is refused before and again just before linking (`crates/stratum-store/src/snapshot.rs:204`).
+
+**Invariant:** the snapshot is switched out of WAL mode before publication, so it is one self-contained file with no sidecar (`crates/stratum-store/src/snapshot.rs:266`).
+
+**Debt:** the directory checks read path metadata, not a held directory handle (`crates/stratum-store/src/snapshot.rs:83`, `crates/stratum-store/src/snapshot.rs:173`); the code comments state that a sidecar appearing in the last window is the directory owner's own doing (`crates/stratum-store/src/snapshot.rs:202`).
+
+## NODE-01.7 What an open refuses before writing anything
+
+```mermaid
+flowchart TB
+    A["resolve directory, keep final name<br/>crates/stratum-store/src/schema.rs:177"]
+    C["create O_EXCL 0600 if missing,<br/>read-write only<br/>crates/stratum-store/src/schema.rs:179"]
+    P["file and each sidecar: regular file,<br/>no group or other bits<br/>crates/stratum-store/src/schema.rs:232"]
+    O["open with NOFOLLOW, busy timeout,<br/>foreign keys<br/>crates/stratum-store/src/schema.rs:122"]
+    PR{"probe in one read transaction<br/>crates/stratum-store/src/schema.rs:273"}
+    NS["NotStratumDatabase<br/>crates/stratum-store/src/schema.rs:341"]
+    US["UnsupportedSchema or<br/>UnsupportedAuditEncoding<br/>crates/stratum-store/src/schema.rs:351"]
+    W["switch to WAL, synchronous FULL<br/>crates/stratum-store/src/schema.rs:130"]
+    G["fresh file: schema, application_id,<br/>versions and genesis in one immediate tx<br/>crates/stratum-store/src/schema.rs:283"]
+    A --> C --> P --> O --> PR
+    PR -- "foreign file" --> NS
+    PR -- "other version" --> US
+    PR -- "fresh or current" --> W --> G
+```
+
+**What it shows.** Permissions, foreign files and version mismatches are refused before the journal-mode switch, which would rewrite the header (`crates/stratum-store/src/schema.rs:127`). A fresh file gets its schema and the genesis record exactly once even when two processes open it together, because creation re-probes inside an immediate transaction (`crates/stratum-store/src/schema.rs:287`).
+
+**Why it is this way.** Every format carries its own version constant and an on-disk version the binary does not support refuses to start (`docs/expectations/step-1.md:37`); the store refuses any version other than its own (`crates/stratum-store/src/schema.rs:350`), not only newer ones. The round 2 contract change requires the database and its sidecars closed to group and others (`docs/expectations/step-1.md:119`).
+
+**Invariant:** only a truly empty file counts as fresh: no schema objects and a zero `application_id` and `user_version` (`crates/stratum-store/src/schema.rs:338`), so a foreign SQLite file is never initialised as a store.
+
+## NODE-01.8 Operations whose effect lives outside the store
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant AH as backup handler<br/>crates/stratum-controller/src/api/admin.rs:226
+    participant ST as Store record_operation<br/>crates/stratum-store/src/store.rs:905
+    participant AU as audit append<br/>crates/stratum-store/src/audit.rs:400
+    Note over AH: the external effect is done first,<br/>synced and published
+    AH->>ST: mutation, action backup.created, detail
+    ST->>ST: reserved action names refused (crates/stratum-store/src/store.rs:915)
+    ST->>ST: replay check, conflict or Replayed (crates/stratum-store/src/store.rs:917)
+    ST->>ST: signer must be the administrator (crates/stratum-store/src/store.rs:922)
+    ST->>AU: append with event and operation IDs (crates/stratum-store/src/store.rs:927)
+    ST->>ST: store response and commit (crates/stratum-store/src/store.rs:935)
+    ST-->>AH: Fresh checkpoint or Replayed response
+    Note over AH,ST: DEBT: effect and record are never one atomic step,<br/>crates/stratum-store/src/store.rs:880
+```
+
+**What it shows.** `record_operation` makes an operation the store cannot see (a backup, or a refused backup recorded at `crates/stratum-controller/src/api/admin.rs:193`) audited and replayable. The audit record and stored response commit together; the effect does not.
+
+**Why it is this way.** A refused backup is a recorded operation rather than a bare audit append, so a retried request returns the same refusal and grows nothing (`docs/expectations/step-1.md:101`). The method's documentation prescribes effect first, durable and recognisable by operation ID, then the record (`crates/stratum-store/src/store.rs:891`).
+
+**Debt:** the crash window between an external effect and its record is accepted by design: effect first means a retry repeats the effect, record first means a retry replays a success that never happened (`crates/stratum-store/src/store.rs:884`, `crates/stratum-store/src/store.rs:887`); artefacts left between the two must be reconciled at restart (`crates/stratum-store/src/store.rs:897`).
+
+**Debt:** restore expires challenges and appends its own `node.restored` record in two separate store transactions, both as `operator` (`crates/stratum-controller/src/restore.rs:532`, `crates/stratum-controller/src/restore.rs:541`).
+
+=== FILE: node/02-signer.md ===
+---
+id: NODE-02
+title: The signer, custody of the node key
+area: node
+governing: [docs/expectations/step-1.md, docs/design/ADR.md]
+adrs: [D04, D08, D10, D12, D14]
+sources:
+  - crates/stratum-signer/src/lib.rs
+  - crates/stratum-signer/src/keystore.rs
+  - crates/stratum-signer/src/signer.rs
+  - crates/stratum-signer/src/backup.rs
+  - crates/stratum-controller/src/boot.rs
+  - crates/stratum-controller/src/backup.rs
+  - crates/stratum-node-config/src/schema.rs
+  - docs/expectations/step-1.md
+  - docs/design/ADR.md
+verified_commit: d93cefc7c7cf8264b0d3ad6f0f49bdf1e9eee134
+---
+## For developers
+
+`stratum-signer` owns the node's secp256k1 secret: it generates it, keeps it in one keystore file in the state directory, signs with it only for named purposes, and exports it only as a post-quantum `age` archive (`crates/stratum-signer/src/lib.rs:3`). It is an in-process library with a deliberately narrow interface so that it can move behind a socket in Step 3; only the constructors take a path, never the signing calls (`crates/stratum-signer/src/lib.rs:6`). Its arrival in Step 1 rather than Step 3 is a recorded contract change: bootstrap binds a node DID and backups are signed, so the key must exist from first boot (`docs/expectations/step-1.md:105`).
+
+Read this topic to learn the public surface, how a key is created so that exactly one exists even under concurrent starts, the three ways a caller opens the keystore and how it chooses, how purpose separation stops a signature made for one job verifying as another, the post-quantum archive and its bounds, and what a crash during key creation leaves behind.
+
+What it does not cover: how the controller decides which constructor to call at boot and refuses on a mismatch (NODE-03), and how backup and restore drive export, import and the restore proof (FLOW-02).
+
+## For the business
+
+The node's identity is one private key on the node's disk. This component is the only part of the system that touches it. It makes the key once, refuses to make a second one, refuses to start if the key on disk is not the one the node's records name, and only ever signs two kinds of statement: "this is my backup" and "I still hold my key", each labelled so it cannot be passed off as the other.
+
+When the key leaves the machine in a backup it is encrypted to keys the owner chooses, and only to the post-quantum kind, so a backup captured today stays unreadable even if today's public-key encryption is broken later. The identity itself is not post-quantum and cannot be on this protocol; losing both the key and every backup of it ends the node's identity, and nothing restores it. Root on the host can read the key; the protection is against other users.
+
+## NODE-02.1 The public surface
+
+```mermaid
+classDiagram
+    class NodeSigner {
+        create_or_load(state_dir) NodeSigner
+        load_expecting(state_dir, expected) NodeSigner
+        node_did() DidNostr
+        sign_backup_manifest(json, created_at) SignedEvent
+        sign_restore_proof(challenge, created_at) SignedEvent
+        export_encrypted(recipients) bytes
+        crates/stratum-signer/src/signer.rs:46
+    }
+    class StagedKey {
+        node_did() DidNostr
+        install_into(state_dir) NodeSigner
+        crates/stratum-signer/src/backup.rs:248
+    }
+    class PqRecipient {
+        parse age1pq1 only
+        crates/stratum-signer/src/backup.rs:59
+    }
+    class PqIdentity {
+        parse AGE-SECRET-KEY-PQ-1 only
+        recipient() PqRecipient
+        crates/stratum-signer/src/backup.rs:104
+    }
+    class Verifiers {
+        verify_backup_manifest(event, expected) str
+        verify_restore_proof(event, expected, challenge)
+        import_encrypted(ciphertext, identity) StagedKey
+        crates/stratum-signer/src/signer.rs:232
+    }
+    NodeSigner ..> PqRecipient : encrypts to
+    Verifiers ..> PqIdentity : decrypts with
+    Verifiers ..> StagedKey : returns
+    StagedKey ..> NodeSigner : installs as
+```
+
+**What it shows.** Two secret-holding types, `NodeSigner` and `StagedKey`, plus the operator's `PqIdentity`; none has a method that signs an arbitrary event. Verifiers are free functions that need no key, so a client can run them (`crates/stratum-signer/src/signer.rs:224`).
+
+**Why it is this way.** The contract's secret rules require hand-written redacting `Debug`, zeroise on drop, and no `Clone` or `Serialize` (`docs/expectations/step-1.md:85`); each type carries a `compile_fail` doctest proving it is not `Clone` (`crates/stratum-signer/src/signer.rs:42`, `crates/stratum-signer/src/backup.rs:100`, `crates/stratum-signer/src/backup.rs:244`).
+
+**Invariant:** `NodeSigner`'s `Debug` shows only the node DID (`crates/stratum-signer/src/signer.rs:207`) and `PqIdentity`'s shows nothing (`crates/stratum-signer/src/backup.rs:133`).
+
+## NODE-02.2 Creating a key so that exactly one exists
+
+```mermaid
+flowchart TB
+    SD["open state dir O_NOFOLLOW, real dir,<br/>owned by euid, no group or other write<br/>crates/stratum-signer/src/keystore.rs:175"]
+    GEN["32 bytes from getrandom, retry if out of range<br/>crates/stratum-signer/src/keystore.rs:56"]
+    TMP["openat .node-key.tmp-pid-hex<br/>O_CREAT O_EXCL O_NOFOLLOW, mode 0600<br/>crates/stratum-signer/src/keystore.rs:359"]
+    MODE["fchmod 0600 on the descriptor,<br/>verify mode is exactly 0600<br/>crates/stratum-signer/src/keystore.rs:380"]
+    WR["write header and hex, fsync<br/>crates/stratum-signer/src/keystore.rs:385"]
+    LK{"linkat to node-key<br/>crates/stratum-signer/src/keystore.rs:390"}
+    INO["same inode as ours?<br/>crates/stratum-signer/src/keystore.rs:406"]
+    AE["AlreadyExists, caller reads the winner<br/>crates/stratum-signer/src/keystore.rs:398"]
+    RM["unlink temporary, sync directory<br/>crates/stratum-signer/src/keystore.rs:411"]
+    RP["ReplacedDuringCreate<br/>crates/stratum-signer/src/keystore.rs:407"]
+    SD --> GEN --> TMP --> MODE --> WR --> LK
+    LK -- "linked" --> INO
+    LK -- "name exists" --> AE --> RM
+    INO -- "yes" --> RM
+    INO -- "no" --> RP
+```
+
+**What it shows.** The key is written complete to a private temporary, then linked to its final name with `linkat`, which fails if the name already exists. A creator returns only after the directory sync, so a returned key is durable and its DID may be recorded (`crates/stratum-signer/src/lib.rs:44`).
+
+**Why it is this way.** E1.11 requires the key created exclusively with mode `0600`, surviving restart, and two controllers started together on a fresh volume producing one key (`docs/expectations/step-1.md:53`). The round 2 contract change requires the state directory to be a real directory owned by the running user and closed to group and other writers (`docs/expectations/step-1.md:118`); the check masks only the write bits `0o022` (`crates/stratum-signer/src/keystore.rs:149`, `crates/stratum-signer/src/keystore.rs:234`).
+
+**Invariant:** two racing creators on one empty directory end with one key: the loser's `linkat` gets `EXIST` and it adopts the file on disk (`crates/stratum-signer/src/signer.rs:84`).
+
+**Invariant:** a loaded key file must be a regular file owned by the effective user with no mode bit outside `0600` (`crates/stratum-signer/src/keystore.rs:253`), opened with `O_NOFOLLOW | O_NONBLOCK` so it never follows a symlink or blocks on a FIFO (`crates/stratum-signer/src/keystore.rs:273`).
+
+## NODE-02.3 Three ways in, chosen by what the node has recorded
+
+```mermaid
+flowchart TB
+    Q{"what does the store record?"}
+    C["create_or_load<br/>load if present, else create<br/>crates/stratum-signer/src/signer.rs:76"]
+    L["load_expecting<br/>never creates anything<br/>crates/stratum-signer/src/signer.rs:102"]
+    I["import_encrypted then install_into<br/>crates/stratum-signer/src/backup.rs:184"]
+    MS["Missing<br/>crates/stratum-signer/src/signer.rs:104"]
+    KM["KeyMismatch, expected and found<br/>crates/stratum-signer/src/signer.rs:107"]
+    OK["signer for the recorded DID<br/>crates/stratum-signer/src/signer.rs:112"]
+    NE["never overwrites: AlreadyExists<br/>crates/stratum-signer/src/backup.rs:283"]
+    Q -- "no node DID yet" --> C
+    Q -- "node DID recorded" --> L
+    Q -- "restoring into an empty state dir" --> I
+    L -- "no keystore" --> MS
+    L -- "another key" --> KM
+    L -- "same key" --> OK
+    I -- "keystore present" --> NE
+```
+
+**What it shows.** The caller picks the constructor by the store's state: a fresh volume may create, a volume with a recorded DID may only load and compare, and a restore installs a decrypted key with the same exclusive creation and never replaces one.
+
+**Why it is this way.** E1.11: if the store records a node DID and the keystore is missing or holds a different key, the controller refuses to start and generates nothing (`docs/expectations/step-1.md:53`). Keeping creation out of `load_expecting` makes that guarantee structural rather than a check the caller has to remember (`crates/stratum-signer/src/signer.rs:93`).
+
+**Invariant:** a restore can never overwrite a live keystore: `install_into` maps the `linkat` `EXIST` result to an error instead of adopting the existing key (`crates/stratum-signer/src/backup.rs:283`).
+
+**Open:** a key returned by `create_or_load` after a failed directory sync is complete on disk, and the caller is told not to record its DID (`crates/stratum-signer/src/signer.rs:61`); what tells the operator that the next start adopted that key rather than making a new one is left to the caller (`crates/stratum-signer/src/lib.rs:51`).
+
+## NODE-02.4 Purpose separation
+
+```mermaid
+flowchart TB
+    subgraph SIGN["signing, kind and tags fixed by the method"]
+        BM["sign_backup_manifest<br/>kind 30078, d = stratum/backup-manifest/v1<br/>content = manifest JSON<br/>crates/stratum-signer/src/signer.rs:140"]
+        RP["sign_restore_proof<br/>kind 30078, d = stratum/restore-proof/v1,<br/>challenge = hex, empty content<br/>crates/stratum-signer/src/signer.rs:163"]
+        AUX["fresh aux randomness per attempt,<br/>BIP-340 by stratum-node-core<br/>crates/stratum-signer/src/signer.rs:191"]
+    end
+    subgraph VER["verification, no key needed"]
+        ENV["author is the expected DID, kind 30078,<br/>first tag exactly d and the domain<br/>crates/stratum-signer/src/signer.rs:277"]
+        VBM["manifest: exactly one tag<br/>crates/stratum-signer/src/signer.rs:237"]
+        VRP["proof: exactly two tags, empty content,<br/>challenge hex equals expected<br/>crates/stratum-signer/src/signer.rs:264"]
+    end
+    BM --> AUX
+    RP --> AUX
+    AUX --> ENV
+    ENV --> VBM
+    ENV --> VRP
+```
+
+**What it shows.** Each operation fixes the NIP-78 kind and a domain tag, and each verifier demands exactly that kind and tag set, so a manifest fails as a restore proof and a proof fails as a manifest with `WrongPurpose` (`crates/stratum-signer/src/signer.rs:231`).
+
+**Why it is this way.** The contract requires the backup manifest signed by the node key as a NIP-78 application-data event (`docs/expectations/step-1.md:36`) and `verify-restore` to have the restored key sign a fresh domain-separated challenge (`docs/expectations/step-1.md:58`).
+
+**Invariant:** a restore challenge must be 16 to 256 bytes on both sides, so a proof cannot be guessed or answered for a trivially short challenge (`crates/stratum-signer/src/signer.rs:23`, `crates/stratum-signer/src/signer.rs:261`).
+
+**Invariant:** a restore proof's freshness comes only from the caller's single-use challenge; `verify_restore_proof` does not read the event's `created_at` (`crates/stratum-signer/src/signer.rs:245`).
+
+## NODE-02.5 The post-quantum archive and its bounds
+
+```mermaid
+flowchart TB
+    subgraph EXP["export"]
+        PR["PqRecipient parses age1pq1 only,<br/>classical age1 is NotPostQuantum<br/>crates/stratum-signer/src/backup.rs:67"]
+        N0{"0 recipients or more than 32?<br/>crates/stratum-signer/src/backup.rs:142"}
+        EN["age Encryptor with pq recipients,<br/>plaintext is the keystore file text<br/>crates/stratum-signer/src/backup.rs:151"]
+        RF["refused, nothing encrypted<br/>crates/stratum-signer/src/backup.rs:146"]
+    end
+    subgraph IMP["import"]
+        SZ{"longer than 32 x 2048 + 4096 bytes?<br/>crates/stratum-signer/src/backup.rs:216"}
+        HS{"more than 33 header stanzas?<br/>crates/stratum-signer/src/backup.rs:230"}
+        DE["age decrypt with the PQ identity<br/>crates/stratum-signer/src/backup.rs:189"]
+        DC["bounded read, decode keystore,<br/>hold in memory only<br/>crates/stratum-signer/src/backup.rs:196"]
+        TL["TooLarge or TooManyRecipients,<br/>before age parses anything<br/>crates/stratum-signer/src/backup.rs:218"]
+    end
+    PR --> N0
+    N0 -- "yes" --> RF
+    N0 -- "no" --> EN
+    EN -. "node-key.age" .-> SZ
+    SZ -- "yes" --> TL
+    SZ -- "no" --> HS
+    HS -- "yes" --> TL
+    HS -- "no" --> DE --> DC
+```
+
+**What it shows.** Only post-quantum hybrid recipients can be constructed, so every archive is encrypted to ML-KEM-768 with X25519. The importer bounds the archive's length and stanza count before `age` sees it, so a substituted archive cannot force unbounded decapsulations (`crates/stratum-signer/src/backup.rs:21`); one extra stanza is allowed for the random grease stanza `age` writes (`crates/stratum-signer/src/backup.rs:205`).
+
+**Why it is this way.** ADR D14 allows post-quantum hybrid `age` recipients only, never falling back to classical X25519 and never implementing the recipient type here (`docs/design/ADR.md:46`); its Step 2 acceptance check ignores the grease stanza (`docs/design/ADR.md:55`). The 32-recipient limit came from the round 3 review, after the configuration accepted lists the signer then refused (`docs/expectations/step-1.md:106`).
+
+**Invariant:** the configuration's and the signer's recipient limits are separate constants in separate crates (`crates/stratum-node-config/src/schema.rs:36`, `crates/stratum-signer/src/backup.rs:26`), and the controller build fails if they differ (`crates/stratum-controller/src/backup.rs:14`).
+
+**Debt:** the stanza count is a byte scan for `\n-> ` before the first `\n--- `, which depends on the binary `age` v1 header layout and on base64 bodies never containing a dash (`crates/stratum-signer/src/backup.rs:210`, `crates/stratum-signer/src/backup.rs:226`); a future `age` header format would need this scan revisited.
+
+## NODE-02.6 What a crash during key creation leaves behind
+
+```mermaid
+stateDiagram-v2
+    [*] --> TempCreated: openat O_EXCL
+    TempCreated --> Linked: linkat succeeds
+    TempCreated --> Removed: error, guard unlinks
+    Linked --> Removed: unlink after link
+    TempCreated --> Orphan: process crashes
+    Orphan --> Reported: next stratumd start warns
+    Reported --> Reported: never swept
+    Removed --> [*]
+    note right of TempCreated
+        guard armed only once this call created the file
+        crates/stratum-signer/src/keystore.rs:361
+    end note
+    note right of Reported
+        reported, not removed, a concurrent creator may own it
+        crates/stratum-controller/src/boot.rs:226
+    end note
+```
+
+**What it shows.** On an error path the temporary's guard unlinks it (`crates/stratum-signer/src/keystore.rs:442`). Only a crash between creation and unlink leaves a `0600` temporary holding a never-used key; the controller warns about it at every start and leaves it for the operator.
+
+**Why it is this way.** A recorded contract change: such a file is never swept automatically, because a sweep could delete a concurrent creator's file, and it never enters a backup, because backups export the keystore through the signer rather than copying the directory (`docs/expectations/step-1.md:99`).
+
+**Debt:** the temporary-name prefix is written twice, privately in the signer (`crates/stratum-signer/src/keystore.rs:153`) and again in the controller's start-up scan (`crates/stratum-controller/src/boot.rs:35`), with nothing tying the two; a rename on one side silently stops the warning.
+
+**Invariant:** the keystore format names its version and key suite, and a newer version or another suite is refused rather than guessed at (`crates/stratum-signer/src/keystore.rs:113`, `crates/stratum-signer/src/keystore.rs:119`), so a later key suite can sit beside this one as ADR D14 plans (`docs/design/ADR.md:48`).
+
+=== FILE: node/03-controller.md ===
+---
+id: NODE-03
+title: The stratumd controller
+area: node
+governing: [docs/expectations/step-1.md, docs/design/ADR.md]
+adrs: [D02, D06, D08, D12]
+sources:
+  - crates/stratum-controller/src/lib.rs
+  - crates/stratum-controller/src/main.rs
+  - crates/stratum-controller/src/boot.rs
+  - crates/stratum-controller/src/server.rs
+  - crates/stratum-controller/src/listener.rs
+  - crates/stratum-controller/src/projection.rs
+  - crates/stratum-controller/src/configs.rs
+  - crates/stratum-controller/src/token.rs
+  - crates/stratum-controller/src/api/mod.rs
+  - crates/stratum-controller/src/api/policy.rs
+  - crates/stratum-controller/src/api/context.rs
+  - crates/stratum-controller/src/api/admin.rs
+  - crates/stratum-controller/src/api/public.rs
+  - crates/stratum-controller/src/api/bootstrap.rs
+  - crates/stratum-controller/src/api/setup.rs
+  - crates/stratum-node-config/src/schema.rs
+  - docs/expectations/step-1.md
+  - docs/design/ADR.md
+verified_commit: d93cefc7c7cf8264b0d3ad6f0f49bdf1e9eee134
+---
+## For developers
+
+`stratum-controller` is the unpublished crate behind the `stratumd` binary. It composes the four libraries (signed requests and claim bodies from `stratum-node-core`, schema and preview from `stratum-node-config`, the authoritative SQLite state from `stratum-store`, node-key custody from `stratum-signer`) into a loopback HTTP API, an unauthenticated setup page and three offline commands (`crates/stratum-controller/src/lib.rs:3`). The binary is a thin `clap` front end over `start`, `restore`, `verify_restore` and `audit_verify` (`crates/stratum-controller/src/main.rs:37`).
+
+Read this topic to learn: the order `stratumd serve` boots in and why each step sits where it does; what every request passes before a handler sees it; which routes need the administrator; the order a mutating request is checked in, compared with the contract; how an applied revision becomes active; what `/readyz` reports and when; and how `stratum.toml` is kept a projection rather than a source of truth.
+
+Every handler runs on a blocking thread under one mutex that guards the store and the in-memory runtime together (`crates/stratum-controller/src/server.rs:126`, `crates/stratum-controller/src/api/mod.rs:30`), so requests are serialised end to end.
+
+Not covered here: the bootstrap claim end to end, including the token file and the client's local checks (FLOW-01); backup building, restore and `verify-restore` (FLOW-02); the container wiring, the `--bind-private-network` flag as deployed and `/readyz` image digests (DEP-01). The store's transaction semantics and the signer's keystore are NODE-01 and NODE-02.
+
+## For the business
+
+This is the node itself: the program the operator starts on the host. On a fresh install it comes up "unconfigured", writes a one-time token that only someone with access to the machine can read, and waits to be claimed. After that it accepts configuration changes and backup requests only when they are signed by the one administrator key that claimed it.
+
+It is reachable only from the machine it runs on. It refuses requests that arrive under any other host name, that come from a web page on another site, or that are too large or too slow, before it looks at who sent them. That is what stops a malicious web page in the operator's browser, or another program on the host, from driving it.
+
+The configuration file on disk is a copy for people to read. Editing it by hand changes nothing: the node rewrites it from its database at the next start and records that it did. The health endpoint tells monitoring whether the node is ready, unclaimed or degraded, and whether it is running a restored backup.
+
+## NODE-03.1 Boot order of `stratumd serve`
+
+```mermaid
+flowchart TB
+    A["listen override checked first,<br/>loopback unless PrivateNetwork<br/>crates/stratum-controller/src/boot.rs:139"]
+    B["state directory created,<br/>store opened<br/>crates/stratum-controller/src/boot.rs:144"]
+    C["node key settled against the<br/>recorded node DID<br/>crates/stratum-controller/src/boot.rs:146"]
+    D["key temporaries reported,<br/>never removed<br/>crates/stratum-controller/src/boot.rs:147"]
+    E["audit chain verified,<br/>failure marks degraded audit<br/>crates/stratum-controller/src/boot.rs:150"]
+    F["bootstrap token ensured while unbound,<br/>removed once bound<br/>crates/stratum-controller/src/boot.rs:154"]
+    G["stratum.toml reconciled from the store,<br/>failure marks degraded projection<br/>crates/stratum-controller/src/boot.rs:155"]
+    H["head activated if ahead of active<br/>crates/stratum-controller/src/boot.rs:162"]
+    I["running document is the head,<br/>or the seed when none<br/>crates/stratum-controller/src/boot.rs:167"]
+    J["restored flag derived from the audit log<br/>crates/stratum-controller/src/boot.rs:176"]
+    K["configured listen.address must be loopback<br/>crates/stratum-controller/src/boot.rs:186"]
+    L["exact-name backup staging removed<br/>crates/stratum-controller/src/boot.rs:189"]
+    M["listener bound only after boot succeeds<br/>crates/stratum-controller/src/server.rs:247"]
+    A --> B --> C --> D --> E --> F --> G --> H --> I --> J --> K --> L --> M
+```
+
+**What it shows.** The fixed order of `boot`, run on a blocking thread before any socket is bound, so a refused start binds nothing (`crates/stratum-controller/src/server.rs:230`). Fatal steps return a `BootError`; the audit check and projection reconcile only degrade readiness.
+
+**Why it is this way.** The override is checked before anything is touched so that a non-loopback bind creates no state directory (E1.1, `docs/expectations/step-1.md:43`). The key is settled against the DID the store records, so a missing or different keystore refuses the start and generates nothing (E1.11, `crates/stratum-controller/src/boot.rs:205`). The state directory comes from `--state-dir` because the configuration lives in the store inside it (`docs/expectations/step-1.md:116`).
+
+**Invariant:** a store that records a node DID never gets a new key: `settle_key` takes the `load_expecting` path and returns its error without falling through to creation (`crates/stratum-controller/src/boot.rs:206`).
+
+**Invariant:** a token file never outlives a binding: once an administrator is bound, boot removes any token file instead of installing it (`crates/stratum-controller/src/token.rs:119`), and a claim that lands between the check and the install also removes it (`crates/stratum-controller/src/token.rs:154`).
+
+**Drift (schema vs controller):** the schema describes `storage.state_dir` as the directory holding the store, keystore and token (`crates/stratum-node-config/src/schema.rs:461`), but the controller never reads it; `--state-dir` is the only source (`crates/stratum-controller/src/main.rs:43`). The contract records this as a Step 1 limit (`docs/expectations/step-1.md:116`).
+
+**Debt:** a crashed key creation leaves a temporary that boot only warns about (`crates/stratum-controller/src/boot.rs:236`); removing it is left to the operator while no controller runs (`docs/expectations/step-1.md:99`).
+
+**Tension (backup vs boot clean-up):** boot removes any directory named exactly like a backup's staging directory (`crates/stratum-controller/src/boot.rs:294`, `crates/stratum-controller/src/boot.rs:304`) with no lock shared with a running backup, so a second `stratumd` starting on the same state while the first is mid-backup can delete the live staging directory; the exact-name, owner and directory-mode checks (`crates/stratum-controller/src/boot.rs:282`) narrow this but do not exclude it.
+
+## NODE-03.2 What every request passes before a handler
+
+```mermaid
+flowchart TB
+    AC["accept waits for one of 64 permits<br/>crates/stratum-controller/src/listener.rs:124"]
+    HD{"head within 10 s of accept<br/>or of the previous response?<br/>crates/stratum-controller/src/listener.rs:190"}
+    CL["connection closed"]
+    HO{"exactly one Host, a 127.0.0.0/8 literal,<br/>bracketed ::1 or localhost?<br/>crates/stratum-controller/src/api/policy.rs:86"}
+    OR{"Origin absent or equal to<br/>http plus the Host?<br/>crates/stratum-controller/src/api/policy.rs:91"}
+    MB{"method carries a body,<br/>anything but GET or HEAD?<br/>crates/stratum-controller/src/api/policy.rs:113"}
+    CT{"Content-Type application/json?<br/>crates/stratum-controller/src/api/policy.rs:114"}
+    LN{"declared length within max_body?<br/>crates/stratum-controller/src/api/policy.rs:122"}
+    BD{"body read within the cap<br/>and within 10 s?<br/>crates/stratum-controller/src/api/policy.rs:127"}
+    RT["router and handler<br/>crates/stratum-controller/src/api/policy.rs:182"]
+    SH["security headers on every response<br/>crates/stratum-controller/src/api/policy.rs:188"]
+    AC --> HD
+    HD -- "no" --> CL
+    HD -- "yes" --> HO
+    HO -- "no, 400 or 403" --> SH
+    HO -- "yes" --> OR
+    OR -- "no, 403" --> SH
+    OR -- "yes" --> MB
+    MB -- "no" --> RT
+    MB -- "yes" --> CT
+    CT -- "no, 415" --> SH
+    CT -- "yes" --> LN
+    LN -- "no, 413" --> SH
+    LN -- "yes" --> BD
+    BD -- "413 or 408" --> SH
+    BD -- "yes" --> RT --> SH
+```
+
+**What it shows.** The listener bounds connections and head time below hyper (`crates/stratum-controller/src/listener.rs:40`, `crates/stratum-controller/src/listener.rs:45`); the policy middleware is the outermost router layer, so refusals and unknown routes carry the same `Content-Security-Policy`, `nosniff`, `no-store` and `no-referrer` headers (`crates/stratum-controller/src/api/mod.rs:101`, `crates/stratum-controller/src/api/policy.rs:149`). `Forwarded` headers are never read.
+
+**Why it is this way.** The loopback policy is the contract's defence against DNS rebinding and hostile web pages (`docs/expectations/step-1.md:34`); the 64-connection, 10 s head and 10 s body bounds were added after the round 3 review because a slow client could hold a connection before authentication (`docs/expectations/step-1.md:109`). The body cap is the running configuration's `limits.max_body_bytes`, read once at start (`crates/stratum-controller/src/server.rs:245`), which is why that field is restart-class (`crates/stratum-node-config/src/schema.rs:519`).
+
+**Invariant:** a duplicated `Host`, `Origin`, `Authorization` or bootstrap-token header is refused rather than resolved by picking one (`crates/stratum-controller/src/api/policy.rs:55`).
+
+**Debt:** a `GET` or `HEAD` that carries a body skips the content-type and size checks and its body is never read (`crates/stratum-controller/src/api/policy.rs:72`, `crates/stratum-controller/src/api/policy.rs:133`); handlers ignore it, so there is no effect, but the policy does not refuse it.
+
+## NODE-03.3 Routes and who may call them
+
+```mermaid
+flowchart TB
+    subgraph OPEN["open to any loopback caller"]
+        HZ["GET /healthz<br/>crates/stratum-controller/src/api/mod.rs:86"]
+        RZ["GET /readyz<br/>crates/stratum-controller/src/api/mod.rs:87"]
+        SP["GET /setup with setup.js and setup.css<br/>crates/stratum-controller/src/api/mod.rs:88"]
+        SC["GET /api/v1/config/schema<br/>crates/stratum-controller/src/api/mod.rs:91"]
+    end
+    subgraph GATED["open until bound, then administrator"]
+        PV["POST /api/v1/config/preview<br/>crates/stratum-controller/src/api/public.rs:72"]
+        CH["POST /api/v1/bootstrap/challenge<br/>409 to the administrator once bound<br/>crates/stratum-controller/src/api/bootstrap.rs:62"]
+    end
+    subgraph CLAIM["signed by the claimant, plus the token"]
+        CM["POST /api/v1/bootstrap/claim<br/>crates/stratum-controller/src/api/bootstrap.rs:129"]
+    end
+    subgraph ADMIN["signed by the bound administrator"]
+        CF["GET /api/v1/config<br/>crates/stratum-controller/src/api/admin.rs:51"]
+        AP["POST /api/v1/config/apply<br/>crates/stratum-controller/src/api/admin.rs:79"]
+        CK["GET /api/v1/audit/checkpoint<br/>crates/stratum-controller/src/api/admin.rs:142"]
+        BK["POST /api/v1/backup<br/>crates/stratum-controller/src/api/admin.rs:179"]
+    end
+    OPEN --> GATED --> CLAIM --> ADMIN
+    NF["anything else, or a wrong method, 404<br/>crates/stratum-controller/src/api/mod.rs:99"]
+```
+
+**What it shows.** Thirteen routes in four authorisation classes. Reads by the administrator use `authenticate_admin`; mutations use `authenticate_mutation`, which adds the stored-response lookup (`crates/stratum-controller/src/api/context.rs:131`, `crates/stratum-controller/src/api/context.rs:93`). The arrows show the order of increasing authority, not a call path.
+
+**Why it is this way.** E1.9 leaves only `/healthz`, `/readyz`, `/setup` and the schema open after binding (`docs/expectations/step-1.md:51`); the two same-origin setup assets were added so the content security policy needs no nonce (`docs/expectations/step-1.md:114`). The setup page is unauthenticated, so it shows the schema, the node DID, the status and the head revision number but no configured value and no absolute path (`crates/stratum-controller/src/api/setup.rs:7`).
+
+**Invariant:** after binding, preview runs only for the administrator: `preview` calls `authenticate_admin` whenever the store holds an administrator (`crates/stratum-controller/src/api/public.rs:67`, `crates/stratum-controller/src/api/public.rs:72`).
+
+## NODE-03.4 The order a configuration apply is checked in
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CL as client
+    participant AP as apply<br/>crates/stratum-controller/src/api/admin.rs:76
+    participant AM as authenticate_mutation<br/>crates/stratum-controller/src/api/context.rs:93
+    participant ST as store<br/>crates/stratum-controller/src/api/admin.rs:102
+    CL->>AP: POST apply, signed (crates/stratum-controller/src/api/admin.rs:79)
+    AP->>AM: verify signature, URL, method, payload (crates/stratum-controller/src/api/context.rs:104)
+    AM->>AM: authorise, require_admin, 403 otherwise (crates/stratum-controller/src/api/context.rs:106)
+    AM->>AM: stored response by event ID (crates/stratum-controller/src/api/context.rs:107)
+    AM-->>AP: Stored returns the exact stored bytes (crates/stratum-controller/src/api/admin.rs:80)
+    AP->>AP: body node must be this node, 403 (crates/stratum-controller/src/api/admin.rs:84)
+    AP->>AP: preview on the request's own base, 422 if invalid (crates/stratum-controller/src/api/admin.rs:91)
+    AP->>ST: apply_config decides staleness 409 and operation ID (crates/stratum-controller/src/api/admin.rs:103)
+    ST-->>AP: Fresh, or Replayed with the stored response (crates/stratum-controller/src/api/admin.rs:134)
+    Note over AM: a stale event with a stored response is re-verified<br/>at its own created_at and still authorised,<br/>crates/stratum-controller/src/api/context.rs:116
+```
+
+**What it shows.** Signature, administrator, stored response, `node`, preview against the request's base, then the store as the only judge of staleness and operation-ID reuse. A repeat outside the clock window gets its stored result only if everything but freshness still verifies and the signer still passes the administrator check.
+
+**Why it is this way.** This is the contract's order (`docs/expectations/step-1.md:148`) and its replay rule (`docs/expectations/step-1.md:151`). The administrator check now runs inside `authenticate_mutation` before the lookup (`crates/stratum-controller/src/api/context.rs:106`), so the order the round 3 review observed as reversed holds at this revision. The claim passes `no_authorisation` instead, because there is no administrator yet (`crates/stratum-controller/src/api/context.rs:157`).
+
+**Invariant:** an unseen request outside the ±60 s window is refused with the freshness error whoever signed it (`crates/stratum-controller/src/api/context.rs:123`).
+
+**Open:** a `base_revision` that does not exist yet is answered 409 "base revision does not exist" before any preview (`crates/stratum-controller/src/api/admin.rs:89`), although the contract says a request that is both stale and invalid gets 422 (`docs/expectations/step-1.md:148`); is a future revision "stale" in the contract's sense?
+
+**Debt:** a backup is built and published before the store admits its operation ID, so a crash between the rename and `record_operation` leaves a complete but unrecorded backup directory, and a retry with a fresh signature builds another and discards it (`crates/stratum-controller/src/api/admin.rs:164`, `crates/stratum-controller/src/api/admin.rs:235`). Detail is in FLOW-02.
+
+## NODE-03.5 How an applied revision becomes active
+
+```mermaid
+flowchart TB
+    CM["store commits the new revision<br/>crates/stratum-controller/src/api/admin.rs:102"]
+    RS["restored flag cleared in memory<br/>crates/stratum-controller/src/api/admin.rs:117"]
+    PJ["projection written, failure<br/>marks degraded projection<br/>crates/stratum-controller/src/api/bootstrap.rs:196"]
+    DF{"every field differing from the running<br/>document is live?<br/>crates/stratum-controller/src/api/admin.rs:98"}
+    SA["set_active_revision, outside<br/>the commit's transaction<br/>crates/stratum-controller/src/api/admin.rs:120"]
+    OK["running document replaced<br/>crates/stratum-controller/src/api/admin.rs:125"]
+    DG["degraded activation<br/>crates/stratum-controller/src/api/admin.rs:128"]
+    RR["restart_required true, head becomes<br/>active at next start<br/>crates/stratum-controller/src/boot.rs:162"]
+    CM --> RS --> PJ --> DF
+    DF -- "yes" --> SA
+    DF -- "no" --> RR
+    SA -- "ok" --> OK
+    SA -- "error" --> DG --> RR
+```
+
+**What it shows.** Activation is decided against the running document, not the base, using the strictest apply class among differing fields (`crates/stratum-controller/src/configs.rs:35`). A non-live change is committed but left inactive until the next start, when boot activates the head.
+
+**Why it is this way.** The contract's activation rule (`docs/expectations/step-1.md:147`): comparing with the running document means a restart-class change still pending from an earlier apply is not silently carried live by a later live-only one. The claim follows the same pattern for revision 1 (`crates/stratum-controller/src/api/bootstrap.rs:169`).
+
+**Tension (contract vs code):** the contract says the claim "activates revision 1 at once" (`docs/expectations/step-1.md:147`) and lists the claim, first revision, token consumption and audit record as one commit (`docs/expectations/step-1.md:50`), but activation is a separate store call after the claim's transaction (`crates/stratum-controller/src/api/bootstrap.rs:169`); if it fails the node runs on the seed with `degraded` until a restart activates the head (`crates/stratum-controller/src/boot.rs:162`). Recorded as accepted in the round 3 fix report, not moved into the transaction.
+
+**Debt:** the `activation` degraded reason is inserted on failure (`crates/stratum-controller/src/api/admin.rs:128`, `crates/stratum-controller/src/api/bootstrap.rs:177`) but nothing removes it; only `projection` is cleared on a later success (`crates/stratum-controller/src/api/bootstrap.rs:199`), so `/readyz` stays 503 until restart even after a later activation succeeds.
+
+## NODE-03.6 Readiness
+
+```mermaid
+stateDiagram-v2
+    [*] --> unconfigured
+    unconfigured --> ready
+    unconfigured --> degraded
+    ready --> degraded
+    degraded --> ready
+    degraded --> unconfigured
+    note right of unconfigured
+        200, no administrator bound
+        crates/stratum-controller/src/api/public.rs:44
+    end note
+    note right of ready
+        200, administrator bound
+        crates/stratum-controller/src/api/public.rs:42
+    end note
+    note right of degraded
+        503 while any reason is held, audit,
+        projection or activation
+        crates/stratum-controller/src/api/public.rs:39
+    end note
+```
+
+**What it shows.** `/readyz` checks the degraded set first, then whether an administrator is bound. It always carries the node DID and API version, the head and active revisions, the public hash only once a revision is active, and the `restored` flag (`crates/stratum-controller/src/api/public.rs:46`, `crates/stratum-controller/src/api/public.rs:59`). Image digests are covered in DEP-01.
+
+**Why it is this way.** E1.13 fixes the three statuses and fields (`docs/expectations/step-1.md:55`). `restored` is derived from the audit log, a `node.restored` record later than the last `config.applied` (`crates/stratum-controller/src/boot.rs:338`), so it survives restarts with no extra stored state (`docs/expectations/step-1.md:146`). Leaving `degraded` needs a restart for `audit` and `activation`; `projection` clears on the next successful write.
+
+**Open:** ADR D08 keeps federation egress off on a restored node until `verify-restore` passes and the operator enables it (`docs/design/ADR.md:14`); the controller reports `restored` but never reads `federation.egress_enabled` (`crates/stratum-node-config/src/schema.rs:502`), and the flag clears on any apply (`crates/stratum-controller/src/api/admin.rs:117`), not on a verified restore. Which step wires egress to it?
+
+## NODE-03.7 `stratum.toml` as a projection
+
+```mermaid
+flowchart TB
+    H{"head revision is 0?<br/>crates/stratum-controller/src/projection.rs:51"}
+    N["nothing to project"]
+    R["read the file, regular,<br/>at most twice the document cap<br/>crates/stratum-controller/src/projection.rs:65"]
+    EQ{"bytes equal the head text?<br/>crates/stratum-controller/src/projection.rs:66"}
+    W["atomic write, temp file, fsync, rename<br/>crates/stratum-controller/src/projection.rs:71"]
+    AU["audit config.projection_repaired<br/>with reason and revision<br/>crates/stratum-controller/src/projection.rs:76"]
+    H -- "yes" --> N
+    H -- "no" --> R --> EQ
+    EQ -- "yes" --> N
+    EQ -- "missing, differs or unreadable" --> W --> AU
+```
+
+**What it shows.** At boot the file is compared byte for byte with the head revision's stored text and rewritten when missing, different or unreadable, with an audit record naming why. After every commit the same text is written again (`crates/stratum-controller/src/api/bootstrap.rs:197`).
+
+**Why it is this way.** SQLite is authoritative and the file is a projection (`docs/expectations/step-1.md:30`, ADR D02 at `docs/design/ADR.md:8`); E1.5 requires a crash between commit and projection, or a hand edit, to be repaired from the store and noted.
+
+**Invariant:** the file is never read back as state: the only read compares it with the store's text, and an unbound node with no revision ignores it entirely, so a planted file cannot reopen bootstrap (`crates/stratum-controller/src/projection.rs:51`, `crates/stratum-controller/src/lib.rs:17`).
+
+## NODE-03.8 What the server holds in memory
+
+```mermaid
+classDiagram
+    class AppInner {
+        core Mutex of Core
+        signer NodeSigner
+        node_did DidNostr
+        state_dir PathBuf
+        max_body usize
+        server.rs:133
+    }
+    class Core {
+        store Store
+        runtime Runtime
+        server.rs:126
+    }
+    class Runtime {
+        running ConfigDocument
+        degraded set of reasons
+        restored bool
+        boot.rs:88
+    }
+    AppInner *-- Core
+    Core *-- Runtime
+    note for AppInner "every handler locks core on a blocking thread<br/>crates/stratum-controller/src/server.rs:154"
+```
+
+**What it shows.** The store and the runtime (running document, degraded reasons, restored flag) sit behind one mutex, so every request sees one consistent view; the signer and node DID sit outside it. A poisoned lock is taken over because every write is one SQLite transaction (`crates/stratum-controller/src/server.rs:151`).
+
+**Why it is this way.** One operator on loopback makes a single serialised writer cheap, and ADR D06 already constrains the controller to one writer (`docs/design/ADR.md:12`).
+
+**Tension (ADR D08 vs code):** ADR D08 describes the backup as a "brief write pause" (`docs/design/ADR.md:14`), but the backup handler builds the snapshot, encrypts the key and signs the manifest while holding the core lock (`crates/stratum-controller/src/api/admin.rs:177`, `crates/stratum-controller/src/api/admin.rs:207`), so reads, `/readyz` and the setup page also wait for the whole backup.

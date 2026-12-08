@@ -108,3 +108,7 @@ Left as they are, on purpose:
 ## Running it
 
 `deploy/host/stratum-hub.service` runs the daemon as root, hardened like the relay unit (and with `MemoryMax=2G`, `TasksMax=512`, `PrivateDevices`, `ProtectKernelLogs`, `ProtectClock`, `RestrictNamespaces`, `RestrictRealtime` and `SystemCallArchitectures=native`), sharing `StateDirectory=stratum-sidecars` with `stratum-sidecar-relay.service`; run both as the same user or systemd re-owns the directory at each start. The capability bounding set is `CAP_CHOWN CAP_SETUID CAP_SETGID`: the first gives sockets and server homes to their owners, the other two let the hub drop to a server's `user` and `group`; the child has none of them. Without root the daemon works when `socket_owner` is unset or equal to its own uid and no server names another `user`. To give sockets to another uid it needs `CAP_CHOWN`.
+
+## Host evidence
+
+A run as root on a real node, covering socket ownership (H7), the child's user and environment, and the credentials-file refusal: [docs/evidence/step-4b/hub-host-run.md](../evidence/step-4b/hub-host-run.md). The systemd unit and the per-server home are not yet exercised.
