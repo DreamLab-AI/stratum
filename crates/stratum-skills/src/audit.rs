@@ -179,7 +179,7 @@ pub(crate) fn audit_skill(dir: &Path) -> Result<SkillAudit> {
 
 /// Top-level `key: value` pairs of a leading `---` front-matter block. Folded
 /// (`>`) and literal (`|`) values are joined into one line.
-fn frontmatter(text: &str) -> BTreeMap<String, String> {
+pub(crate) fn frontmatter(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {
