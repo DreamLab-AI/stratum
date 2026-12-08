@@ -268,7 +268,10 @@ fn job_error(err: JobError) -> Refusal {
 /// The `authorise` step of `authenticate_mutation` for tenant routes: the
 /// signer is an `active` member; `suspended` is 403 `suspended`, anyone
 /// else 403. Runs before any stored response is looked up.
-fn require_active_member(store: &Store, verified: &VerifiedRequest) -> Result<(), ApiError> {
+pub(super) fn require_active_member(
+    store: &Store,
+    verified: &VerifiedRequest,
+) -> Result<(), ApiError> {
     match store.member(verified.signer()) {
         Ok(Some(member)) if member.state() == MemberState::Active => Ok(()),
         Ok(Some(member)) if member.state() == MemberState::Suspended => Err(ApiError::suspended()),

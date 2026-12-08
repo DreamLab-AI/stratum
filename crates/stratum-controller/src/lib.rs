@@ -345,6 +345,7 @@ mod federation;
 mod fsutil;
 mod keysync;
 mod listener;
+mod memory;
 mod pod;
 mod podarchive;
 mod poddata;

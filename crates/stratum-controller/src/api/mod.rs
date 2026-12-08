@@ -23,6 +23,7 @@ mod gate;
 mod installations;
 mod lifecycle;
 mod members;
+mod memory;
 mod policy;
 mod proxy;
 mod public;

@@ -1,0 +1,21 @@
+//! Step 4e controller tests: memory access from a federated node. A real
+//! `stratumd` on its own runtime with pods, the in-process
+//! `stratum-signer`, the stand-in pod server and the controller's
+//! `ManualClock`. Each test is named after the contract row (MG) it
+//! evidences.
+//!
+//! | Module | Covers |
+//! |---|---|
+//! | `common` | the Step 2 harness (`tests/step2/common.rs`), included as is |
+//! | `support` | a node with memory grants, peers and grant bodies |
+//! | `grants` | the grant routes: MG1 to MG7, MG9 |
+
+#[path = "../step2/common.rs"]
+#[expect(
+    dead_code,
+    reason = "the Step 2 harness is shared whole; Step 4e uses part of it"
+)]
+mod common;
+
+mod grants;
+mod support;

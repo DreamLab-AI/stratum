@@ -227,6 +227,7 @@ pub struct ServeOptions {
     signer_retry_base: Duration,
     app_key_fault: Option<AppKeyFault>,
     federation_ca_file: Option<PathBuf>,
+    memory_grant_dir: Option<PathBuf>,
 }
 
 impl ServeOptions {
@@ -254,7 +255,19 @@ impl ServeOptions {
             signer_retry_base: SIGNER_RETRY_BASE,
             app_key_fault: None,
             federation_ca_file: None,
+            memory_grant_dir: None,
         }
+    }
+
+    /// Enables memory grants (Step 4e): the directory under which each
+    /// member's read-only memory grant socket is
+    /// `<dir>/<member hex>/memory-grant.sock`. Without it, grant creation
+    /// is refused and every federated memory request answers
+    /// `unavailable`.
+    #[must_use]
+    pub fn with_memory_grant_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.memory_grant_dir = Some(dir.into());
+        self
     }
 
     /// Configures the CA certificate bundle (PEM) trusted for TLS 1.3 LAN
@@ -514,6 +527,8 @@ pub(crate) struct AppInner {
     pub(crate) federation_tls: Option<Arc<rustls::ClientConfig>>,
     /// Wakes the federation outbox/subscription worker on peer or outbox changes.
     pub(crate) federation_wake: Arc<Notify>,
+    /// Memory grants (Step 4e): the grant sockets and their limits.
+    pub(crate) memory: crate::memory::Memory,
     /// Becomes `true` once shutdown starts; background tasks, long polls
     /// and drain waits watch it.
     pub(crate) shutdown: watch::Sender<bool>,
@@ -920,6 +935,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         session_revocations: broadcast::channel(64).0,
         federation_tls,
         federation_wake: Arc::new(Notify::new()),
+        memory: crate::memory::Memory::new(options.memory_grant_dir.clone()),
         shutdown,
         state_lock: Mutex::new(Some(state_lock)),
     }));
