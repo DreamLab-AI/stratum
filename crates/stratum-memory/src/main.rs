@@ -69,6 +69,7 @@ enum SchemaArg {
 
 #[derive(Debug, Parser)]
 #[command(
+    version,
     name = "stratum-memory",
     about = "Per-tenant external memory MCP sidecar backed by RuVector Postgres"
 )]
@@ -124,6 +125,17 @@ struct Args {
         value_parser = clap::builder::FalseyValueParser::new()
     )]
     unsafe_shared_writes: bool,
+    /// State that this database is this server's own: nothing else writes it.
+    /// A table in the `agentbox` layout is otherwise taken to be a corpus
+    /// another server governs and is read-only (decision D16); the layout
+    /// alone cannot say who owns it. For a member's private database.
+    #[arg(
+        long,
+        env = "STRATUM_MEMORY_OWN_DATABASE",
+        value_parser = clap::builder::FalseyValueParser::new(),
+        conflicts_with = "unsafe_shared_writes"
+    )]
+    own_database: bool,
     /// Comma-separated namespaces that `"*"` excludes in `agentbox` mode
     /// (default `ruvnet-kb,governance-precedents`; an empty value means the default).
     #[arg(
@@ -182,6 +194,8 @@ async fn main() -> anyhow::Result<()> {
         source_type: args.source_type,
         shared_writes: if args.unsafe_shared_writes {
             SharedWrites::Unsafe
+        } else if args.own_database {
+            SharedWrites::Owned
         } else {
             SharedWrites::Refused
         },
@@ -824,6 +838,7 @@ async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
         "writes_enabled": writes_enabled(state.schema_mode, state.shared_writes),
         "read_only": !writes_enabled(state.schema_mode, state.shared_writes),
         "unsafe_shared_writes": state.shared_writes == SharedWrites::Unsafe,
+        "own_database": state.shared_writes == SharedWrites::Owned,
         "protected_namespaces": if state.schema_mode == SchemaMode::AgentBox {
             json!(state.protected_namespaces)
         } else {
@@ -989,6 +1004,23 @@ mod tests {
         let on = Args::try_parse_from(BASE.into_iter().chain(["--unsafe-shared-writes"]))
             .expect("flag parses");
         assert!(on.unsafe_shared_writes, "flag turns it on");
+    }
+
+    #[test]
+    fn own_database_defaults_off_parses_on_and_excludes_the_unsafe_flag() {
+        let off = Args::try_parse_from(BASE).expect("base args parse");
+        assert!(!off.own_database, "default: an agentbox table is not ours");
+        let on =
+            Args::try_parse_from(BASE.into_iter().chain(["--own-database"])).expect("flag parses");
+        assert!(on.own_database && !on.unsafe_shared_writes);
+        assert!(
+            Args::try_parse_from(
+                BASE.into_iter()
+                    .chain(["--own-database", "--unsafe-shared-writes"])
+            )
+            .is_err(),
+            "the two statements contradict each other"
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/stratum-hero.svg" alt="Stratum, personal data pods on a shared host. Pre-release 0.1.0-alpha.10, loopback and LAN only. Verified on a host: steps 0 to 4a and step 4b slice 1. Built and awaiting its host run: the workspace profile and the MCP hub. Planned: the model gateway, the public origin and step 5." width="100%">
+  <img src="assets/stratum-hero.svg" alt="Stratum, personal data pods on a shared host. Pre-release 0.1.0-alpha.11, loopback and LAN only. Verified on a host: steps 0 to 4a and step 4b slice 1. Built and awaiting its host run: the workspace profile and the MCP hub. Planned: the model gateway, the public origin and step 5." width="100%">
 </p>
 
 Stratum lets a group run applications and interactive coding workspaces on one machine while each member controls access to their own data. The operator invites members and approves the software the node can run. Each member brings a Nostr key, gets a personal [Solid pod](https://solidproject.org/), and decides which applications may read or write which parts of it. Stratum is written in Rust and is in alpha: it runs on loopback, and nodes talk to each other only over a private local area network (LAN).

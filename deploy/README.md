@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.10 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.11 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -128,6 +128,14 @@ curl -s http://127.0.0.1:7460/readyz
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
 
+## Upgrading from `0.1.0-alpha.10`
+
+`0.1.0-alpha.11` is a fix release found by the first host run of alpha.10. Nothing in the schema, the protocol or the published crates' interfaces changes.
+
+- **`stratum-hub` now works under its shipped unit.** The alpha.10 hub never started there, and with that fixed refused every per-connection session after the first. Replace the binary and restart the service (`systemctl restart`; `enable --now` leaves a running unit alone).
+- **`stratum-memory --own-database`.** A member's private database that carries the `agentbox` table layout is read-only unless the sidecar is started with this flag (see the alpha.8 notes below). A sidecar from before `0.1.0-alpha.9` does not answer with `success`, and the decline recorder rightly does not count such an answer as stored, so upgrade the sidecars with the workspace image.
+- `stratum-skills` and `stratum-memory` answer `--version`.
+
 ## Upgrading from `0.1.0-alpha.9`
 
 `0.1.0-alpha.10` adds the decline recorder (`stratum-floor`), declared workspace tabs (`stratum-sessions`), the finished member skill store, the model gateway (`stratum-gateway`, optional and off unless configured) and meta as an opt-in profile feature. The schema (v5), the federation protocol and the published crates' interfaces are unchanged, so a node with no workhorse workspace needs only the new images. None of these has had its run on a host.
@@ -142,7 +150,7 @@ The apply writes `canonical-origin` into the control directory, and the pod serv
 `0.1.0-alpha.9` adds the workspace profile and the MCP hub, and stops `stratum-memory` writing to a shared memory corpus it does not own. The controller, signer, gate, pod, runner, schema (v5) and the published crates' interfaces are unchanged, so a node with no workhorse workspace needs only the new images.
 
 1. Load the new images and bring both projects up from the alpha.9 `deploy/` directory with the same env files and overlays.
-2. **`stratum-memory` on a shared schema is now read-only.** Where the memory sidecar is pointed at an existing corpus (`agentbox` schema mode), `memory_store` and `memory_delete` are refused with `success: false`; reads hide expired rows, and the namespace `"*"` leaves out the protected namespaces. Writes belong to the corpus's own governed server, reached through the hub (below). `--unsafe-shared-writes` restores the old behaviour and logs a warning at start. A memory sidecar on its own `stratum` schema is unaffected. Reading a shared schema needs PostgreSQL 16 or later.
+2. **`stratum-memory` on a shared schema is now read-only.** Where the memory sidecar is pointed at an existing corpus (`agentbox` schema mode), `memory_store` and `memory_delete` are refused with `success: false`; reads hide expired rows, and the namespace `"*"` leaves out the protected namespaces. Writes belong to the corpus's own governed server, reached through the hub (below). `--unsafe-shared-writes` restores the old behaviour and logs a warning at start. A memory sidecar on its own `stratum` schema is unaffected. A member's private database that carries the `agentbox` layout is **not** recognised as the server's own by its layout: from `0.1.0-alpha.11` start that sidecar with `--own-database`, or its writes are refused. Reading a shared schema needs PostgreSQL 16 or later.
 3. **Workhorse workspaces** need a rebuilt workspace image (the projector, the attach script and `/etc/stratum/profile.toml` are baked in) and, for the servers the node's hub runs, `stratum-hub` on the host: see [Host side](#host-side), step 6. The eight servers that `deploy/workhorse/mcp.json` used to point at a relayed `agentbox-hub` are now the profile feature `hub-services` at `http://stratum-hub:9720/<name>/mcp`; the skill catalogue's sidecar name changed with it, so rebuild the skill store too. Until the hub answers, that feature is left out and `/workspace/.stratum/projection-report.json` says why.
 4. The projector's state file is migrated on the first attach: what the earlier version wrote stays owned by the projector, and what the member added stays theirs.
 
@@ -200,19 +208,19 @@ The runner refuses to start if the tenant daemon reports `live-restore` on, a cg
 The report application and the test probe are job images, built from this repository on the node's daemon and loaded into the tenant daemon by the administrator, as the tenant daemon user (contract, "Catalogue, manifest, consent"; host preparation item 8, which `prepare --image` also does):
 
 ```sh
-docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.10 .
-docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.10 .
-docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.10
-docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.10
+docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.11 .
+docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.11 .
+docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.11
+docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.11
 # then, as the tenant daemon user:
 docker load -i <archives>/report.tar
-docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.10   # the image ID to approve
+docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.11   # the image ID to approve
 ```
 
 Neither image declares a `VOLUME` (the runner and approval refuse one that does). Each has a manifest in `crates/stratum-report/manifests/` (`report.json`, `probe.json`); its `image_id` is a zero digest until the image is built. Put the loaded image's ID in before approving:
 
 ```sh
-jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.10)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
+jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.11)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
 stratum --key-file ./operator.nsec application add <manifest out>
 ```
 

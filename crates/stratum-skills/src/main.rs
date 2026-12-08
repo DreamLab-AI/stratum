@@ -45,6 +45,7 @@ use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
+    version,
     name = "stratum-skills",
     about = "Audit, build, project and check a node's skill store"
 )]

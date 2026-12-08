@@ -32,6 +32,8 @@ The reasons are the findings the inventory made against writing the shared table
 
 **The opt-in.** `--unsafe-shared-writes` (`STRATUM_MEMORY_UNSAFE_SHARED_WRITES`) lifts the refusal. It bypasses the decision, is unsupported, and logs a warning at start. The supported write route is the governed memory service. `memory_health` reports `schema_mode`, `writes_enabled`, `read_only`, `unsafe_shared_writes` and, in `agentbox` mode, `protected_namespaces`.
 
+**A database of the server's own.** The table's layout does not say who governs it: a member's private database can carry the `agentbox` layout too (found on a host, where an upgrade would have made a member's own store refuse every write). `--own-database` (`STRATUM_MEMORY_OWN_DATABASE`) is the operator's statement that nothing else writes this database; writes are then taken, `memory_health` reports `own_database: true`, and no warning is logged. It cannot be combined with `--unsafe-shared-writes`. Decision D16 still holds, since there is one writer. Do not set it on a corpus another server writes.
+
 ## Results
 
 Every tool result has `"success": true` or `"success": false` in its structured body. The body is sent both as `structuredContent` and as the JSON text content; failures also set `isError`. Existing fields are unchanged. The one non-additive change is that an error's text content is now a JSON object whose `error` field holds the message the plain text used to carry. A downstream hook that treats a store as failed only on `success === false` now sees every failure.

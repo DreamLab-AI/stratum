@@ -42,6 +42,10 @@ pub(crate) enum SharedWrites {
     Refused,
     /// `--unsafe-shared-writes`: decision D16 bypassed, unsupported.
     Unsafe,
+    /// `--own-database`: the operator states that this database is this
+    /// server's own and nothing else writes it, so the table's layout says
+    /// nothing about who governs it. Decision D16 holds: one writer.
+    Owned,
 }
 
 /// A call refused by policy before any query ran.
@@ -58,7 +62,8 @@ impl fmt::Display for Refusal {
         write!(
             f,
             "{} refused: the shared {} schema is read-only in this server (decision D16). \
-             Write through the governed memory service instead.",
+             Write through the governed memory service instead. If this database is this \
+             server's own and nothing else writes it, the operator starts it with --own-database.",
             self.tool,
             self.schema_mode.as_str()
         )
@@ -76,7 +81,7 @@ pub(crate) fn is_write_tool(tool: &str) -> bool {
 pub(crate) const fn writes_enabled(mode: SchemaMode, shared: SharedWrites) -> bool {
     match mode {
         SchemaMode::Stratum => true,
-        SchemaMode::AgentBox => matches!(shared, SharedWrites::Unsafe),
+        SchemaMode::AgentBox => matches!(shared, SharedWrites::Unsafe | SharedWrites::Owned),
     }
 }
 
@@ -396,6 +401,14 @@ mod tests {
             "flag enables"
         );
         assert!(
+            writes_enabled(SchemaMode::AgentBox, SharedWrites::Owned),
+            "a database declared the server's own takes writes"
+        );
+        assert!(
+            admit(SchemaMode::AgentBox, SharedWrites::Owned, "memory_store").is_ok(),
+            "and a store is admitted there"
+        );
+        assert!(
             !writes_enabled(SchemaMode::AgentBox, SharedWrites::Refused),
             "default off"
         );
@@ -403,7 +416,11 @@ mod tests {
 
     #[test]
     fn stratum_writes_are_unchanged() {
-        for flag in [SharedWrites::Refused, SharedWrites::Unsafe] {
+        for flag in [
+            SharedWrites::Refused,
+            SharedWrites::Unsafe,
+            SharedWrites::Owned,
+        ] {
             for tool in ["memory_store", "memory_delete"] {
                 assert!(
                     admit(SchemaMode::Stratum, flag, tool).is_ok(),
