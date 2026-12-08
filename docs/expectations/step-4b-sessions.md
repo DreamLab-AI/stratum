@@ -74,7 +74,7 @@ Left out, with the reason:
 
 | # | Expectation | Checked by |
 |---|---|---|
-| T27 | In a real workspace on an image that carries the binary, the first `stratum attach` shows the eight tabs with `alpha` current, and every tab has the proxy variables, the memory socket variable and the secrets file's names. Detaching and attaching again changes nothing. | host |
+| T27 | In a real workspace on an image that carries the binary, the first `stratum attach` shows the eight tabs with `alpha` current, and every tab has the proxy variables, the memory socket variable and the secrets file's names. Detaching and attaching again changes nothing. | host: passed except the secrets names, [record](../evidence/step-4b/alpha10-host-run.md) |
 | T28 | A member declaration written in the workspace takes effect at the first attach after the worker restarts, takes effect at once with `stratum-sessions apply` and `apply --reorder`, and is still there after the worker restarts. | host |
 | T29 | T16 to T21 hold on the tmux the image ships (Debian bookworm, 3.3a). | host |
 | T30 | On an image without the binary, an attach still seeds the eight tabs. | host |

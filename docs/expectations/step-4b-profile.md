@@ -57,7 +57,7 @@ Left out, with where it goes:
 | H5 | Closing a per-connection socket ends its child. Two connections get two processes. A connection over the configured limit is closed at once. | tests |
 | H6 | An oversized request is refused. Logs carry names, sizes and durations and no request or response content. | tests |
 | H7 | Only the configured uid can connect to a hub socket. | host: passed, [record](../evidence/step-4b/hub-host-run.md) |
-| H8 | From inside a workspace, every server the profile names answers a tool listing, and no projected entry points at a service outside the node's own hub and relay. | host |
+| H8 | From inside a workspace, every server the profile names answers a tool listing, and no projected entry points at a service outside the node's own hub and relay. | host: first half passed, second half does not hold as written (one external HTTPS entry), [record](../evidence/step-4b/alpha10-host-run.md) |
 
 ## Floor tier (`stratum-runner`)
 
@@ -65,7 +65,7 @@ Left out, with where it goes:
 |---|---|---|
 | F1 | With a floor file set, every workspace container has it read-only at the managed-policy path and the neutral path; a job container has neither; nothing else about the container changes. | tests |
 | F2 | The runner refuses to start on a floor file that is missing, empty, over 64 KiB, not a regular file, or writable by group or others, and never prints its content. | tests |
-| F3 | In a real workspace the harness loads the floor in a session and a subagent, and the member cannot change or unmount it. | host |
+| F3 | In a real workspace the harness loads the floor in a session and a subagent, and the member cannot change or unmount it. | host: mount and immutability shown, harness loading not checked, [record](../evidence/step-4b/alpha10-host-run.md) |
 
 ## Decline recorder (`stratum-floor`)
 
@@ -107,7 +107,7 @@ What the recorder does not do, stated so that nobody relies on it:
 |---|---|---|
 | S1 | With a member skill root set, each workspace container has its own slot's directory read-write at the member store path and the variable naming it; no other member's directory is mounted there; a job container has neither; nothing else about the container changes. | tests |
 | S2 | A member skill that takes a reviewed skill's name is refused by `add`, and one written into the store directly is hidden and reported: the reviewed skill is the one served. | tests |
-| S3 | In a real workspace, a skill added with `stratum-skills add` is found by `skills_search` there within a minute, and is still found after the workspace is restarted. | host |
+| S3 | In a real workspace, a skill added with `stratum-skills add` is found by `skills_search` there within a minute, and is still found after the workspace is restarted. | host: first half passed, restart not checked, [record](../evidence/step-4b/alpha10-host-run.md) |
 | S4 | Where there is a member store, `check` judges member skills by the same probes as reviewed ones, and every skill in its JSON and Markdown reports carries its origin, decided by the store it was read from and never by what an index claims. A member skill that takes a reviewed skill's name is left out and listed as a clash. A member index that cannot be read is noted and the reviewed skills are still checked. | tests |
 | S5 | A member index entry that names a requirement which is not a plain name is left out and noted by every reader (`serve`, `check`, `project`), so nothing a member wrote reaches a probe or a report as anything but a plain name. | tests |
 | S6 | With no member store named, or nothing at the path named (an empty directory, as in a workspace image with nothing mounted there), `check` and `project` write what they wrote before: the same report keys, the same Markdown, and the same harness files, ledger and projection report, byte for byte. | tests |
@@ -126,8 +126,8 @@ What the recorder does not do, stated so that nobody relies on it:
 | M2 | Every failed tool call returns `success: false` and every successful one `success: true`, in both modes. | tests |
 | M3 | In `agentbox` mode an expired row is not returned, and `"*"` means every namespace except the protected ones. | tests |
 | M4 | With an embedder configured, a store whose embedding fails writes nothing. | tests |
-| M5 | From inside a workspace, a key written by the governed server elsewhere is retrieved with its metadata intact. | host |
-| M6 | A key written from the workspace through the hub is found by semantic search from the governed server's other clients. | host |
+| M5 | From inside a workspace, a key written by the governed server elsewhere is retrieved with its metadata intact. | host: value retrieved, metadata not inspected, [record](../evidence/step-4b/alpha10-host-run.md) |
+| M6 | A key written from the workspace through the hub is found by semantic search from the governed server's other clients. | host: passed, [record](../evidence/step-4b/alpha10-host-run.md) |
 | M7 | A write to a protected namespace from the workspace is refused. | host |
 | M8 | A forced store failure reaches the decline recorder as a failure. The recorder's half is D5 and D6 (tests) and D16 (host). | host |
-| M9 | The workspace holds no database password and has no route to the database. | host |
+| M9 | The workspace holds no database password and has no route to the database. | host: passed, [record](../evidence/step-4b/alpha10-host-run.md) |
