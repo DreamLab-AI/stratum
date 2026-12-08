@@ -2,7 +2,7 @@
 
 A node's configuration has 25 fields. If you would rather talk it through with a model than read the schema, `stratum guide` lets a model in a harness you already use propose values, while the checking and the applying stay with `stratum` and with you.
 
-**Status: built, not run on a host.** The commands are in the client and tested against its fake node, which previews and applies with the library the controller uses. Nothing here has been run against a real `stratumd` or with a real model. The [contract](expectations/guided-setup.md) says which cases are tested (GS1 to GS14, GS17, GS18) and which need a host (GS15, GS16).
+**Status: built and run on a host.** The commands are in the client, tested against its fake node, and were run against a live node on 8 December 2026: [record](evidence/guided-setup/host-run.md). They are on `main`, not yet in a published release.
 
 Stratum starts no model, holds no model credential and makes no network call for this beyond the loopback requests to your node. A node configured this way is identical to one configured with `stratum config apply --set`.
 
