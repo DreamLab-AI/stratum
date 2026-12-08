@@ -162,6 +162,56 @@ pub struct GateState {
     pub tamper_next_put: HashMap<String, Vec<u8>>,
     /// The scripted controller behind the tenant routes.
     pub apps: Apps,
+    /// The scripted controller behind the Step 4e memory routes.
+    pub memory: MemoryRoutes,
+}
+
+/// The scripted controller behind the Step 4e member routes: grants on this
+/// node, and requests its members carry to a granting node with their
+/// answers, in the node-core wire shapes.
+#[derive(Default)]
+pub struct MemoryRoutes {
+    /// Every grant, oldest first, as `MemoryGrantView` JSON.
+    pub grants: Vec<Json>,
+    /// Requests carried to a peer, by rumor ID.
+    pub remote: BTreeMap<String, RemoteEntry>,
+    /// Every `RemoteMemoryRequest` body received, parsed, with its signer.
+    pub asked: Vec<(DidNostr, Json)>,
+    /// How each new request is answered.
+    pub script: RemoteScript,
+    /// Refuse the next grant with (status, code, message).
+    pub refuse_grant: Option<(u16, String, String)>,
+}
+
+/// How the scripted node answers a request it carried.
+#[derive(Debug, Clone, Default)]
+pub enum RemoteOutcome {
+    /// Never answered while the test runs.
+    #[default]
+    Pending,
+    /// Answered with this `MemoryAnswer` JSON.
+    Answered(Json),
+    /// Expired with no answer.
+    Expired,
+}
+
+/// The answer each new request gets, after `pending_polls` reads that
+/// show it pending.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteScript {
+    pub pending_polls: u32,
+    pub outcome: RemoteOutcome,
+}
+
+/// One request a member asked the scripted node to carry.
+#[derive(Debug, Clone)]
+pub struct RemoteEntry {
+    pub member: DidNostr,
+    pub peer: DidNostr,
+    pub polls_left: u32,
+    pub outcome: RemoteOutcome,
+    /// An answer is shown once; the row is then gone.
+    pub read: bool,
 }
 
 /// The scripted controller behind the Step 3b-2 tenant routes: the
@@ -259,6 +309,7 @@ impl StandInGate {
             swap_after_gets: HashMap::new(),
             tamper_next_put: HashMap::new(),
             apps: Apps::default(),
+            memory: MemoryRoutes::default(),
         }));
         let st = Arc::clone(&state);
         thread::spawn(move || {
@@ -781,7 +832,10 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
                 "pod_url": format!("{origin}/pods/{}/", signer.to_hex()),
             })))
         }
-        _ if path == "/api/v1/catalogue" || path.starts_with("/api/v1/installations") => {
+        _ if path == "/api/v1/catalogue"
+            || path.starts_with("/api/v1/installations")
+            || path.starts_with("/api/v1/memory/") =>
+        {
             Some(tenant(req, st, &path))
         }
         _ if path.starts_with("/pods/") => Some(pod(req, st, &path)),
@@ -1160,6 +1214,7 @@ fn tenant(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
             }
             ok_json(&view)
         }
+        ("GET", ["memory", ..]) => memory_get(st, &parts, signer),
         ("GET", ["installations", id, "jobs"]) => {
             let Some(inst) = owned(st, id, signer) else {
                 return envelope(404, "not_found", "no such installation");
@@ -1205,9 +1260,9 @@ fn tenant_post(
     signer: DidNostr,
     body: &Json,
 ) -> Reply {
-    let _ = req;
     let parts: Vec<&str> = path.trim_start_matches("/api/v1/").split('/').collect();
     match parts.as_slice() {
+        ["memory", ..] => memory_post(req, st, &parts, signer, body),
         ["installations"] => {
             let application = body["application"].as_str().unwrap_or("").to_owned();
             let Some((_, manifest)) = st
@@ -1360,6 +1415,142 @@ fn tenant_post(
                 }
                 _ => envelope(404, "not_found", "no such route"),
             }
+        }
+        _ => envelope(404, "not_found", "no such route"),
+    }
+}
+
+/// The memory `POST` routes: create and revoke a grant, carry a request.
+fn memory_post(
+    req: &GateRequest,
+    st: &mut GateState,
+    parts: &[&str],
+    signer: DidNostr,
+    body: &Json,
+) -> Reply {
+    if body["node"] != json!(st.node) {
+        return envelope(400, "bad_request", "node does not name this node");
+    }
+    let at = now().as_secs();
+    match parts {
+        ["memory", "grants"] => {
+            if let Some((status, code, message)) = st.memory.refuse_grant.take() {
+                return envelope(status, &code, &message);
+            }
+            let mut namespaces: Vec<String> = body["namespaces"]
+                .as_array()
+                .map(|names| {
+                    names
+                        .iter()
+                        .filter_map(|name| name.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            namespaces.sort_unstable();
+            namespaces.dedup();
+            for grant in &mut st.memory.grants {
+                if grant["grantor"] == json!(signer)
+                    && grant["peer"] == body["peer"]
+                    && grant["grantee"] == body["grantee"]
+                    && grant["state"] == "active"
+                {
+                    grant["state"] = json!("revoked");
+                    grant["revoked_reason"] = json!("replaced");
+                }
+            }
+            let view = json!({
+                "grant_id": req.event_id.clone().unwrap_or_default(),
+                "grantor": signer,
+                "peer": body["peer"],
+                "grantee": body["grantee"],
+                "namespaces": namespaces,
+                "access": body["access"],
+                "expires_at": body["expires_at"],
+                "state": "active",
+                "created_at": at,
+                "updated_at": at,
+            });
+            st.memory.grants.push(view.clone());
+            ok_json(&view)
+        }
+        ["memory", "grants", id, "revoke"] => {
+            let Some(grant) =
+                st.memory.grants.iter_mut().find(|grant| {
+                    grant["grant_id"] == json!(id) && grant["grantor"] == json!(signer)
+                })
+            else {
+                return envelope(404, "not_found", "no such grant");
+            };
+            if grant["state"] == "revoked" {
+                return envelope(409, "conflict", "memory grant is already revoked");
+            }
+            grant["state"] = json!("revoked");
+            grant["revoked_reason"] = json!("member");
+            grant["updated_at"] = json!(at);
+            ok_json(grant)
+        }
+        ["memory", "remote"] => {
+            st.memory.asked.push((signer, body.clone()));
+            let rumor =
+                Sha256Digest::of(req.event_id.as_deref().unwrap_or("").as_bytes()).to_string();
+            let Ok(peer) = serde_json::from_value::<DidNostr>(body["peer"].clone()) else {
+                return envelope(400, "bad_request", "peer is not a did:nostr");
+            };
+            let script = st.memory.script.clone();
+            st.memory.remote.insert(
+                rumor.clone(),
+                RemoteEntry {
+                    member: signer,
+                    peer,
+                    polls_left: script.pending_polls,
+                    outcome: script.outcome,
+                    read: false,
+                },
+            );
+            json_reply(202, json!({"rumor_id": rumor, "peer": peer}).to_string())
+        }
+        _ => envelope(404, "not_found", "no such route"),
+    }
+}
+
+/// The memory `GET` routes: the signer's grants, and a carried request.
+fn memory_get(st: &mut GateState, parts: &[&str], signer: DidNostr) -> Reply {
+    match parts {
+        ["memory", "grants"] => {
+            let grants: Vec<Json> = st
+                .memory
+                .grants
+                .iter()
+                .rev()
+                .filter(|grant| grant["grantor"] == json!(signer))
+                .cloned()
+                .collect();
+            ok_json(&json!({ "grants": grants }))
+        }
+        ["memory", "remote", rumor] => {
+            let Some(entry) = st
+                .memory
+                .remote
+                .get_mut(*rumor)
+                .filter(|entry| entry.member == signer && !entry.read)
+            else {
+                return envelope(404, "not_found", "no such request");
+            };
+            let mut view = json!({"rumor_id": rumor, "peer": entry.peer, "state": "pending"});
+            if entry.polls_left > 0 {
+                entry.polls_left -= 1;
+                return ok_json(&view);
+            }
+            match &entry.outcome {
+                RemoteOutcome::Pending => {}
+                RemoteOutcome::Answered(answer) => {
+                    view["state"] = json!("answered");
+                    view["answer"] = answer.clone();
+                    entry.read = true;
+                }
+                RemoteOutcome::Expired => view["state"] = json!("expired"),
+            }
+            ok_json(&view)
         }
         _ => envelope(404, "not_found", "no such route"),
     }

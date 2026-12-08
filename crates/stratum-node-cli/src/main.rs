@@ -12,14 +12,16 @@ use clap::{Args, Parser, Subcommand};
 use stratum_node_cli::{
     exit, parse_duration, ApplicationAction, ApplyOptions, AttachOptions, CanonicalOrigin,
     CliError, Confirmation, ConnectAddress, ExportOptions, FederationAddPeerOptions,
-    FederationSendOptions, GateTarget, GuideApplyOptions, GuideCheckOptions, GuideDescribeOptions,
-    InstallOptions, InviteOptions, JoinOptions, KeyExchange, LoopbackUrl, Output, OutputFormat,
-    ProfileInitOptions, PutOptions, RemoveOptions, Scheme, Session, SetupOptions, SuspendOptions,
-    TlsOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    FederationSendOptions, GateTarget, GrantExpiry, GuideApplyOptions, GuideCheckOptions,
+    GuideDescribeOptions, InstallOptions, InviteOptions, JoinOptions, KeyExchange, LoopbackUrl,
+    MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output, OutputFormat, ProfileInitOptions,
+    PutOptions, RemoveOptions, Scheme, Session, SetupOptions, SuspendOptions, TlsOptions,
+    WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{
-    ApplicationId, DidNostr, FederationDirection, InstallationId, InvitationId, Sha256Digest,
-    WorkspaceMode, DEFAULT_FEDERATION_KIND, DEFAULT_SESSION_NAME,
+    ApplicationId, DidNostr, EventId, FederationDirection, InstallationId, InvitationId,
+    Sha256Digest, UnixTime, WorkspaceMode, DEFAULT_FEDERATION_KIND, DEFAULT_SESSION_NAME,
+    MEMORY_REMOTE_PENDING_SECS,
 };
 
 /// The exit-code table shown at the end of `--help`.
@@ -37,7 +39,8 @@ Exit codes:
       an offered grant the manifest does not render), or an ACL that would
       give an application acl:Control
    8  a bounded wait ran out: join (pod not provisioned within --wait-secs;
-      rerun to continue) or member suspend --wait (not yet enforced)
+      rerun to continue), member suspend --wait (not yet enforced) or
+      memory remote (no answer yet; memory remote show reads it later)
    9  export: written, but entries changed, vanished or were skipped
   10  bad_request            11  unauthorized          12  forbidden
   13  not_found              14  conflict              15  payload_too_large
@@ -65,6 +68,11 @@ Exit codes:
   51  guide: the proposal or plan file was refused by a local check
       (nothing about it was sent)
   52  guide apply: the plan is stale (nothing was applied)
+  53  memory remote: the granting node answered refused
+  54  memory remote: stale (the signed request was over 60 s old on arrival)
+  55  memory remote: busy (over 30 requests a minute on the grant)
+  56  memory remote: unavailable (the grantor's memory could not be read)
+  57  memory remote: no answer within 120 s of sending (expired)
   64  invalid command line
 
 Server errors are printed as `code: message`.";
@@ -73,7 +81,7 @@ Server errors are printed as `code: message`.";
 ///
 /// Administrator commands talk to the node's loopback API (--url) over plain
 /// HTTP and sign requests with the operator's Nostr key. Tenant commands
-/// (join, pod, export, profile, app, attach) reach the node's gate and sign
+/// (join, pod, export, profile, app, attach, memory) reach the node's gate and sign
 /// with the tenant's own key: over TLS 1.3 at an https:// --origin, or over
 /// plain HTTP at a loopback --connect on the node's own host. `profile show`
 /// needs no key at all.
@@ -234,6 +242,202 @@ enum Command {
         #[command(subcommand)]
         command: FederationCommand,
     },
+    /// Grant a principal on a trusted peer node read access to your memory,
+    /// and ask a peer's member for theirs under a grant to your key
+    /// (tenant).
+    ///
+    /// Requests and answers travel between the two nodes as federation
+    /// messages of kinds 24510 and 24511 (provisional numbers); both nodes'
+    /// administrators must trust each other for both kinds, in both
+    /// directions.
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryCommand {
+    /// Create, list and revoke your grants of read access to your memory.
+    Grant {
+        #[command(subcommand)]
+        command: MemoryGrantCommand,
+    },
+    /// Ask a granting node, through your own node, under a grant made to
+    /// your key; or read the answer to a request you sent.
+    Remote {
+        #[command(subcommand)]
+        command: MemoryRemoteCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryGrantCommand {
+    /// Grant a principal on a trusted peer node read access to named
+    /// namespaces of your memory until an expiry (at most 90 days).
+    ///
+    /// The grant replaces any live grant of yours to the same peer and
+    /// grantee; you hold at most 32. Before asking, it says what a grant
+    /// cannot promise: if the peer node holds the grantee's key it is the
+    /// grantee, and answers rest in plaintext on the asking node, readable
+    /// by its operator, for up to ten minutes. Prints the grant and the
+    /// command the grantee runs.
+    Create(MemoryGrantArgs),
+    /// List your grants, live and revoked, newest first (at most 64).
+    List {
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Revoke one of your grants: the next request under it is refused.
+    Revoke(MemoryRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+struct MemoryGrantArgs {
+    /// The trusted peer node the grantee asks through (did:nostr). Your
+    /// node's administrator must trust it in both directions for kinds
+    /// 24510 and 24511.
+    #[arg(long, value_name = "DID")]
+    peer: DidNostr,
+
+    /// The principal on that node: the key that signs each request
+    /// (did:nostr).
+    #[arg(long, value_name = "DID")]
+    grantee: DidNostr,
+
+    /// A namespace granted; repeat for more (1 to 16, each 1 to 128 bytes,
+    /// never "*").
+    #[arg(long = "namespace", value_name = "NAME", required = true)]
+    namespaces: Vec<String>,
+
+    /// How long the grant lasts: seconds, or a number with s, m, h or d (at
+    /// most 90d).
+    #[arg(
+        long,
+        value_name = "DURATION",
+        value_parser = parse_duration,
+        required_unless_present = "expires_at",
+        conflicts_with = "expires_at"
+    )]
+    expires_in: Option<Duration>,
+
+    /// When the grant ends, as Unix time. To retry with --operation-id,
+    /// pass the value the first run printed, so the same request is sent.
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    expires_at: Option<u64>,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Grant without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct MemoryRevokeArgs {
+    /// The grant (64 hexadecimal characters), as `memory grant list` shows
+    /// it.
+    grant: EventId,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Revoke without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryRemoteCommand {
+    /// Search a namespace of the grantor's memory on the granting node and
+    /// print the matching entries' snippets (at most 300 characters each).
+    ///
+    /// The request is signed with your key for the granting node's origin,
+    /// carried there by your node, and answered once. Exit 0 for an answer
+    /// (with or without results); 53 refused, 54 stale, 55 busy, 56
+    /// unavailable, 57 expired; 8 when --wait-secs ends first.
+    Search(MemorySearchArgs),
+    /// Read one entry of the grantor's memory on the granting node (a value
+    /// over about 3,000 bytes arrives cut, with its stored length).
+    ///
+    /// Exit codes as for search.
+    Retrieve(MemoryRetrieveArgs),
+    /// Show a request you sent: pending, answered (the answer is shown
+    /// once, then deleted) or expired.
+    Show {
+        /// The request's identifier (64 lowercase hexadecimal characters),
+        /// as search or retrieve printed it.
+        rumor_id: String,
+
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+}
+
+/// Where a federated memory request goes, shared by search and retrieve.
+#[derive(Debug, Args)]
+struct MemoryRemoteArgs {
+    /// The granting node (did:nostr), a peer your node trusts for memory
+    /// requests.
+    #[arg(long, value_name = "DID")]
+    peer: DidNostr,
+
+    /// The member on the granting node who made the grant (did:nostr).
+    #[arg(long, value_name = "DID")]
+    grantor: DidNostr,
+
+    /// The granting node's canonical origin, such as
+    /// `https://stratum.example`; the request is signed for it.
+    #[arg(long, value_name = "ORIGIN")]
+    grantor_origin: CanonicalOrigin,
+
+    /// The namespace asked about; the grant must name it.
+    #[arg(long, value_name = "NAME")]
+    namespace: String,
+
+    /// How long to wait for the answer (0 to 120); 0 sends the request and
+    /// prints its identifier for `memory remote show`.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u64).range(0..=MEMORY_REMOTE_PENDING_SECS)
+    )]
+    wait_secs: u64,
+
+    #[command(flatten)]
+    gate: GateArgs,
+}
+
+#[derive(Debug, Args)]
+struct MemorySearchArgs {
+    /// The search text (1 to 512 bytes).
+    query: String,
+
+    /// Results asked for (1 to 10); the granting node's default is 5.
+    #[arg(long, value_name = "N")]
+    limit: Option<u32>,
+
+    #[command(flatten)]
+    remote: MemoryRemoteArgs,
+}
+
+#[derive(Debug, Args)]
+struct MemoryRetrieveArgs {
+    /// The entry's key (1 to 256 bytes).
+    key: String,
+
+    #[command(flatten)]
+    remote: MemoryRemoteArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1160,6 +1364,18 @@ impl YesFlag for CleanupArgs {
     }
 }
 
+impl YesFlag for MemoryGrantArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for MemoryRevokeArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
 impl YesFlag for ApplicationAddArgs {
     fn yes(&self) -> bool {
         self.yes
@@ -1239,6 +1455,7 @@ fn main() -> ExitCode {
         Command::Installations => session.installations(),
         Command::Attach(args) => run_attach(&session, args),
         Command::Federation { command } => run_federation(&session, command),
+        Command::Memory { command } => run_memory(&session, command),
         Command::Export(args) => args.gate.target().and_then(|target| {
             session.export(
                 &target,
@@ -1371,6 +1588,86 @@ fn run_federation(session: &Session, command: FederationCommand) -> Result<u8, C
         }),
         FederationCommand::Messages => session.federation_messages(),
     }
+}
+
+/// Runs a `memory` command.
+fn run_memory(session: &Session, command: MemoryCommand) -> Result<u8, CliError> {
+    match command {
+        MemoryCommand::Grant {
+            command: MemoryGrantCommand::Create(args),
+        } => {
+            let confirmation = args.confirmation();
+            let expiry = match (args.expires_at, args.expires_in) {
+                (Some(at), _) => GrantExpiry::At(UnixTime::from_secs(at)),
+                (None, Some(span)) => GrantExpiry::In(span),
+                (None, None) => {
+                    return Err(CliError::Usage(
+                        "give --expires-in or --expires-at".to_owned(),
+                    ))
+                }
+            };
+            session.memory_grant_create(
+                &args.gate.target()?,
+                &MemoryGrantOptions {
+                    peer: args.peer,
+                    grantee: args.grantee,
+                    namespaces: args.namespaces,
+                    expiry,
+                    operation_id: args.operation_id,
+                    confirmation,
+                },
+            )
+        }
+        MemoryCommand::Grant {
+            command: MemoryGrantCommand::List { gate },
+        } => session.memory_grant_list(&gate.target()?),
+        MemoryCommand::Grant {
+            command: MemoryGrantCommand::Revoke(args),
+        } => {
+            let confirmation = args.confirmation();
+            session.memory_grant_revoke(
+                &args.gate.target()?,
+                args.grant,
+                args.operation_id.as_deref(),
+                confirmation,
+            )
+        }
+        MemoryCommand::Remote {
+            command: MemoryRemoteCommand::Search(args),
+        } => ask(
+            session,
+            args.remote,
+            MemoryQuery::Search {
+                query: args.query,
+                limit: args.limit,
+            },
+        ),
+        MemoryCommand::Remote {
+            command: MemoryRemoteCommand::Retrieve(args),
+        } => ask(
+            session,
+            args.remote,
+            MemoryQuery::Retrieve { key: args.key },
+        ),
+        MemoryCommand::Remote {
+            command: MemoryRemoteCommand::Show { rumor_id, gate },
+        } => session.memory_remote_show(&gate.target()?, &rumor_id),
+    }
+}
+
+/// Runs `memory remote search` or `retrieve`.
+fn ask(session: &Session, remote: MemoryRemoteArgs, query: MemoryQuery) -> Result<u8, CliError> {
+    session.memory_remote_ask(
+        &remote.gate.target()?,
+        &MemoryAskOptions {
+            peer: remote.peer,
+            grantor: remote.grantor,
+            grantor_origin: remote.grantor_origin,
+            namespace: remote.namespace,
+            query,
+            wait: Duration::from_secs(remote.wait_secs),
+        },
+    )
 }
 
 /// Runs an `invite` command.
