@@ -69,14 +69,22 @@
 //! The upstream request carries the parsed method, the validated path and
 //! query, the body, the `Authorization` value unchanged and only
 //! `Content-Type`, `Content-Length`, `Accept`, `If-Match`, `If-None-Match`
-//! and `Range`; the gate sets `Host` itself. The response loses
+//! and `Range`; the gate sets `Host` itself. The gate sets its own framing
+//! on the response.
+//!
+//! A member's file shares its origin with the front page, so of a pod
+//! server's answer, whatever its status and on either listener, only the
+//! fields a pod client needs are relayed: `Content-Type`,
+//! `Content-Encoding`, `ETag`, `Last-Modified`, `Content-Range`,
+//! `Accept-Ranges`, `Location`, `Link`, `WAC-Allow`, `Allow`,
+//! `Accept-Patch`, `Accept-Post`, `Accept-Put`, `MS-Author-Via`,
+//! `Updates-Via`, `WWW-Authenticate`, `Retry-After`, `Date` and `Vary`.
+//! Every other field is dropped, known to the gate or not, and the gate
+//! then adds `Content-Security-Policy: sandbox`, `X-Content-Type-Options:
+//! nosniff` and `Cache-Control: no-store`. A controller's answer loses only
 //! `Set-Cookie`, every `Access-Control-*` field, `Service-Worker-Allowed`
-//! and every hop-by-hop field; the gate sets its own framing. On every
-//! answer relayed from a pod, whatever its status, the gate also replaces
-//! the pod server's `Content-Security-Policy`, `X-Content-Type-Options` and
-//! `Cache-Control` with `sandbox`, `nosniff` and `no-store`, and removes a
-//! report-only policy: a member's file shares its origin with the front
-//! page.
+//! and the hop-by-hop fields. The gate's own refusals are JSON with
+//! `X-Content-Type-Options: nosniff`.
 //!
 //! # The profile read
 //!

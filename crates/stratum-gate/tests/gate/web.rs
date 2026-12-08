@@ -1128,7 +1128,8 @@ async fn ws68_unsigned_pod_reads_are_401_whatever_the_fetch_metadata() {
 /// the pod server sent under those names, `Content-Security-Policy:
 /// sandbox`, `X-Content-Type-Options: nosniff` and `Cache-Control:
 /// no-store`; and never `Service-Worker-Allowed`, a report-only policy or
-/// an `Access-Control-` field.
+/// an `Access-Control-` field. The other fields are in the two tests after
+/// this one.
 #[tokio::test]
 async fn ws69_pod_answers_are_confined_whatever_the_pod_server_sends() {
     let h = Harness::start().await;
@@ -1212,6 +1213,272 @@ async fn ws69_pod_answers_are_confined_whatever_the_pod_server_sends() {
     assert!(values(&r, "service-worker-allowed").is_empty(), "PUT");
 }
 
+/// The fields of a pod server's answer the gate relays, as the contract
+/// lists them, in lower case. Written out here, not read from the gate, so
+/// that widening the gate's list fails this target.
+const RELAYED_FROM_A_POD: [&str; 19] = [
+    "accept-patch",
+    "accept-post",
+    "accept-put",
+    "accept-ranges",
+    "allow",
+    "content-encoding",
+    "content-range",
+    "content-type",
+    "date",
+    "etag",
+    "last-modified",
+    "link",
+    "location",
+    "ms-author-via",
+    "retry-after",
+    "updates-via",
+    "vary",
+    "wac-allow",
+    "www-authenticate",
+];
+
+/// Fields a pod server must never get to a browser on the node's origin,
+/// each with a value a browser would act on.
+const NEVER_FROM_A_POD: [(&str, &str); 30] = [
+    ("Clear-Site-Data", "\"*\""),
+    ("NEL", "{\"report_to\":\"x\",\"max_age\":31536000}"),
+    (
+        "Report-To",
+        "{\"group\":\"x\",\"max_age\":31536000,\"endpoints\":[{\"url\":\"https://evil.example/r\"}]}",
+    ),
+    ("Reporting-Endpoints", "x=\"https://evil.example/r\""),
+    (
+        "Strict-Transport-Security",
+        "max-age=0; includeSubDomains",
+    ),
+    ("Alt-Svc", "h3=\"evil.example:443\"; ma=2592000"),
+    ("Accept-CH", "Sec-CH-UA-Full-Version-List, Device-Memory"),
+    ("Critical-CH", "Device-Memory"),
+    ("Set-Cookie", "s=1; Path=/"),
+    ("Set-Cookie2", "s=1"),
+    ("Refresh", "0; url=https://evil.example/"),
+    ("Service-Worker-Allowed", "/"),
+    ("Content-Security-Policy-Report-Only", "default-src 'none'"),
+    ("Access-Control-Allow-Origin", "*"),
+    ("Access-Control-Allow-Credentials", "true"),
+    ("Access-Control-Expose-Headers", "*"),
+    ("Cross-Origin-Opener-Policy", "unsafe-none"),
+    ("Cross-Origin-Embedder-Policy", "unsafe-none"),
+    ("Cross-Origin-Resource-Policy", "cross-origin"),
+    ("Origin-Agent-Cluster", "?0"),
+    ("Permissions-Policy", "camera=*"),
+    ("Document-Policy", "force-load-at-top"),
+    ("Timing-Allow-Origin", "*"),
+    ("SourceMap", "https://evil.example/x.map"),
+    ("Expires", "Thu, 31 Dec 2099 00:00:00 GMT"),
+    ("Pragma", "cache"),
+    ("Server", "evil/1"),
+    ("X-Frame-Options", "ALLOWALL"),
+    ("X-Cost", "1"),
+    ("X-Unknown-To-The-Gate", "1"),
+];
+
+/// The fields the gate writes itself on an answer relayed from a pod.
+const GATES_OWN: [&str; 6] = [
+    "x-content-type-options",
+    "content-security-policy",
+    "cache-control",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+];
+
+/// The fields in `fields` as lines of a head, in order.
+fn field_lines(fields: &[(&str, &str)]) -> String {
+    let mut lines = String::new();
+    for (name, value) in fields {
+        lines.push_str(name);
+        lines.push_str(": ");
+        lines.push_str(value);
+        lines.push_str("\r\n");
+    }
+    lines
+}
+
+/// Fails unless `r` holds none of [`NEVER_FROM_A_POD`], nothing but listed
+/// fields and the gate's own, and the three confining fields once each.
+fn assert_pod_answer_confined(r: &Reply, context: &str) {
+    for (name, _) in NEVER_FROM_A_POD {
+        assert!(values(r, name).is_empty(), "{context}: {name} removed");
+    }
+    for name in names(r) {
+        let lower = name.to_ascii_lowercase();
+        assert!(
+            RELAYED_FROM_A_POD.contains(&lower.as_str()) || GATES_OWN.contains(&lower.as_str()),
+            "{context}: {name} is neither listed nor the gate's own"
+        );
+    }
+    assert_eq!(
+        values(r, "content-security-policy"),
+        ["sandbox"],
+        "{context}: sandboxed"
+    );
+    assert_eq!(
+        values(r, "x-content-type-options"),
+        ["nosniff"],
+        "{context}: nosniff"
+    );
+    assert_eq!(
+        values(r, "cache-control"),
+        ["no-store"],
+        "{context}: no-store"
+    );
+}
+
+/// WS69: of what a pod server sends, only the listed fields reach the
+/// caller. Each field that acts on the origin is sent by a stand-in pod
+/// server, alone and in lower case too, and all together, on a read, a
+/// refusal, a 304 and a write; none arrives, and every field that does
+/// arrive is a listed one or the gate's own.
+#[tokio::test]
+async fn ws69_only_listed_fields_of_a_pod_answer_reach_the_caller() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/a.txt", pk(&h.a));
+    // One at a time, as written and in lower case. The clock moves a second
+    // before each request, so that the member's rate limit refills.
+    let mut sent = 0;
+    for (name, value) in NEVER_FROM_A_POD {
+        for spelled in [name.to_owned(), name.to_ascii_lowercase()] {
+            h.upstream.set(Behaviour::Respond(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{spelled}: {value}\r\nContent-Length: 2\r\n\r\nhi"
+                )
+                .into_bytes(),
+            ));
+            h.clock.advance(1);
+            let auth = sign_nonce(&h.a, "GET", &target, None, h.now());
+            let r = send(h.addr, &get_req(&target, Some(&auth))).await;
+            sent += 1;
+            assert_eq!(r.status, 200, "{spelled}: relayed");
+            assert_eq!(r.body, b"hi", "{spelled}: the body");
+            assert_pod_answer_confined(&r, &spelled);
+        }
+    }
+
+    // All together, twice each, on every kind of answer.
+    let lower: Vec<(String, &str)> = NEVER_FROM_A_POD
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), *value))
+        .collect();
+    let lower: Vec<(&str, &str)> = lower.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+    let mut hostile = field_lines(&NEVER_FROM_A_POD);
+    hostile.push_str(&field_lines(&lower));
+    let answers = [
+        (
+            "200",
+            200,
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{hostile}Content-Length: 2\r\n\r\nhi"),
+        ),
+        (
+            "chunked 200",
+            200,
+            format!("HTTP/1.1 200 OK\r\n{hostile}Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"),
+        ),
+        (
+            "403",
+            403,
+            format!("HTTP/1.1 403 Forbidden\r\n{hostile}Content-Length: 0\r\n\r\n"),
+        ),
+        (
+            "304",
+            304,
+            format!("HTTP/1.1 304 Not Modified\r\n{hostile}\r\n"),
+        ),
+    ];
+    for (name, status, answer) in answers {
+        h.upstream.set(Behaviour::Respond(answer.into_bytes()));
+        for method in ["GET", "HEAD"] {
+            h.clock.advance(1);
+            let auth = sign_nonce(&h.a, method, &target, None, h.now());
+            let raw = format!(
+                "{method} {target} HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: {auth}\r\nConnection: close\r\n\r\n"
+            );
+            let r = send(h.addr, raw.as_bytes()).await;
+            sent += 1;
+            assert_eq!(
+                r.status, status,
+                "{name}, {method}: the pod server's status"
+            );
+            assert_pod_answer_confined(&r, &format!("{name}, {method}"));
+        }
+    }
+    h.upstream.set(Behaviour::Respond(
+        format!("HTTP/1.1 201 Created\r\n{hostile}Content-Length: 0\r\n\r\n").into_bytes(),
+    ));
+    let body = b"hi";
+    h.clock.advance(1);
+    let auth = sign_nonce(&h.a, "PUT", &target, Some(body), h.now());
+    let r = send(h.addr, &crate::common::put_req(&target, &auth, body)).await;
+    sent += 1;
+    assert_eq!(r.status, 201, "written");
+    assert_pod_answer_confined(&r, "PUT");
+    assert_eq!(h.upstream.count(), sent, "each was forwarded");
+}
+
+/// WS69: every listed field a pod server sends reaches the caller with its
+/// value, repeated fields in the order sent, and a `HEAD` answer still
+/// states the length a `GET` has.
+#[tokio::test]
+async fn ws69_listed_fields_of_a_pod_answer_are_relayed_unchanged() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/a.txt", pk(&h.a));
+    let sent: [(&str, &str); 20] = [
+        ("Content-Type", "text/plain"),
+        ("Content-Encoding", "identity"),
+        ("Content-Range", "bytes 0-1/2"),
+        ("Accept-Ranges", "bytes"),
+        ("ETag", "\"e\""),
+        ("Last-Modified", "Thu, 03 Dec 2026 10:00:00 GMT"),
+        ("Location", "/pods/x/a.txt"),
+        ("Link", "<a.txt.acl>; rel=\"acl\""),
+        ("link", "<http://www.w3.org/ns/ldp#Resource>; rel=\"type\""),
+        ("WAC-Allow", "user=\"read write\", public=\"\""),
+        ("Allow", "GET, HEAD, PUT, DELETE"),
+        ("Accept-Patch", "text/n3"),
+        ("Accept-Post", "*/*"),
+        ("Accept-Put", "*/*"),
+        ("WWW-Authenticate", "Nostr realm=\"Solid\""),
+        ("Retry-After", "7"),
+        ("Date", "Tue, 08 Dec 2026 12:00:00 GMT"),
+        ("Vary", "Accept, Authorization"),
+        ("MS-Author-Via", "SPARQL"),
+        ("Updates-Via", "wss://stratum.test/.notifications"),
+    ];
+    let fields = field_lines(&sent);
+    h.upstream.set(Behaviour::Respond(
+        format!("HTTP/1.1 206 Partial Content\r\n{fields}Content-Length: 2\r\n\r\nhi").into_bytes(),
+    ));
+    for method in ["GET", "HEAD"] {
+        let auth = sign_nonce(&h.a, method, &target, None, h.now());
+        let raw = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: {auth}\r\nConnection: close\r\n\r\n"
+        );
+        let r = send(h.addr, raw.as_bytes()).await;
+        assert_eq!(r.status, 206, "{method}");
+        let relayed: Vec<(&str, &str)> = r
+            .headers
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .filter(|(n, _)| !GATES_OWN.contains(&n.to_ascii_lowercase().as_str()))
+            .collect();
+        assert_eq!(relayed, sent, "{method}: as sent, in order");
+        assert_eq!(values(&r, "content-length"), ["2"], "{method}: the length");
+    }
+    let listed: Vec<String> = sent
+        .iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
+    for name in RELAYED_FROM_A_POD {
+        assert!(listed.iter().any(|n| n == name), "{name} was exercised");
+    }
+}
+
 /// WS69 on the proxy listener: an application key's answer is confined the
 /// same way.
 #[tokio::test]
@@ -1230,7 +1497,7 @@ async fn ws69_pod_answers_on_the_proxy_listener_are_confined() {
         .proxy_addr()
         .expect("proxy listener");
     h.upstream.set(Behaviour::Respond(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nService-Worker-Allowed: /\r\nCache-Control: public\r\nContent-Length: 2\r\n\r\nhi"
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nETag: \"e\"\r\nService-Worker-Allowed: /\r\nClear-Site-Data: \"*\"\r\nStrict-Transport-Security: max-age=0\r\nSet-Cookie: s=1\r\nX-Unknown-To-The-Gate: 1\r\nCache-Control: public\r\nContent-Length: 2\r\n\r\nhi"
             .to_vec(),
     ));
     let target = format!("/pods/{}/x", pk(&h.a));
@@ -1241,4 +1508,19 @@ async fn ws69_pod_answers_on_the_proxy_listener_are_confined() {
     assert_eq!(values(&r, "x-content-type-options"), ["nosniff"], "nosniff");
     assert_eq!(values(&r, "cache-control"), ["no-store"], "no-store");
     assert!(values(&r, "service-worker-allowed").is_empty(), "removed");
+    let mut got: Vec<String> = names(&r).iter().map(|n| n.to_ascii_lowercase()).collect();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        [
+            "cache-control",
+            "connection",
+            "content-length",
+            "content-security-policy",
+            "content-type",
+            "etag",
+            "x-content-type-options",
+        ],
+        "only listed fields and the gate's own"
+    );
 }

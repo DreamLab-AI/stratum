@@ -1051,6 +1051,47 @@ fn field_values<'a>(r: &'a Reply, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// Every field the gate may write on an answer relayed from a pod, in lower
+/// case: the pod server's fields it relays (web surface contract, WS69),
+/// the three it sets itself, and its framing.
+const POD_ANSWER_FIELDS: [&str; 25] = [
+    "accept-patch",
+    "accept-post",
+    "accept-put",
+    "accept-ranges",
+    "allow",
+    "content-encoding",
+    "content-range",
+    "content-type",
+    "date",
+    "etag",
+    "last-modified",
+    "link",
+    "location",
+    "ms-author-via",
+    "retry-after",
+    "updates-via",
+    "vary",
+    "wac-allow",
+    "www-authenticate",
+    "x-content-type-options",
+    "content-security-policy",
+    "cache-control",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+];
+
+/// Fails unless every field of `r` is one of [`POD_ANSWER_FIELDS`].
+fn assert_only_listed_fields(r: &Reply, context: &str) {
+    for (name, _) in &r.headers {
+        assert!(
+            POD_ANSWER_FIELDS.contains(&name.to_ascii_lowercase().as_str()),
+            "{context}: {name} is relayed from the pod server but is not a listed field"
+        );
+    }
+}
+
 /// Stores a document holding a script as `name` in A's pod, then checks
 /// that an unsigned read is 401 whatever the fetch metadata, and that a
 /// signed read, and the pod server's refusal of B, come back confined.
@@ -1075,6 +1116,7 @@ async fn assert_file_is_confined(fx: &Fixture, name: &str, content_type: &str) {
     ] {
         assert_eq!(field_values(&r, field).len(), 1, "{name} PUT: one {field}");
     }
+    assert_only_listed_fields(&r, &format!("{name} PUT"));
 
     for dest in [
         "document",
@@ -1103,6 +1145,16 @@ async fn assert_file_is_confined(fx: &Fixture, name: &str, content_type: &str) {
     for method in ["GET", "HEAD"] {
         let r = fx.call(method, &target, Some(&fx.a), None, "").await;
         assert_eq!(r.status, 200, "{name} signed {method}");
+        assert_only_listed_fields(&r, &format!("{name} {method}"));
+        assert_eq!(
+            r.header("content-type"),
+            Some(content_type),
+            "{name} {method}: the stored type"
+        );
+        assert!(
+            r.header("etag").is_some(),
+            "{name} {method}: the pod server's ETag is relayed"
+        );
         assert_eq!(
             field_values(&r, "content-security-policy"),
             ["sandbox"],
@@ -1144,6 +1196,7 @@ async fn assert_file_is_confined(fx: &Fixture, name: &str, content_type: &str) {
         ["sandbox"],
         "{name}: refusal sandboxed"
     );
+    assert_only_listed_fields(&r, &format!("{name} refused"));
 }
 
 /// WS68, WS69 and WS61 against the real pod server: an HTML file with a

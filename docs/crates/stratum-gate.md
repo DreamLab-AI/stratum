@@ -113,8 +113,23 @@ A member can store any bytes in a pod, and a pod's URLs are on the same origin a
 
 - **A browser cannot load a pod file as code or as a document.** Such a load carries no `Authorization`, and an unsigned `GET` or `HEAD` of any pod path other than exactly `/pods/<key>/profile/card` is 401 before anything is forwarded. The gate reads no `Sec-Fetch-*` field, so what the browser says the load is for changes nothing.
 - **The page's policy does not allow the origin.** Script and style come from `<origin>/_stratum/assets/` alone, never `'self'`, and nothing at or under `/_stratum` is ever forwarded to the pod server or the controller.
-- **Every answer relayed from a pod is confined.** Whatever its status, and whatever the pod server sent under those names, it carries exactly one `Content-Security-Policy: sandbox`, one `X-Content-Type-Options: nosniff` and one `Cache-Control: no-store`; a `Content-Security-Policy-Report-Only` is removed. The unsigned profile read carries the same three.
-- **A pod cannot widen a service worker's scope or open the origin to others.** `Service-Worker-Allowed` is removed from every relayed answer, with `Set-Cookie` and every `Access-Control-` field.
+- **Every answer relayed from a pod is confined.** Whatever its status, and whatever the pod server sent under those names, it carries exactly one `Content-Security-Policy: sandbox`, one `X-Content-Type-Options: nosniff` and one `Cache-Control: no-store`. The unsigned profile read carries the same three.
+- **A pod server can say nothing to the browser about the origin.** Of its answer the gate relays only the fields in the list below and drops every other, whether or not it knows the name. So `Clear-Site-Data`, `NEL`, `Report-To`, `Reporting-Endpoints`, `Strict-Transport-Security`, `Alt-Svc`, `Accept-CH`, `Set-Cookie`, `Refresh`, `Service-Worker-Allowed`, a report-only policy and every `Access-Control-` field never arrive, and nor does a field invented after this was written.
+
+#### Fields relayed from a pod
+
+| Purpose | Fields |
+|---|---|
+| The representation | `Content-Type`, `Content-Encoding` |
+| Validators and ranges | `ETag`, `Last-Modified`, `Content-Range`, `Accept-Ranges` |
+| Where a resource is and what belongs to it | `Location`, `Link` |
+| What the caller may do | `WAC-Allow`, `Allow`, `Accept-Patch`, `Accept-Post`, `Accept-Put`, `MS-Author-Via`, `Updates-Via` |
+| Refusals | `WWW-Authenticate`, `Retry-After` |
+| Other | `Date`, `Vary` |
+
+The list is `POD_RELAYED_FIELDS` in `src/handler.rs`. Names are compared whole and without regard to case; a field sent more than once is relayed as often, in order. The framing (`Content-Length` or `Transfer-Encoding: chunked`, and `Connection`) is the gate's own, as before. The rule covers both listeners, because both reach a pod through the same code and a member's browser is the caller on one of them. It does not cover answers from the controller, which the gate trusts and which set their own `nosniff` and `no-store`: those lose only cookies, CORS fields, `Service-Worker-Allowed` and the hop-by-hop fields (`is_dropped_response_field`). The pod proxy (`stratum-pod-proxy`) keeps its own shorter list for jobs: `Content-Type`, `Content-Length`, `ETag` and `Retry-After`.
+
+`Content-Encoding` is relayed although the gate forwards no `Accept-Encoding`, so a correct pod server never sends it: if one did, dropping the field would hand the caller coded bytes labelled as plain ones. `Link` and `Location` name URLs a pod server chooses. They are kept because Solid clients find a resource's access rules and type through `Link` and a created resource through `Location`. A pod path is never loaded as a document (an unsigned load is 401) and the page fetches with `redirect: error`; how a browser treats a `Link` on a `fetch` answer has not been checked in one.
 
 ## Invariants it holds
 
@@ -137,6 +152,8 @@ A member can store any bytes in a pod, and a pod's URLs are on the same origin a
 - Nothing at or under `/_stratum`, and no request for `/`, reaches the pod server or the controller, whatever the method and whoever signs it.
 - The front page's `Content-Security-Policy` is built from the directory's canonical origin and from nothing in the request, and never allows `'self'` for script or style.
 - Every answer relayed from a pod carries `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, each once and set by the gate.
+- No field of a pod server's answer reaches the caller unless it is in the list of relayed fields; a name the gate does not know is dropped.
+- Every refusal the gate writes itself is `application/json` with `X-Content-Type-Options: nosniff`.
 
 ## What it deliberately does not do
 
@@ -163,6 +180,7 @@ A member can store any bytes in a pod, and a pod's URLs are on the same origin a
 - The front page and its assets are counted by no rate limit. An unsigned caller can ask for them as fast as the 256 connections allow; each answer comes from memory.
 - A browser that holds an asset caches it for a year without asking again. A new build changes the build ID, and so every asset URL; the page itself is never stored.
 - A cache between the caller and the gate may no longer keep an answer relayed from a pod: the gate now sets `Cache-Control: no-store` on all of them, where it used to pass the pod server's value.
+- A pod server's response field outside the list of relayed fields does not reach the caller, however harmless: `Content-Disposition`, `Content-Language`, `Server`, `X-Frame-Options` and any `X-` field of the pod server's own (its payment and provenance fields among them) are dropped. A client that comes to need one needs the list changed.
 - A refusal on the front page's routes is the gate's JSON error, not a page.
 - The replay cache and the body budget are in memory. After a restart the replay cache is empty, and the first 60 seconds are covered by refusing events dated before the start.
 
