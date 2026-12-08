@@ -402,7 +402,7 @@ impl Session {
     ) -> Result<u8, CliError> {
         let key = self.key()?;
         let me = key.public();
-        let gate = GateClient::new(target.clone()).with_busy_retries(*self.output());
+        let gate = GateClient::new(target.clone())?.with_busy_retries(*self.output());
         let conflicting = if options.replace {
             Conflicting::Replace
         } else {
@@ -474,7 +474,7 @@ impl Session {
     pub fn profile_show(&self, target: &GateTarget, member: &DidNostr) -> Result<u8, CliError> {
         let path = profile_card_path(member);
         let url = target.origin().url(path.as_str());
-        let gate = GateClient::new(target.clone());
+        let gate = GateClient::new(target.clone())?;
         let limit = u64::try_from(PROFILE_MAX_BYTES).unwrap_or(u64::MAX);
         let response = gate.fetch(
             &Request::new("GET", path.as_str(), PROFILE_CONTENT_TYPE),

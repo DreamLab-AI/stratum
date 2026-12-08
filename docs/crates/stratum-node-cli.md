@@ -4,11 +4,11 @@ Published on crates.io. Installs the `stratum` binary. Diagrams: [PUB-03 The str
 
 ## What it is for
 
-`stratum` is the operator's client for a Stratum node's administrative API. It runs on the machine the operator administers the node from, holds the operator's own Nostr key, and talks to the node over plain HTTP on the loopback interface. It never holds the node key and never reads the node's state volume, with one exception: `stratum setup` reads the bootstrap token file the operator points it at.
+`stratum` is the operator's client for a Stratum node's administrative API. It runs on the machine the operator administers the node from, holds the operator's own Nostr key, and talks to the node's administrative API over plain HTTP on the loopback interface. It never holds the node key and never reads the node's state volume, with one exception: `stratum setup` reads the bootstrap token file the operator points it at.
 
-The same binary is the tenant's client. A tenant uses it with their own key to join a node, to read, write and export their own pod through the node's gate, and to write and read the public profile card. The administrator also uses it to suspend, resume, archive and remove a member.
+The same binary is the tenant's client. A tenant uses it with their own key to join a node, to read, write and export their own pod through the node's gate, and to write and read the public profile card. Tenant commands reach the gate over TLS 1.3 at the node's [public origin](#public-origin), or over plain HTTP on loopback when run on the node's own host. The administrator also uses it to suspend, resume, archive and remove a member.
 
-It depends only on the two other published crates, `stratum-node-core` (identities, signed requests, claim bodies) and `stratum-node-config` (the configuration schema and preview engine), so it installs with `cargo install stratum-node-cli` on any Unix machine. Commands that act on a node's state directory directly (`restore`, `verify-restore`, `audit verify`) belong to `stratumd`, not to this crate.
+It depends only on the two other published crates, `stratum-node-core` (identities, signed requests, claim bodies) and `stratum-node-config` (the configuration schema and preview engine), so it installs with `cargo install stratum-node-cli` on any Unix machine with a C compiler, which the TLS provider (`aws-lc-rs`) is built with. Commands that act on a node's state directory directly (`restore`, `verify-restore`, `audit verify`) belong to `stratumd`, not to this crate.
 
 ## Global options
 
@@ -17,7 +17,9 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `--url <URL>` | `STRATUM_URL` | `http://127.0.0.1:7460` | The node API. The host must be a canonical IPv4 address in `127.0.0.0/8`, `[::1]` or `localhost`. `localhost` is dialled as `127.0.0.1` with no name lookup. For `sign-challenge` it is the claim URL. |
 | `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The operator key: one `nsec1…` line in a regular file owned by the current user with no group or other access. |
 | `--origin <ORIGIN>` | `STRATUM_ORIGIN` | none | Tenant commands only. The node's canonical origin: `https://` or `http://`, a lowercase host, no default port, no path. Every request names its authority in `Host` and is signed over `<origin><path>`. |
-| `--connect <HOST:PORT>` | `STRATUM_CONNECT` | none | Tenant commands only. The gate's loopback address, a host in `127.0.0.0/8`, `[::1]` or `localhost` with a port; requests go there over plain HTTP. Required for an `https://` origin, which is otherwise refused because the remote transport arrives with the public origin. |
+| `--connect <HOST:PORT>` | `STRATUM_CONNECT` | none | Tenant commands only. The gate's loopback address, a host in `127.0.0.0/8`, `[::1]` or `localhost` with a port; requests go there over plain HTTP. For use on the node's own host. Without it an `https://` origin is reached over TLS at its own name, and an `http://` origin must itself be a loopback address. |
+| `--ca-file <FILE>` | `STRATUM_CA_FILE` | none | Tenant commands over TLS only. Trust the certificates in this PEM file instead of the built-in public roots, for a private deployment whose origin is signed by its own authority. It must be a regular file, not a symbolic link, that belongs to you or to root and is not writable by its group or by others. |
+| `--require-hybrid` | `STRATUM_REQUIRE_HYBRID` | off | Tenant commands over TLS only. Refuse a session that does not use the hybrid key exchange `X25519MLKEM768`. |
 | `--json` | | off | Results as one JSON value on standard output; run-time errors as one JSON object on standard error. Command-line usage errors stay plain text. |
 
 ## Commands
@@ -60,7 +62,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 |---|---|
 | 0 | Success; for `status`, the node is ready |
 | 1 | Local failure: key, token or resume file, clock, output |
-| 2 | The node could not be reached |
+| 2 | The node could not be reached, or `attach`'s terminal stream was cut |
 | 3 | `status`: unconfigured |
 | 4 | `status`: degraded |
 | 5 | The node's response does not follow the API contract |
@@ -91,12 +93,42 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 - **A member command signs one body and checks the answer against it.** `member remove` refuses, exit 7, an answer that records an archive for a request that waived one or a waiver for a request that required an archive. `member suspend --wait` always reads the current view, and stops with a refusal if the member is no longer suspended or the suspension number differs. Archive directory names from the node are escaped before printing.
 - **`profile init` never overwrites without the pod's entity tag.** `--replace` sends `If-Match`; if the card changed meanwhile nothing is written. An existing card or ACL is never replaced by plain `profile init`.
 - **Backup facts come from the signed manifest.** The manifest must be a valid NIP-78 event authored by the node, name the node, list exactly the files of its format, and carry the same audit checkpoint the response reports. Formats 1 and 2 list `stratum.db`, `stratum.toml` and `node-key.age`, with `pods.tar.zst.age` last in format 2, which a node with pods writes. Format 3 lists `stratum.db.age`, `stratum.toml.age` and `node-key.age`, then `pods.tar.zst.age` exactly when the manifest carries `pod_archive`. Any other version is refused with exit 7 ("this client reads versions 1, 2 and 3"). A manifest's `keystore_recipients`, the signer recipients the keystore is sealed to, is accepted in any format: `--json` reports the list, and the text output prints only their count ("keystore sealed to N signer recipient(s)"). Only the directory path is the node's unsigned statement.
-- **Requests go only where they were signed for.** No proxies, no redirects, no compression, no name lookups. Each request body is serialised once, and those bytes are signed and sent. Every signed request carries a fresh 16-byte random nonce, so no two signings are the same event and no command waits for the clock to reach a new second; a request that must be resent as the same event reuses the header it already has. A signed pod request that the gate refuses with 429 and a `Retry-After` is sent again up to five times, each time with a new signature, waiting at most 30 seconds between attempts; a 429 with no `Retry-After`, and the redemption route's 429, are not retried.
+- **Requests go only where they were signed for.** No proxies, no redirects, no compression, and no name lookups except for the host of an `https://` origin reached over TLS. Each request body is serialised once, and those bytes are signed and sent. Every signed request carries a fresh 16-byte random nonce, so no two signings are the same event and no command waits for the clock to reach a new second; a request that must be resent as the same event reuses the header it already has. A signed pod request that the gate refuses with 429 and a `Retry-After` is sent again up to five times, each time with a new signature, waiting at most 30 seconds between attempts; a 429 with no `Retry-After`, and the redemption route's 429, are not retried.
 - **A tenant signs nothing for a node it did not mean to join.** `join` checks that the notice names the node the invitation names and the canonical origin, and that its text is exactly the notice this client was built with, before it asks for confirmation. Every pod URL the node reports must be `<origin>/pods/<caller's key>/`.
-- **A signed tenant request does not leave the machine.** The connect address must be a loopback literal.
+- **A signed tenant request leaves the machine only inside TLS 1.3 to the origin it was signed for.** Plain HTTP goes to a loopback literal and nowhere else. Over TLS the server's certificate must chain to a trusted root and name the origin's host, and there is no option that turns that check off.
 - **`export` follows only what it should.** A listed child is followed only if it resolves onto the canonical origin, obeys the gate's path rules and lies under the container it was listed in; redirects are never followed; the walk stops at 100,000 entries or 64 GiB.
 - **Secrets stay off the terminal.** The operator key is never sent, printed or logged. The bootstrap token, once read, is replaced by `<redacted>` in all output in hex and base64 forms, including text a node echoes back. Every `Authorization` value the process signs is redacted too, for the life of the process, and is kept only as digests; an echoed header prints as `Nostr <redacted>`. Text from the node has control characters escaped.
 - **Secret files are opened safely.** Key, resume, token and claim-body files are opened once without following symbolic links or blocking on a FIFO, and checked on the open descriptor. The key and resume files must belong to the current user (unless running as root) and allow no group or other access. A new key or resume file is written under a hidden temporary name with mode `0600` and moved into place only when complete, by a move that never replaces an existing file, so an interrupted write leaves nothing under the final name.
+
+## Public origin
+
+A node is served at its canonical name by a tunnel, and tenant commands reach it there over TLS: [contract](../expectations/public-origin.md), [ADR D14](../design/ADR.md).
+
+```sh
+export STRATUM_ORIGIN=https://stratum.example
+stratum pod ls
+```
+
+**What the client does.** With an `https://` origin and no `--connect` it resolves the origin's host, opens TLS to its port (443 unless the origin names one), and sends the same request it would send on loopback: `Host` is the canonical authority and the signature covers `<origin><path>`. `stratum attach` opens its terminal stream the same way, on a second TLS connection.
+
+- **TLS 1.3 only.** The client offers nothing older; a server that has only TLS 1.2 is refused in the handshake. The TLS stack is `rustls` with the `aws-lc-rs` provider, the one the rest of Stratum uses.
+- **Certificates are always verified**, against the Mozilla root set compiled into the binary (`webpki-roots`) and the origin's host name. `--ca-file` replaces that root set with the certificates in a PEM file; it is for a private deployment and for tests. Nothing turns verification off.
+- **The hybrid key exchange is preferred, not required.** The client offers `X25519MLKEM768` first, as ADR D14 words it. If the server does not offer it, the session uses a classical group the server does offer. TLS 1.3 authenticates that negotiation, so nobody on the network path can cause the fallback; it happens only when the server holding the certificate lacks the group. `--require-hybrid` (or `STRATUM_REQUIRE_HYBRID=true`) makes the client offer the hybrid group alone, so a server without it is refused before any request is sent. A command that succeeds with `--require-hybrid` ran under the hybrid group.
+- **A handshake failure** exits 2 with one line naming the origin and the reason, and no request, so no signature, has been sent.
+- **`attach` reports a cut stream.** Opening the stream has one 30-second deadline covering the connection, the TLS handshake and the upgrade answer. The session then exits 0 only after the node's WebSocket Close frame or a clean TLS close; a connection dropped without one, or a stream that ends part-way through a frame, exits 2. The ticket the node issues is used only if it is exactly 64 lowercase hex digits; anything else exits 5 and the stream is not opened.
+
+**What the node checks.** Nothing new. The gate builds the URL a signature must cover from `node.canonical_origin` and the request target, and refuses a `Host` that is not the canonical authority. It reads no `Forwarded`, `X-Forwarded-*` or `CF-*` header and passes none to the pod server. That is safe behind a tunnel for the same reason it is safe on loopback: the gate believes only its own configuration and the signature, and a request signed for any other origin is refused whoever delivers it.
+
+### The tunnel, for the operator
+
+- The connector (for Cloudflare Tunnel, `cloudflared`) runs on the node's host and makes outbound connections only. The node opens no inbound port: the gate and the administrative API stay bound to loopback.
+- Point the tunnel's public hostname at the gate's loopback listener, `http://127.0.0.1:7461` by default. Not at the administrative API on 7460: that API accepts only a loopback `Host` and is not meant to be reached from outside.
+- Leave the `Host` header alone. The gate needs the public name in `Host`; do not set an origin host-header override in the tunnel's configuration.
+- At the edge, set the minimum TLS version to 1.3. The hybrid key exchange is the edge's to offer; check it with `--require-hybrid`.
+- `node.canonical_origin` must be the public name exactly, `https://stratum.example`, as set in [quick start step 6](../quick-start.md).
+- To stop every remotely authenticated action, disable the tunnel. Commands run on the host with `--connect 127.0.0.1:7461` keep working.
+
+The checks to run once the tunnel is up are the host cases PO21 to PO27 in the [contract](../expectations/public-origin.md). They have not been run.
 
 ## Guided setup
 
@@ -104,13 +136,14 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 
 ## What it deliberately does not do
 
-- **It cannot prove it is talking to the real node.** Step 1 has no TLS and `/readyz` is unsigned. `--expect-node` stops a wrong URL or a responder that does not know the node's DID, but not an impostor that has learned it. Without `--expect-node`, setup sends the bootstrap token to whatever answers on the loopback port.
+- **It cannot prove it is talking to the real node on the administrative API.** That API has no TLS and `/readyz` is unsigned. `--expect-node` stops a wrong URL or a responder that does not know the node's DID, but not an impostor that has learned it. Without `--expect-node`, setup sends the bootstrap token to whatever answers on the loopback port.
 - **Offline signing cannot check the configuration.** `sign-challenge` checks claimant, node and expiry, but signs the configuration hash and base revision as the file states them. Use `setup` when the node is reachable.
 - **It does not check backup files.** It verifies the manifest, not the files in the backup directory; `stratumd restore` checks those.
 - **It does not check an archive's files.** `member archive` reports the node's counts and the manifest reference; `stratumd verify-archive` checks the archive.
 - **It does not delete pod data.** `member remove` frees the slot and makes the pod unreachable; purging is `stratumd purge`, offline, after the grace.
 - **It does not restore, verify a restore or verify the audit chain.** Those are `stratumd` commands that work on the state directory.
-- **It does not talk to anything but loopback**, and it does not run on non-Unix systems. There is no TLS transport until the public origin step.
+- **Administrator commands do not talk to anything but loopback.** The administrative API is not served through the public origin; reach it on the node's host or through an SSH port forward. The client does not run on non-Unix systems.
+- **It does not pin the origin's certificate**, and it does not say which key exchange group a session used; `--require-hybrid` is how to be sure.
 - **An export is not a snapshot.** Entries that change or vanish during the walk are reported, not prevented.
 - **An export's two files are not placed atomically.** The archive is placed first and the manifest last, so a manifest always describes the archive beside it, but a failure between the two leaves an archive with no manifest. Concurrent forced exports to one name are not coordinated.
 

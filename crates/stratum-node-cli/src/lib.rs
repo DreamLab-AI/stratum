@@ -133,6 +133,7 @@ mod redact;
 mod resume;
 mod session;
 mod setup;
+mod tls;
 mod token;
 mod url;
 mod wire;
@@ -154,13 +155,15 @@ pub use join::{JoinOptions, DEFAULT_WAIT};
 pub use key::{generate_key_file, load_key_file, KeyFileError};
 pub use lifecycle::{RemoveOptions, SuspendOptions, DEFAULT_ENFORCEMENT_WAIT};
 pub use origin::{
-    CanonicalOrigin, ConnectAddress, GateTarget, ParseConnectError, ParseOriginError, Scheme,
+    CanonicalOrigin, ConnectAddress, GateTarget, GateTransport, ParseConnectError,
+    ParseOriginError, Scheme,
 };
 pub use output::{Output, OutputFormat};
 pub use pod::{PutOptions, WriteCondition};
 pub use private_file::PrivateFileError;
 pub use profile::ProfileInitOptions;
 pub use session::{ApplyOptions, Confirmation, Session, SetupOptions};
+pub use tls::{KeyExchange, TlsOptions};
 pub use token::{BootstrapToken, TokenFileError};
 pub use url::{LoopbackUrl, ParseUrlError};
 pub use workspace::{WipeWorkspaceOptions, WIPE_REQUEST_TIMEOUT};

@@ -62,7 +62,7 @@ stratum setup --token-file ~/.config/stratum/bootstrap-token --expect-node "$NOD
 
 `setup` shows the configuration change and the claim it is about to sign, and asks you to confirm before sending. (In a script, where there is no terminal to ask on, add `--yes`.) The token is now spent, so remove your copy: `rm ~/.config/stratum/bootstrap-token`.
 
-**6. Name the node.** Pods are addressed under one canonical name, fixed when the first member joins. Until a public origin exists (a later step) the name is only a label that clients send while connecting to loopback, so choose the name you intend to serve from. Set it, then restart the node so the pod server starts:
+**6. Name the node.** Pods are addressed under one canonical name, fixed when the first member joins. Every member request is signed for this name and carries it in `Host`, whether it arrives on loopback or through the public origin, so choose the name you intend to serve from. Set it, then restart the node so the pod server starts:
 
 ```sh
 stratum config apply --set "node.canonical_origin=https://stratum.example"
@@ -70,6 +70,8 @@ dc restart node
 ```
 
 `config apply` shows the change and asks before applying.
+
+Until the name is served publicly, members reach the node on its host with `--connect 127.0.0.1:7461`. To serve it, run a tunnel connector on the host that points the public name at the gate's loopback listener (`http://127.0.0.1:7461`) and leaves the `Host` header as the public name; the node opens no inbound port. Members then need only `--origin https://stratum.example`, and the client opens TLS 1.3 to that name. The details and the checks to run afterwards are in [the client reference](crates/stratum-node-cli.md#public-origin) and [its contract](expectations/public-origin.md). The tunnel has not been run on a host yet.
 
 **7. Start the runner.** It runs on the tenant daemon, as the tenant daemon user, and needs the node's identity. Build its image and the report application's, and save both where the tenant daemon user can read them:
 

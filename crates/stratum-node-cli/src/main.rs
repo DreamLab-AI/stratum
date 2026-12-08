@@ -13,9 +13,9 @@ use stratum_node_cli::{
     exit, parse_duration, ApplicationAction, ApplyOptions, AttachOptions, CanonicalOrigin,
     CliError, Confirmation, ConnectAddress, ExportOptions, FederationAddPeerOptions,
     FederationSendOptions, GateTarget, GuideApplyOptions, GuideCheckOptions, GuideDescribeOptions,
-    InstallOptions, InviteOptions, JoinOptions, LoopbackUrl, Output, OutputFormat,
-    ProfileInitOptions, PutOptions, RemoveOptions, Session, SetupOptions, SuspendOptions,
-    WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    InstallOptions, InviteOptions, JoinOptions, KeyExchange, LoopbackUrl, Output, OutputFormat,
+    ProfileInitOptions, PutOptions, RemoveOptions, Scheme, Session, SetupOptions, SuspendOptions,
+    TlsOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{
     ApplicationId, DidNostr, FederationDirection, InstallationId, InvitationId, Sha256Digest,
@@ -27,7 +27,7 @@ const EXIT_CODES: &str = "\
 Exit codes:
    0  success; for `status`, the node is ready
    1  local failure (key, token or resume file, clock, output)
-   2  the node could not be reached
+   2  the node could not be reached, or attach's terminal stream was cut
    3  status: the node is unconfigured
    4  status: the node is degraded
    5  the node's response does not follow the API contract
@@ -73,8 +73,10 @@ Server errors are printed as `code: message`.";
 ///
 /// Administrator commands talk to the node's loopback API (--url) over plain
 /// HTTP and sign requests with the operator's Nostr key. Tenant commands
-/// (join, pod, export, profile, app) reach the node's gate (--origin,
-/// --connect) and sign with the tenant's own key. `profile show` needs no key at all.
+/// (join, pod, export, profile, app, attach) reach the node's gate and sign
+/// with the tenant's own key: over TLS 1.3 at an https:// --origin, or over
+/// plain HTTP at a loopback --connect on the node's own host. `profile show`
+/// needs no key at all.
 /// PRE-RELEASE (0.1.0-alpha): commands and output may change.
 #[derive(Debug, Parser)]
 #[command(name = "stratum", version, after_help = EXIT_CODES)]
@@ -723,13 +725,44 @@ struct GateArgs {
     origin: CanonicalOrigin,
 
     /// The loopback address of the gate, such as 127.0.0.1:7461; plain HTTP
-    /// is sent there. Required for an https:// origin.
+    /// is sent there, for use on the node's own host. Without it an
+    /// https:// origin is reached over TLS 1.3 at its own name.
     #[arg(long, env = "STRATUM_CONNECT", value_name = "HOST:PORT")]
     connect: Option<ConnectAddress>,
+
+    /// Trust the certificates in this PEM file instead of the built-in
+    /// public roots, for a private deployment whose origin is signed by its
+    /// own authority. Certificate verification cannot be turned off.
+    #[arg(long, env = "STRATUM_CA_FILE", value_name = "FILE")]
+    ca_file: Option<PathBuf>,
+
+    /// Refuse a TLS session that does not use the hybrid post-quantum key
+    /// exchange X25519MLKEM768. Without this the hybrid group is preferred
+    /// and a classical one accepted when the server offers nothing else.
+    #[arg(long, env = "STRATUM_REQUIRE_HYBRID")]
+    require_hybrid: bool,
 }
 
 impl GateArgs {
     fn target(self) -> Result<GateTarget, CliError> {
+        if self.connect.is_none() && self.origin.scheme() == Scheme::Https {
+            let mut options = TlsOptions::new();
+            if let Some(path) = self.ca_file {
+                options = options.with_ca_file(path);
+            }
+            if self.require_hybrid {
+                options = options.with_key_exchange(KeyExchange::RequireHybrid);
+            }
+            return GateTarget::over_tls(self.origin, options);
+        }
+        if self.ca_file.is_some() || self.require_hybrid {
+            return Err(CliError::Usage(
+                "--ca-file and --require-hybrid apply to an https:// origin reached over tls; \
+                 they have no effect on plain http to a loopback address, so they are refused \
+                 with --connect and with an http:// origin"
+                    .to_owned(),
+            ));
+        }
         GateTarget::new(self.origin, self.connect)
     }
 }

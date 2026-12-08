@@ -1,11 +1,12 @@
 //! `stratum attach`: interactive terminal attachment to a member's persistent
 //! workspace worker (`tmux` inside a hardened `workspace/1` container) over the
 //! gate's WebSocket stream (`POST /api/v1/sessions/attach` followed by
-//! `GET /api/v1/sessions/stream`).
+//! `GET /api/v1/sessions/stream`), on the loopback transport or inside TLS
+//! to the public origin.
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -20,15 +21,22 @@ use crate::client::MAX_RESPONSE_BYTES;
 use crate::error::CliError;
 use crate::exit;
 use crate::gate::{error_from, GateClient, Head, Request, Route, JSON};
-use crate::origin::GateTarget;
+use crate::origin::{GateTarget, GateTransport};
 use crate::redact;
 use crate::session::{to_body, Session};
+use crate::tls::{self, TimedSocket, TlsStream};
+use crate::url::LoopbackUrl;
 
 const ATTACH_PATH: &str = "/api/v1/sessions/attach";
 const STREAM_PATH: &str = "/api/v1/sessions/stream";
 const USER_AGENT: &str = concat!("stratum/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// One wall-clock allowance for setting the stream up: connecting, the TLS
+/// handshake when there is one, sending the upgrade and reading the whole
+/// answer to it. However slowly the peer answers, setup ends by then.
+const STREAM_SETUP_DEADLINE: Duration = Duration::from_secs(30);
+/// The length of a stream ticket: 32 random bytes in hex.
+const TICKET_HEX_DIGITS: usize = 64;
 const MAX_HANDSHAKE_HEAD: usize = 16 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const MAX_WS_IN_BUF: usize = MAX_WS_PAYLOAD_BYTES * 2;
@@ -83,9 +91,136 @@ fn current_winsize() -> Option<(u16, u16)> {
     Some(clamp_term_size(ws.ws_col, ws.ws_row))
 }
 
-fn connect_addr(target: &GateTarget) -> Result<SocketAddr, CliError> {
-    let host = target.connect().connect_host();
-    let port = target.connect().port();
+/// A stream ticket in the one form the node issues: 64 lowercase hex
+/// digits (`AttachTicketResponse::ticket`).
+///
+/// The ticket is the node's answer and goes into the head of the upgrade
+/// request. Anything else, a line break above all, would let whoever
+/// answered the ticket request write headers or a second request into the
+/// bytes this client sends, so only this type reaches [`open_stream`].
+#[derive(Debug)]
+struct Ticket(String);
+
+impl Ticket {
+    /// Checks the node's ticket.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::Protocol`], without the ticket's text, when it is not
+    /// exactly 64 lowercase hex digits.
+    fn parse(text: String) -> Result<Self, CliError> {
+        let valid = text.len() == TICKET_HEX_DIGITS
+            && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !valid {
+            return Err(CliError::Protocol(
+                "the node's attach ticket is not 64 lowercase hex digits; \
+                 the stream was not opened"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self(text))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The session stream's connection: the socket itself on the loopback
+/// transport, or a TLS session over it.
+///
+/// Reads and writes go through TLS when there is one; readiness and the
+/// blocking mode are always those of the socket underneath.
+enum Wire {
+    Plain(TimedSocket),
+    Tls(Box<TlsStream>),
+}
+
+impl Wire {
+    /// Returns the socket, for `poll` and for socket options.
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Plain(socket) => socket.tcp(),
+            Self::Tls(stream) => stream.get_ref().tcp(),
+        }
+    }
+
+    /// Ends the setup deadline: the stream is open.
+    fn clear_deadline(&mut self) {
+        match self {
+            Self::Plain(socket) => socket.clear_deadline(),
+            Self::Tls(stream) => stream.get_mut().clear_deadline(),
+        }
+    }
+
+    /// What the end of the byte stream means, with `buffered` bytes of an
+    /// unfinished frame in hand. The session ends well with a WebSocket
+    /// Close frame, which is handled before this, or with a clean TLS
+    /// close (`rustls` reports end of stream only after the peer's
+    /// `close_notify`; a connection cut without one is a read error). A
+    /// plain connection has no such signal, so its end without a Close
+    /// frame is a cut.
+    fn ended(&self, target: &GateTarget, buffered: usize) -> Result<LoopFlow, CliError> {
+        if buffered != 0 {
+            return Err(unreachable(
+                target,
+                "the session stream ended in the middle of a frame".to_owned(),
+            ));
+        }
+        match self {
+            Self::Tls(_) => Ok(LoopFlow::Closed),
+            Self::Plain(_) => Err(unreachable(
+                target,
+                "the session stream was cut: the connection closed without a close frame"
+                    .to_owned(),
+            )),
+        }
+    }
+}
+
+/// Names a failed read of the open stream: a connection cut without a TLS
+/// close, a record that failed authentication, or a socket error.
+fn stream_cut(target: &GateTarget, err: &io::Error) -> CliError {
+    let reason = if let Some(tls) = tls::failure_of(err) {
+        tls
+    } else if err.kind() == io::ErrorKind::UnexpectedEof {
+        "the connection closed without a tls close".to_owned()
+    } else {
+        err.kind().to_string()
+    };
+    unreachable(target, format!("the session stream was cut: {reason}"))
+}
+
+impl io::Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(socket) => socket.read(buf),
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl io::Write for Wire {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(socket) => socket.write(buf),
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    /// On TLS, sends the records a write left buffered; `WouldBlock` when
+    /// the socket cannot take them yet.
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(socket) => socket.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn connect_addr(connect: &LoopbackUrl) -> Result<SocketAddr, CliError> {
+    let host = connect.connect_host();
+    let port = connect.port();
     let ip: IpAddr = if let Some(v6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         IpAddr::V6(
             v6.parse::<Ipv6Addr>()
@@ -114,11 +249,28 @@ fn random_mask() -> Result<[u8; 4], CliError> {
     Ok(mask)
 }
 
-fn write_all_nb(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
+/// Waits until the socket can be written, at most ten seconds.
+fn wait_writable(stream: &Wire) -> io::Result<()> {
     let timeout = Timespec {
         tv_sec: 10,
         tv_nsec: 0,
     };
+    let mut fds = [PollFd::new(stream.socket(), PollFlags::OUT)];
+    let ready = poll(&mut fds, Some(&timeout))
+        .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    if ready == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "write to gate timed out",
+        ));
+    }
+    Ok(())
+}
+
+/// Writes all of `data` and sees it onto the socket, whether the socket is
+/// blocking or not. Over TLS a write can leave records buffered, so the
+/// flush is part of the write: nothing lingers until the next read.
+fn write_all_nb(stream: &mut Wire, mut data: &[u8]) -> io::Result<()> {
     while !data.is_empty() {
         match stream.write(data) {
             Ok(0) => {
@@ -129,33 +281,30 @@ fn write_all_nb(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
             }
             Ok(n) => data = &data[n..],
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                let mut fds = [PollFd::new(&*stream, PollFlags::OUT)];
-                let ready = poll(&mut fds, Some(&timeout))
-                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-                if ready == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "write to gate timed out",
-                    ));
-                }
-            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => wait_writable(stream)?,
             Err(err) => return Err(err),
         }
     }
-    Ok(())
+    loop {
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => wait_writable(stream)?,
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn unreachable(target: &GateTarget, message: String) -> CliError {
     CliError::Unreachable {
-        url: target.connect().join(STREAM_PATH),
+        url: target.dialled_url(STREAM_PATH),
         message,
     }
 }
 
 fn send_masked_frame(
     target: &GateTarget,
-    stream: &mut TcpStream,
+    stream: &mut Wire,
     opcode: ws::Opcode,
     payload: &[u8],
 ) -> Result<(), CliError> {
@@ -227,17 +376,34 @@ fn parse_handshake_head(raw: &[u8]) -> Result<HandshakeHead, CliError> {
 /// Connects to the gate's `GET /api/v1/sessions/stream` and performs the
 /// RFC 6455 WebSocket upgrade handshake, returning the stream and any bytes
 /// already read past the response head.
+///
+/// Everything here finishes by `deadline`: the connection, the TLS
+/// handshake, the upgrade request and the whole of the answer.
 fn open_stream(
     target: &GateTarget,
     auth: &str,
-    ticket: &str,
-) -> Result<(TcpStream, Vec<u8>), CliError> {
-    let addr = connect_addr(target)?;
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|err| unreachable(target, format!("could not reach gate at {addr}: {err}")))?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+    ticket: &Ticket,
+    deadline: Instant,
+) -> Result<(Wire, Vec<u8>), CliError> {
+    let mut stream = match target.transport() {
+        GateTransport::Loopback(connect) => {
+            let addr = connect_addr(connect)?;
+            let allowed = CONNECT_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+            let socket = TcpStream::connect_timeout(&addr, allowed).map_err(|err| {
+                unreachable(target, format!("could not reach gate at {addr}: {err}"))
+            })?;
+            let _ = socket.set_nodelay(true);
+            Wire::Plain(TimedSocket::new(socket, deadline))
+        }
+        // The same TLS rules as every other request to the origin; the
+        // handshake offers HTTP/1.1 alone, which the upgrade needs.
+        GateTransport::Tls(options) => Wire::Tls(Box::new(tls::connect(
+            target.origin(),
+            options,
+            CONNECT_TIMEOUT,
+            deadline,
+        )?)),
+    };
 
     let ws_key = random_ws_key()?;
     let request = format!(
@@ -249,8 +415,9 @@ fn open_stream(
          Upgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: {ws_key}\r\n\
-         {ATTACH_TICKET_HEADER}: {ticket}\r\n\r\n",
+         {ATTACH_TICKET_HEADER}: {}\r\n\r\n",
         target.origin().authority(),
+        ticket.as_str(),
     );
     stream
         .write_all(request.as_bytes())
@@ -316,8 +483,7 @@ fn open_stream(
         ));
     }
 
-    let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(None);
+    stream.clear_deadline();
     Ok((stream, rest))
 }
 
@@ -329,7 +495,7 @@ enum LoopFlow {
 
 fn drain_ws_frames(
     target: &GateTarget,
-    stream: &mut TcpStream,
+    stream: &mut Wire,
     ws_buf: &mut Vec<u8>,
     stdout: &mut io::Stdout,
 ) -> Result<LoopFlow, CliError> {
@@ -356,7 +522,11 @@ fn drain_ws_frames(
                         let _ = send_masked_frame(target, stream, ws::Opcode::Close, &[]);
                         return Ok(LoopFlow::Closed);
                     }
-                    _ => return Ok(LoopFlow::Closed),
+                    other => {
+                        return Err(CliError::Protocol(format!(
+                            "unexpected WebSocket frame from gate: {other:?}"
+                        )));
+                    }
                 }
             }
             Ok(None) => return Ok(LoopFlow::Continue),
@@ -369,6 +539,37 @@ fn drain_ws_frames(
     }
 }
 
+/// Reads the non-blocking stream until it has nothing more, handling each
+/// whole frame. `Closed` is a session that ended well; a stream that was
+/// cut is an error ([`Wire::ended`], [`stream_cut`]).
+fn drain_stream(
+    target: &GateTarget,
+    stream: &mut Wire,
+    ws_buf: &mut Vec<u8>,
+    net_buf: &mut [u8],
+    stdout: &mut io::Stdout,
+) -> Result<LoopFlow, CliError> {
+    loop {
+        match stream.read(net_buf) {
+            Ok(0) => return stream.ended(target, ws_buf.len()),
+            Ok(n) => {
+                if ws_buf.len().saturating_add(n) > MAX_WS_IN_BUF {
+                    return Err(CliError::Protocol(
+                        "WebSocket frame buffer exceeded limit".to_owned(),
+                    ));
+                }
+                ws_buf.extend_from_slice(&net_buf[..n]);
+                if drain_ws_frames(target, stream, ws_buf, stdout)? == LoopFlow::Closed {
+                    return Ok(LoopFlow::Closed);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(LoopFlow::Continue),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(stream_cut(target, &err)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StdinMode {
     Tty,
@@ -377,7 +578,7 @@ enum StdinMode {
 
 fn pump_terminal(
     target: &GateTarget,
-    stream: &mut TcpStream,
+    stream: &mut Wire,
     mut ws_buf: Vec<u8>,
     initial_size: (u16, u16),
     stdin_mode: StdinMode,
@@ -387,6 +588,7 @@ fn pump_terminal(
         return Ok(());
     }
     stream
+        .socket()
         .set_nonblocking(true)
         .map_err(|err| CliError::Local(format!("setting stream non-blocking: {err}")))?;
 
@@ -401,8 +603,18 @@ fn pump_terminal(
     };
 
     loop {
+        // Before every wait, read until there is nothing left to read.
+        // `poll` sees the socket, not what TLS has already decrypted from
+        // it: a record that arrived with the upgrade answer, or the rest of
+        // one larger than the last read, is in memory and would otherwise
+        // wait for the peer to send something else.
+        if drain_stream(target, stream, &mut ws_buf, &mut net_buf, &mut stdout)? == LoopFlow::Closed
+        {
+            return Ok(());
+        }
+
         let mut fds = Vec::with_capacity(2);
-        fds.push(PollFd::new(&*stream, PollFlags::IN));
+        fds.push(PollFd::new(stream.socket(), PollFlags::IN));
         if !stdin_eof {
             fds.push(PollFd::new(&stdin, PollFlags::IN));
         }
@@ -412,32 +624,7 @@ fn pump_terminal(
             Err(err) => return Err(CliError::Local(format!("poll failed: {err}"))),
         }
 
-        let net_revents = fds[0].revents();
         let stdin_revents = fds.get(1).map_or(PollFlags::empty(), PollFd::revents);
-
-        if net_revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
-            loop {
-                match stream.read(&mut net_buf) {
-                    Ok(0) => return Ok(()),
-                    Ok(n) => {
-                        if ws_buf.len().saturating_add(n) > MAX_WS_IN_BUF {
-                            return Err(CliError::Protocol(
-                                "WebSocket frame buffer exceeded limit".to_owned(),
-                            ));
-                        }
-                        ws_buf.extend_from_slice(&net_buf[..n]);
-                        if drain_ws_frames(target, stream, &mut ws_buf, &mut stdout)?
-                            == LoopFlow::Closed
-                        {
-                            return Ok(());
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => return Ok(()),
-                }
-            }
-        }
 
         if !stdin_eof && stdin_revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
             match rustix::io::read(&stdin, &mut stdin_buf) {
@@ -483,6 +670,10 @@ impl Session {
     ///
     /// Key, usage, transport, protocol and server errors (for example
     /// `403 suspended` → exit 34, `409 workspace_unavailable` → exit 39).
+    /// A ticket that is not 64 lowercase hex digits is a protocol error
+    /// (exit 5) and the stream is not opened. A stream that is not set up
+    /// within 30 seconds, or that ends without a WebSocket Close frame or a
+    /// clean TLS close, is a transport error (exit 2).
     pub fn attach(&self, target: &GateTarget, options: &AttachOptions) -> Result<u8, CliError> {
         if !is_valid_session_name(&options.session) {
             return Err(CliError::Usage(
@@ -505,7 +696,7 @@ impl Session {
             options.rows.unwrap_or(detected.1),
         );
 
-        let gate = GateClient::new(target.clone());
+        let gate = GateClient::new(target.clone())?;
         let attach_req = AttachRequest {
             cols,
             rows,
@@ -516,10 +707,12 @@ impl Session {
         let (ticket, _raw): (AttachTicketResponse, serde_json::Value) = gate
             .fetch(&request, Some(&key), MAX_RESPONSE_BYTES)?
             .into_json(Route::Admission)?;
-        redact::register_text_secret(&ticket.ticket);
+        let ticket = Ticket::parse(ticket.ticket)?;
+        redact::register_text_secret(ticket.as_str());
 
         let stream_auth = gate.sign(&key, &Request::new("GET", STREAM_PATH, "*/*"))?;
-        let (mut stream, trailing) = open_stream(target, &stream_auth, &ticket.ticket)?;
+        let deadline = Instant::now() + STREAM_SETUP_DEADLINE;
+        let (mut stream, trailing) = open_stream(target, &stream_auth, &ticket, deadline)?;
 
         let _raw_guard = if stdin_mode == StdinMode::Tty {
             Some(
@@ -532,5 +725,84 @@ impl Session {
 
         pump_terminal(target, &mut stream, trailing, (cols, rows), stdin_mode)?;
         Ok(exit::OK)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn a_ticket_is_exactly_64_lowercase_hex_digits() {
+        let good = "0123456789abcdef".repeat(4);
+        assert_eq!(Ticket::parse(good.clone()).expect("ticket").as_str(), good);
+
+        let long = format!("{good}0");
+        let line_break = format!("{}\r\n", &good[..62]);
+        let injected = format!("{good}\r\nX-Injected: 1");
+        for bad in [
+            "",
+            &good[..63],
+            long.as_str(),
+            &good.to_uppercase(),
+            &good.replace('f', "g"),
+            &good.replace('0', " "),
+            line_break.as_str(),
+            injected.as_str(),
+        ] {
+            let err = Ticket::parse(bad.to_owned()).expect_err("refused");
+            assert_eq!(err.code(), "protocol", "{bad:?}");
+            assert!(
+                !err.to_string().contains("X-Injected"),
+                "the ticket's text is not repeated: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_the_stream_has_one_deadline_however_slowly_the_gate_answers() {
+        // A gate that reads the upgrade and answers one byte every 50 ms,
+        // forever: every read succeeds long before any per-read timeout.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request);
+            for byte in b"HTTP/1.1 101 Switching Protocols\r\nX-Slow: "
+                .iter()
+                .chain([b'a'; 400].iter())
+            {
+                if socket.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let target = GateTarget::new(
+            "https://stratum.example".parse().expect("origin"),
+            Some(format!("127.0.0.1:{port}").parse().expect("connect")),
+        )
+        .expect("target");
+        let ticket = Ticket::parse("ab".repeat(32)).expect("ticket");
+
+        let started = Instant::now();
+        let Err(err) = open_stream(
+            &target,
+            "Nostr unused",
+            &ticket,
+            started + Duration::from_millis(400),
+        ) else {
+            panic!("the stream opened");
+        };
+        let took = started.elapsed();
+        assert_eq!(err.code(), "unreachable", "{err}");
+        assert!(err.to_string().contains("within the time allowed"), "{err}");
+        assert!(took < Duration::from_secs(3), "took {took:?}");
     }
 }

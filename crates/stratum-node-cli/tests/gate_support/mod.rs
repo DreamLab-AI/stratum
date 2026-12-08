@@ -92,6 +92,9 @@ pub struct Forced {
 
 /// The mutable state of the stand-in.
 pub struct GateState {
+    /// The canonical origin this gate serves: [`ORIGIN`] unless the gate
+    /// was started with [`StandInGate::start_at`].
+    pub origin: String,
     pub node: DidNostr,
     pub members: HashMap<DidNostr, Member>,
     /// Invitation (hex) → (subject, used).
@@ -211,11 +214,18 @@ pub struct StandInGate {
 }
 
 impl StandInGate {
-    /// Starts a gate for the node `node`.
+    /// Starts a gate for the node `node`, serving [`ORIGIN`].
     pub fn start(node: DidNostr) -> Self {
+        Self::start_at(node, ORIGIN)
+    }
+
+    /// Starts a gate for the node `node` whose canonical origin is
+    /// `origin`: the only origin it accepts in `Host` and in a signed URL.
+    pub fn start_at(node: DidNostr, origin: &str) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind stand-in gate");
         let port = listener.local_addr().expect("addr").port();
         let state = Arc::new(Mutex::new(GateState {
+            origin: origin.to_owned(),
             node,
             members: HashMap::new(),
             invitations: HashMap::new(),
@@ -512,11 +522,15 @@ fn handle(stream: TcpStream, state: &Mutex<GateState>) {
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body).expect("read body");
 
+    let origin = state.lock().expect("lock").origin.clone();
+    let authority = origin
+        .split_once("://")
+        .map_or(origin.as_str(), |(_, authority)| authority);
     let host = headers
         .iter()
         .find(|(n, _)| n == "host")
         .map(|(_, v)| v.clone());
-    if host.as_deref() != Some(AUTHORITY) {
+    if host.as_deref() != Some(authority) {
         violations.push(format!("{request_line}: host {host:?}"));
     }
     let authorization = headers
@@ -527,7 +541,7 @@ fn handle(stream: TcpStream, state: &Mutex<GateState>) {
     let mut event_id = None;
     if let Some(auth) = &authorization {
         event_id = Some(event_id_of(auth));
-        let url = format!("{ORIGIN}{target}");
+        let url = format!("{origin}{target}");
         let signed_body = matches!(method.as_str(), "PUT" | "POST").then_some(body.as_slice());
         match verify_request(
             auth,
@@ -634,6 +648,7 @@ fn ok_json(value: &Json) -> Reply {
     reason = "one arm per stand-in route reads better whole"
 )]
 fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
+    let origin = st.origin.clone();
     let path = req.path().to_owned();
     // A redemption looks up its stored response first (E2.5), so it checks
     // replays itself.
@@ -718,7 +733,7 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
                 .unwrap_or_else(|| Sha256Digest::of(text.as_bytes()).to_hex());
             Some(ok_json(&json!({
                 "node": st.notice_node.unwrap_or(st.node),
-                "origin": st.notice_origin.clone().unwrap_or_else(|| ORIGIN.to_owned()),
+                "origin": st.notice_origin.clone().unwrap_or_else(|| st.origin.clone()),
                 "notice": text,
                 "notice_sha256": hash,
             })))
@@ -742,7 +757,7 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
             if member.state == MemberState::Provisioned {
                 provision(st, signer);
             }
-            Some(ok_json(&operation_json(&signer, &member)))
+            Some(ok_json(&operation_json(&origin, &signer, &member)))
         }
         ("POST", "/api/v1/admission/confirm") => {
             let Some(signer) = req.signer else {
@@ -763,7 +778,7 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
             Some(ok_json(&json!({
                 "did": signer,
                 "state": "active",
-                "pod_url": format!("{ORIGIN}/pods/{}/", signer.to_hex()),
+                "pod_url": format!("{origin}/pods/{}/", signer.to_hex()),
             })))
         }
         _ if path == "/api/v1/catalogue" || path.starts_with("/api/v1/installations") => {
@@ -775,18 +790,19 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
 }
 
 /// The operation response for a member.
-fn operation_json(did: &DidNostr, member: &Member) -> Json {
+fn operation_json(origin: &str, did: &DidNostr, member: &Member) -> Json {
     json!({
         "operation_id": member.operation_id,
         "did": did,
         "state": member.state,
-        "pod_url": format!("{ORIGIN}/pods/{}/", did.to_hex()),
+        "pod_url": format!("{origin}/pods/{}/", did.to_hex()),
         "last_error": member.last_error,
     })
 }
 
 /// `POST /api/v1/admission/redeem`.
 fn redeem(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
+    let origin = st.origin.clone();
     let Some(signer) = req.signer else {
         return Some(envelope(401, "unauthorized", "signature required"));
     };
@@ -818,7 +834,7 @@ fn redeem(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
         Some(member) if matches!(member.state, MemberState::Removed | MemberState::Cancelled) => {
             true
         }
-        Some(member) => return Some(ok_json(&operation_json(&signer, member))),
+        Some(member) => return Some(ok_json(&operation_json(&origin, &signer, member))),
         None => false,
     };
     // A departed key may be admitted again under a new invitation, once
@@ -845,7 +861,7 @@ fn redeem(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
         "operation_id": member.operation_id,
         "did": signer,
         "state": "reserved",
-        "pod_url": format!("{ORIGIN}/pods/{}/", signer.to_hex()),
+        "pod_url": format!("{origin}/pods/{}/", signer.to_hex()),
     })
     .to_string();
     if departed {

@@ -13,8 +13,9 @@ const DEFAULT_HTTP_PORT: u16 = 80;
 
 /// A plain-HTTP URL whose host is a loopback literal, kept in canonical form.
 ///
-/// Step 1 has no TLS, so the client refuses to talk to anything but the
-/// local machine. The accepted hosts are exactly those the node accepts in
+/// Plain HTTP is only ever sent to the local machine: the administrator
+/// API has no TLS, and the tenant commands open TLS to an `https://` origin
+/// instead ([`GateTarget::over_tls`](crate::GateTarget::over_tls)). The accepted hosts are exactly those the node accepts in
 /// its `Host` header: any IPv4 address in `127.0.0.0/8` written in
 /// canonical dotted-decimal form (four decimal octets, no leading zeros, so
 /// `127.0.0.2` but not `127.1` or `127.000.0.1`), `[::1]` and `localhost`
@@ -211,8 +212,13 @@ fn parse_port(digits: &str) -> Result<u16, ParseUrlError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParseUrlError {
-    /// The URL does not start with `http://`. Step 1 has no TLS.
-    #[error("url must start with http:// (the loopback api has no tls)")]
+    /// The URL does not start with `http://`. The administrator API is
+    /// served on loopback without TLS; an `https://` origin belongs to the
+    /// tenant commands' `--origin`.
+    #[error(
+        "url must start with http:// (the administrator api is on loopback without tls; \
+         tenant commands reach an https:// origin with --origin)"
+    )]
     NotHttp,
     /// The host is not a canonical IPv4 address in `127.0.0.0/8`, `[::1]`
     /// or `localhost`.
