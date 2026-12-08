@@ -74,17 +74,17 @@ Missing was a way for the client to get there. Until now `stratum` spoke plain H
 
 ## On the host
 
-These are for the operator, with the tunnel up. None has been run.
+These are for the operator, with the tunnel up. All but PO24 passed on a host on 8 December 2026: [record](../evidence/public-origin/host-run.md).
 
 | # | Expectation | Checked by |
 |---|---|---|
-| PO21 | A handshake against the canonical origin negotiates TLS 1.3 and the hybrid group: `stratum profile show --origin https://stratum.example --require-hybrid <did>` succeeds, and `openssl s_client -connect stratum.example:443 -tls1_3 -groups X25519MLKEM768` reports the group. (D14 acceptance.) | host |
-| PO22 | The host's own addresses expose no Stratum listener: from another machine, a connection to each of the host's non-loopback addresses on the gate port and the controller port is refused, and `ss -ltn` on the host shows both bound to loopback only. (D14 acceptance.) | host |
-| PO23 | A signed request through the tunnel is accepted: `stratum pod ls --origin https://stratum.example /` as a member lists the pod. | host |
-| PO24 | A request signed for another origin, sent through the tunnel, is refused with 401. | host |
-| PO25 | The connector delivers a request body with `Content-Length` and without `Transfer-Encoding`: `stratum pod put` of a file through the tunnel succeeds. The gate refuses `Transfer-Encoding`, so a connector that re-frames bodies would fail here. | host |
-| PO26 | `stratum attach` through the tunnel opens a terminal, and it survives a minute idle. | host |
-| PO27 | With tunnel ingress disabled, every request to the canonical origin fails and the same commands with `--connect` on the host still work. | host |
+| PO21 | A handshake against the canonical origin negotiates TLS 1.3 and the hybrid group: `stratum profile show --origin https://stratum.example --require-hybrid <did>` succeeds, and `openssl s_client -connect stratum.example:443 -tls1_3 -groups X25519MLKEM768` reports the group. (D14 acceptance.) | host: passed, [record](../evidence/public-origin/host-run.md) |
+| PO22 | The host's own addresses expose no Stratum listener: from another machine, a connection to each of the host's non-loopback addresses on the gate port and the controller port is refused, and `ss -ltn` on the host shows both bound to loopback only. (D14 acceptance.) | host: passed, [record](../evidence/public-origin/host-run.md) |
+| PO23 | A signed request through the tunnel is accepted: `stratum pod ls --origin https://stratum.example` as a member lists the pod. | host: passed, [record](../evidence/public-origin/host-run.md) |
+| PO24 | A request signed for another origin, sent through the tunnel, is refused with 401. | host: not yet run as written, [record](../evidence/public-origin/host-run.md) |
+| PO25 | The connector delivers a request body with `Content-Length` and without `Transfer-Encoding`: `stratum pod put` of a file through the tunnel succeeds. The gate refuses `Transfer-Encoding`, so a connector that re-frames bodies would fail here. | host: passed, [record](../evidence/public-origin/host-run.md) |
+| PO26 | `stratum attach` through the tunnel opens a terminal, and it survives a minute idle. | host: passed, [record](../evidence/public-origin/host-run.md) |
+| PO27 | With tunnel ingress disabled, every request to the canonical origin fails and the same commands with `--connect` on the host still work. | host: passed, [record](../evidence/public-origin/host-run.md) |
 
 ## What this does not do, stated so that nobody relies on it
 

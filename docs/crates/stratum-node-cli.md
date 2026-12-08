@@ -128,7 +128,7 @@ stratum pod ls
 - `node.canonical_origin` must be the public name exactly, `https://stratum.example`, as set in [quick start step 6](../quick-start.md).
 - To stop every remotely authenticated action, disable the tunnel. Commands run on the host with `--connect 127.0.0.1:7461` keep working.
 
-The checks to run once the tunnel is up are the host cases PO21 to PO27 in the [contract](../expectations/public-origin.md). They have not been run.
+The checks to run once the tunnel is up are the host cases PO21 to PO27 in the [contract](../expectations/public-origin.md). All but PO24 have passed on a host: [record](../evidence/public-origin/host-run.md).
 
 ## Guided setup
 
