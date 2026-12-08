@@ -32,6 +32,9 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `config preview --set PATH=VALUE … [--base-revision N]` | Shows the diff, the change list with apply classes and the strictest class, without changing anything. Signed when a key file is given. | after binding | yes |
 | `config apply --set PATH=VALUE … [--base-revision N] [--operation-id ID] [-y]` | Previews, asks (or takes `--yes`), then applies on the same base revision. Prints the operation ID before sending so a retry can reuse it. | yes | yes |
 | `setup --token-file FILE [--set …] [--expect-node DID] [--show-text] [--resume-file FILE] [-y]` | Claims an unconfigured node for this key and commits the initial configuration (the seed configuration when no `--set` is given). | yes | yes |
+| `guide describe [--include-reserved]` | Guided setup: prints the schema, the node's current values of the fields a plan may change, the constraints and the proposal format, as text or with `--json` as one document for a model in the operator's own harness. Reserved fields' current values only with `--include-reserved`; never a secret reference. | yes | yes |
+| `guide check PROPOSAL [--plan FILE]` | Reads a proposal as untrusted input, refuses anything outside the format or the guided fields, has the node dry-run it and shows the diff. With `--plan`, writes a plan bound to the configuration it was checked against. Changes nothing. | yes | yes |
+| `guide apply PLAN [--plan-sha256 HEX --yes]` | Applies a plan and only a plan, read only if it is the caller's own private file. Writes the changes to standard error before the question; `--yes` requires `--plan-sha256`. Refuses a plan that was changed after it was written (51) or whose node or configuration has changed since (52). | yes | yes |
 | `sign-challenge --claim-body-file FILE --expect-node DID` | Signs a claim body offline and prints the `Authorization` header value. | yes | no |
 | `audit checkpoint` | Prints the audit checkpoint `<seq>:<hex>` and the node DID. | yes | yes |
 | `backup [--operation-id ID] [--expect-node DID]` | Asks the node for a backup and verifies the signed manifest before printing anything. Waits up to 15 minutes, since a node with pods may first wait for its gate to drain. | yes | yes |
@@ -75,6 +78,8 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 42 | The grant was not confirmed: consent refused (the ACLs written are removed), or an ACL read back differs from what was written |
 | 43 | A withdrawn grant's ACL clean-up is still pending |
 | 44 | A governing ACL holds a statement the client does not evaluate |
+| 51 | `guide`: the proposal or plan file was refused by a local check; nothing about it was sent |
+| 52 | `guide apply`: the plan is stale; nothing was applied |
 | 64 | Invalid command line, or a command that needs `--key-file` without one |
 
 `app_forbidden` exits with the status of `forbidden` (12). For `suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`, `pod_unavailable`, `insufficient_storage`, `app_forbidden` and `rate_limited` a `hint:` line says what to do (the `hint` member under `--json`).
@@ -92,6 +97,10 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 - **`export` follows only what it should.** A listed child is followed only if it resolves onto the canonical origin, obeys the gate's path rules and lies under the container it was listed in; redirects are never followed; the walk stops at 100,000 entries or 64 GiB.
 - **Secrets stay off the terminal.** The operator key is never sent, printed or logged. The bootstrap token, once read, is replaced by `<redacted>` in all output in hex and base64 forms, including text a node echoes back. Every `Authorization` value the process signs is redacted too, for the life of the process, and is kept only as digests; an echoed header prints as `Nostr <redacted>`. Text from the node has control characters escaped.
 - **Secret files are opened safely.** Key, resume, token and claim-body files are opened once without following symbolic links or blocking on a FIFO, and checked on the open descriptor. The key and resume files must belong to the current user (unless running as root) and allow no group or other access. A new key or resume file is written under a hidden temporary name with mode `0600` and moved into place only when complete, by a move that never replaces an existing file, so an interrupted write leaves nothing under the final name.
+
+## Guided setup
+
+`guide` lets a model in the operator's own harness propose configuration while the client keeps the checking and the applying: [guide for operators](../guided-setup.md), [contract](../expectations/guided-setup.md). The client starts no model and reaches nothing but the node. A plan may change only `node.name`, `membership.*`, `limits.*` and `runner.max_concurrent_jobs`, and no string value may hold a control, format or separator character; the origin, listen address, directories, backup recipients, secret references and federation egress are reserved for `config apply --set`. Built and tested against the fake node; not yet run on a host.
 
 ## What it deliberately does not do
 

@@ -140,6 +140,23 @@ pub enum CliError {
     /// ACL and the statement.
     #[error("{0}")]
     AclNotEvaluated(String),
+    /// `guide check` or `guide apply`: the proposal or plan file was
+    /// refused by a local check, and nothing about it was sent to the node.
+    /// A proposal is refused for anything but the documented members, a
+    /// field that is unknown, reserved or given twice, a value of the wrong
+    /// type or with the shape of a secret; a plan also when it was changed
+    /// after it was written.
+    #[error("{message}")]
+    GuideRefused {
+        /// What was refused.
+        message: String,
+        /// Every problem found, one per line; never a proposed value.
+        details: Vec<String>,
+    },
+    /// `guide apply`: the node, or its configuration, is not what the plan
+    /// was checked against, so nothing was applied.
+    #[error("the plan is stale: {0}")]
+    PlanStale(String),
 }
 
 impl CliError {
@@ -178,14 +195,17 @@ impl CliError {
             Self::ReadBackMismatch(_) | Self::ConsentRefused(_) => exit::GRANT_NOT_CONFIRMED,
             Self::CleanupPending(_) => exit::CLEANUP_PENDING,
             Self::AclNotEvaluated(_) => exit::ACL_NOT_EVALUATED,
+            Self::GuideRefused { .. } => exit::GUIDE_REFUSED,
+            Self::PlanStale(_) => exit::PLAN_STALE,
         }
     }
 
     /// Returns a short machine-readable code: the server's `error.code`, or
     /// one of `usage`, `local`, `unreachable`, `protocol`, `refused`,
     /// `invalid`, `not_confirmed`, `timed_out`, `export_incomplete`,
-    /// `read_back_mismatch`, `consent_refused`, `cleanup_pending` and
-    /// `acl_not_evaluated` for failures found by the client.
+    /// `read_back_mismatch`, `consent_refused`, `cleanup_pending`,
+    /// `acl_not_evaluated`, `guide_refused` and `plan_stale` for failures
+    /// found by the client.
     pub fn code(&self) -> &str {
         match self {
             Self::Usage(_) | Self::Url(_) | Self::MissingKeyFile => "usage",
@@ -206,6 +226,8 @@ impl CliError {
             Self::ConsentRefused(_) => "consent_refused",
             Self::CleanupPending(_) => "cleanup_pending",
             Self::AclNotEvaluated(_) => "acl_not_evaluated",
+            Self::GuideRefused { .. } => "guide_refused",
+            Self::PlanStale(_) => "plan_stale",
         }
     }
 
@@ -253,18 +275,28 @@ impl CliError {
                      statement with `stratum pod acl get` and `stratum pod acl put`, then run the \
                      command again",
                 ),
+                Self::PlanStale(_) => {
+                    return Some(
+                        "a plan applies only to the configuration it was checked against: run \
+                     `stratum guide check` on the proposal again to see the change against the \
+                     node as it is now, and apply the new plan",
+                    )
+                }
                 _ => return None,
             };
         server_hint(code)
     }
 
     /// Returns the lines attached to a failure: the validation errors of an
-    /// `invalid` failure as `path: message`, or the entries that blocked a
-    /// wipe (`workspace_wipe_incomplete`) as `path: reason`. Empty for every
-    /// other failure.
+    /// `invalid` failure as `path: message`, the entries that blocked a
+    /// wipe (`workspace_wipe_incomplete`) as `path: reason`, or every
+    /// problem of a refused proposal or plan. Empty for every other
+    /// failure.
     pub fn details(&self) -> &[String] {
         match self {
-            Self::Server { details, .. } | Self::InvalidPreview { details } => details,
+            Self::Server { details, .. }
+            | Self::InvalidPreview { details }
+            | Self::GuideRefused { details, .. } => details,
             _ => &[],
         }
     }

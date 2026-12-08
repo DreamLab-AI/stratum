@@ -52,6 +52,8 @@
 //! | 48 | Server error `workspace_in_use` (a container of the slot's owner, or one mounting the slot, still exists) |
 //! | 49 | Server error `workspace_wipe_incomplete` (the wipe stopped at an entry it could not remove; each blocked entry is printed) |
 //! | 50 | Server error `workspace_mismatch` (a slot's marker or filesystem is not what the request expects; the slot is quarantined) |
+//! | 51 | `guide check` or `guide apply`: the proposal or plan file was refused by a local check (an unknown member, an unknown, reserved or repeated field, a value of the wrong type or with the shape of a secret, a plan changed after it was written); nothing about it was sent |
+//! | 52 | `guide apply`: the plan is stale (the node or its configuration is not what the plan was checked against); nothing was applied |
 //! | 64 | Invalid command line |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
@@ -59,6 +61,12 @@
 //! now the pod proxy's 503 to a job, one of the [`JOB_ONLY_CODES`] no person
 //! meets, and like them exits 21 if it ever reaches the client.
 
+/// `guide check` or `guide apply`: a local check refused the proposal or
+/// plan file, and nothing about it was sent to the node.
+pub const GUIDE_REFUSED: u8 = 51;
+/// `guide apply`: the plan is stale, because the node or its configuration
+/// is not what the plan was checked against; nothing was applied.
+pub const PLAN_STALE: u8 = 52;
 /// Success. For `status`, the node is `ready`.
 pub const OK: u8 = 0;
 /// A local failure: a key, token or resume file, the clock, or output.

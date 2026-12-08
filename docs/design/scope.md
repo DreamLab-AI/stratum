@@ -158,6 +158,8 @@ Two owner decisions extend the scope above. Neither changes Steps 3 to 4e.
 
 The guide ships as a skill: a prompt pack and the commands above, for a harness the operator already has. The client does not launch a harness. It covers the operator's node setup; helping a member install applications is not in it.
 
+As built (December 2026, not yet run on a host), the three things are one command group, `stratum guide describe`, `check` and `apply`. The plan is applied with `stratum guide apply` and not with `config apply`, because a plan is held to a narrower set of fields than the operator's own `--set`: [contract](../expectations/guided-setup.md). The brief for the model is part of the description; it is not yet packaged as a skill.
+
 Because the guide is client-side, it does not wait for the node's own model routing (Step 4c). It can ship as soon as the dry run and plan file exist. It is scheduled for the release after Step 3b-2.
 
 [Agent runtime](agent-runtime.md) · [DID, history and governed graphs](knowledge-and-history.md) · [Diagram review](diagram-review.md)

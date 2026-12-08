@@ -28,11 +28,11 @@ pub(crate) const READYZ: &str = "/readyz";
 /// `GET` route: the configuration schema.
 const SCHEMA: &str = "/api/v1/config/schema";
 /// `GET` route: the effective configuration.
-const CONFIG: &str = "/api/v1/config";
+pub(crate) const CONFIG: &str = "/api/v1/config";
 /// `POST` route: preview a change.
 pub(crate) const PREVIEW: &str = "/api/v1/config/preview";
 /// `POST` route: apply a change.
-const APPLY: &str = "/api/v1/config/apply";
+pub(crate) const APPLY: &str = "/api/v1/config/apply";
 /// `GET` route: the audit checkpoint.
 const CHECKPOINT: &str = "/api/v1/audit/checkpoint";
 /// `POST` route: take a backup.
@@ -361,6 +361,12 @@ impl Session {
         report["applied"] = Json::Bool(true);
         report["result"] = applied_raw;
         self.output.json(&report)?;
+        self.show_applied(&applied)?;
+        Ok(exit::OK)
+    }
+
+    /// Prints the result of an apply in human form.
+    pub(crate) fn show_applied(&self, applied: &ApplyResponse) -> Result<(), CliError> {
         self.output
             .line(&format!("applied: revision {}", applied.revision))?;
         self.output.line(&format!(
@@ -378,7 +384,7 @@ impl Session {
             self.output
                 .line("restart required: the change takes effect after the controller restarts")?;
         }
-        Ok(exit::OK)
+        Ok(())
     }
 
     /// `stratum audit checkpoint`: prints the audit checkpoint `<seq>:<hex>`
@@ -636,40 +642,8 @@ impl Session {
 
     /// Prints a preview in human form.
     pub(crate) fn show_preview(&self, preview: &PreviewResponse) -> Result<(), CliError> {
-        self.output.line(&format!(
-            "preview against revision {}:",
-            preview.base_revision
-        ))?;
-        if preview.diff.is_empty() {
-            self.output.line("(no textual change)")?;
-        } else {
-            self.output.line(sanitize(&preview.diff).trim_end())?;
-        }
-        if !preview.changes.is_empty() {
-            self.output.line("changes:")?;
-            for change in &preview.changes {
-                let old = change
-                    .old
-                    .as_ref()
-                    .map_or_else(|| "unset".to_owned(), compact);
-                self.output.line(&sanitize(&format!(
-                    "  {}: {old} -> {} ({})",
-                    change.path,
-                    compact(&change.new),
-                    change.apply_class
-                )))?;
-            }
-        }
-        self.output.line(&format!(
-            "strictest apply class: {}",
-            preview
-                .strictest_apply_class
-                .as_deref()
-                .map_or_else(|| "none".to_owned(), sanitize)
-        ))?;
-        for error in &preview.errors {
-            self.output
-                .line(&format!("invalid: {}", validation_line(error)))?;
+        for line in preview_lines(preview) {
+            self.output.line(&line)?;
         }
         Ok(())
     }
@@ -800,6 +774,46 @@ fn check_manifest_content(
         )));
     }
     Ok(manifest)
+}
+
+/// Renders a preview in human form, one entry per printed line (the diff
+/// is one entry of several lines), with everything the node sent escaped.
+pub(crate) fn preview_lines(preview: &PreviewResponse) -> Vec<String> {
+    let mut lines = vec![format!(
+        "preview against revision {}:",
+        preview.base_revision
+    )];
+    if preview.diff.is_empty() {
+        lines.push("(no textual change)".to_owned());
+    } else {
+        lines.push(sanitize(&preview.diff).trim_end().to_owned());
+    }
+    if !preview.changes.is_empty() {
+        lines.push("changes:".to_owned());
+        for change in &preview.changes {
+            let old = change
+                .old
+                .as_ref()
+                .map_or_else(|| "unset".to_owned(), compact);
+            lines.push(sanitize(&format!(
+                "  {}: {old} -> {} ({})",
+                change.path,
+                compact(&change.new),
+                change.apply_class
+            )));
+        }
+    }
+    lines.push(format!(
+        "strictest apply class: {}",
+        preview
+            .strictest_apply_class
+            .as_deref()
+            .map_or_else(|| "none".to_owned(), sanitize)
+    ));
+    for error in &preview.errors {
+        lines.push(format!("invalid: {}", validation_line(error)));
+    }
+    lines
 }
 
 /// Sends a preview request.

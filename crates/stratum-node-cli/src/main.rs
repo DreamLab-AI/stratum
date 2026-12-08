@@ -12,13 +12,14 @@ use clap::{Args, Parser, Subcommand};
 use stratum_node_cli::{
     exit, parse_duration, ApplicationAction, ApplyOptions, AttachOptions, CanonicalOrigin,
     CliError, Confirmation, ConnectAddress, ExportOptions, FederationAddPeerOptions,
-    FederationSendOptions, GateTarget, InstallOptions, InviteOptions, JoinOptions, LoopbackUrl,
-    Output, OutputFormat, ProfileInitOptions, PutOptions, RemoveOptions, Session, SetupOptions,
-    SuspendOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    FederationSendOptions, GateTarget, GuideApplyOptions, GuideCheckOptions, GuideDescribeOptions,
+    InstallOptions, InviteOptions, JoinOptions, LoopbackUrl, Output, OutputFormat,
+    ProfileInitOptions, PutOptions, RemoveOptions, Session, SetupOptions, SuspendOptions,
+    WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{
-    ApplicationId, DidNostr, FederationDirection, InstallationId, InvitationId, WorkspaceMode,
-    DEFAULT_FEDERATION_KIND, DEFAULT_SESSION_NAME,
+    ApplicationId, DidNostr, FederationDirection, InstallationId, InvitationId, Sha256Digest,
+    WorkspaceMode, DEFAULT_FEDERATION_KIND, DEFAULT_SESSION_NAME,
 };
 
 /// The exit-code table shown at the end of `--help`.
@@ -61,6 +62,9 @@ Exit codes:
   47  workspace_present (the key's earlier workspace has not been wiped)
   48  workspace_in_use       49  workspace_wipe_incomplete (each blocked
       entry is printed)      50  workspace_mismatch
+  51  guide: the proposal or plan file was refused by a local check
+      (nothing about it was sent)
+  52  guide apply: the plan is stale (nothing was applied)
   64  invalid command line
 
 Server errors are printed as `code: message`.";
@@ -112,6 +116,16 @@ enum Command {
     },
     /// Claim an unconfigured node with the bootstrap token and this key.
     Setup(SetupArgs),
+    /// Guided setup: describe the configuration for a model in your own
+    /// harness, check the proposal it writes, and apply the resulting plan.
+    ///
+    /// stratum starts no model and sends nothing anywhere but to the node.
+    /// A proposal is untrusted: it may set only the fields `describe` marks
+    /// as guided, and never a secret.
+    Guide {
+        #[command(subcommand)]
+        command: GuideCommand,
+    },
     /// Sign a claim body offline and print the Authorization header value.
     ///
     /// Refuses a body that names another claimant, another node than
@@ -896,6 +910,56 @@ enum ConfigCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum GuideCommand {
+    /// Print the schema, the node's current values of the fields a plan may
+    /// change (no secret among them), the constraints and the proposal
+    /// format; with --json, as one document to give a model.
+    Describe {
+        /// Also include the current value of reserved fields: the public
+        /// origin, the listen address, the state and backup directories,
+        /// the backup recipients and the federation switch. They describe
+        /// this host; leave them out unless you want advice on them.
+        #[arg(long)]
+        include_reserved: bool,
+    },
+    /// Check a proposal file and show what it would change, without
+    /// changing anything; with --plan, write a plan for a valid proposal.
+    Check {
+        /// The proposal file, in the format `guide describe` documents, at
+        /// most 64 KiB.
+        #[arg(value_name = "PROPOSAL")]
+        proposal: PathBuf,
+
+        /// Write the plan here (created with mode 0600; an existing file is
+        /// never replaced). Without it, nothing is written.
+        #[arg(long, value_name = "FILE")]
+        plan: Option<PathBuf>,
+    },
+    /// Apply a plan written by `guide check`. The changes are shown on
+    /// standard error with the question. Refused if the plan was changed,
+    /// or if the node's configuration has changed since.
+    Apply(GuideApplyArgs),
+}
+
+#[derive(Debug, Args)]
+struct GuideApplyArgs {
+    /// The plan file: owned by you, with no access for group or others,
+    /// as `guide check` wrote it.
+    #[arg(value_name = "PLAN")]
+    plan: PathBuf,
+
+    /// The plan's SHA-256 as `guide check` printed it; a plan with another
+    /// is refused. Required with --yes.
+    #[arg(long, value_name = "HEX")]
+    plan_sha256: Option<Sha256Digest>,
+
+    /// Apply without asking. Needs --plan-sha256, which ties the apply to
+    /// the plan you read.
+    #[arg(long, short = 'y', requires = "plan_sha256")]
+    yes: bool,
+}
+
+#[derive(Debug, Subcommand)]
 enum AuditCommand {
     /// Print the audit checkpoint `<seq>:<hex>` and the node DID.
     Checkpoint,
@@ -984,6 +1048,12 @@ trait YesFlag {
 }
 
 impl YesFlag for ApplyArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for GuideApplyArgs {
     fn yes(&self) -> bool {
         self.yes
     }
@@ -1098,6 +1168,7 @@ fn main() -> ExitCode {
             expect_node: args.expect_node,
             show_text: args.show_text,
         }),
+        Command::Guide { command } => run_guide(&session, command),
         Command::SignChallenge {
             claim_body_file,
             expect_node,
@@ -1165,6 +1236,23 @@ fn run_config(session: &Session, command: ConfigCommand) -> Result<u8, CliError>
             sets: args.changes.sets,
             base_revision: args.changes.base_revision,
             operation_id: args.operation_id,
+        }),
+    }
+}
+
+/// Runs a `guide` command.
+fn run_guide(session: &Session, command: GuideCommand) -> Result<u8, CliError> {
+    match command {
+        GuideCommand::Describe { include_reserved } => {
+            session.guide_describe(GuideDescribeOptions { include_reserved })
+        }
+        GuideCommand::Check { proposal, plan } => {
+            session.guide_check(&GuideCheckOptions { proposal, plan })
+        }
+        GuideCommand::Apply(args) => session.guide_apply(&GuideApplyOptions {
+            confirmation: args.confirmation(),
+            plan: args.plan,
+            expect_sha256: args.plan_sha256,
         }),
     }
 }
