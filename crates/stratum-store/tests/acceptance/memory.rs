@@ -443,7 +443,12 @@ fn mg5_a_33rd_live_grant_is_refused_and_writes_nothing() {
     assert_eq!(
         create(&mut store, 202, alice, &new_grant(did(0x70), &["notes"])),
         Err(MemoryGrantError::TooManyGrants),
-        "still full, and the refused replacement attempt rolled back nothing live"
+        "still full: a grant to a new grantee is a 33rd, not a replacement"
+    );
+    assert_eq!(
+        store.memory_grants(alice, 64).expect("list").len(),
+        usize::from(cap) + 1,
+        "the 32 live and the one replaced; the refusal wrote nothing"
     );
 
     // An expired grant no longer counts, though its row stays active.
