@@ -70,13 +70,13 @@ Stratum runs on a headless Linux host over SSH. The host needs systemd, cgroup v
 
 ## Status and roadmap
 
-<p align="center"><img src="assets/roadmap-strata.svg" alt="Roadmap as layers, oldest at the bottom. Verified on a host: steps 0 and 1, 2, 3a, 3b, 4a and 4b slice 1. Built in 0.1.0-alpha.9 and awaiting its host run: step 4b slice 2, the workspace profile, MCP hub and shared-memory rule. Planned: the step 4c model gateway, the public origin, steps 4d to 4f, multi-repo workspaces, skills added at run time, service nodes and governed corpus packages, and step 5." width="800"></p>
+<p align="center"><img src="assets/roadmap-strata.svg" alt="Roadmap as layers, oldest at the bottom. Verified on a host: steps 0 and 1, 2, 3a, 3b, 4a and 4b slice 1. Built and awaiting a host run: in 0.1.0-alpha.9, step 4b slice 2 (workspace profile, MCP hub, shared-memory rule); since then and unreleased, the rest of step 4b, the step 4c model gateway and skills added at run time. Planned: the public origin, steps 4d to 4f, multi-repo workspaces, service nodes and governed corpus packages, and step 5." width="800"></p>
 
 | State | What |
 |---|---|
 | Verified on a host | Fresh install, membership and pods, suspension and departure, isolated jobs and grants, workspace slots, LAN federation, interactive workspaces |
-| Built, awaiting host run | Workspace profile with its ownership ledger, `stratum-hub`, the shared-memory single-writer rule, the workspace floor file, the decline recorder, the declared workspace tabs (`stratum-sessions`), the model gateway with per-member budgets (`stratum-gateway`, tested only against stand-in upstreams) |
-| Planned | Public origin, multi-repo workspaces with meta, skills added at run time, service nodes and governed corpus packages, memory access from a peer, scheduled jobs with egress, knowledge sync and full restore |
+| Built, awaiting host run | Workspace profile with its ownership ledger, `stratum-hub`, the shared-memory single-writer rule, the workspace floor file, the decline recorder, the declared workspace tabs (`stratum-sessions`), the model gateway with per-member budgets (`stratum-gateway`, tested only against stand-in upstreams), skills added at run time (a member skill store with a size limit). Everything after the workspace floor file in this row is on `main` and not yet in a release |
+| Planned | Public origin, multi-repo workspaces with meta, service nodes and governed corpus packages, memory access from a peer, scheduled jobs with egress, knowledge sync and full restore |
 
 [Full roadmap](docs/design/roadmap.md)
 

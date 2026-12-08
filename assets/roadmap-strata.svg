@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 814" width="800" height="814" role="img" aria-labelledby="t d">
   <title id="t">Stratum roadmap as strata</title>
-  <desc id="d">The roadmap drawn as rock layers, oldest at the bottom. Verified on a host: steps 0 and 1, step 2, step 3a, step 3b, step 4a and step 4b slice 1. Built in 0.1.0-alpha.9 and awaiting its host run: step 4b slice 2, the workspace profile, the MCP hub and the shared-memory single-writer rule. Planned: the step 4c model gateway, the public origin, steps 4d to 4f, multi-repo workspaces using meta, skills added at run time, service nodes and governed corpus packages, and step 5. The step 4c memory server and egress proxy are built; the roadmap reports them run on a host, without a trial record in this repository.</desc>
+  <desc id="d">The roadmap drawn as rock layers, oldest at the bottom. Verified on a host: steps 0 and 1, step 2, step 3a, step 3b, step 4a and step 4b slice 1. Built and awaiting a host run: in 0.1.0-alpha.9, step 4b slice 2 (the workspace profile, the MCP hub and the shared-memory single-writer rule); since that release and not yet in one, the rest of step 4b (decline recorder, declared tabs), the step 4c model gateway and skills added at run time. Planned: the public origin, steps 4d to 4f, multi-repo workspaces using meta, service nodes and governed corpus packages, and step 5. The step 4c memory server and egress proxy are built; the roadmap reports them run on a host, without a trial record in this repository.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -49,11 +49,11 @@
     <text x="636" y="180" class="sans tag" fill="#a9b6d3">planned</text>
   </g>
   <g>
-    <polygon points="30,200 600,200 618,192 48,192" fill="#1b2644"/>
-    <polygon points="600,200 618,192 618,222 600,230" fill="#0b1222"/>
-    <rect x="30" y="200" width="570" height="30" fill="#111a30" stroke="#7d8bab" stroke-width="1.5" stroke-dasharray="5 4" class="pl"/>
-    <text x="46" y="220" class="sans lbl" fill="#c9d3ea">Skills added at run time</text>
-    <text x="636" y="220" class="sans tag" fill="#a9b6d3">planned</text>
+    <polygon points="30,200 600,200 618,192 48,192" fill="#5a4628"/>
+    <polygon points="600,200 618,192 618,222 600,230" fill="#1d180f"/>
+    <rect x="30" y="200" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" class="bu"/>
+    <text x="46" y="220" class="sans lbl" fill="#f4d9a0">Skills added at run time</text>
+    <text x="636" y="220" class="sans tag" fill="#f4d9a0">built, unreleased</text>
   </g>
   <g>
     <polygon points="30,240 600,240 618,232 48,232" fill="#1b2644"/>
@@ -78,11 +78,11 @@
     <text x="636" y="354" class="sans tag" fill="#a9b6d3">planned</text>
   </g>
   <g>
-    <polygon points="30,374 600,374 618,366 48,366" fill="#1b2644"/>
-    <polygon points="600,374 618,366 618,396 600,404" fill="#0b1222"/>
-    <rect x="30" y="374" width="570" height="30" fill="#111a30" stroke="#7d8bab" stroke-width="1.5" stroke-dasharray="5 4" class="pl"/>
-    <text x="46" y="394" class="sans lbl" fill="#c9d3ea">Step 4c · model gateway with per-member budgets</text>
-    <text x="636" y="394" class="sans tag" fill="#a9b6d3">planned</text>
+    <polygon points="30,374 600,374 618,366 48,366" fill="#5a4628"/>
+    <polygon points="600,374 618,366 618,396 600,404" fill="#1d180f"/>
+    <rect x="30" y="374" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" class="bu"/>
+    <text x="46" y="394" class="sans lbl" fill="#f4d9a0">Step 4c · model gateway with per-member budgets</text>
+    <text x="636" y="394" class="sans tag" fill="#f4d9a0">built, unreleased</text>
   </g>
   <g>
     <polygon points="30,430 600,430 618,422 48,422" fill="#5a4628"/>
@@ -141,7 +141,7 @@
   <rect x="24" y="777" width="16" height="16" rx="4" fill="#17403f" stroke="#3fb8a5" stroke-width="1.5"/>
   <text x="48" y="790" class="sans" font-size="13" fill="#9fe6d6">verified on a host</text>
   <rect x="210" y="777" width="16" height="16" rx="4" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5"/>
-  <text x="234" y="790" class="sans" font-size="13" fill="#f4d9a0">built in 0.1.0-alpha.9, awaiting its host run</text>
+  <text x="234" y="790" class="sans" font-size="13" fill="#f4d9a0">built, awaiting its host run</text>
   <rect x="570" y="777" width="16" height="16" rx="4" fill="#111a30" stroke="#7d8bab" stroke-width="1.5" stroke-dasharray="5 4"/>
   <text x="594" y="790" class="sans" font-size="13" fill="#a9b6d3">planned</text>
 </svg>
