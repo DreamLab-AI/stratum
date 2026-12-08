@@ -80,7 +80,9 @@
 //! [`Store::record_memory_request_seen`] (one execution per signed
 //! request), [`Store::queue_memory_answer`] (the grant checked again in
 //! the transaction that queues the answer and audits the read) and
-//! [`Store::record_memory_refusal`]. The node queues its own messages with
+//! [`Store::record_memory_refusal`], with [`Store::record_memory_refusal_tally`]
+//! and [`Store::queue_memory_status_answer`] for refusals before any grant
+//! is identified. The node queues its answers with
 //! [`Store::queue_federation_system_message`]. The inbox keeps no content
 //! for the two memory kinds. The asking side keeps its pending requests
 //! with [`Store::queue_memory_remote_request`] and

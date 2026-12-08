@@ -4,7 +4,7 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use stratum_node_core::{
     is_memory_kind, is_valid_relay_url, DidNostr, FederationDirection, OutboxState, PeerState,
-    UnixTime,
+    UnixTime, MEMORY_ANSWER_KIND,
 };
 
 use crate::audit::{self, action, Actor, AuditDetail};
@@ -638,9 +638,9 @@ impl Store {
 
     /// Queues a wrapped outbound federation message without an
     /// administrator's signature, for a message the node itself sends:
-    /// the answer to a federated memory request ([`Actor::System`]) or a
-    /// request a member asked the node to carry
-    /// ([`Actor::Principal`]).
+    /// the answer to a federated memory request, under `actor` (the node,
+    /// [`Actor::System`]). A member's request goes by
+    /// [`queue_memory_remote_request`](Self::queue_memory_remote_request).
     ///
     /// It makes the same peer checks as
     /// [`queue_federation_message`](Self::queue_federation_message) (the
@@ -649,9 +649,9 @@ impl Store {
     /// `federation.message_queued` record, under `actor`. There is no
     /// replay table entry: the caller decides who may send and how often.
     /// Whether the node's egress is enabled is the caller's check, as it
-    /// is for the administrator's route. Only the two memory kinds
-    /// ([`is_memory_kind`]) are queued here: any other kind needs the
-    /// administrator's route.
+    /// is for the administrator's route. Only the answer kind
+    /// ([`MEMORY_ANSWER_KIND`]) is queued here: any other kind needs the
+    /// administrator's route or its own function.
     ///
     /// # Errors
     ///
@@ -665,7 +665,7 @@ impl Store {
         msg: &NewOutboxMessage,
         now: UnixTime,
     ) -> Result<OutboxEntry, FederationError> {
-        if !is_memory_kind(msg.kind) {
+        if msg.kind != MEMORY_ANSWER_KIND {
             return Err(FederationError::KindNotAllowed);
         }
         let tx = self.write()?;

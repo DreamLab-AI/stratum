@@ -887,25 +887,22 @@ fn the_node_queues_its_own_message_under_the_same_peer_checks() {
     );
 
     let alice = did(10);
-    store
-        .queue_federation_system_message(
+    assert_eq!(
+        store.queue_federation_system_message(
             Actor::Principal(alice),
             &outbound(0xa2, MEMORY_REQUEST_KIND),
             at(102),
-        )
-        .expect("a member's request");
+        ),
+        Err(FederationError::KindNotAllowed),
+        "a request goes by queue_memory_remote_request, never this path"
+    );
     let entries = store.audit_entries(0, 10_000).expect("audit");
     let queued: Vec<_> = entries
         .iter()
         .filter(|entry| entry.record().action() == action::FEDERATION_MESSAGE_QUEUED)
         .collect();
-    assert_eq!(queued.len(), 2, "the same audit action, once per message");
+    assert_eq!(queued.len(), 1, "one audit record for the one message");
     assert_eq!(queued[0].record().actor(), Actor::System, "the node");
-    assert_eq!(
-        queued[1].record().actor(),
-        Actor::Principal(alice),
-        "the member"
-    );
     assert_eq!(
         queued[0].record().detail()["rumor_id"],
         rumor(0xa1),
@@ -1458,11 +1455,13 @@ fn the_node_queues_only_memory_kinds_on_its_own_paths() {
         .allowed_kinds;
     assert!(peer_kinds.contains(&14), "the peer allows kind 14");
 
-    assert_eq!(
-        store.queue_federation_system_message(Actor::System, &outbound(0xb1, 14), at(100)),
-        Err(FederationError::KindNotAllowed),
-        "kind 14 on the system path"
-    );
+    for kind in [14, MEMORY_REQUEST_KIND] {
+        assert_eq!(
+            store.queue_federation_system_message(Actor::System, &outbound(0xb1, kind), at(100)),
+            Err(FederationError::KindNotAllowed),
+            "kind {kind} on the system path"
+        );
+    }
     let accepted = |entry: &stratum_store::OutboxEntry| {
         StoredResponse::new(202, entry.rumor_id.as_bytes().to_vec())
     };
