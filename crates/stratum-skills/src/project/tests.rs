@@ -1773,6 +1773,11 @@ fn s8_a_member_skill_hidden_by_a_reviewed_name_is_not_linked_and_is_reported() {
         serde_json::json!(["notes"])
     );
     let notes = fx.report()["notes"].clone();
+    assert_eq!(
+        notes.as_array().expect("notes").len(),
+        2,
+        "one line per clash and nothing else: {notes}"
+    );
     for name in ["pinned", "alpha"] {
         let line = format!(
             "member store: {name}: the member store also has a skill of this name; the reviewed one is used"

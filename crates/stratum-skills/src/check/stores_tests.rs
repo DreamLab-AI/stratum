@@ -277,6 +277,11 @@ fn s4_a_member_skill_with_a_reviewed_name_is_left_out_and_listed_as_a_clash() {
         store.clashes,
         ["alpha: the member store also has a skill of this name; the reviewed one is used"]
     );
+    assert_eq!(
+        store.notes,
+        Vec::<String>::new(),
+        "a clash is reported once, as a clash"
+    );
     assert!(
         markdown(&report).contains(
             "- alpha: the member store also has a skill of this name; the reviewed one is used\n"
