@@ -7,6 +7,12 @@
 //! and every time is a [`UnixTime`](stratum_node_core::UnixTime) parameter.
 //! Config text is opaque: the caller validates it before storing it.
 //!
+//! The read-write connection runs with `secure_delete` on, so a deleted
+//! row is overwritten in the file rather than left in a free page: the
+//! asking node holds a peer's memory answers in plaintext until they are
+//! read or pruned. Page images written before the delete may survive in
+//! the write-ahead log until it is checkpointed and reused.
+//!
 //! # Tables
 //!
 //! | Table | Holds |

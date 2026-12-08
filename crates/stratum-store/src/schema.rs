@@ -543,6 +543,12 @@ pub(crate) fn open_read_write(path: &Path, migration: Migration) -> Result<Conne
     switch_to_wal(&conn)?;
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(DatabaseError::from)?;
+    // Deleted rows are overwritten with zeros rather than left in free
+    // pages: the asking node holds a peer's memory answers in plaintext
+    // until they are read or pruned. Old page images may still sit in the
+    // write-ahead log until it is checkpointed and reused.
+    conn.pragma_update(None, "secure_delete", true)
+        .map_err(DatabaseError::from)?;
     initialise(conn, migration)
 }
 
