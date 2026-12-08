@@ -61,3 +61,36 @@ args = ["stdio", "--socket", "/run/sidecars/shared-memory.sock"]
 
 [[feature.instruction]]
 text = "Durable project and personal facts go through the `shared-memory` tools (`memory_store`, `memory_search`, `memory_retrieve`), not into files in the workspace. A search hit is a snippet: retrieve the key before relying on it."
+
+# The floor's decline recorder (decision D13; contract cases D1 to D17 in
+# docs/expectations/step-4b-profile.md). The floor file tells every agent
+# that a report beginning `DECLINED:` or `FLOOR:` is recorded verbatim and
+# shown to the member at their next turn; these three hooks are what make
+# that true. Claude Code only: the projector writes hooks for no other
+# harness, so a decline made in another harness is not recorded.
+#
+# No `requires`: the recorder keeps the words in a private spool
+# (/workspace/.stratum-auth/floor) before it tries the member's own memory
+# socket, so it must be projected while that socket is down too. A hook
+# always exits 0 and spends at most 10 seconds on the store; the timeouts
+# below are the harness's own limit above that.
+[[feature]]
+name = "floor-recorder"
+
+[[feature.hook]]
+harness = "claude"
+event = "Stop"
+command = "/usr/local/bin/stratum-floor hook Stop"
+timeout = 30
+
+[[feature.hook]]
+harness = "claude"
+event = "SubagentStop"
+command = "/usr/local/bin/stratum-floor hook SubagentStop"
+timeout = 30
+
+[[feature.hook]]
+harness = "claude"
+event = "UserPromptSubmit"
+command = "/usr/local/bin/stratum-floor hook UserPromptSubmit"
+timeout = 10

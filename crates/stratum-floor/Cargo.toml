@@ -1,0 +1,30 @@
+[package]
+name = "stratum-floor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+description = "The floor's decline recorder: keeps a workspace agent's DECLINED: and FLOOR: reports verbatim in the member's own store and shows them at the member's next turn."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap = { workspace = true, features = ["env"] }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "stratum-floor"
+path = "src/main.rs"

@@ -975,6 +975,89 @@ fn the_shipped_example_profile_is_valid() {
     assert_eq!(profile.features.len(), 2);
 }
 
+/// Contract case D14: the shipped workhorse profile projects the decline
+/// recorder's three hooks, the ledger owns them, they need no service, and
+/// taking the feature out of the profile removes exactly them.
+#[test]
+fn d14_the_shipped_profile_projects_the_decline_recorder_and_can_take_it_away() {
+    const SHIPPED: &str = include_str!("../../../../deploy/workhorse/profile.toml");
+    const EVENTS: [&str; 3] = ["Stop", "SubagentStop", "UserPromptSubmit"];
+    let without = {
+        let mut doc: toml_edit::DocumentMut = SHIPPED.parse().expect("the shipped profile");
+        let features = doc["feature"]
+            .as_array_of_tables_mut()
+            .expect("an array of features");
+        let before = features.len();
+        features.retain(|f| f["name"].as_str() != Some("floor-recorder"));
+        assert_eq!(features.len(), before - 1, "one feature has that name");
+        doc.to_string()
+    };
+
+    // An owner with a Stop hook of their own, and no service answering.
+    let fx = Fx::seeded();
+    let out = fx.run(Some(SHIPPED), &[]);
+    let applied: Vec<&str> = out
+        .report
+        .features
+        .iter()
+        .filter(|f| f.status == Status::Applied)
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(
+        applied,
+        ["registry", "floor-recorder"],
+        "applied beside the registry, with the hub and the shared memory down"
+    );
+    let settings = fx.json(".claude/settings.json");
+    for event in EVENTS {
+        let groups = settings["hooks"][event].as_array().expect("hook groups");
+        let ours = groups.last().expect("a group");
+        assert_eq!(
+            ours["hooks"][0]["command"],
+            format!("/usr/local/bin/stratum-floor hook {event}"),
+            "after the owner's, for {event}"
+        );
+        assert!(ours.get("matcher").is_none(), "no matcher on {event}");
+    }
+    let ledger = fx.json("ledger.json").to_string();
+    for event in EVENTS {
+        assert!(
+            ledger.contains(&format!(
+                r#"{{"event":"{event}","feature":"floor-recorder","hash":""#
+            )),
+            "the ledger records {event} under the feature: {ledger}"
+        );
+    }
+    assert_eq!(
+        ledger.matches(r#""feature":"floor-recorder""#).count(),
+        3,
+        "three entries and no more"
+    );
+
+    // Without the feature, the workspace holds what it would had the
+    // recorder never been projected, and the ledger is the same byte for byte.
+    fx.run(Some(&without), &[]);
+    let never = Fx::seeded();
+    never.run(Some(&without), &[]);
+    // JSON the projector has rewritten comes back with sorted keys and
+    // indentation, so compare it as values; everything else as bytes.
+    for ((rel, got), (_, want)) in fx.snapshot().iter().zip(never.snapshot()) {
+        let json = Path::new(rel).extension().is_some_and(|e| e == "json");
+        if json && rel != "ledger.json" {
+            let got: Value = serde_json::from_str(got).expect("json");
+            let want: Value = serde_json::from_str(&want).expect("json");
+            assert_eq!(got, want, "{rel} after the feature is removed");
+        } else {
+            assert_eq!(got, &want, "{rel} after the feature is removed");
+        }
+    }
+    assert!(!fx.read(".claude/settings.json").contains("stratum-floor"));
+    assert!(
+        fx.read(".claude/settings.json").contains("theirs-stop"),
+        "the owner's hook stays"
+    );
+}
+
 // ---- review fixes ---------------------------------------------------------------------------
 
 #[test]

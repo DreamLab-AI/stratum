@@ -4,7 +4,7 @@ Source decisions: D15 and D16 in [ADR](../design/ADR.md), extending D05, D09 and
 
 ## Status of this contract
 
-Revision 1 (7 December 2026). Written with the build of `0.1.0-alpha.9`. Cases marked **tests** are checked by `cargo test` in the named crate. Cases marked **host** need a run on a node with a real workspace and are not yet run. The step is ticked on the roadmap only after the host cases pass.
+Revision 2 (8 December 2026): the decline recorder section (D1 to D17) is added and its row leaves the "left out" table. Revision 1 (7 December 2026) was written with the build of `0.1.0-alpha.9`. Cases marked **tests** are checked by `cargo test` in the named crate. Cases marked **host** need a run on a node with a real workspace and are not yet run. The step is ticked on the roadmap only after the host cases pass.
 
 ## What this slice delivers, and what it leaves out
 
@@ -14,7 +14,6 @@ Left out, with where it goes:
 
 | Left out | Goes to |
 |---|---|
-| Recording a decline in the tenant's store (D13) | Next slice of Step 4b. The floor tier itself is delivered: see F1 to F3. |
 | `stratum-sessions` and declarative tabs (D09) | Its own slice of Step 4b. |
 | A hub per member with that member's credentials | With the D05 package contract. The alpha.9 hub is node-shared, for a single-operator node. |
 | Harness plugins installed from the skill store | Open under D15. |
@@ -68,6 +67,40 @@ Left out, with where it goes:
 | F2 | The runner refuses to start on a floor file that is missing, empty, over 64 KiB, not a regular file, or writable by group or others, and never prints its content. | tests |
 | F3 | In a real workspace the harness loads the floor in a session and a subagent, and the member cannot change or unmount it. | host |
 
+## Decline recorder (`stratum-floor`)
+
+The floor file tells every agent that a report beginning `DECLINED:`, or a follow-up beginning `FLOOR:`, is recorded verbatim and shown to the member at their next turn. `stratum-floor` is what makes that true in a workspace. It is a Claude Code hook (`Stop`, `SubagentStop`, `UserPromptSubmit`) and a command the member runs (`list`, `flush`).
+
+A record is kept in two places, both the member's own. The **spool** is a directory of private files in the member's credential directory (`/workspace/.stratum-auth/floor`), written and synced before anything else is tried. The **store** is the member's own `stratum-memory` socket (`/run/memory/memory.sock`), namespace `floor-records`. The recorder never writes to the node's shared memory, the hub or any other socket.
+
+| # | Expectation | Checked by |
+|---|---|---|
+| D1 | A final message that begins `DECLINED:` or `FLOOR:` is a record. Leading whitespace and the Markdown an agent may wrap the first word in (`*`, `_`, `#`, `>`, a backtick) are skipped, and letter case is ignored. A message that only mentions either word later is not a record. | tests |
+| D2 | The message read is the payload's `last_assistant_message`; when that is absent or blank, the last assistant text of the transcript the payload names (a subagent's own transcript on `SubagentStop`). | tests |
+| D3 | The words are kept byte for byte, with nothing trimmed or rewritten, beside the time, hook event, session, agent and working directory. Words over 262,144 bytes are cut at a character boundary at or below that limit, and the record and every listing say that it was cut and how many bytes the message had. | tests |
+| D4 | The record is written to the spool, in a file of mode 0600 inside a directory of mode 0700, and synced, before the store is tried. A store that hangs, or a hook killed while it waits, loses nothing. | tests |
+| D5 | A store counts as done only when `memory_store` answers `success: true` and `memory_retrieve` then returns the same value. A refusal, `success: false`, an answer without `success`, a JSON-RPC error, a missing socket, a closed connection, a timeout and a read-back that differs each count as a failure. | tests |
+| D6 | After a failure the record stays in the spool, the failure is written to the recorder's log and standard error with its reason, and the member is told at their next turn and by `list` that the record is not in their store. | tests |
+| D7 | A record the store did not take is tried again on every later `Stop` or `SubagentStop`, on `list` and on `flush`. `flush` exits 1 while any record is still not stored. A retry writes the same key, so a record is never stored twice. After the store has failed to answer at all, a turn with nothing new to record leaves it alone for one minute, so a store that hangs does not cost every turn a wait; a new record, `list` and `flush` always try. | tests |
+| D8 | On the member's own next prompt, the hook answers with one line that counts the unread records by kind, quotes the start of the oldest, counts those not yet stored and names the command that shows them. The line is given both as a message for the member and as context for the agent. A subagent's turn and a turn the harness wrote get nothing. | tests |
+| D9 | `list` prints every unread record in full. It marks them read when its output is a terminal or `--clear` is given, and otherwise says that it has cleared nothing. A record leaves the spool only when it is both read and stored. | tests |
+| D10 | Printed to a terminal, a control character in the words other than a newline or a tab is shown as an escape, and the listing says so. The spool and the store keep the original bytes. | tests |
+| D11 | A hook invocation always exits 0, whatever fails: an unknown event, bad arguments, a payload that is not JSON, a spool that cannot be written, a store that fails. `Stop` and `SubagentStop` never write to standard output. | tests |
+| D12 | A spool file that cannot be parsed is left where it is, counted and named by `list`, and never deleted by the recorder. | tests |
+| D13 | The log holds times, keys, sizes and reasons, and none of the words. | tests |
+| D14 | The shipped workhorse profile projects the three hooks into Claude Code's settings, the ledger records them under the feature `floor-recorder`, and removing the feature from the profile removes exactly those three. The feature requires no service, so it is projected when the store is down. | tests |
+| D15 | In a real workspace, a session and a subagent that end on `DECLINED:` each leave a record that the member retrieves from their own `stratum-memory`, and the member sees the line at their next prompt. | host |
+| D16 | With the member's store forced to fail (case M8), the hook still exits 0, the record is in the spool, the next prompt says it is not stored, and `flush` stores it once the store answers again. | host |
+| D17 | Another member's workspace, and a job granted the same slot on a node that sets `--workspace-auth-root`, can read neither the spool nor the store. A slot handed to another member holds no spool. | host |
+
+What the recorder does not do, stated so that nobody relies on it:
+
+- **Other harnesses.** The projector writes hooks for Claude Code only. A decline made in Codex, Antigravity or OpenCode is not recorded.
+- **The agent itself.** The agent runs as the member's own user, so it can read, change or delete the spool and the store, and it can run `list --clear`. The recorder keeps an honest agent's words; it is not a tamper-proof log.
+- **A node without `--workspace-auth-root`.** There the credential directory lies inside the slot, so a job granted that slot can read the spool, as it can the harness logins.
+- **The administrator.** The recorder gives the administrator no way to read a member's records. Whoever is root on the host can read any file on it; that is outside this contract.
+- **A message over the limit.** Only the first 262,144 bytes are kept (D3). The whole message is still in the harness's own transcript.
+
 ## Member skill store (`stratum-runner`, `stratum-skills`)
 
 | # | Expectation | Checked by |
@@ -87,5 +120,5 @@ Left out, with where it goes:
 | M5 | From inside a workspace, a key written by the governed server elsewhere is retrieved with its metadata intact. | host |
 | M6 | A key written from the workspace through the hub is found by semantic search from the governed server's other clients. | host |
 | M7 | A write to a protected namespace from the workspace is refused. | host |
-| M8 | A forced store failure reaches the decline recorder as a failure. | host |
+| M8 | A forced store failure reaches the decline recorder as a failure. The recorder's half is D5 and D6 (tests) and D16 (host). | host |
 | M9 | The workspace holds no database password and has no route to the database. | host |
