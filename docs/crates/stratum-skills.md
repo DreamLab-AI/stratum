@@ -20,10 +20,11 @@ A Stratum workspace is a hardened container a member attaches to. `stratum-skill
 | `project` | On every attach: writes the registry, the profile's features and the pinned skills into every harness. Described below. |
 | `profile check --profile <file> [--mcp <registry>]` | Validates a profile offline (schema, names, unknown keys, clashes) and prints its sha256. Exit status is non-zero on any error. |
 | `bundle` | Stages the workhorse workspace image's build context from the tools on the host's `PATH`. |
+| `tool-filter --tools <file> [--grant <group>]... [--need-env <NAME>]... -- <server>` | Starts a stdio MCP server and passes a harness only the tools of the granted groups. `--check` validates the groups file and the grants; `--audit` compares the file with what the server offers. Described under [Tool filter](#tool-filter). |
 
 `project` flags: `--home`, `--mcp` (the registry), `--store`, `--sidecars`, `--state` (the ledger), and three optional ones, `--profile <file>`, `--report <file>` and `--member-store <dir>`.
 
-**Exit status.** 0 on success, 1 on any failure, 2 for a command line clap rejects, and 3 from `add` alone when the member store is full.
+**Exit status.** 0 on success, 1 on any failure, 2 for a command line clap rejects, and 3 from `add` alone when the member store is full. `tool-filter` ends with the status of the server it started; `tool-filter --audit` exits 1 when the groups file and the server differ.
 
 ## The workspace profile
 
@@ -271,6 +272,48 @@ Nothing inspects what a member skill says. A skill is instructions to an agent, 
 
 A quota the member cannot exceed (M3), and a notice inside the harness for a linked member skill (M1). Everything in this section is built and tested in this repository, and none of it has had a host run. Still to be observed in a real workspace: a skill added there being found by `skills_search` and surviving a restart (S3); and the attach-time `check` report marking it member-made, the opt-in linking it into each harness, and `add` refusing past a limit with exit 3 (S12). In particular, that the attach script's `check` and `project` see `STRATUM_SKILLS_MEMBER_STORE` has only been tested by setting the variable for the binary, not on a node.
 
+## Tool filter
+
+`stratum-skills tool-filter` is what a profile names when a server's tools are to be granted group by group. The harness starts the filter; the filter starts the server and sits between them. Contract cases MR1 to MR6 in the [multi-repo workspaces expectations](../expectations/multi-repo-workspaces.md); its first user is the feature `meta` ([multi-repo workspaces](../multi-repo-workspaces.md)). Tested here against a stand-in server; not yet run in a workspace.
+
+```toml
+[feature.mcp.notes]
+command = "/usr/local/bin/stratum-skills"
+args = ["tool-filter", "--tools", "/etc/stratum/notes-tools.toml",
+        "--grant", "read", "--need-env", "NOTES_DIR", "--", "notes-mcp"]
+env = { NOTES_DIR = "${NOTES_DIR}" }
+```
+
+The groups file puts each tool in exactly one group:
+
+```toml
+schema = "stratum-tool-groups/1"
+
+[group.read]                    # [a-z0-9][a-z0-9-]{0,62}
+tools = ["notes_list", "notes_get"]
+
+[group.write]
+tools = ["notes_put"]
+```
+
+| Message | What the filter does |
+|---|---|
+| An answer to `tools/list` | Removes every tool whose group is not granted, and every entry without a name. Nothing else in the answer changes. |
+| `tools/call` for a granted tool | Passes it. |
+| `tools/call` for any other tool | Answers it itself with `isError: true` and a text that names the tool, its group and the groups granted. The server never sees it. |
+| A line that is not JSON, or a batch | Answers `-32700` or `-32600`. Neither is passed on. |
+| Anything else, either way | Passes it. |
+
+The grant is an allow list. A tool that no group names reaches no harness, so a server that gains a tool gives a harness nothing new until somebody puts the tool in a group; the filter names such a tool on standard error when it sees one in a listing, and a listed tool the server does not offer likewise.
+
+The server is sent the message the filter parsed, written out again as one line, never the client's own bytes. A line the two could read differently, such as one with a key given twice, is therefore judged and run as the same thing.
+
+Before the server is started, the filter refuses: a groups file with an unknown key, another schema string, a malformed name or a tool in two groups; a `--grant` that names no group of the file; and a `--need-env` variable that is unset or empty. A harness then shows a server that failed to start, with the reason on its standard error.
+
+Because the filter is the process a harness starts, the grant holds in Claude Code, Codex, Antigravity and OpenCode alike, and the projector writes no harness setting for it.
+
+**Limits.** It is not a sandbox: an agent with a shell can run the server's own command line tools. It does not judge a granted tool's arguments. It does not know what a tool does: a tool in the wrong group is granted with that group. It holds one line in memory at a time, with no upper bound on a line's length, as the server's own output has none. While no listing is outstanding it copies the server's lines through without reading them.
+
 ## Files
 
 | Path | What |
@@ -286,5 +329,6 @@ A quota the member cannot exceed (M3), and a notice inside the harness for a lin
 | `src/blocks.rs` | Instruction blocks. |
 | `src/ledger.rs` | Ledger format and migration. |
 | `src/reach.rs` | Service probes behind `requires`. |
+| `src/filter.rs` | `tool-filter`: the groups file, the two directions of the filter, `--check` and `--audit`. |
 | `testdata/golden/` | Expected output per harness for the golden tests. |
 | `tests/cli.rs` | The binary run as a command: exit statuses, the limits' flags and variables, and unchanged output without a member store. |

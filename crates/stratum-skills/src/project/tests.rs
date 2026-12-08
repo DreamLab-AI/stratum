@@ -1855,3 +1855,212 @@ fn s8_an_opt_in_with_no_member_store_named_says_so() {
         ["the profile links member skills, but no member store is configured"]
     );
 }
+
+// ---- multi-repo workspaces: the shipped `meta` feature --------------------------
+
+/// The server the shipped profile declares for meta, as each harness is to
+/// hold it. The two directories are whatever this process has (nothing, on
+/// a development machine), as the projector expands them.
+fn meta_server_parts() -> (Vec<&'static str>, Value) {
+    let args = vec![
+        "tool-filter",
+        "--tools",
+        "/etc/stratum/meta-tools.toml",
+        "--grant",
+        "read",
+        "--need-env",
+        "META_DATA_DIR",
+        "--need-env",
+        "META_WORKTREES",
+        "--",
+        "meta-mcp",
+    ];
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let env = serde_json::json!({
+        "META_DATA_DIR": var("META_DATA_DIR"),
+        "META_WORKTREES": var("META_WORKTREES"),
+    });
+    (args, env)
+}
+
+/// Contract case MR8: with meta's two commands on `PATH` the shipped profile
+/// adds one filtered server to every harness, granting `read` alone; without
+/// them the feature is left out and nothing else changes.
+#[test]
+fn mr8_the_shipped_profile_projects_meta_behind_the_filter_only_where_meta_is() {
+    const SHIPPED: &str = include_str!("../../../../deploy/workhorse/profile.toml");
+    const FILTER: &str = "/usr/local/bin/stratum-skills";
+    const UP: [&str; 2] = ["command:meta", "command:meta-mcp"];
+    let (args, env) = meta_server_parts();
+
+    let fx = Fx::seeded();
+    let out = fx.run(Some(SHIPPED), &UP);
+    assert!(
+        out.report.clashes.is_empty() && out.report.refused.is_empty(),
+        "{:?}",
+        out.report
+    );
+    let status = |out: &Outcome| {
+        out.report
+            .features
+            .iter()
+            .find(|f| f.name == "meta")
+            .map(|f| (f.status, f.reasons.clone()))
+            .expect("the feature is in the report")
+    };
+    assert_eq!(status(&out), (Status::Applied, Vec::new()));
+
+    // Claude Code and the plain ~/.mcp.json: one shape.
+    for rel in [".claude.json", ".mcp.json"] {
+        assert_eq!(
+            fx.json(rel)["mcpServers"]["meta"],
+            serde_json::json!({"type": "stdio", "command": FILTER, "args": args, "env": env}),
+            "{rel}"
+        );
+    }
+    // Antigravity.
+    assert_eq!(
+        fx.json(".gemini/settings.json")["mcpServers"]["meta"],
+        serde_json::json!({"command": FILTER, "args": args, "env": env})
+    );
+    // OpenCode: the command and its arguments are one list.
+    let mut command = vec![FILTER];
+    command.extend(&args);
+    assert_eq!(
+        fx.json(".config/opencode/opencode.json")["mcp"]["servers"]["meta"],
+        serde_json::json!({"type": "local", "command": command, "environment": env})
+    );
+    // Codex.
+    let codex: toml::Value = toml::from_str(&fx.read(".codex/config.toml")).expect("codex toml");
+    let server = &codex["mcp_servers"]["meta"];
+    assert_eq!(server["command"].as_str(), Some(FILTER));
+    assert_eq!(
+        server["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect::<Vec<_>>(),
+        args
+    );
+    for name in ["META_DATA_DIR", "META_WORKTREES"] {
+        assert_eq!(
+            server["env"][name].as_str(),
+            env[name].as_str(),
+            "codex is given {name} in the server's own entry"
+        );
+    }
+    // Granted: `read`, once, and no other group, in every file.
+    for rel in WRITTEN {
+        let text = fx.read(rel);
+        for group in ["sync", "commit", "push", "build", "exec"] {
+            assert!(
+                !text.contains(&format!("\"{group}\"")),
+                "{rel} grants {group}"
+            );
+        }
+    }
+    let ledger = fx.json("ledger.json");
+    for rel in [
+        ".claude.json",
+        ".mcp.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+        ".config/opencode/opencode.json",
+    ] {
+        assert_eq!(
+            ledger["files"][rel]["servers"]["meta"], "meta",
+            "the ledger records the server under the feature in {rel}"
+        );
+    }
+    for rel in [".claude/CLAUDE.md", ".codex/AGENTS.md"] {
+        assert!(
+            fx.read(rel).contains("/workspace/meta-sets"),
+            "{rel} carries the feature's instruction"
+        );
+    }
+    let first = fx.snapshot();
+    fx.run(Some(SHIPPED), &UP);
+    assert_eq!(fx.snapshot(), first, "a second run changes nothing");
+}
+
+/// Contract case MR8, the other half: one of meta's commands missing leaves
+/// the feature out whole, and a workspace that had it is left as one that
+/// never did.
+#[test]
+fn mr8_without_metas_commands_the_feature_is_omitted_and_leaves_nothing_behind() {
+    const SHIPPED: &str = include_str!("../../../../deploy/workhorse/profile.toml");
+    let fx = Fx::seeded();
+    fx.run(Some(SHIPPED), &["command:meta", "command:meta-mcp"]);
+    assert!(
+        fx.read(".claude.json").contains("meta-mcp"),
+        "applied first"
+    );
+
+    let out = fx.run(Some(SHIPPED), &["command:meta"]);
+    let feature = out
+        .report
+        .features
+        .iter()
+        .find(|f| f.name == "meta")
+        .expect("the feature is in the report");
+    assert_eq!(feature.status, Status::Omitted);
+    assert_eq!(feature.reasons, ["command:meta-mcp: no answer"]);
+
+    let never = Fx::seeded();
+    never.run(Some(SHIPPED), &[]);
+    for ((rel, got), (_, want)) in fx.snapshot().iter().zip(never.snapshot()) {
+        let json = Path::new(rel).extension().is_some_and(|e| e == "json");
+        if json && rel != "ledger.json" {
+            let got: Value = serde_json::from_str(got).expect("json");
+            let want: Value = serde_json::from_str(&want).expect("json");
+            assert_eq!(got, want, "{rel} once meta is gone");
+        } else {
+            assert_eq!(got, &want, "{rel} once meta is gone");
+        }
+        assert!(!got.contains("meta-mcp"), "{rel} still names the server");
+    }
+}
+
+/// Contract case MR10: the catalogue fragment for meta's skills reads as a
+/// catalogue and takes no name the reviewed catalogue has.
+#[test]
+fn mr10_the_meta_skill_catalogue_fragment_parses_and_takes_no_reviewed_name() {
+    let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/skills");
+    let fragment = crate::catalogue::load(&deploy.join("meta.catalogue.toml")).expect("fragment");
+    let names: Vec<&str> = fragment.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "meta-workspace",
+            "meta-git",
+            "meta-exec",
+            "meta-plugins",
+            "meta-worktree",
+            "meta-safety"
+        ]
+    );
+    for entry in &fragment {
+        assert!(entry.action.carried() && !entry.tier0, "{}", entry.name);
+        assert_eq!(entry.commands, ["meta", "git"], "{}", entry.name);
+    }
+    let reviewed = crate::catalogue::load(&deploy.join("catalogue.toml")).expect("catalogue");
+    for entry in &reviewed {
+        assert!(
+            !names.contains(&entry.name.as_str()),
+            "{} is in both",
+            entry.name
+        );
+    }
+    // The two files read as one catalogue when the fragment is appended.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let both = dir.path().join("both.toml");
+    let text = ["catalogue.toml", "meta.catalogue.toml"]
+        .map(|f| fs::read_to_string(deploy.join(f)).expect("read"))
+        .join("\n");
+    fs::write(&both, text).expect("write");
+    assert_eq!(
+        crate::catalogue::load(&both).expect("appended").len(),
+        reviewed.len() + fragment.len()
+    );
+}

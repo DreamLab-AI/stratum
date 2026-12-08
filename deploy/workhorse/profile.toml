@@ -94,3 +94,48 @@ harness = "claude"
 event = "UserPromptSubmit"
 command = "/usr/local/bin/stratum-floor hook UserPromptSubmit"
 timeout = 10
+
+# Multi-repo workspaces with meta (https://github.com/gitkb/meta, MIT): one
+# `.meta.yaml` lists a workspace's repositories, and its MCP server answers
+# for all of them at once. Opt-in: the feature is applied only in an image
+# that carries `meta` and `meta-mcp` (built with `--build-arg WITH_META=1`,
+# deploy/Dockerfile.workspace.workhorse) and is otherwise left out whole,
+# with the reason in the projection report. Contract cases MR1 to MR19 in
+# docs/expectations/multi-repo-workspaces.md; what it does and does not
+# protect against is in docs/multi-repo-workspaces.md.
+#
+# The harness starts `stratum-skills tool-filter`, not the server. The filter
+# passes the tools of the groups granted here and answers a call to any other
+# tool itself, in every harness alike. THE GRANT IS THE `--grant` ARGUMENTS
+# BELOW: only `read` is granted. To grant more, add `"--grant", "<group>"`
+# for each of `sync`, `commit`, `push`, `build` and `exec` that the node's
+# members are meant to have (/etc/stratum/meta-tools.toml says what is in
+# each). A group that is not named is not granted.
+#
+# The two directories come from the image's environment, so that the `meta`
+# a member runs in a shell and the server a harness starts use the same
+# ones: META_DATA_DIR is meta's own folder (its plugins and registry
+# configuration), in the member's credential directory, and META_WORKTREES
+# is where worktree sets go. The filter refuses to start without them: meta
+# would otherwise use the home directory, which does not outlive the
+# container, and `.worktrees` inside each workspace.
+[[feature]]
+name = "meta"
+requires = ["command:meta", "command:meta-mcp"]
+env = ["META_DATA_DIR", "META_WORKTREES"]
+
+[feature.mcp.meta]
+command = "/usr/local/bin/stratum-skills"
+args = [
+  "tool-filter",
+  "--tools", "/etc/stratum/meta-tools.toml",
+  "--grant", "read",
+  "--need-env", "META_DATA_DIR",
+  "--need-env", "META_WORKTREES",
+  "--",
+  "meta-mcp",
+]
+env = { META_DATA_DIR = "${META_DATA_DIR}", META_WORKTREES = "${META_WORKTREES}" }
+
+[[feature.instruction]]
+text = "In a directory with a `.meta.yaml` at or above it, the `meta` tools answer for every repository it lists at once. Through them you can only look: staging, committing, pulling, pushing, building and running commands are not granted here, and a refused call names the group its tool is in. Worktree sets made by `meta git worktree create` go under `/workspace/meta-sets`. A `.meta.yaml` somebody else wrote can run programs: before you run `meta` in a workspace you cloned, read its `worktree.hooks` and look for a `.meta/plugins` directory, in the workspace and in each repository it lists."

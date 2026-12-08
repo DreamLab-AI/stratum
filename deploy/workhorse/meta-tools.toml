@@ -1,0 +1,64 @@
+# The tools of meta's MCP server (`meta-mcp`), in groups a profile grants
+# (/etc/stratum/meta-tools.toml). Read by `stratum-skills tool-filter`, which
+# the profile feature `meta` starts in place of the server: a tool reaches a
+# harness only when its group is named by a `--grant` there, and a tool in no
+# group reaches none.
+#
+# TO BE CONFIRMED AGAINST THE PINNED BUILD ON THE HOST (contract case MR12).
+# The 26 names are the ones in meta's source and documentation at commit
+# 40b48fcd5086cd7e0a51403132539cca0aa6f8b7 (0.4.1). They were read, not
+# listed from a running server. Confirm them with
+#   stratum-skills tool-filter --tools /etc/stratum/meta-tools.toml --audit -- meta-mcp
+# which exits 1 and names every tool that is offered and not listed here, or
+# listed here and not offered. Run it again whenever the pinned commit moves.
+#
+# Check the file itself:
+#   stratum-skills tool-filter --tools deploy/workhorse/meta-tools.toml --grant read --check
+#
+# A group says what a tool is for. It is not a sandbox: `meta` runs the
+# plugins of the workspace it is started in, so in a workspace somebody else
+# wrote, even a tool of `read` can start a program that workspace carries
+# (docs/multi-repo-workspaces.md, "A cloned workspace is code").
+schema = "stratum-tool-groups/1"
+
+# Looks, and changes nothing in a repository or on a remote. The one group
+# the shipped profile grants.
+[group.read]
+tools = [
+  "meta_analyze_impact",
+  "meta_detect_build_systems",
+  "meta_execution_order",
+  "meta_get_config",
+  "meta_get_file_tree",
+  "meta_get_project_path",
+  "meta_git_branch",
+  "meta_git_diff",
+  "meta_git_status",
+  "meta_list_plugins",
+  "meta_list_projects",
+  "meta_query_repos",
+  "meta_search_code",
+  "meta_workspace_state",
+]
+
+# Reads from remotes. `fetch` moves remote-tracking refs; `pull` also changes
+# the checked-out branch and the working tree.
+[group.sync]
+tools = ["meta_git_fetch", "meta_git_pull"]
+
+# Changes local repositories: the index, branches and history.
+[group.commit]
+tools = ["meta_git_add", "meta_git_checkout", "meta_git_commit", "meta_git_multi_commit"]
+
+# Writes to remotes.
+[group.push]
+tools = ["meta_git_push"]
+
+# Runs each project's own build, test or clean command, which is whatever
+# the repository says it is.
+[group.build]
+tools = ["meta_build", "meta_clean", "meta_run_tests"]
+
+# Runs a command the caller gives, in every selected repository.
+[group.exec]
+tools = ["meta_batch_execute", "meta_exec"]

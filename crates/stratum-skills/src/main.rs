@@ -12,6 +12,8 @@
 //!   exits 3 when that store is full.
 //! - `project` writes the node's MCP servers and Tier 0 skills into every harness.
 //! - `bundle` stages the workhorse workspace image from Nix store closures.
+//! - `tool-filter` starts a stdio MCP server and passes a harness only the
+//!   tools a profile grants.
 
 mod audit;
 mod blocks;
@@ -21,6 +23,7 @@ mod catalogue;
 mod check;
 mod closure;
 mod edit;
+mod filter;
 mod layer;
 mod ledger;
 mod lock;
@@ -198,6 +201,9 @@ enum Cmd {
         #[arg(long)]
         member_store: Option<PathBuf>,
     },
+    /// Start a stdio MCP server and pass only the tools of the granted
+    /// groups; exits with the server's status.
+    ToolFilter(filter::Args),
 }
 
 /// What `stratum-skills add` takes.
@@ -304,7 +310,7 @@ enum ProfileCmd {
 
 fn main() -> ExitCode {
     match run(Cli::parse().cmd) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             // The same text a `main` that returns the error would print.
             writeln!(io::stderr().lock(), "Error: {e:?}").ok();
@@ -317,8 +323,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cmd: Cmd) -> Result<()> {
-    match cmd {
+fn run(cmd: Cmd) -> Result<ExitCode> {
+    let done = match cmd {
+        // The one command whose exit status is another program's.
+        Cmd::ToolFilter(args) => return filter::run(&args),
         Cmd::Audit { root, out } => run_audit(&root, out),
         Cmd::Closure { roots, names_only } => run_closure(
             &roots,
@@ -409,7 +417,8 @@ fn run(cmd: Cmd) -> Result<()> {
             template: &template,
             tar_stdout: tar,
         }),
-    }
+    };
+    done.map(|()| ExitCode::SUCCESS)
 }
 
 fn run_bundle(inputs: &bundle::Inputs<'_>) -> Result<()> {
