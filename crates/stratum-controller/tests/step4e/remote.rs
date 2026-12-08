@@ -332,6 +332,41 @@ fn the_remote_route_refuses_and_queues_nothing() {
     assert_eq!(queued(), 30);
 }
 
+/// MG29: the asking node carries only a request whose inner NIP-98
+/// authorisation names the member who asks, so a member holding another
+/// member's signed request cannot have it carried and read its answer.
+/// An authorisation that does not parse is refused too. Neither queues
+/// anything. Positive control: the member's own request is carried.
+#[test]
+fn the_inner_request_must_be_signed_by_the_member_asking() {
+    let a = Asking::start();
+    let node = a.node();
+    active(node, &tenant_b());
+    let queued = || {
+        node.store()
+            .federation_outbox(100)
+            .expect("outbox")
+            .into_iter()
+            .filter(|entry| entry.kind == MEMORY_REQUEST_KIND)
+            .count()
+    };
+
+    let borrowed = a.remote_body(&tenant_b());
+    let r = tenant_post(node, &tenant_a(), REMOTE, &borrowed);
+    assert_eq!(r.status, 403, "{}", r.text());
+
+    let mut garbled = a.remote_body(&tenant_a());
+    garbled["authorization"] = json!("Nostr not-base64!");
+    let r = tenant_post(node, &tenant_a(), REMOTE, &garbled);
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert_eq!(queued(), 0, "nothing carried");
+
+    let r = tenant_post(node, &tenant_b(), REMOTE, &borrowed);
+    assert_eq!(r.status, 202, "its own signer may ask: {}", r.text());
+    a.ask(&tenant_a());
+    assert_eq!(queued(), 2);
+}
+
 /// MG11 and MG29 together, between two real nodes: a member of the asking
 /// node, named in a grant on the granting node, asks; the request crosses,
 /// is answered from the grantor's memory, crosses back and is read once.

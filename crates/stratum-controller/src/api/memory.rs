@@ -41,9 +41,9 @@ use axum::{Extension, Router};
 use stratum_node_core::{
     ErrorCode, EventId, FederationDirection, MemoryAnswer, MemoryGrantList, MemoryGrantRequest,
     MemoryGrantRevokeRequest, PeerState, RemoteMemoryQueued, RemoteMemoryRequest,
-    RemoteMemoryState, RemoteMemoryView, UnixTime, VerifiedRequest, MAX_MEMORY_GRANT_LIST,
-    MEMORY_ANSWER_KIND, MEMORY_REMOTE_ANSWERED_SECS, MEMORY_REMOTE_PENDING_SECS,
-    MEMORY_REQUEST_KIND,
+    RemoteMemoryState, RemoteMemoryView, RequestPolicy, UnixTime, UnverifiedRequest,
+    VerifiedRequest, MAX_MEMORY_GRANT_LIST, MEMORY_ANSWER_KIND, MEMORY_REMOTE_ANSWERED_SECS,
+    MEMORY_REMOTE_PENDING_SECS, MEMORY_REQUEST_KIND,
 };
 use stratum_signer::wire::FederationWrapRequest;
 use stratum_store::{
@@ -241,7 +241,8 @@ fn remote_error(err: FederationError) -> ApiError {
 
 /// The checks of `POST /api/v1/memory/remote` that need `Core`: the
 /// signature and an active member, the stored response, the body, egress,
-/// the peer, the envelope's size and the member's rate.
+/// the peer, the envelope's size, the inner request's signer and the
+/// member's rate.
 fn remote_intent(
     app: &App,
     ctx: &RequestCtx,
@@ -278,6 +279,16 @@ fn remote_intent(
     envelope
         .check()
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    // The granting node verifies the inner signature. Here it need only
+    // name the member asking, so a member who holds another member's
+    // signed request cannot have it carried and read its answer.
+    let inner = UnverifiedRequest::parse(envelope.authorization(), &RequestPolicy::new())
+        .map_err(|_| ApiError::bad_request("authorization is not a NIP-98 header"))?;
+    if inner.claimed_author() != verified.signer() {
+        return Err(ApiError::forbidden(
+            "the inner request must be signed by the member asking",
+        ));
+    }
     drop(core);
     if !app.memory.member_rate.admit(verified.signer(), now) {
         return Err(ApiError::coded(
