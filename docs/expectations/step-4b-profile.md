@@ -4,7 +4,7 @@ Source decisions: D15 and D16 in [ADR](../design/ADR.md), extending D05, D09 and
 
 ## Status of this contract
 
-Revision 2 (8 December 2026): the decline recorder section (D1 to D17) is added and its row leaves the "left out" table. Revision 1 (7 December 2026) was written with the build of `0.1.0-alpha.9`. Cases marked **tests** are checked by `cargo test` in the named crate. Cases marked **host** need a run on a node with a real workspace and are not yet run. The step is ticked on the roadmap only after the host cases pass.
+Revision 3 (8 December 2026): the member skill store section gains S4 to S12, for `check` and `project` reading the member store and for the limit on its size. Revision 2 (8 December 2026): the decline recorder section (D1 to D17) is added and its row leaves the "left out" table. Revision 1 (7 December 2026) was written with the build of `0.1.0-alpha.9`. Cases marked **tests** are checked by `cargo test` in the named crate. Cases marked **host** need a run on a node with a real workspace and are not yet run. The step is ticked on the roadmap only after the host cases pass.
 
 ## What this slice delivers, and what it leaves out
 
@@ -108,6 +108,15 @@ What the recorder does not do, stated so that nobody relies on it:
 | S1 | With a member skill root set, each workspace container has its own slot's directory read-write at the member store path and the variable naming it; no other member's directory is mounted there; a job container has neither; nothing else about the container changes. | tests |
 | S2 | A member skill that takes a reviewed skill's name is refused by `add`, and one written into the store directly is hidden and reported: the reviewed skill is the one served. | tests |
 | S3 | In a real workspace, a skill added with `stratum-skills add` is found by `skills_search` there within a minute, and is still found after the workspace is restarted. | host |
+| S4 | With a member store configured, `check` judges member skills by the same probes as reviewed ones, and every skill in its JSON and Markdown reports carries its origin, decided by the store it was read from and never by what an index claims. A member skill that takes a reviewed skill's name is left out and listed as a clash. A member index that cannot be read is noted and the reviewed skills are still checked. | tests |
+| S5 | A member index entry that names a requirement which is not a plain name is left out and noted by every reader (`serve`, `check`, `project`), so nothing a member wrote reaches a probe or a report as anything but a plain name. | tests |
+| S6 | With no member store configured, `check` and `project` write what they wrote before: the same report keys, the same Markdown, and the same harness files, ledger and projection report, byte for byte. | tests |
+| S7 | `project` links no member skill into a harness's skill folder unless the profile says `[skills] member = "link"`. Without it, and without a profile, no member skill is linked, a link into the member store found in a skill folder is removed, and the instruction block says that member-made skills are unreviewed and found by search. | tests |
+| S8 | With `[skills] member = "link"`, each member skill that can work here is linked in every harness's skill folder as a link into the member store. It is never counted among the pinned or approved skills; the instruction block and the report name it as member-made and unreviewed. A member skill hidden by a reviewed name is not linked and is reported. A real directory of the same name is the owner's and stays. A skill that is removed, or an opt-in that is withdrawn, takes the link away on the next run. A second run changes nothing. | tests |
+| S9 | `add` refuses when it would leave the member store larger than before and over a limit: 268,435,456 bytes of skill trees or 256 skills by default, set by `--member-max-bytes` and `--member-max-skills`, or by `STRATUM_SKILLS_MEMBER_MAX_BYTES` and `STRATUM_SKILLS_MEMBER_MAX_SKILLS` when the flag is absent. The refusal exits 3, names the limit, what the store holds and what the skill needs, and leaves the store byte for byte as it was. A limit that is not a number is an error (exit 1), never the default. | tests |
+| S10 | The store is measured under the lock `add` already holds: of two `add`s started together that each fit and do not fit together, exactly one succeeds. | tests |
+| S11 | With a member store configured, `skills_list` and the `check` reports give its use (skills and bytes). Without one they carry no such field. | tests |
+| S12 | In a real workspace on a node with a member skill root: the attach-time `check` report lists an added skill as member-made; under a profile with `[skills] member = "link"` the skill is in each harness's skill folder after the next attach and the harness lists it; under the shipped profile it is in none; and an `add` past a lowered limit exits 3 and changes nothing. | host |
 
 ## Shared memory
 
