@@ -12,9 +12,11 @@ A Stratum workspace is a hardened container a member attaches to. `stratum-skill
 |---|---|
 | `audit <root>` | Records, per skill under `<root>`, the commands, MCP servers, endpoints, packages, host paths and credential variables it appears to need. The output feeds a reviewed table; nothing installs from it. |
 | `closure <paths>` | Lists the Nix runtime closure an image must carry. |
-| `build --source --catalogue --out` | Makes the content-addressed skill store from the reviewed catalogue. |
+| `build --source --catalogue --out [--strict]` | Makes the content-addressed skill store from the reviewed catalogue. A skill that cannot be carried is left out and reported; `--strict` fails at the first one. |
 | `check` | Decides, inside a workspace, which skills can work there (commands on `PATH`, sidecar sockets, MCP servers that answer, credential variables set). |
-| `serve` | The Tier 1 discovery MCP server (`skills_search`, `skills_load`, `skills_list`) over stdio. |
+| `serve [--member-store <dir>]` | The Tier 1 discovery MCP server (`skills_search`, `skills_load`, `skills_list`) over stdio, over the reviewed store and, when one is named, the member store. |
+| `add <dir> [--name] [--store] [--member-store]` | Adds one skill directory to the member store on a running node, unreviewed. Described under [Skills added at run time](#skills-added-at-run-time). |
+| `remove <name> [--member-store]` | Removes a skill from the member store. It cannot touch the reviewed store. |
 | `project` | On every attach: writes the registry, the profile's features and the pinned skills into every harness. Described below. |
 | `profile check --profile <file> [--mcp <registry>]` | Validates a profile offline (schema, names, unknown keys, clashes) and prints its sha256. Exit status is non-zero on any error. |
 | `bundle` | Stages the workhorse workspace image's build context from the tools on the host's `PATH`. |
@@ -134,10 +136,77 @@ Things the projector does not do, stated so they are not mistaken for guarantees
 
 `project` also links each available Tier 0 skill into every harness's skill directory as a link into the read-only store, moves a real directory with a catalogued skill's name aside to `<dir>.retired/` (never deletes it), and keeps one short managed block in the two instruction files that says how to find the rest.
 
+## Skills added at run time
+
+The reviewed store is made by `build` from the catalogue, shipped to the host and mounted read-only. A second, **member store** can be layered over it for skills made on the node, for instance by a harness or a skill-authoring tool inside a workspace. It has the same layout (`sha256/<hex>/` trees, a link per name, `index.json` in the same format) and no `egress-allowlist.txt`.
+
+Its location is `--member-store <dir>` on `serve`, `add` and `remove`, or the environment variable `STRATUM_SKILLS_MEMBER_STORE` when the flag is absent. With neither, `serve` reads the reviewed store alone, as before, and `add` and `remove` stop with an error.
+
+### A build that skips a broken skill
+
+`build` used to stop at the first catalogue entry it could not carry. It now leaves that skill out, builds the rest, prints `skipped <name>: <why>` on standard error for each, counts them in its summary line (`… N skipped as broken …`) and **exits 0**. The reasons are: no `SKILL.md` under the source directory, or a directory or file that cannot be walked or read (a dangling link, a permission error). `build --strict` restores the old behaviour: it fails at the first such skill, exits non-zero and writes no index. A failure to write the store itself is an error in both modes. `build` writes no report file, so the list is on standard error only.
+
+`build` applies no audit. `audit` is a separate command that records what a skill appears to need, for a reviewer; it refuses nothing, so "failed the audit" is not one of the reasons above.
+
+### `add`
+
+`stratum-skills add <dir>` takes one skill directory through the same reading, rewriting, annotating and addressing as `build` (one code path, `build::stage`), then:
+
+1. takes an exclusive `flock` on `<member store>/.lock`, as the projector does on its ledger, so two `add`s wait for each other;
+2. writes the tree to `sha256/<hex>.tmp` and renames it to `sha256/<hex>`, swaps the `<name>` link by a rename, and replaces `index.json` by a rename, in that order, so a reader that follows the index always finds the files;
+3. reports `added`, `replaced` or `unchanged`. Adding the same content under the same name again writes nothing, and the first `added` time stands.
+
+The name is the directory's name, or `--name`. A changed skill of the same name replaces the old one, and the old tree is deleted.
+
+**Requirements.** `build` does not derive requirements; it copies them from the reviewed catalogue. `add` has no catalogue, so for each of `requires_tools`, `requires_sidecars`, `requires_mcp` and `requires_credentials` it uses the list stated in the `SKILL.md` front matter, written the way the store writes it (`requires_tools: ["ffmpeg", "jq"]`, on one line), and where a key is absent it uses what `audit` finds: commands, MCP servers and credential variables. `audit` cannot find sidecars, so those are empty unless stated. The stored `SKILL.md` carries the result, as a reviewed skill's does.
+
+**Refused**, with nothing written: a name that is not a skill name (below); a name the reviewed store already has; a reviewed store whose index cannot be read (the clash could not be ruled out); no `SKILL.md`; a link that points outside the directory (a link that stays inside is copied as the file it points to); a file larger than the build's 64 MiB limit (which `build` silently leaves out of a reviewed skill); a stated requirement list that is not a one-line list of plain names; a directory that cannot be walked.
+
+**Skill names** are now checked by one rule everywhere, the catalogue included: 1 to 64 bytes, starting with an ASCII letter or digit, then letters, digits, `.`, `_` or `-`, and not `sha256`, `index.json` or `egress-allowlist.txt`. All 128 catalogue names already satisfy it.
+
+### Provenance
+
+Every index entry has `origin`, `reviewed` or `member`, and a member entry has `added` (RFC 3339, UTC). An index written before the field existed reads as `reviewed`. The existing `provenance` string stays: `node:<name>` for a reviewed skill, `member:<name>` for a member one, in the index and in the stored front matter. A `provenance` line the author wrote is replaced.
+
+Readers decide `origin` from **which store an entry was read from**, never from the field: a member index that says `reviewed` is still served as `member`.
+
+- `skills_search` and `skills_list` results carry `origin`, and `added` for a member skill.
+- `skills_load` of a member skill starts with one line, `> Notice: <name> is a member-made skill, added on this node at <time> and not reviewed by its administrator. …`, followed by the usual stamp, which names the file's real path. A reviewed skill loads exactly as before.
+- A member skill with a reviewed skill's name is hidden. The name is listed under `clashes` in every `skills_search` and `skills_list` result and logged on the server's standard error. `add` refuses to create such a skill; this covers an index written some other way, or a reviewed skill that arrived later.
+- A member index that is missing means no member skills. One that cannot be read or parsed is logged and ignored, and the reviewed skills are served.
+
+A running `serve` re-reads the member index, when its text has changed, in the same recompute that refreshes availability, at most every 30 seconds. An added or removed skill therefore appears or goes without a restart, up to 30 seconds later.
+
+### Threat model
+
+Whoever can run `add` can also write the member store directly, so its contents are untrusted every time they are read, and the checks in `add` are not a barrier against the member. They stop an honest author or tool from storing something broken, oversized, misnamed or pulled in through a stray link, and from carrying a provenance line that claims review. What holds whatever the store contains: a member skill cannot replace or pass as a reviewed one, is never Tier 0, adds nothing to the egress allowlist, and loads with the notice.
+
+Nothing inspects what a member skill says. A skill is instructions to an agent, and an unreviewed one can ask for anything the workspace already allows; the notice and the `origin` field are what the agent and the member have to go on.
+
+### Known limits
+
+- **M1. `check` and `project` read only the reviewed store.** A member skill is not in the `check` report and is never linked into a harness's skill directory. It is reachable through the MCP server alone.
+- **M2. Derived requirements are guesses.** `audit` matches patterns. It can name a command a skill only mentions, which makes the skill unavailable until the author states the list (`requires_tools: []`), and it can miss one, which makes the skill look available where it will not work. A member skill's `requires_mcp` is recorded and, as for reviewed skills, not probed by `serve`.
+- **M3. No limit on the store as a whole.** Only the 64 MiB per-file limit applies. Nothing caps the number of skills or their total size, and a hard link to a file outside the directory is not detected.
+- **M4. The notice is on `skills_load` only.** A harness that reads a file from the member store directly sees no notice; the stored front matter does say `provenance: member:<name>`.
+- **M5. Up to 30 seconds, and only for a server that was given the store.** A `serve` started without the member store never sees it. The registry shipped in `deploy/workhorse/mcp.json` passes no flag, so it relies on the environment variable reaching the server.
+- **M6. The lock is advisory.** It serialises `add` and `remove`. A process that writes the store without them is not serialised, and the lock file is never removed.
+- **M7. A tolerant build can ship a short store.** Exit status 0 no longer means every catalogued skill was carried. A pipeline that must not ship without one uses `--strict` or reads standard error. A skipped skill's link and tree from an earlier build into the same `--out` stay on disk, unindexed.
+- **M8. Paths inside a member skill are not rewritten to the member store.** References to reviewed skills are rewritten to `/run/skills/<name>` as in a build; a member skill that refers to its own files by an absolute path must use the member store's path.
+
+### What is not built
+
+The runner does not yet mount a writable member store into a workspace, and nothing sets `STRATUM_SKILLS_MEMBER_STORE` there, so on a deployed node this is not reachable from inside a workspace without the operator arranging both. None of it has had a host run.
+
 ## Files
 
 | Path | What |
 |---|---|
+| `src/build.rs` | The store build; reading, rewriting and addressing one skill (`stage`, `place`), shared with `add`. |
+| `src/member.rs` | `add` and `remove`: the member store. |
+| `src/layer.rs` | Reading the reviewed and member stores as one list. |
+| `src/lock.rs` | The exclusive file lock used by `project` and by `add` and `remove`. |
+| `src/serve.rs` | The discovery MCP server. |
 | `src/profile.rs` | Profile schema, validation, clash analysis, `profile check`. |
 | `src/project.rs` | Plan and apply; the report. |
 | `src/edit.rs` | Pure editors for the harness files (JSON and TOML). |
