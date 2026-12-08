@@ -123,6 +123,16 @@ impl Binder {
             path: path.to_owned(),
             source,
         })?;
+        // Mode before owner. Once the socket belongs to another user this
+        // process may change its mode only with CAP_FOWNER, which the shipped
+        // unit does not grant. The socket is still inside the 0700 staging
+        // directory, so nobody can reach it between the two steps.
+        fs::set_permissions(&staged, fs::Permissions::from_mode(self.mode)).map_err(|source| {
+            StartError::Io {
+                path: path.to_owned(),
+                source,
+            }
+        })?;
         if let Some(uid) = self.owner {
             if uid != rustix::process::getuid().as_raw() {
                 std::os::unix::fs::chown(&staged, Some(uid), None).map_err(|source| {
@@ -134,12 +144,6 @@ impl Binder {
                 })?;
             }
         }
-        fs::set_permissions(&staged, fs::Permissions::from_mode(self.mode)).map_err(|source| {
-            StartError::Io {
-                path: path.to_owned(),
-                source,
-            }
-        })?;
         fs::rename(&staged, path).map_err(|source| StartError::Bind {
             path: path.to_owned(),
             source,
