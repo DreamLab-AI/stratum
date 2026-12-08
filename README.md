@@ -25,6 +25,7 @@ Every feature carries one of three states. **Verified** means it passed an accep
 | Egress | An allowlisting HTTPS proxy, reached over a Unix socket, lets harnesses reach named hosts. It refuses private and loopback addresses. | Built. The roadmap reports a host run; its record is not in this repository |
 | Federation | Two nodes on a LAN exchange gift-wrapped Nostr events through a Transport Layer Security (TLS) 1.3 relay, with outbox retries, inbox de-duplication and audited trust withdrawal. | Verified: [step 4a](docs/evidence/step-4/step-4a-lan-federation-trial.md) |
 | Backup and audit | Backups of the store, configuration and pods are encrypted with `age`; the signer's keys go only to post-quantum hybrid recipients. Administrative changes leave a hash-chained audit trail. Restore runs offline and is verified before the node starts. | Verified: [step 3](docs/evidence/step-3/host-trial.md) |
+| Web front page | The gate serves one page at the node's own address, where a member with a NIP-07 browser extension (PodKey) lists, uploads and downloads pod files, reads their profile card and sees their applications. The key stays in the extension, each request is signed, and the page sets no cookie. [Guide](docs/web-surface.md) · [`stratum-web`](docs/crates/stratum-web.md) · [`stratum-web-core`](docs/crates/stratum-web-core.md) | Built: [contract](docs/expectations/web-surface.md). No browser run is recorded yet. |
 
 ## How it works
 
