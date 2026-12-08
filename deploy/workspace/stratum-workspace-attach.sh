@@ -358,7 +358,7 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   if [ -x /usr/local/bin/systemscape ]; then
     ACT_CMD="exec /usr/local/bin/systemscape --activity"
   else
-    ACT_CMD="while :; do clear; echo '=== Stratum Workspace Activity ==='; ps -eo pid,pcpu,pmem,etime,comm --sort=-pcpu | head -20; sleep 3; done"
+    ACT_CMD="while :; do clear; echo \"=== Stratum Workspace Activity ===\"; ps -eo pid,pcpu,pmem,etime,comm --sort=-pcpu | head -20; sleep 3; done"
   fi
   tmux -S "$TMUX_SOCK" new-window -t "${SESSION}:2" -n "Activity" -c /workspace \
     "/bin/bash -lc '$ACT_CMD || exec $SHELL_BIN'"
@@ -368,7 +368,7 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   if [ -x /usr/local/bin/systemscape ] && [ -d /run/telemetry ]; then
     FED_CMD="exec /usr/local/bin/systemscape --federation /run/telemetry"
   else
-    FED_CMD="while :; do clear; echo '=== Stratum Federation Hardware Monitor ==='; ls -la /run/telemetry 2>/dev/null || echo 'no /run/telemetry mount'; sleep 3; done"
+    FED_CMD="while :; do clear; echo \"=== Stratum Federation Hardware Monitor ===\"; ls -la /run/telemetry 2>/dev/null || echo \"no /run/telemetry mount\"; sleep 3; done"
   fi
   tmux -S "$TMUX_SOCK" new-window -t "${SESSION}:3" -n "Federation" -c /workspace \
     "/bin/bash -lc '$FED_CMD || exec $SHELL_BIN'"
