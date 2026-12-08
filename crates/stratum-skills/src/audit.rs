@@ -5,7 +5,7 @@
 //! variables.
 //!
 //! Every field is a *candidate* found by pattern. The output is the input to
-//! a human-reviewed table (see [`crate::table`]); nothing builds or installs
+//! a human-reviewed table; nothing builds or installs
 //! from the audit directly.
 
 use std::collections::{BTreeMap, BTreeSet};
