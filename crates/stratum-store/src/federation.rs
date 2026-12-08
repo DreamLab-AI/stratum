@@ -388,6 +388,12 @@ impl Store {
     /// Introduces a new trusted federation peer or updates / re-introduces an
     /// existing one (administrator-signed).
     ///
+    /// When the peer as written is no longer eligible for memory grants
+    /// (a memory kind is missing or the direction is not both), every live
+    /// grant naming it is revoked in the same transaction with reason
+    /// `peer_withdrawn` (Step 4e), so restoring the kinds later restores
+    /// none of them.
+    ///
     /// # Errors
     ///
     /// Returns [`FederationError`] if no administrator is bound, the signer is
@@ -450,6 +456,18 @@ impl Store {
             &detail,
         )?;
         let value = fetch_peer(&tx, peer.peer)?.ok_or(DatabaseError::corrupt("federation row"))?;
+        if !crate::memory::memory_eligible(&value) {
+            let mut cause = mutation_detail(&bound);
+            cause.insert("cause".to_owned(), "peer_ineligible".to_owned());
+            crate::memory::revoke_grants(
+                &tx,
+                crate::memory::GrantScope::Peer(peer.peer),
+                stratum_node_core::MemoryGrantRevocation::PeerWithdrawn,
+                Actor::Principal(admin),
+                &cause,
+                bound.now(),
+            )?;
+        }
         let response = respond(&value);
         mutation::record(&tx, &bound, action::FEDERATION_PEER_ADDED, &response)?;
         tx.commit()?;

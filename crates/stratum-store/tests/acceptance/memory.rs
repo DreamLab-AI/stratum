@@ -1522,3 +1522,67 @@ fn the_node_queues_only_memory_kinds_on_its_own_paths() {
         "{commit:?}"
     );
 }
+
+/// L2: an upsert that leaves the peer eligible keeps its grants; one that
+/// drops a memory kind, or narrows the direction, revokes them with
+/// reason `peer_withdrawn`, and restoring the kinds revives none.
+#[test]
+fn an_upsert_that_makes_the_peer_ineligible_revokes_its_grants() {
+    let fx = fixture();
+    let (mut store, alice) = granting_store(&fx.path);
+    let state = |store: &Store, grant: &MemoryGrant| {
+        let row = store
+            .memory_grant(grant.grant_id)
+            .expect("read")
+            .expect("row");
+        (row.state, row.revoked_reason)
+    };
+
+    let kept = create(&mut store, 2, alice, &new_grant(did(20), &["notes"])).expect("grant");
+    trust_for_memory(&mut store, 3);
+    assert_eq!(
+        state(&store, &kept),
+        (MemoryGrantState::Active, None),
+        "positive control: still eligible"
+    );
+
+    trust(
+        &mut store,
+        4,
+        FederationDirection::Both,
+        &[14, MEMORY_REQUEST_KIND],
+    );
+    assert_eq!(
+        state(&store, &kept),
+        (
+            MemoryGrantState::Revoked,
+            Some(MemoryGrantRevocation::PeerWithdrawn)
+        ),
+        "an answer kind dropped"
+    );
+    trust_for_memory(&mut store, 5);
+    assert_eq!(
+        state(&store, &kept).0,
+        MemoryGrantState::Revoked,
+        "not revived"
+    );
+
+    let narrowed = create(&mut store, 6, alice, &new_grant(did(21), &["notes"])).expect("grant");
+    trust(
+        &mut store,
+        7,
+        FederationDirection::Inbound,
+        &[MEMORY_REQUEST_KIND, MEMORY_ANSWER_KIND],
+    );
+    assert_eq!(
+        state(&store, &narrowed).0,
+        MemoryGrantState::Revoked,
+        "inbound only"
+    );
+    let reasons: Vec<String> = actions(&store, action::MEMORY_GRANT_REVOKED)
+        .into_iter()
+        .map(|detail| detail["cause"].clone())
+        .collect();
+    assert_eq!(reasons, ["peer_ineligible", "peer_ineligible"]);
+    store.verify_audit().expect("audit chain valid");
+}

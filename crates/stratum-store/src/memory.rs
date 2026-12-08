@@ -5,8 +5,10 @@
 //! is that request's event ID. One grant per grantor, peer and grantee is
 //! live at a time; a newer one replaces it in the same transaction. A
 //! grant is revoked by its grantor, by a newer grant, by the
-//! administrator withdrawing the peer, or by the grantor's archive or
-//! removal, each inside the transaction that causes it. Suspension revokes
+//! administrator withdrawing the peer or changing it so it is no longer
+//! eligible (a memory kind dropped, or a direction other than both), or by
+//! the grantor's archive or removal, each inside the transaction that
+//! causes it. Suspension revokes
 //! nothing: the caller refuses a suspended grantor at each request and the
 //! grant works again on resume. Expiry is not a state; it is compared at
 //! each read.
@@ -22,7 +24,7 @@ use stratum_node_core::{
 use crate::audit::{self, action, Actor, AuditDetail};
 use crate::db::{did_from_sql, time_from_sql, time_to_sql, to_sql_int, DatabaseError};
 use crate::error::{FederationError, MemoryGrantError};
-use crate::federation::{fetch_peer, queue_outbox, NewOutboxMessage, OutboxEntry};
+use crate::federation::{fetch_peer, queue_outbox, FederationPeer, NewOutboxMessage, OutboxEntry};
 use crate::membership::{member, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schema::DB_SCHEMA_VERSION;
@@ -327,6 +329,15 @@ pub(crate) fn revoke_member_grants(
     )
 }
 
+/// Whether a peer may be named in a memory grant: `trusted`, both
+/// directions, and both memory kinds allowed.
+pub(crate) fn memory_eligible(peer: &FederationPeer) -> bool {
+    peer.state == PeerState::Trusted
+        && peer.directions == FederationDirection::Both
+        && peer.allowed_kinds.contains(&MEMORY_REQUEST_KIND)
+        && peer.allowed_kinds.contains(&MEMORY_ANSWER_KIND)
+}
+
 /// Applies a new grant's own rules and the peer's eligibility, and returns
 /// the namespaces as stored.
 fn check_new_grant(
@@ -341,12 +352,7 @@ fn check_new_grant(
     if !in_window || new.grantee == grantor.did() || new.grantee == new.peer {
         return Err(MemoryGrantError::InvalidGrant);
     }
-    let eligible = fetch_peer(tx, new.peer)?.is_some_and(|peer| {
-        peer.state == PeerState::Trusted
-            && peer.directions == FederationDirection::Both
-            && peer.allowed_kinds.contains(&MEMORY_REQUEST_KIND)
-            && peer.allowed_kinds.contains(&MEMORY_ANSWER_KIND)
-    });
+    let eligible = fetch_peer(tx, new.peer)?.is_some_and(|peer| memory_eligible(&peer));
     if !eligible {
         return Err(MemoryGrantError::PeerNotEligible);
     }
