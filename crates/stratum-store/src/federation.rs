@@ -305,6 +305,27 @@ pub(crate) fn queue_outbox(
     base: &AuditDetail,
     now: UnixTime,
 ) -> Result<OutboxEntry, FederationError> {
+    let entry = insert_outbox(tx, msg, now)?;
+    let mut detail = base.clone();
+    detail.insert("peer".to_owned(), msg.peer.to_string());
+    detail.insert("rumor_id".to_owned(), msg.rumor_id.clone());
+    detail.insert("kind".to_owned(), msg.kind.to_string());
+    detail.insert(
+        "outcome".to_owned(),
+        OutboxState::Queued.as_str().to_owned(),
+    );
+    audit::append(tx, now, actor, action::FEDERATION_MESSAGE_QUEUED, &detail)?;
+    Ok(entry)
+}
+
+/// The peer checks of [`queue_outbox`] and the outbox row, without the
+/// audit record: the peer is known, trusted, allows outbound and the kind,
+/// and the rumor is not queued already.
+pub(crate) fn insert_outbox(
+    tx: &Connection,
+    msg: &NewOutboxMessage,
+    now: UnixTime,
+) -> Result<OutboxEntry, FederationError> {
     let peer = fetch_peer(tx, msg.peer)?.ok_or(FederationError::UnknownPeer)?;
     if peer.state != PeerState::Trusted
         || !peer.directions.allows_outbound()
@@ -328,15 +349,6 @@ pub(crate) fn queue_outbox(
             time_to_sql(now)?,
         ],
     )?;
-    let mut detail = base.clone();
-    detail.insert("peer".to_owned(), msg.peer.to_string());
-    detail.insert("rumor_id".to_owned(), msg.rumor_id.clone());
-    detail.insert("kind".to_owned(), msg.kind.to_string());
-    detail.insert(
-        "outcome".to_owned(),
-        OutboxState::Queued.as_str().to_owned(),
-    );
-    audit::append(tx, now, actor, action::FEDERATION_MESSAGE_QUEUED, &detail)?;
     Ok(fetch_outbox(tx, &msg.rumor_id)?.ok_or(DatabaseError::corrupt("federation row"))?)
 }
 

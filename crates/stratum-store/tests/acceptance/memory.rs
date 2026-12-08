@@ -15,9 +15,9 @@ use stratum_node_core::{
 };
 use stratum_store::{
     action, Actor, ArchivePolicy, FederationError, InboxCommit, MemoryAnswerCommit, MemoryGrant,
-    MemoryGrantError, MemoryRead, MemoryRefusal, MemoryRemoteState, Mutation, NewArchive,
-    NewInboxMessage, NewMemoryGrant, NewOutboxMessage, NewPeer, Outcome, Removal, Store,
-    StoredResponse, DB_SCHEMA_VERSION,
+    MemoryGrantError, MemoryRead, MemoryRefusal, MemoryRefusalTally, MemoryRemoteState, Mutation,
+    NewArchive, NewInboxMessage, NewMemoryGrant, NewOutboxMessage, NewPeer, Outcome, Removal,
+    Store, StoredResponse, DB_SCHEMA_VERSION,
 };
 
 use crate::app_keys::admit_active_member;
@@ -1651,5 +1651,126 @@ fn old_inactive_grants_are_pruned_when_a_member_grants_again() {
         "positive control: nothing pruned while under the bound"
     );
     assert!(created.last().expect("records").contains_key("pruned"));
+    store.verify_audit().expect("audit chain valid");
+}
+
+/// Refusals before any grant is identified are written as one record per
+/// peer with the counts of each reason, the window's start and nothing
+/// the request supplied: no rumor, request, grantor or grantee. An empty
+/// tally writes nothing.
+#[test]
+fn an_aggregated_refusal_names_the_peer_its_counts_and_nothing_else() {
+    let fx = fixture();
+    let (mut store, _) = granting_store(&fx.path);
+    let mut counts = std::collections::BTreeMap::new();
+    store
+        .record_memory_refusal_tally(
+            &MemoryRefusalTally {
+                peer: peer(),
+                since: at(290),
+                counts: &counts,
+            },
+            at(300),
+        )
+        .expect("empty tally");
+    assert!(
+        actions(&store, action::MEMORY_GRANT_REFUSED).is_empty(),
+        "an empty tally writes nothing"
+    );
+
+    counts.insert("signature", 3);
+    counts.insert("envelope", 1);
+    counts.insert("stale", 2);
+    store
+        .record_memory_refusal_tally(
+            &MemoryRefusalTally {
+                peer: peer(),
+                since: at(290),
+                counts: &counts,
+            },
+            at(300),
+        )
+        .expect("tally");
+    let refused = actions(&store, action::MEMORY_GRANT_REFUSED);
+    assert_eq!(refused.len(), 1, "one record for the tally");
+    let detail = &refused[0];
+    assert_eq!(detail["peer"], peer().to_string());
+    assert_eq!(detail["reason"], "envelope,signature,stale");
+    assert_eq!(detail["counts"], "envelope:1,signature:3,stale:2");
+    assert_eq!(detail["count"], "6");
+    assert_eq!(detail["since"], at(290).as_secs().to_string());
+    assert_eq!(detail["outcome"], "refused");
+    let keys: Vec<&str> = detail.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["count", "counts", "outcome", "peer", "reason", "since"],
+        "nothing the request supplied"
+    );
+    store.verify_audit().expect("audit chain valid");
+}
+
+/// A status answer to a request refused before any grant was identified
+/// is queued under the same peer checks as the node's other messages,
+/// for the answer kind only, and writes no audit record of its own: the
+/// refusal's aggregated record counts it. Positive control: the node's
+/// ordinary system path writes one `federation.message_queued` record.
+#[test]
+fn a_status_answer_before_a_grant_is_queued_without_an_audit_record() {
+    let fx = fixture();
+    let (mut store, _) = bound(&fx.path);
+    let answer = outbound(0xc1, MEMORY_ANSWER_KIND);
+    assert_eq!(
+        store.queue_memory_status_answer(&answer, at(100)),
+        Err(FederationError::UnknownPeer)
+    );
+    trust(
+        &mut store,
+        1,
+        FederationDirection::Inbound,
+        &[MEMORY_ANSWER_KIND],
+    );
+    assert_eq!(
+        store.queue_memory_status_answer(&answer, at(100)),
+        Err(FederationError::PeerNotTrusted),
+        "outbound not allowed"
+    );
+    trust_for_memory(&mut store, 2);
+    for kind in [14, MEMORY_REQUEST_KIND] {
+        assert_eq!(
+            store.queue_memory_status_answer(&outbound(0xc2, kind), at(100)),
+            Err(FederationError::KindNotAllowed),
+            "kind {kind}"
+        );
+    }
+    assert!(
+        store.federation_outbox(10).expect("outbox").is_empty(),
+        "no refusal queued anything"
+    );
+
+    let entry = store
+        .queue_memory_status_answer(&answer, at(100))
+        .expect("queued");
+    assert_eq!(entry.state, OutboxState::Queued);
+    assert_eq!(
+        store.due_federation_outbox(at(100), 10).expect("due").len(),
+        1,
+        "the outbox worker delivers it"
+    );
+    assert_eq!(
+        store.queue_memory_status_answer(&answer, at(101)),
+        Err(FederationError::DuplicateOutbox)
+    );
+    assert!(
+        actions(&store, action::FEDERATION_MESSAGE_QUEUED).is_empty(),
+        "no record per answer"
+    );
+    store
+        .queue_federation_system_message(
+            Actor::System,
+            &outbound(0xc3, MEMORY_ANSWER_KIND),
+            at(102),
+        )
+        .expect("positive control");
+    assert_eq!(actions(&store, action::FEDERATION_MESSAGE_QUEUED).len(), 1);
     store.verify_audit().expect("audit chain valid");
 }

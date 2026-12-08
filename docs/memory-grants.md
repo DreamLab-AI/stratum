@@ -50,7 +50,7 @@ Each node needs four things.
 
 The asking node needs no grant directory: its controller only carries requests and keeps answers.
 
-**What the administrator sees.** Every grant, revocation, read and refusal is in the hash-chained audit log in `stratum.db` (no client command lists it yet) (`memory_grant.created`, `memory_grant.revoked`, `memory_grant.read`, `memory_grant.refused` with a reason), without the query, key or any content. Memory messages appear in `stratum federation messages` with empty content.
+**What the administrator sees.** Every grant, revocation, read and refusal is in the hash-chained audit log in `stratum.db` (no client command lists it yet) (`memory_grant.created`, `memory_grant.revoked`, `memory_grant.read`, `memory_grant.refused` with a reason), without the query, key or any content. A request refused before any grant is identified (the node cannot answer, or the envelope, signature, freshness or binding fails, or no live grant names its signer) is not recorded one by one: each peer has at most one `memory_grant.refused` record of them a minute, naming the peer, the reasons and their counts (`counts`, `count`, `since`), and nothing the request supplied; their answers write no `federation.message_queued` record. Memory messages appear in `stratum federation messages` with empty content.
 
 ## For a member: granting
 
@@ -89,6 +89,6 @@ Contract cases MG31 to MG37 need two real nodes and a relay. None has been run. 
 4. **MG34.** G: search with `--wait-secs 0` and note the identifier. Stop B's controller as soon as B's administrator sees the request `published` in `stratum federation messages` (stopped earlier, the request leaves after the restart and is answered `stale` instead). Start it after two minutes and before ten: after ten, the prune that runs at start-up deletes the pending row and `show` answers 404 (exit 13). `stratum memory remote show <id>` reports `expired` (57); B's log shows the answer arrived and was dropped, and A's `stratum federation messages` shows it published late.
 5. **MG35.** Set B's clock 90 seconds ahead (time synchronisation off); G's search exits 54. Correct it; exit 0.
 6. **MG36.** Time 20 searches by G with the default wait and record the distribution. No figure is assumed.
-7. **MG37.** T on B runs G's search with T's own key: exit 53. On A, the `audit` table of the state directory's `stratum.db`, opened read-only (the client has no command that lists audit records), holds a `memory_grant.refused` record with reason `grant` for it and no `memory_grant.read`.
+7. **MG37.** T on B runs G's search with T's own key: exit 53. On A, the `audit` table of the state directory's `stratum.db`, opened read-only (the client has no command that lists audit records), holds a `memory_grant.refused` record whose `reason` includes `grant` for it (an aggregated record for B: it names no grantor or grantee, and counts within a minute share one record) and no `memory_grant.read`.
 
 Record the run under `docs/evidence/` and mark each case in the contract.

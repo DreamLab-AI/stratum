@@ -16,6 +16,7 @@ pub(crate) mod answer;
 pub(crate) mod rate;
 pub(crate) mod remote;
 pub(crate) mod sidecar;
+pub(crate) mod tally;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -29,6 +30,7 @@ pub use sidecar::{
 
 use rate::{RateLimit, GRANT_LIMIT, MEMBER_LIMIT, PEER_LIMIT};
 use sidecar::GrantSidecar;
+use tally::RefusalTally;
 
 /// How often the memory records are pruned: every minute, so an answer
 /// unread on the asking node is deleted within a minute of its ten
@@ -52,6 +54,9 @@ pub(crate) struct Memory {
     pub(crate) answers_dropped: AtomicU64,
     /// How often the memory records are pruned.
     pub(crate) prune_interval: Duration,
+    /// Refusals before any grant is identified, counted per peer and
+    /// recorded at most once a minute.
+    pub(crate) refusals: RefusalTally,
 }
 
 impl Memory {
@@ -71,6 +76,7 @@ impl Memory {
             member_rate: RateLimit::new(MEMBER_LIMIT),
             answers_dropped: AtomicU64::new(0),
             prune_interval,
+            refusals: RefusalTally::default(),
         }
     }
 

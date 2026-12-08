@@ -619,3 +619,108 @@ fn mg20_a_long_escaped_value_arrives_cut_to_the_content_limit() {
         0
     );
 }
+
+/// The `federation.message_queued` audit records, oldest first.
+fn queued_audit(node: &Node) -> usize {
+    node.store()
+        .audit_entries(0, 100_000)
+        .expect("audit")
+        .into_iter()
+        .filter(|entry| entry.record().action() == "federation.message_queued")
+        .count()
+}
+
+/// The event ID a request's NIP-98 header names.
+fn event_of(content: &str) -> stratum_node_core::EventId {
+    let envelope = MemoryRequestEnvelope::parse(content).expect("an envelope");
+    UnverifiedRequest::parse(envelope.authorization(), &RequestPolicy::new())
+        .expect("a NIP-98 header")
+        .claimed_event_id()
+}
+
+/// M4: a request refused before any grant is identified (here signed by
+/// keys no grant names, and one for another URL) is still answered
+/// `refused`, but writes no record of its own: the first refusal from a
+/// peer in a minute writes one aggregated `memory_grant.refused` record,
+/// the rest are counted and written as one record once the minute has
+/// passed, and no answer writes `federation.message_queued`. The keys are
+/// not added to the executed-request table. Positive control: a refusal
+/// under a real grant (an ungranted namespace) is recorded at once, on
+/// its own, naming the grant's principals.
+#[test]
+fn refusals_before_a_grant_are_answered_and_audited_once_a_minute_per_peer() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    let node = s.node();
+    let refused_records = |s: &Granting| {
+        s.memory_audit()
+            .into_iter()
+            .filter(|(action, _)| action == "memory_grant.refused")
+            .map(|(_, detail)| detail)
+            .collect::<Vec<_>>()
+    };
+    let queued_before = queued_audit(node);
+    let body = s.search("notes");
+    let now = node.now();
+    let mut contents: Vec<String> = (0..4u8)
+        .map(|i| Signed::new(&key(0x50 + i), &body, now).content())
+        .collect();
+    let signer = grantee();
+    let mut wrong_url = Signed::new(&signer, &body, now);
+    wrong_url.url = format!("{ORIGIN}/api/v1/memory/grants");
+    contents.push(wrong_url.content());
+    for content in &contents {
+        let (new, _) = s.send(content.clone());
+        assert_eq!(new.len(), 1, "still answered");
+        assert_eq!(status(&new[0]), MemoryAnswerStatus::Refused);
+    }
+    assert_eq!(s.socket.calls().len(), 0, "nothing read");
+    assert_eq!(
+        queued_audit(node),
+        queued_before,
+        "no queued record per answer"
+    );
+
+    let records = refused_records(&s);
+    assert_eq!(records.len(), 1, "the first refusal only: {records:?}");
+    assert_eq!(records[0]["reason"], "grant");
+    assert_eq!(records[0]["count"], "1");
+    assert_eq!(records[0]["peer"], s.peer.did.to_string());
+    for name in ["grantor", "grantee", "request", "rumor_id"] {
+        assert!(!records[0].contains_key(name), "{name} in {:?}", records[0]);
+    }
+
+    block_on(node.handle().prune_memory_now());
+    assert_eq!(refused_records(&s).len(), 1, "not again inside the minute");
+    node.clock.advance(60);
+    block_on(node.handle().prune_memory_now());
+    let records = refused_records(&s);
+    assert_eq!(records.len(), 2, "the rest, once the minute passed");
+    assert_eq!(records[1]["reason"], "grant,signature");
+    assert_eq!(records[1]["counts"], "grant:3,signature:1");
+    assert_eq!(records[1]["count"], "4");
+    block_on(node.handle().prune_memory_now());
+    assert_eq!(refused_records(&s).len(), 2, "nothing left to write");
+
+    for content in &contents[..4] {
+        assert!(
+            node.store()
+                .record_memory_request_seen(event_of(content), UnixTime::from_secs(node.now()))
+                .expect("store"),
+            "an unverified key's request was never recorded as executed"
+        );
+    }
+
+    let answer = s.ask(&s.search("private"));
+    assert_eq!(status(&answer), MemoryAnswerStatus::Refused);
+    let records = refused_records(&s);
+    assert_eq!(records.len(), 3, "recorded at once");
+    let last = &records[2];
+    assert_eq!(last["reason"], "namespace");
+    assert_eq!(last["grantor"], tenant_a().public().to_string());
+    assert_eq!(last["grantee"], grantee().public().to_string());
+    assert_eq!(
+        queued_audit(node),
+        queued_before + 1,
+        "its answer is queued as before"
+    );
+}

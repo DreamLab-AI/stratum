@@ -8,30 +8,41 @@
 //!
 //! | Step | Check | On failure |
 //! |---|---|---|
-//! | 4 | egress on, node not restored, peer allows outbound and the answer kind | audited, nothing sent |
+//! | 4 | egress on, node not restored, peer allows outbound and the answer kind | counted, nothing sent |
 //! | 5 | at most 120 requests a minute from the peer | dropped, counted, not audited |
-//! | 6 | the envelope parses within its size caps | `refused` |
-//! | 7 | the grantee's NIP-98 authorisation verifies for `POST <own origin>/api/v1/memory/federated` over the body | `stale` for freshness, `refused` otherwise |
-//! | 8 | the body names this node and the verified sender, and its operation is well formed | `refused` |
-//! | 9 | the signed request was not executed before | audited, nothing sent |
-//! | 10 | a live grant from the body's grantor, for this peer and the signer | `refused` |
+//! | 6 | the envelope parses within its size caps | `refused`, counted |
+//! | 7 | the grantee's NIP-98 authorisation verifies for `POST <own origin>/api/v1/memory/federated` over the body | `stale` for freshness, `refused` otherwise, counted |
+//! | 8 | the body names this node and the verified sender, and its operation is well formed | `refused`, counted |
+//! | 9 | a live grant from the body's grantor, for this peer and the signer | `refused`, counted |
+//! | 10 | the signed request was not executed before | audited, nothing sent |
 //! | 11 | the grantor is `active` | `refused` |
 //! | 12 | the grant names the namespace | `refused` |
 //! | 13 | at most 30 reads a minute under the grant | `busy` |
 //! | 14 | the read through the grantor's grant socket, at most 2 at once per grantor and 4 on the node | `unavailable` |
 //! | 15 | the grant and the grantor checked again as the answer is queued | `refused`, the read discarded |
 //!
-//! Steps 10, 11 and 12 give the same bytes, so an asker cannot tell an
-//! unknown member, a missing grant and an ungranted namespace apart. Every
-//! answer that is not `ok` is audited as `memory_grant.refused` with a
-//! local reason the asker never sees; an `ok` answer is audited as
+//! Steps 9, 11 and 12 give the same bytes, so an asker cannot tell an
+//! unknown member, a missing grant and an ungranted namespace apart.
+//!
+//! A refusal at steps 4 and 6 to 9 comes before any grant is identified:
+//! nothing in it is authenticated beyond the peer. It is answered where
+//! the design answers it, but its answer writes no audit record, and the
+//! refusal is counted ([`tally`](crate::memory::tally)) and recorded as
+//! one aggregated `memory_grant.refused` record per peer at most once a
+//! minute, naming the peer and the counts of each reason only. The
+//! executed-request table takes a request only once its grant is found
+//! (step 10 after step 9), so a peer cannot fill it with keys of its own.
+//!
+//! Every later answer that is not `ok` is audited as its own
+//! `memory_grant.refused` record with a local reason the asker never
+//! sees and the grant's principals; an `ok` answer is audited as
 //! `memory_grant.read` by the store in the transaction that queues it.
 //! Neither record holds the query, the key or any content.
 //!
 //! Steps 4 and 5 run in the inbox loop, before the rest is handed to its
 //! own task, so a slow read never holds up the inbox. The peer's rate is
-//! counted before step 4's check, so a flood from a peer writes no audit
-//! rows past its rate even while the node cannot answer.
+//! counted before step 4's check, so a flood from a peer writes nothing
+//! past its rate even while the node cannot answer.
 
 use std::sync::atomic::Ordering;
 
@@ -41,9 +52,12 @@ use stratum_node_core::{
     RequestPolicy, UnixTime, VerifyRequestError, MEMORY_ANSWER_KIND, MEMORY_FEDERATED_PATH,
 };
 use stratum_signer::wire::FederationWrapRequest;
-use stratum_store::{Actor, MemoryAnswerCommit, MemoryRead, MemoryRefusal, NewOutboxMessage};
+use stratum_store::{
+    Actor, MemoryAnswerCommit, MemoryRead, MemoryRefusal, MemoryRefusalTally, NewOutboxMessage,
+};
 
 use crate::memory::sidecar::SidecarError;
+use crate::memory::tally::DueTally;
 use crate::server::App;
 
 /// A request that passed steps 4 and 5, waiting for the rest.
@@ -65,6 +79,9 @@ struct Known {
 /// The end of the checks before any read.
 #[derive(Debug)]
 enum Verdict {
+    /// Before any grant was identified: answer `status` (never `ok`)
+    /// without an audit record, and count the reason for the peer.
+    Unverified(MemoryAnswerStatus, &'static str),
     /// Send nothing; audit the reason.
     Silent(&'static str, Known),
     /// Answer `status` (never `ok`); audit the reason.
@@ -84,8 +101,9 @@ struct Admitted {
 
 /// Steps 5 and 4, in the inbox loop: whether the request goes on.
 ///
-/// Returns `None` when the node cannot answer (audited) or the peer is
-/// over its rate (counted).
+/// Returns `None` when the node cannot answer or the peer is over its
+/// rate; both are counted, and the first is recorded in the peer's
+/// aggregated refusal record.
 pub(crate) fn admit(
     app: &App,
     sender: DidNostr,
@@ -122,14 +140,7 @@ pub(crate) fn admit(
         Some("egress")
     };
     if let Some(reason) = reason {
-        refuse_record(
-            &mut core.store,
-            sender,
-            rumor_id,
-            reason,
-            Known::default(),
-            now,
-        );
+        tally_refusal(app, &mut core.store, sender, reason, now);
         return None;
     }
     drop(core);
@@ -138,6 +149,48 @@ pub(crate) fn admit(
         rumor_id: rumor_id.to_owned(),
         content,
     })
+}
+
+/// Counts a refusal before any grant was identified, and writes the
+/// peer's aggregated record when one is due.
+fn tally_refusal(
+    app: &App,
+    store: &mut stratum_store::Store,
+    peer: DidNostr,
+    reason: &'static str,
+    now: UnixTime,
+) {
+    tracing::info!(peer = %peer, reason, "memory request refused before any grant");
+    if let Some(due) = app.memory.refusals.count(peer, reason, now) {
+        write_tally(store, &due, now);
+    }
+}
+
+/// Writes one aggregated refusal record, logging a failure.
+fn write_tally(store: &mut stratum_store::Store, due: &DueTally, now: UnixTime) {
+    let tally = MemoryRefusalTally {
+        peer: due.peer,
+        since: due.since,
+        counts: &due.counts,
+    };
+    if let Err(err) = store.record_memory_refusal_tally(&tally, now) {
+        tracing::warn!(error = %err, peer = %due.peer, "memory refusals not audited");
+    }
+}
+
+/// Writes every peer's aggregated refusal record that is due at the
+/// node's clock. Run by the memory prune each minute, so the counts of a
+/// peer that stopped are written too.
+pub(crate) fn flush_refusals(app: &App) {
+    let now = app.clock.now();
+    let due = app.memory.refusals.due(now);
+    if due.is_empty() {
+        return;
+    }
+    let mut core = app.core();
+    for tally in &due {
+        write_tally(&mut core.store, tally, now);
+    }
 }
 
 /// Appends a `memory_grant.refused` record, logging a failure.
@@ -163,20 +216,19 @@ fn refuse_record(
     tracing::info!(peer = %peer, rumor_id, reason, "memory request refused");
 }
 
-/// Steps 6 to 8: the envelope, the signature and the body.
+/// Steps 6 to 8: the envelope, the signature and the body. Every failure
+/// is [`Verdict::Unverified`].
 fn authenticate(
     app: &App,
     sender: DidNostr,
     content: &str,
     now: UnixTime,
 ) -> Result<(MemoryRequestBody, Known), Verdict> {
-    let refused = |reason, known| Verdict::Answer(MemoryAnswerStatus::Refused, reason, known);
-    let envelope =
-        MemoryRequestEnvelope::parse(content).map_err(|_| refused("envelope", Known::default()))?;
-    let origin = app.canonical_origin().ok_or(Verdict::Answer(
+    let refused = |reason| Verdict::Unverified(MemoryAnswerStatus::Refused, reason);
+    let envelope = MemoryRequestEnvelope::parse(content).map_err(|_| refused("envelope"))?;
+    let origin = app.canonical_origin().ok_or(Verdict::Unverified(
         MemoryAnswerStatus::Unavailable,
         "no_origin",
-        Known::default(),
     ))?;
     let url = format!("{origin}{MEMORY_FEDERATED_PATH}");
     let expected = ExpectedRequest::new("POST", &url, Some(envelope.body().as_bytes()));
@@ -189,22 +241,21 @@ fn authenticate(
     .map_err(|err| match err {
         VerifyRequestError::CreatedTooLongAgo { .. }
         | VerifyRequestError::CreatedTooFarInFuture { .. } => {
-            Verdict::Answer(MemoryAnswerStatus::Stale, "stale", Known::default())
+            Verdict::Unverified(MemoryAnswerStatus::Stale, "stale")
         }
-        _ => refused("signature", Known::default()),
+        _ => refused("signature"),
     })?;
-    let mut known = Known {
+    let body: MemoryRequestBody =
+        serde_json::from_str(envelope.body()).map_err(|_| refused("body"))?;
+    if body.node != app.node_did || body.peer != sender {
+        return Err(refused("binding"));
+    }
+    body.operation().map_err(|_| refused("body"))?;
+    let known = Known {
         request_event: Some(verified.event_id()),
-        grantor: None,
+        grantor: Some(body.grantor),
         grantee: Some(verified.signer()),
     };
-    let body: MemoryRequestBody =
-        serde_json::from_str(envelope.body()).map_err(|_| refused("body", known))?;
-    known.grantor = Some(body.grantor);
-    if body.node != app.node_did || body.peer != sender {
-        return Err(refused("binding", known));
-    }
-    body.operation().map_err(|_| refused("body", known))?;
     Ok((body, known))
 }
 
@@ -214,11 +265,24 @@ fn decide(app: &App, work: &RequestWork, now: UnixTime) -> Verdict {
         Ok(found) => found,
         Err(verdict) => return verdict,
     };
-    let refused = Verdict::Answer(MemoryAnswerStatus::Refused, "grant", known);
+    let no_grant = Verdict::Unverified(MemoryAnswerStatus::Refused, "grant");
     let (Some(event), Some(grantee)) = (known.request_event, known.grantee) else {
-        return refused;
+        return no_grant;
     };
     let mut core = app.core();
+    let grant = match core
+        .store
+        .live_memory_grant(body.grantor, work.sender, grantee, now)
+    {
+        Ok(Some(grant)) => grant,
+        Ok(None) => return no_grant,
+        Err(err) => {
+            tracing::warn!(error = %err, "memory request: grant lookup failed");
+            return Verdict::Unverified(MemoryAnswerStatus::Unavailable, "store");
+        }
+    };
+    // Only now, with a grant naming this signer, is the request recorded
+    // as executed: a key no grant names never enters the table.
     match core.store.record_memory_request_seen(event, now) {
         Ok(true) => {}
         Ok(false) => return Verdict::Silent("replay", known),
@@ -227,17 +291,6 @@ fn decide(app: &App, work: &RequestWork, now: UnixTime) -> Verdict {
             return Verdict::Answer(MemoryAnswerStatus::Unavailable, "store", known);
         }
     }
-    let grant = match core
-        .store
-        .live_memory_grant(body.grantor, work.sender, grantee, now)
-    {
-        Ok(Some(grant)) => grant,
-        Ok(None) => return refused,
-        Err(err) => {
-            tracing::warn!(error = %err, "memory request: grant lookup failed");
-            return Verdict::Answer(MemoryAnswerStatus::Unavailable, "store", known);
-        }
-    };
     match core.store.member(grant.grantor) {
         Ok(Some(member)) if member.state() == MemberState::Active => {}
         Ok(_) => {
@@ -338,6 +391,9 @@ impl RequestWork {
             Verdict::Answer(status, reason, known) => {
                 return self.refuse(app, status, reason, known, now).await;
             }
+            Verdict::Unverified(status, reason) => {
+                return self.refuse_unverified(app, status, reason, now).await;
+            }
         };
         let Some(sidecar) = app.memory.sidecar.as_ref() else {
             return self
@@ -428,6 +484,34 @@ impl RequestWork {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "memory answer not queued");
+                None
+            }
+        }
+    }
+
+    /// Queues a status answer for a request refused before any grant was
+    /// identified, without an audit record of its own, and counts the
+    /// reason for the peer's aggregated record.
+    async fn refuse_unverified(
+        &self,
+        app: &App,
+        status: MemoryAnswerStatus,
+        reason: &'static str,
+        now: UnixTime,
+    ) -> Option<String> {
+        let answer = MemoryAnswer::status(status);
+        let msg = wrap(app, self, &answer, now).await;
+        let mut core = app.core();
+        tally_refusal(app, &mut core.store, self.sender, reason, now);
+        let msg = msg?;
+        match core.store.queue_memory_status_answer(&msg, now) {
+            Ok(_) => {
+                drop(core);
+                app.federation_wake.notify_waiters();
+                Some(answer.to_content())
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "memory refusal not queued");
                 None
             }
         }

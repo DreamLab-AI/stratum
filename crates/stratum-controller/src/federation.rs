@@ -132,12 +132,21 @@ pub(crate) async fn run_memory_prune(app: App) {
     }
 }
 
-/// Deletes executed memory request records older than
-/// [`MEMORY_SEEN_SECS`] and the asking side's requests unchanged for
+/// Writes the aggregated refusal records that are due
+/// ([`answer::flush_refusals`]), then deletes executed memory request
+/// records older than [`MEMORY_SEEN_SECS`] and the asking side's requests
+/// unchanged for
 /// [`MEMORY_REMOTE_ANSWERED_SECS`](stratum_node_core::MEMORY_REMOTE_ANSWERED_SECS),
 /// in short batches (Step 4e). Run every minute, so an unread answer is
 /// gone at most a minute after its ten minutes end.
 pub(crate) async fn prune_memory(app: &App) {
+    let flush_app = app.clone();
+    if tokio::task::spawn_blocking(move || answer::flush_refusals(&flush_app))
+        .await
+        .is_err()
+    {
+        tracing::warn!("memory refusal records not flushed");
+    }
     let now = app.clock.now().as_secs();
     let seen_cutoff = UnixTime::from_secs(now.saturating_sub(MEMORY_SEEN_SECS));
     let remote_cutoff =

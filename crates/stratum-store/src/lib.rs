@@ -326,8 +326,8 @@ pub use membership::{
     Provisioning, Redemption, MAX_LAST_ERROR_LEN,
 };
 pub use memory::{
-    MemoryAnswerCommit, MemoryGrant, MemoryRead, MemoryRefusal, MemoryRemoteRequest,
-    MemoryRemoteState, NewMemoryGrant,
+    MemoryAnswerCommit, MemoryGrant, MemoryRead, MemoryRefusal, MemoryRefusalTally,
+    MemoryRemoteRequest, MemoryRemoteState, NewMemoryGrant,
 };
 pub use mutation::{Mutation, OperationConflictError, Outcome, StoredResponse};
 pub use schema::{APPLICATION_ID, BUSY_TIMEOUT, DB_SCHEMA_VERSION};

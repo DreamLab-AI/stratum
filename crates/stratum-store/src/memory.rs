@@ -13,6 +13,8 @@
 //! grant works again on resume. Expiry is not a state; it is compared at
 //! each read.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{params, Connection, Row};
 use stratum_node_core::{
     is_valid_memory_namespace, DidNostr, EventId, FederationDirection, MemberState, MemoryAccess,
@@ -24,7 +26,9 @@ use stratum_node_core::{
 use crate::audit::{self, action, Actor, AuditDetail};
 use crate::db::{did_from_sql, time_from_sql, time_to_sql, to_sql_int, DatabaseError};
 use crate::error::{FederationError, MemoryGrantError};
-use crate::federation::{fetch_peer, queue_outbox, FederationPeer, NewOutboxMessage, OutboxEntry};
+use crate::federation::{
+    fetch_peer, insert_outbox, queue_outbox, FederationPeer, NewOutboxMessage, OutboxEntry,
+};
 use crate::membership::{member, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schema::DB_SCHEMA_VERSION;
@@ -681,6 +685,26 @@ pub struct MemoryRefusal<'a> {
     pub grantee: Option<DidNostr>,
 }
 
+/// The federated memory requests one peer had refused before any grant
+/// was identified, written as one `memory_grant.refused` record.
+///
+/// Such a request named no grant this node holds, or could not be
+/// checked against one: its envelope, signature, freshness or binding
+/// failed, no live grant matched, or the node could not answer at all.
+/// Nothing in it is authenticated beyond the peer, so the record names
+/// the peer, the counts of each reason and the window's start, and
+/// nothing the request supplied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryRefusalTally<'a> {
+    /// The verified sender node.
+    pub peer: DidNostr,
+    /// When the first refusal counted here happened.
+    pub since: UnixTime,
+    /// How many refusals of each reason, in the caller's own fixed
+    /// vocabulary of `'static` reasons.
+    pub counts: &'a BTreeMap<&'static str, u64>,
+}
+
 /// A request one of this node's members sent to a peer, and its answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryRemoteRequest {
@@ -867,6 +891,78 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Appends one `memory_grant.refused` record for a peer's refusals
+    /// before any grant was identified ([`MemoryRefusalTally`]): the
+    /// peer, `reason` (the reasons, comma-separated), `counts` (each
+    /// `reason:count`), `count` (the total) and `since`. An empty tally
+    /// writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails.
+    pub fn record_memory_refusal_tally(
+        &mut self,
+        tally: &MemoryRefusalTally<'_>,
+        now: UnixTime,
+    ) -> Result<(), DatabaseError> {
+        if tally.counts.is_empty() {
+            return Ok(());
+        }
+        let reasons: Vec<&str> = tally.counts.keys().copied().collect();
+        let counts: Vec<String> = tally
+            .counts
+            .iter()
+            .map(|(reason, count)| format!("{reason}:{count}"))
+            .collect();
+        let total = tally
+            .counts
+            .values()
+            .fold(0u64, |sum, count| sum.saturating_add(*count));
+        let mut detail = AuditDetail::new();
+        detail.insert("peer".to_owned(), tally.peer.to_string());
+        detail.insert("reason".to_owned(), reasons.join(","));
+        detail.insert("counts".to_owned(), counts.join(","));
+        detail.insert("count".to_owned(), total.to_string());
+        detail.insert("since".to_owned(), tally.since.as_secs().to_string());
+        detail.insert("outcome".to_owned(), "refused".to_owned());
+        let tx = self.write()?;
+        audit::append(
+            &tx,
+            now,
+            Actor::System,
+            action::MEMORY_GRANT_REFUSED,
+            &detail,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Queues the node's status answer to a federated memory request
+    /// refused before any grant was identified, without an audit record
+    /// of its own: the refusal's [`MemoryRefusalTally`] counts it. Only
+    /// [`MEMORY_ANSWER_KIND`] is taken, under the peer checks of
+    /// [`queue_federation_system_message`](Self::queue_federation_system_message).
+    ///
+    /// # Errors
+    ///
+    /// [`FederationError::KindNotAllowed`] for any other kind;
+    /// [`FederationError::UnknownPeer`], [`FederationError::PeerNotTrusted`]
+    /// or [`FederationError::DuplicateOutbox`] as for that function;
+    /// [`FederationError::Database`] if SQLite fails.
+    pub fn queue_memory_status_answer(
+        &mut self,
+        msg: &NewOutboxMessage,
+        now: UnixTime,
+    ) -> Result<OutboxEntry, FederationError> {
+        if msg.kind != MEMORY_ANSWER_KIND {
+            return Err(FederationError::KindNotAllowed);
+        }
+        let tx = self.write()?;
+        let entry = insert_outbox(&tx, msg, now)?;
+        tx.commit()?;
+        Ok(entry)
     }
 
     /// Records the event ID of a federated memory request about to be
