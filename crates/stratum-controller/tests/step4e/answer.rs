@@ -1,5 +1,4 @@
-//! The granting node's answer to a federated request: MG11 to MG18 and
-//! MG20 to MG24. The peer is a real signer of its own, so every request
+//! The granting node's answer to a federated request: MG11 to MG24. The peer is a real signer of its own, so every request
 //! is a real gift wrap sealed by the peer's node key and every answer is
 //! opened with it; the member's memory is a stand-in grant socket.
 
@@ -394,6 +393,169 @@ fn mg18_with_egress_off_nothing_is_read_or_answered() {
     assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
 }
 
+/// MG18: on a restored node, a request is neither read nor answered and
+/// is counted as `egress`; once the administrator applies a configuration
+/// again, the node answers. Positive control: the same node answers before
+/// it is restored.
+#[test]
+fn mg18_on_a_restored_node_nothing_is_read_or_answered() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
+    s.node()
+        .store()
+        .append_audit(
+            UnixTime::from_secs(s.node().now()),
+            stratum_store::Actor::Operator,
+            stratum_controller::RESTORED_ACTION,
+            &stratum_store::AuditDetail::new(),
+        )
+        .expect("a restore record");
+    let Granting {
+        g,
+        peer,
+        socket,
+        grant,
+    } = s;
+    let s = Granting {
+        g: g.restart(Grants::Enabled),
+        peer,
+        socket,
+        grant,
+    };
+    s.node().clock.advance(5);
+    let content = Signed::new(&grantee(), &s.search("notes"), s.node().now()).content();
+    let (new, _) = s.send(content);
+    assert_eq!(new.len(), 0, "no answer on a restored node");
+    assert_eq!(s.socket.calls().len(), 1, "no read after the restore");
+    let last = s.memory_audit().pop().expect("an audit record");
+    assert_eq!(last.0, "memory_grant.refused");
+    assert_eq!(last.1["reason"], "egress");
+
+    crate::support::apply(
+        s.node(),
+        &[json!({"path": "federation.egress_enabled", "value": true})],
+    );
+    s.node().clock.advance(1);
+    assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
+}
+
+/// MG18: a peer that no longer allows outbound, or no longer allows the
+/// answer kind, gets neither a read nor an answer, counted as
+/// `peer_outbound`. Making the peer ineligible revoked the grant (MG7),
+/// so the positive control trusts the peer again and grants again.
+#[test]
+fn mg18_a_peer_without_outbound_or_the_answer_kind_gets_nothing() {
+    use crate::support::{add_peer, MEMORY_KINDS};
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    let node = s.node();
+    let changes: [(&[u16], &str); 2] = [
+        (&MEMORY_KINDS, "inbound"),
+        (&[stratum_node_core::MEMORY_REQUEST_KIND], "both"),
+    ];
+    for (kinds, directions) in changes {
+        let updated = add_peer(node, s.peer.did, kinds, directions);
+        assert_eq!(updated.status, 200, "{}", updated.text());
+        let content = Signed::new(&grantee(), &s.search("notes"), node.now()).content();
+        let (new, _) = s.send(content);
+        assert_eq!(new.len(), 0, "no answer: {directions} {kinds:?}");
+        node.clock.advance(1);
+    }
+    assert_eq!(s.socket.calls().len(), 0, "nothing read");
+    node.clock.advance(60);
+    block_on(node.handle().prune_memory_now());
+    let reasons: Vec<String> = s
+        .memory_audit()
+        .into_iter()
+        .filter(|(action, _)| action == "memory_grant.refused")
+        .map(|(_, detail)| detail["counts"].clone())
+        .collect();
+    assert_eq!(reasons, ["peer_outbound:1", "peer_outbound:1"]);
+
+    trusted_peer(node, s.peer.did);
+    let made = create_grant(
+        node,
+        &tenant_a(),
+        &grant_body(node, s.peer.did, grantee().public(), &["notes"]),
+    );
+    assert_eq!(made.status, 200, "grant again: {}", made.text());
+    assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
+}
+
+/// MG19, end to end: the 31st request in a minute under one grant answers
+/// `busy`, audited `grant_rate`, and reads nothing; a minute later the
+/// grant reads again.
+#[test]
+fn mg19_the_31st_request_on_one_grant_answers_busy() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    for i in 0..30 {
+        assert_eq!(
+            status(&s.ask(&s.search("notes"))),
+            MemoryAnswerStatus::Ok,
+            "request {i}"
+        );
+    }
+    assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Busy);
+    assert_eq!(s.socket.calls().len(), 30, "the 31st read nothing");
+    let last = s.memory_audit().pop().expect("an audit record");
+    assert_eq!(last.1["reason"], "grant_rate");
+    s.node().clock.advance(60);
+    assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
+}
+
+/// MG19, end to end: the peer's rate is counted before any memory code
+/// audits. 120 requests from one peer in one second, each refused under
+/// the grant (an ungranted namespace, recorded one by one), are answered
+/// and audited; the 121st, which would be recorded the same way, and a
+/// 122nd that would be read, get no answer, no read and no
+/// `memory_grant.*` record. The only record either writes is the Step 4a
+/// inbox's `federation.message_received`, which the inbox commits before
+/// any memory check. A minute later the peer is answered again.
+#[test]
+fn mg19_the_121st_request_from_a_peer_is_dropped_before_any_audit() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    let node = s.node();
+    let now = node.now();
+    let actions_since = |from: u64| -> Vec<String> {
+        node.store()
+            .audit_entries(from, 100_000)
+            .expect("audit")
+            .iter()
+            .map(|entry| entry.record().action().to_owned())
+            .collect()
+    };
+    let start = node.audit_len();
+    for i in 0..120 {
+        let content = Signed::new(&grantee(), &s.search(&format!("other-{i}")), now).content();
+        let (wrap, _) = s.peer.request(node.did, content, now);
+        deliver(node, &wrap);
+    }
+    let answered = answers(node, &s.peer);
+    assert_eq!(answered.len(), 120, "each is answered");
+    assert!(answered
+        .iter()
+        .all(|opened| status(opened) == MemoryAnswerStatus::Refused));
+    let refused = actions_since(start)
+        .iter()
+        .filter(|action| *action == "memory_grant.refused")
+        .count();
+    assert_eq!(refused, 120, "one record each");
+
+    let before = node.audit_len();
+    for namespace in ["other-120", "notes"] {
+        let content = Signed::new(&grantee(), &s.search(namespace), now).content();
+        let (new, _) = s.send(content);
+        assert_eq!(new.len(), 0, "{namespace}: no answer");
+    }
+    assert_eq!(
+        actions_since(before),
+        ["federation.message_received", "federation.message_received"],
+        "nothing but the inbox's own record"
+    );
+    assert_eq!(s.socket.calls().len(), 0, "nothing read");
+    node.clock.advance(60);
+    assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
+}
+
 /// MG9, the answering side: a node started without `--memory-grant-dir`
 /// keeps the grants it holds but reads nothing. A request under a live
 /// grant answers `unavailable`, audited with reason `disabled` (not
@@ -607,7 +769,15 @@ fn mg20_a_long_escaped_value_arrives_cut_to_the_content_limit() {
     );
     let answer = s.ask(&body);
     assert_eq!(status(&answer), MemoryAnswerStatus::Ok);
-    assert!(answer.rumor.content.len() <= 4096);
+    let escaped = stratum_node_core::federation_content_encoded_len(&answer.rumor.content);
+    assert!(
+        escaped <= stratum_node_core::MAX_FEDERATION_CONTENT_BYTES,
+        "{escaped} bytes as escaped in the rumor"
+    );
+    assert!(
+        answer.rumor.content.len() < 3000,
+        "cut well below the raw value's 3,000 bytes, as raw-length fitting would not"
+    );
     assert!(answer.answer.truncated);
     assert_eq!(answer.answer.results[0].value_bytes, Some(7000));
     assert_ne!(
