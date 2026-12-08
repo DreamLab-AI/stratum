@@ -63,6 +63,9 @@ listens only on IPv6 must be addressed as `[::1]`.
 | `stratum config preview --set path=value …` | The diff, the change list, each change's apply class and the strictest class, without changing anything. Signed when a key file is given (the node requires it once bound). |
 | `stratum config apply --set path=value … [--base-revision n] [--operation-id id] [--yes]` | Previews, prints the diff and the strictest apply class, then applies on the same base revision after confirmation: `--yes`, or an answer on the terminal. Without either it applies nothing and exits 6. A random operation ID is generated when none is given and printed so a retry can reuse it. |
 | `stratum setup --token-file <path> [--set path=value …] [--expect-node <did>] [--show-text] [--resume-file <file>] [--yes]` | The bootstrap claim; see below. Without `--set`, the node is claimed with its seed configuration unchanged. |
+| `stratum guide describe` | Guided setup: what a model in your own harness needs to propose configuration: the schema, the node's current non-secret values, which fields a plan may change, the constraints and the proposal format. With `--json`, one document (signed read; changes nothing). |
+| `stratum guide check <proposal> [--plan <file>]` | Checks a proposal file as untrusted input, has the node dry-run it and shows the diff and every problem. With `--plan`, writes a plan (mode `0600`, never over an existing file) bound to the configuration it was checked against, and prints its SHA-256. Changes nothing. |
+| `stratum guide apply <plan> [--plan-sha256 <hex>] [--yes]` | Applies a plan written by `guide check`, after showing its changes again. Exit 51 for a plan changed after it was written, 52 when the node's configuration has changed since the plan was made. |
 | `stratum sign-challenge --claim-body-file <file> --expect-node <did> [--url <claim url>]` | Offline signing: prints the `Authorization` header value for the claim body and URL. Refuses a body for another claimant or another node than `--expect-node`, or an expired one. No network. |
 | `stratum audit checkpoint` | Prints the audit checkpoint `<seq>:<hex>` and the node DID (signed). |
 | `stratum backup [--operation-id id] [--expect-node <did>]` | Asks the node for a backup and prints the directory, checkpoint and configuration revision (signed). Before printing, the returned manifest event must be validly signed, of NIP-78 kind 30078 and authored by the node DID from `/readyz` (and that DID must be `--expect-node` when given); its content must be a `stratum-backup` manifest naming that node: version 1 listing `stratum.db`, `stratum.toml` and `node-key.age`; version 2 listing those and `pods.tar.zst.age`, with the pod archive counts; or version 3 listing `stratum.db.age`, `stratum.toml.age` and `node-key.age`, then `pods.tar.zst.age` exactly when it carries the pod archive counts (a version 3 manifest also names the signer recipients the keystore is sealed to, and their number is printed); and its signed `audit_checkpoint` must equal the printed checkpoint. |
@@ -143,6 +146,18 @@ Values are typed by the schema compiled into `stratum-node-config`:
 - lists of strings are comma-separated (`--set backup.age_recipients=age1pq1…,age1pq1…`),
   or the same path repeated (`--set backup.age_recipients=a --set backup.age_recipients=b`).
   `path=` is the empty list. Elements cannot be empty or contain a comma.
+
+## Guided setup
+
+`stratum guide` lets a model in a harness you already use propose configuration values. `stratum` starts no model and sends nothing anywhere but to your node; it describes, checks and applies.
+
+```console
+$ stratum guide describe --json > description.json   # give this to your model
+$ stratum guide check proposal.json --plan plan.json  # dry run; writes the plan
+$ stratum guide apply plan.json                       # shows the changes again, asks, applies
+```
+
+A proposal is `{"stratum_proposal": 1, "changes": [{"path": "membership.max_tenants", "value": 12}]}` and is treated as untrusted: it may set only `node.name`, `membership.*`, `limits.*` and `runner.max_concurrent_jobs`, never a secret, and nothing the node's own validation refuses. The public origin, listen address, directories, backup recipients, secret references and federation egress stay with `stratum config apply --set`. A plan applies only to the configuration it was checked against. The description holds your node's non-secret values and no secret. Not yet run against a real node.
 
 ## Bootstrap walk-through
 
@@ -517,6 +532,8 @@ shown again after you are resumed.
 | 48 | `workspace_in_use` (a container of the slot's owner, or one mounting the slot, still exists; the wipe did not start) |
 | 49 | `workspace_wipe_incomplete` (the wipe stopped at an entry it could not remove; each blocked entry is printed, and the same command resumes it) |
 | 50 | `workspace_mismatch` (a slot's marker or filesystem is not what the request expects; the slot is quarantined) |
+| 51 | `guide check` or `guide apply`: the proposal or plan file was refused by a local check (an unknown member, an unknown, reserved or repeated field, a value of the wrong type or with the shape of a secret, a plan changed after it was written); nothing about it was sent |
+| 52 | `guide apply`: the plan is stale (the node or its configuration is not what the plan was checked against); nothing was applied |
 | 64 | Invalid command line |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added

@@ -28,11 +28,11 @@ pub(crate) const READYZ: &str = "/readyz";
 /// `GET` route: the configuration schema.
 const SCHEMA: &str = "/api/v1/config/schema";
 /// `GET` route: the effective configuration.
-const CONFIG: &str = "/api/v1/config";
+pub(crate) const CONFIG: &str = "/api/v1/config";
 /// `POST` route: preview a change.
 pub(crate) const PREVIEW: &str = "/api/v1/config/preview";
 /// `POST` route: apply a change.
-const APPLY: &str = "/api/v1/config/apply";
+pub(crate) const APPLY: &str = "/api/v1/config/apply";
 /// `GET` route: the audit checkpoint.
 const CHECKPOINT: &str = "/api/v1/audit/checkpoint";
 /// `POST` route: take a backup.
@@ -361,6 +361,12 @@ impl Session {
         report["applied"] = Json::Bool(true);
         report["result"] = applied_raw;
         self.output.json(&report)?;
+        self.show_applied(&applied)?;
+        Ok(exit::OK)
+    }
+
+    /// Prints the result of an apply in human form.
+    pub(crate) fn show_applied(&self, applied: &ApplyResponse) -> Result<(), CliError> {
         self.output
             .line(&format!("applied: revision {}", applied.revision))?;
         self.output.line(&format!(
@@ -378,7 +384,7 @@ impl Session {
             self.output
                 .line("restart required: the change takes effect after the controller restarts")?;
         }
-        Ok(exit::OK)
+        Ok(())
     }
 
     /// `stratum audit checkpoint`: prints the audit checkpoint `<seq>:<hex>`

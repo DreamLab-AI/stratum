@@ -24,6 +24,7 @@
 //!   by the schema in `stratum-node-config`.
 //! - **Commands.** [`Session`] runs each command against one node: `status`,
 //!   `config` (`schema`, `show`, `preview`, `apply`), `setup`,
+//!   `guide` (`describe`, `check`, `apply`; see below),
 //!   `sign-challenge`, `audit checkpoint`, `backup`, `invite`
 //!   (`create`, `list`, `revoke`), `member` (`list`, `show`, `repair`,
 //!   `cancel`, `suspend`, `resume`, `archive`, `remove`, `wipe-workspace`;
@@ -35,6 +36,17 @@
 //!   [`NostrSecretKey::sign_request_with_nonce`](stratum_node_core::NostrSecretKey::sign_request_with_nonce)
 //!   over the exact URL, method and body bytes sent, with a fresh random
 //!   nonce so no two signings are the same event.
+//! - **Guided setup.** `guide describe` prints what a model in the
+//!   operator's own harness needs to propose configuration: the schema, the
+//!   node's current values with nothing secret in them, the constraints and
+//!   the proposal format. `guide check` ([`GuideCheckOptions`]) reads the
+//!   proposal as untrusted input (at most [`MAX_PROPOSAL_BYTES`], only the
+//!   documented members, only fields a plan may change, no value with the
+//!   shape of a secret), has the node dry-run it, and writes a plan bound to
+//!   the configuration it was checked against. `guide apply`
+//!   ([`GuideApplyOptions`]) applies only such a plan, and refuses one that
+//!   was changed or whose node has moved on ([`CliError::PlanStale`]). The
+//!   client starts no model and makes no request but to the node.
 //! - **Tenant commands.** `join`, `pod` (`ls`, `get`, `put`, `rm`, `acl get`,
 //!   `acl put`), `export`, `profile init` and `profile show` take a
 //!   [`GateTarget`]: the node's
@@ -103,6 +115,7 @@ pub mod exit;
 mod export;
 mod federation;
 mod gate;
+mod guide;
 mod join;
 mod key;
 mod lifecycle;
@@ -132,6 +145,7 @@ pub use export::{
     MAX_EXPORT_ENTRIES,
 };
 pub use federation::{FederationAddPeerOptions, FederationSendOptions};
+pub use guide::{GuideApplyOptions, GuideCheckOptions, MAX_PROPOSAL_BYTES};
 pub use join::{JoinOptions, DEFAULT_WAIT};
 pub use key::{generate_key_file, load_key_file, KeyFileError};
 pub use lifecycle::{RemoveOptions, SuspendOptions, DEFAULT_ENFORCEMENT_WAIT};
