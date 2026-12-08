@@ -17,7 +17,9 @@
 # `socket_dir` is /var/lib/stratum-gateway and `state_dir` is
 # /var/lib/stratum-gateway-state in the configuration.
 #
-# The gateway starts no process and needs no capability but CAP_CHOWN.
+# The gateway starts no process and is given no capability but CAP_CHOWN.
+# Not yet run on a host: whether that is enough to tell a live socket of
+# `socket_owner` from a stale one is contract case G40.
 # It opens outbound connections to the hosts its routes name and to no other.
 [Unit]
 Description=Stratum model gateway for workspace model routes
@@ -44,7 +46,15 @@ PrivateDevices=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
 SystemCallArchitectures=native
+# The body bytes members can make the gateway hold are bounded by
+# `limits.max_in_flight_bytes` (docs/crates/stratum-gateway.md, "Memory");
+# with the defaults the worst case is well under this.
 MemoryMax=2G
+# A core file would hold every route's key.
+LimitCORE=0
+# One descriptor a member connection and one an upstream connection: twice
+# `limits.max_connections`, with room to spare at its default of 256.
+LimitNOFILE=4096
 TasksMax=512
 RestrictSUIDSGID=yes
 LockPersonality=yes

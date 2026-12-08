@@ -553,6 +553,10 @@ fn the_gateway_socket_directory_is_mounted_in_a_workspace_only() {
         format!("/var/lib/stratum-gateway/{owner}"),
         "this owner's directory and no other's"
     );
+    assert!(
+        mounts[0].read_only,
+        "read-only: a workspace connects to its socket and cannot replace it"
+    );
     assert_eq!(on.mounts.len(), off.mounts.len() + 1, "nothing else added");
     assert!(on.env.expose().is_empty(), "no variable: {:?}", on.env);
     let hardening = |s: &crate::backend::ContainerSpec| {

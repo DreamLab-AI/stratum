@@ -539,10 +539,14 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
     if let Some(ref gateway) = sockets.gateway_socket {
         let file = format!("{WORKSPACE_GATEWAY_TARGET}/gateway.sock");
         let (source, target) = socket_dir_mount(gateway, WORKSPACE_GATEWAY_TARGET, &file);
+        // Read-only: a workspace connects to the socket and has no business
+        // replacing it. Linux allows `connect(2)` to a socket on a read-only
+        // mount (the write check on a read-only filesystem exempts sockets),
+        // so the mount takes nothing a workspace needs.
         mounts.push(BindMount {
             source,
             target,
-            read_only: false,
+            read_only: true,
         });
     }
     if let Some(ref telemetry) = sockets.telemetry_dir {
