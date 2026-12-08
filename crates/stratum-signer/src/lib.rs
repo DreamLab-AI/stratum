@@ -183,6 +183,7 @@ pub mod client;
 mod custody;
 mod export;
 mod http;
+mod keylock;
 mod keymove;
 mod keys;
 mod keystore;

@@ -4,7 +4,10 @@
 //! its own thread, at most [`MAX_CONNECTIONS`] at once; one beyond is
 //! answered 503 `busy` and closed without being served. So administration never
 //! queues behind application signing: the two share only the per-key lock,
-//! which a signature holds for the few microseconds it takes to make.
+//! which a signature holds for the time it takes to make, and which an
+//! administrator takes ahead of every signing request that is waiting for
+//! it. A disable of a key under a flood of signing requests therefore waits
+//! for one signature, not for one per connection.
 
 use std::fs;
 use std::io;
