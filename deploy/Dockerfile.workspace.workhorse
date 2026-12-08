@@ -16,9 +16,17 @@
 #     --binary <stratum-ws-bridge> --binary <stratum-skills> \
 #     --binary <stratum-floor> --binary <stratum-sessions> \
 #     --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml \
+#     --etc deploy/workhorse/meta-tools.toml \
 #     --etc deploy/workspace/tmux.conf --etc deploy/workspace/sessions.toml \
 #     --etc deploy/workspace/stratum-workspace-attach.sh
 #   docker build -t stratum-workspace-workhorse:<version> <ctx>
+#
+# Multi-repo workspaces are opt-in: add `--build-arg WITH_META=1` to build
+# meta (https://github.com/gitkb/meta, MIT) into the image from the commit
+# pinned below. Without it no meta source is fetched, the image carries no
+# meta binary, and the profile feature `meta` is left out of every workspace
+# (docs/multi-repo-workspaces.md). NOT YET BUILT: this stage has been written
+# and not run (contract case MR11).
 #
 # Same `workspace/1` invariants as the slim image: digest-pinned base, UID/GID
 # 65532, works on a read-only root filesystem with `network_mode: none`, and
@@ -26,7 +34,57 @@
 # runner mounts with `--workspace-cache-root`), never at the read-only root or
 # the small tmpfs home.
 
+# Whether the image carries meta (0 or 1), and what it is built from. To move
+# the pin, change the commit and the version together: the build compares
+# both with what it checked out. After moving it, confirm the tool names in
+# deploy/workhorse/meta-tools.toml with `stratum-skills tool-filter --audit`.
+ARG WITH_META=0
+ARG META_VERSION=0.4.1
+ARG META_COMMIT=40b48fcd5086cd7e0a51403132539cca0aa6f8b7
+
+
+# --- meta, from its repository at exactly META_COMMIT, with the lock file
+# that commit carries. A commit id is fetched by itself and compared with
+# what was checked out, so a moved tag or branch cannot change what is built.
+# Built only when WITH_META=1. `meta-git` and `meta-cargo` are the plugins
+# behind `meta git` and `meta cargo`; meta finds them on PATH. The skills are
+# kept beside the licence so that a skill store can be built from the text
+# this very commit ships.
+FROM rust:1.99-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS meta-1
+ARG META_VERSION
+ARG META_COMMIT
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /meta
+RUN test "${#META_COMMIT}" = 40 \
+ && git init -q . \
+ && git fetch -q --depth 1 https://github.com/gitkb/meta.git "${META_COMMIT}" \
+ && git checkout -q --detach FETCH_HEAD \
+ && test "$(git rev-parse HEAD)" = "${META_COMMIT}" \
+ && test "$(cat VERSION)" = "${META_VERSION}" \
+ && test -f Cargo.lock \
+ && cargo build --release --locked -p meta -p meta-mcp -p meta_git_cli -p meta_rust_cli \
+ && install -D -m 0755 -t /out/bin \
+      target/release/meta target/release/meta-mcp target/release/meta-git target/release/meta-cargo \
+ && install -d /out/share/meta \
+ && cp -r claude-plugin/skills /out/share/meta/skills \
+ && install -m 0644 LICENSE /out/share/meta/LICENSE
+
+
+# --- no meta: the same two directories, empty.
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS meta-0
+RUN install -d /out/bin /out/share
+
+
+FROM meta-${WITH_META} AS meta
+
+
+# --- The workspace image.
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+ARG WITH_META
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -62,6 +120,12 @@ COPY opt/ /opt/
 COPY extra/ /
 COPY usr/local/bin/ /usr/local/bin/
 COPY etc/stratum/ /etc/stratum/
+COPY --from=meta /out/bin/ /usr/local/bin/
+COPY --from=meta /out/share/ /usr/local/share/
+# An image with meta needs the groups file its profile feature names.
+RUN test "${WITH_META}" = 0 \
+ || { test -x /usr/local/bin/meta-mcp && test -f /etc/stratum/meta-tools.toml; } \
+ || { echo "WITH_META=1 needs --etc deploy/workhorse/meta-tools.toml in the bundle" >&2; exit 1; }
 RUN mv /etc/stratum/stratum-workspace-attach.sh /usr/local/bin/stratum-workspace-attach \
  && chmod 0755 /usr/local/bin/stratum-workspace-attach /usr/local/bin/stratum-ws-bridge /usr/local/bin/stratum-skills \
       /usr/local/bin/stratum-floor /usr/local/bin/stratum-sessions \
@@ -81,6 +145,18 @@ ENV PATH=/opt/stratum/bin:/usr/local/bin:/usr/bin:/bin \
     CBM_RUNTIME_DIR=/home/stratum/.cbm-run \
     AGENTBOX_CAD_HOME=/cache/cad \
     STRATUM_WORKSPACE_PROFILE=workhorse
+
+# Multi-repo workspaces (meta), read by the `meta` a member runs and, through
+# the profile, by the server a harness starts. Both are in the member's own
+# slot, so they outlive the container; the home directory does not.
+# META_DATA_DIR is meta's own folder (the plugins it installs, its registry
+# configuration), kept in the credential directory because what is in it is
+# run. META_WORKTREES is the one root its worktree sets go under, as
+# <root>/<set>/<repository>: a directory of its own, so that meta never reads
+# a member's other directories as sets. Set whether or not the image carries
+# meta; nothing else reads them.
+ENV META_DATA_DIR=/workspace/.stratum-auth/meta \
+    META_WORKTREES=/workspace/meta-sets
 
 USER 65532:65532
 WORKDIR /workspace

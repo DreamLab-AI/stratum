@@ -244,3 +244,36 @@ and per-tenant MCP bridges:
   `/usr/local/bin/stratum-shell` (`stratum-shell [session]`) that invokes
   `stratum --key-file <member.nsec> attach "${1:-main}" --origin <origin> --connect 127.0.0.1:7461`
   to jump straight into the 8-tab workspace from any host terminal.
+
+---
+
+## 7. Multi-Repo Workspaces With meta (Opt-In, Off by Default)
+
+**Built, not image-built and not run on a host.** A workhorse image built
+with `--build-arg WITH_META=1` carries [meta](https://github.com/gitkb/meta)
+(`meta`, `meta-mcp`, `meta-git`, `meta-cargo`), built from a pinned commit.
+The default image carries none of it, and nothing below applies to it.
+Details, limits and what is still unconfirmed:
+[multi-repo workspaces](multi-repo-workspaces.md) ·
+[contract](expectations/multi-repo-workspaces.md).
+
+- **MCP server, read-only by default:** on an image with meta, the profile
+  feature `meta` gives every harness one server, `meta`, started through
+  `stratum-skills tool-filter`. The 14 tools that only look are granted.
+  Fetching and pulling, committing, pushing, building and running commands
+  are five further groups, each granted only by naming it in the profile
+  (`--grant <group>` in `[feature.mcp.meta]`). This is what a harness is
+  offered through MCP, not a sandbox: a shell can still run `meta` and `git`.
+- **Worktree sets:** `META_WORKTREES=/workspace/meta-sets`, so a set is
+  `/workspace/meta-sets/<set>/<repository>` and meta reads no other directory
+  of the member's as a set.
+- **meta's own folder:** `META_DATA_DIR=/workspace/.stratum-auth/meta`, in
+  the slot's credential directory: it outlives the container, and what
+  `meta plugin install` puts there is run.
+- **A cloned `.meta.yaml` is untrusted:** meta runs the `worktree.hooks` a
+  configuration names and the executables in a workspace's `.meta/plugins/`,
+  and has no setting that stops either. Read both before running `meta` in a
+  workspace somebody else made.
+- **Remotes:** no new egress. `meta` runs `git`, which goes through the same
+  allowlist proxy as before; repository URLs must be `https` on an
+  allowlisted host.

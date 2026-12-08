@@ -86,6 +86,18 @@ link_auth "$AUTH_ROOT/opencode-config" "$HOME/.config/opencode"
 link_auth "$AUTH_ROOT/opencode-data"   "$HOME/.local/share/opencode"
 link_auth "$AUTH_ROOT/gh"              "$HOME/.config/gh"
 
+# Multi-repo workspaces (meta), on an image that carries it and names its two
+# directories: meta's own folder, in the credential directory, and the root
+# its worktree sets go under. Made here, owner-only, so that both exist
+# before a harness or a shell first runs meta.
+if command -v meta-mcp >/dev/null 2>&1; then
+  for meta_dir in "${META_DATA_DIR:-}" "${META_WORKTREES:-}"; do
+    case "$meta_dir" in
+      /workspace/*) mkdir -p "$meta_dir" ;;
+    esac
+  done
+fi
+
 if [ ! -f "$AUTH_ROOT/claude/claude.json" ]; then
   printf '{}\n' > "$AUTH_ROOT/claude/claude.json"
 fi

@@ -1947,7 +1947,7 @@ fn mr8_the_shipped_profile_projects_meta_behind_the_filter_only_where_meta_is() 
         assert_eq!(
             server["env"][name].as_str(),
             env[name].as_str(),
-            "codex is given {name}, which it would not pass on by itself"
+            "codex is given {name} in the server's own entry"
         );
     }
     // Granted: `read`, once, and no other group, in every file.

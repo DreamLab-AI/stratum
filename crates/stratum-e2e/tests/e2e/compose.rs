@@ -32,7 +32,7 @@
 //! require the check to refuse it, so the check is known to be able to fail.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use yaml_rust2::yaml::Hash;
 use yaml_rust2::{Yaml, YamlLoader};
@@ -2752,6 +2752,129 @@ fn step4b_workspace_dockerfile_is_digest_pinned_nonroot_and_volume_free() {
             .lines()
             .any(|l| l.trim_start().to_ascii_uppercase().starts_with("VOLUME")),
         "workspace image must declare no VOLUME"
+    );
+}
+
+/// The value of `NAME=value` on an `ARG` or `ENV` line of a Dockerfile.
+fn dockerfile_value<'a>(dockerfile: &'a str, name: &str) -> &'a str {
+    let key = format!("{name}=");
+    dockerfile
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .find_map(|line| {
+            let rest = &line[line.find(&key)? + key.len()..];
+            rest.split_whitespace().next()
+        })
+        .unwrap_or_else(|| panic!("the workhorse image sets no {name}"))
+}
+
+/// Multi-repo workspaces, contract case MR9: the workhorse image definition
+/// builds meta only on request, from a full commit id it checks, with the
+/// lock file that commit carries; every base image is pinned; the image
+/// stays non-root and volume-free; and meta's two directories are separate
+/// ones in the member's slot.
+#[test]
+fn mr9_workhorse_image_builds_meta_only_on_request_from_a_pinned_commit() {
+    let dockerfile = deploy_file("Dockerfile.workspace.workhorse");
+    let lines: Vec<&str> = dockerfile.lines().map(str::trim).collect();
+
+    // Every FROM names a digest, an earlier stage, or the stage WITH_META picks.
+    let mut stages: Vec<&str> = Vec::new();
+    for from in lines.iter().filter(|line| line.starts_with("FROM ")) {
+        let words: Vec<&str> = from.split_whitespace().collect();
+        let image = words[1];
+        let picks = image == "meta-${WITH_META}";
+        assert!(
+            image.contains("@sha256:") || stages.contains(&image) || picks,
+            "not pinned by digest and not an earlier stage: {from}"
+        );
+        if picks {
+            for stage in ["meta-0", "meta-1"] {
+                assert!(stages.contains(&stage), "{from} needs the stage {stage}");
+            }
+        }
+        if let [_, _, "AS", name] = words[..] {
+            stages.push(name);
+        }
+    }
+    assert!(
+        stages.contains(&"meta") && dockerfile.contains("COPY --from=meta /out/bin/ "),
+        "the image takes meta's binaries from the stage WITH_META picks: {stages:?}"
+    );
+    let last_from = lines
+        .iter()
+        .rfind(|line| line.starts_with("FROM "))
+        .expect("a final stage");
+    assert!(
+        !last_from.contains(" AS ") && last_from.contains("debian:bookworm-slim@sha256:"),
+        "the final stage is the workspace image: {last_from}"
+    );
+
+    assert_eq!(
+        dockerfile_value(&dockerfile, "WITH_META"),
+        "0",
+        "meta is built only on request"
+    );
+    let commit = dockerfile_value(&dockerfile, "META_COMMIT");
+    assert!(
+        commit.len() == 40
+            && commit
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+        "META_COMMIT is a full commit id, not a name or a prefix: {commit}"
+    );
+    for needed in [
+        r#"git fetch -q --depth 1 https://github.com/gitkb/meta.git "${META_COMMIT}""#,
+        r#"test "$(git rev-parse HEAD)" = "${META_COMMIT}""#,
+        r#"test "$(cat VERSION)" = "${META_VERSION}""#,
+    ] {
+        assert!(
+            dockerfile.contains(needed),
+            "the meta stage lacks: {needed}"
+        );
+    }
+    let builds: Vec<&&str> = lines
+        .iter()
+        .filter(|line| !line.starts_with('#') && line.contains("cargo build"))
+        .collect();
+    assert_eq!(builds.len(), 1, "one build line: {builds:?}");
+    assert!(
+        builds[0].contains("--locked") && !builds[0].contains("--features"),
+        "built with the lock file and default features: {}",
+        builds[0]
+    );
+
+    assert!(
+        lines.contains(&"USER 65532:65532"),
+        "workhorse image must run as 65532:65532"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.to_ascii_uppercase().starts_with("VOLUME")),
+        "workhorse image must declare no VOLUME"
+    );
+
+    let data = Path::new(dockerfile_value(&dockerfile, "META_DATA_DIR"));
+    let sets = Path::new(dockerfile_value(&dockerfile, "META_WORKTREES"));
+    assert!(
+        data.starts_with("/workspace/.stratum-auth")
+            && data != Path::new("/workspace/.stratum-auth"),
+        "meta's own folder is a directory inside the credential directory: {}",
+        data.display()
+    );
+    assert!(
+        sets.starts_with("/workspace") && sets != Path::new("/workspace"),
+        "worktree sets go under a directory of their own in the slot: {}",
+        sets.display()
+    );
+    assert!(
+        !sets.starts_with("/workspace/.stratum-auth")
+            && !sets.starts_with(data)
+            && !data.starts_with(sets),
+        "the two directories are separate: {} and {}",
+        data.display(),
+        sets.display()
     );
 }
 
