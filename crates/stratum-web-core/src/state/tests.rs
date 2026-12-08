@@ -84,7 +84,7 @@ fn requests(effects: &[Effect]) -> Vec<(&Tag, &Request)> {
     effects
         .iter()
         .filter_map(|effect| match effect {
-            Effect::Send(tag, request) => Some((tag, request)),
+            Effect::Send(tag, request) => Some((tag, request.as_ref())),
             _ => None,
         })
         .collect()
@@ -118,6 +118,7 @@ fn checking(fragment: &str) -> Model {
     assert_eq!(*tag, Tag::Membership);
     assert_eq!(request.path, "/api/v1/admission/operation");
     assert_eq!(request.auth, Auth::Signed);
+    assert_eq!(request.signer, Some(me()), "planned for the key just given");
     model
 }
 
@@ -594,6 +595,202 @@ fn a_signature_from_another_key_signs_the_member_out() {
     assert!(banner(&model).contains("different key"));
 }
 
+fn other_key() -> DidNostr {
+    DidNostr::from_hex(NODE).expect("a valid key")
+}
+
+/// Drives a whole session and returns every request it planned, each with
+/// the key the page was using when it was planned.
+fn planned_through_a_session() -> Vec<(Option<DidNostr>, Request)> {
+    fn note(seen: &mut Vec<(Option<DidNostr>, Request)>, model: &Model, effects: &[Effect]) {
+        for (_, request) in requests(effects) {
+            seen.push((model.session.key().copied(), request.clone()));
+        }
+    }
+    let mut seen = Vec::new();
+    let mut model = Model::new(ORIGIN, "stratum.example", &format!("#/join/{INVITATION}"));
+    let effects = model.start();
+    note(&mut seen, &model, &effects);
+    let card = |step| Tag::Card(Purpose::Join, step);
+    for msg in [
+        Msg::ExtensionFound,
+        Msg::Response(Tag::Notice, reply(200, notice())),
+        Msg::Connect,
+        Msg::PublicKey(Ok(KEY.to_owned())),
+        Msg::Response(Tag::Membership, refusal(403, "forbidden")),
+        Msg::JoinStart,
+        Msg::Response(Tag::Redeem, reply(200, operation("reserved"))),
+        Msg::JoinPoll,
+        Msg::Response(Tag::Operation, reply(200, operation("provisioned"))),
+        Msg::Response(card(CardStep::ReadCard), refusal(404, "not_found")),
+        Msg::Response(card(CardStep::WriteCard), reply(201, "")),
+        Msg::Response(card(CardStep::ReadAcl), refusal(404, "not_found")),
+        Msg::Response(card(CardStep::WriteAcl), reply(201, "")),
+        Msg::Response(Tag::Confirm, reply(200, operation("active"))),
+        Msg::RouteChanged(Route::Pod(String::new())),
+        Msg::Download(file("a.txt")),
+        Msg::Response(Tag::Download(file("a.txt")), reply(200, "")),
+        Msg::OpenPreview(file("a.txt")),
+        Msg::Response(Tag::Preview(file("a.txt")), refusal(404, "not_found")),
+        Msg::AskDelete(file("a.txt")),
+        Msg::ConfirmDelete,
+        Msg::Response(Tag::Delete(file("a.txt")), reply(204, "")),
+        Msg::FileChosen("b.txt".to_owned(), 1),
+        Msg::UploadStart,
+        Msg::FileHashed(Some(Sha256Digest::of(b"x").to_hex())),
+        Msg::Response(Tag::Upload(file("b.txt")), reply(201, "")),
+        Msg::RouteChanged(Route::Profile),
+        Msg::Response(
+            Tag::Card(Purpose::Profile, CardStep::ReadCard),
+            refusal(404, "not_found"),
+        ),
+        Msg::PublishProfile,
+        Msg::RouteChanged(Route::Apps),
+        Msg::OpenInstallation(installation(1)),
+        Msg::Input(Field::Period, "3".to_owned()),
+        Msg::Run(installation(1)),
+        Msg::Response(Tag::Run(installation(1)), Err(Failure::Network)),
+        Msg::AskWithdraw(installation(1)),
+        Msg::ConfirmWithdraw,
+        Msg::Response(Tag::Withdraw(installation(1)), Err(Failure::Network)),
+        Msg::Resume(installation(1)),
+    ] {
+        let effects = send(&mut model, msg);
+        note(&mut seen, &model, &effects);
+    }
+    seen
+}
+
+#[test]
+fn every_signed_request_is_planned_for_the_key_in_use() {
+    let planned = planned_through_a_session();
+    let paths: Vec<&str> = planned.iter().map(|(_, r)| r.path.as_str()).collect();
+    for needed in [
+        "/api/v1/admission/redeem",
+        "/api/v1/admission/confirm",
+        "/api/v1/catalogue",
+        "/api/v1/installations",
+    ] {
+        assert!(paths.contains(&needed), "{needed} is among {paths:?}");
+    }
+    for method in [Method::Get, Method::Put, Method::Post, Method::Delete] {
+        assert!(
+            planned.iter().any(|(_, r)| r.method == method),
+            "the session covers {method:?}"
+        );
+    }
+    for (key, request) in &planned {
+        match request.auth {
+            Auth::Signed => {
+                assert_eq!(request.signer, Some(me()), "{}", request.path);
+                assert_eq!(request.signer, *key, "{}", request.path);
+                assert_eq!(request.expected_signer(), Ok(Some(&me())));
+            }
+            Auth::Unsigned => {
+                assert_eq!(request.path, "/api/v1/admission/notice");
+                assert_eq!(request.signer, None);
+                assert_eq!(request.expected_signer(), Ok(None));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_request_queued_before_a_key_switch_stays_bound_to_the_old_key() {
+    // The applications screen plans two signed requests at once; the second
+    // waits behind the first for its turn at the extension.
+    let (mut model, _) = member("");
+    let effects = send(&mut model, Msg::RouteChanged(Route::Apps));
+    let queued: Vec<Request> = requests(&effects)
+        .into_iter()
+        .map(|(_, request)| request.clone())
+        .collect();
+    assert_eq!(queued.len(), 2);
+    for request in &queued {
+        assert_eq!(request.signer, Some(me()));
+    }
+
+    // The member switches key in the extension. The first request comes
+    // back signed by the new key and is refused; the member is signed out.
+    let switched = || {
+        Failure::BadEvent(SignedEventProblem::OtherKey {
+            expected: me(),
+            signed: other_key(),
+        })
+    };
+    send(&mut model, Msg::Response(Tag::Catalogue, Err(switched())));
+    assert_eq!(model.session, Session::SignedOut);
+    assert_eq!(model.session.key(), None);
+
+    // The page no longer expects any key, and the queued request has not
+    // had its turn yet. It still names the old key, so what the new key
+    // signs for it is refused (see `sign::tests`), not sent as the new key.
+    assert_eq!(queued[1].expected_signer(), Ok(Some(&me())));
+
+    // The member continues with the new key before the queued request's
+    // refusal arrives. That refusal is about the old key: it neither signs
+    // the new key out nor interrupts the question about it.
+    send(&mut model, Msg::Connect);
+    assert_eq!(model.session, Session::AskingKey);
+    send(
+        &mut model,
+        Msg::Response(Tag::Installations, Err(switched())),
+    );
+    assert_eq!(
+        model.session,
+        Session::AskingKey,
+        "the asking is not undone"
+    );
+    let effects = send(&mut model, Msg::PublicKey(Ok(NODE.to_owned())));
+    let (tag, request) = only_request(&effects);
+    assert_eq!(*tag, Tag::Membership);
+    assert_eq!(request.signer, Some(other_key()), "planned for the new key");
+    let late = Msg::Response(Tag::Jobs(installation(1)), Err(switched()));
+    assert_eq!(send(&mut model, late), []);
+    assert_eq!(model.session, Session::Checking(other_key()));
+    assert!(banner(&model).contains("before the key was changed"));
+}
+
+#[test]
+fn a_signed_request_planned_with_no_key_is_refused_not_signed() {
+    // No message makes the page plan a signed request without a key. If one
+    // ever did, the request would carry no key and be refused.
+    let mut model = Model::new(ORIGIN, "stratum.example", "#/apps");
+    let _ = model.start();
+    send(&mut model, Msg::ExtensionFound);
+    assert_eq!(model.session.key(), None);
+    for msg in [
+        Msg::Reload,
+        Msg::RouteChanged(Route::Profile),
+        Msg::JoinCheck,
+        Msg::JoinPoll,
+        Msg::JoinResume,
+        Msg::RetryCard(Purpose::Join),
+        Msg::PublishProfile,
+        Msg::ConfirmDelete,
+        Msg::Download(file("a.txt")),
+        Msg::Run(installation(1)),
+    ] {
+        let effects = send(&mut model, msg.clone());
+        assert_eq!(
+            requests(&effects),
+            [],
+            "{msg:?} plans nothing without a key"
+        );
+    }
+    let unplanned = model.planned(vec![Effect::send(Tag::Catalogue, Request::catalogue())]);
+    let (_, request) = only_request(&unplanned);
+    assert_eq!(request.signer, None);
+    assert_eq!(request.expected_signer(), Err(Failure::NoKey));
+    // The refusal is reported in words and changes nothing else.
+    send(
+        &mut model,
+        Msg::Response(Tag::Catalogue, Err(Failure::NoKey)),
+    );
+    assert!(banner(&model).contains("Nothing was signed or sent"));
+    assert_eq!(model.session, Session::SignedOut);
+}
+
 #[test]
 fn a_suspension_met_mid_session_closes_the_door() {
     let (mut model, _) = member("#/apps");
@@ -613,6 +810,7 @@ fn joiner() -> Model {
     let (tag, request) = only_request(&effects);
     assert_eq!(*tag, Tag::Notice);
     assert_eq!(request.auth, Auth::Unsigned);
+    assert_eq!(request.signer, None);
     assert_eq!(model.join.invitation, INVITATION);
     send(&mut model, Msg::ExtensionFound);
     send(&mut model, Msg::Response(Tag::Notice, reply(200, notice())));
@@ -842,17 +1040,198 @@ fn provisioning_that_takes_long_is_handed_back_to_the_member() {
 
 #[test]
 fn a_membership_left_half_done_is_continued() {
-    let mut model = checking("");
-    let effects = send(
+    for state in ["reserved", "provisioned"] {
+        let mut model = checking("");
+        let effects = send(
+            &mut model,
+            Msg::Response(Tag::Membership, reply(200, operation(state))),
+        );
+        assert_eq!(effects, [], "{state}: the page stops and waits to be asked");
+        assert_eq!(model.session, Session::Pending(me()));
+        assert_eq!(model.route, Route::Pod(String::new()));
+
+        // "Continue joining" is the member's decision. It opens the join
+        // screen, which reads the notice (unsigned) and then continues.
+        let effects = send(&mut model, Msg::JoinResume);
+        assert_eq!(effects, [Effect::SetRoute(Route::Join(None))]);
+        let effects = send(&mut model, Msg::RouteChanged(Route::Join(None)));
+        let (tag, request) = only_request(&effects);
+        assert_eq!((tag, request.auth), (&Tag::Notice, Auth::Unsigned));
+        let effects = send(&mut model, Msg::Response(Tag::Notice, reply(200, notice())));
+        let (tag, request) = only_request(&effects);
+        assert_eq!(*tag, Tag::Operation);
+        assert_eq!(request.signer, Some(me()));
+        assert_eq!(model.join.stage, JoinStage::Waiting);
+    }
+}
+
+#[test]
+fn a_membership_left_half_done_signs_nothing_until_the_member_continues() {
+    // Whatever the page does by itself for a pending membership, it plans
+    // no signed request: not on the answer, not on reaching the join screen
+    // by a link or by hand, not when the notice arrives, not after a wait.
+    for fragment in ["", "#/join", "#/profile"] {
+        let mut model = checking(fragment);
+        let mut planned = Vec::new();
+        for msg in [
+            Msg::Response(Tag::Membership, reply(200, operation("provisioned"))),
+            Msg::RouteChanged(Route::Join(None)),
+            Msg::Response(Tag::Notice, reply(200, notice())),
+            Msg::RouteChanged(Route::Join(Some(INVITATION.to_owned()))),
+            Msg::Reload,
+            Msg::JoinPoll,
+            Msg::JoinCheck,
+            Msg::JoinStart,
+            Msg::PublishProfile,
+        ] {
+            planned.extend(send(&mut model, msg));
+        }
+        let signed: Vec<&str> = requests(&planned)
+            .into_iter()
+            .filter(|(_, request)| request.auth == Auth::Signed)
+            .map(|(_, request)| request.path.as_str())
+            .collect();
+        assert!(signed.is_empty(), "{fragment}: signed {signed:?}");
+        assert_eq!(model.session, Session::Pending(me()));
+        assert_eq!(model.join.stage, JoinStage::Idle, "{fragment}");
+
+        // On the join screen with the notice here, the click continues at
+        // once, and the writes then follow as in a first join.
+        let effects = send(&mut model, Msg::JoinResume);
+        assert_eq!(*only_request(&effects).0, Tag::Operation, "{fragment}");
+        let effects = send(
+            &mut model,
+            Msg::Response(Tag::Operation, reply(200, operation("provisioned"))),
+        );
+        assert_eq!(
+            *only_request(&effects).0,
+            Tag::Card(Purpose::Join, CardStep::ReadCard)
+        );
+    }
+}
+
+#[test]
+fn continuing_is_asked_per_key_and_only_for_a_pending_membership() {
+    // Not pending: the message does nothing.
+    let (mut model, _) = member("");
+    assert_eq!(send(&mut model, Msg::JoinResume), []);
+    assert!(!model.join.resume_asked);
+    let mut model = joiner();
+    assert_eq!(send(&mut model, Msg::JoinResume), []);
+
+    // Asked under one key, then the member continues with another whose
+    // membership is also pending: that one waits for its own click.
+    let mut model = checking("#/join");
+    send(&mut model, Msg::Response(Tag::Notice, reply(200, notice())));
+    send(
         &mut model,
         Msg::Response(Tag::Membership, reply(200, operation("provisioned"))),
     );
-    assert_eq!(effects, [Effect::SetRoute(Route::Join(None))]);
-    assert_eq!(model.session, Session::Pending(me()));
-    let effects = send(&mut model, Msg::RouteChanged(Route::Join(None)));
-    assert_eq!(*only_request(&effects).0, Tag::Notice);
-    let effects = send(&mut model, Msg::Response(Tag::Notice, reply(200, notice())));
-    assert_eq!(*only_request(&effects).0, Tag::Operation);
+    assert_eq!(
+        *only_request(&send(&mut model, Msg::JoinResume)).0,
+        Tag::Operation
+    );
+    send(
+        &mut model,
+        Msg::Response(Tag::Operation, Err(Failure::Network)),
+    );
+    send(&mut model, Msg::Connect);
+    send(&mut model, Msg::PublicKey(Ok(NODE.to_owned())));
+    let theirs = String::from_utf8(operation("provisioned"))
+        .expect("utf-8")
+        .replace(KEY, NODE);
+    let effects = send(
+        &mut model,
+        Msg::Response(Tag::Membership, reply(200, theirs)),
+    );
+    assert_eq!(effects, []);
+    assert_eq!(model.session, Session::Pending(other_key()));
+    assert_eq!(model.join.stage, JoinStage::Idle);
+    assert!(!model.join.resume_asked);
+}
+
+// --- the invitation and the address ------------------------------------------
+
+/// The fragments among `effects` that the view layer is asked to put in the
+/// address.
+fn addresses(effects: &[Effect]) -> Vec<String> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::SetRoute(route) | Effect::ReplaceRoute(route) => Some(route.fragment()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_invitation_leaves_the_address_once_the_state_holds_it() {
+    let mut model = Model::new(ORIGIN, "stratum.example", &format!("#/join/{INVITATION}"));
+    let effects = model.start();
+    assert_eq!(model.join.invitation, INVITATION, "the state holds it");
+    assert_eq!(model.route, Route::Join(None), "the screen no longer does");
+    assert!(
+        effects.contains(&Effect::ReplaceRoute(Route::Join(None))),
+        "the current history entry is rewritten: {effects:?}"
+    );
+    assert_eq!(addresses(&effects), ["#/join"]);
+
+    // A page opened anywhere else rewrites nothing.
+    for fragment in ["", "#/join", "#/profile", "#/pod/docs/"] {
+        let mut model = Model::new(ORIGIN, "stratum.example", fragment);
+        let set = addresses(&model.start());
+        assert!(set.is_empty(), "{fragment}: set {set:?}");
+    }
+}
+
+#[test]
+fn no_address_the_page_sets_holds_the_invitation() {
+    let mut model = joiner();
+    let mut effects = Vec::new();
+    let card = |step| Tag::Card(Purpose::Join, step);
+    for msg in [
+        Msg::JoinStart,
+        Msg::Response(Tag::Redeem, reply(200, operation("provisioned"))),
+        Msg::Response(card(CardStep::ReadCard), refusal(404, "not_found")),
+        Msg::Response(card(CardStep::WriteCard), reply(201, "")),
+        Msg::Response(card(CardStep::ReadAcl), refusal(404, "not_found")),
+        Msg::Response(card(CardStep::WriteAcl), reply(201, "")),
+        Msg::Response(Tag::Confirm, reply(200, operation("active"))),
+        Msg::RouteChanged(Route::Pod(String::new())),
+        Msg::Navigate(Route::Join(None)),
+    ] {
+        effects.extend(send(&mut model, msg));
+    }
+    assert_eq!(model.session, Session::Member(me()));
+    let set = addresses(&effects);
+    assert_eq!(set, ["#/pod/", "#/join"]);
+    assert!(set.iter().all(|fragment| !fragment.contains(INVITATION)));
+    assert_eq!(model.join.invitation, "", "and it is forgotten once used");
+}
+
+#[test]
+fn an_invitation_arriving_later_is_taken_and_removed_the_same_way() {
+    // A link followed, or an address typed, while the page is open.
+    let mut model = joiner();
+    let newer = "ffeeddccbbaa99887766554433221100";
+    let effects = send(
+        &mut model,
+        Msg::RouteChanged(Route::Join(Some(newer.to_owned()))),
+    );
+    assert_eq!(addresses(&effects), ["#/join"]);
+    assert_eq!(model.route, Route::Join(None));
+    assert_eq!(model.join.invitation, newer);
+
+    // While one is being redeemed, another is removed from the address and
+    // not swapped in.
+    send(&mut model, Msg::JoinStart);
+    assert_eq!(model.join.stage, JoinStage::Redeeming);
+    let effects = send(
+        &mut model,
+        Msg::RouteChanged(Route::Join(Some(INVITATION.to_owned()))),
+    );
+    assert_eq!(addresses(&effects), ["#/join"]);
+    assert_eq!(model.join.invitation, newer);
 }
 
 #[test]

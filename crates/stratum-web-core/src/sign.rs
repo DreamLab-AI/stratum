@@ -111,9 +111,10 @@ pub enum SignedEventProblem {
     Invalid,
     /// Its kind, creation time, tags or content are not the ones asked for.
     Altered(&'static str),
-    /// It is signed by a key other than the one the page is using.
+    /// It is signed by a key other than the one the request was planned
+    /// for.
     OtherKey {
-        /// The key the page is using.
+        /// The key the page was using when it planned the request.
         expected: DidNostr,
         /// The key that signed.
         signed: DidNostr,
@@ -156,8 +157,11 @@ const EVENT_MEMBERS: [&str; 7] = [
 /// `stratum-node-core`, the verifier the node itself uses, and then the
 /// kind, creation time, tags and content must be exactly the template's: an
 /// extension that signs something other than what it was shown is refused
-/// here, before any request leaves. With `expected`, the signer must be
-/// that key.
+/// here, before any request leaves. The signer must be `expected`, the key
+/// the request was planned for ([`Request::expected_signer`]): there is no
+/// way to accept an event whoever signed it.
+///
+/// [`Request::expected_signer`]: crate::Request::expected_signer
 ///
 /// # Errors
 ///
@@ -168,7 +172,7 @@ const EVENT_MEMBERS: [&str; 7] = [
 /// Does not panic: re-serialising a parsed JSON value cannot fail.
 pub fn authorise(
     template: &EventTemplate,
-    expected: Option<&DidNostr>,
+    expected: &DidNostr,
     signed_json: &str,
 ) -> Result<Authorised, SignedEventProblem> {
     let value: serde_json::Value =
@@ -194,13 +198,11 @@ pub fn authorise(
         return Err(SignedEventProblem::Altered("content"));
     }
     let author = event.author();
-    if let Some(expected) = expected {
-        if author != *expected {
-            return Err(SignedEventProblem::OtherKey {
-                expected: *expected,
-                signed: author,
-            });
-        }
+    if author != *expected {
+        return Err(SignedEventProblem::OtherKey {
+            expected: *expected,
+            signed: author,
+        });
     }
     let token = base64::engine::general_purpose::STANDARD.encode(event.to_json());
     Ok(Authorised {
@@ -250,7 +252,7 @@ mod tests {
         let body = b"hello";
         let template = EventTemplate::for_request(&request(Some(body)), 1_700_000_000, &[1; 16]);
         let signed = sign(&key, &template);
-        let ok = authorise(&template, Some(&key.public()), &signed).expect("authorised");
+        let ok = authorise(&template, &key.public(), &signed).expect("authorised");
         assert_eq!(ok.author, key.public());
         let verified = verify_request(
             &ok.header,
@@ -277,14 +279,38 @@ mod tests {
     fn another_key_is_refused() {
         let template = EventTemplate::for_request(&request(None), 1_700_000_000, &[1; 16]);
         let signed = sign(&key("06"), &template);
-        let err = authorise(&template, Some(&key("05").public()), &signed).unwrap_err();
-        assert!(
-            matches!(err, SignedEventProblem::OtherKey { .. }),
-            "{err:?}"
+        assert_eq!(
+            authorise(&template, &key("05").public(), &signed),
+            Err(SignedEventProblem::OtherKey {
+                expected: key("05").public(),
+                signed: key("06").public(),
+            })
         );
-        // Without an expected key, the signer is reported, not judged.
-        let ok = authorise(&template, None, &signed).expect("authorised");
-        assert_eq!(ok.author, key("06").public());
+    }
+
+    #[test]
+    fn a_request_queued_before_a_key_switch_is_not_sent_under_the_new_key() {
+        // The core planned two requests while the page used the old key.
+        // They wait for their turn at the extension; meanwhile the member
+        // switches key there, so each comes back validly signed by the new
+        // one. Both are refused: the check is against the key each request
+        // was planned for, not against whatever the page uses by then.
+        let (old, new) = (key("05"), key("06"));
+        for (nonce, body) in [(1_u8, None), (2, Some(b"queued write".as_slice()))] {
+            let template = EventTemplate::for_request(&request(body), 1_700_000_000, &[nonce; 16]);
+            let signed = sign(&new, &template);
+            assert_eq!(
+                authorise(&template, &old.public(), &signed),
+                Err(SignedEventProblem::OtherKey {
+                    expected: old.public(),
+                    signed: new.public(),
+                }),
+                "a request planned for the old key"
+            );
+            // The same event is what a request planned for the new key sends.
+            let ok = authorise(&template, &new.public(), &signed).expect("authorised");
+            assert_eq!(ok.author, new.public());
+        }
     }
 
     #[test]
@@ -325,7 +351,7 @@ mod tests {
         ] {
             let signed = sign(&key, &other);
             assert_eq!(
-                authorise(&asked, None, &signed),
+                authorise(&asked, &key.public(), &signed),
                 Err(SignedEventProblem::Altered(what)),
                 "{what}"
             );
@@ -340,7 +366,7 @@ mod tests {
         let forged = signed.replace(URL, "https://stratum.example/pods/x/z.txt");
         for bad in [forged.as_str(), "null", "[]", "{}", "not json"] {
             assert_eq!(
-                authorise(&template, None, bad),
+                authorise(&template, &key.public(), bad),
                 Err(SignedEventProblem::Invalid),
                 "{bad}"
             );
@@ -353,7 +379,7 @@ mod tests {
         let template = EventTemplate::for_request(&request(None), 1_700_000_000, &[1; 16]);
         let signed = sign(&key, &template);
         let extended = format!(r#"{{"extra":"<script>",{}"#, &signed[1..]);
-        let ok = authorise(&template, None, &extended).expect("authorised");
+        let ok = authorise(&template, &key.public(), &extended).expect("authorised");
         let token = ok.header.strip_prefix("Nostr ").expect("scheme");
         let sent = base64::engine::general_purpose::STANDARD
             .decode(token)

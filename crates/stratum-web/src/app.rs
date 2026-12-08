@@ -7,7 +7,6 @@ use std::rc::Rc;
 
 use js_sys::{Array, Function, Promise, Uint8Array};
 use sha2::{Digest as _, Sha256};
-use stratum_node_core::DidNostr;
 use stratum_web_core::{chunk_ranges, update, Effect, Env, Field, Model, Msg, Request, Route, Tag};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -151,11 +150,6 @@ impl App {
     /// Returns the origin every request is signed for and sent to.
     pub(crate) fn origin(&self) -> String {
         self.model.borrow().origin.clone()
-    }
-
-    /// Returns the key a signature must be made with, once known.
-    pub(crate) fn expected_key(&self) -> Option<DidNostr> {
-        self.model.borrow().session.key().copied()
     }
 
     pub(crate) fn chosen_file(&self) -> Option<File> {
@@ -428,7 +422,7 @@ impl App {
                     app.dispatch(Msg::PublicKey(answer));
                 });
             }
-            Effect::Send(tag, request) => self.send(tag, request),
+            Effect::Send(tag, request) => self.send(tag, *request),
             Effect::After(millis, msg) => {
                 let app = Rc::clone(self);
                 self.later(millis, move || app.dispatch(*msg));
@@ -468,6 +462,15 @@ impl App {
                     self.dispatch(Msg::RouteChanged(route));
                 } else {
                     let _ = location.set_hash(&fragment);
+                }
+            }
+            Effect::ReplaceRoute(route) => {
+                // `replaceState` rewrites the current history entry and
+                // fires no `hashchange`: the invitation that was in the
+                // address is then in neither the address bar nor Back.
+                if let Ok(history) = self.window.history() {
+                    let _ =
+                        history.replace_state_with_url(&JsValue::NULL, "", Some(&route.fragment()));
                 }
             }
             Effect::Copy(text) => {

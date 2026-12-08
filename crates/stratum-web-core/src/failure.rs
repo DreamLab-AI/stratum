@@ -132,6 +132,9 @@ pub enum Failure {
     Locked(String),
     /// There is no `window.nostr`.
     NoExtension,
+    /// A signed request was planned while the page had no key. The
+    /// extension was not asked and nothing was sent.
+    NoKey,
     /// The extension returned an event the page will not send.
     BadEvent(SignedEventProblem),
     /// The request failed before any answer arrived. For a write, the node
@@ -183,6 +186,9 @@ pub fn describe(failure: &Failure, intent: Intent) -> String {
         Failure::NoExtension => {
             "No signing extension answered. Install or enable PodKey, then check again.".to_owned()
         }
+        Failure::NoKey => "Nothing was signed or sent: this page is not using a key at the \
+             moment. Continue with PodKey first."
+            .to_owned(),
         Failure::BadEvent(problem) => format!("Nothing was sent: {problem}."),
         Failure::Network if intent == Intent::Write => {
             "The answer was lost on the way. The node may or may not \

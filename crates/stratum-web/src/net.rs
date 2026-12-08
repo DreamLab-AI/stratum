@@ -1,8 +1,9 @@
 //! Signing and sending one request.
 
 use js_sys::Uint8Array;
+use stratum_node_core::DidNostr;
 use stratum_web_core::{
-    authorise, Auth, Body, EventTemplate, Failure, ReadAs, Reply, Request, NONCE_BYTES,
+    authorise, Body, EventTemplate, Failure, ReadAs, Reply, Request, NONCE_BYTES,
 };
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -25,7 +26,11 @@ const MAX_REFUSAL_BYTES: u64 = 64 * 1024;
 /// is read immediately before the extension is asked, and a fresh nonce
 /// goes into the event. Calls to the extension are made one at a time, so
 /// the member sees one prompt at a time; the network is not serialised.
-/// The signed event is verified before anything is sent.
+/// The signed event is verified before anything is sent, and it must be
+/// signed by the key the core planned the request for: a request that
+/// waited while the member changed key in the extension is not sent under
+/// the new key. A signed request that names no key is refused before the
+/// extension is asked.
 ///
 /// The request itself is sent with no cookies, no cache and no redirect
 /// following, to this origin only. It is sent once: nothing here repeats a
@@ -39,8 +44,8 @@ pub(crate) async fn perform(app: &App, request: &Request) -> Result<Reply, Failu
     for (name, value) in request.headers() {
         headers.set(name, &value).map_err(unreadable)?;
     }
-    if request.auth == Auth::Signed {
-        let header = sign(app, request, &origin).await?;
+    if let Some(expected) = request.expected_signer()? {
+        let header = sign(app, request, &origin, expected).await?;
         headers.set("Authorization", &header).map_err(unreadable)?;
     }
 
@@ -74,8 +79,14 @@ pub(crate) async fn perform(app: &App, request: &Request) -> Result<Reply, Failu
 }
 
 /// Asks the extension for a signature over `request` and returns the
-/// `Authorization` value, once `stratum-web-core` has verified the event.
-async fn sign(app: &App, request: &Request, origin: &str) -> Result<String, Failure> {
+/// `Authorization` value, once `stratum-web-core` has verified the event
+/// and that `expected`, the key the request was planned for, signed it.
+async fn sign(
+    app: &App,
+    request: &Request,
+    origin: &str,
+    expected: &DidNostr,
+) -> Result<String, Failure> {
     let _turn = app.signing_turn().await;
     let _waiting = app.working("Waiting for PodKey…");
     let provider = nostr::provider(app.window()).ok_or(Failure::NoExtension)?;
@@ -87,8 +98,7 @@ async fn sign(app: &App, request: &Request, origin: &str) -> Result<String, Fail
     let event = js_sys::JSON::parse(&template.to_json())
         .map_err(|_| Failure::Unreadable("the event could not be handed to the extension"))?;
     let signed = nostr::sign_event(&provider, &event).await?;
-    let expected = app.expected_key();
-    authorise(&template, expected.as_ref(), &signed)
+    authorise(&template, expected, &signed)
         .map(|authorised| authorised.header)
         .map_err(Failure::BadEvent)
 }

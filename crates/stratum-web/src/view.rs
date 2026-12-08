@@ -176,16 +176,43 @@ fn doorway(ui: &Ui, model: &Model) -> Element {
                 &ui.button("Check again", "quiet", "connect", Msg::Connect),
             );
         }
-        Session::Pending(_) => {
-            append(&door, &ui.text("p", "", "Your membership is being set up."));
+        Session::Pending(key) => {
             append(
                 &door,
-                &ui.link("Continue joining", "primary", &Route::Join(None)),
+                &ui.text(
+                    "p",
+                    "",
+                    "Joining with this key was started and is not finished:",
+                ),
             );
+            append(&door, &key_line(ui, key));
+            for line in unfinished_join(ui) {
+                append(&door, &line);
+            }
         }
         _ => {}
     }
     door
+}
+
+/// What continuing a half-done membership will do, and the one control that
+/// starts it. Nothing is signed for it until that control is used.
+fn unfinished_join(ui: &Ui) -> [Element; 2] {
+    [
+        ui.text(
+            "p",
+            "hint",
+            "Continuing asks for several signatures. Where they are missing it writes your \
+             public profile card and the rules that let anyone read that card, and then \
+             confirms your membership.",
+        ),
+        ui.button(
+            "Continue joining",
+            "primary",
+            "join-resume",
+            Msg::JoinResume,
+        ),
+    ]
 }
 
 #[expect(
@@ -280,6 +307,19 @@ fn join(ui: &Ui, model: &Model) -> Element {
                      set up your public profile card, and one to confirm.",
                 ),
             );
+        }
+        (Session::Pending(_), JoinStage::Idle) => {
+            append(
+                &screen,
+                &ui.text(
+                    "p",
+                    "",
+                    "Joining with this key was started and is not finished.",
+                ),
+            );
+            for line in unfinished_join(ui) {
+                append(&screen, &line);
+            }
         }
         (_, stage) => {
             let (text, check) = match stage {

@@ -38,6 +38,7 @@ web-sys = { workspace = true, features = [
     "File",
     "FileList",
     "Headers",
+    "History",
     "HtmlAnchorElement",
     "HtmlElement",
     "HtmlInputElement",

@@ -39,6 +39,11 @@ const CARD_RETRY_DELAY_MS: u32 = 1500;
 /// The most of an existing card shown as text.
 const MAX_CARD_TEXT_BYTES: usize = 16 * 1024;
 
+/// What the member is told when the extension signs with another key than
+/// the one the page is using.
+const OTHER_KEY_TEXT: &str = "The extension is now using a different key, so nothing was sent. \
+                              Continue with PodKey again to use that key.";
+
 /// What the view layer supplies with every message: the time and fresh
 /// random bytes. Nothing in this crate reads a clock or a generator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +317,9 @@ pub struct Join {
     pub operation_id: Option<String>,
     /// The node's last provisioning error, if it reported one.
     pub last_error: Option<String>,
+    /// The member asked for a membership left half done to be continued.
+    /// Until then nothing is signed for it.
+    pub resume_asked: bool,
 }
 
 /// The whole state of the page.
@@ -514,6 +522,8 @@ pub enum Msg {
     CancelReplaceCard,
     /// Accept the notice and redeem the invitation.
     JoinStart,
+    /// Continue a membership that exists and is not active yet.
+    JoinResume,
     /// Ask the node how the membership stands, by hand.
     JoinCheck,
     /// Ask the node how the membership stands, after a wait.
@@ -554,8 +564,9 @@ pub enum Effect {
     /// Ask the extension for the public key.
     AskPublicKey,
     /// Sign (if the request is signed) and send a request, then deliver its
-    /// answer with this tag.
-    Send(Tag, Request),
+    /// answer with this tag. Boxed: a request is several times the size of
+    /// any other effect.
+    Send(Tag, Box<Request>),
     /// Deliver a message after this many milliseconds.
     After(u32, Box<Msg>),
     /// Compute the chosen file's SHA-256 slice by slice.
@@ -572,37 +583,67 @@ pub enum Effect {
     DropFile,
     /// Set the fragment.
     SetRoute(Route),
+    /// Replace the address of the current history entry with this screen's
+    /// fragment, adding no entry and causing no navigation. Used to take an
+    /// invitation out of the address once the state holds it.
+    ReplaceRoute(Route),
     /// Write text to the clipboard.
     Copy(String),
+}
+
+impl Effect {
+    /// Builds [`Effect::Send`].
+    fn send(tag: Tag, request: Request) -> Self {
+        Self::Send(tag, Box::new(request))
+    }
 }
 
 impl Model {
     /// Starts at `fragment` on a page served from `origin`, whose host is
     /// `host`.
+    ///
+    /// An invitation in the fragment is kept as the fragment says until
+    /// [`Model::start`] moves it into the join screen's state.
     pub fn new(origin: &str, host: &str, fragment: &str) -> Self {
-        let route = Route::parse(fragment);
-        let mut join = Join::default();
-        if let Route::Join(Some(token)) = &route {
-            join.invitation.clone_from(token);
-        }
         Self {
             origin: origin.to_owned(),
             host: host.to_owned(),
-            route,
+            route: Route::parse(fragment),
             session: Session::Looking,
             banner: None,
             pod: Pod::default(),
             profile: Profile::default(),
             apps: Apps::default(),
-            join,
+            join: Join::default(),
         }
     }
 
     /// Returns the effects that start the page.
+    ///
+    /// When the page was opened at `#/join/<invitation>`, the invitation is
+    /// moved into the state and the first effects include
+    /// [`Effect::ReplaceRoute`], which takes it out of the address.
     pub fn start(&mut self) -> Vec<Effect> {
         let mut effects = vec![Effect::WaitForExtension];
         effects.extend(self.enter());
+        self.planned(effects)
+    }
+
+    /// Marks each signed request among `effects` with the key the page is
+    /// using now, which is the key its signature will be checked against.
+    ///
+    /// Every effect leaves the core through here, so no request can be
+    /// planned without it. A signed request planned while there is no key
+    /// carries none, and the view layer refuses it unsigned.
+    fn planned(&self, effects: Vec<Effect>) -> Vec<Effect> {
+        let key = self.session.key();
         effects
+            .into_iter()
+            .map(|effect| match effect {
+                Effect::Send(tag, request) => Effect::send(tag, request.planned_for(key)),
+                other => other,
+            })
+            .collect()
     }
 
     /// Returns the container the pod screen shows, for `owner`.
@@ -633,12 +674,25 @@ impl Model {
     fn fail(&mut self, failure: &Failure, intent: Intent) {
         self.error(describe(failure, intent));
         match failure {
-            Failure::BadEvent(SignedEventProblem::OtherKey { .. }) => {
-                self.session = Session::SignedOut;
-                self.error(
-                    "The extension is now using a different key, so nothing was sent. Continue \
-                     with PodKey again to use that key.",
-                );
+            Failure::BadEvent(SignedEventProblem::OtherKey { expected, .. }) => {
+                match self.session.key() {
+                    // The key the page is using is not the extension's any
+                    // more: the member is signed out.
+                    Some(key) if key == expected => {
+                        self.session = Session::SignedOut;
+                        self.error(OTHER_KEY_TEXT);
+                    }
+                    // A request planned for a key the page has since
+                    // replaced. It was not sent, and it says nothing about
+                    // the key in use now.
+                    Some(_) => self.error(
+                        "A request made before the key was changed was not sent. Nothing was \
+                         done with the earlier key.",
+                    ),
+                    // Already signed out, or asking for the new key: a
+                    // request queued behind the one that found the change.
+                    None => self.error(OTHER_KEY_TEXT),
+                }
             }
             Failure::Refused(refusal) if refusal.is("suspended") => {
                 if let Some(key) = self.session.key().copied() {
@@ -660,15 +714,21 @@ impl Model {
         self.pod = Pod::default();
         self.apps.open = None;
         self.apps.confirm_withdraw = None;
-        if let Route::Join(token) = &self.route {
-            if let Some(token) = token {
-                if self.join.invitation.is_empty() {
-                    self.join.invitation.clone_from(token);
+        if let Route::Join(token) = &mut self.route {
+            if let Some(token) = token.take() {
+                // The state holds the invitation from here on, and the
+                // address stops holding it: neither the address bar nor the
+                // history entry (so neither Back, a synced history nor a
+                // screenshot) shows it. An invitation being redeemed is not
+                // swapped for another.
+                if self.join.stage == JoinStage::Idle {
+                    self.join.invitation = token;
                 }
+                effects.push(Effect::ReplaceRoute(Route::Join(None)));
             }
             if matches!(self.join.notice, Load::Idle | Load::Failed(_)) {
                 self.join.notice = Load::Loading;
-                effects.push(Effect::Send(Tag::Notice, Request::notice()));
+                effects.push(Effect::send(Tag::Notice, Request::notice()));
             }
             effects.extend(self.resume_join());
             return effects;
@@ -680,7 +740,7 @@ impl Model {
             Route::Pod(path) => {
                 self.pod.listing = Load::Loading;
                 let container = self.container(&owner);
-                effects.push(Effect::Send(
+                effects.push(Effect::send(
                     Tag::Listing(path.clone()),
                     Request::list(&container),
                 ));
@@ -695,8 +755,8 @@ impl Model {
             Route::Apps => {
                 self.apps.catalogue = Load::Loading;
                 self.apps.installations = Load::Loading;
-                effects.push(Effect::Send(Tag::Catalogue, Request::catalogue()));
-                effects.push(Effect::Send(Tag::Installations, Request::installations()));
+                effects.push(Effect::send(Tag::Catalogue, Request::catalogue()));
+                effects.push(Effect::send(Tag::Installations, Request::installations()));
             }
             Route::Join(_) => {}
         }
@@ -704,9 +764,16 @@ impl Model {
     }
 
     /// Continues a membership that exists but is not active, once the
-    /// notice (which names the node) is here.
+    /// member has asked for that and the notice (which names the node) is
+    /// here.
+    ///
+    /// Continuing signs and writes: it reads the membership, writes the
+    /// profile card and its public-read access rules where missing, and
+    /// confirms. So it starts from the member's own click
+    /// ([`Msg::JoinResume`]) and never from the node's answer alone.
     fn resume_join(&mut self) -> Vec<Effect> {
         let ready = matches!(self.session, Session::Pending(_))
+            && self.join.resume_asked
             && self.join.stage == JoinStage::Idle
             && self.join.notice.ready().is_some();
         if !ready {
@@ -714,12 +781,12 @@ impl Model {
         }
         self.join.stage = JoinStage::Waiting;
         self.join.polls = 0;
-        vec![Effect::Send(Tag::Operation, Request::operation())]
+        vec![Effect::send(Tag::Operation, Request::operation())]
     }
 }
 
 fn read_card(purpose: Purpose, owner: &DidNostr) -> Effect {
-    Effect::Send(
+    Effect::send(
         Tag::Card(purpose, CardStep::ReadCard),
         Request::read(&profile_card_path(owner)),
     )
@@ -777,11 +844,18 @@ fn operation_id(random: &[u8; 16]) -> OperationId {
 /// assert_eq!(model.session, Session::SignedOut);
 /// assert_eq!(update(&mut model, Msg::Connect, &env), [Effect::AskPublicKey]);
 /// ```
+pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
+    let effects = apply(model, msg, env);
+    model.planned(effects)
+}
+
+/// Decides what a message changes and asks for. [`update`] then marks the
+/// requests with the key in use.
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per message; splitting the match would hide the table of behaviour"
 )]
-pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
+fn apply(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
     match msg {
         Msg::ExtensionFound => {
             if matches!(model.session, Session::Looking | Session::NoExtension) {
@@ -811,8 +885,11 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
         },
         Msg::PublicKey(Ok(hex)) => {
             if let Ok(key) = DidNostr::from_hex(&hex) {
+                // What was asked for under an earlier key is not asked for
+                // under this one.
+                model.join.resume_asked = false;
                 model.session = Session::Checking(key);
-                vec![Effect::Send(Tag::Membership, Request::operation())]
+                vec![Effect::send(Tag::Membership, Request::operation())]
             } else {
                 model.session = Session::KeyRefused(KeyRefusal::Declined);
                 model.error("The extension did not return a public key.");
@@ -979,7 +1056,7 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
             model.pod.busy = Some(path.clone());
             model.banner = None;
             let request = Request::fetch_blob(&path, MAX_DOWNLOAD_BYTES);
-            vec![Effect::Send(Tag::Download(path), request)]
+            vec![Effect::send(Tag::Download(path), request)]
         }
         Msg::OpenPreview(path) => {
             if model.pod.busy.is_some() || model.session.member().is_none() {
@@ -989,7 +1066,7 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
             model.pod.preview = None;
             model.banner = None;
             let request = Request::fetch_blob(&path, MAX_PREVIEW_IMAGE_BYTES);
-            vec![Effect::DropBlob, Effect::Send(Tag::Preview(path), request)]
+            vec![Effect::DropBlob, Effect::send(Tag::Preview(path), request)]
         }
         Msg::PreviewText(text, truncated) => {
             if let Some(path) = model.pod.busy.take() {
@@ -1024,7 +1101,7 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
             }
             model.pod.busy = Some(path.clone());
             let request = Request::delete(&path);
-            vec![Effect::Send(Tag::Delete(path), request)]
+            vec![Effect::send(Tag::Delete(path), request)]
         }
         Msg::PublishProfile => {
             let Some(owner) = model.session.member().copied() else {
@@ -1073,7 +1150,7 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
                 return Vec::new();
             };
             model.profile.publishing = true;
-            vec![Effect::Send(
+            vec![Effect::send(
                 Tag::Card(Purpose::Profile, CardStep::ReplaceCard),
                 Request::put_bytes(
                     &profile_card_path(&owner),
@@ -1084,6 +1161,20 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
             )]
         }
         Msg::JoinStart => join_start(model),
+        Msg::JoinResume => {
+            if !matches!(model.session, Session::Pending(_)) {
+                return Vec::new();
+            }
+            model.join.resume_asked = true;
+            model.banner = None;
+            if matches!(model.route, Route::Join(_)) {
+                // Already on the join screen: the notice may still be on
+                // its way, and its arrival then continues.
+                model.resume_join()
+            } else {
+                vec![Effect::SetRoute(Route::Join(None))]
+            }
+        }
         Msg::JoinCheck => {
             if model.session.key().is_none()
                 || !matches!(model.join.stage, JoinStage::Stalled | JoinStage::Lost)
@@ -1093,13 +1184,13 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
             model.join.stage = JoinStage::Waiting;
             model.join.polls = MAX_AUTO_POLLS;
             model.banner = None;
-            vec![Effect::Send(Tag::Operation, Request::operation())]
+            vec![Effect::send(Tag::Operation, Request::operation())]
         }
         Msg::JoinPoll => {
             if model.join.stage != JoinStage::Waiting {
                 return Vec::new();
             }
-            vec![Effect::Send(Tag::Operation, Request::operation())]
+            vec![Effect::send(Tag::Operation, Request::operation())]
         }
         Msg::RetryCard(purpose) => match model.session.key().copied() {
             Some(owner) => vec![read_card(purpose, &owner)],
@@ -1114,7 +1205,7 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
                 jobs: Load::Loading,
                 cleanup_pending: Vec::new(),
             });
-            vec![Effect::Send(Tag::Jobs(id), Request::jobs(&id))]
+            vec![Effect::send(Tag::Jobs(id), Request::jobs(&id))]
         }
         Msg::CloseInstallation => {
             model.apps.open = None;
@@ -1131,7 +1222,7 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
             model.apps.busy = true;
             model.banner = None;
             let request = Request::run(&id, operation_id(&env.random), period);
-            vec![Effect::Send(Tag::Run(id), request)]
+            vec![Effect::send(Tag::Run(id), request)]
         }
         Msg::AskWithdraw(id) => {
             model.apps.confirm_withdraw = Some(id);
@@ -1151,7 +1242,7 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
             model.apps.busy = true;
             model.banner = None;
             let request = Request::withdraw(&id, operation_id(&env.random));
-            vec![Effect::Send(Tag::Withdraw(id), request)]
+            vec![Effect::send(Tag::Withdraw(id), request)]
         }
         Msg::Resume(id) => {
             if model.apps.busy || model.session.member().is_none() {
@@ -1160,7 +1251,7 @@ pub fn update(model: &mut Model, msg: Msg, env: &Env) -> Vec<Effect> {
             model.apps.busy = true;
             model.banner = None;
             let request = Request::resume(&id, operation_id(&env.random));
-            vec![Effect::Send(Tag::Resume(id), request)]
+            vec![Effect::send(Tag::Resume(id), request)]
         }
     }
 }
@@ -1199,11 +1290,11 @@ fn send_upload(model: &mut Model, precondition: Precondition) -> Vec<Effect> {
     upload.stage = UploadStage::Sending;
     model.banner = None;
     let request = Request::put_file(&path, sha256, content_type_for(&upload.name), precondition);
-    vec![Effect::Send(Tag::Upload(path), request)]
+    vec![Effect::send(Tag::Upload(path), request)]
 }
 
 fn write_card(purpose: Purpose, owner: &DidNostr) -> Effect {
-    Effect::Send(
+    Effect::send(
         Tag::Card(purpose, CardStep::WriteCard),
         Request::put_bytes(
             &profile_card_path(owner),
@@ -1215,7 +1306,7 @@ fn write_card(purpose: Purpose, owner: &DidNostr) -> Effect {
 }
 
 fn write_acl(purpose: Purpose, owner: &DidNostr) -> Effect {
-    Effect::Send(
+    Effect::send(
         Tag::Card(purpose, CardStep::WriteAcl),
         Request::put_bytes(
             &card_acl_path(owner),
@@ -1246,7 +1337,7 @@ fn join_start(model: &mut Model) -> Vec<Effect> {
     });
     model.join.stage = JoinStage::Redeeming;
     model.banner = None;
-    vec![Effect::Send(Tag::Redeem, Request::redeem(&claim))]
+    vec![Effect::send(Tag::Redeem, Request::redeem(&claim))]
 }
 
 /// Acts on the membership as the node now reports it.
@@ -1339,7 +1430,7 @@ fn confirm(model: &mut Model) -> Vec<Effect> {
     };
     let request = Request::confirm(&notice.node, operation_id);
     model.join.stage = JoinStage::Confirming;
-    vec![Effect::Send(Tag::Confirm, request)]
+    vec![Effect::send(Tag::Confirm, request)]
 }
 
 /// Ends the card steps for `purpose`.
@@ -1440,7 +1531,7 @@ fn respond_card(
                 CardState::Conflict(_) => card_done(model, purpose),
                 _ => {
                     model.profile.acl = Load::Loading;
-                    vec![Effect::Send(
+                    vec![Effect::send(
                         Tag::Card(purpose, CardStep::ReadAcl),
                         Request::read(&card_acl_path(&owner)),
                     )]
@@ -1470,7 +1561,7 @@ fn respond_card(
             model.profile.etag = reply.etag;
             model.profile.publishing = true;
             model.profile.acl = Load::Loading;
-            vec![Effect::Send(
+            vec![Effect::send(
                 Tag::Card(purpose, CardStep::ReadAcl),
                 Request::read(&card_acl_path(&owner)),
             )]
@@ -1494,7 +1585,7 @@ fn respond_card(
             if reply.status == 412 {
                 model.profile.acl = Load::Loading;
                 model.profile.publishing = false;
-                return vec![Effect::Send(
+                return vec![Effect::send(
                     Tag::Card(purpose, CardStep::ReadAcl),
                     Request::read(&card_acl_path(&owner)),
                 )];
@@ -1879,7 +1970,7 @@ fn action<T>(
 
 /// Fetches one installation again, and its jobs when it is open.
 fn refresh_installation(model: &Model, id: InstallationId) -> Vec<Effect> {
-    let mut effects = vec![Effect::Send(
+    let mut effects = vec![Effect::send(
         Tag::Installation(id),
         Request::installation(&id),
     )];
@@ -1889,7 +1980,7 @@ fn refresh_installation(model: &Model, id: InstallationId) -> Vec<Effect> {
         .as_ref()
         .is_some_and(|detail| detail.id == id)
     {
-        effects.push(Effect::Send(Tag::Jobs(id), Request::jobs(&id)));
+        effects.push(Effect::send(Tag::Jobs(id), Request::jobs(&id)));
     }
     effects
 }
@@ -1920,13 +2011,13 @@ fn respond_membership(model: &mut Model, result: Result<Reply, Failure>) -> Vec<
                     }
                     model.enter()
                 }
+                // A membership left half done. Finishing it writes to the
+                // pod, so the page says how it stands and waits to be asked
+                // (`Msg::JoinResume`): nothing more is signed by itself.
                 MemberState::Reserved | MemberState::Provisioned => {
                     model.session = Session::Pending(key);
-                    if matches!(model.route, Route::Join(_)) {
-                        model.resume_join()
-                    } else {
-                        vec![Effect::SetRoute(Route::Join(None))]
-                    }
+                    model.join.stage = JoinStage::Idle;
+                    Vec::new()
                 }
                 MemberState::Suspended => {
                     model.session = Session::Suspended(key);
