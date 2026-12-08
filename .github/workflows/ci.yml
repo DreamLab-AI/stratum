@@ -44,6 +44,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
+  # crates/stratum-gate/web-dist is build output, committed so that a server
+  # build needs no wasm toolchain. It runs in members' browsers with their
+  # signing extension behind it, so this job builds it again from the source
+  # and fails when the committed files are not what the source gives. The
+  # compiler and both tools are the versions the bundle was built with; the
+  # script itself refuses another wasm-bindgen or wasm-opt.
+  web-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        id: wasm-bindgen
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-0.2.129-${{ runner.os }}
+      - if: steps.wasm-bindgen.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version =0.2.129 --locked
+      # wasm-opt, from binaryen's own release, checked against the SHA-256
+      # published beside it.
+      - run: |
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/binaryen.tar.gz" \
+            https://github.com/WebAssembly/binaryen/releases/download/version_132/binaryen-version_132-x86_64-linux.tar.gz
+          echo "195ddc94f9bc89f45abdabb0b9eea86023d727ba90eac8b35b80f2544fc30572  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_132/bin" >> "$GITHUB_PATH"
+      - run: scripts/build-web.sh
+      - run: git diff --exit-code -- crates/stratum-gate/web-dist
   supply-chain:
     runs-on: ubuntu-latest
     steps:

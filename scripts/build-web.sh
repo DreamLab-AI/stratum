@@ -4,8 +4,14 @@
 # crates/stratum-web-core, and commit the result.
 #
 # Needs: the wasm32-unknown-unknown target, the wasm-bindgen command-line
-# tool at exactly the version the workspace pins, and wasm-opt (binaryen).
-# Uses no JavaScript tooling.
+# tool at exactly the version the workspace pins, and wasm-opt (binaryen) at
+# exactly the version recorded below. Uses no JavaScript tooling.
+#
+# The committed bundle is checked against this script's output (the web-dist
+# job in .github/workflows/ci.yml), so the same source must give the same
+# bytes. Both tools are refused at any other version for that reason. The
+# compiler is not refused: its version is printed, and a bundle built with
+# another one than CI uses will differ there.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,6 +22,12 @@ work="$target_dir/web-build"
 
 # The largest stratum_web_bg.wasm, after wasm-opt, that may be committed.
 budget=$((500 * 1024))
+
+# The binaryen release whose wasm-opt optimises the module. Another release
+# optimises differently, so its output would not match the committed bundle.
+# Changing this means rebuilding and committing the bundle, and installing
+# the same release in the web-dist job.
+wasm_opt_pin=132
 
 fail() {
     echo "build-web: $*" >&2
@@ -33,6 +45,13 @@ pin="$(sed -n 's/^wasm-bindgen = "=\([0-9.]*\)"$/\1/p' "$root/Cargo.toml")"
 cli="$(wasm-bindgen --version | awk '{print $2}')"
 [ "$cli" = "$pin" ] ||
     fail "the wasm-bindgen tool is $cli but the crate is pinned to $pin; install wasm-bindgen-cli $pin"
+
+# The tool prints "wasm-opt version 132", sometimes followed by a build tag.
+optimiser="$(wasm-opt --version | awk '{print $3}')"
+[ "$optimiser" = "$wasm_opt_pin" ] ||
+    fail "wasm-opt is version $optimiser but the bundle is built with $wasm_opt_pin; install binaryen version_$wasm_opt_pin"
+
+compiler="$(rustc --version)"
 
 # Paths on the build machine would otherwise be compiled into panic
 # messages: the bundle is committed, so it must not differ by who built it.
@@ -78,6 +97,7 @@ cp "$work/optimised.wasm" "$dist/stratum_web_bg.wasm"
 
 grep -q -F '{{assets}}' "$dist/index.html" || fail "index.html has lost its {{assets}} token"
 
+echo "built with $compiler, wasm-bindgen $cli, wasm-opt $optimiser"
 echo "stratum_web.wasm        as compiled          $raw bytes"
 echo "stratum_web_bg.wasm     after wasm-bindgen   $bound bytes"
 echo "stratum_web_bg.wasm     after wasm-opt -Oz   $optimised bytes (budget $budget)"
