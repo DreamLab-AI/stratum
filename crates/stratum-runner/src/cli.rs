@@ -91,6 +91,12 @@ pub struct ServeArgs {
     /// owner's `workspace/1` container at `/run/memory/memory.sock`.
     #[arg(long, default_value = "")]
     pub workspace_memory_dir: String,
+    /// Optional host directory holding per-member model gateway Unix
+    /// sockets (`<dir>/<owner_hex>/gateway.sock`, made by `stratum-gateway`),
+    /// bind-mounted exclusively into that owner's `workspace/1` container
+    /// at `/run/gateway/gateway.sock`. Never mounted in a job.
+    #[arg(long, default_value = "")]
+    pub workspace_gateway_dir: String,
     /// Optional host directory holding federated hardware telemetry JSON
     /// snapshots (`<host>.json`), bind-mounted read-only into `workspace/1`
     /// containers at `/run/telemetry` for `systemscape --federation`.
@@ -519,6 +525,11 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         None
     } else {
         Some(args.workspace_memory_dir)
+    })
+    .with_workspace_gateway_dir(if args.workspace_gateway_dir.is_empty() {
+        None
+    } else {
+        Some(args.workspace_gateway_dir)
     })
     .with_workspace_telemetry_dir(if args.workspace_telemetry_dir.is_empty() {
         None

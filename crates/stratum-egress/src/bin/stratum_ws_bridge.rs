@@ -1,9 +1,12 @@
 //! `stratum-ws-bridge`: tiny in-container Unix-socket bridge for
 //! `network_mode: none` workspace containers.
 //!
-//! Two subcommands:
+//! Subcommands:
 //! - `egress`: listens on `127.0.0.1:8118` and forwards TCP connections to
 //!   `/run/egress/egress.sock` (`HTTP_PROXY`/`HTTPS_PROXY`).
+//! - `gateway`: listens on `127.0.0.1:8119` and forwards TCP connections to
+//!   the member's model gateway socket, `/run/gateway/gateway.sock`, so a
+//!   harness reaches it as `http://127.0.0.1:8119`.
 //! - `stdio`: bridges stdin/stdout directly to a Unix socket (e.g.
 //!   `/run/memory/memory.sock` for per-tenant MCP servers).
 //! - `sidecars`: for every `<name>-<port>.sock` in `/run/sidecars`, listens on
@@ -39,6 +42,14 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8118")]
         listen: SocketAddr,
         #[arg(long, default_value = "/run/egress/egress.sock")]
+        socket: PathBuf,
+    },
+    /// Listen on a local loopback TCP port and forward every connection to
+    /// the member's model gateway socket.
+    Gateway {
+        #[arg(long, default_value = "127.0.0.1:8119")]
+        listen: SocketAddr,
+        #[arg(long, default_value = "/run/gateway/gateway.sock")]
         socket: PathBuf,
     },
     /// Bridge stdin/stdout directly to a Unix domain socket (for MCP stdio).
@@ -125,6 +136,24 @@ async fn serve_sidecars(dir: PathBuf, rescan: Duration) -> anyhow::Result<()> {
     }
 }
 
+/// Listens on `listen`, which must be a loopback address, and forwards
+/// every connection to the Unix socket at `socket`.
+async fn forward_loopback(what: &str, listen: SocketAddr, socket: PathBuf) -> anyhow::Result<()> {
+    if !listen.ip().is_loopback() {
+        anyhow::bail!("{what} bridge must bind to loopback only");
+    }
+    let listener = TcpListener::bind(listen).await?;
+    loop {
+        let (mut tcp, _) = listener.accept().await?;
+        let sock_path = socket.clone();
+        tokio::spawn(async move {
+            if let Ok(mut unix) = UnixStream::connect(&sock_path).await {
+                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
+            }
+        });
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -135,21 +164,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Sidecars { dir, rescan } => {
             serve_sidecars(dir, Duration::from_secs(rescan.max(1))).await
         }
-        Command::Egress { listen, socket } => {
-            if !listen.ip().is_loopback() {
-                anyhow::bail!("egress bridge must bind to loopback only");
-            }
-            let listener = TcpListener::bind(listen).await?;
-            loop {
-                let (mut tcp, _) = listener.accept().await?;
-                let sock_path = socket.clone();
-                tokio::spawn(async move {
-                    if let Ok(mut unix) = UnixStream::connect(&sock_path).await {
-                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
-                    }
-                });
-            }
-        }
+        Command::Egress { listen, socket } => forward_loopback("egress", listen, socket).await,
+        Command::Gateway { listen, socket } => forward_loopback("gateway", listen, socket).await,
         Command::Stdio { socket } => {
             let mut unix = UnixStream::connect(&socket).await?;
             let (mut ur, mut uw) = unix.split();

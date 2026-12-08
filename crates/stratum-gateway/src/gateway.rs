@@ -1,0 +1,214 @@
+//! Starting and stopping the gateway.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
+
+use crate::config::{Config, Locality};
+use crate::consent::{Consents, Verdict};
+use crate::ledger::{Clock, Ledger, LedgerError};
+use crate::server::{self, Shared};
+use crate::socket::{Binder, SocketError};
+use crate::upstream::{Dialer, TlsError};
+
+/// How long a stop waits for requests in hand to settle.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Why the gateway could not start.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StartError {
+    /// The certificate authorities for `https` routes could not be loaded.
+    #[error(transparent)]
+    Tls(#[from] TlsError),
+    /// The usage database could not be opened.
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
+    /// A consent file is configured and cannot be used.
+    #[error("{0}")]
+    Consent(String),
+    /// A member's socket could not be created.
+    #[error(transparent)]
+    Socket(#[from] SocketError),
+}
+
+/// A running gateway: one listener per configured member.
+#[derive(Debug)]
+pub struct Gateway {
+    sockets: Vec<PathBuf>,
+    ledger: Arc<Ledger>,
+    stop: watch::Sender<bool>,
+    alive: mpsc::Receiver<()>,
+}
+
+impl Gateway {
+    /// Opens the usage database, loads the certificate authorities, reads
+    /// the consent file and binds every member's socket. Must be called
+    /// inside a Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`] when any of those fails; nothing is left listening.
+    pub fn start(config: Config) -> Result<Self, StartError> {
+        Self::start_at(config, Clock::system())
+    }
+
+    /// [`Gateway::start`] with a clock of the caller's, so a test can move
+    /// time across a budget's reset. Compiled only with the `test-util`
+    /// feature.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gateway::start`].
+    #[cfg(feature = "test-util")]
+    pub fn start_with_clock(config: Config, clock: Clock) -> Result<Self, StartError> {
+        Self::start_at(config, clock)
+    }
+
+    fn start_at(config: Config, clock: Clock) -> Result<Self, StartError> {
+        let dialer = Dialer::new(&config)?;
+        let consents = Consents::open(config.consent_file());
+        if let Some(why) = consents.refresh() {
+            return Err(StartError::Consent(why));
+        }
+        let ledger = Ledger::open(&config.state_dir, &config.database_path(), clock)?;
+
+        let mut binder = Binder::prepare(&config)?;
+        let mut listeners = Vec::with_capacity(config.members.len());
+        let mut sockets = Vec::with_capacity(config.members.len());
+        for member in &config.members {
+            let path = config.socket_path(member);
+            match binder.bind(&path) {
+                Ok(listener) => {
+                    listeners.push(listener);
+                    sockets.push(path);
+                }
+                Err(error) => {
+                    for made in &sockets {
+                        let _ = fs::remove_file(made);
+                    }
+                    binder.finish();
+                    ledger.close();
+                    return Err(error.into());
+                }
+            }
+        }
+        binder.finish();
+
+        let shared = Arc::new(Shared::new(config, Arc::clone(&ledger), consents, dialer));
+        let (stop, stopped) = watch::channel(false);
+        let (alive, ended) = mpsc::channel(1);
+        for (index, listener) in listeners.into_iter().enumerate() {
+            tokio::spawn(server::serve(
+                listener,
+                Arc::clone(&shared),
+                index,
+                stopped.clone(),
+                alive.clone(),
+            ));
+        }
+        tracing::info!(
+            members = sockets.len(),
+            routes = shared.config.routes.len(),
+            "gateway listening"
+        );
+        Ok(Self {
+            sockets,
+            ledger,
+            stop,
+            alive: ended,
+        })
+    }
+
+    /// The sockets being served, one per member, in the configuration's
+    /// order.
+    #[must_use]
+    pub fn socket_paths(&self) -> &[PathBuf] {
+        &self.sockets
+    }
+
+    /// Stops accepting, ends requests in hand (each is settled from what is
+    /// known of it), writes the usage database and removes the sockets.
+    pub async fn shutdown(mut self) {
+        let _ = self.stop.send(true);
+        // Every task holds a sender; the channel closes when the last ends.
+        if tokio::time::timeout(STOP_GRACE, self.alive.recv())
+            .await
+            .is_err()
+        {
+            tracing::warn!("requests still in hand at shutdown; their usage is not recorded");
+        }
+        let ledger = Arc::clone(&self.ledger);
+        // The writer's last sync blocks; keep it off the runtime's threads.
+        let _ = tokio::task::spawn_blocking(move || ledger.close()).await;
+        for socket in &self.sockets {
+            let _ = fs::remove_file(socket);
+        }
+    }
+}
+
+/// What `stratum-gateway check` prints: each member's socket, routes and
+/// budgets, with whether each remote route has a recorded consent. Loads
+/// the certificate authorities and reads the consent file, opens no socket
+/// and no database, and never prints a key.
+///
+/// # Errors
+///
+/// [`StartError`] for certificate authorities that cannot be loaded or a
+/// configured consent file that cannot be used.
+pub fn describe(config: &Config) -> Result<Vec<String>, StartError> {
+    Dialer::new(config)?;
+    let consents = Consents::open(config.consent_file());
+    if let Some(why) = consents.refresh() {
+        return Err(StartError::Consent(why));
+    }
+    let mut lines = Vec::new();
+    for member in config.members() {
+        lines.push(format!("{}", config.socket_path(member).display()));
+        for route in config.granted(member) {
+            let standing = match route.locality {
+                Locality::Local => "usable",
+                Locality::Remote => match consents.verdict(&member.id, route) {
+                    Verdict::Recorded => "usable, consent recorded",
+                    Verdict::Missing => "REFUSED, no consent recorded",
+                    Verdict::Unavailable => "REFUSED, no consent_file configured",
+                },
+            };
+            let key = if route.key.is_some() {
+                "key held"
+            } else {
+                "no key"
+            };
+            let models: Vec<&str> = route.models.iter().map(|m| m.name.as_str()).collect();
+            lines.push(format!(
+                "  route {} ({} {}, {} at {}, class {}, {key}): {standing}; models {}",
+                route.name,
+                route.api.as_str(),
+                route.locality.as_str(),
+                if route.tls { "https" } else { "http" },
+                route.host,
+                route.data_class,
+                models.join(", ")
+            ));
+        }
+        for budget in &member.budgets {
+            let limit = |name: &str, value: Option<u64>| {
+                value.map_or_else(String::new, |value| format!(" {name}={value}"))
+            };
+            lines.push(format!(
+                "  budget {} per {}:{}{}",
+                budget.name,
+                budget.period.as_str(),
+                limit("tokens", budget.tokens),
+                limit("cost_micros", budget.cost_micros)
+            ));
+        }
+        if member.budgets.is_empty() {
+            lines.push("  no budget: unlimited".to_owned());
+        }
+    }
+    Ok(lines)
+}

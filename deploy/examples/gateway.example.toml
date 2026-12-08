@@ -1,0 +1,125 @@
+# /etc/stratum/gateway.toml: the model routes, members and budgets of
+# stratum-gateway (deploy/host/stratum-gateway.service). The file stays on
+# the host; a workspace never sees it or the key files it names.
+#
+# Every table refuses a key it does not know. Check a file without starting
+# anything (it prints each member's socket, routes and budgets, and whether
+# each remote route has a recorded consent; never a key):
+#   stratum-gateway check --config /etc/stratum/gateway.toml
+#
+# The addresses, names, prices and paths below are examples; use your own.
+
+# One directory per member is made here, <socket_dir>/<member>/gateway.sock,
+# and the runner mounts a member's directory into that member's workspace
+# (STRATUM_WORKSPACE_GATEWAY_DIR in the tenant env file is this path). A
+# socket path is at most 107 bytes and the member's key takes 64 of them, so
+# this path may be at most 29 bytes. It must be a real directory owned by
+# root or the gateway's user and not writable by anyone else.
+socket_dir = "/var/lib/stratum-gateway"
+
+# The workspace worker's user as the host sees it: the same value as in
+# hub.example.toml. Only that user and root can connect.
+socket_owner = 327675
+socket_mode = "600"
+
+# Where usage is kept (usage.sqlite), so a restart does not reset a budget.
+state_dir = "/var/lib/stratum-gateway-state"
+
+# The certificate authorities an https upstream is verified against. This
+# is the default; name your distribution's bundle if it lives elsewhere.
+ca_file = "/etc/ssl/certs/ca-certificates.crt"
+
+# Where each member's consent to a remote route is recorded
+# (gateway-consent.example.toml). Without it no remote route is usable.
+consent_file = "/etc/stratum/gateway-consent.toml"
+
+# Bounds, all optional. Shown with their defaults.
+[limits]
+# One request body, and the body bytes in hand at once: for one member, and
+# for every member together. A request counts from before its body is read
+# until it has been sent, so these bound the memory members can make the
+# gateway hold: about twice max_in_flight_bytes at the very worst.
+max_request_bytes = 4194304
+max_in_flight_bytes_per_member = 16777216
+max_in_flight_bytes = 268435456
+max_response_bytes = 4194304
+max_stream_bytes = 67108864
+max_line_bytes = 1048576
+header_timeout_secs = 10
+body_timeout_secs = 60
+connect_timeout_secs = 15
+response_timeout_secs = 300
+stream_idle_secs = 120
+request_timeout_secs = 1800
+# Each member has max_connections_per_member connections of their own, so no
+# member can use up another's. `check` refuses a file whose members, times
+# that, exceed max_connections: with more than 16 members, raise it.
+max_connections = 256
+max_connections_per_member = 16
+max_in_flight_per_member = 8
+
+# A model on this machine. `local` means the name resolves only to addresses
+# that are not public, and the gateway refuses to connect to any other; no
+# consent is needed. Plain http is accepted to this machine. To a model
+# elsewhere on your own network, use https, or add `plaintext_lan = true` to
+# accept prompts crossing that network unencrypted. A route with a key_file
+# cannot set plaintext_lan: a key is never sent in clear.
+[[route]]
+name = "house"
+base_url = "http://127.0.0.1:8085/v1"   # requests go to <base_url>/chat/completions
+api = "openai"
+locality = "local"
+data_class = "internal"
+models = ["house-model"]
+max_output_tokens = 8192
+
+# A provider on the internet. `remote` must be https and resolve only to
+# public addresses. The key is read from a file only its owner can read and
+# is sent as `authorization: Bearer <key>` (`auth = "x-api-key"` for the
+# other header). Prices are millionths of your unit of account for a million
+# tokens: 3000000 is 3.00 a million tokens. A model may carry its own.
+[[route]]
+name = "provider"
+base_url = "https://api.example.com"    # requests go to <base_url>/v1/messages
+api = "anthropic"
+locality = "remote"
+data_class = "internal"
+key_file = "/etc/stratum/gateway/provider.key"
+input_price = 3000000
+output_price = 15000000
+max_output_tokens = 32768
+# Off unless set, because each lets a member have the provider do more than
+# generate tokens, outside what a budget counts and outside the workspace's
+# own network rules:
+#   anthropic_beta = ["a-beta-name"]   # the `anthropic-beta` names passed on
+#   server_tools = true                # tools the provider itself runs
+#                                      # (web search, code execution, connectors)
+models = [
+    # The name a member asks for, and the name the upstream is sent.
+    { name = "big", upstream = "vendor-big-2026" },
+    { name = "small", upstream = "vendor-small-2026", input_price = 800000, output_price = 4000000 },
+]
+
+# A member is the public key the node knows them by. They may use the routes
+# listed here and no other; a remote route also needs their consent.
+[[member]]
+id = "0000000000000000000000000000000000000000000000000000000000000001"
+routes = ["house", "provider"]
+
+# Budgets are checked before a request is sent. A period is a UTC calendar
+# day or month. `routes` limits a budget to some routes; without it the
+# budget covers them all.
+[[member.budget]]
+name = "provider-monthly"
+period = "month"
+cost_micros = 20000000          # 20.00 of your unit
+routes = ["provider"]
+
+[[member.budget]]
+name = "daily-tokens"
+period = "day"
+tokens = 5000000
+
+[[member]]
+id = "0000000000000000000000000000000000000000000000000000000000000002"
+routes = ["house"]

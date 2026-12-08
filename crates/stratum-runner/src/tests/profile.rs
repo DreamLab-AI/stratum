@@ -500,6 +500,84 @@ fn the_floor_file_is_mounted_read_only_at_both_targets_in_a_workspace_only() {
     );
 }
 
+/// Model gateway contract G4 and G31: a member's gateway directory is
+/// mounted at `/run/gateway` in that member's workspace worker, changing
+/// nothing else about it, and a job never gets it.
+#[test]
+fn the_gateway_socket_directory_is_mounted_in_a_workspace_only() {
+    use crate::profile::{
+        workspace_spec, WorkspaceSizing, WorkspaceSockets, WORKSPACE_GATEWAY_TARGET,
+    };
+    use crate::validate::Ceilings;
+    const TARGET: &str = "/run/gateway";
+    assert_eq!(WORKSPACE_GATEWAY_TARGET, TARGET);
+    let build = |gateway: Option<&str>| {
+        let sockets = WorkspaceSockets {
+            gateway_socket: gateway.map(str::to_owned),
+            ..WorkspaceSockets::default()
+        };
+        workspace_spec(
+            &node(),
+            &super::did(2),
+            1,
+            "slot0",
+            "/srv/ws/slot0",
+            &super::image(0xcd),
+            &Ceilings::DEFAULT,
+            &sockets,
+            &WorkspaceSizing::default(),
+        )
+    };
+    let off = build(None);
+    assert!(
+        off.mounts.iter().all(|m| !m.target.starts_with(TARGET)),
+        "off by default"
+    );
+
+    let owner = super::did(2).to_hex();
+    let on = build(Some(&format!(
+        "/var/lib/stratum-gateway/{owner}/gateway.sock"
+    )));
+    let mounts: Vec<_> = on
+        .mounts
+        .iter()
+        .filter(|m| m.target.starts_with(TARGET))
+        .collect();
+    assert_eq!(mounts.len(), 1, "mounted once");
+    assert_eq!(
+        mounts[0].target, TARGET,
+        "the directory, so a gateway restart that makes the socket again stays visible"
+    );
+    assert_eq!(
+        mounts[0].source,
+        format!("/var/lib/stratum-gateway/{owner}"),
+        "this owner's directory and no other's"
+    );
+    assert!(
+        mounts[0].read_only,
+        "read-only: a workspace connects to its socket and cannot replace it"
+    );
+    assert_eq!(on.mounts.len(), off.mounts.len() + 1, "nothing else added");
+    assert!(on.env.expose().is_empty(), "no variable: {:?}", on.env);
+    let hardening = |s: &crate::backend::ContainerSpec| {
+        (
+            s.network_mode.clone(),
+            s.readonly_rootfs,
+            s.security_opt.clone(),
+            s.cap_drop.clone(),
+            s.user.clone(),
+        )
+    };
+    assert_eq!(hardening(&on), hardening(&off), "hardening unchanged");
+    assert_eq!(on.network_mode, "none", "still no network");
+
+    let job = spec();
+    assert!(
+        job.mounts.iter().all(|m| !m.target.starts_with(TARGET)),
+        "a job never gets a gateway socket"
+    );
+}
+
 /// The member skill store is one slot's directory, mounted read-write at
 /// its fixed target and named in the worker's environment. Nothing else
 /// about the worker changes, and a job gets neither the mount nor the

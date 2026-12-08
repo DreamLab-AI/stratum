@@ -1,0 +1,21 @@
+# /etc/stratum/gateway-consent.toml: each member's consent to a remote model
+# route, read by stratum-gateway (`consent_file` in gateway.toml). Root-owned,
+# not writable by group or others, outside every workspace.
+#
+# The node's operator writes a record on the member's instruction; nothing in
+# Stratum writes this file yet. A record matches only while all four of its
+# parts equal the gateway's configuration: reclassifying a route, or pointing
+# it at another host, ends every consent to it. Removing a record withdraws
+# the consent from the next request on; the gateway reads the file again
+# whenever it changes. Replace it with a rename, not by editing in place, so
+# the gateway never reads half a file. While the file cannot be read, every
+# remote route is refused.
+schema = "stratum-gateway-consent/1"
+
+[[consent]]
+member = "0000000000000000000000000000000000000000000000000000000000000001"
+route = "provider"
+data_class = "internal"
+upstream = "api.example.com"          # the host in the route's base_url
+recorded = "2026-12-08"               # for the reader; not interpreted
+reference = "how the member said so"  # for the reader; not interpreted

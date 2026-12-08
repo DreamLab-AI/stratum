@@ -11,6 +11,9 @@ keep it there.
 | [tenant.env.example](tenant.env.example) | `docker compose -f deploy/tenant-compose.yml --env-file …`, with `-f deploy/tenant-compose.workspace.yml` as well on a host with workspace slots | the tenant daemon user |
 | [telemetry.example.env](telemetry.example.env) | `deploy/host/stratum-telemetry.service` (`/etc/stratum/telemetry.env`) | root installs it; the operator account runs the daemon |
 | [profile.example.toml](profile.example.toml) | `stratum-skills project --profile` (see [stratum-skills](../../docs/crates/stratum-skills.md)) | the workspace operator |
+| [gateway.example.toml](gateway.example.toml) | `stratum-gateway` (`/etc/stratum/gateway.toml`; see [stratum-gateway](../../docs/crates/stratum-gateway.md)): model routes, members and budgets | root, on the host |
+| [gateway-consent.example.toml](gateway-consent.example.toml) | `stratum-gateway` (`consent_file`): each member's consent to a remote model route | root, on the member's instruction |
+| [profile.gateway.example.toml](profile.gateway.example.toml) | `stratum-skills project --profile`: optional features that point a harness at the model gateway | the workspace operator |
 | [floor.example.md](floor.example.md) | `STRATUM_WORKSPACE_FLOOR_FILE` (see [deploy/README.md](../README.md#host-side)): the floor instruction file mounted read-only into workspaces | the node administrator |
 
 The repository [README](../../README.md#quick-start) uses them in order, and

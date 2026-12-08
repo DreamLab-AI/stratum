@@ -2753,6 +2753,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-gateway"
+version = "0.1.0-alpha.9"
+dependencies = [
+ "anyhow",
+ "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rusqlite",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "stratum-egress",
+ "stratum-gateway",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "stratum-hub"
 version = "0.1.0-alpha.9"
 dependencies = [
