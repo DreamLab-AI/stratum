@@ -1586,3 +1586,65 @@ fn an_upsert_that_makes_the_peer_ineligible_revokes_its_grants() {
     assert_eq!(reasons, ["peer_ineligible", "peer_ineligible"]);
     store.verify_audit().expect("audit chain valid");
 }
+
+/// L4: a member's revoked and expired grants are pruned when they make a
+/// new one, beyond the newest 32, so their rows stay within the 64 the
+/// list shows; live grants are never pruned.
+#[test]
+fn old_inactive_grants_are_pruned_when_a_member_grants_again() {
+    let fx = fixture();
+    let (mut store, alice) = granting_store(&fx.path);
+    let mut short = new_grant(did(30), &["notes"]);
+    short.expires_at = at(150);
+    store
+        .create_memory_grant(&mutation(2, alice, at(101)), &short, ok)
+        .expect("a grant that expires at 150");
+    let other = create(&mut store, 3, alice, &new_grant(did(31), &["notes"])).expect("live");
+
+    for i in 0..40u16 {
+        store
+            .create_memory_grant(
+                &mutation(10 + i, alice, at(200 + u64::from(i))),
+                &new_grant(did(20), &["notes"]),
+                ok,
+            )
+            .expect("a replacing grant");
+    }
+    let rows = store.memory_grants(alice, 1000).expect("list");
+    let active: Vec<_> = rows
+        .iter()
+        .filter(|grant| grant.state == MemoryGrantState::Active && grant.expires_at > at(300))
+        .collect();
+    assert_eq!(
+        active.len(),
+        2,
+        "the newest replacement and the other grant"
+    );
+    assert!(
+        rows.iter().any(|grant| grant.grant_id == other.grant_id),
+        "live kept"
+    );
+    assert_eq!(rows.len(), 2 + 32, "two live, the newest 32 inactive");
+    assert!(
+        rows.iter().all(|grant| grant.grant_id != event(2)),
+        "the expired grant, oldest, is pruned"
+    );
+    assert!(
+        rows.iter().all(|grant| grant.grant_id != event(10)),
+        "the oldest revoked"
+    );
+    assert!(
+        rows.iter().any(|grant| grant.grant_id == event(48)),
+        "the newest revoked"
+    );
+
+    let created = actions(&store, action::MEMORY_GRANT_CREATED);
+    assert!(
+        created[..34]
+            .iter()
+            .all(|detail| !detail.contains_key("pruned")),
+        "positive control: nothing pruned while under the bound"
+    );
+    assert!(created.last().expect("records").contains_key("pruned"));
+    store.verify_audit().expect("audit chain valid");
+}

@@ -30,6 +30,11 @@ use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schema::DB_SCHEMA_VERSION;
 use crate::store::{mutation_detail, Store};
 
+/// The most revoked or expired grants a member's rows keep. With at most
+/// [`MAX_MEMORY_GRANTS_PER_MEMBER`] live ones, a member never has more
+/// than 64 rows: the most the grant list shows.
+const MAX_INACTIVE_GRANTS_KEPT: i64 = 32;
+
 /// The columns of `memory_grant`, in the order [`row_to_grant`] reads them.
 const GRANT_COLUMNS: &str = "grant_id, grantor, peer, grantee, namespaces, access, expires_at, \
                              state, revoked_reason, authorization, request_body, created_at, \
@@ -370,8 +375,11 @@ impl Store {
     /// kinds. A live grant for the same grantor, peer and grantee is
     /// revoked with reason `replaced`. The grantor may then hold at most
     /// [`MAX_MEMORY_GRANTS_PER_MEMBER`] unexpired active grants, this one
-    /// included. The row is inserted under the request's event ID,
-    /// `memory_grant.created` is appended and `respond`'s response stored.
+    /// included. The row is inserted under the request's event ID; the
+    /// grantor's revoked and expired rows beyond the newest 32 are deleted
+    /// (counted as `pruned` in the record), so a member has at most 64
+    /// rows; `memory_grant.created` is appended and `respond`'s response
+    /// stored.
     ///
     /// The store repeats the shape rules of
     /// [`MemoryGrantRequest::validate`](stratum_node_core::MemoryGrantRequest::validate)
@@ -455,6 +463,17 @@ impl Store {
                 now_sql,
             ],
         )?;
+        // Bound the member's rows: keep the newest revoked or expired
+        // grants, delete the rest. An expired grant is never read again,
+        // and every grant's creation and revocation stay in the audit log.
+        let pruned = tx.execute(
+            "DELETE FROM memory_grant WHERE grant_id IN (\
+               SELECT grant_id FROM memory_grant \
+               WHERE grantor = ?1 AND (state = 'revoked' OR expires_at <= ?2) \
+               ORDER BY updated_at DESC, created_at DESC, grant_id DESC \
+               LIMIT -1 OFFSET ?3)",
+            params![grantor.did().to_string(), now_sql, MAX_INACTIVE_GRANTS_KEPT],
+        )?;
         let created = fetch_grant(&tx, bound.event_id())?
             .ok_or(DatabaseError::corrupt("memory grant row"))?;
         let mut detail = grant_detail(&base, &created);
@@ -465,6 +484,9 @@ impl Store {
         detail.insert("expires_at".to_owned(), expires);
         if let Some(old) = &replaced {
             detail.insert("replaces".to_owned(), old.grant_id.to_hex());
+        }
+        if pruned > 0 {
+            detail.insert("pruned".to_owned(), pruned.to_string());
         }
         detail.insert("outcome".to_owned(), created.state.as_str().to_owned());
         audit::append(
