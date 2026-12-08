@@ -6,7 +6,8 @@
 //! lease, owner, generation, installation, image, limits, the job's fixed
 //! environment and, through [`mount_workspace`], the owner's slot and its
 //! mode. A one-off container ([`oneoff_spec`], profile `wipe/1`) takes
-//! nothing from a request but the slot's name.
+//! nothing from a request but the slot's name; the member directories it
+//! may also mount come from the runner's own flags.
 //!
 //! [`expected`] turns a spec into the [`NormalisedProfile`] a correct
 //! daemon should report, and [`normalise`] turns a daemon's inspect output
@@ -31,6 +32,7 @@ use stratum_work_wire::runner::{
 
 use crate::backend::{BindMount, ContainerSpec, SpecEnv};
 use crate::validate::Ceilings;
+use crate::wipe::MemberDir;
 use zeroize::Zeroizing;
 
 /// The user every job runs as, overriding the image's own `User`.
@@ -156,6 +158,11 @@ pub struct OneOffSources<'a> {
     /// The slot's report file
     /// ([`crate::slots::SlotsConfig::report_source`]).
     pub report: &'a str,
+    /// The slot's member directories to act on as well, each with its
+    /// host path ([`crate::service::WorkspaceExtras::member_dirs`]). Empty
+    /// for a runner configured with none, and for a check that concerns
+    /// the slot alone.
+    pub member_dirs: &'a [(MemberDir, String)],
 }
 
 /// Builds the spec of a wipe or check container on one slot (profile
@@ -165,11 +172,16 @@ pub struct OneOffSources<'a> {
 /// `check-slot`, as the job user, with the job profile's confinement:
 /// read-only root, every capability dropped, `no-new-privileges`, no
 /// network, private namespaces, logging off, no restart. Its only mounts
-/// are the slot at `/workspace` and the report file at
-/// `/run/stratum-wipe/report.json`. The report file is read-write for
-/// both roles. The slot is read-write for a wipe and read-only for a
-/// check, which only reads: a check can then change nothing in a slot,
-/// whatever its code does. It carries the node,
+/// are the slot at `/workspace`, the report file at
+/// `/run/stratum-wipe/report.json` and, for each of `sources.member_dirs`,
+/// that directory at its [`MemberDir::target`]. The report file is
+/// read-write for both roles. The slot and the member directories are
+/// read-write for a wipe and read-only for a check, which only reads: a
+/// check can then change nothing in them, whatever its code does. With
+/// member directories the command gains `--member-dirs <names>`, so the
+/// container acts on exactly the directories mounted and must report on
+/// each; with none, the spec is the one a runner without them has always
+/// made. It carries the node,
 /// role, slot and profile labels and no owner, generation, installation or
 /// lease label, so no owner stop, list or reconcile acts on it.
 ///
@@ -194,12 +206,39 @@ pub fn oneoff_spec(
         (LABEL_SLOT.to_owned(), slot.to_owned()),
         (LABEL_PROFILE.to_owned(), WIPE_PROFILE_VERSION.to_owned()),
     ]);
+    let read_only = role == SlotRole::Check;
+    let mut cmd = vec![command.to_owned()];
+    let mut mounts = vec![
+        BindMount {
+            source: sources.slot.to_owned(),
+            target: WORKSPACE_TARGET.to_owned(),
+            read_only,
+        },
+        BindMount {
+            source: sources.report.to_owned(),
+            target: WIPE_REPORT_TARGET.to_owned(),
+            read_only: false,
+        },
+    ];
+    if !sources.member_dirs.is_empty() {
+        let names: Vec<&str> = sources
+            .member_dirs
+            .iter()
+            .map(|(dir, _)| dir.name())
+            .collect();
+        cmd.extend(["--member-dirs".to_owned(), names.join(",")]);
+        mounts.extend(sources.member_dirs.iter().map(|(dir, source)| BindMount {
+            source: source.clone(),
+            target: dir.target().to_owned(),
+            read_only,
+        }));
+    }
     ContainerSpec {
         name: slot_container_name(node, role, slot),
         image: image.clone(),
         labels,
         env: SpecEnv::default(),
-        cmd: vec![command.to_owned()],
+        cmd,
         user: JOB_USER.to_owned(),
         readonly_rootfs: true,
         cap_drop: vec!["ALL".to_owned()],
@@ -208,18 +247,7 @@ pub fn oneoff_spec(
         ipc_mode: "private".to_owned(),
         pid_mode: String::new(),
         cgroupns_mode: "private".to_owned(),
-        mounts: vec![
-            BindMount {
-                source: sources.slot.to_owned(),
-                target: WORKSPACE_TARGET.to_owned(),
-                read_only: role == SlotRole::Check,
-            },
-            BindMount {
-                source: sources.report.to_owned(),
-                target: WIPE_REPORT_TARGET.to_owned(),
-                read_only: false,
-            },
-        ],
+        mounts,
         tmpfs: BTreeMap::new(),
         memory: ONEOFF_MEMORY_BYTES,
         memory_swap: ONEOFF_MEMORY_BYTES,
@@ -281,6 +309,19 @@ pub const WORKSPACE_MEMBER_SKILLS_TARGET: &str = "/var/lib/stratum-skills-member
 /// The variable `stratum-skills` reads the member store's path from, set
 /// in a workspace worker that has one.
 pub const MEMBER_SKILLS_ENV: &str = "STRATUM_SKILLS_MEMBER_STORE";
+
+/// Where a member directory appears inside its slot's workspace worker:
+/// the path its member knew it by. An entry a wipe could not remove from
+/// one is named to the caller under this path, which no entry of the slot
+/// itself can be taken for (a slot's entries are named relative to its
+/// root, without a leading `/`).
+pub const fn member_dir_worker_target(dir: MemberDir) -> &'static str {
+    match dir {
+        MemberDir::Auth => WORKSPACE_AUTH_TARGET,
+        MemberDir::Cache => WORKSPACE_CACHE_TARGET,
+        MemberDir::MemberSkills => WORKSPACE_MEMBER_SKILLS_TARGET,
+    }
+}
 
 /// A workspace worker's sizes before the runner's ceilings clamp them. The
 /// default is the `workspace/1` contract's; a node that runs heavier

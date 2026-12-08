@@ -1304,6 +1304,9 @@ fn e3b_2a_administration_answers_within_1s_while_signing_is_saturated() {
     while busy.load(Ordering::Relaxed) == 0 && started.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    // What the socket had refused when the timing began: it must go on
+    // refusing while administration is timed, or the load was not there.
+    let busy_before = busy.load(Ordering::Relaxed);
     let mut timings = Vec::new();
     for round in 0..5u64 {
         let at = Instant::now();
@@ -1327,8 +1330,9 @@ fn e3b_2a_administration_answers_within_1s_while_signing_is_saturated() {
             .open_window(&busy_key, lease(2), T0 + 600)
             .expect("reopen");
     }
-    // The flooded key itself: its disable waits only for the signature in
-    // progress under its lock.
+    // The flooded key itself: its disable goes ahead of every signing
+    // request waiting on the key's lock, and waits only for the signature
+    // being made under it (`keylock`'s own test shows that order).
     flooded_disabled.store(true, Ordering::SeqCst);
     let at = Instant::now();
     harness
@@ -1336,6 +1340,7 @@ fn e3b_2a_administration_answers_within_1s_while_signing_is_saturated() {
         .disable(&busy_key, 3)
         .expect("disable the flooded key under load");
     timings.push(("disable of the flooded key", at.elapsed()));
+    let busy_during = busy.load(Ordering::Relaxed) - busy_before;
     stop.store(true, Ordering::Relaxed);
     for worker in workers {
         worker.join().expect("worker");
@@ -1352,6 +1357,11 @@ fn e3b_2a_administration_answers_within_1s_while_signing_is_saturated() {
         "the application socket was saturated (busy answers: {busy})"
     );
     assert!(signed > 0, "valid signing requests were served ({signed})");
+    assert!(
+        busy_before > 0 && busy_during > 0,
+        "the application socket was at its limit before the timing began \
+         ({busy_before} refused) and stayed there during it ({busy_during} more)"
+    );
     for (what, elapsed) in timings {
         assert!(
             elapsed < Duration::from_secs(1),

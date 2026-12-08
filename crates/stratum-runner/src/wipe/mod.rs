@@ -27,6 +27,28 @@
 //! report without them still reads, and the runner then treats the slot's
 //! filesystem as not shown and its root as not shown clean.
 //!
+//! # Member directories
+//!
+//! A slot's member may also have directories kept outside the slot's
+//! filesystem ([`MemberDir`]: harness credentials, a cache, the member
+//! skill store). The runner mounts the ones it is configured with at fixed
+//! paths and names them with `--member-dirs`; `wipe-slot` then empties each
+//! by the same walk as the slot, and `check-slot` counts each, and the
+//! report gains one member, `directories`, with a result for each name
+//! asked for:
+//!
+//! ```json
+//! {"mode":"wipe","version":1,"outcome":"emptied","entries_removed":3,"blocked":[],"f_type":61267,"fsid":"0123456789abcdef","directories":[{"name":"auth","outcome":"emptied","entries_removed":7,"blocked":[]},{"name":"cache","outcome":"blocked","entries_removed":2,"blocked":[{"path":"a/b","reason":"not_owned"}]}]}
+//! {"mode":"check","version":1,"entries":0,"root_uid":65532,"root_mode":448,"f_type":61267,"total_bytes":1,"avail_bytes":1,"directories":[{"name":"auth","entries":0,"root_mode":448,"root_attributes":0,"root_flags":0}]}
+//! ```
+//!
+//! The top-level members still describe the slot alone. `directories` is
+//! written only when at least one directory was asked for, so a run that
+//! was asked for none writes the report of before, byte for byte, and a
+//! reader that does not know the member never meets it: only a runner
+//! that mounts member directories asks for them. A directory is kept; its
+//! entries go, and its own inode is cleaned as a slot's root is.
+//!
 //! The service that starts the containers reads [`Report`]; the code that
 //! runs inside them writes it. Both sides use the types and
 //! [`Report::to_json`] / [`Report::parse`] here and nothing else.
@@ -170,9 +192,121 @@ impl Filesystem {
     }
 }
 
+/// A directory of one slot's member that is kept on the host outside the
+/// slot's filesystem, one per slot under a root the operator names.
+///
+/// A workspace worker mounts its own slot's; a wipe of the slot empties
+/// them, so a slot handed to another member carries nothing of the
+/// previous one's.
+///
+/// ```
+/// use stratum_runner::wipe::MemberDir;
+///
+/// assert_eq!(MemberDir::MemberSkills.name(), "member-skills");
+/// assert_eq!(MemberDir::Auth.target(), "/run/stratum-wipe/member/auth");
+/// ```
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum MemberDir {
+    /// Harness credentials (`--workspace-auth-root`).
+    Auth,
+    /// Package and build caches (`--workspace-cache-root`).
+    Cache,
+    /// Member-made, unreviewed skills (`--workspace-member-skills-root`).
+    MemberSkills,
+}
+
+impl MemberDir {
+    /// Every member directory, in the order a report lists them.
+    pub const ALL: [Self; 3] = [Self::Auth, Self::Cache, Self::MemberSkills];
+
+    /// The name in `--member-dirs` and in a report's `directories`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::Cache => "cache",
+            Self::MemberSkills => "member-skills",
+        }
+    }
+
+    /// Where the runner mounts the directory in a wipe or check container.
+    pub const fn target(self) -> &'static str {
+        match self {
+            Self::Auth => "/run/stratum-wipe/member/auth",
+            Self::Cache => "/run/stratum-wipe/member/cache",
+            Self::MemberSkills => "/run/stratum-wipe/member/member-skills",
+        }
+    }
+}
+
+/// The member directories `wipe-slot` and `check-slot` act on as well as
+/// the slot. With no `--member-dirs` they act on the slot alone, whatever
+/// the paths say.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct MemberDirArgs {
+    /// The member directories to act on, by name, separated by commas.
+    /// Only a directory named here is opened.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub member_dirs: Vec<MemberDir>,
+    /// The credential directory, when `auth` is named.
+    #[arg(long, default_value = MemberDir::Auth.target())]
+    pub auth_dir: PathBuf,
+    /// The cache directory, when `cache` is named.
+    #[arg(long, default_value = MemberDir::Cache.target())]
+    pub cache_dir: PathBuf,
+    /// The member skill store, when `member-skills` is named.
+    #[arg(long, default_value = MemberDir::MemberSkills.target())]
+    pub member_skills_dir: PathBuf,
+}
+
+impl Default for MemberDirArgs {
+    /// No directory named, and each path at its mount target: what the
+    /// subcommand alone parses to.
+    fn default() -> Self {
+        Self {
+            member_dirs: Vec::new(),
+            auth_dir: MemberDir::Auth.target().into(),
+            cache_dir: MemberDir::Cache.target().into(),
+            member_skills_dir: MemberDir::MemberSkills.target().into(),
+        }
+    }
+}
+
+impl MemberDirArgs {
+    /// The directories named, each once, in [`MemberDir::ALL`]'s order,
+    /// with the path of each.
+    fn named(&self) -> Vec<(MemberDir, &Path)> {
+        MemberDir::ALL
+            .into_iter()
+            .filter(|dir| self.member_dirs.contains(dir))
+            .map(|dir| {
+                let path = match dir {
+                    MemberDir::Auth => &self.auth_dir,
+                    MemberDir::Cache => &self.cache_dir,
+                    MemberDir::MemberSkills => &self.member_skills_dir,
+                };
+                (dir, path.as_path())
+            })
+            .collect()
+    }
+}
+
 /// The paths `wipe-slot` and `check-slot` act on. The defaults are the
 /// mount targets the runner gives its one-off containers, so the container
-/// command is the subcommand alone.
+/// command is the subcommand alone, or the subcommand and `--member-dirs`.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct SlotArgs {
     /// The slot's root directory.
@@ -182,6 +316,116 @@ pub struct SlotArgs {
     /// it and mounts it.
     #[arg(long, default_value = WIPE_REPORT_TARGET)]
     pub report: PathBuf,
+    /// The member directories to act on as well.
+    #[command(flatten)]
+    pub member: MemberDirArgs,
+}
+
+/// What `check-slot` found in one member directory. It changed nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryCheck {
+    /// Which directory.
+    pub name: MemberDir,
+    /// The entries in the directory, counted as a slot's are. `None` when
+    /// it could not be read, which the runner treats as not empty.
+    pub entries: Option<u64>,
+    /// The permission bits of the directory itself.
+    pub root_mode: u32,
+    /// As [`CheckReport::root_attributes`], for the directory itself.
+    pub root_attributes: Option<u64>,
+    /// As [`CheckReport::root_flags`], for the directory itself.
+    pub root_flags: Option<u32>,
+}
+
+impl DirectoryCheck {
+    /// Returns `true` when the directory is shown to hold nothing of a
+    /// previous member's: no entry, mode [`SLOT_ROOT_MODE`] exactly, and
+    /// no extended attribute, ACL or inode flag its owner could set. A
+    /// result that does not say reads as not empty.
+    ///
+    /// ```
+    /// use stratum_runner::wipe::{DirectoryCheck, MemberDir};
+    ///
+    /// let mut found = DirectoryCheck {
+    ///     name: MemberDir::Cache,
+    ///     entries: Some(0),
+    ///     root_mode: 0o700,
+    ///     root_attributes: Some(0),
+    ///     root_flags: Some(0),
+    /// };
+    /// assert!(found.carries_nothing());
+    /// found.entries = Some(1);
+    /// assert!(!found.carries_nothing());
+    /// found.entries = None;
+    /// assert!(!found.carries_nothing());
+    /// ```
+    pub fn carries_nothing(&self) -> bool {
+        self.entries == Some(0)
+            && self.root_mode == SLOT_ROOT_MODE
+            && self.root_attributes == Some(0)
+            && self.root_flags == Some(0)
+    }
+}
+
+/// What `wipe-slot` did in one member directory.
+///
+/// [`Report::parse`] holds it to the rule a [`WipeReport`] is held to:
+/// `emptied` with no blocked entry, `blocked` with at least one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryWipe {
+    /// Which directory.
+    pub name: MemberDir,
+    /// How emptying it ended.
+    pub outcome: WipeOutcome,
+    /// The entries this run removed from it.
+    pub entries_removed: u64,
+    /// The entry the walk stopped at, relative to the directory; empty
+    /// when `emptied`.
+    pub blocked: Vec<BlockedEntry>,
+}
+
+impl DirectoryWipe {
+    /// The result of a walk that emptied the directory.
+    pub fn emptied(name: MemberDir, entries_removed: u64) -> Self {
+        Self {
+            name,
+            outcome: WipeOutcome::Emptied,
+            entries_removed,
+            blocked: Vec::new(),
+        }
+    }
+
+    /// The result of a walk that stopped at `entry`.
+    pub fn blocked(name: MemberDir, entries_removed: u64, entry: BlockedEntry) -> Self {
+        Self {
+            name,
+            outcome: WipeOutcome::Blocked,
+            entries_removed,
+            blocked: vec![entry],
+        }
+    }
+
+    /// Whether the outcome and the blocked entries agree.
+    fn is_consistent(&self) -> bool {
+        match self.outcome {
+            WipeOutcome::Emptied => self.blocked.is_empty(),
+            WipeOutcome::Blocked => !self.blocked.is_empty(),
+        }
+    }
+}
+
+/// Whether every name in `names` appears once.
+fn each_once(names: impl Iterator<Item = MemberDir>) -> bool {
+    let mut seen = Vec::new();
+    for name in names {
+        if seen.contains(&name) {
+            return false;
+        }
+        seen.push(name);
+    }
+    true
 }
 
 /// What `check-slot` found. It changed nothing.
@@ -219,6 +463,10 @@ pub struct CheckReport {
     /// treats as not clean.
     #[serde(default)]
     pub root_flags: Option<u32>,
+    /// What each member directory asked for holds; absent from the file
+    /// when none was asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<DirectoryCheck>,
 }
 
 impl CheckReport {
@@ -283,6 +531,11 @@ pub struct WipeReport {
     /// filesystem it sees at the slot itself.
     #[serde(default)]
     pub fsid: Option<String>,
+    /// What was done in each member directory asked for; absent from the
+    /// file when none was asked for. `outcome`, `entries_removed` and
+    /// `blocked` above describe the slot alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<DirectoryWipe>,
 }
 
 impl WipeReport {
@@ -296,6 +549,7 @@ impl WipeReport {
             blocked: Vec::new(),
             f_type: None,
             fsid: None,
+            directories: Vec::new(),
         }
     }
 
@@ -309,6 +563,7 @@ impl WipeReport {
             blocked: vec![entry],
             f_type: None,
             fsid: None,
+            directories: Vec::new(),
         }
     }
 
@@ -358,7 +613,8 @@ pub enum ReportError {
     #[error("the report has an unknown version")]
     Version,
     /// A wipe report says `emptied` and names a blocked entry, or says
-    /// `blocked` and names none.
+    /// `blocked` and names none, for the slot or for a member directory;
+    /// or a report names one member directory twice.
     #[error("the wipe report contradicts itself")]
     Inconsistent,
 }
@@ -376,7 +632,7 @@ impl Report {
     /// # Errors
     ///
     /// [`ReportError`] when the content is empty, longer than
-    /// [`REPORT_MAX_BYTES`], not a report, of another version, or a wipe
+    /// [`REPORT_MAX_BYTES`], not a report, of another version, or a
     /// report that contradicts itself. No error quotes the content.
     pub fn parse(bytes: &[u8]) -> Result<Self, ReportError> {
         if bytes.is_empty() {
@@ -393,14 +649,19 @@ impl Report {
         if version != REPORT_VERSION {
             return Err(ReportError::Version);
         }
-        if let Self::Wipe(wipe) = &report {
-            let consistent = match wipe.outcome {
-                WipeOutcome::Emptied => wipe.blocked.is_empty(),
-                WipeOutcome::Blocked => !wipe.blocked.is_empty(),
-            };
-            if !consistent {
-                return Err(ReportError::Inconsistent);
+        let consistent = match &report {
+            Self::Check(check) => each_once(check.directories.iter().map(|found| found.name)),
+            Self::Wipe(wipe) => {
+                let slot = match wipe.outcome {
+                    WipeOutcome::Emptied => wipe.blocked.is_empty(),
+                    WipeOutcome::Blocked => !wipe.blocked.is_empty(),
+                };
+                slot && wipe.directories.iter().all(DirectoryWipe::is_consistent)
+                    && each_once(wipe.directories.iter().map(|done| done.name))
             }
+        };
+        if !consistent {
+            return Err(ReportError::Inconsistent);
         }
         Ok(report)
     }
@@ -495,10 +756,25 @@ fn run_wipe(args: &SlotArgs, stop_after: Option<u64>) -> ExitCode {
     };
     // The filesystem of the root the walk opened and checked, so the
     // runner can tell that what was emptied is the slot it sees.
-    let outcome = match walked.filesystem {
+    let mut outcome = match walked.filesystem {
         Some(filesystem) => outcome.on(filesystem),
         None => outcome,
     };
+    // After the slot, and whatever the slot's walk found: each tree stops
+    // at its own first entry that cannot be removed, and the rest of what
+    // the wipe was authorised to delete still goes.
+    for (name, path) in args.member.named() {
+        let walked = walk::wipe(path, &mut |_| ControlFlow::Continue(()));
+        outcome.directories.push(match walked.end {
+            walk::WalkEnd::Emptied => DirectoryWipe::emptied(name, walked.removed),
+            walk::WalkEnd::Blocked(entry) => {
+                DirectoryWipe::blocked(name, walked.removed, entry.into())
+            }
+            // The hook above never stops a walk; if one stopped, nothing
+            // is known about the directory, so nothing is reported.
+            walk::WalkEnd::Stopped => return ExitCode::from(EXIT_STOPPED),
+        });
+    }
     match report.write(&Report::Wipe(outcome)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => no_report("wipe-slot", err),
@@ -506,7 +782,13 @@ fn run_wipe(args: &SlotArgs, stop_after: Option<u64>) -> ExitCode {
 }
 
 /// `stratum-runner wipe-slot`: deletes every entry in the slot at
-/// `args.workspace_dir` and writes a [`WipeReport`] to `args.report`.
+/// `args.workspace_dir`, then every entry in each member directory named
+/// in `args.member`, and writes a [`WipeReport`] to `args.report`. A
+/// member directory is emptied by the slot's own walk, under its rules:
+/// it must belong to this user, a link in it is removed and never
+/// followed, nothing on another mount is touched, and the directory
+/// itself stays, with mode 0700 and nothing its owner could have set on
+/// its inode.
 ///
 /// Returns success whenever a report was written, whether it says
 /// `emptied` or `blocked`, and [`EXIT_NO_REPORT`] only when none could be:
@@ -531,21 +813,38 @@ pub fn wipe_main(args: &SlotArgs) -> ExitCode {
 
 /// `stratum-runner check-slot`: counts the entries of the slot at
 /// `args.workspace_dir`, reads its filesystem and writes a [`CheckReport`]
-/// to `args.report`. It modifies nothing in the slot, and repairs no
-/// permissions: a root it cannot list is reported with `entries` absent.
+/// to `args.report`, with the count of each member directory named in
+/// `args.member`. It modifies nothing, and repairs no permissions: a root
+/// it cannot list is reported with `entries` absent.
 ///
 /// Returns success whenever a report was written and [`EXIT_NO_REPORT`]
 /// only when none could be: the report file is missing, or the slot's
-/// root is not a directory that can be examined.
+/// root or a named member directory is not a directory that can be
+/// examined.
 pub fn check_main(args: &SlotArgs) -> ExitCode {
     let report = match ReportFile::open(&args.report) {
         Ok(report) => report,
         Err(err) => return no_report("check-slot", err),
     };
-    let checked = match check::check(&args.workspace_dir) {
+    let mut checked = match check::check(&args.workspace_dir) {
         Ok(checked) => checked,
         Err(err) => return no_report("check-slot", err),
     };
+    for (name, path) in args.member.named() {
+        // A member directory that cannot be examined says nothing about
+        // what it holds, as a slot's root that cannot be.
+        let found = match check::check(path) {
+            Ok(found) => found,
+            Err(err) => return no_report("check-slot", err),
+        };
+        checked.directories.push(DirectoryCheck {
+            name,
+            entries: found.entries,
+            root_mode: found.root_mode,
+            root_attributes: found.root_attributes,
+            root_flags: found.root_flags,
+        });
+    }
     match report.write(&Report::Check(checked)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => no_report("check-slot", err),
@@ -557,8 +856,8 @@ mod tests {
     use stratum_work_wire::runner::BlockedEntry;
 
     use super::{
-        reasons, CheckReport, Report, ReportError, WipeOutcome, WipeReport, REPORT_MAX_BYTES,
-        REPORT_VERSION,
+        reasons, CheckReport, DirectoryCheck, DirectoryWipe, MemberDir, Report, ReportError,
+        WipeOutcome, WipeReport, REPORT_MAX_BYTES, REPORT_VERSION,
     };
 
     fn check() -> CheckReport {
@@ -573,6 +872,7 @@ mod tests {
             fsid: Some("0123456789abcdef".to_owned()),
             root_attributes: Some(0),
             root_flags: Some(0),
+            directories: Vec::new(),
         }
     }
 
@@ -714,5 +1014,120 @@ mod tests {
             Err(ReportError::Malformed),
             "an unknown member in a check report"
         );
+    }
+    /// A report that was asked for no member directory is the file of
+    /// before: these bytes were written by the runner before the member
+    /// existed, so a reader that does not know it still reads them.
+    #[test]
+    fn a_report_without_member_directories_is_byte_for_byte_the_report_of_before() {
+        assert_eq!(
+            String::from_utf8(Report::Wipe(WipeReport::emptied(3)).to_json()).expect("text"),
+            r#"{"mode":"wipe","version":1,"outcome":"emptied","entries_removed":3,"blocked":[],"f_type":null,"fsid":null}"#,
+            "a wipe report"
+        );
+        assert_eq!(
+            String::from_utf8(Report::Wipe(WipeReport::blocked(17, entry())).to_json())
+                .expect("text"),
+            r#"{"mode":"wipe","version":1,"outcome":"blocked","entries_removed":17,"blocked":[{"path":"a/b","reason":"mount_point"}],"f_type":null,"fsid":null}"#,
+            "a blocked wipe report"
+        );
+        assert_eq!(
+            String::from_utf8(Report::Check(check()).to_json()).expect("text"),
+            r#"{"mode":"check","version":1,"entries":0,"root_uid":65532,"root_mode":448,"f_type":61267,"total_bytes":1182793728,"avail_bytes":1077936128,"fsid":"0123456789abcdef","root_attributes":0,"root_flags":0}"#,
+            "a check report"
+        );
+    }
+
+    #[test]
+    fn a_report_with_member_directories_round_trips_and_reads_the_documented_shape() {
+        let mut wipe = WipeReport::emptied(3);
+        wipe.directories = vec![
+            DirectoryWipe::emptied(MemberDir::Auth, 7),
+            DirectoryWipe::blocked(
+                MemberDir::Cache,
+                2,
+                BlockedEntry {
+                    path: "a/b".to_owned(),
+                    reason: reasons::NOT_OWNED.to_owned(),
+                },
+            ),
+        ];
+        let mut checked = check();
+        checked.directories = vec![DirectoryCheck {
+            name: MemberDir::MemberSkills,
+            entries: Some(4),
+            root_mode: 0o700,
+            root_attributes: Some(0),
+            root_flags: Some(0),
+        }];
+        for report in [Report::Wipe(wipe.clone()), Report::Check(checked)] {
+            assert_eq!(
+                Report::parse(&report.to_json()),
+                Ok(report.clone()),
+                "round trip of {report:?}"
+            );
+        }
+        // The shape in the module's documentation. The slot's own outcome
+        // is `emptied` while a directory's is `blocked`: the two are told
+        // apart, and the runner frees the slot on neither alone.
+        assert_eq!(
+            Report::parse(
+                br#"{"mode":"wipe","version":1,"outcome":"emptied","entries_removed":3,"blocked":[],"directories":[{"name":"auth","outcome":"emptied","entries_removed":7,"blocked":[]},{"name":"cache","outcome":"blocked","entries_removed":2,"blocked":[{"path":"a/b","reason":"not_owned"}]}]}"#
+            ),
+            Ok(Report::Wipe(wipe)),
+            "the documented wipe shape"
+        );
+        match Report::parse(
+            br#"{"mode":"check","version":1,"entries":0,"root_uid":65532,"root_mode":448,"f_type":61267,"total_bytes":1,"avail_bytes":1,"directories":[{"name":"member-skills","entries":null,"root_mode":448,"root_attributes":null,"root_flags":null}]}"#,
+        ) {
+            Ok(Report::Check(report)) => {
+                assert_eq!(report.directories.len(), 1, "one directory");
+                assert_eq!(report.directories[0].name, MemberDir::MemberSkills);
+                assert!(
+                    !report.directories[0].carries_nothing(),
+                    "a directory that could not be read is not shown empty"
+                );
+            }
+            other => panic!("expected a check report, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_report_whose_member_directories_do_not_hold_together_is_never_read() {
+        let cases: [(&[u8], ReportError, &str); 6] = [
+            (
+                br#"{"mode":"wipe","version":1,"outcome":"emptied","entries_removed":1,"blocked":[],"directories":[{"name":"auth","outcome":"emptied","entries_removed":1,"blocked":[{"path":"a","reason":"not_owned"}]}]}"#,
+                ReportError::Inconsistent,
+                "a directory emptied that names a blocked entry",
+            ),
+            (
+                br#"{"mode":"wipe","version":1,"outcome":"emptied","entries_removed":1,"blocked":[],"directories":[{"name":"auth","outcome":"blocked","entries_removed":1,"blocked":[]}]}"#,
+                ReportError::Inconsistent,
+                "a directory blocked that names no entry",
+            ),
+            (
+                br#"{"mode":"wipe","version":1,"outcome":"emptied","entries_removed":1,"blocked":[],"directories":[{"name":"auth","outcome":"emptied","entries_removed":1,"blocked":[]},{"name":"auth","outcome":"emptied","entries_removed":0,"blocked":[]}]}"#,
+                ReportError::Inconsistent,
+                "one directory twice in a wipe report",
+            ),
+            (
+                br#"{"mode":"check","version":1,"entries":0,"root_uid":1,"root_mode":448,"f_type":1,"total_bytes":1,"avail_bytes":1,"directories":[{"name":"cache","entries":0,"root_mode":448,"root_attributes":0,"root_flags":0},{"name":"cache","entries":9,"root_mode":448,"root_attributes":0,"root_flags":0}]}"#,
+                ReportError::Inconsistent,
+                "one directory twice in a check report",
+            ),
+            (
+                br#"{"mode":"wipe","version":1,"outcome":"emptied","entries_removed":1,"blocked":[],"directories":[{"name":"home","outcome":"emptied","entries_removed":1,"blocked":[]}]}"#,
+                ReportError::Malformed,
+                "a directory the runner has no name for",
+            ),
+            (
+                br#"{"mode":"wipe","version":1,"outcome":"emptied","entries_removed":1,"blocked":[],"directories":[{"name":"auth","outcome":"emptied","entries_removed":1,"blocked":[],"extra":1}]}"#,
+                ReportError::Malformed,
+                "an unknown member in a directory's result",
+            ),
+        ];
+        for (bytes, expected, what) in cases {
+            assert_eq!(Report::parse(bytes), Err(expected), "{what}");
+        }
     }
 }

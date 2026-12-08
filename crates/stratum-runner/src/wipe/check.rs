@@ -117,5 +117,6 @@ pub(super) fn check(workspace: &Path) -> io::Result<CheckReport> {
         fsid: filesystem_id(&root),
         root_attributes,
         root_flags,
+        directories: Vec::new(),
     })
 }

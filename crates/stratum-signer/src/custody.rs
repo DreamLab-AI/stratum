@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::backup::ExportError;
 use crate::export::{self, exported};
+use crate::keylock::KeyLock;
 use crate::keys::{
     valid_installation, valid_origin, AppKeyMeta, AppRecord, KeysDir, KeysError, Record,
     MAX_APP_KEYS,
@@ -231,11 +232,13 @@ impl KeyChange {
 /// key operation accepts it. Application keys each sit behind their own
 /// lock: a state change writes and syncs the record under that lock before
 /// it answers, and a signature checks state and window under the same lock
-/// at the moment it is made.
+/// at the moment it is made. On that lock administration goes first: a
+/// disable, or a window opened or closed, waits for the one signature being
+/// made and never for the signing requests waiting behind it.
 pub struct Custody {
     dir: KeysDir,
     node: KeyMaterial,
-    apps: RwLock<BTreeMap<DidNostr, Arc<Mutex<AppKey>>>>,
+    apps: RwLock<BTreeMap<DidNostr, Arc<KeyLock<AppKey>>>>,
     /// The highest revision each key destroyed by this process was
     /// destroyed at. In memory only: keystore version 2 unlinks the record
     /// and has no place to keep it. One entry per key this process held or
@@ -305,7 +308,7 @@ impl Custody {
                     destroyed: false,
                     halted: false,
                 };
-                (pk, Arc::new(Mutex::new(key)))
+                (pk, Arc::new(KeyLock::new(key)))
             })
             .collect();
         Ok(Self {
@@ -343,7 +346,7 @@ impl Custody {
     }
 
     /// Looks up an application key. The node key is never found here.
-    fn app(&self, pk: &DidNostr) -> Option<Arc<Mutex<AppKey>>> {
+    fn app(&self, pk: &DidNostr) -> Option<Arc<KeyLock<AppKey>>> {
         self.apps
             .read()
             .expect("key table lock poisoned")
@@ -386,7 +389,7 @@ impl Custody {
             origin: request.origin.clone(),
         };
         let _create = self.create.lock().expect("create lock poisoned");
-        let existing: Vec<Arc<Mutex<AppKey>>> = self
+        let existing: Vec<Arc<KeyLock<AppKey>>> = self
             .apps
             .read()
             .expect("key table lock poisoned")
@@ -394,7 +397,7 @@ impl Custody {
             .map(Arc::clone)
             .collect();
         for entry in &existing {
-            let key = entry.lock().expect("key lock poisoned");
+            let key = entry.lock();
             if key.destroyed || key.record.meta.installation != meta.installation {
                 continue;
             }
@@ -443,7 +446,7 @@ impl Custody {
         let rev = record.rev;
         self.apps.write().expect("key table lock poisoned").insert(
             pk,
-            Arc::new(Mutex::new(AppKey {
+            Arc::new(KeyLock::new(AppKey {
                 record,
                 windows: BTreeMap::new(),
                 destroyed: false,
@@ -504,7 +507,7 @@ impl Custody {
         let Some(entry) = self.app(pk) else {
             return self.change_absent_key(pk, change, rev);
         };
-        let mut key = entry.lock().expect("key lock poisoned");
+        let mut key = entry.lock();
         if key.destroyed {
             // Destroyed while this request waited for the lock; its
             // tombstone was recorded before the entry was dropped.
@@ -658,7 +661,7 @@ impl Custody {
             return Err(Refusal::unknown_key());
         }
         let entry = self.app(pk).ok_or_else(Refusal::unknown_key)?;
-        let mut key = entry.lock().expect("key lock poisoned");
+        let mut key = entry.lock();
         if key.destroyed {
             return Err(Refusal::unknown_key());
         }
@@ -706,11 +709,7 @@ impl Custody {
             return Err(Refusal::unknown_key());
         }
         if let Some(entry) = self.app(pk) {
-            entry
-                .lock()
-                .expect("key lock poisoned")
-                .windows
-                .remove(&lease);
+            entry.lock().windows.remove(&lease);
         }
         Ok(self.boot)
     }
@@ -724,7 +723,7 @@ impl Custody {
     /// holding it can cause.
     pub fn list_keys(&self) -> KeyListResponse {
         let now = self.now();
-        let entries: Vec<Arc<Mutex<AppKey>>> = self
+        let entries: Vec<Arc<KeyLock<AppKey>>> = self
             .apps
             .read()
             .expect("key table lock poisoned")
@@ -733,7 +732,7 @@ impl Custody {
             .collect();
         let mut keys = Vec::with_capacity(entries.len());
         for entry in entries {
-            let mut key = entry.lock().expect("key lock poisoned");
+            let mut key = entry.lock();
             if key.destroyed {
                 continue;
             }
@@ -804,7 +803,9 @@ impl Custody {
             return Err(Refusal::key_disabled());
         }
         let entry = self.app(&request.pk).ok_or_else(Refusal::key_disabled)?;
-        let key = entry.lock().expect("key lock poisoned");
+        // Behind any administrator: a disable waits for the signature
+        // being made, never for the requests queued here.
+        let key = entry.lock_to_sign();
         if key.destroyed {
             return Err(Refusal::key_disabled());
         }
@@ -908,7 +909,7 @@ impl Custody {
                     return Err(Refusal::unknown_key());
                 }
                 let entry = self.app(&pk).ok_or_else(Refusal::unknown_key)?;
-                let key = entry.lock().expect("key lock poisoned");
+                let key = entry.lock();
                 if key.destroyed {
                     return Err(Refusal::unknown_key());
                 }
@@ -943,17 +944,14 @@ impl Custody {
                 "no export recipient is configured",
             ));
         }
-        let entries: Vec<Arc<Mutex<AppKey>>> = self
+        let entries: Vec<Arc<KeyLock<AppKey>>> = self
             .apps
             .read()
             .expect("key table lock poisoned")
             .values()
             .map(Arc::clone)
             .collect();
-        let guards: Vec<_> = entries
-            .iter()
-            .map(|entry| entry.lock().expect("key lock poisoned"))
-            .collect();
+        let guards: Vec<_> = entries.iter().map(|entry| entry.lock()).collect();
         let records: Vec<&AppRecord> = guards
             .iter()
             .filter(|key| !key.destroyed)

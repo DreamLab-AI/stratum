@@ -35,7 +35,7 @@ use tokio::sync::oneshot;
 use super::{blocking, capture_logs, daemon, did, image, lease, logs, node, raw, request, BRIDGE};
 use crate::backend::ContainerSpec;
 use crate::fake::{FakeBackend, FakeCgroup};
-use crate::profile::{build_spec, expected, mount_workspace, JOB_USER};
+use crate::profile::{build_spec, expected, mount_workspace, oneoff_spec, OneOffSources, JOB_USER};
 use crate::refusal::Refusal;
 use crate::server::{bind_socket, serve};
 use crate::service::{Runner, RunnerConfig, StartError, WorkspaceExtras};
@@ -49,7 +49,8 @@ use crate::slots::{
 };
 use crate::validate::Ceilings;
 use crate::wipe::{
-    CheckReport, Filesystem, Report, ReportError, WipeReport, REPORT_MAX_BYTES, REPORT_VERSION,
+    CheckReport, DirectoryCheck, DirectoryWipe, Filesystem, MemberDir, MemberDirArgs, Report,
+    ReportError, SlotArgs, WipeReport, REPORT_MAX_BYTES, REPORT_VERSION,
 };
 
 const TOTAL: u64 = 1_182_793_728;
@@ -64,6 +65,9 @@ type JsonChange<'a> = (&'a str, &'a dyn Fn(&mut serde_json::Value));
 
 /// A named change to a container spec.
 type SpecChange<'a> = (&'a str, &'a dyn Fn(&mut ContainerSpec));
+
+/// A change to what a check found in a member directory, and its name.
+type DirectoryChange<'a> = (&'a dyn Fn(&mut DirectoryCheck), &'a str);
 
 /// The image of wipe and check containers in these tests.
 fn wipe_image() -> ImageId {
@@ -94,6 +98,7 @@ fn check_report(entries: Option<u64>) -> CheckReport {
         fsid: Some(FSID.to_owned()),
         root_attributes: Some(0),
         root_flags: Some(0),
+        directories: Vec::new(),
     }
 }
 
@@ -1781,6 +1786,7 @@ fn e3b_28_the_real_probe_and_check_slot_agree_about_one_filesystem() {
     let code = crate::wipe::check_main(&crate::wipe::SlotArgs {
         workspace_dir: slot,
         report: report.clone(),
+        member: crate::wipe::MemberDirArgs::default(),
     });
     assert_eq!(
         format!("{code:?}"),
@@ -3629,4 +3635,668 @@ async fn a_workspace_without_the_member_store_option_has_no_mount_and_no_variabl
     let targets: Vec<&str> = specs[0].mounts.iter().map(|m| m.target.as_str()).collect();
     assert_eq!(targets, ["/workspace"], "the slot alone");
     assert!(specs[0].env.expose().is_empty(), "{:?}", specs[0].env);
+}
+
+// ---------------------------------------------------------------------
+// Member directories: a wipe empties them, and a slot is not handed on
+// with anything in them
+// ---------------------------------------------------------------------
+
+const AUTH_ROOT: &str = "/var/lib/stratum-auth";
+const CACHE_ROOT: &str = "/var/lib/stratum-cache";
+const SKILLS_ROOT: &str = "/var/lib/stratum-skills-member";
+
+/// A runner configured with all three member directory roots.
+fn all_roots() -> WorkspaceExtras {
+    WorkspaceExtras {
+        auth_root: Some(AUTH_ROOT.to_owned()),
+        cache_root: Some(CACHE_ROOT.to_owned()),
+        member_skills_root: Some(SKILLS_ROOT.to_owned()),
+        ..WorkspaceExtras::default()
+    }
+}
+
+/// A wipe container that emptied the slot of `in_slot` entries and says
+/// `directories` of the member directories.
+fn wipe_saying(in_slot: u64, directories: Vec<DirectoryWipe>) -> Act {
+    let mut report = WipeReport::emptied(in_slot);
+    report.directories = directories;
+    Act::report(&Report::Wipe(report))
+}
+
+/// A check container that found the slot empty and says `directories` of
+/// the member directories.
+fn check_saying(directories: Vec<DirectoryCheck>) -> Act {
+    let mut report = check_report(Some(0));
+    report.directories = directories;
+    Act::report(&Report::Check(report))
+}
+
+/// What a check finds in a member directory that holds nothing.
+fn nothing_in(name: MemberDir) -> DirectoryCheck {
+    DirectoryCheck {
+        name,
+        entries: Some(0),
+        root_mode: 0o700,
+        root_attributes: Some(0),
+        root_flags: Some(0),
+    }
+}
+
+/// The mounts of a one-off container after the slot and the report:
+/// `(target, source, read-only)`.
+fn member_mounts(spec: &ContainerSpec) -> Vec<(&str, &str, bool)> {
+    spec.mounts[2..]
+        .iter()
+        .map(|mount| {
+            (
+                mount.target.as_str(),
+                mount.source.as_str(),
+                mount.read_only,
+            )
+        })
+        .collect()
+}
+
+fn kept_for(site: &Site, slot: &str, owner: DidNostr, generation: u64) {
+    let kept = site.marker(slot).expect("the marker is kept");
+    assert_eq!(
+        kept.identity(),
+        Some(SlotMarker { owner, generation }),
+        "still the owner's"
+    );
+    assert!(kept.wipe_begun_at.is_some(), "and records the wipe");
+}
+
+#[tokio::test]
+async fn a_wipe_container_is_given_the_slots_own_member_directories_and_told_their_names() {
+    let site = Site::new();
+    let runner = site.workspace_runner(all_roots()).await;
+    site.plant_marker(&marker_for("slot1", did(2), 3));
+    site.set_wipe(wipe_saying(
+        5,
+        MemberDir::ALL
+            .map(|name| DirectoryWipe::emptied(name, 1))
+            .to_vec(),
+    ));
+    runner
+        .wipe("slot1", &expect(did(2), 3))
+        .await
+        .expect("wiped");
+
+    let specs = site.backend.created_specs();
+    assert_eq!(specs.len(), 1, "the wipe container alone");
+    let spec = &specs[0];
+    assert_eq!(
+        spec.cmd,
+        ["wipe-slot", "--member-dirs", "auth,cache,member-skills"],
+        "told exactly which directories it was given"
+    );
+    assert_eq!(
+        member_mounts(spec),
+        [
+            (
+                "/run/stratum-wipe/member/auth",
+                "/var/lib/stratum-auth/slot1",
+                false
+            ),
+            (
+                "/run/stratum-wipe/member/cache",
+                "/var/lib/stratum-cache/slot1",
+                false
+            ),
+            (
+                "/run/stratum-wipe/member/member-skills",
+                "/var/lib/stratum-skills-member/slot1",
+                false
+            ),
+        ],
+        "that slot's directory under each root, read-write, at its fixed path"
+    );
+    assert!(
+        !spec
+            .mounts
+            .iter()
+            .any(|mount| mount.source.ends_with("slot0")
+                || [AUTH_ROOT, CACHE_ROOT, SKILLS_ROOT].contains(&mount.source.as_str())),
+        "never another slot's directory, never a root itself: {:?}",
+        spec.mounts
+    );
+    // In every other respect it is the wipe container of a runner without
+    // member directories.
+    let report = format!("{}/markers/reports/slot1.json", site.root().display());
+    let plain = oneoff_spec(
+        &node(),
+        SlotRole::Wipe,
+        "slot1",
+        &wipe_image(),
+        OneOffSources {
+            slot: &site.source("slot1"),
+            report: &report,
+            member_dirs: &[],
+        },
+    );
+    let mut rest = spec.clone();
+    rest.cmd.truncate(1);
+    rest.mounts.truncate(2);
+    assert_eq!(expected(&rest), expected(&plain), "the same profile");
+    assert_eq!(
+        (&rest.name, &rest.cmd, &rest.labels, rest.env.names()),
+        (&plain.name, &plain.cmd, &plain.labels, plain.env.names()),
+        "the same name, command, labels and (no) environment"
+    );
+
+    // A runner with one root gives only that one.
+    let site = Site::new();
+    let runner = site
+        .workspace_runner(WorkspaceExtras {
+            cache_root: Some(format!("{CACHE_ROOT}/")),
+            ..WorkspaceExtras::default()
+        })
+        .await;
+    site.plant_marker(&marker_for("slot0", did(2), 3));
+    site.set_wipe(wipe_saying(
+        0,
+        vec![DirectoryWipe::emptied(MemberDir::Cache, 0)],
+    ));
+    runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect("wiped");
+    let specs = site.backend.created_specs();
+    assert_eq!(specs[0].cmd, ["wipe-slot", "--member-dirs", "cache"]);
+    assert_eq!(
+        member_mounts(&specs[0]),
+        [(
+            "/run/stratum-wipe/member/cache",
+            "/var/lib/stratum-cache/slot0",
+            false
+        )],
+        "the one configured"
+    );
+}
+
+#[tokio::test]
+async fn a_wipe_frees_the_slot_only_when_every_member_directory_is_reported_emptied() {
+    let site = Site::new();
+    let runner = site.workspace_runner(all_roots()).await;
+    site.plant_marker(&marker_for("slot0", did(2), 3));
+    let emptied = |name| DirectoryWipe::emptied(name, 0);
+    let stuck = |name, path: &str, reason: &str| {
+        DirectoryWipe::blocked(
+            name,
+            4,
+            BlockedEntry {
+                path: path.to_owned(),
+                reason: reason.to_owned(),
+            },
+        )
+    };
+
+    // A directory the wipe could not empty: the slot is not freed, and
+    // the entry is named as its member knew it.
+    site.set_wipe(wipe_saying(
+        5,
+        vec![
+            stuck(MemberDir::Auth, ".", "not_owned"),
+            stuck(MemberDir::Cache, "e3b29-canary-pkg/held", "mount_point"),
+            emptied(MemberDir::MemberSkills),
+        ],
+    ));
+    let refused = runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect_err("a member directory is not empty");
+    assert_refused(&refused.refusal, 409, "workspace_wipe_incomplete", None);
+    assert_eq!(
+        refused.blocked,
+        [
+            BlockedEntry {
+                path: "/workspace/.stratum-auth".to_owned(),
+                reason: "not_owned".to_owned(),
+            },
+            BlockedEntry {
+                path: "/cache/e3b29-canary-pkg/held".to_owned(),
+                reason: "mount_point".to_owned(),
+            },
+        ],
+        "each entry, under the directory's path in the workspace"
+    );
+    kept_for(&site, "slot0", did(2), 3);
+    assert!(
+        !logs().contains("e3b29-canary-pkg"),
+        "a tenant's file name is never logged"
+    );
+
+    // The slot's own entry comes first, then the directories'.
+    let mut both = WipeReport::blocked(
+        1,
+        BlockedEntry {
+            path: "in/slot".to_owned(),
+            reason: "io_error".to_owned(),
+        },
+    );
+    both.directories = vec![
+        emptied(MemberDir::Auth),
+        emptied(MemberDir::Cache),
+        stuck(MemberDir::MemberSkills, "skill/x", "io_error"),
+    ];
+    site.set_wipe(Act::report(&Report::Wipe(both)));
+    let refused = runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect_err("blocked in both");
+    let paths: Vec<&str> = refused.blocked.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["in/slot", "/var/lib/stratum-skills-member/skill/x"],
+        "a slot's entry is relative; a directory's begins with a slash"
+    );
+    kept_for(&site, "slot0", did(2), 3);
+
+    // A report that does not speak of every directory given, or speaks of
+    // one that was not, has shown nothing: a failed wipe.
+    for (act, what) in [
+        (
+            Act::emptied(5),
+            "no directory at all, as an image that does not know them writes",
+        ),
+        (
+            wipe_saying(5, vec![emptied(MemberDir::Auth), emptied(MemberDir::Cache)]),
+            "one directory missing",
+        ),
+    ] {
+        site.set_wipe(act);
+        let refused = runner
+            .wipe("slot0", &expect(did(2), 3))
+            .await
+            .expect_err(what);
+        assert_refused(&refused.refusal, 500, "wipe_failed", None);
+        assert!(refused.blocked.is_empty(), "{what}: nothing named");
+        kept_for(&site, "slot0", did(2), 3);
+    }
+
+    // Every one emptied: the slot is free, and the count is the slot's
+    // entries and the directories' together.
+    site.set_wipe(wipe_saying(
+        5,
+        vec![
+            DirectoryWipe::emptied(MemberDir::Auth, 7),
+            DirectoryWipe::emptied(MemberDir::Cache, 0),
+            DirectoryWipe::emptied(MemberDir::MemberSkills, 2),
+        ],
+    ));
+    let wiped = runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect("everything emptied");
+    assert_eq!(
+        wiped,
+        Wiped {
+            slot: "slot0".to_owned(),
+            entries_removed: 14,
+        }
+    );
+    assert_eq!(site.marker_bytes("slot0"), None, "the marker is gone");
+
+    // A runner that gave no directory does not accept a report about one.
+    let site = Site::new();
+    let runner = site.runner().await;
+    site.plant_marker(&marker_for("slot0", did(2), 3));
+    site.set_wipe(wipe_saying(5, vec![emptied(MemberDir::Cache)]));
+    let refused = runner
+        .wipe("slot0", &expect(did(2), 3))
+        .await
+        .expect_err("a directory nobody asked about");
+    assert_refused(&refused.refusal, 500, "wipe_failed", None);
+    kept_for(&site, "slot0", did(2), 3);
+}
+
+#[tokio::test]
+async fn a_reserve_refuses_a_slot_whose_member_directory_holds_anything() {
+    let site = Site::new();
+    let runner = site.workspace_runner(all_roots()).await;
+    let all_empty = || MemberDir::ALL.map(nothing_in).to_vec();
+    let with = |change: &dyn Fn(&mut DirectoryCheck)| {
+        let mut directories = all_empty();
+        change(&mut directories[1]);
+        directories
+    };
+
+    let cases: [DirectoryChange<'_>; 5] = [
+        (&|found| found.entries = Some(3), "entries"),
+        (&|found| found.entries = None, "unreadable"),
+        (
+            &|found| found.root_mode = 0o755,
+            "a mode its member widened",
+        ),
+        (
+            &|found| found.root_attributes = Some(1),
+            "an attribute on the directory",
+        ),
+        (
+            &|found| found.root_flags = None,
+            "flags that could not be read",
+        ),
+    ];
+    for (change, what) in cases {
+        site.set_check(check_saying(with(change)));
+        let refused = runner
+            .reserve("slot1", &reserve_for(did(2), 3))
+            .await
+            .expect_err(what);
+        assert_mismatch(&refused, "not_empty");
+        assert_eq!(site.marker_bytes("slot1"), None, "{what}: no marker");
+    }
+    assert!(
+        logs().contains("a member directory of the slot holds a previous member's data"),
+        "the runner's log says which kind of thing was found"
+    );
+
+    // A report that does not say what each directory holds is a failed
+    // check, which says nothing against the slot.
+    for (act, what) in [
+        (Act::check(Some(0)), "no directory at all"),
+        (
+            check_saying(vec![nothing_in(MemberDir::Auth)]),
+            "two directories missing",
+        ),
+    ] {
+        site.set_check(act);
+        let refused = runner
+            .reserve("slot1", &reserve_for(did(2), 3))
+            .await
+            .expect_err(what);
+        assert_refused(&refused, 502, "daemon_error", None);
+        assert_eq!(site.marker_bytes("slot1"), None, "{what}: no marker");
+    }
+
+    // Each empty and clean: reserved. The check container had them
+    // read-only.
+    site.set_check(check_saying(all_empty()));
+    runner
+        .reserve("slot1", &reserve_for(did(2), 3))
+        .await
+        .expect("reserved");
+    let specs = site.backend.created_specs();
+    let last = specs.last().expect("a check container");
+    assert_eq!(
+        last.cmd,
+        ["check-slot", "--member-dirs", "auth,cache,member-skills"]
+    );
+    assert_eq!(
+        member_mounts(last),
+        [
+            (
+                "/run/stratum-wipe/member/auth",
+                "/var/lib/stratum-auth/slot1",
+                true
+            ),
+            (
+                "/run/stratum-wipe/member/cache",
+                "/var/lib/stratum-cache/slot1",
+                true
+            ),
+            (
+                "/run/stratum-wipe/member/member-skills",
+                "/var/lib/stratum-skills-member/slot1",
+                true
+            ),
+        ],
+        "read-only: a check changes nothing"
+    );
+    assert!(last.mounts[0].read_only, "as the slot is");
+}
+
+/// The check that compares the daemon's view of a slot before a job
+/// mounts it concerns the slot alone: the slot is its owner's, in use, and
+/// so are its member directories.
+#[tokio::test]
+async fn the_check_before_a_job_mounts_a_slot_is_given_no_member_directory() {
+    let site = Site::new();
+    let runner = site.workspace_runner(all_roots()).await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect("the job is made");
+    let specs = site.backend.created_specs();
+    let checks: Vec<&ContainerSpec> = specs
+        .iter()
+        .filter(|spec| spec.cmd.first().map(String::as_str) == Some("check-slot"))
+        .collect();
+    assert_eq!(checks.len(), 1, "one check of the daemon's view");
+    assert_eq!(checks[0].cmd, ["check-slot"], "the subcommand alone");
+    assert_eq!(checks[0].mounts.len(), 2, "the slot and the report");
+}
+
+/// The directories a wipe empties are the directories the slot's worker
+/// mounted: the same host paths, formed in one place.
+#[tokio::test]
+async fn a_wipe_empties_the_very_directories_the_slots_worker_mounted() {
+    let site = Site::new();
+    let runner = site.workspace_runner(all_roots()).await;
+    site.plant_marker(&marker_for("slot1", did(2), 1));
+    runner
+        .ensure_workspace(&WorkspaceEnsureRequest {
+            owner: did(2),
+            generation: 1,
+            slot: "slot1".to_owned(),
+        })
+        .await
+        .expect("the workspace starts");
+    let worker = site
+        .backend
+        .created_specs()
+        .into_iter()
+        .find(|spec| spec.labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE))
+        .expect("the worker");
+    let in_worker = |target: &str| {
+        worker
+            .mounts
+            .iter()
+            .find(|mount| mount.target == target)
+            .map(|mount| mount.source.clone())
+            .expect("mounted in the worker")
+    };
+    let mounted = [
+        in_worker("/workspace/.stratum-auth"),
+        in_worker("/cache"),
+        in_worker("/var/lib/stratum-skills-member"),
+    ];
+
+    // The same runner configuration on a daemon with no container left:
+    // the member has gone, and the slot is wiped.
+    let site = Site::new();
+    let runner = site.workspace_runner(all_roots()).await;
+    site.plant_marker(&marker_for("slot1", did(2), 1));
+    site.set_wipe(wipe_saying(
+        0,
+        MemberDir::ALL
+            .map(|name| DirectoryWipe::emptied(name, 0))
+            .to_vec(),
+    ));
+    runner
+        .wipe("slot1", &expect(did(2), 1))
+        .await
+        .expect("wiped");
+    let specs = site.backend.created_specs();
+    let wipe = specs
+        .iter()
+        .find(|spec| spec.cmd.first().map(String::as_str) == Some("wipe-slot"))
+        .expect("the wipe container");
+    let emptied: Vec<&str> = member_mounts(wipe)
+        .into_iter()
+        .map(|(_, source, _)| source)
+        .collect();
+    assert_eq!(emptied, mounted, "the same three host paths");
+}
+
+/// The whole hand-over on real directories: the fake daemon runs nothing,
+/// so here its program is the runner's own `wipe-slot` and `check-slot`
+/// code, given each mount's source where a container would find its
+/// target (as `stratum-fake-docker` does).
+#[tokio::test]
+async fn a_slot_handed_to_another_member_carries_nothing_of_the_previous_members() {
+    let site = Site::new();
+    let roots = site.dir.path().join("member");
+    let outside = site.dir.path().join("outside");
+    fs::create_dir(&outside).expect("outside");
+    fs::write(outside.join("kept"), b"not the member's").expect("a file outside");
+    let extras = WorkspaceExtras {
+        auth_root: Some(roots.join("auth").display().to_string()),
+        cache_root: Some(roots.join("cache").display().to_string()),
+        member_skills_root: Some(roots.join("skills").display().to_string()),
+        ..WorkspaceExtras::default()
+    };
+    // As the operator makes them: one per slot under each root, 0700.
+    let dir_of = |kind: &str, slot: &str| roots.join(kind).join(slot);
+    for kind in ["auth", "cache", "skills"] {
+        for slot in ["slot0", "slot1"] {
+            fs::create_dir_all(dir_of(kind, slot)).expect("a member directory");
+            fs::set_permissions(dir_of(kind, slot), fs::Permissions::from_mode(0o700))
+                .expect("mode");
+        }
+    }
+    fs::set_permissions(site.root().join("slot1"), fs::Permissions::from_mode(0o700))
+        .expect("the slot's mode");
+
+    // What the first member left behind, in slot1's directories and in
+    // the slot; slot0's are another member's and must not be touched.
+    fs::write(site.root().join("slot1/notes"), b"in the slot").expect("a file");
+    fs::write(dir_of("auth", "slot1").join("env"), b"API_KEY=canary").expect("credentials");
+    fs::create_dir_all(dir_of("auth", "slot1").join("claude/sessions")).expect("a tree");
+    fs::write(
+        dir_of("auth", "slot1").join("claude/sessions/token"),
+        b"login",
+    )
+    .expect("a login");
+    fs::create_dir_all(dir_of("cache", "slot1").join("cargo/registry")).expect("a cache");
+    std::os::unix::fs::symlink(&outside, dir_of("cache", "slot1").join("escape"))
+        .expect("a link out of the cache");
+    fs::create_dir(dir_of("skills", "slot1").join("my-skill")).expect("a skill");
+    fs::write(
+        dir_of("skills", "slot1").join("my-skill/SKILL.md"),
+        b"unreviewed",
+    )
+    .expect("a skill file");
+    fs::write(dir_of("auth", "slot0").join("env"), b"OTHER=member").expect("another member's");
+
+    // The program: the real subcommands on the mounts' sources.
+    site.backend.set_program(|spec: &ContainerSpec| {
+        let command = spec.cmd.first()?.clone();
+        let source_at = |target: &str| {
+            spec.mounts
+                .iter()
+                .find(|mount| mount.target == target)
+                .map(|mount| PathBuf::from(&mount.source))
+        };
+        let named: Vec<MemberDir> = spec
+            .cmd
+            .iter()
+            .skip_while(|arg| *arg != "--member-dirs")
+            .nth(1)
+            .map(|names| {
+                names
+                    .split(',')
+                    .map(|name| {
+                        MemberDir::ALL
+                            .into_iter()
+                            .find(|dir| dir.name() == name)
+                            .expect("a member directory's name")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let or_target =
+            |dir: MemberDir| source_at(dir.target()).unwrap_or_else(|| PathBuf::from(dir.target()));
+        let args = SlotArgs {
+            workspace_dir: source_at(WORKSPACE_TARGET)?,
+            report: source_at(WIPE_REPORT_TARGET)?,
+            member: MemberDirArgs {
+                member_dirs: named,
+                auth_dir: or_target(MemberDir::Auth),
+                cache_dir: or_target(MemberDir::Cache),
+                member_skills_dir: or_target(MemberDir::MemberSkills),
+            },
+        };
+        let code = if command == "check-slot" {
+            crate::wipe::check_main(&args)
+        } else {
+            crate::wipe::wipe_main(&args)
+        };
+        Some(i64::from(code != std::process::ExitCode::SUCCESS))
+    });
+    let runner = site.workspace_runner(extras).await;
+    let listed = |dir: PathBuf| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    };
+
+    // Free, by its marker, but never wiped: it is not handed on.
+    let refused = runner
+        .reserve("slot1", &reserve_for(did(3), 1))
+        .await
+        .expect_err("the slot and its directories hold the first member's data");
+    assert_mismatch(&refused, "not_empty");
+    fs::remove_file(site.root().join("slot1/notes")).expect("empty the slot alone");
+    let refused = runner
+        .reserve("slot1", &reserve_for(did(3), 1))
+        .await
+        .expect_err("the slot is empty; its member directories are not");
+    assert_mismatch(&refused, "not_empty");
+    assert_eq!(site.marker_bytes("slot1"), None, "no marker was written");
+
+    // The authorised wipe (here, of a quarantined slot).
+    fs::write(site.root().join("slot1/notes"), b"in the slot").expect("a file");
+    let wiped = runner.wipe("slot1", &QUARANTINED).await.expect("wiped");
+    // notes; env, claude, sessions, token; cargo, registry, escape;
+    // my-skill, SKILL.md.
+    assert_eq!(wiped.entries_removed, 10, "the slot's and the directories'");
+    for kind in ["auth", "cache", "skills"] {
+        let dir = dir_of(kind, "slot1");
+        assert!(dir.is_dir(), "{kind}: the directory is kept");
+        assert!(listed(dir.clone()).is_empty(), "{kind}: and is empty");
+        assert_eq!(
+            fs::metadata(&dir).expect("metadata").permissions().mode() & 0o7777,
+            0o700,
+            "{kind}: with its mode"
+        );
+    }
+    assert!(listed(site.root().join("slot1")).is_empty(), "the slot too");
+    assert_eq!(
+        listed(outside.clone()),
+        ["kept"],
+        "the link out of the cache was removed, not followed"
+    );
+    assert_eq!(
+        listed(dir_of("auth", "slot0")),
+        ["env"],
+        "another slot's directory was never touched"
+    );
+    assert_eq!(site.marker_bytes("slot1"), None, "the slot is free");
+
+    // Now it can go to the next member.
+    runner
+        .reserve("slot1", &reserve_for(did(3), 1))
+        .await
+        .expect("reserved for the next member");
+    assert_eq!(
+        site.marker("slot1").expect("a marker").identity(),
+        Some(SlotMarker {
+            owner: did(3),
+            generation: 1
+        }),
+        "theirs"
+    );
 }

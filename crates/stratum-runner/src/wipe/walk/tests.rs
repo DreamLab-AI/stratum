@@ -15,8 +15,9 @@ use std::process::{Command, ExitCode};
 use rustix::fs::{AtFlags, IFlags, Mode, OFlags, XattrFlags};
 
 use super::super::{
-    check_main, reasons, run_wipe, wipe_main, Filesystem, Report, ReportError, SlotArgs,
-    WipeOutcome, WipeReport, EXIT_NO_REPORT, EXIT_STOPPED, STOP_AFTER_ENV,
+    check_main, reasons, run_wipe, wipe_main, DirectoryCheck, DirectoryWipe, Filesystem, MemberDir,
+    MemberDirArgs, Report, ReportError, SlotArgs, WipeOutcome, WipeReport, EXIT_NO_REPORT,
+    EXIT_STOPPED, STOP_AFTER_ENV,
 };
 use super::{
     meta_at, printable, render, seam, wipe, Blocked, Level, Meta, MountCheck, Place, Stage, Walk,
@@ -61,6 +62,31 @@ impl Slot {
         SlotArgs {
             workspace_dir: self.path.clone(),
             report: self.report.clone(),
+            member: MemberDirArgs::default(),
+        }
+    }
+
+    /// A member directory beside the slot, mode 0700 as the operator makes
+    /// it, holding nothing.
+    fn member_dir(&self, name: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
+        std::fs::create_dir(&path).expect("a member directory");
+        chmod(&path, 0o700);
+        path
+    }
+
+    /// This slot's arguments with the three member directories at `auth`,
+    /// `cache` and `skills` beside it, of which `named` are acted on.
+    fn args_with(&self, named: &[MemberDir]) -> SlotArgs {
+        SlotArgs {
+            workspace_dir: self.path.clone(),
+            report: self.report.clone(),
+            member: MemberDirArgs {
+                member_dirs: named.to_vec(),
+                auth_dir: self.dir.path().join("auth"),
+                cache_dir: self.dir.path().join("cache"),
+                member_skills_dir: self.dir.path().join("skills"),
+            },
         }
     }
 
@@ -737,6 +763,7 @@ fn e3b_29_the_stop_variable_is_honoured_only_in_a_fake_build() {
         let args = SlotArgs {
             workspace_dir: dir.join("slot"),
             report: dir.join("report.json"),
+            member: MemberDirArgs::default(),
         };
         let expected = if cfg!(feature = "fake") {
             ExitCode::from(EXIT_STOPPED)
@@ -1065,6 +1092,7 @@ fn e3b_29_check_reports_emptiness_and_the_filesystem() {
     let not_a_slot = SlotArgs {
         workspace_dir: stray,
         report: slot.report.clone(),
+        member: MemberDirArgs::default(),
     };
     assert_eq!(
         code(check_main(&not_a_slot)),
@@ -1760,6 +1788,7 @@ fn e3b_29_l3_a_wipe_report_names_the_filesystem_it_worked_on() {
     let absent = SlotArgs {
         workspace_dir: slot.dir.path().join("absent"),
         report: slot.report.clone(),
+        member: MemberDirArgs::default(),
     };
     assert_eq!(
         code(wipe_main(&absent)),
@@ -1871,4 +1900,405 @@ fn e3b_29_m1_a_moved_directory_never_takes_a_name_that_exists() {
         .join()
         .expect("the case passes");
     }
+}
+
+// ---------------------------------------------------------------------
+// Member directories: the slot's member's directories outside the slot
+// ---------------------------------------------------------------------
+
+/// The names in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("list the directory")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn mode_of(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path).expect("metadata").mode() & 0o7777
+}
+
+/// Fills `dir` with what a member leaves: a file, a nested tree, a
+/// directory made unreadable, and a link to `outside`. Returns how many
+/// entries that is.
+fn fill(dir: &Path, outside: &Path) -> u64 {
+    std::fs::write(dir.join("token"), b"secret").expect("a file");
+    std::fs::create_dir_all(dir.join("a/b/c")).expect("a/b/c");
+    std::fs::write(dir.join("a/b/c/deep"), b"deep").expect("a/b/c/deep");
+    std::fs::write(dir.join("a/side"), b"side").expect("a/side");
+    std::fs::create_dir(dir.join("locked")).expect("locked");
+    std::fs::write(dir.join("locked/inside"), b"inside").expect("locked/inside");
+    chmod(&dir.join("locked"), 0o000);
+    std::os::unix::fs::symlink(outside, dir.join("out")).expect("a link out");
+    // token, a, a/b, a/b/c, a/b/c/deep, a/side, locked, locked/inside, out
+    9
+}
+
+fn wipe_report(slot: &Slot) -> WipeReport {
+    match slot.read_report() {
+        Ok(Report::Wipe(report)) => report,
+        other => panic!("expected a wipe report, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_wipe_empties_each_member_directory_named_and_keeps_the_directory() {
+    let slot = Slot::new();
+    std::fs::write(slot.path.join("in-slot"), b"x").expect("a file in the slot");
+    let kept = slot.outside.join("kept");
+    std::fs::write(&kept, b"outside").expect("a file outside");
+    let (auth, cache, skills) = (
+        slot.member_dir("auth"),
+        slot.member_dir("cache"),
+        slot.member_dir("skills"),
+    );
+    let mut expected = Vec::new();
+    for (name, dir) in [
+        (MemberDir::Auth, &auth),
+        (MemberDir::Cache, &cache),
+        (MemberDir::MemberSkills, &skills),
+    ] {
+        // A link to a file outside, and one to the directory outside.
+        let entries = fill(dir, &kept);
+        std::os::unix::fs::symlink(&slot.outside, dir.join("out-dir")).expect("a link to a dir");
+        expected.push(DirectoryWipe::emptied(name, entries + 1));
+        // Its member widened it; a wipe gives the next member 0700.
+        chmod(dir, 0o777);
+    }
+
+    // Named out of order and one twice: each is emptied once, in the
+    // report's fixed order.
+    let args = slot.args_with(&[
+        MemberDir::MemberSkills,
+        MemberDir::Auth,
+        MemberDir::Cache,
+        MemberDir::Auth,
+    ]);
+    assert_eq!(
+        code(wipe_main(&args)),
+        code(ExitCode::SUCCESS),
+        "a report was written"
+    );
+    let report = wipe_report(&slot);
+    assert_eq!(report.outcome, WipeOutcome::Emptied, "the slot: {report:?}");
+    assert_eq!(report.entries_removed, 1, "the slot's own entry alone");
+    assert_eq!(report.directories, expected, "each directory, once");
+    assert!(slot.names().is_empty(), "the slot is empty");
+    for dir in [&auth, &cache, &skills] {
+        assert!(dir.is_dir(), "the directory itself stays: {dir:?}");
+        assert!(names_in(dir).is_empty(), "and holds nothing: {dir:?}");
+        assert_eq!(mode_of(dir), 0o700, "with the mode it is made with");
+        assert_eq!(
+            std::fs::metadata(dir).expect("metadata").uid(),
+            rustix::process::getuid().as_raw(),
+            "and its owner"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&kept).expect("still there"),
+        b"outside",
+        "a link was removed, never what it points to"
+    );
+    assert_eq!(
+        names_in(&slot.outside),
+        ["kept"],
+        "nothing outside was touched"
+    );
+
+    // A second run finds them empty and says so.
+    std::fs::write(&slot.report, b"").expect("a fresh report file");
+    assert_eq!(code(wipe_main(&args)), code(ExitCode::SUCCESS), "again");
+    let again = wipe_report(&slot);
+    assert_eq!(
+        again.directories,
+        MemberDir::ALL.map(|name| DirectoryWipe::emptied(name, 0)),
+        "emptying an empty directory is success"
+    );
+}
+
+#[test]
+fn a_member_directory_that_is_not_named_is_never_opened() {
+    let slot = Slot::new();
+    let (auth, cache) = (slot.member_dir("auth"), slot.member_dir("cache"));
+    std::fs::write(auth.join("token"), b"secret").expect("a file");
+    std::fs::write(cache.join("blob"), b"cached").expect("a file");
+
+    // Nothing named: the report of before, and both directories as they were.
+    assert_eq!(
+        code(wipe_main(&slot.args_with(&[]))),
+        code(ExitCode::SUCCESS),
+        "a report"
+    );
+    assert_eq!(
+        slot.read_report(),
+        Ok(slot.emptied(0)),
+        "no directory in it"
+    );
+    assert_eq!(names_in(&auth), ["token"], "not named, not touched");
+    assert_eq!(names_in(&cache), ["blob"], "not named, not touched");
+
+    // One named: that one alone.
+    std::fs::write(&slot.report, b"").expect("a fresh report file");
+    assert_eq!(
+        code(wipe_main(&slot.args_with(&[MemberDir::Cache]))),
+        code(ExitCode::SUCCESS),
+        "a report"
+    );
+    assert_eq!(
+        wipe_report(&slot).directories,
+        [DirectoryWipe::emptied(MemberDir::Cache, 1)],
+        "the one named"
+    );
+    assert_eq!(names_in(&auth), ["token"], "the other is still not touched");
+    assert!(names_in(&cache).is_empty(), "the one named is empty");
+}
+
+#[test]
+fn an_entry_that_cannot_be_removed_blocks_its_own_directory_and_the_rest_still_go() {
+    let slot = Slot::new();
+    std::fs::write(slot.path.join("in-slot"), b"x").expect("a file in the slot");
+    let (auth, cache, skills) = (
+        slot.member_dir("auth"),
+        slot.member_dir("cache"),
+        slot.member_dir("skills"),
+    );
+    std::fs::write(auth.join("token"), b"secret").expect("a file");
+    std::fs::write(skills.join("skill"), b"skill").expect("a file");
+    // A mount inside the cache (the seam gives the directory a mount ID of
+    // its own, as `statx` shows a mount point): never crossed.
+    let mounted = cache.join("pkg/mounted");
+    std::fs::create_dir_all(&mounted).expect("pkg/mounted");
+    std::fs::write(mounted.join("keep"), b"kept").expect("keep");
+    seam::own_mount(id_of(&mounted));
+
+    assert_eq!(
+        code(wipe_main(&slot.args_with(&MemberDir::ALL))),
+        code(ExitCode::SUCCESS),
+        "a report was written"
+    );
+    let report = wipe_report(&slot);
+    assert_eq!(report.outcome, WipeOutcome::Emptied, "the slot itself");
+    assert_eq!(report.blocked, [], "nothing blocked in the slot");
+    assert_eq!(
+        report.directories,
+        [
+            DirectoryWipe::emptied(MemberDir::Auth, 1),
+            DirectoryWipe::blocked(
+                MemberDir::Cache,
+                0,
+                Blocked {
+                    path: "pkg/mounted".to_owned(),
+                    reason: reasons::MOUNT_POINT,
+                }
+                .into()
+            ),
+            DirectoryWipe::emptied(MemberDir::MemberSkills, 1),
+        ],
+        "the cache is blocked at its mount, named relative to the cache"
+    );
+    assert_eq!(
+        std::fs::read(mounted.join("keep")).expect("still there"),
+        b"kept",
+        "nothing in the mount was touched"
+    );
+    assert!(names_in(&auth).is_empty() && names_in(&skills).is_empty());
+}
+
+#[test]
+fn a_member_directory_that_is_missing_a_link_or_another_users_is_blocked_at_its_root() {
+    let slot = Slot::new();
+    let kept = slot.outside.join("kept");
+    std::fs::write(&kept, b"outside").expect("a file outside");
+    // auth: not there at all. cache: a link to a directory outside.
+    // skills: another user's.
+    std::os::unix::fs::symlink(&slot.outside, slot.dir.path().join("cache")).expect("a link");
+    let skills = slot.member_dir("skills");
+    std::fs::write(skills.join("skill"), b"skill").expect("a file");
+    seam::foreign_owner(id_of(&skills));
+
+    assert_eq!(
+        code(wipe_main(&slot.args_with(&MemberDir::ALL))),
+        code(ExitCode::SUCCESS),
+        "a report was written"
+    );
+    let report = wipe_report(&slot);
+    assert_eq!(
+        report.outcome,
+        WipeOutcome::Emptied,
+        "the slot itself was emptied"
+    );
+    let found: Vec<(MemberDir, WipeOutcome, &str, &str)> = report
+        .directories
+        .iter()
+        .map(|done| {
+            (
+                done.name,
+                done.outcome,
+                done.blocked[0].path.as_str(),
+                done.blocked[0].reason.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                MemberDir::Auth,
+                WipeOutcome::Blocked,
+                ".",
+                reasons::IO_ERROR
+            ),
+            (
+                MemberDir::Cache,
+                WipeOutcome::Blocked,
+                ".",
+                reasons::CHANGED
+            ),
+            (
+                MemberDir::MemberSkills,
+                WipeOutcome::Blocked,
+                ".",
+                reasons::NOT_OWNED
+            ),
+        ],
+        "none is reported emptied"
+    );
+    assert_eq!(
+        names_in(&slot.outside),
+        ["kept"],
+        "the link at the directory's name was not followed"
+    );
+    assert_eq!(names_in(&skills), ["skill"], "another user's is left alone");
+}
+
+#[test]
+fn a_wipe_stopped_in_the_slot_touches_no_member_directory_and_reports_nothing() {
+    let slot = Slot::new();
+    std::fs::write(slot.path.join("in-slot"), b"x").expect("a file in the slot");
+    let auth = slot.member_dir("auth");
+    std::fs::write(auth.join("token"), b"secret").expect("a file");
+    assert_eq!(
+        code(run_wipe(&slot.args_with(&[MemberDir::Auth]), Some(0))),
+        code(ExitCode::from(EXIT_STOPPED)),
+        "stopped, as a killed container"
+    );
+    assert_eq!(slot.read_report(), Err(ReportError::Empty), "no report");
+    assert_eq!(names_in(&auth), ["token"], "the walk never reached it");
+}
+
+#[test]
+fn a_check_counts_each_member_directory_named_and_changes_nothing() {
+    let slot = Slot::new();
+    let (auth, cache) = (slot.member_dir("auth"), slot.member_dir("cache"));
+    std::fs::write(cache.join("blob"), b"cached").expect("a file");
+    std::fs::create_dir(cache.join("dir")).expect("a directory");
+    chmod(&cache, 0o755);
+
+    assert_eq!(
+        code(check_main(
+            &slot.args_with(&[MemberDir::Cache, MemberDir::Auth])
+        )),
+        code(ExitCode::SUCCESS),
+        "a report was written"
+    );
+    let Ok(Report::Check(report)) = slot.read_report() else {
+        panic!("expected a check report");
+    };
+    assert_eq!(report.entries, Some(0), "the slot itself");
+    assert_eq!(
+        report.directories,
+        [
+            DirectoryCheck {
+                name: MemberDir::Auth,
+                entries: Some(0),
+                root_mode: 0o700,
+                root_attributes: Some(0),
+                root_flags: Some(0),
+            },
+            DirectoryCheck {
+                name: MemberDir::Cache,
+                entries: Some(2),
+                root_mode: 0o755,
+                root_attributes: Some(0),
+                root_flags: Some(0),
+            },
+        ],
+        "each, in the fixed order"
+    );
+    assert!(report.directories[0].carries_nothing(), "empty and clean");
+    assert!(!report.directories[1].carries_nothing(), "two entries");
+    assert_eq!(names_in(&cache), ["blob", "dir"], "nothing was removed");
+    assert_eq!(mode_of(&cache), 0o755, "and no mode was changed");
+    assert_eq!(names_in(&auth), Vec::<String>::new(), "still empty");
+
+    // A directory that cannot be examined says nothing: no report at all,
+    // which the runner reads as a failed check, never as empty.
+    std::fs::write(&slot.report, b"").expect("a fresh report file");
+    assert_eq!(
+        code(check_main(&slot.args_with(&[MemberDir::MemberSkills]))),
+        code(ExitCode::from(EXIT_NO_REPORT)),
+        "the skill store is not there"
+    );
+    assert_eq!(slot.read_report(), Err(ReportError::Empty), "no report");
+}
+
+/// The command line the runner gives a one-off container: the subcommand
+/// alone, or with the names of the member directories it mounted.
+#[test]
+fn the_container_command_names_member_directories_and_their_paths_default_to_the_mounts() {
+    use clap::Parser as _;
+
+    #[derive(Debug, clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: SlotArgs,
+    }
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(std::iter::once("wipe-slot").chain(args.iter().copied()))
+            .map(|cli| cli.args)
+    };
+
+    let alone = parse(&[]).expect("the subcommand alone");
+    assert_eq!(
+        alone.member,
+        MemberDirArgs::default(),
+        "no directory, default paths"
+    );
+    assert_eq!(alone.workspace_dir, Path::new("/workspace"));
+
+    let named = parse(&["--member-dirs", "auth,member-skills"]).expect("two names");
+    assert_eq!(
+        named.member.member_dirs,
+        [MemberDir::Auth, MemberDir::MemberSkills]
+    );
+    assert_eq!(
+        (
+            named.member.auth_dir.as_path(),
+            named.member.cache_dir.as_path(),
+            named.member.member_skills_dir.as_path()
+        ),
+        (
+            Path::new("/run/stratum-wipe/member/auth"),
+            Path::new("/run/stratum-wipe/member/cache"),
+            Path::new("/run/stratum-wipe/member/member-skills")
+        ),
+        "where the runner mounts them"
+    );
+    // The stand-in daemon runs the command as a host process and appends
+    // the bind sources: they replace the defaults.
+    let host = parse(&["--member-dirs", "cache", "--cache-dir", "/srv/cache/slot0"])
+        .expect("a source path");
+    assert_eq!(host.member.cache_dir, Path::new("/srv/cache/slot0"));
+    assert!(
+        parse(&["--member-dirs", "home"]).is_err(),
+        "a name that is no member directory is refused, not ignored"
+    );
 }

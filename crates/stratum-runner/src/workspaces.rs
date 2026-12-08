@@ -26,6 +26,7 @@ use crate::cgroup::CgroupReader;
 use crate::profile::{workspace_container_name, workspace_spec, WorkspaceSockets, JOB_USER};
 use crate::refusal::Refusal;
 use crate::service::Runner;
+use crate::wipe::MemberDir;
 
 /// Path of the private tmux socket inside a member's workspace worker.
 pub const TMUX_SOCKET_PATH: &str = "/run/tmux/stratum.sock";
@@ -181,9 +182,12 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             )
         });
         let extras = &self.workspace_extras;
-        let per_slot = |root: &Option<String>| {
-            root.as_ref()
-                .map(|root| format!("{}/{}", root.trim_end_matches('/'), slot))
+        let member_dirs = extras.member_dirs(slot);
+        let per_slot = |wanted: MemberDir| {
+            member_dirs
+                .iter()
+                .find(|(dir, _)| *dir == wanted)
+                .map(|(_, source)| source.clone())
         };
         WorkspaceSockets {
             egress_socket: self.workspace_egress_socket.clone(),
@@ -194,10 +198,11 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             floor_file: extras.floor_file.clone(),
             // One directory per slot, as one slot per owner: the cache,
             // the credentials and the member skill store follow the slot,
-            // never another owner's.
-            cache_source: per_slot(&extras.cache_root),
-            auth_source: per_slot(&extras.auth_root),
-            member_skills_source: per_slot(&extras.member_skills_root),
+            // never another owner's. A wipe of the slot empties the same
+            // paths.
+            cache_source: per_slot(MemberDir::Cache),
+            auth_source: per_slot(MemberDir::Auth),
+            member_skills_source: per_slot(MemberDir::MemberSkills),
             extra_hosts: extras.extra_hosts.clone(),
         }
     }

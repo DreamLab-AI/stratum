@@ -60,12 +60,14 @@
 //! | `/run/stratum` | `--lease-dir <source>` | the job finds its lease socket at `<source>/pod.sock` |
 //! | `/workspace` | `--workspace-dir <source>` | a job, or `stratum-runner wipe-slot` and `check-slot`, acts on the slot's directory |
 //! | `/run/stratum-wipe/report.json` | `--report <source>` | `wipe-slot` and `check-slot` write the report file the runner made |
+//! | `/run/stratum-wipe/member/auth`, `…/cache`, `…/member-skills` | `--auth-dir <source>`, `--cache-dir <source>`, `--member-skills-dir <source>` | `wipe-slot` and `check-slot` act on the slot's member directories the runner named in `Cmd` with `--member-dirs` |
 //!
 //! A job image whose container mounts a slot must therefore accept
 //! `--workspace-dir`. A bind source may be a directory or a regular file;
 //! either must exist. The two slot targets repeat the runner's
-//! `WORKSPACE_TARGET` and `WIPE_REPORT_TARGET`: this crate does not depend
-//! on the one that defines them.
+//! `WORKSPACE_TARGET` and `WIPE_REPORT_TARGET`, and the member directory
+//! targets its `MemberDir::target`: this crate does not depend on the ones
+//! that define them.
 //!
 //! The environment is exactly the create's `Env`, plus any entries a test
 //! queued for that create with `inject-env`. The process runs in its

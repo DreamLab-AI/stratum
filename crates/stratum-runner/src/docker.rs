@@ -59,6 +59,18 @@
 //! `/run/stratum-wipe/report.json` (read-write); `"Tmpfs": {}`; and fixed limits (1 CPU,
 //! 256 MiB with no swap, 64 processes).
 //!
+//! A runner configured with member directories (`--workspace-auth-root`,
+//! `--workspace-cache-root`, `--workspace-member-skills-root`) gives a wipe
+//! container, and the check container of a reserve, one more mount for
+//! each: `<root>/<slot>` at `/run/stratum-wipe/member/auth`,
+//! `/run/stratum-wipe/member/cache` or
+//! `/run/stratum-wipe/member/member-skills`, in that order, with the
+//! slot's `"ReadOnly"`; and the command becomes
+//! `["wipe-slot", "--member-dirs", "<names, comma-separated>"]` (or
+//! `check-slot`). Nothing else differs, and with none configured the body
+//! is the one above, byte for byte. The check container that compares the
+//! daemon's view of a slot before a job mounts it never has them.
+//!
 //! **The inspect answer** is read for `Id`, `Name` (a leading `/` is
 //! dropped), `Image`, `State.Status` (`created`; `running`, `paused`,
 //! `restarting`, `stopping`; `exited`, `stopped`, `dead`, `removing`), `State.ExitCode`,
@@ -638,5 +650,105 @@ mod tests {
             body.get("Entrypoint").is_none(),
             "the image's entry point is never replaced"
         );
+    }
+
+    /// The create body of a one-off container, as canonical JSON (members
+    /// in name order), so two bodies can be compared byte for byte.
+    fn canonical_body(spec: &ContainerSpec) -> String {
+        serde_json::to_value(create_body(spec))
+            .expect("serialises")
+            .to_string()
+    }
+
+    fn oneoff(
+        role: stratum_work_wire::runner::SlotRole,
+        member_dirs: &[(crate::wipe::MemberDir, String)],
+    ) -> ContainerSpec {
+        let image: stratum_node_core::ImageId = format!("sha256:{}", "09".repeat(32))
+            .parse()
+            .expect("an image id");
+        let sources = crate::profile::OneOffSources {
+            slot: "/srv/stratum/workspaces/slot1",
+            report: "/srv/stratum/workspaces/markers/reports/slot1.json",
+            member_dirs,
+        };
+        crate::profile::oneoff_spec(&crate::tests::node(), role, "slot1", &image, sources)
+    }
+
+    /// The bodies below were recorded from the runner as it was before a
+    /// wipe knew of member directories. A runner configured with none must
+    /// go on sending exactly them.
+    #[test]
+    fn e3b_29_a_one_off_container_without_member_directories_has_the_create_body_of_before() {
+        use stratum_work_wire::runner::SlotRole;
+
+        const WIPE: &str = r#"{"Cmd":["wipe-slot"],"Env":[],"Healthcheck":{"Test":["NONE"]},"HostConfig":{"CapDrop":["ALL"],"CgroupnsMode":"private","IpcMode":"private","LogConfig":{"Type":"none"},"Memory":268435456,"MemorySwap":268435456,"Mounts":[{"ReadOnly":false,"Source":"/srv/stratum/workspaces/slot1","Target":"/workspace","Type":"bind"},{"ReadOnly":false,"Source":"/srv/stratum/workspaces/markers/reports/slot1.json","Target":"/run/stratum-wipe/report.json","Type":"bind"}],"NanoCpus":1000000000,"NetworkMode":"none","PidMode":"","PidsLimit":64,"Privileged":false,"ReadonlyRootfs":true,"RestartPolicy":{"Name":"no"},"SecurityOpt":["no-new-privileges"],"Tmpfs":{}},"Image":"sha256:0909090909090909090909090909090909090909090909090909090909090909","Labels":{"org.stratum.node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","org.stratum.profile":"wipe/1","org.stratum.role":"wipe","org.stratum.slot":"slot1"},"User":"65532:65532"}"#;
+        const CHECK: &str = r#"{"Cmd":["check-slot"],"Env":[],"Healthcheck":{"Test":["NONE"]},"HostConfig":{"CapDrop":["ALL"],"CgroupnsMode":"private","IpcMode":"private","LogConfig":{"Type":"none"},"Memory":268435456,"MemorySwap":268435456,"Mounts":[{"ReadOnly":true,"Source":"/srv/stratum/workspaces/slot1","Target":"/workspace","Type":"bind"},{"ReadOnly":false,"Source":"/srv/stratum/workspaces/markers/reports/slot1.json","Target":"/run/stratum-wipe/report.json","Type":"bind"}],"NanoCpus":1000000000,"NetworkMode":"none","PidMode":"","PidsLimit":64,"Privileged":false,"ReadonlyRootfs":true,"RestartPolicy":{"Name":"no"},"SecurityOpt":["no-new-privileges"],"Tmpfs":{}},"Image":"sha256:0909090909090909090909090909090909090909090909090909090909090909","Labels":{"org.stratum.node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","org.stratum.profile":"wipe/1","org.stratum.role":"check","org.stratum.slot":"slot1"},"User":"65532:65532"}"#;
+        assert_eq!(
+            canonical_body(&oneoff(SlotRole::Wipe, &[])),
+            WIPE,
+            "the wipe container"
+        );
+        assert_eq!(
+            canonical_body(&oneoff(SlotRole::Check, &[])),
+            CHECK,
+            "the check container"
+        );
+    }
+
+    /// With member directories the body differs from that one in two
+    /// members only: the command names them, and each is one more mount.
+    #[test]
+    fn e3b_29_member_directories_add_only_their_mounts_and_their_names_to_the_command() {
+        use stratum_work_wire::runner::SlotRole;
+
+        use crate::wipe::MemberDir;
+
+        let dirs = [
+            (MemberDir::Auth, "/var/lib/stratum-auth/slot1".to_owned()),
+            (
+                MemberDir::MemberSkills,
+                "/var/lib/stratum-skills-member/slot1".to_owned(),
+            ),
+        ];
+        for (role, command, read_only) in [
+            (SlotRole::Wipe, "wipe-slot", false),
+            (SlotRole::Check, "check-slot", true),
+        ] {
+            let plain = serde_json::to_value(create_body(&oneoff(role, &[]))).expect("serialises");
+            let with = serde_json::to_value(create_body(&oneoff(role, &dirs))).expect("serialises");
+            assert_eq!(
+                with["Cmd"],
+                serde_json::json!([command, "--member-dirs", "auth,member-skills"]),
+                "{command}: told which directories it was given"
+            );
+            let mounts = with["HostConfig"]["Mounts"].as_array().expect("mounts");
+            assert_eq!(
+                mounts[..2],
+                plain["HostConfig"]["Mounts"].as_array().expect("mounts")[..],
+                "{command}: the slot and the report first, as before"
+            );
+            assert_eq!(
+                mounts[2..],
+                [
+                    serde_json::json!({ "Type": "bind", "ReadOnly": read_only,
+                        "Source": "/var/lib/stratum-auth/slot1",
+                        "Target": "/run/stratum-wipe/member/auth" }),
+                    serde_json::json!({ "Type": "bind", "ReadOnly": read_only,
+                        "Source": "/var/lib/stratum-skills-member/slot1",
+                        "Target": "/run/stratum-wipe/member/member-skills" }),
+                ],
+                "{command}: each directory at its fixed path, written only by a wipe"
+            );
+            // Everything else is the body of before.
+            let mut rest = with.clone();
+            rest["Cmd"] = plain["Cmd"].clone();
+            rest["HostConfig"]["Mounts"] = plain["HostConfig"]["Mounts"].clone();
+            assert_eq!(rest, plain, "{command}: nothing else changed");
+            assert!(
+                with["HostConfig"].get("Binds").is_none(),
+                "Binds is never sent"
+            );
+        }
     }
 }

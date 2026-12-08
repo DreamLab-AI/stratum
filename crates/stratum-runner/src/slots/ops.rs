@@ -28,6 +28,17 @@
 //!   filesystem the marker recorded, which was required before the wipe
 //!   began; a quarantined slot is wiped as it is, so there the marker's
 //!   record is not compared.
+//! - A slot's member directories (the credential, cache and member-skill
+//!   directories the runner is configured with, kept on the host outside
+//!   the slot) are the slot's member's too. The same wipe container
+//!   empties each, and the marker is deleted only when it reported every
+//!   one of them emptied as well as the slot. A reserve writes a marker
+//!   only after its check container found each of them empty, with
+//!   nothing on its own inode. The runner cannot see those directories
+//!   (it mounts none of them), so it has no view of its own to compare:
+//!   what it relies on is that the path it names to the daemon for the
+//!   wipe is the path it names for the worker
+//!   ([`WorkspaceExtras::member_dirs`](crate::service::WorkspaceExtras::member_dirs)).
 //!
 //! # A tenant's file names
 //!
@@ -59,10 +70,10 @@ use super::marker::{Marker, MarkerRead, ReportReadError, MARKER_VERSION};
 use super::{Activity, SlotFacts, SlotStore, SlotsStartError};
 use crate::backend::{ContainerFacts, RuntimeBackend};
 use crate::cgroup::CgroupReader;
-use crate::profile::{oneoff_spec, OneOffSources};
+use crate::profile::{member_dir_worker_target, oneoff_spec, OneOffSources};
 use crate::refusal::Refusal;
 use crate::service::Runner;
-use crate::wipe::{printable, CheckReport, Report, WipeOutcome};
+use crate::wipe::{printable, CheckReport, MemberDir, Report, WipeOutcome, WipeReport};
 
 /// The `field` of a 409 `workspace_mismatch` whose marker is another
 /// owner's, another generation's, or records a wipe.
@@ -149,6 +160,17 @@ const WIPE_ELSEWHERE: Refusal = Refusal {
     status: 500,
     code: codes::WIPE_FAILED,
     message: "the wipe container did not empty the filesystem the runner sees at the slot; the slot keeps its marker",
+    field: None,
+};
+
+/// The wipe container's report does not say what it did in each member
+/// directory it was given, or says something other than emptied without
+/// naming an entry: those directories are not shown to be empty, so the
+/// slot is not handed on.
+const WIPE_DIRECTORIES_UNREPORTED: Refusal = Refusal {
+    status: 500,
+    code: codes::WIPE_FAILED,
+    message: "the wipe container did not report every member directory of the slot emptied; the slot keeps its marker",
     field: None,
 };
 
@@ -261,6 +283,46 @@ fn check_wipe_marker(found: &MarkerRead, request: &WipeRequest) -> Result<(), Re
     }
 }
 
+/// An entry a wipe stopped at in a member directory, named as its member
+/// knew it: under the path the directory has in the workspace worker.
+fn in_worker(dir: MemberDir, path: &str) -> String {
+    let target = member_dir_worker_target(dir);
+    if path == "." {
+        target.to_owned()
+    } else {
+        format!("{target}/{path}")
+    }
+}
+
+/// Every entry a wipe stopped at, in the slot and in its member
+/// directories, as the caller is told: printable, whatever wrote the
+/// report file. A path is a tenant's file name: it is never logged.
+fn blocked_entries(report: &WipeReport) -> Vec<BlockedEntry> {
+    let in_slot = report.blocked.iter().map(|entry| BlockedEntry {
+        path: printable(&entry.path),
+        reason: printable(&entry.reason),
+    });
+    let in_directories = report.directories.iter().flat_map(|done| {
+        done.blocked.iter().map(|entry| BlockedEntry {
+            path: printable(&in_worker(done.name, &entry.path)),
+            reason: printable(&entry.reason),
+        })
+    });
+    in_slot.chain(in_directories).collect()
+}
+
+/// Whether `report` says something of each of `asked`, and of nothing
+/// else. A report names no directory twice ([`Report::parse`]).
+fn reports_each(
+    reported: impl ExactSizeIterator<Item = MemberDir>,
+    asked: &[(MemberDir, String)],
+) -> bool {
+    reported.len() == asked.len() && {
+        let mut reported = reported;
+        reported.all(|name| asked.iter().any(|(dir, _)| *dir == name))
+    }
+}
+
 impl SlotStore {
     /// The slot's filesystem facts, or the refusal for a slot that cannot
     /// be examined.
@@ -276,6 +338,99 @@ impl SlotStore {
         match (config.slot_source(slot), config.report_source(slot)) {
             (Some(slot), Some(report)) => Ok((slot, report)),
             _ => Err(Refusal::not_found("no such slot")),
+        }
+    }
+
+    /// What a wipe container's report means for the slot: the answer of the
+    /// wipe, having deleted the marker only if the report shows the slot
+    /// and every one of `member_dirs` emptied, and names as the filesystem
+    /// it emptied the one the runner saw at the slot before the wipe
+    /// (`facts`) and sees now.
+    fn conclude_wipe(
+        &self,
+        slot: &str,
+        facts: &SlotFacts,
+        member_dirs: &[(MemberDir, String)],
+        report: &WipeReport,
+    ) -> Result<Wiped, SlotRefusal> {
+        // Before anything else the report says is believed: it must speak
+        // of every member directory the container was given. One that
+        // says nothing of a directory (an image that does not know them)
+        // has not shown it empty.
+        if !reports_each(report.directories.iter().map(|done| done.name), member_dirs) {
+            tracing::warn!(
+                slot,
+                "the wipe container did not report on every member directory"
+            );
+            return Err(WIPE_DIRECTORIES_UNREPORTED.into());
+        }
+        let blocked = blocked_entries(report);
+        if !blocked.is_empty() {
+            // The entry's path is a tenant's file name: not logged.
+            tracing::warn!(
+                slot,
+                in_slot = report.blocked.len(),
+                in_member_directories = blocked.len() - report.blocked.len(),
+                "the wipe stopped at an entry it could not remove"
+            );
+            return Err(SlotRefusal {
+                refusal: Refusal::code(
+                    ErrorCode::WORKSPACE_WIPE_INCOMPLETE,
+                    "the wipe stopped at an entry it could not remove; the slot keeps its marker",
+                ),
+                blocked,
+            });
+        }
+        if report
+            .directories
+            .iter()
+            .any(|done| done.outcome != WipeOutcome::Emptied)
+        {
+            return Err(WIPE_DIRECTORIES_UNREPORTED.into());
+        }
+        match report.outcome {
+            WipeOutcome::Emptied => {
+                // The marker goes only if what was emptied is the slot:
+                // the filesystem the runner saw before the wipe (which a
+                // wipe aimed at an owner required to be the marker's) and
+                // sees now. Otherwise the daemon bound something else,
+                // and the owner's data may still be in the slot.
+                let now = self.facts(slot)?;
+                let probe = self.probe();
+                if !(probe.wipe_view_agrees(facts, report) && probe.wipe_view_agrees(&now, report))
+                {
+                    tracing::warn!(
+                        slot,
+                        "the wipe container emptied another filesystem than the slot's"
+                    );
+                    return Err(WIPE_ELSEWHERE.into());
+                }
+                self.markers().delete(slot).map_err(|err| {
+                    tracing::error!(slot, error = %err, "the marker could not be deleted");
+                    internal("the slot is empty but its marker could not be deleted")
+                })?;
+                let in_directories = report
+                    .directories
+                    .iter()
+                    .fold(0_u64, |sum, done| sum.saturating_add(done.entries_removed));
+                for done in &report.directories {
+                    tracing::info!(
+                        slot,
+                        directory = done.name.name(),
+                        entries_removed = done.entries_removed,
+                        "member directory emptied"
+                    );
+                }
+                tracing::info!(slot, entries_removed = report.entries_removed, "slot wiped");
+                Ok(Wiped {
+                    slot: slot.to_owned(),
+                    entries_removed: report.entries_removed.saturating_add(in_directories),
+                })
+            }
+            // A report read as blocked names an entry, and one that names
+            // an entry was answered above; an outcome this code does not
+            // know has not shown the slot empty.
+            _ => Err(WIPE_FAILED.into()),
         }
     }
 
@@ -434,7 +589,9 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         let Some(_busy) = store.begin(slot, Activity::Check) else {
             return Err(BUSY);
         };
-        let report = self.checked(store, slot).await?;
+        // The slot alone: its member directories are its owner's own, in
+        // use, and say nothing about which filesystem the daemon binds.
+        let report = self.checked(store, slot, &[]).await?;
         if !store.probe().daemon_view_agrees(facts, &report) {
             tracing::warn!(slot, "the tenant daemon's view of the slot differs");
             return Err(mismatch(FIELD_DAEMON_VIEW_DIFFERS));
@@ -449,14 +606,21 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         Ok(())
     }
 
-    /// Runs a check container on `slot` and returns its report.
+    /// Runs a check container on `slot`, and on `member_dirs` mounted
+    /// read-only beside it, and returns its report.
     ///
     /// # Errors
     ///
     /// 409 `conflict` while a wipe container of the slot still runs; 502
     /// `daemon_error` when the check container did not finish in time (it
-    /// is then killed and removed) or left no valid report.
-    async fn checked(&self, store: &SlotStore, slot: &str) -> Result<CheckReport, Refusal> {
+    /// is then killed and removed), left no valid report, or left one that
+    /// does not say what each of `member_dirs` holds.
+    async fn checked(
+        &self,
+        store: &SlotStore,
+        slot: &str,
+        member_dirs: &[(MemberDir, String)],
+    ) -> Result<CheckReport, Refusal> {
         // A wipe container can only be here if a wipe was cut off after
         // its marker was deleted; one still running is not disturbed.
         let wipe = slot_container_name(&self.node, SlotRole::Wipe, slot);
@@ -468,7 +632,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         }
         let deadline = Instant::now() + store.timings().check_wait;
         let ended = self
-            .run_oneoff(store, SlotRole::Check, slot, deadline)
+            .run_oneoff(store, SlotRole::Check, slot, member_dirs, deadline)
             .await?;
         if matches!(ended, OneOff::TimedOut) {
             let check = slot_container_name(&self.node, SlotRole::Check, slot);
@@ -480,13 +644,24 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             tracing::warn!(slot, "the check container left no valid report");
             return Err(CHECK_FAILED);
         };
+        if !reports_each(
+            report.directories.iter().map(|found| found.name),
+            member_dirs,
+        ) {
+            tracing::warn!(
+                slot,
+                "the check container did not report on every member directory"
+            );
+            return Err(CHECK_FAILED);
+        }
         Ok(report)
     }
 
     /// `POST /v1/slots/{slot}/reserve`: checks an unmarked slot (mounted,
     /// ext4, owned by the job user, empty as a check container sees it
     /// with a root that carries no attribute, ACL, inode flag or mode a
-    /// previous owner could have left, the same filesystem in the
+    /// previous owner could have left, each member directory the runner
+    /// is configured with empty and as clean, the same filesystem in the
     /// daemon's view, at least
     /// `min_usable_bytes` usable) and writes its marker for the owner and
     /// generation. For a slot whose marker already names them it checks
@@ -495,10 +670,13 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// # Errors
     ///
     /// 404 `not_found` (no such slot); 409 `conflict` (the slot is busy);
-    /// 409 `workspace_mismatch` with `field` `marker`, `not_empty`,
-    /// `daemon_view_differs` or a [`SlotProblem`]; 409 `slot_too_small`;
-    /// 502 `daemon_error` when the check container left no report; 503 or
-    /// 502 for the daemon. No marker is written by a refused reserve.
+    /// 409 `workspace_mismatch` with `field` `marker`, `not_empty` (the
+    /// slot or one of its member directories), `daemon_view_differs` or a
+    /// [`SlotProblem`]; 409 `slot_too_small`; 502 `daemon_error` when the
+    /// check container left no report, or could not be made (a member
+    /// directory the runner is configured with must exist on the host for
+    /// every slot); 503 or 502 for the daemon. No marker is written by a
+    /// refused reserve.
     pub async fn reserve(&self, slot: &str, request: &ReserveRequest) -> Result<Reserved, Refusal> {
         let store = self.slot_store(slot)?;
         let Some(_busy) = store.begin(slot, Activity::Reserve) else {
@@ -539,7 +717,8 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         if let Some(found) = before.problem(None) {
             return Err(problem(found));
         }
-        let report = self.checked(store, slot).await?;
+        let member_dirs = self.workspace_extras.member_dirs(slot);
+        let report = self.checked(store, slot, &member_dirs).await?;
         if report.entries != Some(0) {
             return Err(mismatch(FIELD_NOT_EMPTY));
         }
@@ -553,6 +732,25 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 root_attributes = ?report.root_attributes,
                 root_flags = ?report.root_flags,
                 "the slot's root carries a previous owner's metadata"
+            );
+            return Err(mismatch(FIELD_NOT_EMPTY));
+        }
+        // A member directory is outside the slot and is its member's as
+        // the slot is: whatever one holds is the previous member's
+        // credentials, cache or unreviewed skills in a slot called free.
+        if let Some(left) = report
+            .directories
+            .iter()
+            .find(|found| !found.carries_nothing())
+        {
+            tracing::warn!(
+                slot,
+                directory = left.name.name(),
+                entries = ?left.entries,
+                root_mode = left.root_mode,
+                root_attributes = ?left.root_attributes,
+                root_flags = ?left.root_flags,
+                "a member directory of the slot holds a previous member's data"
             );
             return Err(mismatch(FIELD_NOT_EMPTY));
         }
@@ -609,9 +807,15 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         })
     }
 
-    /// `POST /v1/slots/{slot}/wipe`: deletes every entry of the slot from
-    /// a one-off container and, once that container reports the slot
-    /// emptied, deletes the marker.
+    /// `POST /v1/slots/{slot}/wipe`: deletes every entry of the slot, and
+    /// of each member directory of the slot the runner is configured with
+    /// (credentials, cache, member skills), from a one-off container and,
+    /// once that container reports the slot and every one of those
+    /// directories emptied, deletes the marker. The directories themselves
+    /// stay, for the slot's next member.
+    ///
+    /// The answer's `entries_removed` counts the slot's entries and the
+    /// member directories' together.
     ///
     /// The marker records the wipe before the container starts, so a slot
     /// whose wipe did not finish is never reserved or mounted. A call made
@@ -626,11 +830,16 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// one expected or the slot is not the filesystem to wipe; 409
     /// `workspace_in_use` while a container of the marker's or the
     /// expected owner, or one mounting the slot, exists in any state; 409
-    /// `workspace_wipe_incomplete` with the entry the wipe stopped at; 409
-    /// `wipe_running` when the wait ran out; 500 `wipe_failed` when the
-    /// container left no valid report, or reported emptying a filesystem
-    /// that is not the one the runner sees at the slot; 503 or 502 for
-    /// the daemon.
+    /// `workspace_wipe_incomplete` with the entry the wipe stopped at in
+    /// the slot and in each member directory (one in a member directory is
+    /// named under the directory's path in the workspace worker, such as
+    /// `/cache/a/b`); 409 `wipe_running` when the wait ran out; 500
+    /// `wipe_failed` when the container left no valid report, left one
+    /// that does not say every member directory was emptied, or reported
+    /// emptying a filesystem that is not the one the runner sees at the
+    /// slot; 503 or 502 for the daemon, which includes a wipe container
+    /// that could not be made because a member directory does not exist
+    /// on the host. In every one of these the slot keeps its marker.
     pub async fn wipe(&self, slot: &str, request: &WipeRequest) -> Result<Wiped, SlotRefusal> {
         let store = self.slot_store(slot)?;
         if store.activity(slot).is_some() {
@@ -694,8 +903,9 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         // A check container left by a reserve that was cut off only reads.
         self.remove_oneoff(&check).await?;
 
+        let member_dirs = self.workspace_extras.member_dirs(slot);
         let ended = self
-            .run_oneoff(store, SlotRole::Wipe, slot, deadline)
+            .run_oneoff(store, SlotRole::Wipe, slot, &member_dirs, deadline)
             .await?;
         if matches!(ended, OneOff::TimedOut) {
             return Err(WIPE_RUNNING.into());
@@ -704,55 +914,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             tracing::warn!(slot, "the wipe container left no valid report");
             return Err(WIPE_FAILED.into());
         };
-        match report.outcome {
-            WipeOutcome::Emptied => {
-                // The marker goes only if what was emptied is the slot:
-                // the filesystem the runner saw before the wipe (which a
-                // wipe aimed at an owner required to be the marker's) and
-                // sees now. Otherwise the daemon bound something else,
-                // and the owner's data may still be in the slot.
-                let now = store.facts(slot)?;
-                let probe = store.probe();
-                if !(probe.wipe_view_agrees(&facts, &report)
-                    && probe.wipe_view_agrees(&now, &report))
-                {
-                    tracing::warn!(
-                        slot,
-                        "the wipe container emptied another filesystem than the slot's"
-                    );
-                    return Err(WIPE_ELSEWHERE.into());
-                }
-                store.markers().delete(slot).map_err(|err| {
-                    tracing::error!(slot, error = %err, "the marker could not be deleted");
-                    internal("the slot is empty but its marker could not be deleted")
-                })?;
-                tracing::info!(slot, entries_removed = report.entries_removed, "slot wiped");
-                Ok(Wiped {
-                    slot: slot.to_owned(),
-                    entries_removed: report.entries_removed,
-                })
-            }
-            WipeOutcome::Blocked => {
-                // The entry's path is a tenant's file name: not logged.
-                tracing::warn!(slot, "the wipe stopped at an entry it could not remove");
-                Err(SlotRefusal {
-                    refusal: Refusal::code(
-                        ErrorCode::WORKSPACE_WIPE_INCOMPLETE,
-                        "the wipe stopped at an entry it could not remove; the slot keeps its marker",
-                    ),
-                    // Written printable by the wipe; made so again here,
-                    // whatever wrote the file.
-                    blocked: report
-                        .blocked
-                        .into_iter()
-                        .map(|entry| BlockedEntry {
-                            path: printable(&entry.path),
-                            reason: printable(&entry.reason),
-                        })
-                        .collect(),
-                })
-            }
-        }
+        store.conclude_wipe(slot, &facts, &member_dirs, &report)
     }
 
     /// Records in the slot's marker that a wipe has begun, before any
@@ -888,7 +1050,8 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         }
     }
 
-    /// Runs one wipe or check container on `slot` and reads its report.
+    /// Runs one wipe or check container on `slot`, with `member_dirs`
+    /// mounted beside it, and reads its report.
     ///
     /// Any container already holding the name is removed first: one-off
     /// containers are never reused. The report file is made fresh before
@@ -899,12 +1062,14 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         store: &SlotStore,
         role: SlotRole,
         slot: &str,
+        member_dirs: &[(MemberDir, String)],
         deadline: Instant,
     ) -> Result<OneOff, Refusal> {
         let (slot_source, report_source) = store.sources(slot)?;
         let sources = OneOffSources {
             slot: &slot_source,
             report: &report_source,
+            member_dirs,
         };
         let spec = oneoff_spec(&self.node, role, slot, store.wipe_image(), sources);
         self.remove_oneoff(&spec.name).await?;
@@ -916,6 +1081,15 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             Ok(handle) => handle,
             Err(err) => {
                 tracing::warn!(slot, role = role.as_str(), error = %err, "one-off create failed");
+                if !member_dirs.is_empty() {
+                    // The daemon's reason is never kept; this is the one
+                    // an operator can act on.
+                    tracing::warn!(
+                        slot,
+                        member_directories = member_dirs.len(),
+                        "the container mounts the slot's member directories: each must exist on the host as <root>/<slot>"
+                    );
+                }
                 self.discard_named(&spec.name).await;
                 return Err(err.into());
             }
