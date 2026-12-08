@@ -2719,6 +2719,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-floor"
+version = "0.1.0-alpha.9"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+]
+
+[[package]]
 name = "stratum-gate"
 version = "0.1.0-alpha.9"
 dependencies = [
