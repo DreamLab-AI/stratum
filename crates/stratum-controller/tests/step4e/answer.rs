@@ -680,6 +680,60 @@ fn mg21_a_slow_grant_socket_answers_unavailable() {
     assert!(elapsed < std::time::Duration::from_secs(10));
 }
 
+/// MG21: one grantor holds at most two reads at once. Three requests
+/// under one grant against a grant socket that never answers: two reach
+/// the socket and time out, the third is refused at once, and all three
+/// answer the same bytes, `unavailable`, audited `sidecar` twice and
+/// `grantor_busy` once.
+#[test]
+fn mg21_a_third_read_for_one_grantor_answers_unavailable_at_once() {
+    let timeout = std::time::Duration::from_millis(1500);
+    let g = GrantNode::start_tuned(move |options| options.with_memory_read_timeout(timeout));
+    let s = Granting::start_on(g, Behaviour::Hang);
+    let node = s.node();
+    let now = node.now();
+    let wraps: Vec<_> = (0..3u64)
+        .map(|i| {
+            let content = Signed::new(&grantee(), &s.search("notes"), now - i).content();
+            s.peer.request(node.did, content, now).0
+        })
+        .collect();
+    let elapsed: Vec<std::time::Duration> = std::thread::scope(|scope| {
+        let handles: Vec<_> = wraps
+            .iter()
+            .map(|wrap| {
+                scope.spawn(move || {
+                    let started = std::time::Instant::now();
+                    deliver(node, wrap);
+                    started.elapsed()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("delivered"))
+            .collect()
+    });
+    let quick = elapsed.iter().filter(|took| **took < timeout / 2).count();
+    assert_eq!(quick, 1, "one refused without waiting: {elapsed:?}");
+    let sent = answers(node, &s.peer);
+    assert_eq!(sent.len(), 3);
+    assert!(
+        sent.iter()
+            .all(|opened| opened.rumor.content == r#"{"v":1,"status":"unavailable"}"#),
+        "{sent:?}"
+    );
+    assert_eq!(s.socket.calls().len(), 2, "two reads reached the socket");
+    let mut reasons: Vec<String> = s
+        .memory_audit()
+        .into_iter()
+        .filter(|(action, _)| action == "memory_grant.refused")
+        .map(|(_, detail)| detail["reason"].clone())
+        .collect();
+    reasons.sort();
+    assert_eq!(reasons, ["grantor_busy", "sidecar", "sidecar"]);
+}
+
 /// MG22: an answered request writes one `memory_grant.read` record with
 /// the grant, grantee, peer, operation, namespace and count, and no
 /// query, key or content.
