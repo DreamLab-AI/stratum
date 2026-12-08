@@ -771,7 +771,7 @@ fn mg8_removing_a_member_revokes_their_grants_and_no_one_elses() {
 }
 
 #[test]
-fn a_schema_5_file_migrates_to_6_and_reads_as_5_until_then() {
+fn a_schema_5_file_migrates_through_6_and_reads_as_5_until_then() {
     let fx = fixture();
     {
         let (mut store, _) = bound(&fx.path);
@@ -780,6 +780,7 @@ fn a_schema_5_file_migrates_to_6_and_reads_as_5_until_then() {
     // Take the file back to what a Step 4a binary wrote.
     {
         let conn = raw(&fx.path);
+        crate::common::back_to_schema_6(&conn);
         conn.execute_batch(
             "DROP TABLE memory_grant; DROP TABLE memory_request_seen; \
              DROP TABLE memory_remote_request; \
@@ -808,11 +809,14 @@ fn a_schema_5_file_migrates_to_6_and_reads_as_5_until_then() {
 
     let mut store = Store::open(&fx.path).expect("open migrates");
     assert_eq!(store.schema_version(), DB_SCHEMA_VERSION, "current");
-    assert_eq!(DB_SCHEMA_VERSION, 6, "schema 6");
     let migrated = actions(&store, action::STORE_MIGRATED);
     assert_eq!(migrated.len(), 1, "one migration record");
     assert_eq!(migrated[0]["from"], "5", "from");
-    assert_eq!(migrated[0]["to"], "6", "to");
+    assert_eq!(
+        migrated[0]["to"],
+        DB_SCHEMA_VERSION.to_string(),
+        "to the current schema, through 6"
+    );
 
     let alice = did(10);
     admit_active_member(&mut store, alice, 10);

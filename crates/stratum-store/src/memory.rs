@@ -31,7 +31,7 @@ use crate::federation::{
 };
 use crate::membership::{member, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
-use crate::schema::DB_SCHEMA_VERSION;
+use crate::schema::STEP6_SCHEMA_VERSION;
 use crate::store::{mutation_detail, Store};
 
 /// The most revoked or expired grants a member's rows keep. With at most
@@ -580,7 +580,7 @@ impl Store {
         grantor: DidNostr,
         limit: usize,
     ) -> Result<Vec<MemoryGrant>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP6_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let limit = to_sql_int(u64::try_from(limit).map_err(|_| DatabaseError::out_of_range())?)?;
@@ -602,7 +602,7 @@ impl Store {
     ///
     /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
     pub fn memory_grant(&self, grant_id: EventId) -> Result<Option<MemoryGrant>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP6_SCHEMA_VERSION {
             return Ok(None);
         }
         fetch_grant(&self.conn, grant_id)
@@ -627,7 +627,7 @@ impl Store {
         grantee: DidNostr,
         now: UnixTime,
     ) -> Result<Option<MemoryGrant>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP6_SCHEMA_VERSION {
             return Ok(None);
         }
         Ok(fetch_active(&self.conn, grantor, peer, grantee)?.filter(|grant| grant.is_live(now)))
@@ -1102,7 +1102,7 @@ impl Store {
         &self,
         rumor_id: &str,
     ) -> Result<Option<MemoryRemoteRequest>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP6_SCHEMA_VERSION {
             return Ok(None);
         }
         fetch_remote(&self.conn, rumor_id)
@@ -1147,7 +1147,7 @@ impl Store {
         remote_cutoff: UnixTime,
         batch: usize,
     ) -> Result<(usize, usize), DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP6_SCHEMA_VERSION {
             return Ok((0, 0));
         }
         let batch = to_sql_int(u64::try_from(batch).map_err(|_| DatabaseError::out_of_range())?)?;

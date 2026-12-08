@@ -193,3 +193,25 @@ pub(crate) fn state(store: &Store) -> State {
         replay_rows,
     }
 }
+
+/// Takes a current file back to what the schema 6 (Step 4e) store wrote:
+/// drops everything the schema 7 migration added and writes version 6.
+/// Only for a file that holds no Step 4f data.
+pub(crate) fn back_to_schema_6(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "DROP TABLE installation_secret; DROP TABLE egress_usage; DROP TABLE egress_day;
+         ALTER TABLE installation DROP COLUMN schedule_cron;
+         ALTER TABLE installation DROP COLUMN schedule_tz;
+         ALTER TABLE installation DROP COLUMN schedule_missed;
+         ALTER TABLE installation DROP COLUMN schedule_paused;
+         ALTER TABLE installation DROP COLUMN schedule_cursor;
+         ALTER TABLE installation DROP COLUMN schedule_rev;
+         ALTER TABLE installation DROP COLUMN terms_sha256;
+         ALTER TABLE installation DROP COLUMN egress_json;
+         ALTER TABLE job DROP COLUMN scheduled_for;
+         ALTER TABLE application DROP COLUMN egress_external;
+         ALTER TABLE application DROP COLUMN egress_lan;
+         UPDATE meta SET value = 6 WHERE key = 'schema_version';",
+    )
+    .expect("back to schema 6");
+}

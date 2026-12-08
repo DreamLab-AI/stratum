@@ -31,11 +31,13 @@ use crate::db::{
     DatabaseError,
 };
 use crate::error::JobError;
-use crate::installation::{fetch_installation, InstallationState};
+use crate::installation::{fetch_installation, Installation, InstallationState};
 use crate::job::{
-    fetch_job, job_detail, next_eligible, read_job, Job, JobRef, JobState, ResultKind, MAX_ATTEMPTS,
+    fetch_job, job_detail, next_eligible, read_job, Job, JobRef, JobState, ResultKind, JOB_COLUMNS,
+    MAX_ATTEMPTS,
 };
 use crate::membership::member;
+use crate::schedule;
 use crate::schema::STEP4_SCHEMA_VERSION;
 use crate::store::Store;
 
@@ -231,6 +233,10 @@ pub struct ClaimArgs {
     /// `runner.max_concurrent_jobs`: the claim is refused when this many
     /// leases are already current, counted in the same transaction.
     pub max_current: u64,
+    /// `runner.max_concurrent_jobs_per_tenant`: the claim is refused when
+    /// the job's owner already holds this many current leases, counted in
+    /// the same transaction.
+    pub max_current_per_member: u64,
 }
 
 /// A job's result as the proxy relays it, without the lease ID.
@@ -269,7 +275,7 @@ pub enum ResultOutcome {
     /// stored acknowledgement is the bytes `respond` returned.
     Recorded {
         /// The job after the result.
-        job: Job,
+        job: Box<Job>,
         /// The acknowledgement bytes, as stored.
         ack: Vec<u8>,
     },
@@ -530,6 +536,29 @@ fn lease_detail(base: &AuditDetail, lease: &Lease) -> AuditDetail {
     detail
 }
 
+/// How many current leases `owner` holds.
+fn current_lease_count_of(conn: &Connection, owner: DidNostr) -> Result<u64, DatabaseError> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM lease WHERE owner = ?1 AND state IN ('claimed', 'started')",
+        [owner.to_string()],
+        |row| row.get(0),
+    )?;
+    from_sql_int(count, "lease count")
+}
+
+/// Whether `installation` has a current lease.
+fn installation_has_current_lease(
+    conn: &Connection,
+    installation: &str,
+) -> Result<bool, DatabaseError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM lease \
+         WHERE installation_id = ?1 AND state IN ('claimed', 'started'))",
+        [installation],
+        |row| row.get(0),
+    )?)
+}
+
 fn current_lease_count(conn: &Connection) -> Result<u64, DatabaseError> {
     let count: i64 = conn.query_row(
         "SELECT count(*) FROM lease WHERE state IN ('claimed', 'started')",
@@ -571,9 +600,7 @@ pub(crate) fn revoke_and_cancel(
         }
     }
     let sql = format!(
-        "SELECT j.id, j.installation_id, j.period, j.generation, j.state, j.attempts, \
-         j.next_eligible_at, j.outcome, j.result_resource, j.result_sha256, j.result_length, \
-         j.exit_code, j.created_at, j.updated_at, i.owner \
+        "SELECT {JOB_COLUMNS}, i.owner \
          FROM job j JOIN installation i ON i.id = j.installation_id \
          WHERE {clause} AND j.state IN ('pending', 'running') ORDER BY j.id"
     );
@@ -582,7 +609,7 @@ pub(crate) fn revoke_and_cancel(
         let rows = stmt
             .query_map([&key], |row| {
                 Ok(read_job(row).and_then(|job| {
-                    let owner: String = row.get(14)?;
+                    let owner: String = row.get(15)?;
                     Ok((job, did_from_sql(&owner)?))
                 }))
             })?
@@ -725,6 +752,85 @@ fn current_with_job(
     Ok((found, job))
 }
 
+/// The guards of [`Store::claim_lease`], all read in the caller's
+/// transaction: the job and its installation when a lease may be claimed.
+fn claimable(
+    tx: &Connection,
+    job: &str,
+    args: &ClaimArgs,
+) -> Result<(Job, Installation), JobError> {
+    if !is_record_id(&args.lease) {
+        return Err(JobError::InvalidId);
+    }
+    let found = fetch_job(tx, job)?.ok_or(JobError::UnknownJob)?;
+    if found.state() != JobState::Pending {
+        return Err(JobError::JobNotPending {
+            state: found.state(),
+        });
+    }
+    if found.attempts() >= MAX_ATTEMPTS {
+        return Err(JobError::AttemptsExhausted);
+    }
+    if let Some(at) = found.next_eligible_at() {
+        if at > args.now {
+            return Err(JobError::NotYetEligible { at });
+        }
+    }
+    let installation = fetch_installation(tx, found.installation_id())?
+        .ok_or(DatabaseError::corrupt("installation"))?;
+    if installation.state() != InstallationState::Active {
+        return Err(JobError::InstallationNotActive {
+            state: installation.state(),
+        });
+    }
+    if installation.generation() != found.generation() {
+        return Err(JobError::GenerationMismatch);
+    }
+    let owner = member(tx, installation.owner())?.ok_or(JobError::MemberNotActive)?;
+    if owner.state() != MemberState::Active || owner.generation() != found.generation() {
+        return Err(JobError::MemberNotActive);
+    }
+    let application = fetch_application(tx, installation.application_id())?
+        .ok_or(DatabaseError::corrupt("application"))?;
+    if application.state() == ApplicationState::Disabled {
+        return Err(JobError::ApplicationDisabled);
+    }
+    let key = match installation.app_pk() {
+        Some(pk) => fetch_app_key(tx, pk)?,
+        None => None,
+    };
+    let key_ok = key.is_some_and(|key| {
+        key.is_enabled()
+            && !key.is_destroyed()
+            && !key.is_destroy_pending()
+            && key.generation() == found.generation()
+    });
+    if !key_ok {
+        return Err(JobError::KeyNotEnabled);
+    }
+    if args.deadline <= args.now {
+        return Err(JobError::InvalidDeadline);
+    }
+    let current = current_lease_count(tx)?;
+    if current >= args.max_current {
+        return Err(JobError::AtCapacity { current });
+    }
+    if installation_has_current_lease(tx, found.installation_id())? {
+        return Err(JobError::InstallationBusy);
+    }
+    let held = current_lease_count_of(tx, installation.owner())?;
+    if held >= args.max_current_per_member {
+        return Err(JobError::MemberAtCapacity { current: held });
+    }
+    if schedule::is_late(tx, &found, &installation, args.now)? {
+        return Err(JobError::TooLate);
+    }
+    if fetch_lease(tx, &args.lease)?.is_some() {
+        return Err(JobError::LeaseExists);
+    }
+    Ok((found, installation))
+}
+
 impl Store {
     /// Claims a lease for a job's next attempt: lease `claimed`, job
     /// `pending → running` (controller, under the owner's lock).
@@ -740,6 +846,17 @@ impl Store {
     /// the job becomes `running`, and `lease.claimed` (actor `system`) is
     /// appended.
     ///
+    /// Three more guards, counted in the same transaction (Step 4f): the
+    /// job's installation has no current lease, whatever made its jobs
+    /// ([`JobError::InstallationBusy`]), so an installation never runs two
+    /// jobs at once; the owner holds fewer than
+    /// `args.max_current_per_member` current leases
+    /// ([`JobError::MemberAtCapacity`]); and a calendar job under the
+    /// `skip` policy that never had a lease is not claimed more than 300 s
+    /// after its scheduled time ([`JobError::TooLate`];
+    /// [`skip_late_jobs`](Self::skip_late_jobs) then records it
+    /// `skipped`).
+    ///
     /// # Errors
     ///
     /// [`JobError::InvalidId`], [`JobError::UnknownJob`],
@@ -748,68 +865,12 @@ impl Store {
     /// [`JobError::GenerationMismatch`], [`JobError::MemberNotActive`],
     /// [`JobError::ApplicationDisabled`], [`JobError::KeyNotEnabled`],
     /// [`JobError::InvalidDeadline`], [`JobError::AtCapacity`],
-    /// [`JobError::LeaseExists`] and [`JobError::Database`].
+    /// [`JobError::InstallationBusy`], [`JobError::MemberAtCapacity`],
+    /// [`JobError::TooLate`], [`JobError::LeaseExists`] and
+    /// [`JobError::Database`].
     pub fn claim_lease(&mut self, job: &str, args: &ClaimArgs) -> Result<Lease, JobError> {
         let tx = self.write()?;
-        if !is_record_id(&args.lease) {
-            return Err(JobError::InvalidId);
-        }
-        let found = fetch_job(&tx, job)?.ok_or(JobError::UnknownJob)?;
-        if found.state() != JobState::Pending {
-            return Err(JobError::JobNotPending {
-                state: found.state(),
-            });
-        }
-        if found.attempts() >= MAX_ATTEMPTS {
-            return Err(JobError::AttemptsExhausted);
-        }
-        if let Some(at) = found.next_eligible_at() {
-            if at > args.now {
-                return Err(JobError::NotYetEligible { at });
-            }
-        }
-        let installation = fetch_installation(&tx, found.installation_id())?
-            .ok_or(DatabaseError::corrupt("installation"))?;
-        if installation.state() != InstallationState::Active {
-            return Err(JobError::InstallationNotActive {
-                state: installation.state(),
-            });
-        }
-        if installation.generation() != found.generation() {
-            return Err(JobError::GenerationMismatch);
-        }
-        let owner = member(&tx, installation.owner())?.ok_or(JobError::MemberNotActive)?;
-        if owner.state() != MemberState::Active || owner.generation() != found.generation() {
-            return Err(JobError::MemberNotActive);
-        }
-        let application = fetch_application(&tx, installation.application_id())?
-            .ok_or(DatabaseError::corrupt("application"))?;
-        if application.state() == ApplicationState::Disabled {
-            return Err(JobError::ApplicationDisabled);
-        }
-        let key = match installation.app_pk() {
-            Some(pk) => fetch_app_key(&tx, pk)?,
-            None => None,
-        };
-        let key_ok = key.is_some_and(|key| {
-            key.is_enabled()
-                && !key.is_destroyed()
-                && !key.is_destroy_pending()
-                && key.generation() == found.generation()
-        });
-        if !key_ok {
-            return Err(JobError::KeyNotEnabled);
-        }
-        if args.deadline <= args.now {
-            return Err(JobError::InvalidDeadline);
-        }
-        let current = current_lease_count(&tx)?;
-        if current >= args.max_current {
-            return Err(JobError::AtCapacity { current });
-        }
-        if fetch_lease(&tx, &args.lease)?.is_some() {
-            return Err(JobError::LeaseExists);
-        }
+        let (found, installation) = claimable(&tx, job, args)?;
         let attempt = found
             .attempts()
             .checked_add(1)
@@ -1032,7 +1093,7 @@ impl Store {
         }
         tx.commit()?;
         Ok(ResultOutcome::Recorded {
-            job: updated_job,
+            job: Box::new(updated_job),
             ack,
         })
     }
@@ -1308,6 +1369,21 @@ impl Store {
              WHERE l.owner = ?1 AND l.state IN ('claimed', 'started') ORDER BY l.id"
         );
         query_leases(&self.conn, &sql, [owner.to_string()])
+    }
+
+    /// Returns the number of current leases `owner` holds: what
+    /// `runner.max_concurrent_jobs_per_tenant` bounds.
+    /// [`claim_lease`](Self::claim_lease) counts again in its own
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn current_lease_count_of(&self, owner: DidNostr) -> Result<u64, DatabaseError> {
+        if self.schema < STEP4_SCHEMA_VERSION {
+            return Ok(0);
+        }
+        current_lease_count_of(&self.conn, owner)
     }
 
     /// Returns the number of current leases: what

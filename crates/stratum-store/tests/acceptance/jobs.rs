@@ -56,6 +56,48 @@ fn create(world: &mut World, id: u32, period: u64, now: UnixTime) -> JobCreate {
         .expect("create job")
 }
 
+/// A second `active` installation of the same owner and application.
+///
+/// Since Step 4f an installation never holds two current leases (SJ18), so
+/// a test that needs two leases current at once puts the second job here.
+/// The Step 3b tests that did so within one installation were moved to it:
+/// what they check (the lease guards, the restore expiry, the outcome of a
+/// revoked attempt) does not depend on the two jobs sharing an
+/// installation.
+const SECOND_INSTALLATION: u32 = 3;
+
+fn second_installation(world: &mut World) {
+    world.active_installation(
+        did(OWNER),
+        OWNER,
+        &hex_id(1),
+        &hex_id(SECOND_INSTALLATION),
+        did(41),
+    );
+}
+
+/// Creates job `id` for `period` of the second installation.
+fn created_on_second(world: &mut World, id: u32, period: u64, now: UnixTime) {
+    let generation = generation(&world.store);
+    let made = world
+        .store
+        .create_job(
+            &NewJob {
+                id: hex_id(id),
+                installation: hex_id(SECOND_INSTALLATION),
+                period,
+            },
+            generation,
+            Actor::System,
+            now,
+        )
+        .expect("create job");
+    assert!(
+        matches!(made, JobCreate::Created(_)),
+        "job {id} must be created"
+    );
+}
+
 fn created(world: &mut World, id: u32, period: u64, now: UnixTime) {
     assert!(
         matches!(create(world, id, period, now), JobCreate::Created(_)),
@@ -201,8 +243,9 @@ fn e3b_20_one_job_per_period_and_skips() {
 #[test]
 fn e3b_19_claim_guards_write_nothing() {
     let mut world = world();
+    second_installation(&mut world);
     created(&mut world, 10, 1, at(200));
-    created(&mut world, 11, 2, at(200));
+    created_on_second(&mut world, 11, 2, at(200));
 
     let before = snapshot(world.store.path());
     let mut full = claim(hex_id(50), at(210));
@@ -306,7 +349,7 @@ fn e3b_19_claim_refuses_disabled_key_and_application() {
     assert!(
         world
             .store
-            .eligible_jobs(at(210), 10)
+            .eligible_jobs(at(210), 10, 4)
             .expect("eligible")
             .is_empty(),
         "must be empty"
@@ -365,7 +408,7 @@ fn e3b_19_three_attempts_with_backoff() {
     assert!(
         world
             .store
-            .eligible_jobs(at(249), 10)
+            .eligible_jobs(at(249), 10, 4)
             .expect("eligible")
             .is_empty(),
         "must be empty"
@@ -382,7 +425,7 @@ fn e3b_19_three_attempts_with_backoff() {
     assert_eq!(
         world
             .store
-            .eligible_jobs(at(250), 10)
+            .eligible_jobs(at(250), 10, 4)
             .expect("eligible")
             .len(),
         1
@@ -1024,8 +1067,9 @@ fn e3b_19_insufficient_storage_fails_at_once() {
 #[test]
 fn e3b_18_restore_expires_current_leases() {
     let mut world = world();
+    second_installation(&mut world);
     created(&mut world, 10, 1, at(200));
-    created(&mut world, 11, 2, at(200));
+    created_on_second(&mut world, 11, 2, at(200));
     let started = launch(&mut world, 10, 50, at(210));
     let claimed = world
         .store
@@ -1330,8 +1374,9 @@ fn e3b_15_limits_not_applied_fails_the_attempt_with_its_own_outcome() {
     // A job revoked while running names no outcome: its last attempt was
     // cancelled, not refused for its limits. A pending job keeps the
     // outcome of its last attempt.
+    second_installation(&mut world);
     created(&mut world, 11, 2, at(500));
-    created(&mut world, 12, 3, at(500));
+    created_on_second(&mut world, 12, 3, at(500));
     let lease = world
         .store
         .claim_lease(&hex_id(11), &claim(hex_id(53), at(501)))
@@ -1388,7 +1433,7 @@ fn a_pending_job_above_a_lowered_ceiling_fails_with_its_cause() {
     assert!(
         world
             .store
-            .eligible_jobs(at(10_000), 10)
+            .eligible_jobs(at(10_000), 10, 4)
             .expect("eligible")
             .is_empty(),
         "a failed job is never claimed"

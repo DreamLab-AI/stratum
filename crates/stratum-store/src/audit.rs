@@ -167,6 +167,14 @@ pub mod action {
     pub const MEMORY_GRANT_READ: &str = "memory_grant.read";
     /// A federated memory request was refused, with the local reason.
     pub const MEMORY_GRANT_REFUSED: &str = "memory_grant.refused";
+    /// The owner set, paused or resumed an installation's calendar
+    /// schedule (Step 4f): the old and new text, the policy, paused or not.
+    pub const INSTALLATION_SCHEDULE_CHANGED: &str = "installation.schedule_changed";
+    /// Occurrences of a calendar schedule passed without a job (Step 4f):
+    /// the first, the last, the count (to 1 000, then `more`) and the
+    /// reason, one of `downtime`, `overlap`, `suspended`, `key_disabled`.
+    /// One record however many passed.
+    pub const SCHEDULE_MISSED: &str = "schedule.missed";
 
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.

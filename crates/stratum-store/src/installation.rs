@@ -7,7 +7,8 @@
 //! | `pending_consent` | `active`, grant `consented` | [`Store::consent_installation`] | `consent.recorded`, `workspace.reserved` (a workspace installation without a slot yet), `key.enabled` |
 //! | `pending_consent`, `active` | `withdrawn`, grant `withdrawn` | [`Store::withdraw_installation`] | `installation.withdrawn`, `key.disabled`, `lease.revoked`, `job.cancelled` |
 //! | grant `withdrawn` | grant `cleanup_reported` | [`Store::report_cleanup`] | `grant.cleanup_reported` |
-//! | `active` (key with `restore`) | `active` | [`Store::resume_installation_after_restore`] | `installation.resumed`, `key.enabled` when the reason set empties |
+//! | `active` (key with `restore`) | `active` | [`Store::resume_installation_after_restore`] | `installation.resumed`, `schedule.missed` (a calendar schedule that passed occurrences meanwhile), `key.enabled` when the reason set empties |
+//! | `pending_consent`, `active` (calendar schedule) | the same | [`Store::change_installation_schedule`] | `installation.schedule_changed` |
 //! | `pending_consent`, `active` | `removed` | [`Store::remove_member`] | `installation.removed` |
 //!
 //! `withdrawn` and `removed` are terminal; a `withdrawn` installation stays
@@ -27,7 +28,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use stratum_node_core::{DidNostr, MemberState, UnixTime};
+use stratum_node_core::{
+    CalendarSchedule, DidNostr, MemberState, MissedPolicy, UnixTime, MIN_CALENDAR_GAP_SECS,
+};
 
 use crate::app_key::{self, fetch_app_key, AppKey, KeyDisableReason, NewAppKey};
 use crate::application::{fetch_application, is_record_id, ApplicationState};
@@ -41,7 +44,8 @@ use crate::job::{job_counts, operation_text, JobCounts, JobRef};
 use crate::lease::{revoke_and_cancel, LeaseRef, Scope};
 use crate::membership::{member, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
-use crate::schema::STEP4_SCHEMA_VERSION;
+use crate::schedule::{self, MissedReason};
+use crate::schema::{DB_SCHEMA_VERSION, STEP4_SCHEMA_VERSION};
 use crate::slot::{self, Reservation, WorkspaceSlot};
 use crate::store::{mutation_detail, Store};
 
@@ -189,10 +193,128 @@ pub struct NewInstallation {
     pub id: String,
     /// The application.
     pub application: String,
-    /// 0 (manual only) or 300 to 604800 seconds.
+    /// 0 (manual only, or a calendar schedule) or 300 to 604800 seconds.
     pub schedule_secs: u64,
     /// The workspace mode.
     pub workspace_mode: WorkspaceMode,
+    /// A calendar schedule (Step 4f); `schedule_secs` must then be 0.
+    pub calendar: Option<NewCalendar>,
+}
+
+/// The calendar schedule of a new installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCalendar {
+    /// The schedule, already parsed.
+    pub schedule: CalendarSchedule,
+    /// What becomes of missed occurrences.
+    pub missed: MissedPolicy,
+}
+
+/// The bounds a schedule is checked against, from the node's configuration
+/// and the application's manifest. The store holds the manifest as opaque
+/// text, so the caller reads both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleBounds {
+    /// The smallest gap between two runs, in seconds: the larger of the
+    /// node's `limits.job_min_interval_secs` and the manifest's
+    /// `schedule.min_interval_secs`. The store never accepts less than
+    /// [`MIN_CALENDAR_GAP_SECS`] whatever is given here.
+    pub min_gap_secs: u64,
+    /// The manifest says `"missed": "skip"`: only the `skip` policy is
+    /// accepted, and no interval schedule, which always runs late.
+    pub skip_only: bool,
+}
+
+impl ScheduleBounds {
+    /// No bound beyond the fixed [`MIN_CALENDAR_GAP_SECS`].
+    pub const NONE: Self = Self {
+        min_gap_secs: 0,
+        skip_only: false,
+    };
+
+    /// The floor in force: never below [`MIN_CALENDAR_GAP_SECS`].
+    pub(crate) fn floor_secs(&self) -> u64 {
+        self.min_gap_secs.max(MIN_CALENDAR_GAP_SECS)
+    }
+
+    /// Checks an interval schedule (`schedule_secs` above 0).
+    pub(crate) fn check_interval(&self, schedule_secs: u64) -> Result<(), InstallationError> {
+        if self.skip_only {
+            return Err(InstallationError::ScheduleFixed);
+        }
+        self.check_gap(schedule_secs)
+    }
+
+    /// Checks a calendar schedule and its policy.
+    pub(crate) fn check_calendar(
+        &self,
+        schedule: &CalendarSchedule,
+        missed: MissedPolicy,
+    ) -> Result<(), InstallationError> {
+        if self.skip_only && missed != MissedPolicy::Skip {
+            return Err(InstallationError::ScheduleFixed);
+        }
+        self.check_gap(schedule.min_gap_secs())
+    }
+
+    fn check_gap(&self, gap_secs: u64) -> Result<(), InstallationError> {
+        let floor_secs = self.floor_secs();
+        if gap_secs < floor_secs {
+            return Err(InstallationError::ScheduleTooFrequent {
+                gap_secs,
+                floor_secs,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The limits [`Store::create_installation`] applies, from the node's
+/// configuration and the application's manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallBounds {
+    /// `limits.installations_per_tenant`: the most `pending_consent` and
+    /// `active` installations the member may hold once this one is made.
+    pub max_per_member: u64,
+    /// The schedule's bounds.
+    pub schedule: ScheduleBounds,
+}
+
+impl InstallBounds {
+    /// No limit on installations and no schedule bound beyond the fixed
+    /// floor: for callers with no configuration to read.
+    pub const UNBOUNDED: Self = Self {
+        max_per_member: u64::MAX,
+        schedule: ScheduleBounds::NONE,
+    };
+}
+
+/// A change to a calendar schedule ([`Store::change_installation_schedule`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScheduleChange {
+    /// Replace the schedule, and the policy when one is given.
+    Set {
+        /// The new schedule.
+        schedule: CalendarSchedule,
+        /// The new policy; `None` keeps the one in force.
+        missed: Option<MissedPolicy>,
+    },
+    /// Stop making jobs until resumed.
+    Pause,
+    /// Make jobs again, from now.
+    Resume,
+}
+
+impl ScheduleChange {
+    /// The change as the `installation.schedule_changed` record names it.
+    const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Set { .. } => "set",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+        }
+    }
 }
 
 /// One container's offered authorisation, as `stratum-node-core` renders
@@ -231,6 +353,11 @@ pub struct Installation {
     activated_at: Option<UnixTime>,
     withdrawn_at: Option<UnixTime>,
     removed_at: Option<UnixTime>,
+    calendar: Option<String>,
+    missed: MissedPolicy,
+    paused: bool,
+    cursor: Option<UnixTime>,
+    schedule_rev: u64,
 }
 
 impl Installation {
@@ -293,6 +420,52 @@ impl Installation {
     /// Returns when it was removed, if it was.
     pub fn removed_at(&self) -> Option<UnixTime> {
         self.removed_at
+    }
+
+    /// Returns the calendar schedule's five fields; `None` for a manual or
+    /// interval installation.
+    pub fn calendar(&self) -> Option<&str> {
+        self.calendar.as_deref()
+    }
+
+    /// Returns the calendar schedule, parsed; `None` for a manual or
+    /// interval installation.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`] when the stored text no longer parses.
+    pub fn calendar_schedule(&self) -> Result<Option<CalendarSchedule>, DatabaseError> {
+        self.calendar
+            .as_deref()
+            .map(|text| {
+                text.parse()
+                    .map_err(|_| DatabaseError::corrupt("schedule_cron"))
+            })
+            .transpose()
+    }
+
+    /// Returns what becomes of missed occurrences: `run_latest` for every
+    /// installation without a calendar schedule.
+    pub fn missed(&self) -> MissedPolicy {
+        self.missed
+    }
+
+    /// Returns `true` while the member has paused the calendar schedule.
+    pub fn schedule_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Returns the calendar schedule's cursor: the last occurrence
+    /// considered, or the time the schedule last started from. `None`
+    /// before consent and without a calendar schedule.
+    pub fn schedule_cursor(&self) -> Option<UnixTime> {
+        self.cursor
+    }
+
+    /// Returns how many times the schedule has been set, paused or
+    /// resumed, from 1.
+    pub fn schedule_rev(&self) -> u64 {
+        self.schedule_rev
     }
 }
 
@@ -453,11 +626,33 @@ pub enum InstallationTarget<'a> {
     Installation(&'a str),
 }
 
-const INSTALLATION_SELECT: &str = "
-SELECT id, application_id, owner, generation, schedule_secs, workspace_mode, state, app_pk,
-       created_at, activated_at, withdrawn_at, removed_at
-FROM installation
+/// The columns [`read_installation`] reads, on a schema 7 file. Every
+/// query names the table `i`.
+pub(crate) const INSTALLATION_SELECT: &str = "
+SELECT i.id, i.application_id, i.owner, i.generation, i.schedule_secs, i.workspace_mode, i.state,
+       i.app_pk, i.created_at, i.activated_at, i.withdrawn_at, i.removed_at,
+       i.schedule_cron, i.schedule_missed, i.schedule_paused, i.schedule_cursor, i.schedule_rev
+FROM installation i
 ";
+
+/// The same shape read from a schema 4 to 6 file opened read-only, which
+/// has no schedule columns: every installation there is manual or on an
+/// interval.
+const INSTALLATION_SELECT_BEFORE_V7: &str = "
+SELECT i.id, i.application_id, i.owner, i.generation, i.schedule_secs, i.workspace_mode, i.state,
+       i.app_pk, i.created_at, i.activated_at, i.withdrawn_at, i.removed_at,
+       NULL, 'run_latest', 0, NULL, 1
+FROM installation i
+";
+
+/// The installation columns for a file at `schema`.
+const fn installation_select(schema: u32) -> &'static str {
+    if schema < DB_SCHEMA_VERSION {
+        INSTALLATION_SELECT_BEFORE_V7
+    } else {
+        INSTALLATION_SELECT
+    }
+}
 
 fn read_installation(row: &Row<'_>) -> Result<Installation, DatabaseError> {
     let mode: String = row.get(5)?;
@@ -485,6 +680,17 @@ fn read_installation(row: &Row<'_>) -> Result<Installation, DatabaseError> {
             .get::<_, Option<i64>>(11)?
             .map(time_from_sql)
             .transpose()?,
+        calendar: row.get(12)?,
+        missed: row
+            .get::<_, String>(13)?
+            .parse()
+            .map_err(|_| DatabaseError::corrupt("schedule_missed"))?,
+        paused: row.get(14)?,
+        cursor: row
+            .get::<_, Option<i64>>(15)?
+            .map(time_from_sql)
+            .transpose()?,
+        schedule_rev: from_sql_int(row.get(16)?, "schedule_rev")?,
     })
 }
 
@@ -492,13 +698,22 @@ pub(crate) fn fetch_installation(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<Installation>, DatabaseError> {
-    let sql = format!("{INSTALLATION_SELECT} WHERE id = ?1");
+    fetch_installation_at(conn, DB_SCHEMA_VERSION, id)
+}
+
+/// [`fetch_installation`] for a file at `schema`.
+fn fetch_installation_at(
+    conn: &Connection,
+    schema: u32,
+    id: &str,
+) -> Result<Option<Installation>, DatabaseError> {
+    let sql = format!("{} WHERE i.id = ?1", installation_select(schema));
     conn.query_row(&sql, [id], |row| Ok(read_installation(row)))
         .optional()?
         .transpose()
 }
 
-fn query_installations(
+pub(crate) fn query_installations(
     conn: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
@@ -549,7 +764,7 @@ fn pending_paths(grants: &[GrantRecord]) -> Vec<String> {
         .collect()
 }
 
-fn installation_detail(base: &AuditDetail, installation: &Installation) -> AuditDetail {
+pub(crate) fn installation_detail(base: &AuditDetail, installation: &Installation) -> AuditDetail {
     let mut detail = base.clone();
     detail.insert("target".to_owned(), installation.id.clone());
     detail.insert(
@@ -561,13 +776,13 @@ fn installation_detail(base: &AuditDetail, installation: &Installation) -> Audit
     detail
 }
 
-fn bound_installation(mutation: &Mutation, id: &str) -> Mutation {
+pub(crate) fn bound_installation(mutation: &Mutation, id: &str) -> Mutation {
     mutation.bound_to(format!("installation:{id}"))
 }
 
 /// Checks that the signer owns `installation` and is `active` in its
 /// generation.
-fn require_owner(
+pub(crate) fn require_owner(
     tx: &Connection,
     mutation: &Mutation,
     installation: &Installation,
@@ -580,6 +795,46 @@ fn require_owner(
         return Err(InstallationError::MemberNotActive);
     }
     Ok(owner)
+}
+
+/// The detail of `installation.created`: the installation, its schedule
+/// and its workspace mode.
+fn created_detail(
+    base: &AuditDetail,
+    created: &Installation,
+    new: &NewInstallation,
+) -> AuditDetail {
+    let mut detail = installation_detail(base, created);
+    detail.insert("schedule_secs".to_owned(), new.schedule_secs.to_string());
+    if let Some(calendar) = &new.calendar {
+        detail.insert(
+            "schedule_cron".to_owned(),
+            calendar.schedule.as_str().to_owned(),
+        );
+        detail.insert("schedule_tz".to_owned(), calendar.schedule.tz().to_owned());
+        detail.insert(
+            "schedule_missed".to_owned(),
+            calendar.missed.as_str().to_owned(),
+        );
+    }
+    detail.insert(
+        "workspace".to_owned(),
+        new.workspace_mode.as_str().to_owned(),
+    );
+    detail.insert("outcome".to_owned(), "pending_consent".to_owned());
+    detail
+}
+
+/// How many installations `owner` holds that are `pending_consent` or
+/// `active`: what `limits.installations_per_tenant` bounds.
+fn live_installations_of(conn: &Connection, owner: DidNostr) -> Result<u64, DatabaseError> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM installation \
+         WHERE owner = ?1 AND state IN ('pending_consent', 'active')",
+        [owner.to_string()],
+        |row| row.get(0),
+    )?;
+    from_sql_int(count, "installation count")
 }
 
 /// Marks every `pending_consent` or `active` installation of `(owner,
@@ -640,6 +895,17 @@ impl Store {
     /// generation, schedule, workspace mode) is appended and `respond`'s
     /// response stored.
     ///
+    /// Step 4f adds three checks, each of which writes nothing when it
+    /// fails. The member may hold at most `bounds.max_per_member`
+    /// installations that are `pending_consent` or `active`, this one
+    /// included; `withdrawn` and `removed` ones do not count, and a member
+    /// already above a lowered limit keeps theirs. A calendar schedule
+    /// (`new.calendar`) excludes an interval, and is stored with its policy
+    /// and `schedule_secs` 0; its cursor is set at consent. And the
+    /// schedule, calendar or interval, must leave at least
+    /// `bounds.schedule`'s floor between two runs and respect a manifest
+    /// that forbids late runs.
+    ///
     /// The route's full answer names the key and the grant, which exist
     /// only after [`attach_installation_key`](Self::attach_installation_key);
     /// so `respond` should store what lets a replay rebuild the answer
@@ -654,12 +920,16 @@ impl Store {
     /// [`InstallationError::InvalidSchedule`],
     /// [`InstallationError::UnknownApplication`],
     /// [`InstallationError::ApplicationUnavailable`],
+    /// [`InstallationError::MemberLimit`],
+    /// [`InstallationError::ScheduleTooFrequent`],
+    /// [`InstallationError::ScheduleFixed`],
     /// [`InstallationError::OperationConflict`] and
     /// [`InstallationError::Database`].
     pub fn create_installation<F>(
         &mut self,
         mutation: &Mutation,
         new: &NewInstallation,
+        bounds: &InstallBounds,
         respond: F,
     ) -> Result<Outcome<Installation>, InstallationError>
     where
@@ -686,7 +956,8 @@ impl Store {
             return Err(InstallationError::AlreadyExists);
         }
         if new.schedule_secs != 0
-            && !(MIN_SCHEDULE_SECS..=MAX_SCHEDULE_SECS).contains(&new.schedule_secs)
+            && (new.calendar.is_some()
+                || !(MIN_SCHEDULE_SECS..=MAX_SCHEDULE_SECS).contains(&new.schedule_secs))
         {
             return Err(InstallationError::InvalidSchedule);
         }
@@ -697,10 +968,24 @@ impl Store {
                 state: application.state(),
             });
         }
+        let held = live_installations_of(&tx, owner.did())?;
+        if held >= bounds.max_per_member {
+            return Err(InstallationError::MemberLimit {
+                held,
+                limit: bounds.max_per_member,
+            });
+        }
+        match &new.calendar {
+            Some(calendar) => bounds
+                .schedule
+                .check_calendar(&calendar.schedule, calendar.missed)?,
+            None if new.schedule_secs != 0 => bounds.schedule.check_interval(new.schedule_secs)?,
+            None => {}
+        }
         tx.execute(
             "INSERT INTO installation (id, application_id, owner, generation, schedule_secs, \
-             workspace_mode, state, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending_consent', ?7)",
+             workspace_mode, state, created_at, schedule_cron, schedule_missed) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending_consent', ?7, ?8, ?9)",
             params![
                 new.id,
                 new.application,
@@ -708,19 +993,18 @@ impl Store {
                 to_sql_int(owner.generation())?,
                 to_sql_int(new.schedule_secs)?,
                 new.workspace_mode.as_str(),
-                time_to_sql(bound.now())?
+                time_to_sql(bound.now())?,
+                new.calendar.as_ref().map(|c| c.schedule.as_str()),
+                new.calendar
+                    .as_ref()
+                    .map_or(MissedPolicy::RunLatest, |c| c.missed)
+                    .as_str()
             ],
         )?;
         let created =
             fetch_installation(&tx, &new.id)?.ok_or(DatabaseError::corrupt("installation"))?;
-        let mut detail = installation_detail(&mutation_detail(&bound), &created);
-        detail.insert("schedule_secs".to_owned(), new.schedule_secs.to_string());
-        detail.insert(
-            "workspace".to_owned(),
-            new.workspace_mode.as_str().to_owned(),
-        );
+        let mut detail = created_detail(&mutation_detail(&bound), &created, new);
         detail.insert("version".to_owned(), application.version().to_owned());
-        detail.insert("outcome".to_owned(), "pending_consent".to_owned());
         audit::append(
             &tx,
             bound.now(),
@@ -938,7 +1222,9 @@ impl Store {
         let at = time_to_sql(bound.now())?;
         let changed = tx.execute(
             "UPDATE installation SET state = 'active', activated_at = ?2, consent_request = ?3, \
-             consent_event = ?4 WHERE id = ?1 AND state = 'pending_consent'",
+             consent_event = ?4, \
+             schedule_cursor = CASE WHEN schedule_cron IS NULL THEN NULL ELSE ?2 END \
+             WHERE id = ?1 AND state = 'pending_consent'",
             params![id, at, consent.request, consent.event],
         )?;
         if changed != 1 {
@@ -1203,7 +1489,10 @@ impl Store {
     /// `withdrawn` or `removed` one cannot be resumed); its key holds
     /// `restore`. `installation.resumed` is appended, then `key.enabled`
     /// if the key's reason set became empty, and `respond`'s response
-    /// stored.
+    /// stored. A calendar schedule's cursor is set to the request's time,
+    /// so no occurrence that fell while the key was disabled runs; when
+    /// any did fall, and the schedule is not paused, one `schedule.missed`
+    /// (reason `key_disabled`) is appended after `installation.resumed`.
     ///
     /// # Errors
     ///
@@ -1251,6 +1540,9 @@ impl Store {
             action::INSTALLATION_RESUMED,
             &detail,
         )?;
+        // A calendar schedule starts again from this moment: nothing that
+        // fell while the key was disabled runs.
+        schedule::restart_cursor(&tx, &found, MissedReason::KeyDisabled, bound.now())?;
         let key = app_key::clear_restore_in(
             &tx,
             actor,
@@ -1259,14 +1551,145 @@ impl Store {
             bound.now(),
         )?
         .ok_or(InstallationError::NotRestored)?;
-        let value = Resumed {
-            installation: found,
-            key,
-        };
+        let installation =
+            fetch_installation(&tx, id)?.ok_or(DatabaseError::corrupt("installation"))?;
+        let value = Resumed { installation, key };
         let response = respond(&value);
         mutation::record(&tx, &bound, action::INSTALLATION_RESUMED, &response)?;
         tx.commit()?;
         Ok(Outcome::Fresh { value, response })
+    }
+
+    /// Sets, pauses or resumes an installation's calendar schedule (the
+    /// owner, signed; Step 4f).
+    ///
+    /// In one immediate transaction: the replay check (the operation ID
+    /// bound to `installation.schedule_changed` and the installation), then
+    /// the signer must be the owner and `active` in the installation's
+    /// generation; the installation `pending_consent` or `active`; and it
+    /// must have a calendar schedule: one made manual or on an interval is
+    /// [`InstallationError::ScheduleFixed`], for it stays on that for life.
+    /// A [`ScheduleChange::Set`] is checked against `bounds` as an install
+    /// is. Then, whatever the change: `schedule_rev` rises by one and the
+    /// cursor is set to the request's time (left unset before consent), so
+    /// nothing that fell earlier runs and nothing is backfilled; a pause
+    /// stops the scheduler making jobs and a resume starts it again from
+    /// now. `installation.schedule_changed` (the change, the old and new
+    /// text, the policy, paused or not, the revision) is appended and
+    /// `respond`'s response stored. A job already made is left alone.
+    ///
+    /// # Errors
+    ///
+    /// [`InstallationError::UnknownInstallation`],
+    /// [`InstallationError::NotOwner`], [`InstallationError::MemberNotActive`],
+    /// [`InstallationError::InvalidTransition`],
+    /// [`InstallationError::ScheduleFixed`],
+    /// [`InstallationError::ScheduleTooFrequent`],
+    /// [`InstallationError::OperationConflict`] and
+    /// [`InstallationError::Database`]; each writes nothing.
+    pub fn change_installation_schedule<F>(
+        &mut self,
+        mutation: &Mutation,
+        id: &str,
+        change: &ScheduleChange,
+        bounds: &ScheduleBounds,
+        respond: F,
+    ) -> Result<Outcome<Installation>, InstallationError>
+    where
+        F: FnOnce(&Installation) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let bound = bound_installation(mutation, id);
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::INSTALLATION_SCHEDULE_CHANGED)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let found = fetch_installation(&tx, id)?.ok_or(InstallationError::UnknownInstallation)?;
+        let owner = require_owner(&tx, &bound, &found)?;
+        if !matches!(
+            found.state,
+            InstallationState::PendingConsent | InstallationState::Active
+        ) {
+            return Err(InstallationError::InvalidTransition { from: found.state });
+        }
+        let Some(old_text) = found.calendar.as_deref() else {
+            return Err(InstallationError::ScheduleFixed);
+        };
+        let (text, missed, paused) = match change {
+            ScheduleChange::Set { schedule, missed } => {
+                let missed = missed.unwrap_or(found.missed);
+                bounds.check_calendar(schedule, missed)?;
+                (schedule.as_str(), missed, found.paused)
+            }
+            ScheduleChange::Pause => (old_text, found.missed, true),
+            ScheduleChange::Resume => (old_text, found.missed, false),
+        };
+        let changed = tx.execute(
+            "UPDATE installation SET schedule_cron = ?2, schedule_missed = ?3, \
+             schedule_paused = ?4, schedule_rev = schedule_rev + 1, \
+             schedule_cursor = CASE WHEN state = 'active' THEN ?5 ELSE NULL END \
+             WHERE id = ?1 AND state IN ('pending_consent', 'active') \
+               AND schedule_cron IS NOT NULL",
+            params![id, text, missed.as_str(), paused, time_to_sql(bound.now())?],
+        )?;
+        if changed != 1 {
+            return Err(InstallationError::InvalidTransition { from: found.state });
+        }
+        let updated = fetch_installation(&tx, id)?.ok_or(DatabaseError::corrupt("installation"))?;
+        let mut detail = installation_detail(&mutation_detail(&bound), &updated);
+        detail.insert("change".to_owned(), change.as_str().to_owned());
+        detail.insert("old_cron".to_owned(), old_text.to_owned());
+        detail.insert("new_cron".to_owned(), text.to_owned());
+        detail.insert("old_missed".to_owned(), found.missed.as_str().to_owned());
+        detail.insert("missed".to_owned(), missed.as_str().to_owned());
+        detail.insert("paused".to_owned(), paused.to_string());
+        detail.insert("rev".to_owned(), updated.schedule_rev.to_string());
+        audit::append(
+            &tx,
+            bound.now(),
+            Actor::Principal(owner.did()),
+            action::INSTALLATION_SCHEDULE_CHANGED,
+            &detail,
+        )?;
+        let response = respond(&updated);
+        mutation::record(
+            &tx,
+            &bound,
+            action::INSTALLATION_SCHEDULE_CHANGED,
+            &response,
+        )?;
+        tx.commit()?;
+        Ok(Outcome::Fresh {
+            value: updated,
+            response,
+        })
+    }
+
+    /// Lists the calendar installations the scheduler considers (Step 4f):
+    /// `active`, with a calendar schedule that is not paused, whose owner
+    /// is `active` in their generation, whose application is not
+    /// `disabled`, and whose key is enabled, oldest first. Unlike an
+    /// interval installation, one whose key is disabled (after a restore,
+    /// until the owner resumes it) is not listed, so no job is made for it
+    /// to run stale later.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn calendar_installations(&self) -> Result<Vec<Installation>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "{INSTALLATION_SELECT} JOIN member m ON m.did = i.owner \
+             JOIN application a ON a.id = i.application_id \
+             JOIN app_key k ON k.pk = i.app_pk \
+             WHERE {} ORDER BY i.created_at, i.id",
+            schedule::CALENDAR_DUE
+        );
+        query_installations(&self.conn, &sql, [])
     }
 
     /// Returns the response stored for an installation operation that was
@@ -1275,7 +1698,8 @@ impl Store {
     /// operation's audit action ([`action::INSTALLATION_CREATED`],
     /// [`action::CONSENT_RECORDED`], [`action::INSTALLATION_WITHDRAWN`],
     /// [`action::GRANT_CLEANUP_REPORTED`], [`action::INSTALLATION_RESUMED`],
-    /// or [`action::JOB_CREATED`] for `run`).
+    /// [`action::INSTALLATION_SCHEDULE_CHANGED`], or
+    /// [`action::JOB_CREATED`] for `run`).
     ///
     /// # Errors
     ///
@@ -1306,7 +1730,7 @@ impl Store {
         if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
-        fetch_installation(&self.conn, id)
+        fetch_installation_at(&self.conn, self.schema, id)
     }
 
     /// Lists an owner's installations in one generation, oldest first: the
@@ -1325,7 +1749,8 @@ impl Store {
             return Ok(Vec::new());
         }
         let sql = format!(
-            "{INSTALLATION_SELECT} WHERE owner = ?1 AND generation = ?2 ORDER BY created_at, id"
+            "{} WHERE i.owner = ?1 AND i.generation = ?2 ORDER BY i.created_at, i.id",
+            installation_select(self.schema)
         );
         query_installations(
             &self.conn,
@@ -1343,7 +1768,10 @@ impl Store {
         if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
-        let sql = format!("{INSTALLATION_SELECT} ORDER BY created_at, id");
+        let sql = format!(
+            "{} ORDER BY i.created_at, i.id",
+            installation_select(self.schema)
+        );
         query_installations(&self.conn, &sql, [])
     }
 
@@ -1359,15 +1787,18 @@ impl Store {
             return Ok(Vec::new());
         }
         let sql = format!(
-            "{INSTALLATION_SELECT} WHERE state = 'pending_consent' AND app_pk IS NULL \
-             ORDER BY created_at, id"
+            "{} WHERE i.state = 'pending_consent' AND i.app_pk IS NULL \
+             ORDER BY i.created_at, i.id",
+            installation_select(self.schema)
         );
         query_installations(&self.conn, &sql, [])
     }
 
-    /// Lists the installations the scheduler runs: `active`, with a
-    /// non-zero schedule, whose owner is `active` in their generation and
-    /// whose application is not `disabled`, oldest first.
+    /// Lists the interval installations the scheduler runs: `active`, with
+    /// a non-zero `schedule_secs`, whose owner is `active` in their
+    /// generation and whose application is not `disabled`, oldest first.
+    /// Calendar installations are listed by
+    /// [`calendar_installations`](Self::calendar_installations).
     ///
     /// # Errors
     ///
@@ -1376,17 +1807,16 @@ impl Store {
         if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
-        let sql = "SELECT i.id, i.application_id, i.owner, i.generation, i.schedule_secs, \
-                   i.workspace_mode, i.state, i.app_pk, i.created_at, i.activated_at, \
-                   i.withdrawn_at, i.removed_at \
-                   FROM installation i \
-                   JOIN member m ON m.did = i.owner \
-                   JOIN application a ON a.id = i.application_id \
-                   WHERE i.state = 'active' AND i.schedule_secs > 0 \
-                     AND m.state = 'active' AND m.generation = i.generation \
-                     AND a.state <> 'disabled' \
-                   ORDER BY i.created_at, i.id";
-        query_installations(&self.conn, sql, [])
+        let sql = format!(
+            "{} JOIN member m ON m.did = i.owner \
+             JOIN application a ON a.id = i.application_id \
+             WHERE i.state = 'active' AND i.schedule_secs > 0 \
+               AND m.state = 'active' AND m.generation = i.generation \
+               AND a.state <> 'disabled' \
+             ORDER BY i.created_at, i.id",
+            installation_select(self.schema)
+        );
+        query_installations(&self.conn, &sql, [])
     }
 
     /// Lists an installation's grant rows, in manifest order.
