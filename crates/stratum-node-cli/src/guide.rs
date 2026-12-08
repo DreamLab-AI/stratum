@@ -21,12 +21,12 @@ use stratum_node_core::{DidNostr, NostrSecretKey, Sha256Digest};
 use crate::client::Client;
 use crate::error::CliError;
 use crate::exit;
-use crate::output::sanitize;
+use crate::output::{is_unprintable, sanitize};
 use crate::private_file::{self, ModePolicy, PrivateFileError};
 use crate::redact::REDACTED;
 use crate::session::{
-    invalid_preview, operation_id, readyz, request_preview, to_body, Confirmation, Session, APPLY,
-    CONFIG,
+    invalid_preview, operation_id, preview_lines, readyz, request_preview, to_body, Confirmation,
+    Session, APPLY, CONFIG,
 };
 use crate::wire::{ApplyRequest, ApplyResponse, ConfigResponse, PreviewResponse};
 
@@ -104,8 +104,9 @@ const UNCLASSIFIED: &str = "it has not been classified for guided setup";
 
 /// What the model is told, at the head of the description.
 const BRIEF: &str = "You are helping the operator of a Stratum pod node choose configuration \
-    values. This document describes every configuration field, the node's current values and \
-    what you may propose. Ask the operator what they want the node to do, then write a proposal \
+    values. This document describes every configuration field, the node's current values of \
+    the fields you may set and what you may propose. The current value of a reserved field is \
+    withheld unless the operator chose to include it (`reserved_values`). Ask the operator what they want the node to do, then write a proposal \
     file in the format under `proposal_format`. You may set only fields marked `guided: true`. \
     Fields marked `guided: false` are reserved: explain what the operator might set and why, and \
     tell them the command under `commands.reserved`; never put them in a proposal. Never ask \
@@ -114,6 +115,18 @@ const BRIEF: &str = "You are helping the operator of a Stratum pod node choose c
     proposal with the command under `commands.check`, which reports every problem and shows the \
     difference from the current configuration; nothing changes on the node until the operator \
     applies the resulting plan themselves.";
+
+/// Options for [`Session::guide_describe`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GuideDescribeOptions {
+    /// Include the current value of reserved fields (`--include-reserved`):
+    /// the public origin, the listen address, the state and backup
+    /// directories, the backup recipients and the federation switch. Left
+    /// out by default, because a model needs none of them to propose a
+    /// field it may set, and they describe the host. A secret reference is
+    /// never included.
+    pub include_reserved: bool,
+}
 
 /// Options for [`Session::guide_check`].
 #[derive(Debug, Clone, Default)]
@@ -130,14 +143,18 @@ pub struct GuideCheckOptions {
 /// Options for [`Session::guide_apply`].
 #[derive(Debug, Clone)]
 pub struct GuideApplyOptions {
-    /// The plan file `guide check` wrote.
+    /// The plan file `guide check` wrote. It must be owned by the user
+    /// running `stratum` and grant no access to group or others, as `guide
+    /// check` creates it.
     pub plan: PathBuf,
     /// The plan's SHA-256 as `guide check` printed it (`--plan-sha256`).
-    /// When given, a plan with another SHA-256 is refused; use it with
-    /// [`Confirmation::Assumed`], where the changes are not shown for a
-    /// question.
+    /// When given, a plan with another SHA-256 is refused. Required with
+    /// [`Confirmation::Assumed`], where nobody is asked: it is what ties
+    /// the unattended apply to the plan the operator read.
     pub expect_sha256: Option<Sha256Digest>,
-    /// Whether to ask before applying.
+    /// Whether to ask before applying. Under [`Confirmation::Prompt`] the
+    /// changes are written to standard error immediately before the
+    /// question, in every output format.
     pub confirmation: Confirmation,
 }
 
@@ -195,7 +212,10 @@ impl Session {
     /// The description holds no secret value: a secret-reference field is
     /// reported only as set or unset, a current value with the shape of
     /// secret material is replaced by `<redacted>`, and the configuration
-    /// text is left out.
+    /// text is left out. The current value of a reserved field is left out
+    /// too unless [`GuideDescribeOptions::include_reserved`] is set. A
+    /// current value that holds a control, format or separator character is
+    /// given with those characters escaped and marked `escaped`.
     ///
     /// # Errors
     ///
@@ -203,7 +223,7 @@ impl Session {
     /// [`CliError::Protocol`] when the node's configuration does not
     /// validate with this client's schema, and key, transport, protocol and
     /// server errors.
-    pub fn guide_describe(&self) -> Result<u8, CliError> {
+    pub fn guide_describe(&self, options: GuideDescribeOptions) -> Result<u8, CliError> {
         let key = self.key()?;
         let client = self.client()?;
         let current = current(&client, &key)?;
@@ -216,7 +236,7 @@ impl Session {
         })?;
         let fields: Vec<Json> = schema()
             .fields()
-            .map(|field| describe_field(field, &document))
+            .map(|field| describe_field(field, &document, options))
             .collect::<Result<_, _>>()?;
         let description = json!({
             "stratum_description": DESCRIPTION_VERSION,
@@ -224,6 +244,7 @@ impl Session {
             "node": current.node,
             "base_revision": current.head,
             "schema_version": SCHEMA_VERSION,
+            "reserved_values": if options.include_reserved { "included" } else { "withheld" },
             "fields": fields,
             "constraints": constraints(),
             "proposal_format": {
@@ -237,7 +258,8 @@ impl Session {
                 "json_schema": proposal_schema(),
             },
             "commands": {
-                "check": "stratum guide check PROPOSAL.json --plan PLAN.json",
+                "check": "stratum guide check PROPOSAL.json",
+                "plan": "stratum guide check PROPOSAL.json --plan PLAN.json",
                 "apply": "stratum guide apply PLAN.json",
                 "reserved": "stratum config apply --set PATH=VALUE",
             },
@@ -270,7 +292,7 @@ impl Session {
     /// errors, [`CliError::File`] when the proposal cannot be read or the
     /// plan file exists, and key, transport, protocol and server errors.
     pub fn guide_check(&self, options: &GuideCheckOptions) -> Result<u8, CliError> {
-        let bytes = read_input(&options.proposal, "proposal")?;
+        let bytes = read_input(&options.proposal, "proposal", ModePolicy::Any)?;
         let changes = read_proposal(&bytes).map_err(|details| CliError::GuideRefused {
             message: "the proposal is refused; nothing was sent to the node".to_owned(),
             details,
@@ -297,9 +319,9 @@ impl Session {
             "base_sha256": current.sha256(),
             "result_sha256": result_sha256,
             "diff": preview.diff,
-            "changes": raw["changes"],
+            "changes": escaped(&raw["changes"]),
             "strictest_apply_class": raw["strictest_apply_class"],
-            "errors": raw["errors"],
+            "errors": escaped(&raw["errors"]),
             "plan": null,
         });
         if !preview.errors.is_empty() {
@@ -356,35 +378,52 @@ impl Session {
         Ok(exit::OK)
     }
 
-    /// `stratum guide apply <plan> [--plan-sha256 <hex>] [--yes]`: applies
-    /// a plan written by [`guide_check`](Self::guide_check), and only a
-    /// plan. Signed.
+    /// `stratum guide apply <plan> [--plan-sha256 <hex> --yes]`: applies a
+    /// plan written by [`guide_check`](Self::guide_check), and only a plan.
+    /// Signed.
     ///
-    /// Before anything is sent the plan must parse with no unknown member,
+    /// Before anything is sent the plan file must be owned by the caller
+    /// with no access for group or others, parse with no unknown member,
     /// its recorded SHA-256 must match its content (and
     /// [`GuideApplyOptions::expect_sha256`] when given), and its changes
     /// must pass the checks a proposal passes. Then the node must be the
     /// plan's node, at the plan's base revision, with a configuration text
     /// of the plan's base SHA-256, and its preview of the plan's changes
-    /// must be valid and give a text of the plan's result SHA-256. The
-    /// difference is shown again, and after confirmation exactly the plan's
-    /// changes are applied on the plan's base revision, which the node
-    /// refuses with `conflict` if its head moved in between.
+    /// must be valid and give a text of the plan's result SHA-256.
     ///
-    /// When the node's configuration text already has the plan's result
-    /// SHA-256, the plan is reported as already applied and nothing is
-    /// sent.
+    /// Under [`Confirmation::Prompt`] the difference and the changed fields
+    /// are written to standard error immediately before the question,
+    /// whatever the output format and wherever standard output goes, so the
+    /// question is never seen without them. Under
+    /// [`Confirmation::Assumed`], [`GuideApplyOptions::expect_sha256`] is
+    /// required. Exactly the plan's changes are then applied on the plan's
+    /// base revision, which the node refuses with `conflict` if its head
+    /// moved in between.
+    ///
+    /// When the node's configuration is not the plan's base, the plan's
+    /// changes are previewed on the node's head: if they would change no
+    /// field, the plan is reported as already applied and nothing is sent;
+    /// otherwise the plan is stale.
     ///
     /// # Errors
     ///
-    /// [`CliError::GuideRefused`] for a plan that is malformed, was changed
-    /// after it was written or names a field a plan may not change,
+    /// [`CliError::Usage`] for [`Confirmation::Assumed`] without an expected
+    /// SHA-256, [`CliError::File`] for a plan file another user owns or can
+    /// read, [`CliError::GuideRefused`] for a plan that is malformed, was
+    /// changed after it was written or names a field a plan may not change,
     /// [`CliError::PlanStale`] when the node or its configuration is not
     /// what the plan was checked against, [`CliError::InvalidPreview`],
-    /// [`CliError::NotConfirmed`], and key, file, transport, protocol and
-    /// server errors.
+    /// [`CliError::NotConfirmed`], and key, transport, protocol and server
+    /// errors.
     pub fn guide_apply(&self, options: &GuideApplyOptions) -> Result<u8, CliError> {
-        let bytes = read_input(&options.plan, "plan")?;
+        if options.confirmation == Confirmation::Assumed && options.expect_sha256.is_none() {
+            return Err(CliError::Usage(
+                "--yes needs --plan-sha256: give the SHA-256 that `stratum guide check` printed \
+                 for the plan you read"
+                    .to_owned(),
+            ));
+        }
+        let bytes = read_input(&options.plan, "plan", ModePolicy::OwnerOnly)?;
         let file = read_plan(&bytes)?;
         if let Some(expected) = options.expect_sha256 {
             if expected != file.sha256 {
@@ -411,12 +450,15 @@ impl Session {
             "applied": false,
         });
         if current.head != plan.base_revision || current.sha256() != plan.base_sha256 {
-            if current.sha256() == plan.result_sha256 {
+            // The plan's own digests say nothing here, since the file
+            // supplied them: ask the node what the plan's changes would do
+            // to its head now.
+            let (now, _raw) = dry_run(&client, &key, current.head, &plan.changes)?;
+            if now.errors.is_empty() && now.changes.is_empty() {
                 report["already_applied"] = Json::Bool(true);
                 self.output().json(&report)?;
                 self.output().line(&format!(
-                    "already applied: the node's configuration at revision {} is the plan's \
-                     result",
+                    "already applied: every value in the plan is the node's at revision {}",
                     current.head
                 ))?;
                 return Ok(exit::OK);
@@ -429,10 +471,10 @@ impl Session {
         }
         let (preview, raw) = dry_run(&client, &key, plan.base_revision, &plan.changes)?;
         report["diff"] = json!(preview.diff);
-        report["changes"] = raw["changes"].clone();
+        report["changes"] = escaped(&raw["changes"]);
         report["strictest_apply_class"] = raw["strictest_apply_class"].clone();
-        self.show_preview(&preview)?;
         if !preview.errors.is_empty() {
+            self.show_preview(&preview)?;
             self.output().json(&report)?;
             return Err(invalid_preview(&preview));
         }
@@ -443,7 +485,23 @@ impl Session {
                     .to_owned(),
             ));
         }
+        match options.confirmation {
+            Confirmation::Assumed => self.show_preview(&preview)?,
+            // The question goes to standard error, so the changes go there
+            // too, straight before it: `--json` and a redirected standard
+            // output must not separate the two.
+            _ => {
+                for line in preview_lines(&preview) {
+                    self.output().note(&line)?;
+                }
+            }
+        }
         if !self.confirmed("apply this plan?", options.confirmation)? {
+            self.output().note(&format!(
+                "to apply without being asked: stratum guide apply {} --plan-sha256 {} --yes",
+                options.plan.display(),
+                file.sha256
+            ))?;
             self.output().json(&report)?;
             return Err(CliError::NotConfirmed);
         }
@@ -490,6 +548,8 @@ impl Session {
                     } else {
                         "(unset)".to_owned()
                     }
+                } else if field["current_withheld"] == json!(true) {
+                    "(withheld; pass --include-reserved to show)".to_owned()
                 } else {
                     field["current"].to_string()
                 };
@@ -543,8 +603,9 @@ fn current(client: &Client, key: &NostrSecretKey) -> Result<Current, CliError> {
 }
 
 /// Has the node preview `changes` on `base`, checks that it reports no
-/// change to a field the changes do not name, and redacts secret-reference
-/// lines in the diff's context.
+/// change to a field the changes do not name, redacts secret-reference
+/// lines in the diff's context and escapes unprintable characters in the
+/// diff.
 fn dry_run(
     client: &Client,
     key: &NostrSecretKey,
@@ -562,13 +623,32 @@ fn dry_run(
             quote(&changed.path)
         )));
     }
-    preview.diff = scrub_diff(&preview.diff);
+    preview.diff = sanitize(&scrub_diff(&preview.diff));
     Ok((preview, raw))
 }
 
-/// Reads a proposal or plan file of at most [`MAX_PROPOSAL_BYTES`].
-fn read_input(path: &Path, what: &str) -> Result<Vec<u8>, CliError> {
-    match private_file::read(path, MAX_PROPOSAL_BYTES, ModePolicy::Any) {
+/// Copies a JSON value the node sent with every string
+/// [sanitised](sanitize), so a report under `--json` carries no character
+/// that a terminal or a reader would not show as itself.
+fn escaped(value: &Json) -> Json {
+    match value {
+        Json::String(text) => Json::String(sanitize(text)),
+        Json::Array(items) => Json::Array(items.iter().map(escaped).collect()),
+        Json::Object(members) => Json::Object(
+            members
+                .iter()
+                .map(|(name, member)| (sanitize(name), escaped(member)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Reads a proposal or plan file of at most [`MAX_PROPOSAL_BYTES`]. A
+/// proposal is read whatever its mode and owner (a model's harness wrote
+/// it); a plan under [`ModePolicy::OwnerOnly`], as `guide check` wrote it.
+fn read_input(path: &Path, what: &str, policy: ModePolicy) -> Result<Vec<u8>, CliError> {
+    match private_file::read(path, MAX_PROPOSAL_BYTES, policy) {
         Ok(bytes) => Ok(bytes.to_vec()),
         Err(PrivateFileError::TooLarge { limit }) => Err(refused(format!(
             "the {what} file {} is larger than {limit} bytes",
@@ -625,6 +705,18 @@ fn holds_secret(value: &Value) -> bool {
     }
 }
 
+/// Returns `true` when any string in `value` holds a character that would
+/// not print as itself: a control or format character, or a line or
+/// paragraph separator.
+fn holds_unprintable(value: &Value) -> bool {
+    let unprintable = |text: &str| text.chars().any(is_unprintable);
+    match value {
+        Value::String(text) => unprintable(text),
+        Value::StringList(items) => items.iter().any(|item| unprintable(item)),
+        _ => false,
+    }
+}
+
 /// Quotes a piece of untrusted text for a problem line: control characters
 /// escaped, cut to [`QUOTE_LIMIT`] characters.
 fn quote(text: &str) -> String {
@@ -637,8 +729,8 @@ fn quote(text: &str) -> String {
 
 /// Checks one requested change against the guided-field policy: the path
 /// must be a guided schema field not seen before, and the value must have
-/// the field's JSON type and not the shape of a secret. The value is never
-/// repeated in the problem.
+/// the field's JSON type, not the shape of a secret, and no character that
+/// would not print as itself. The value is never repeated in the problem.
 fn admit(path: &str, value: &Value, seen: &[&str]) -> Result<(), String> {
     let Some(field) = schema().field(path) else {
         return Err(format!("unknown configuration path {}", quote(path)));
@@ -668,6 +760,13 @@ fn admit(path: &str, value: &Value, seen: &[&str]) -> Result<(), String> {
         return Err(format!(
             "{path}: the value has the shape of a secret (a key, a token or a PEM block); \
              secrets never go in the configuration"
+        ));
+    }
+    if holds_unprintable(value) {
+        return Err(format!(
+            "{path}: the value holds a character that does not print as itself (a control \
+             character, a text-direction or zero-width character, or a line or paragraph \
+             separator); a plan cannot set such a value"
         ));
     }
     Ok(())
@@ -834,8 +933,16 @@ fn read_plan(bytes: &[u8]) -> Result<PlanFile, CliError> {
 }
 
 /// Describes one schema field: its schema entry, whether a plan may change
-/// it, and its current value with anything secret left out.
-fn describe_field(field: &FieldDescriptor, document: &ConfigDocument) -> Result<Json, CliError> {
+/// it, and its current value. A secret reference is only ever set or
+/// unset; a reserved field's value is withheld unless the options include
+/// it;
+/// a value with the shape of a secret is redacted; unprintable characters
+/// are escaped.
+fn describe_field(
+    field: &FieldDescriptor,
+    document: &ConfigDocument,
+    options: GuideDescribeOptions,
+) -> Result<Json, CliError> {
     let mut entry = serde_json::to_value(field)
         .map_err(|err| CliError::Local(format!("encoding the schema failed: {err}")))?;
     let reason = reserved_reason(field);
@@ -851,14 +958,26 @@ fn describe_field(field: &FieldDescriptor, document: &ConfigDocument) -> Result<
                 .and_then(Value::as_str)
                 .is_some_and(|text| !text.is_empty()),
         );
+    } else if reason.is_some() && !options.include_reserved {
+        entry["current_withheld"] = Json::Bool(true);
     } else if let Some(value) = value {
-        entry["current"] = if holds_secret(value) {
+        if holds_secret(value) {
             entry["redacted"] = Json::Bool(true);
-            json!(REDACTED)
+            entry["current"] = json!(REDACTED);
         } else {
-            serde_json::to_value(value)
-                .map_err(|err| CliError::Local(format!("encoding a value failed: {err}")))?
-        };
+            let shown = match value {
+                Value::String(text) => Value::String(sanitize(text)),
+                Value::StringList(items) => {
+                    Value::StringList(items.iter().map(|item| sanitize(item)).collect())
+                }
+                other => other.clone(),
+            };
+            if holds_unprintable(value) {
+                entry["escaped"] = Json::Bool(true);
+            }
+            entry["current"] = serde_json::to_value(&shown)
+                .map_err(|err| CliError::Local(format!("encoding a value failed: {err}")))?;
+        }
     }
     Ok(entry)
 }
@@ -884,6 +1003,9 @@ fn constraints() -> Vec<String> {
             .to_owned(),
         "No value may be a key, a token, a password or other secret material; such a value is \
          refused."
+            .to_owned(),
+        "A string value may hold only characters that print as themselves: no control \
+         character, no text-direction or zero-width character, no line or paragraph separator."
             .to_owned(),
         format!("A proposal file may be at most {MAX_PROPOSAL_BYTES} bytes."),
         "The node validates the proposed configuration as a whole, exactly as it would on \
@@ -1112,6 +1234,63 @@ mod tests {
         assert!(all.contains("secrets.pod_admin_key_ref is reserved: it is a secret reference"));
         assert!(!all.contains(secret), "the value is not repeated: {all}");
         assert!(!all.contains("vault:pod-admin"), "nor the reference: {all}");
+    }
+
+    #[test]
+    fn a_value_that_would_not_print_as_itself_is_refused_without_being_repeated() {
+        for hidden in [
+            '\u{202e}',
+            '\u{2066}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{feff}',
+            '\u{e0041}',
+            '\u{7}',
+        ] {
+            let name = format!("alpha{hidden}evil");
+            let value = Value::String(name.clone());
+            let problem = admit("node.name", &value, &[]).expect_err("refused");
+            assert!(
+                problem.contains("does not print as itself"),
+                "U+{:04X}: {problem}",
+                u32::from(hidden)
+            );
+            assert!(!problem.contains(&name) && !problem.contains(hidden));
+        }
+        for plain in [
+            "alpha",
+            "Pod d'\u{e9}t\u{e9}",
+            "\u{65e5}\u{672c}",
+            "a b-c_d.e",
+        ] {
+            admit("node.name", &Value::String(plain.to_owned()), &[]).expect("accepted");
+        }
+        // A plan is held to the same rule as a proposal.
+        let file = plan_with(vec![Change::new("node.name", "a\u{202e}b")]);
+        let bytes = serde_json::to_vec(&file).expect("json");
+        let err = read_plan(&bytes).expect_err("refused");
+        assert!(
+            err.details()[0].contains("does not print as itself"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_plan_of_another_version_or_naming_an_unknown_field_is_refused() {
+        let mut file = plan_with(vec![Change::new("membership.max_tenants", 12_i64)]);
+        file.plan.stratum_plan = 2;
+        file.sha256 = file.plan.digest().expect("digest");
+        let err = read_plan(&serde_json::to_vec(&file).expect("json")).expect_err("refused");
+        assert!(err.to_string().contains("version 2"), "{err}");
+
+        let file = plan_with(vec![Change::new("no.such.field", 1_i64)]);
+        let err = read_plan(&serde_json::to_vec(&file).expect("json")).expect_err("refused");
+        assert!(
+            err.details()[0].contains("unknown configuration path \"no.such.field\""),
+            "{err:?}"
+        );
     }
 
     #[test]

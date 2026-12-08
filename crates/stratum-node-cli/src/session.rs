@@ -642,40 +642,8 @@ impl Session {
 
     /// Prints a preview in human form.
     pub(crate) fn show_preview(&self, preview: &PreviewResponse) -> Result<(), CliError> {
-        self.output.line(&format!(
-            "preview against revision {}:",
-            preview.base_revision
-        ))?;
-        if preview.diff.is_empty() {
-            self.output.line("(no textual change)")?;
-        } else {
-            self.output.line(sanitize(&preview.diff).trim_end())?;
-        }
-        if !preview.changes.is_empty() {
-            self.output.line("changes:")?;
-            for change in &preview.changes {
-                let old = change
-                    .old
-                    .as_ref()
-                    .map_or_else(|| "unset".to_owned(), compact);
-                self.output.line(&sanitize(&format!(
-                    "  {}: {old} -> {} ({})",
-                    change.path,
-                    compact(&change.new),
-                    change.apply_class
-                )))?;
-            }
-        }
-        self.output.line(&format!(
-            "strictest apply class: {}",
-            preview
-                .strictest_apply_class
-                .as_deref()
-                .map_or_else(|| "none".to_owned(), sanitize)
-        ))?;
-        for error in &preview.errors {
-            self.output
-                .line(&format!("invalid: {}", validation_line(error)))?;
+        for line in preview_lines(preview) {
+            self.output.line(&line)?;
         }
         Ok(())
     }
@@ -806,6 +774,46 @@ fn check_manifest_content(
         )));
     }
     Ok(manifest)
+}
+
+/// Renders a preview in human form, one entry per printed line (the diff
+/// is one entry of several lines), with everything the node sent escaped.
+pub(crate) fn preview_lines(preview: &PreviewResponse) -> Vec<String> {
+    let mut lines = vec![format!(
+        "preview against revision {}:",
+        preview.base_revision
+    )];
+    if preview.diff.is_empty() {
+        lines.push("(no textual change)".to_owned());
+    } else {
+        lines.push(sanitize(&preview.diff).trim_end().to_owned());
+    }
+    if !preview.changes.is_empty() {
+        lines.push("changes:".to_owned());
+        for change in &preview.changes {
+            let old = change
+                .old
+                .as_ref()
+                .map_or_else(|| "unset".to_owned(), compact);
+            lines.push(sanitize(&format!(
+                "  {}: {old} -> {} ({})",
+                change.path,
+                compact(&change.new),
+                change.apply_class
+            )));
+        }
+    }
+    lines.push(format!(
+        "strictest apply class: {}",
+        preview
+            .strictest_apply_class
+            .as_deref()
+            .map_or_else(|| "none".to_owned(), sanitize)
+    ));
+    for error in &preview.errors {
+        lines.push(format!("invalid: {}", validation_line(error)));
+    }
+    lines
 }
 
 /// Sends a preview request.

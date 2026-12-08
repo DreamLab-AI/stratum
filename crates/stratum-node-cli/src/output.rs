@@ -178,17 +178,80 @@ fn write_error(err: &io::Error) -> CliError {
     CliError::Local(format!("writing output failed: {err}"))
 }
 
-/// Escapes control characters, except line feed and tab, in text that came
-/// from the node, so it cannot move the cursor, recolour the terminal or
-/// rewrite earlier lines.
+/// Returns `true` for a character that must not reach a terminal as it
+/// is: a control character (category Cc), a format character (category Cf:
+/// the bidirectional overrides and isolates, the zero-width characters, the
+/// soft hyphen, the byte-order mark, the tag block) or a line or paragraph
+/// separator. Such a character can make a line read differently from its
+/// bytes, or hide text in it.
+pub(crate) fn is_unprintable(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61c}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8e2}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// Escapes every [unprintable](is_unprintable) character, except line feed
+/// and tab, in text that came from the node or from a file, so it cannot
+/// move the cursor, recolour the terminal, rewrite earlier lines, reorder a
+/// line or hide part of it.
 pub(crate) fn sanitize(text: &str) -> String {
     let mut clean = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() && c != '\n' && c != '\t' {
+        if is_unprintable(c) && c != '\n' && c != '\t' {
             clean.extend(c.escape_default());
         } else {
             clean.push(c);
         }
     }
     clean
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::{is_unprintable, sanitize};
+
+    #[test]
+    fn format_characters_and_separators_are_escaped() {
+        for (c, escaped) in [
+            ('\u{202e}', "\\u{202e}"),
+            ('\u{2066}', "\\u{2066}"),
+            ('\u{200b}', "\\u{200b}"),
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{2029}', "\\u{2029}"),
+            ('\u{feff}', "\\u{feff}"),
+            ('\u{ad}', "\\u{ad}"),
+            ('\u{e0041}', "\\u{e0041}"),
+            ('\u{1b}', "\\u{1b}"),
+        ] {
+            assert!(is_unprintable(c), "{escaped}");
+            assert_eq!(sanitize(&format!("a{c}b")), format!("a{escaped}b"));
+        }
+    }
+
+    #[test]
+    fn ordinary_text_line_feed_and_tab_are_kept() {
+        let text = "name = \"Pod d'\u{e9}t\u{e9} \u{65e5}\u{672c}\"\n\tnext";
+        assert_eq!(sanitize(text), text);
+        assert_eq!(sanitize(&sanitize("a\u{202e}b")), sanitize("a\u{202e}b"));
+    }
 }

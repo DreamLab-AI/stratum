@@ -12,10 +12,10 @@ use clap::{Args, Parser, Subcommand};
 use stratum_node_cli::{
     exit, parse_duration, ApplicationAction, ApplyOptions, AttachOptions, CanonicalOrigin,
     CliError, Confirmation, ConnectAddress, ExportOptions, FederationAddPeerOptions,
-    FederationSendOptions, GateTarget, GuideApplyOptions, GuideCheckOptions, InstallOptions,
-    InviteOptions, JoinOptions, LoopbackUrl, Output, OutputFormat, ProfileInitOptions, PutOptions,
-    RemoveOptions, Session, SetupOptions, SuspendOptions, WipeWorkspaceOptions, WriteCondition,
-    DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    FederationSendOptions, GateTarget, GuideApplyOptions, GuideCheckOptions, GuideDescribeOptions,
+    InstallOptions, InviteOptions, JoinOptions, LoopbackUrl, Output, OutputFormat,
+    ProfileInitOptions, PutOptions, RemoveOptions, Session, SetupOptions, SuspendOptions,
+    WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{
     ApplicationId, DidNostr, FederationDirection, InstallationId, InvitationId, Sha256Digest,
@@ -911,10 +911,17 @@ enum ConfigCommand {
 
 #[derive(Debug, Subcommand)]
 enum GuideCommand {
-    /// Print the schema, the node's current values (no secret among them),
-    /// the constraints and the proposal format; with --json, as one
-    /// document to give a model.
-    Describe,
+    /// Print the schema, the node's current values of the fields a plan may
+    /// change (no secret among them), the constraints and the proposal
+    /// format; with --json, as one document to give a model.
+    Describe {
+        /// Also include the current value of reserved fields: the public
+        /// origin, the listen address, the state and backup directories,
+        /// the backup recipients and the federation switch. They describe
+        /// this host; leave them out unless you want advice on them.
+        #[arg(long)]
+        include_reserved: bool,
+    },
     /// Check a proposal file and show what it would change, without
     /// changing anything; with --plan, write a plan for a valid proposal.
     Check {
@@ -928,24 +935,27 @@ enum GuideCommand {
         #[arg(long, value_name = "FILE")]
         plan: Option<PathBuf>,
     },
-    /// Apply a plan written by `guide check`. Refused if the plan was
-    /// changed, or if the node's configuration has changed since.
+    /// Apply a plan written by `guide check`. The changes are shown on
+    /// standard error with the question. Refused if the plan was changed,
+    /// or if the node's configuration has changed since.
     Apply(GuideApplyArgs),
 }
 
 #[derive(Debug, Args)]
 struct GuideApplyArgs {
-    /// The plan file.
+    /// The plan file: owned by you, with no access for group or others,
+    /// as `guide check` wrote it.
     #[arg(value_name = "PLAN")]
     plan: PathBuf,
 
     /// The plan's SHA-256 as `guide check` printed it; a plan with another
-    /// is refused. Use it with --yes.
+    /// is refused. Required with --yes.
     #[arg(long, value_name = "HEX")]
     plan_sha256: Option<Sha256Digest>,
 
-    /// Apply without asking.
-    #[arg(long, short = 'y')]
+    /// Apply without asking. Needs --plan-sha256, which ties the apply to
+    /// the plan you read.
+    #[arg(long, short = 'y', requires = "plan_sha256")]
     yes: bool,
 }
 
@@ -1233,7 +1243,9 @@ fn run_config(session: &Session, command: ConfigCommand) -> Result<u8, CliError>
 /// Runs a `guide` command.
 fn run_guide(session: &Session, command: GuideCommand) -> Result<u8, CliError> {
     match command {
-        GuideCommand::Describe => session.guide_describe(),
+        GuideCommand::Describe { include_reserved } => {
+            session.guide_describe(GuideDescribeOptions { include_reserved })
+        }
         GuideCommand::Check { proposal, plan } => {
             session.guide_check(&GuideCheckOptions { proposal, plan })
         }

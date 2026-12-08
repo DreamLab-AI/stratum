@@ -32,9 +32,9 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `config preview --set PATH=VALUE … [--base-revision N]` | Shows the diff, the change list with apply classes and the strictest class, without changing anything. Signed when a key file is given. | after binding | yes |
 | `config apply --set PATH=VALUE … [--base-revision N] [--operation-id ID] [-y]` | Previews, asks (or takes `--yes`), then applies on the same base revision. Prints the operation ID before sending so a retry can reuse it. | yes | yes |
 | `setup --token-file FILE [--set …] [--expect-node DID] [--show-text] [--resume-file FILE] [-y]` | Claims an unconfigured node for this key and commits the initial configuration (the seed configuration when no `--set` is given). | yes | yes |
-| `guide describe` | Guided setup: prints the schema, the node's current non-secret values, which fields a plan may change, the constraints and the proposal format, as text or with `--json` as one document for a model in the operator's own harness. | yes | yes |
+| `guide describe [--include-reserved]` | Guided setup: prints the schema, the node's current values of the fields a plan may change, the constraints and the proposal format, as text or with `--json` as one document for a model in the operator's own harness. Reserved fields' current values only with `--include-reserved`; never a secret reference. | yes | yes |
 | `guide check PROPOSAL [--plan FILE]` | Reads a proposal as untrusted input, refuses anything outside the format or the guided fields, has the node dry-run it and shows the diff. With `--plan`, writes a plan bound to the configuration it was checked against. Changes nothing. | yes | yes |
-| `guide apply PLAN [--plan-sha256 HEX] [-y]` | Applies a plan and only a plan. Refuses one that was changed after it was written (51) or whose node or configuration has changed since (52). | yes | yes |
+| `guide apply PLAN [--plan-sha256 HEX --yes]` | Applies a plan and only a plan, read only if it is the caller's own private file. Writes the changes to standard error before the question; `--yes` requires `--plan-sha256`. Refuses a plan that was changed after it was written (51) or whose node or configuration has changed since (52). | yes | yes |
 | `sign-challenge --claim-body-file FILE --expect-node DID` | Signs a claim body offline and prints the `Authorization` header value. | yes | no |
 | `audit checkpoint` | Prints the audit checkpoint `<seq>:<hex>` and the node DID. | yes | yes |
 | `backup [--operation-id ID] [--expect-node DID]` | Asks the node for a backup and verifies the signed manifest before printing anything. Waits up to 15 minutes, since a node with pods may first wait for its gate to drain. | yes | yes |
@@ -100,7 +100,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 
 ## Guided setup
 
-`guide` lets a model in the operator's own harness propose configuration while the client keeps the checking and the applying: [guide for operators](../guided-setup.md), [contract](../expectations/guided-setup.md). The client starts no model and reaches nothing but the node. A plan may change only `node.name`, `membership.*`, `limits.*` and `runner.max_concurrent_jobs`; the origin, listen address, directories, backup recipients, secret references and federation egress are reserved for `config apply --set`. Built and tested against the fake node; not yet run on a host.
+`guide` lets a model in the operator's own harness propose configuration while the client keeps the checking and the applying: [guide for operators](../guided-setup.md), [contract](../expectations/guided-setup.md). The client starts no model and reaches nothing but the node. A plan may change only `node.name`, `membership.*`, `limits.*` and `runner.max_concurrent_jobs`, and no string value may hold a control, format or separator character; the origin, listen address, directories, backup recipients, secret references and federation egress are reserved for `config apply --set`. Built and tested against the fake node; not yet run on a host.
 
 ## What it deliberately does not do
 

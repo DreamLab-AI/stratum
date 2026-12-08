@@ -4,9 +4,13 @@
 
 mod support;
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{symlink, PermissionsExt as _};
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use serde_json::{json, Value as Json};
 use stratum_node_cli::exit;
@@ -58,6 +62,70 @@ fn checked_plan(fx: &Fixture, node: &FakeNode) -> String {
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     node.take();
     plan
+}
+
+/// Runs `guide apply --yes` pinned to the SHA-256 the plan file records.
+fn apply_pinned(fx: &Fixture, node: &FakeNode, plan: &str) -> Run {
+    let digest = plan_sha256(plan);
+    fx.run(
+        &node.url(),
+        &["guide", "apply", plan, "--plan-sha256", &digest, "--yes"],
+    )
+}
+
+/// Runs `stratum` with a terminal on standard input that already holds
+/// `answer`, and standard output and standard error captured separately.
+fn run_on_terminal(fx: &Fixture, node: &FakeNode, args: &[&str], answer: &str) -> Run {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+
+    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("open a terminal");
+    grantpt(&controller).expect("grant");
+    unlockpt(&controller).expect("unlock");
+    let name = ptsname(&controller, Vec::new()).expect("terminal name");
+    let terminal = rustix::fs::open(
+        OsStr::from_bytes(name.to_bytes()),
+        OFlags::RDWR | OFlags::NOCTTY,
+        Mode::empty(),
+    )
+    .expect("open the terminal");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_stratum"));
+    command
+        .args(args)
+        .env_clear()
+        .env("STRATUM_URL", node.url())
+        .env("STRATUM_KEY_FILE", &fx.key_file)
+        .stdin(Stdio::from(terminal))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // The answer waits in the terminal until the question reads it.
+    let mut controller = File::from(controller);
+    controller.write_all(answer.as_bytes()).expect("type");
+    let output = command.output().expect("run stratum");
+    Run {
+        code: output.status.code().expect("exit code"),
+        stdout: String::from_utf8(output.stdout).expect("utf8 stdout"),
+        stderr: String::from_utf8(output.stderr).expect("utf8 stderr"),
+    }
+}
+
+/// Replaces the plan file's content with a plan that is consistent (its
+/// recorded SHA-256 is the SHA-256 of its body, in the client's own form)
+/// and differs from the honest one as given. Written over the honest file,
+/// so its owner and mode stay as `guide check` made them.
+fn forge_plan(plan: &str, version: u32, base_revision: u64, changes: &str, result: Option<&str>) {
+    let file: Json = serde_json::from_slice(&fs::read(plan).expect("plan")).expect("json");
+    let honest = &file["plan"];
+    let result = result.map_or_else(
+        || honest["result_sha256"].to_string(),
+        |hex| format!("\"{hex}\""),
+    );
+    let body = format!(
+        r#"{{"stratum_plan":{version},"node":{},"base_revision":{base_revision},"base_sha256":{},"changes":{changes},"result_sha256":{result}}}"#,
+        honest["node"], honest["base_sha256"]
+    );
+    let digest = stratum_node_core::Sha256Digest::of(body.as_bytes());
+    fs::write(plan, format!(r#"{{"plan":{body},"sha256":"{digest}"}}"#)).expect("forge plan");
 }
 
 /// Asserts a run was refused locally with exit 51.
@@ -135,6 +203,16 @@ fn describe_reads_only_readyz_and_the_signed_configuration() {
         let entry = field(reserved);
         assert_eq!(entry["guided"], false, "{reserved}");
         assert!(entry["reserved_reason"].is_string(), "{reserved}");
+        assert!(entry.get("current").is_none(), "{reserved}: {entry}");
+    }
+    assert_eq!(doc["reserved_values"], "withheld");
+    assert_eq!(field("listen.address")["current_withheld"], true);
+    for host_detail in ["127.0.0.1:7460", "/var/lib/stratum"] {
+        let currents: Vec<&Json> = fields.iter().filter_map(|f| f.get("current")).collect();
+        assert!(
+            currents.iter().all(|v| v.as_str() != Some(host_detail)),
+            "{host_detail} is not a current value in the description"
+        );
     }
     assert_eq!(
         fields.iter().filter(|f| f["guided"] == true).count(),
@@ -443,10 +521,16 @@ fn a_plan_is_applied_only_on_confirmation_and_exactly_as_written() {
     let run = fx.run(&node.url(), &["guide", "apply", &plan]);
     assert_eq!(run.code, i32::from(exit::NOT_CONFIRMED), "{}", run.stderr);
     assert!(
-        run.stdout
+        run.stderr
             .contains("membership.max_tenants: 8 -> 12 (live)"),
-        "shown again before the question: {}",
-        run.stdout
+        "the changes go where the question goes: {}",
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains(&format!("--plan-sha256 {} --yes", plan_sha256(&plan))),
+        "{}",
+        run.stderr
     );
     assert!(
         lines(&node).iter().all(|line| !line.contains("/apply")),
@@ -494,12 +578,36 @@ fn a_plan_is_applied_only_on_confirmation_and_exactly_as_written() {
     assert_eq!(node.with(|st| st.text.clone()), expected.text());
 
     // Applying the same plan again sends nothing.
-    let run = fx.run(&node.url(), &["guide", "apply", &plan, "--yes"]);
+    let run = apply_pinned(&fx, &node, &plan);
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     assert!(run.stdout.contains("already applied"), "{}", run.stdout);
     assert_eq!(
         lines(&node),
-        ["GET /readyz HTTP/1.1", "GET /api/v1/config HTTP/1.1"]
+        [
+            "GET /readyz HTTP/1.1",
+            "GET /api/v1/config HTTP/1.1",
+            "POST /api/v1/config/preview HTTP/1.1"
+        ],
+        "the node is asked whether the plan would still change anything"
+    );
+
+    // Still so after an unrelated change moved the head.
+    let renamed = preview(
+        &node.with(|st| st.text.clone()),
+        &[Change::new("node.name", "renamed")],
+    )
+    .expect("preview");
+    node.with(|st| {
+        renamed.text().clone_into(&mut st.text);
+        st.head_revision = 3;
+    });
+    let run = apply_pinned(&fx, &node, &plan);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(run.stdout.contains("already applied"), "{}", run.stdout);
+    assert_eq!(
+        node.with(|st| st.head_revision),
+        3,
+        "nothing was sent to apply"
     );
 }
 
@@ -564,13 +672,13 @@ fn a_plan_edited_after_it_was_written_is_refused() {
         let edited = original.replace(from, to);
         assert_ne!(edited, original, "{from} is in the plan");
         fs::write(&plan, edited).expect("edit plan");
-        let run = fx.run(&node.url(), &["guide", "apply", &plan, "--yes"]);
+        let run = apply_pinned(&fx, &node, &plan);
         assert_refused(&run);
         assert!(run.stderr.contains("changed after"), "{}", run.stderr);
     }
 
     fs::write(&plan, original.replacen('{', "{\"force\": true,", 1)).expect("edit plan");
-    let run = fx.run(&node.url(), &["guide", "apply", &plan, "--yes"]);
+    let run = apply_pinned(&fx, &node, &plan);
     assert_refused(&run);
     assert!(run.stderr.contains("not a plan"), "{}", run.stderr);
 
@@ -596,7 +704,7 @@ fn a_stale_plan_is_refused() {
     let plan = checked_plan(&fx, &node);
     set_node_text(&node, &[Change::new("node.name", "renamed")]);
     node.with(|st| st.head_revision = 2);
-    let run = fx.run(&node.url(), &["guide", "apply", &plan, "--yes"]);
+    let run = apply_pinned(&fx, &node, &plan);
     assert_eq!(run.code, i32::from(exit::PLAN_STALE), "{}", run.stderr);
     assert!(
         run.stderr
@@ -607,7 +715,11 @@ fn a_stale_plan_is_refused() {
     assert!(run.stderr.contains("hint: "), "{}", run.stderr);
     assert_eq!(
         lines(&node),
-        ["GET /readyz HTTP/1.1", "GET /api/v1/config HTTP/1.1"]
+        [
+            "GET /readyz HTTP/1.1",
+            "GET /api/v1/config HTTP/1.1",
+            "POST /api/v1/config/preview HTTP/1.1"
+        ]
     );
     assert_eq!(node.with(|st| st.head_revision), 2, "nothing applied");
     drop(fs::remove_file(&plan));
@@ -616,16 +728,16 @@ fn a_stale_plan_is_refused() {
     let node = FakeNode::start_bound();
     let plan = checked_plan(&fx, &node);
     set_node_text(&node, &[Change::new("node.name", "restored")]);
-    let run = fx.run(&node.url(), &["guide", "apply", &plan, "--yes"]);
+    let run = apply_pinned(&fx, &node, &plan);
     assert_eq!(run.code, i32::from(exit::PLAN_STALE), "{}", run.stderr);
-    assert!(lines(&node).iter().all(|line| !line.contains("/preview")));
+    assert!(lines(&node).iter().all(|line| !line.contains("/apply")));
     drop(fs::remove_file(&plan));
 
     // Another node at the same URL.
     let node = FakeNode::start_bound();
     let plan = checked_plan(&fx, &node);
     node.with(|st| st.node_key = support::key(OTHER_SECRET_HEX));
-    let run = fx.run(&node.url(), &["guide", "apply", &plan, "--yes"]);
+    let run = apply_pinned(&fx, &node, &plan);
     assert_eq!(run.code, i32::from(exit::PLAN_STALE), "{}", run.stderr);
     assert!(run.stderr.contains("made for node"), "{}", run.stderr);
     drop(fs::remove_file(&plan));
@@ -634,7 +746,7 @@ fn a_stale_plan_is_refused() {
     let node = FakeNode::start_bound();
     let plan = checked_plan(&fx, &node);
     node.with(|st| st.tamper = Tamper::PreviewText);
-    let run = fx.run(&node.url(), &["guide", "apply", &plan, "--yes"]);
+    let run = apply_pinned(&fx, &node, &plan);
     assert_eq!(run.code, i32::from(exit::PLAN_STALE), "{}", run.stderr);
     assert!(
         run.stderr.contains("derives a different configuration"),
@@ -657,7 +769,7 @@ fn the_nodes_own_conflict_stops_a_racing_apply() {
         409,
         r#"{"error":{"code":"conflict","message":"base revision is not the head"}}"#,
     );
-    let run = fx.run(&node.url(), &["guide", "apply", &plan, "--yes"]);
+    let run = apply_pinned(&fx, &node, &plan);
     assert_eq!(run.code, i32::from(exit::CONFLICT), "{}", run.stderr);
     assert_eq!(node.with(|st| st.head_revision), 1);
 }
@@ -679,7 +791,7 @@ fn a_change_the_plan_does_not_name_is_never_applied() {
     let mut body = serde_json::to_value(&honest).expect("json");
     body["base_revision"] = json!(1);
     node.force("/api/v1/config/preview", 200, &body.to_string());
-    let run = fx.run(&node.url(), &["guide", "apply", &plan, "--yes"]);
+    let run = apply_pinned(&fx, &node, &plan);
     assert_eq!(run.code, i32::from(exit::PROTOCOL), "{}", run.stderr);
     assert!(
         run.stderr.contains("federation.egress_enabled"),
@@ -693,29 +805,334 @@ fn a_change_the_plan_does_not_name_is_never_applied() {
 }
 
 #[test]
-fn a_consistent_plan_for_a_reserved_field_is_refused() {
+fn a_consistent_plan_outside_what_a_plan_may_hold_is_refused() {
     let fx = Fixture::new();
     let node = FakeNode::start_bound();
     let plan = checked_plan(&fx, &node);
-    let file: Json = serde_json::from_slice(&fs::read(&plan).expect("plan")).expect("json");
-    let honest = &file["plan"];
-    // Forge as someone who can write the file would: the body in the
-    // client's own compact form and member order, with its true SHA-256.
-    let body = format!(
-        r#"{{"stratum_plan":1,"node":{},"base_revision":1,"base_sha256":{},"changes":[{{"path":"federation.egress_enabled","value":true}}],"result_sha256":{}}}"#,
-        honest["node"], honest["base_sha256"], honest["result_sha256"]
+    // The forged body must spell the character as the client writes it, raw:
+    // the digest is over the client's own form, not the file's spelling.
+    let hidden = format!(r#"[{{"path":"node.name","value":"a{}b"}}]"#, '\u{202e}');
+    for (version, changes, expected) in [
+        (
+            1,
+            r#"[{"path":"federation.egress_enabled","value":true}]"#,
+            "changes[0]: federation.egress_enabled is reserved",
+        ),
+        (
+            1,
+            r#"[{"path":"no.such.field","value":1}]"#,
+            "changes[0]: unknown configuration path \"no.such.field\"",
+        ),
+        (
+            1,
+            hidden.as_str(),
+            "changes[0]: node.name: the value holds a character that does not print as itself",
+        ),
+        (
+            2,
+            r#"[{"path":"membership.max_tenants","value":12}]"#,
+            "the plan has version 2; this client reads version 1",
+        ),
+    ] {
+        forge_plan(&plan, version, 1, changes, None);
+        let run = apply_pinned(&fx, &node, &plan);
+        assert_refused(&run);
+        assert!(
+            run.stderr.contains(expected),
+            "the digest was accepted and the check refused ({expected}): {}",
+            run.stderr
+        );
+    }
+    assert!(lines(&node).is_empty(), "nothing was sent to the node");
+}
+
+#[test]
+fn a_forged_plan_cannot_claim_to_be_already_applied() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let plan = checked_plan(&fx, &node);
+    // A base that is not the head, and the digest of the node's present
+    // text as the "result": the file alone says the plan is in effect.
+    let present = stratum_node_core::Sha256Digest::of(node.with(|st| st.text.clone()).as_bytes());
+    forge_plan(
+        &plan,
+        1,
+        9,
+        r#"[{"path":"membership.invitations_enabled","value":false}]"#,
+        Some(&present.to_string()),
     );
-    let digest = stratum_node_core::Sha256Digest::of(body.as_bytes());
-    fs::write(&plan, format!(r#"{{"plan":{body},"sha256":"{digest}"}}"#)).expect("forge plan");
-    let run = fx.run(&node.url(), &["guide", "apply", &plan, "--yes"]);
-    assert_refused(&run);
+    let run = apply_pinned(&fx, &node, &plan);
+    assert_eq!(run.code, i32::from(exit::PLAN_STALE), "{}", run.stderr);
+    assert!(!run.stdout.contains("already applied"), "{}", run.stdout);
+    assert_eq!(
+        lines(&node),
+        [
+            "GET /readyz HTTP/1.1",
+            "GET /api/v1/config HTTP/1.1",
+            "POST /api/v1/config/preview HTTP/1.1"
+        ],
+        "the node was asked, and nothing was applied"
+    );
+}
+
+#[test]
+fn yes_without_the_plans_sha256_is_a_usage_error() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let plan = checked_plan(&fx, &node);
+    for flag in ["--yes", "-y"] {
+        let run = fx.run(&node.url(), &["guide", "apply", &plan, flag]);
+        assert_eq!(run.code, i32::from(exit::USAGE), "{}", run.stderr);
+        assert!(run.stderr.contains("--plan-sha256"), "{}", run.stderr);
+    }
+    assert!(lines(&node).is_empty(), "nothing was sent to the node");
+}
+
+#[test]
+fn the_question_is_asked_with_the_changes_in_front_of_it() {
+    let fx = Fixture::new();
+    let change = "  membership.max_tenants: 8 -> 12 (live)";
+    let question = "apply this plan? [y/N]";
+    // Standard output is a pipe in every case here, as under `> log`; with
+    // --json the human lines are not written to it at all.
+    for (json, answer, applied) in [
+        (false, "y\n", true),
+        (true, "y\n", true),
+        (false, "n\n", false),
+        (true, "\n", false),
+    ] {
+        let node = FakeNode::start_bound();
+        let plan = checked_plan(&fx, &node);
+        let mut args = vec!["guide", "apply", plan.as_str()];
+        if json {
+            args.insert(0, "--json");
+        }
+        let run = run_on_terminal(&fx, &node, &args, answer);
+        let shown = run.stderr.find(change);
+        let asked = run.stderr.find(question);
+        assert!(
+            matches!((shown, asked), (Some(shown), Some(asked)) if shown < asked),
+            "json {json}: the change list comes before the question on standard error: {}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("+max_tenants = 12"),
+            "the diff too: {}",
+            run.stderr
+        );
+        let expected = if applied {
+            0
+        } else {
+            i32::from(exit::NOT_CONFIRMED)
+        };
+        assert_eq!(run.code, expected, "json {json}: {}", run.stderr);
+        assert_eq!(
+            node.with(|st| st.head_revision),
+            if applied { 2 } else { 1 },
+            "json {json}, answer {answer:?}"
+        );
+        if json {
+            assert_eq!(run.json()["applied"], applied);
+            assert!(!run.stdout.contains(question), "{}", run.stdout);
+        }
+        drop(fs::remove_file(&plan));
+    }
+}
+
+#[test]
+fn apply_under_json_without_yes_shows_the_changes_and_is_not_confirmed() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let plan = checked_plan(&fx, &node);
+    let run = fx.run(&node.url(), &["--json", "guide", "apply", &plan]);
+    assert_eq!(run.code, i32::from(exit::NOT_CONFIRMED), "{}", run.stderr);
     assert!(
         run.stderr
-            .contains("changes[0]: federation.egress_enabled is reserved"),
-        "the digest was accepted and the policy refused: {}",
+            .contains("membership.max_tenants: 8 -> 12 (live)"),
+        "{}",
         run.stderr
     );
+    let report = run.json();
+    assert_eq!(report["applied"], false);
+    assert_eq!(report["changes"][0]["path"], "membership.max_tenants");
+    assert!(
+        lines(&node).iter().all(|line| !line.contains("/apply")),
+        "nothing applied"
+    );
+}
+
+#[test]
+fn guide_apply_refuses_an_unconfigured_node() {
+    let fx = Fixture::new();
+    let bound = FakeNode::start_bound();
+    let plan = checked_plan(&fx, &bound);
+    let node = FakeNode::start();
+    let run = apply_pinned(&fx, &node, &plan);
+    assert_refused(&run);
+    assert!(run.stderr.contains("stratum setup"), "{}", run.stderr);
+    assert_eq!(lines(&node), ["GET /readyz HTTP/1.1"]);
+}
+
+#[test]
+fn a_plan_that_others_can_read_is_refused() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let plan = checked_plan(&fx, &node);
+    for mode in [0o640, 0o604, 0o660] {
+        fs::set_permissions(&plan, fs::Permissions::from_mode(mode)).expect("chmod");
+        let run = apply_pinned(&fx, &node, &plan);
+        assert_eq!(
+            run.code,
+            i32::from(exit::FAILURE),
+            "{mode:o}: {}",
+            run.stderr
+        );
+        assert!(run.stderr.contains("wider than 0600"), "{}", run.stderr);
+    }
     assert!(lines(&node).is_empty(), "nothing was sent to the node");
+    fs::set_permissions(&plan, fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert_eq!(apply_pinned(&fx, &node, &plan).code, 0);
+}
+
+#[test]
+fn a_symbolic_link_at_the_plan_path_is_never_followed() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let file = proposal(
+        &fx,
+        "proposal.json",
+        &json!([{"path": "node.name", "value": "alpha"}]),
+    );
+    let existing = fx.path("precious.txt");
+    fs::write(&existing, "keep me").expect("write");
+    for (name, target) in [
+        ("to-existing.json", existing.clone()),
+        ("dangling.json", fx.path("not-there.json")),
+    ] {
+        let link = fx.path(name);
+        symlink(&target, &link).expect("symlink");
+        let plan = link.to_str().expect("utf8 path");
+        let run = fx.run(&node.url(), &["guide", "check", &file, "--plan", plan]);
+        assert_eq!(run.code, i32::from(exit::FAILURE), "{name}: {}", run.stderr);
+        assert!(run.stderr.contains("already exists"), "{}", run.stderr);
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("link")
+                .file_type()
+                .is_symlink(),
+            "{name} is still a link"
+        );
+    }
+    assert_eq!(fs::read_to_string(&existing).expect("read"), "keep me");
+    assert!(
+        !fx.path("not-there.json").exists(),
+        "nothing written through"
+    );
+    assert!(lines(&node).is_empty(), "refused before the node is asked");
+
+    // And a plan that is itself a link is not read.
+    let plan = checked_plan(&fx, &node);
+    let link = path_text(&fx, "plan-link.json");
+    symlink(&plan, &link).expect("symlink");
+    let run = apply_pinned(&fx, &node, &link);
+    assert_eq!(run.code, i32::from(exit::FAILURE), "{}", run.stderr);
+    assert!(run.stderr.contains("symbolic link"), "{}", run.stderr);
+}
+
+#[test]
+fn hidden_characters_are_refused_in_a_proposal_and_escaped_when_stored() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    for hidden in ["\u{202e}", "\u{2067}", "\u{200b}", "\u{2028}"] {
+        let file = proposal(
+            &fx,
+            "hidden.json",
+            &json!([{"path": "node.name", "value": format!("node{hidden}evil")}]),
+        );
+        let run = fx.run(&node.url(), &["guide", "check", &file]);
+        assert_refused(&run);
+        assert!(
+            run.stderr.contains("does not print as itself"),
+            "{}",
+            run.stderr
+        );
+        assert!(
+            !run.stderr.contains(hidden) && !run.stderr.contains("evil"),
+            "the value is not repeated: {:?}",
+            run.stderr
+        );
+    }
+    assert!(lines(&node).is_empty(), "nothing was sent to the node");
+
+    // A name already stored with such a character (set some other way) is
+    // escaped wherever a guide command shows it.
+    set_node_text(&node, &[Change::new("node.name", "node\u{202e}evil")]);
+    let file = proposal(
+        &fx,
+        "rename.json",
+        &json!([{"path": "node.name", "value": "alpha"}]),
+    );
+    for args in [
+        &["guide", "describe"][..],
+        &["--json", "guide", "describe"],
+        &["guide", "check", &file],
+        &["--json", "guide", "check", &file],
+    ] {
+        let run = fx.run(&node.url(), args);
+        assert_eq!(run.code, 0, "{args:?}: {}", run.stderr);
+        assert!(
+            !run.stdout.contains('\u{202e}') && !run.stderr.contains('\u{202e}'),
+            "{args:?}: {:?}",
+            run.stdout
+        );
+        assert!(
+            run.stdout.contains("u{202e}"),
+            "{args:?}: escaped, not dropped"
+        );
+    }
+    let doc = fx.run(&node.url(), &["--json", "guide", "describe"]).json();
+    let name = doc["fields"]
+        .as_array()
+        .and_then(|fields| fields.iter().find(|f| f["path"] == "node.name"))
+        .expect("name")
+        .clone();
+    assert_eq!(name["current"], "node\\u{202e}evil");
+    assert_eq!(name["escaped"], true);
+}
+
+#[test]
+fn describe_includes_reserved_values_only_when_asked() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    set_node_text(
+        &node,
+        &[Change::new("secrets.pod_admin_key_ref", PLANTED_REFERENCE)],
+    );
+    let run = fx.run(&node.url(), &["guide", "describe"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        run.stdout
+            .contains("listen.address = (withheld; pass --include-reserved to show)"),
+        "{}",
+        run.stdout
+    );
+
+    let run = fx.run(
+        &node.url(),
+        &["--json", "guide", "describe", "--include-reserved"],
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let doc = run.json();
+    assert_eq!(doc["reserved_values"], "included");
+    let fields = doc["fields"].as_array().expect("fields");
+    let field = |path: &str| fields.iter().find(|f| f["path"] == path).expect("field");
+    assert_eq!(field("listen.address")["current"], "127.0.0.1:7460");
+    assert_eq!(field("federation.egress_enabled")["current"], false);
+    assert!(field("listen.address").get("current_withheld").is_none());
+    let secret = field("secrets.pod_admin_key_ref");
+    assert!(secret.get("current").is_none(), "never a secret reference");
+    assert_eq!(secret["set"], true);
+    assert!(!run.stdout.contains(PLANTED_REFERENCE), "{}", run.stdout);
 }
 
 #[test]

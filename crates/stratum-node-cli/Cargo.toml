@@ -49,6 +49,10 @@ oxttl = { version = "0.2.4", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true
+# The tests open a pseudo-terminal to run `stratum` with a terminal on
+# standard input, the only way to reach a confirmation question (GS9). The
+# same rustix as above, with one more feature for the tests only.
+rustix = { workspace = true, features = ["pty"] }
 
 [lints]
 workspace = true
