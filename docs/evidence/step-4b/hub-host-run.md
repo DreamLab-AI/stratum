@@ -18,3 +18,23 @@ A run of the released `stratum-hub 0.1.0-alpha.9` on a real mesh node, as root, 
 - `HOME` was `/` because no `STATE_DIRECTORY` was set; the per-server home the unit provides was not exercised.
 - **H8** (every profile server answers from inside a workspace) needs a node with a workspace and is not run.
 - One node, one run.
+
+## Second run: under the systemd unit (8 December 2026, `0.1.0-alpha.10`)
+
+The hub was installed on a mesh node with the shipped `deploy/host/stratum-hub.service` and a configuration of eight resident servers and one per-connection server, each child started as an unprivileged system user with one supplementary group.
+
+**The released `0.1.0-alpha.10` hub did not start under the unit.** It gave each socket to the configured owner and then tried to set its mode, which needs `CAP_FOWNER` once the file belongs to someone else; the unit grants `CAP_CHOWN`, `CAP_SETUID` and `CAP_SETGID` only. The service restarted 209 times with `Operation not permitted` on the socket path. The first run above, as root with every capability, could not have shown this.
+
+The fix sets the mode before the owner (the socket is still inside the hub's private staging directory between the two steps). Built from that commit, under the same unit:
+
+| Observed | |
+|---|---|
+| Service state | `active`; both sockets present, `srw-------`, owned by the configured uid |
+| Resident servers | All eight answered `tools/list` over the hub's HTTP socket (2 to 25 tools each); a name that is not configured got `no such server` |
+| Per-connection server | Initialised, listed 56 tools and completed a `tools/call` in 0.6 s |
+| Children | Nine processes, all owned by the configured unprivileged user |
+| Log | Names, pids and timings only |
+
+Still not shown: **H8** from inside a workspace, and the per-server home directory.
+
+A released `0.1.0-alpha.10` hub therefore needs either the fix (on `main`) or `CAP_FOWNER` added to the unit.
