@@ -57,7 +57,13 @@ compiler="$(rustc --version)"
 # messages: the bundle is committed, so it must not differ by who built it.
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 sysroot="$(rustc --print sysroot)"
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/stratum --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rustc"
+# Where the rust-src component is installed the compiler names standard
+# library files by their place under the sysroot; without it, by
+# /rustc/<commit>/. The last rule maps the first form onto the second, so
+# the bundle is the same either way (a later rule wins over an earlier one).
+commit="$(rustc -vV | sed -n 's/^commit-hash: //p')"
+[ -n "$commit" ] || fail "rustc did not report its commit hash"
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/stratum --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rustc --remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$commit"
 
 (cd "$root" && cargo build --locked -p stratum-web --target wasm32-unknown-unknown --profile web)
 built="$target_dir/wasm32-unknown-unknown/web/stratum_web.wasm"
