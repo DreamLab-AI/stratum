@@ -294,6 +294,59 @@ impl ErrorCode {
         status: 409,
     };
 
+    /// `schedule_too_frequent`, 409: the smallest gap between two runs of
+    /// the schedule asked for is below the largest of 300 s, the node's
+    /// `limits.job_min_interval_secs` and the manifest's
+    /// `schedule.min_interval_secs` (Step 4f). Nothing was stored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::SCHEDULE_TOO_FREQUENT.as_str(), "schedule_too_frequent");
+    /// assert_eq!(ErrorCode::SCHEDULE_TOO_FREQUENT.status(), 409);
+    /// ```
+    pub const SCHEDULE_TOO_FREQUENT: Self = Self {
+        code: "schedule_too_frequent",
+        status: 409,
+    };
+
+    /// `schedule_fixed`, 409: the schedule cannot be what was asked: the
+    /// installation has no calendar schedule to change (it is manual or on
+    /// an interval), or the application's manifest says `"missed": "skip"`
+    /// and the request asked for late runs (Step 4f).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::SCHEDULE_FIXED.as_str(), "schedule_fixed");
+    /// assert_eq!(ErrorCode::SCHEDULE_FIXED.status(), 409);
+    /// ```
+    pub const SCHEDULE_FIXED: Self = Self {
+        code: "schedule_fixed",
+        status: 409,
+    };
+
+    /// `member_limit`, 409: the member already holds
+    /// `limits.installations_per_tenant` installations that are
+    /// `pending_consent` or `active` (Step 4f). Nothing was stored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::MEMBER_LIMIT.as_str(), "member_limit");
+    /// assert_eq!(ErrorCode::MEMBER_LIMIT.status(), 409);
+    /// ```
+    pub const MEMBER_LIMIT: Self = Self {
+        code: "member_limit",
+        status: 409,
+    };
+
     /// Every code this type defines.
     ///
     /// # Examples
@@ -303,7 +356,7 @@ impl ErrorCode {
     ///
     /// assert!(ErrorCode::ALL.iter().all(|c| ErrorCode::from_code(c.as_str()) == Some(*c)));
     /// ```
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 30] = [
         Self::SUSPENDED,
         Self::ARCHIVE_REQUIRED,
         Self::POD_DATA_PRESENT,
@@ -331,6 +384,9 @@ impl ErrorCode {
         Self::WORKSPACE_IN_USE,
         Self::WORKSPACE_MISMATCH,
         Self::WORKSPACE_WIPE_INCOMPLETE,
+        Self::SCHEDULE_TOO_FREQUENT,
+        Self::SCHEDULE_FIXED,
+        Self::MEMBER_LIMIT,
     ];
 
     /// Returns the code as it appears in `error.code`.

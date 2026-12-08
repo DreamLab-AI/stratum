@@ -128,6 +128,8 @@ fn e3b_35_tenant_bodies_have_the_contract_shapes() {
         application: app,
         schedule_secs: 3600,
         workspace: WorkspaceMode::None,
+        schedule: None,
+        missed: None,
     };
     assert_eq!(
         serde_json::to_string(&create).expect("json"),
@@ -176,6 +178,7 @@ fn e3b_35_an_installation_view_reads_back_and_names_owner_as_did() {
         state: InstallationState::Withdrawn,
         generation: 1,
         schedule_secs: 0,
+        schedule: None,
         workspace: WorkspaceMode::None,
         app_did: Some(DidNostr::from_hex(APP).expect("app")),
         created_at: UnixTime::from_secs(10),
@@ -197,4 +200,83 @@ fn e3b_35_an_installation_view_reads_back_and_names_owner_as_did() {
     assert_eq!(value["enforcement"]["keys"], "disabling", "parts");
     let back: InstallationView = serde_json::from_value(value).expect("read back");
     assert_eq!(back, view, "round trip");
+}
+
+/// SJ6 (wire half): a calendar install carries `schedule` and `missed`
+/// after the alpha.12 members, a request without them is the alpha.12
+/// bytes, and a view shows the schedule.
+#[test]
+fn sj6_calendar_members_extend_the_tenant_bodies_without_moving_the_old_ones() {
+    use stratum_node_core::{
+        CalendarSchedule, MissedPolicy, RunRequest, ScheduleAction, ScheduleRequest, ScheduleView,
+    };
+
+    let app = ApplicationId::from_bytes([1; 16]);
+    let calendar: CalendarSchedule = "30 6 * * 1-5".parse().expect("schedule");
+    let create = CreateInstallationRequest {
+        operation_id: "op-1".parse().expect("op"),
+        application: app,
+        schedule_secs: 0,
+        workspace: WorkspaceMode::None,
+        schedule: Some(calendar.clone()),
+        missed: Some(MissedPolicy::Skip),
+    };
+    let text = serde_json::to_string(&create).expect("json");
+    assert_eq!(
+        text,
+        format!(
+            r#"{{"operation_id":"op-1","application":"{app}","schedule_secs":0,"workspace":"none","schedule":{{"cron":"30 6 * * 1-5","tz":"UTC"}},"missed":"skip"}}"#
+        ),
+        "calendar create body"
+    );
+    assert_eq!(
+        serde_json::from_str::<CreateInstallationRequest>(&text).expect("back"),
+        create,
+        "round trip"
+    );
+    assert!(
+        serde_json::from_str::<CreateInstallationRequest>(&format!(
+            r#"{{"operation_id":"op-1","application":"{app}","schedule_secs":0,"schedule":{{"cron":"0 0 30 2 *","tz":"UTC"}}}}"#
+        ))
+        .is_err(),
+        "a schedule the parser refuses does not deserialise"
+    );
+
+    let node = DidNostr::from_hex(OWNER).expect("node");
+    let set = ScheduleRequest {
+        node,
+        operation_id: "s-1".parse().expect("op"),
+        action: ScheduleAction::Set,
+        schedule: Some(calendar.clone()),
+        missed: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&set).expect("json"),
+        json!({"node": format!("did:nostr:{OWNER}"), "operation_id": "s-1", "action": "set",
+               "schedule": {"cron": "30 6 * * 1-5", "tz": "UTC"}}),
+        "schedule body"
+    );
+    assert!(
+        serde_json::from_str::<ScheduleRequest>(&format!(
+            r#"{{"node":"did:nostr:{OWNER}","operation_id":"s-1","action":"delete"}}"#
+        ))
+        .is_err(),
+        "an unknown action is refused"
+    );
+
+    let run: RunRequest = serde_json::from_str(r#"{"operation_id":"r-1"}"#).expect("no period");
+    assert_eq!(run.period, None, "period is optional");
+
+    let view = ScheduleView::new(&calendar, MissedPolicy::Skip);
+    assert_eq!(
+        view.calendar().expect("parses"),
+        calendar,
+        "view parses back"
+    );
+    let newer: ScheduleView = serde_json::from_str(
+        r#"{"cron":"30 6 * * 1-5","tz":"Europe/London","missed":"skip","paused":true,"rev":4,"later":1}"#,
+    )
+    .expect("a newer node's view still reads");
+    assert!(newer.calendar().is_err(), "but is not evaluated");
+    assert!(newer.paused, "paused");
 }

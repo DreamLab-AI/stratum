@@ -14,6 +14,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
 
+use crate::calendar::{MissedPolicy, MIN_CALENDAR_GAP_SECS};
 use crate::did::DidNostr;
 use crate::encoding;
 use crate::pod_path::{ParsePodPathError, PodPath};
@@ -828,7 +829,58 @@ pub struct Manifest {
     /// The limits; absent members take their defaults.
     #[serde(default)]
     pub limits: ManifestLimits,
+    /// The bounds on a member's schedule; absent, the node's own apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ManifestSchedule>,
 }
+
+/// The bounds an application's manifest sets on the schedule a member may
+/// choose at install (Step 4f). The member picks the schedule; the author
+/// says how often is too often and whether a late run is acceptable.
+///
+/// A manifest without `schedule` serialises without the member, byte for
+/// byte as before the member existed.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{ManifestSchedule, MissedPolicy};
+///
+/// # fn main() -> Result<(), serde_json::Error> {
+/// let bounds: ManifestSchedule =
+///     serde_json::from_str(r#"{"min_interval_secs":3600,"missed":"skip"}"#)?;
+/// assert_eq!(bounds.min_interval_secs, Some(3600));
+/// assert_eq!(bounds.missed, Some(MissedPolicy::Skip));
+/// assert!(bounds.forbids_late_runs());
+/// assert_eq!(serde_json::to_string(&ManifestSchedule::default())?, "{}");
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestSchedule {
+    /// The smallest gap between two runs the application accepts, in
+    /// seconds: [`MIN_CALENDAR_GAP_SECS`] to
+    /// [`MAX_MANIFEST_SCHEDULE_INTERVAL_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_interval_secs: Option<u64>,
+    /// `skip` when the application must never run late; no other value is
+    /// accepted, because `run_latest` is what a member may already choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<MissedPolicy>,
+}
+
+impl ManifestSchedule {
+    /// Returns `true` when the manifest says `"missed": "skip"`: a member
+    /// may then install only with the `skip` policy.
+    pub fn forbids_late_runs(&self) -> bool {
+        self.missed == Some(MissedPolicy::Skip)
+    }
+}
+
+/// The largest `schedule.min_interval_secs` a manifest may state: 365 days,
+/// the smallest gap of a schedule that runs once a year.
+pub const MAX_MANIFEST_SCHEDULE_INTERVAL_SECS: u64 = 31_536_000;
 
 /// A manifest that passed validation, with its effective limits.
 ///
@@ -981,6 +1033,11 @@ pub enum ManifestRule {
     TmpNotBelowMemory,
     /// `timeout_secs` below [`MIN_TIMEOUT_SECS`].
     TimeoutTooShort,
+    /// `schedule.min_interval_secs` below [`MIN_CALENDAR_GAP_SECS`] or above
+    /// [`MAX_MANIFEST_SCHEDULE_INTERVAL_SECS`].
+    ScheduleInterval,
+    /// `schedule.missed` is not `"skip"`.
+    ScheduleMissed,
 }
 
 impl ManifestRule {
@@ -1010,6 +1067,8 @@ impl ManifestRule {
             Self::MemoryNotUsable => "memory_not_usable",
             Self::TmpNotBelowMemory => "tmp_not_below_memory",
             Self::TimeoutTooShort => "timeout_too_short",
+            Self::ScheduleInterval => "schedule_interval",
+            Self::ScheduleMissed => "schedule_missed",
         }
     }
 }
@@ -1052,7 +1111,7 @@ impl ManifestError {
 }
 
 /// The members of a manifest, in order.
-const MANIFEST_MEMBERS: [&str; 8] = [
+const MANIFEST_MEMBERS: [&str; 9] = [
     "name",
     "version",
     "image_id",
@@ -1061,7 +1120,11 @@ const MANIFEST_MEMBERS: [&str; 8] = [
     "workspace",
     "max_body_bytes",
     "limits",
+    "schedule",
 ];
+
+/// The members of `schedule`.
+const SCHEDULE_MEMBERS: [&str; 2] = ["min_interval_secs", "missed"];
 
 /// The members of a container entry.
 const CONTAINER_MEMBERS: [&str; 3] = ["path", "modes", "operations"];
@@ -1158,6 +1221,7 @@ fn read_manifest(value: &Value) -> Result<Manifest, ManifestError> {
         Some(limits) => read_limits(limits)?,
         None => ManifestLimits::default(),
     };
+    let schedule = map.get("schedule").map(read_schedule).transpose()?;
     Ok(Manifest {
         name,
         version,
@@ -1167,6 +1231,41 @@ fn read_manifest(value: &Value) -> Result<Manifest, ManifestError> {
         workspace,
         max_body_bytes,
         limits,
+        schedule,
+    })
+}
+
+/// Reads `schedule`: an object with an optional floor and an optional
+/// `"missed": "skip"`.
+fn read_schedule(value: &Value) -> Result<ManifestSchedule, ManifestError> {
+    let map = object(value, "schedule")?;
+    no_unknown(map, &SCHEDULE_MEMBERS, "schedule")?;
+    let min_interval_secs = match map.get("min_interval_secs") {
+        None => None,
+        Some(value) => {
+            let field = "schedule.min_interval_secs";
+            let secs = positive(value, field, ManifestRule::ScheduleInterval)?;
+            if !(MIN_CALENDAR_GAP_SECS..=MAX_MANIFEST_SCHEDULE_INTERVAL_SECS).contains(&secs) {
+                return Err(ManifestError::new(ManifestRule::ScheduleInterval, field));
+            }
+            Some(secs)
+        }
+    };
+    let missed = match map.get("missed") {
+        None => None,
+        Some(value) => match string(value, "schedule.missed")? {
+            "skip" => Some(MissedPolicy::Skip),
+            _ => {
+                return Err(ManifestError::new(
+                    ManifestRule::ScheduleMissed,
+                    "schedule.missed",
+                ))
+            }
+        },
+    };
+    Ok(ManifestSchedule {
+        min_interval_secs,
+        missed,
     })
 }
 

@@ -18,6 +18,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::calendar::{CalendarError, CalendarSchedule, MissedPolicy};
 use crate::did::DidNostr;
 use crate::encoding;
 use crate::grant::OfferedGrant;
@@ -503,7 +504,9 @@ named_enum!(
     /// a limit above a ceiling lowered since the approval; and
     /// `workspace_unavailable` when the job's installation asks for a
     /// workspace and its owner has no assigned slot, or the runner refused
-    /// to mount it.
+    /// to mount it; and `late` when a calendar job under the `skip` policy
+    /// waited more than 300 s for its first lease and was recorded
+    /// `skipped` instead of run.
     ///
     /// # Examples
     ///
@@ -515,6 +518,8 @@ named_enum!(
     /// assert!(!JobOutcome::LimitAboveCeiling.is_reportable());
     /// assert_eq!(JobOutcome::WorkspaceUnavailable.as_str(), "workspace_unavailable");
     /// assert!(!JobOutcome::WorkspaceUnavailable.is_reportable());
+    /// assert_eq!(JobOutcome::Late.as_str(), "late");
+    /// assert!(!JobOutcome::Late.is_reportable());
     /// ```
     JobOutcome {
         /// The job created its result.
@@ -541,17 +546,25 @@ named_enum!(
         /// waiting for a wipe or quarantined), or the runner refused to
         /// mount the slot because its marker or filesystem disagreed.
         WorkspaceUnavailable => "workspace_unavailable",
+        /// The controller skipped the job: its installation's missed-run
+        /// policy is `skip` and no lease was claimed within 300 s of the
+        /// scheduled time (Step 4f).
+        Late => "late",
     }
 );
 
 impl JobOutcome {
     /// Returns `true` for the outcomes a job may report itself, every one
-    /// but `limits_not_applied`, `limit_above_ceiling` and
-    /// `workspace_unavailable`, which only the controller records.
+    /// but `limits_not_applied`, `limit_above_ceiling`,
+    /// `workspace_unavailable` and `late`, which only the controller
+    /// records.
     pub fn is_reportable(self) -> bool {
         !matches!(
             self,
-            Self::LimitsNotApplied | Self::LimitAboveCeiling | Self::WorkspaceUnavailable
+            Self::LimitsNotApplied
+                | Self::LimitAboveCeiling
+                | Self::WorkspaceUnavailable
+                | Self::Late
         )
     }
 }
@@ -831,6 +844,13 @@ pub struct Catalogue {
 /// `workspace` absent means `none`; the client always writes it, so the
 /// signed bytes say which was chosen.
 ///
+/// A calendar schedule (Step 4f) is `schedule`, with `schedule_secs` 0:
+/// the two together are refused. `missed` goes with `schedule` only; absent,
+/// the node takes `run_latest`, or `skip` where the manifest says so. A
+/// request without either serialises exactly as it did before they
+/// existed, and a node older than Step 4f refuses a body that carries
+/// them.
+///
 /// # Examples
 ///
 /// ```
@@ -843,6 +863,11 @@ pub struct Catalogue {
 /// ))?;
 /// assert_eq!(body.workspace, WorkspaceMode::None);
 /// assert!(serde_json::to_string(&body)?.ends_with(r#""schedule_secs":3600,"workspace":"none"}"#));
+///
+/// let calendar: CreateInstallationRequest = serde_json::from_str(&format!(
+///     r#"{{"operation_id":"i-2","application":"{app}","schedule_secs":0,"workspace":"none","schedule":{{"cron":"30 6 * * *","tz":"UTC"}},"missed":"skip"}}"#
+/// ))?;
+/// assert_eq!(calendar.schedule.map(|s| s.to_string()).as_deref(), Some("30 6 * * *"));
 /// # Ok(())
 /// # }
 /// ```
@@ -858,6 +883,12 @@ pub struct CreateInstallationRequest {
     /// The workspace asked for; no more than the manifest allows.
     #[serde(default)]
     pub workspace: WorkspaceMode,
+    /// A calendar schedule; `schedule_secs` must then be 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<CalendarSchedule>,
+    /// What becomes of missed occurrences; only with `schedule`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<MissedPolicy>,
 }
 
 /// The answer to `POST /api/v1/installations`.
@@ -961,14 +992,21 @@ pub struct ConsentResponse {
 
 /// The body of `POST /api/v1/installations/{id}/run`.
 ///
+/// `period` is required for a manual or interval installation. For a
+/// calendar installation it may be absent, and the node then takes the
+/// current minute (Step 4f); a node older than Step 4f refuses a body
+/// without it.
+///
 /// # Examples
 ///
 /// ```
 /// use stratum_node_core::RunRequest;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let body = RunRequest { operation_id: "r-1".parse()?, period: 12 };
+/// let body = RunRequest { operation_id: "r-1".parse()?, period: Some(12) };
 /// assert_eq!(serde_json::to_string(&body)?, r#"{"operation_id":"r-1","period":12}"#);
+/// let now = RunRequest { operation_id: "r-2".parse()?, period: None };
+/// assert_eq!(serde_json::to_string(&now)?, r#"{"operation_id":"r-2"}"#);
 /// # Ok(())
 /// # }
 /// ```
@@ -977,8 +1015,10 @@ pub struct ConsentResponse {
 pub struct RunRequest {
     /// The member's operation ID.
     pub operation_id: OperationId,
-    /// The period to run.
-    pub period: u64,
+    /// The period to run; absent, the current minute of a calendar
+    /// installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<u64>,
 }
 
 /// The answer to `POST /api/v1/installations/{id}/run`: the period's job,
@@ -1066,6 +1106,140 @@ pub struct ResumeInstallationResponse {
     pub keys: KeyStatus,
 }
 
+/// A calendar installation's schedule as its views show it.
+///
+/// `cron` and `tz` are text, not a [`CalendarSchedule`], so that a client
+/// can still show a schedule written by a newer node in a form it cannot
+/// evaluate; [`calendar`](Self::calendar) parses them.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{CalendarSchedule, MissedPolicy, ScheduleView};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let calendar: CalendarSchedule = "30 6 * * *".parse()?;
+/// let view = ScheduleView::new(&calendar, MissedPolicy::RunLatest);
+/// assert_eq!(
+///     serde_json::to_string(&view)?,
+///     r#"{"cron":"30 6 * * *","tz":"UTC","missed":"run_latest","paused":false,"rev":1}"#,
+/// );
+/// assert_eq!(view.calendar()?, calendar);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ScheduleView {
+    /// The five fields.
+    pub cron: String,
+    /// The time zone they are read in.
+    pub tz: String,
+    /// What becomes of missed occurrences.
+    pub missed: MissedPolicy,
+    /// `true` while the member has paused it; manual runs still work.
+    pub paused: bool,
+    /// How many times it has been set, paused or resumed, from 1.
+    pub rev: u64,
+}
+
+impl ScheduleView {
+    /// The view of a schedule just made: not paused, at revision 1.
+    pub fn new(calendar: &CalendarSchedule, missed: MissedPolicy) -> Self {
+        Self {
+            cron: calendar.as_str().to_owned(),
+            tz: calendar.tz().to_owned(),
+            missed,
+            paused: false,
+            rev: 1,
+        }
+    }
+
+    /// Parses `cron` and `tz`.
+    ///
+    /// # Errors
+    ///
+    /// A [`CalendarError`] when this crate cannot evaluate the schedule,
+    /// such as a time zone a newer node accepts.
+    pub fn calendar(&self) -> Result<CalendarSchedule, CalendarError> {
+        CalendarSchedule::parse(&self.cron, &self.tz)
+    }
+}
+
+/// What `POST /api/v1/installations/{id}/schedule` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScheduleAction {
+    /// Replace the schedule, and the policy when one is given.
+    Set,
+    /// Stop making jobs until resumed.
+    Pause,
+    /// Make jobs again, from now.
+    Resume,
+}
+
+impl ScheduleAction {
+    /// Returns the wire name: `set`, `pause` or `resume`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+        }
+    }
+}
+
+/// The body of `POST /api/v1/installations/{id}/schedule` (Step 4f): the
+/// owner sets, pauses or resumes a calendar schedule.
+///
+/// `schedule` is required for `set` and refused otherwise; `missed` is
+/// accepted with `set` only, and absent it leaves the policy as it is.
+/// Every action sets the schedule's cursor to the node's time, so nothing
+/// that fell earlier runs.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{DidNostr, ScheduleAction, ScheduleRequest};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let node = DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?;
+/// let pause = ScheduleRequest {
+///     node,
+///     operation_id: "s-1".parse()?,
+///     action: ScheduleAction::Pause,
+///     schedule: None,
+///     missed: None,
+/// };
+/// assert!(serde_json::to_string(&pause)?.ends_with(r#""operation_id":"s-1","action":"pause"}"#));
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleRequest {
+    /// The node the request is for.
+    pub node: DidNostr,
+    /// The member's operation ID.
+    pub operation_id: OperationId,
+    /// What to do.
+    pub action: ScheduleAction,
+    /// The new schedule, with `set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<CalendarSchedule>,
+    /// The new policy, with `set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<MissedPolicy>,
+}
+
+/// The answer to `POST /api/v1/installations/{id}/schedule`: the schedule
+/// after the change.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ScheduleResponse {
+    /// The schedule as it now stands.
+    pub schedule: ScheduleView,
+}
+
 /// One installation as the member (`GET /api/v1/installations`,
 /// `…/{id}`) and the administrator (`GET /api/v1/installations`) see it.
 /// It never carries a result body.
@@ -1081,8 +1255,13 @@ pub struct InstallationView {
     pub state: InstallationState,
     /// The owner's generation it was made in.
     pub generation: u64,
-    /// Its schedule: 0, or 300 to 604 800.
+    /// Its interval schedule: 0, or 300 to 604 800. Always 0 for a
+    /// calendar installation.
     pub schedule_secs: u64,
+    /// Its calendar schedule (Step 4f); absent for a manual or interval
+    /// installation, and in the answer of an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleView>,
     /// The workspace it asked for.
     pub workspace: WorkspaceMode,
     /// Its application key, once the signer returned it.
@@ -1140,6 +1319,10 @@ pub struct JobView {
     pub length: Option<u64>,
     /// The last attempt's exit code, when it exited without a result.
     pub exit_code: Option<i64>,
+    /// The occurrence the scheduler made the job for (Step 4f); absent for
+    /// an interval period and for a manual run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_for: Option<UnixTime>,
 }
 
 /// The answer to `GET /api/v1/installations/{id}/jobs`.
