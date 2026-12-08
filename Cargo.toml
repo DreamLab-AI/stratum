@@ -23,6 +23,7 @@ stratum-gate = { version = "=0.1.0-alpha.9", path = "crates/stratum-gate" }
 stratum-work-wire = { version = "=0.1.0-alpha.9", path = "crates/stratum-work-wire" }
 stratum-node-sdk = { version = "=0.1.0-alpha.9", path = "crates/stratum-node-sdk" }
 stratum-federation = { version = "=0.1.0-alpha.9", path = "crates/stratum-federation" }
+stratum-egress = { version = "=0.1.0-alpha.9", path = "crates/stratum-egress" }
 
 # `age` 0.13 is the first release with post-quantum hybrid recipients
 # (`age::pq`); the X25519 and SSH APIs sit behind `legacy` and are left off.
