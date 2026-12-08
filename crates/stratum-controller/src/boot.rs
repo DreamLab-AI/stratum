@@ -101,6 +101,11 @@ pub enum BootError {
     /// The federation TLS CA certificate bundle could not be loaded.
     #[error("federation TLS CA bundle could not be loaded: {0}")]
     FederationTls(String),
+    /// `--memory-grant-dir` is too long for a member's grant socket path,
+    /// `<dir>/<64 hex digits>/memory-grant.sock`, to fit a Unix socket
+    /// address (Step 4e).
+    #[error("memory grant directory is longer than {max} bytes", max = crate::memory::sidecar::MAX_GRANT_DIR_BYTES)]
+    MemoryGrantDirTooLong,
 }
 
 /// The runtime state the server keeps beside the store.

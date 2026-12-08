@@ -138,6 +138,10 @@ Nothing waits for the clock.
 | `stratum app withdraw <installation> [--yes]` | Withdraws the installation, then removes its authorisation from each granted container's ACL and reports the cleanup. Asks first. Exit 43 while any container's cleanup is still pending. |
 | `stratum app cleanup <installation> [--yes]` | Finishes an interrupted cleanup: for each container the node lists as pending, edits the installation's authorisation out of its ACL with `If-Match`, reads it back and reports it at once. Asks first. |
 | `stratum app resume <installation> [--yes]` | After a restore, enables the installation's key again (removes the `restore` reason only). Asks first. |
+| `stratum memory grant create --peer <did> --grantee <did> --namespace <name>… (--expires-in <d> \| --expires-at <unix>) [--operation-id id] [--yes]` | Grants a principal on a trusted peer node read access to named namespaces of your memory, at most 90 days. Notes what a grant cannot promise (with `--yes` too), asks, and prints the grant and the command the grantee runs. To retry, pass the printed `--operation-id` and `--expires-at`. See [memory grants](https://github.com/DreamLab-AI/stratum/blob/main/docs/memory-grants.md). |
+| `stratum memory grant list`, `stratum memory grant revoke <grant> [--yes]` | Your grants, live and revoked, newest first; revokes one (asks first). |
+| `stratum memory remote search <query> [--limit n]`, `stratum memory remote retrieve <key>`, with `--peer <did> --grantor <did> --grantor-origin <origin> --namespace <name> [--wait-secs n]` | Asks a granting node, through your node, under a grant to your key. The request is signed for `<grantor origin>/api/v1/memory/federated` and carried over federation (kinds 24510 and 24511, provisional). Waits up to `--wait-secs` (default 30, at most 120) and prints the answer, escaped. Exit 53 to 57 for the outcomes other than an answer. |
+| `stratum memory remote show <id>` | A request you sent: pending, answered (shown once) or expired. |
 
 A `<path>` is relative to your own pod root (`private/x.txt`), or absolute
 (`/pods/<64 lowercase hex>/…` or `/pods/<64 lowercase hex>.acl`) to address
@@ -507,7 +511,7 @@ shown again after you are resumed.
 | 5 | The node's response does not follow the API contract (including an oversized body) |
 | 6 | Previewed but not applied: no confirmation |
 | 7 | A local check refused the node's answer (claim body, backup manifest, admission notice, join probe, an answer naming another member or state, an offered grant that is not the one the manifest renders), a profile card that does not name you, or an ACL that would give an application `Control` |
-| 8 | A bounded wait ran out: `join` (the pod was not provisioned within `--wait-secs`; rerun to continue) or `member suspend --wait` (still `enforcing`) |
+| 8 | A bounded wait ran out: `join` (the pod was not provisioned within `--wait-secs`; rerun to continue), `member suspend --wait` (still `enforcing`) or `memory remote` (no answer within `--wait-secs`; `memory remote show` reads it later) |
 | 9 | `export`: the archive was written, but entries changed, vanished or were skipped |
 | 10 | `bad_request` |
 | 11 | `unauthorized` |
@@ -551,11 +555,16 @@ shown again after you are resumed.
 | 50 | `workspace_mismatch` (a slot's marker or filesystem is not what the request expects; the slot is quarantined) |
 | 51 | `guide check` or `guide apply`: the proposal or plan file was refused by a local check (an unknown member, an unknown, reserved or repeated field, a value of the wrong type or with the shape of a secret, a plan changed after it was written); nothing about it was sent |
 | 52 | `guide apply`: the plan is stale (the node or its configuration is not what the plan was checked against); nothing was applied |
+| 53 | `memory remote`: the granting node answered `refused` (no live grant for this key, grantor and namespace, the grantor not active, or a request that did not verify; it does not say which) |
+| 54 | `memory remote`: `stale` (the signed request was more than 60 seconds old or ahead on arrival) |
+| 55 | `memory remote`: `busy` (over 30 requests a minute on the grant) |
+| 56 | `memory remote`: `unavailable` (the grantor's memory could not be read) |
+| 57 | `memory remote`: no answer within 120 seconds of sending |
 | 64 | Invalid command line |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
 in Step 2, 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
-38 was given to it), and 39 to 50 in Step 3b. Code 37 is unassigned: an
+38 was given to it), 39 to 50 in Step 3b, 51 and 52 with guided setup, and 53 to 57 in Step 4e. Code 37 is unassigned: an
 earlier pre-release gave it to `lease_expired` when that was only the gate's
 log name for a decision. `lease_expired` is now the pod proxy's answer to a
 job; it and the other codes only a job or the controller meets

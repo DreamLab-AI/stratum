@@ -82,6 +82,16 @@
 //!   [`profile_acl`](stratum_node_core::profile_acl), reading first and
 //!   creating only what is missing ([`ProfileInitOptions`]). `profile show`
 //!   reads anyone's card with an unsigned request and needs no key.
+//! - **Memory grants** (Step 4e). `memory grant` (`create`, `list`,
+//!   `revoke`; see [`MemoryGrantOptions`]) grants a principal on a trusted
+//!   peer node read access to named namespaces of the member's memory, and
+//!   shows [`MEMORY_GRANT_STATEMENT`] before it does. `memory remote`
+//!   (`search`, `retrieve`, `show`; see [`MemoryAskOptions`]) asks a
+//!   granting node through the member's own node: the request is signed
+//!   for the granting node's canonical origin and carried over
+//!   federation, and its answer read back once. Each answer status has an
+//!   exit code of its own ([`exit::MEMORY_REFUSED`] to
+//!   [`exit::MEMORY_EXPIRED`]).
 //! - **Exit codes.** Failures are [`CliError`]s, each mapped to a stable
 //!   code in [`exit`]; [`CliError::hint`] adds advice for the codes that
 //!   need it.
@@ -124,6 +134,7 @@ mod join;
 mod key;
 mod lifecycle;
 mod listing;
+mod memory;
 mod origin;
 mod output;
 mod pod;
@@ -154,6 +165,9 @@ pub use guide::{GuideApplyOptions, GuideCheckOptions, GuideDescribeOptions, MAX_
 pub use join::{JoinOptions, DEFAULT_WAIT};
 pub use key::{generate_key_file, load_key_file, KeyFileError};
 pub use lifecycle::{RemoveOptions, SuspendOptions, DEFAULT_ENFORCEMENT_WAIT};
+pub use memory::{
+    GrantExpiry, MemoryAskOptions, MemoryGrantOptions, MemoryQuery, MEMORY_GRANT_STATEMENT,
+};
 pub use origin::{
     CanonicalOrigin, ConnectAddress, GateTarget, GateTransport, ParseConnectError,
     ParseOriginError, Scheme,

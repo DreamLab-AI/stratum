@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use stratum_node_core::DidNostr;
+use stratum_node_core::{DidNostr, SignedEvent};
 use stratum_signer::wire::{CreateKeyRequest, LeaseId};
 use stratum_store::{Actor, ConfirmedKeyState, KeyConfirmation, NewAppKey, Store};
 use tokio::sync::{broadcast, watch, Notify};
@@ -227,6 +227,9 @@ pub struct ServeOptions {
     signer_retry_base: Duration,
     app_key_fault: Option<AppKeyFault>,
     federation_ca_file: Option<PathBuf>,
+    memory_grant_dir: Option<PathBuf>,
+    memory_read_timeout: Duration,
+    memory_prune_interval: Duration,
 }
 
 impl ServeOptions {
@@ -254,7 +257,45 @@ impl ServeOptions {
             signer_retry_base: SIGNER_RETRY_BASE,
             app_key_fault: None,
             federation_ca_file: None,
+            memory_grant_dir: None,
+            memory_read_timeout: crate::memory::MEMORY_READ_TIMEOUT,
+            memory_prune_interval: crate::memory::MEMORY_PRUNE_INTERVAL,
         }
+    }
+
+    /// Enables memory grants (Step 4e): the directory under which each
+    /// member's read-only memory grant socket is
+    /// `<dir>/<member hex>/memory-grant.sock`. Without it, grant creation
+    /// is refused and every federated memory request answers
+    /// `unavailable`. The directory must be at most
+    /// [`MAX_GRANT_DIR_BYTES`](crate::MAX_GRANT_DIR_BYTES) (24) bytes long,
+    /// such as `/run/stratum-mg`, so the socket path fits a Unix socket
+    /// address; [`start`] refuses a longer one.
+    #[must_use]
+    pub fn with_memory_grant_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.memory_grant_dir = Some(dir.into());
+        self
+    }
+
+    /// Replaces the deadline of one read through a grant socket,
+    /// [`MEMORY_READ_TIMEOUT`](crate::MEMORY_READ_TIMEOUT) (10 s) by
+    /// default. For tests, which would otherwise wait ten seconds; the
+    /// `stratumd` binary always uses the default.
+    #[must_use]
+    pub fn with_memory_read_timeout(mut self, timeout: Duration) -> Self {
+        self.memory_read_timeout = timeout;
+        self
+    }
+
+    /// Replaces how often the memory records (executed federated requests,
+    /// and remote requests with their answers) are pruned, every minute
+    /// by default. For tests, which would otherwise wait a minute; the
+    /// `stratumd` binary always uses the default.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_memory_prune_interval(mut self, interval: Duration) -> Self {
+        self.memory_prune_interval = interval;
+        self
     }
 
     /// Configures the CA certificate bundle (PEM) trusted for TLS 1.3 LAN
@@ -514,6 +555,8 @@ pub(crate) struct AppInner {
     pub(crate) federation_tls: Option<Arc<rustls::ClientConfig>>,
     /// Wakes the federation outbox/subscription worker on peer or outbox changes.
     pub(crate) federation_wake: Arc<Notify>,
+    /// Memory grants (Step 4e): the grant sockets and their limits.
+    pub(crate) memory: crate::memory::Memory,
     /// Becomes `true` once shutdown starts; background tasks, long polls
     /// and drain waits watch it.
     pub(crate) shutdown: watch::Sender<bool>,
@@ -629,6 +672,37 @@ impl ServerHandle {
     /// work (Step 3b-2).
     pub fn runner_socket(&self) -> Option<&Path> {
         self.app.runner().map(RunnerHandle::socket)
+    }
+
+    /// Hands one inbound federation gift wrap to the node exactly as its
+    /// relay subscription would, and returns once it is committed and, if
+    /// it carries a memory request (Step 4e), once that request is answered
+    /// or dropped. The node needs no relay or federation CA for this: it is
+    /// the seam the two-node tests use in place of a relay.
+    #[doc(hidden)]
+    pub async fn receive_federation_wrap(&self, wrap: SignedEvent) {
+        if let Some(work) = crate::federation::receive(&self.app, wrap).await {
+            work.run(&self.app).await;
+        }
+    }
+
+    /// Runs one pass of the federation worker's hourly prune now, at the
+    /// node's clock: delivered and received messages past retention. The
+    /// worker itself runs only with `--federation-ca-file`; this is the
+    /// same pass, for tests that drive the clock by hand.
+    #[doc(hidden)]
+    pub async fn prune_federation_now(&self) {
+        crate::federation::prune_pass(&self.app).await;
+    }
+
+    /// Runs one pass of the memory prune now, at the node's clock:
+    /// executed memory request records older than an hour, and remote
+    /// memory requests unchanged for ten minutes. The node runs the same
+    /// pass every minute, with or without `--federation-ca-file`; this is
+    /// for tests that drive the clock by hand.
+    #[doc(hidden)]
+    pub async fn prune_memory_now(&self) {
+        crate::federation::prune_memory(&self.app).await;
     }
 
     /// Asks the runner for `GET /v1/info` through the controller's own
@@ -887,6 +961,11 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         );
     }
     let federation_tls = load_federation_tls(options.federation_ca_file.as_deref())?;
+    if let Some(dir) = &options.memory_grant_dir {
+        if !crate::memory::sidecar::grant_dir_fits(dir) {
+            return Err(BootError::MemoryGrantDirTooLong);
+        }
+    }
     let (shutdown, _) = watch::channel(false);
     let (runner, proxy_view) = work_state(&options)?;
     let (pods, sockets) = pod_setup
@@ -920,6 +999,11 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         session_revocations: broadcast::channel(64).0,
         federation_tls,
         federation_wake: Arc::new(Notify::new()),
+        memory: crate::memory::Memory::new(
+            options.memory_grant_dir.clone(),
+            options.memory_read_timeout,
+            options.memory_prune_interval,
+        ),
         shutdown,
         state_lock: Mutex::new(Some(state_lock)),
     }));
@@ -1012,7 +1096,8 @@ fn work_state(options: &ServeOptions) -> Result<(Option<RunnerHandle>, ProxyView
 }
 
 /// Starts every background task: the pod sockets and tasks on a node with
-/// pods, the key sync worker, and the work workers.
+/// pods, the key sync worker, the work workers, the federation worker and
+/// the memory prune.
 fn spawn_background(
     app: &App,
     sockets: Option<PodSockets>,
@@ -1032,6 +1117,11 @@ fn spawn_background(
     let fed_app = app.clone();
     background.push(tokio::spawn(async move {
         crate::federation::run(fed_app).await;
+        Ok(())
+    }));
+    let memory_app = app.clone();
+    background.push(tokio::spawn(async move {
+        crate::federation::run_memory_prune(memory_app).await;
         Ok(())
     }));
     background

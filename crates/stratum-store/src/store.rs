@@ -1230,3 +1230,28 @@ pub(crate) fn mutation_detail(mutation: &Mutation) -> AuditDetail {
     }
     detail
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Store;
+
+    /// `PRAGMA secure_delete` as `conn` reads it.
+    fn secure_delete(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("PRAGMA secure_delete", [], |row| row.get(0))
+            .expect("read secure_delete")
+    }
+
+    /// The store's read-write connection overwrites deleted content; a
+    /// plain connection to the same file, which SQLite opens with its
+    /// default, does not, so the setting is the store's own.
+    #[test]
+    fn the_read_write_connection_overwrites_deleted_content() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("stratum.db");
+        let store = Store::open(&path).expect("store");
+        assert_eq!(secure_delete(&store.conn), 1, "the store sets it");
+
+        let plain = rusqlite::Connection::open(&path).expect("plain connection");
+        assert_eq!(secure_delete(&plain), 0, "SQLite's default is off");
+    }
+}

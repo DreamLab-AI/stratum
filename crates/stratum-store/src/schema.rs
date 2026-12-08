@@ -22,20 +22,26 @@ use crate::error::OpenError;
 /// `suspended` and `removed` states, the generation, the suspension number
 /// and the removal, archive, purge and quota columns; version 4 (Step 3b)
 /// adds `application`, `installation`, `grant_record`, `app_key`, `job`,
-/// `lease` and `workspace_slot`.
+/// `lease` and `workspace_slot`; version 5 (Step 4a) adds `federation_peer`,
+/// `federation_outbox` and `federation_inbox`; version 6 (Step 4e) adds
+/// `memory_grant`, `memory_request_seen` and `memory_remote_request`.
 ///
-/// [`Store::open`](crate::Store::open) migrates a version 1, 2 or 3 file to
+/// [`Store::open`](crate::Store::open) migrates a version 1 to 5 file to
 /// this version in one immediate transaction, which also appends one
 /// `store.migrated` audit record; a failure anywhere in it leaves the file
 /// as it was. Each migration step writes its own target version, so the
 /// chain cannot skip a step. [`Store::open_read_only`](crate::Store::open_read_only)
-/// reads a version 1, 2 or 3 file as it is, without migrating it. Opening a
+/// reads an older file as it is, without migrating it. Opening a
 /// database with any other version fails with
 /// [`OpenError::UnsupportedSchema`] and changes nothing; so does one whose
 /// `audit_encoding_version` is not [`AUDIT_ENCODING_VERSION`]
 /// ([`OpenError::UnsupportedAuditEncoding`]). There is no downgrade: a
-/// Step 3a binary refuses a version 4 file without changing it.
-pub const DB_SCHEMA_VERSION: u32 = 5;
+/// Step 3a binary refuses a version 4 file without changing it, and a
+/// binary that knows version 5 refuses a version 6 file.
+pub const DB_SCHEMA_VERSION: u32 = 6;
+
+/// The schema version Step 4a wrote.
+pub(crate) const STEP5_SCHEMA_VERSION: u32 = 5;
 
 /// The schema version Step 3b wrote.
 pub(crate) const STEP4_SCHEMA_VERSION: u32 = 4;
@@ -434,6 +440,55 @@ CREATE TABLE federation_inbox (
 ) STRICT;
 ";
 
+/// The version 6 (Step 4e) migration: memory grants, the granting side's
+/// record of executed requests and the asking side's pending requests.
+///
+/// One live grant per grantor, peer and grantee, enforced by the partial
+/// unique index. `authorization` and `request_body` are the signed request
+/// that made the grant, kept so it can be verified again at its own time.
+const MIGRATION_V6: &str = "
+CREATE TABLE memory_grant (
+    grant_id       TEXT PRIMARY KEY CHECK (length(grant_id) = 64),
+    grantor        TEXT NOT NULL REFERENCES member (did),
+    peer           TEXT NOT NULL REFERENCES federation_peer (peer),
+    grantee        TEXT NOT NULL,
+    namespaces     TEXT NOT NULL,
+    access         TEXT NOT NULL CHECK (access IN ('read')),
+    expires_at     INTEGER NOT NULL,
+    state          TEXT NOT NULL CHECK (state IN ('active', 'revoked')),
+    revoked_reason TEXT CHECK (revoked_reason IN
+                       ('member', 'peer_withdrawn', 'member_removed', 'replaced')),
+    authorization  TEXT NOT NULL,
+    request_body   TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL,
+    CHECK ((state = 'revoked') = (revoked_reason IS NOT NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX memory_grant_live ON memory_grant (grantor, peer, grantee)
+    WHERE state = 'active';
+CREATE INDEX memory_grant_peer ON memory_grant (peer) WHERE state = 'active';
+
+CREATE TABLE memory_request_seen (
+    event_id    TEXT PRIMARY KEY CHECK (length(event_id) = 64),
+    received_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX memory_request_seen_received ON memory_request_seen (received_at);
+
+CREATE TABLE memory_remote_request (
+    rumor_id    TEXT PRIMARY KEY CHECK (length(rumor_id) = 64),
+    member      TEXT NOT NULL,
+    peer        TEXT NOT NULL,
+    state       TEXT NOT NULL CHECK (state IN ('pending', 'answered', 'expired')),
+    answer      TEXT,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX memory_remote_request_updated ON memory_remote_request (updated_at);
+";
+
 /// What an existing file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Probe {
@@ -449,6 +504,8 @@ pub(crate) enum Probe {
     Step3,
     /// A Stratum store at version 4 (Step 3b), likewise.
     Step4,
+    /// A Stratum store at version 5 (Step 4a), likewise.
+    Step5,
     /// A Stratum store at the supported version.
     Current,
 }
@@ -462,6 +519,7 @@ impl Probe {
             Self::Step2 => Some(STEP2_SCHEMA_VERSION),
             Self::Step3 => Some(STEP3_SCHEMA_VERSION),
             Self::Step4 => Some(STEP4_SCHEMA_VERSION),
+            Self::Step5 => Some(STEP5_SCHEMA_VERSION),
             Self::Current => Some(DB_SCHEMA_VERSION),
         }
     }
@@ -484,6 +542,12 @@ pub(crate) fn open_read_write(path: &Path, migration: Migration) -> Result<Conne
     probe_consistently(&conn)?;
     switch_to_wal(&conn)?;
     conn.pragma_update(None, "synchronous", "FULL")
+        .map_err(DatabaseError::from)?;
+    // Deleted rows are overwritten with zeros rather than left in free
+    // pages: the asking node holds a peer's memory answers in plaintext
+    // until they are read or pruned. Old page images may still sit in the
+    // write-ahead log until it is checkpointed and reused.
+    conn.pragma_update(None, "secure_delete", true)
         .map_err(DatabaseError::from)?;
     initialise(conn, migration)
 }
@@ -682,28 +746,37 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v2_to_v3(&tx, migration)?;
             migrate_v3_to_v4(&tx)?;
             migrate_v4_to_v5(&tx)?;
+            migrate_v5_to_v6(&tx)?;
         }
         Probe::Step1 => {
             migrate_v1_to_v2(&tx)?;
             migrate_v2_to_v3(&tx, migration)?;
             migrate_v3_to_v4(&tx)?;
             migrate_v4_to_v5(&tx)?;
+            migrate_v5_to_v6(&tx)?;
             record_migration(&tx, BASE_SCHEMA_VERSION, migration)?;
         }
         Probe::Step2 => {
             migrate_v2_to_v3(&tx, migration)?;
             migrate_v3_to_v4(&tx)?;
             migrate_v4_to_v5(&tx)?;
+            migrate_v5_to_v6(&tx)?;
             record_migration(&tx, STEP2_SCHEMA_VERSION, migration)?;
         }
         Probe::Step3 => {
             migrate_v3_to_v4(&tx)?;
             migrate_v4_to_v5(&tx)?;
+            migrate_v5_to_v6(&tx)?;
             record_migration(&tx, STEP3_SCHEMA_VERSION, migration)?;
         }
         Probe::Step4 => {
             migrate_v4_to_v5(&tx)?;
+            migrate_v5_to_v6(&tx)?;
             record_migration(&tx, STEP4_SCHEMA_VERSION, migration)?;
+        }
+        Probe::Step5 => {
+            migrate_v5_to_v6(&tx)?;
+            record_migration(&tx, STEP5_SCHEMA_VERSION, migration)?;
         }
         Probe::Current => {}
     }
@@ -807,6 +880,14 @@ fn migrate_v4_to_v5(conn: &Connection) -> Result<(), OpenError> {
     set_schema_version(conn, 4, 5)
 }
 
+/// Runs the version 6 migration inside the caller's transaction and writes
+/// version 6.
+fn migrate_v5_to_v6(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(MIGRATION_V6)
+        .map_err(DatabaseError::from)?;
+    set_schema_version(conn, 5, 6)
+}
+
 /// The time stamped on the migration record: the store has no clock, so it
 /// is the latest time already in the audit chain, which keeps the chain's
 /// times non-decreasing.
@@ -854,6 +935,8 @@ fn probe(conn: &Connection) -> Result<Probe, OpenError> {
     };
     let probe = if version == i64::from(DB_SCHEMA_VERSION) {
         Probe::Current
+    } else if version == i64::from(STEP5_SCHEMA_VERSION) {
+        Probe::Step5
     } else if version == i64::from(STEP4_SCHEMA_VERSION) {
         Probe::Step4
     } else if version == i64::from(STEP3_SCHEMA_VERSION) {

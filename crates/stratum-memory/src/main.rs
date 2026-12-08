@@ -27,6 +27,20 @@
 //! override with `STRATUM_MEMORY_PROTECTED_NAMESPACES`, comma-separated). A
 //! protected namespace is still readable when named.
 //!
+//! # The grant socket
+//!
+//! `--grant-socket <path>` opens a second listener on the same database
+//! connection, for the node's controller alone (Step 4e, memory access from a
+//! federated node). It offers `memory_search` and `memory_retrieve` and
+//! refuses every other tool before any argument is read. A namespace is
+//! required and is never `"*"`; a search returns at most 10 rows, each with a
+//! 300-character snippet in place of the value; a retrieve returns at most
+//! 3,000 bytes of the value with `truncated` and `value_bytes`. Its mode is
+//! `--grant-socket-mode`, 600 by default, and it is never mounted into a
+//! workspace. The server refuses to start with it when the schema is
+//! `agentbox` and `--own-database` is not set: a shared corpus is not one
+//! member's to grant.
+//!
 //! # Known gaps against the governed server (deliberately not closed)
 //!
 //! Writes are refused by default, so these matter only with the unsafe flag or
@@ -40,7 +54,7 @@
 mod guard;
 
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
@@ -50,8 +64,9 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio_postgres::{Client, NoTls};
 
 use guard::{
-    admit, effective_protected, namespace_bind, require_embedding, tool_result, vector_search_sql,
-    writes_enabled, SchemaMode, SharedWrites, NOT_EXPIRED_SQL,
+    admit, admit_grant, effective_protected, grant_retrieve_result, grant_search_result,
+    grant_socket_permitted, namespace_bind, require_embedding, tool_result, vector_search_sql,
+    writes_enabled, GrantCall, SchemaMode, SharedWrites, GRANT_MAX_LIMIT, NOT_EXPIRED_SQL,
 };
 
 const SERVER_NAME: &str = "stratum-memory";
@@ -80,6 +95,17 @@ struct Args {
     /// Octal permissions for the Unix socket (default 0666; directory is owner-scoped).
     #[arg(long, default_value = "666")]
     mode: String,
+    /// Second Unix socket for the node's controller, offering `memory_search`
+    /// and `memory_retrieve` only, within a named namespace and with bounded
+    /// output (e.g. `/var/lib/stratum-memory-grant/<owner>/memory-grant.sock`).
+    /// Never mount it into a workspace. Refused in the directory of --socket
+    /// or below it, which the runner mounts into the workspace, and when the
+    /// schema is `agentbox` and `--own-database` is not set.
+    #[arg(long)]
+    grant_socket: Option<PathBuf>,
+    /// Octal permissions for the grant socket (default 0600: the owner alone).
+    #[arg(long, default_value = "600", requires = "grant_socket")]
+    grant_socket_mode: String,
     /// Postgres host (on the internal memory network).
     #[arg(
         long,
@@ -146,6 +172,15 @@ struct Args {
     protected_namespaces: Vec<String>,
 }
 
+/// Which socket a connection arrived on. The socket is the caller's role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    /// The member's own socket: every tool, under the write policy.
+    Member,
+    /// The grant socket: two read tools, a named namespace, bounded output.
+    Grant,
+}
+
 struct MemoryState {
     db: Client,
     pg_db: String,
@@ -207,15 +242,37 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    if let Some(parent) = args.socket.parent() {
-        std::fs::create_dir_all(parent)?;
+    // Decided before either socket exists, so a refused start leaves nothing
+    // listening.
+    if let Some(grant_socket) = &args.grant_socket {
+        grant_socket_permitted(state.schema_mode, state.shared_writes)
+            .map_err(anyhow::Error::msg)?;
+        if same_path(grant_socket, &args.socket)? {
+            anyhow::bail!("--grant-socket must not be the path given to --socket");
+        }
+        if inside_socket_dir(grant_socket, &args.socket)? {
+            anyhow::bail!(
+                "--grant-socket must not be in the directory of --socket, or below it: the \
+                 runner mounts that directory into the member's workspace"
+            );
+        }
     }
-    if args.socket.exists() {
-        let _ = std::fs::remove_file(&args.socket);
+    let mode = parse_mode(&args.mode)?;
+    let grant_mode = parse_mode(&args.grant_socket_mode)?;
+
+    let listener = bind_socket(&args.socket, mode)?;
+    let grant_listener = args
+        .grant_socket
+        .as_deref()
+        .map(|path| bind_socket(path, grant_mode))
+        .transpose()?;
+    if let Some(path) = &args.grant_socket {
+        tracing::info!(
+            socket = %path.display(),
+            mode = %format_args!("{grant_mode:o}"),
+            "grant socket listening: memory_search and memory_retrieve only"
+        );
     }
-    let listener = UnixListener::bind(&args.socket)?;
-    let mode = u32::from_str_radix(args.mode.trim_start_matches("0o"), 8)?;
-    std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(mode))?;
     tracing::info!(
         socket = %args.socket.display(),
         db = %state.pg_db,
@@ -234,17 +291,104 @@ async fn main() -> anyhow::Result<()> {
             }
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                let st = Arc::clone(&state);
-                tokio::spawn(async move {
-                    if let Err(err) = serve_connection(stream, st).await {
-                        tracing::debug!(error = %err, "memory MCP client closed");
-                    }
-                });
+                spawn_connection(stream, &state, Surface::Member);
+            }
+            accepted = accept_optional(grant_listener.as_ref()) => {
+                spawn_connection(accepted?, &state, Surface::Grant);
             }
         }
     }
     let _ = std::fs::remove_file(&args.socket);
+    if let Some(path) = &args.grant_socket {
+        let _ = std::fs::remove_file(path);
+    }
     Ok(())
+}
+
+/// `path` made absolute and resolved as the kernel would: component by
+/// component, each existing component canonicalised (symbolic links
+/// followed) before a following `..` applies to it. Components that do
+/// not exist yet are kept as written, so the socket and its directory
+/// need not exist.
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => {
+                out.push(name);
+                if out.exists() {
+                    out = out.canonicalize()?;
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether two socket paths name the same file once resolved.
+fn same_path(a: &Path, b: &Path) -> std::io::Result<bool> {
+    Ok(resolved(a)? == resolved(b)?)
+}
+
+/// Whether `grant`, once resolved, lies in the directory of `socket` or
+/// below it. The runner mounts the directory holding a member's
+/// `memory.sock` into their workspace, so a grant socket there would be
+/// reachable from the workspace.
+fn inside_socket_dir(grant: &Path, socket: &Path) -> std::io::Result<bool> {
+    let socket = resolved(socket)?;
+    let Some(dir) = socket.parent() else {
+        return Ok(false);
+    };
+    Ok(resolved(grant)?.starts_with(dir))
+}
+
+/// Parses socket permissions written in octal, with or without `0o`.
+fn parse_mode(text: &str) -> anyhow::Result<u32> {
+    let mode = u32::from_str_radix(text.trim_start_matches("0o"), 8)
+        .map_err(|_| anyhow::anyhow!("socket mode must be octal, such as 600: {text}"))?;
+    if mode > 0o777 {
+        anyhow::bail!("socket mode must be at most 777: {text}");
+    }
+    Ok(mode)
+}
+
+/// Binds a Unix socket at `path`, replacing a stale one, and sets its mode.
+///
+/// The mode is set after the bind, so between the two the socket has the
+/// permissions the process umask gives it. Keep the directory owner-scoped.
+fn bind_socket(path: &Path, mode: u32) -> anyhow::Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(listener)
+}
+
+/// Accepts on `listener`, or never resolves when there is none.
+async fn accept_optional(listener: Option<&UnixListener>) -> std::io::Result<UnixStream> {
+    match listener {
+        Some(listener) => listener.accept().await.map(|(stream, _)| stream),
+        None => std::future::pending().await,
+    }
+}
+
+fn spawn_connection(stream: UnixStream, state: &Arc<MemoryState>, surface: Surface) {
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        if let Err(err) = serve_connection(stream, state, surface).await {
+            tracing::debug!(error = %err, ?surface, "memory MCP client closed");
+        }
+    });
 }
 
 async fn init_schema(db: &Client, requested: SchemaArg) -> anyhow::Result<(bool, SchemaMode)> {
@@ -303,7 +447,11 @@ async fn init_schema(db: &Client, requested: SchemaArg) -> anyhow::Result<(bool,
     Ok((ruvector_available, mode))
 }
 
-async fn serve_connection(stream: UnixStream, state: Arc<MemoryState>) -> anyhow::Result<()> {
+async fn serve_connection(
+    stream: UnixStream,
+    state: Arc<MemoryState>,
+    surface: Surface,
+) -> anyhow::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
     while let Some(line) = lines.next_line().await? {
@@ -329,7 +477,8 @@ async fn serve_connection(stream: UnixStream, state: Arc<MemoryState>) -> anyhow
             // Notification (e.g. notifications/initialized) expects no reply.
             continue;
         }
-        let resp = handle_rpc(&state, id.unwrap_or(Value::Null), method, req.get("params")).await;
+        let id = id.unwrap_or(Value::Null);
+        let resp = handle_rpc(&state, surface, id, method, req.get("params")).await;
         write_json_line(&mut write_half, &resp).await?;
     }
     Ok(())
@@ -346,7 +495,13 @@ async fn write_json_line(
     Ok(())
 }
 
-async fn handle_rpc(state: &MemoryState, id: Value, method: &str, params: Option<&Value>) -> Value {
+async fn handle_rpc(
+    state: &MemoryState,
+    surface: Surface,
+    id: Value,
+    method: &str,
+    params: Option<&Value>,
+) -> Value {
     match method {
         "initialize" => json!({
             "jsonrpc": "2.0",
@@ -361,7 +516,10 @@ async fn handle_rpc(state: &MemoryState, id: Value, method: &str, params: Option
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": tool_definitions() }
+            "result": { "tools": match surface {
+                Surface::Member => tool_definitions(),
+                Surface::Grant => grant_tool_definitions(),
+            } }
         }),
         "tools/call" => {
             let name = params
@@ -372,7 +530,11 @@ async fn handle_rpc(state: &MemoryState, id: Value, method: &str, params: Option
                 .and_then(|p| p.get("arguments"))
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result = tool_result(call_tool(state, name, &args).await);
+            let outcome = match surface {
+                Surface::Member => call_tool(state, name, &args).await,
+                Surface::Grant => call_grant_tool(state, name, &args).await,
+            };
+            let result = tool_result(outcome);
             json!({ "jsonrpc": "2.0", "id": id, "result": result })
         }
         _ => json!({
@@ -453,6 +615,60 @@ fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         }
     ])
+}
+
+/// The tools the grant socket lists: the two it admits, with the namespace
+/// required.
+fn grant_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "memory_search",
+            "description": "Search one named namespace. Returns at most 10 rows, each with a snippet of the value.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "limit": { "type": "integer", "default": GRANT_MAX_LIMIT, "maximum": GRANT_MAX_LIMIT }
+                },
+                "required": ["query", "namespace"]
+            }
+        },
+        {
+            "name": "memory_retrieve",
+            "description": "Retrieve one entry by exact key from one named namespace. A long value is cut and marked truncated.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "namespace": { "type": "string" }
+                },
+                "required": ["key", "namespace"]
+            }
+        }
+    ])
+}
+
+/// A call on the grant socket. [`admit_grant`] decides first; the tool then
+/// runs with the arguments it admitted and no others, and its output is cut
+/// to the grant socket's bounds.
+async fn call_grant_tool(state: &MemoryState, name: &str, args: &Value) -> anyhow::Result<Value> {
+    match admit_grant(name, args)? {
+        GrantCall::Search {
+            query,
+            namespace,
+            limit,
+        } => {
+            let admitted = json!({ "query": query, "namespace": namespace, "limit": limit });
+            let raw = tool_search(state, &admitted).await?;
+            Ok(grant_search_result(&raw, &namespace))
+        }
+        GrantCall::Retrieve { key, namespace } => {
+            let admitted = json!({ "key": key, "namespace": namespace });
+            let raw = tool_retrieve(state, &admitted).await?;
+            Ok(grant_retrieve_result(&raw, &namespace, &key))
+        }
+    }
 }
 
 async fn call_tool(state: &MemoryState, name: &str, args: &Value) -> anyhow::Result<Value> {
@@ -1028,6 +1244,200 @@ mod tests {
         let args = Args::try_parse_from(BASE.into_iter().chain(["--protected-namespaces", "a,b"]))
             .expect("parses");
         assert_eq!(args.protected_namespaces, ["a", "b"], "two names");
+    }
+
+    /// MG28: the grant socket is off unless asked for, and 600 by default.
+    #[test]
+    fn mg28_grant_socket_is_optional_and_defaults_to_mode_600() {
+        let off = Args::try_parse_from(BASE).expect("base args parse");
+        assert_eq!(off.grant_socket, None, "no grant socket by default");
+        let on = Args::try_parse_from(BASE.into_iter().chain(["--grant-socket", "g"]))
+            .expect("flag parses");
+        assert_eq!(on.grant_socket, Some(PathBuf::from("g")), "path");
+        assert_eq!(on.grant_socket_mode, "600", "the owner alone by default");
+        assert_eq!(
+            parse_mode(&on.grant_socket_mode).expect("mode"),
+            0o600,
+            "0600"
+        );
+        assert_eq!(on.mode, "666", "the member socket's default is unchanged");
+        let wider = Args::try_parse_from(BASE.into_iter().chain([
+            "--grant-socket",
+            "g",
+            "--grant-socket-mode",
+            "660",
+        ]))
+        .expect("mode parses");
+        assert_eq!(
+            parse_mode(&wider.grant_socket_mode).expect("mode"),
+            0o660,
+            "0660"
+        );
+        assert!(
+            Args::try_parse_from(BASE.into_iter().chain(["--grant-socket-mode", "660"])).is_err(),
+            "a mode without the socket means nothing"
+        );
+    }
+
+    /// MG28: a grant socket beside the member socket, below its directory,
+    /// or reached there through a symbolic link or a `..` detour, would be
+    /// in the workspace's mount of that directory and is refused; one in
+    /// a directory of its own is not.
+    #[test]
+    fn a_grant_socket_in_the_member_sockets_directory_is_refused() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let base = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir(base.join("run")).expect("run directory");
+        std::os::unix::fs::symlink(base.join("run"), base.join("link")).expect("link");
+        // A link into a directory below the socket's, followed by `..`:
+        // the kernel follows the link first, so `elsewhere/deep/..` is
+        // the socket's directory, not `elsewhere`.
+        std::fs::create_dir(base.join("run").join("deep")).expect("deep directory");
+        std::fs::create_dir(base.join("elsewhere")).expect("elsewhere directory");
+        std::os::unix::fs::symlink(
+            base.join("run").join("deep"),
+            base.join("elsewhere").join("deep"),
+        )
+        .expect("deep link");
+        let socket = base.join("run").join("memory.sock");
+        for inside in [
+            base.join("elsewhere")
+                .join("deep")
+                .join("..")
+                .join("memory-grant.sock"),
+            base.join("run").join("memory-grant.sock"),
+            base.join("run").join("grant").join("memory-grant.sock"),
+            base.join("link").join("memory-grant.sock"),
+            base.join("other")
+                .join("..")
+                .join("run")
+                .join("memory-grant.sock"),
+        ] {
+            assert!(
+                inside_socket_dir(&inside, &socket).expect("resolves"),
+                "{}",
+                inside.display()
+            );
+        }
+        for outside in [
+            base.join("grant").join("memory-grant.sock"),
+            base.join("run-grant").join("memory-grant.sock"),
+            base.join("elsewhere").join("memory-grant.sock"),
+        ] {
+            assert!(
+                !inside_socket_dir(&outside, &socket).expect("resolves"),
+                "positive control: {}",
+                outside.display()
+            );
+        }
+    }
+
+    /// L5: the grant socket may not be the member socket under another
+    /// spelling: `./x` and `x`, a `..` detour, or a symbolic link to the
+    /// directory.
+    #[test]
+    fn the_same_socket_under_another_spelling_is_the_same_path() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let base = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir(base.join("run")).expect("run directory");
+        std::os::unix::fs::symlink(base.join("run"), base.join("link")).expect("link");
+        let socket = base.join("run").join("memory.sock");
+        for alias in [
+            base.join("run").join(".").join("memory.sock"),
+            base.join("run").join("..").join("run").join("memory.sock"),
+            base.join("link").join("memory.sock"),
+        ] {
+            assert!(
+                same_path(&socket, &alias).expect("resolves"),
+                "{}",
+                alias.display()
+            );
+        }
+        assert!(
+            same_path(Path::new("./x.sock"), Path::new("x.sock")).expect("resolves"),
+            "relative spellings"
+        );
+        assert!(
+            !same_path(&socket, &base.join("run").join("memory-grant.sock")).expect("resolves"),
+            "positive control: another file (refused by inside_socket_dir instead)"
+        );
+        assert!(
+            !same_path(&socket, &base.join("other").join("memory.sock")).expect("resolves"),
+            "positive control: another directory, not yet made"
+        );
+    }
+
+    #[test]
+    fn socket_modes_are_octal_and_bounded() {
+        assert_eq!(parse_mode("666").expect("mode"), 0o666, "octal");
+        assert_eq!(parse_mode("0o600").expect("mode"), 0o600, "prefix");
+        for bad in ["", "rw", "888", "1777", "-1"] {
+            assert!(parse_mode(bad).is_err(), "{bad:?} is refused");
+        }
+    }
+
+    /// MG28: the socket file itself is created with the mode asked for.
+    #[tokio::test]
+    async fn mg28_a_bound_socket_has_the_mode_asked_for() {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("owner").join("memory-grant.sock");
+        let first = bind_socket(&path, 0o600).expect("bind");
+        let meta = std::fs::metadata(&path).expect("socket exists");
+        assert!(meta.file_type().is_socket(), "a socket");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "mode 600");
+
+        // A stale socket from an earlier run is replaced.
+        drop(first);
+        let _again = bind_socket(&path, 0o660).expect("bind over the stale file");
+        let mode = std::fs::metadata(&path)
+            .expect("socket")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o660, "the new mode");
+    }
+
+    /// MG25, at the listing: the grant socket shows two tools, each with the
+    /// namespace required; the member socket still shows six.
+    #[test]
+    fn grant_socket_lists_two_tools_with_the_namespace_required() {
+        let names = |tools: &Value| -> Vec<String> {
+            tools
+                .as_array()
+                .expect("tools")
+                .iter()
+                .map(|tool| tool["name"].as_str().expect("name").to_owned())
+                .collect()
+        };
+        let grant = grant_tool_definitions();
+        assert_eq!(
+            names(&grant),
+            ["memory_search", "memory_retrieve"],
+            "only the two reads"
+        );
+        for tool in grant.as_array().expect("tools") {
+            let required = tool["inputSchema"]["required"]
+                .as_array()
+                .expect("required");
+            assert!(
+                required.contains(&json!("namespace")),
+                "{} requires a namespace",
+                tool["name"]
+            );
+        }
+        assert_eq!(
+            names(&tool_definitions()).len(),
+            6,
+            "member socket unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_grant_socket_nothing_is_ever_accepted_on_it() {
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(20), accept_optional(None)).await;
+        assert!(waited.is_err(), "no grant listener: the branch never fires");
     }
 
     #[test]

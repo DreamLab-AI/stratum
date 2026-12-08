@@ -18,7 +18,7 @@
 //!
 //! | Place | Content |
 //! |---|---|
-//! | `<run-dir>/tenant.sock` | Mode `0600`. Serves only the four admission routes (`/api/v1/admission/notice`, `redeem`, `operation`, `confirm`), signed over `<node.canonical_origin><path>`; 503 `pod_unavailable` while no canonical origin is set. |
+//! | `<run-dir>/tenant.sock` | Mode `0600`. Serves the four admission routes (`/api/v1/admission/notice`, `redeem`, `operation`, `confirm`) and the member routes (installations, sessions, and the Step 4e memory grant routes: `/api/v1/memory/grants`, `/api/v1/memory/grants/{grant_id}/revoke`, `/api/v1/memory/remote`, `/api/v1/memory/remote/{rumor_id}`), signed over `<node.canonical_origin><path>`; 503 `pod_unavailable` while no canonical origin is set. |
 //! | `<run-dir>/gate.sock` | Mode `0600`. Serves only `GET /internal/v1/directory`: a random epoch per start, an in-memory revision, an immediate answer for another epoch or a newer revision and a long poll otherwise, a 300 s lease, `pod_writes` (`open`, `paused`, `low_space`), the `provisioned`, `active` and `suspended` members each with `over_quota`, and the limits. Every request records the gate's boot identifier, `drained` and `tainted`; one gate is served at a time (see [Member lifecycle](#member-lifecycle-step-3a)). |
 //! | `<control-dir>/admin-key` | The pod admin key: 32 random bytes as hex, `0600`, created only if absent, never rewritten, logged, served or backed up. A control directory inside the pod data or backup directory refuses the start. |
 //! | `<control-dir>/canonical-origin` | The canonical origin and a newline, written at start and after each committed configuration that sets one. |
@@ -345,6 +345,7 @@ mod federation;
 mod fsutil;
 mod keysync;
 mod listener;
+mod memory;
 mod pod;
 mod podarchive;
 mod poddata;
@@ -390,6 +391,9 @@ pub use directory::{
 };
 pub use fsutil::ReadFileError;
 pub use listener::{MAX_CONNECTIONS, REQUEST_BODY_TIMEOUT, REQUEST_HEAD_TIMEOUT};
+pub use memory::{
+    MAX_GRANT_DIR_BYTES, MAX_MEMORY_READS, MAX_READS_PER_GRANTOR, MEMORY_READ_TIMEOUT,
+};
 pub use pod::{FreeSpace, ManualFreeSpace, StatvfsFreeSpace, PINNED_POD_VERSION};
 pub use podarchive::{PodArchiveError, PodArchiveFacts, MAX_POD_ENTRIES};
 pub use projection::{ProjectionError, CONFIG_FILE_NAME, PROJECTION_REPAIRED_ACTION};

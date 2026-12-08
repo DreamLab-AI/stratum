@@ -18,10 +18,50 @@ pub const NIP59_SEAL_KIND: u16 = 13;
 /// NIP-59 gift-wrap event kind (signed by a fresh ephemeral key).
 pub const NIP59_GIFT_WRAP_KIND: u16 = 1059;
 
-/// Maximum UTF-8 byte length of a federation message's content field (4 KiB,
-/// so the double-encrypted NIP-59 gift-wrap fits well inside the signer's
-/// 16 KiB request limit).
+/// Maximum length of a federation message's content (4 KiB), measured as
+/// it sits in the rumor ([`federation_content_encoded_len`]), so the doubly
+/// encrypted NIP-59 gift wrap fits inside the signer's 16 KiB request
+/// limit at the receiving node.
 pub const MAX_FEDERATION_CONTENT_BYTES: usize = 4 * 1024;
+
+/// The length of `content` as it sits in a rumor's JSON: the content
+/// string escaped, without its two quotes. Never less than the raw length.
+///
+/// This is the measure federation content is held to, for the
+/// administrator's messages and for the memory kinds alike. A raw 4,096
+/// bytes of characters JSON escapes (quotes, backslashes, control
+/// characters) grows past the signer's 16 KiB request bound once the rumor
+/// is sealed and wrapped, so the receiving node's signer would refuse to
+/// open it.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::federation_content_encoded_len;
+///
+/// assert_eq!(federation_content_encoded_len("plain"), 5);
+/// assert_eq!(federation_content_encoded_len("a\nb"), 4);
+/// assert_eq!(federation_content_encoded_len("\"q\""), 5);
+/// ```
+pub fn federation_content_encoded_len(content: &str) -> usize {
+    serde_json::to_string(content).map_or(usize::MAX, |quoted| quoted.len().saturating_sub(2))
+}
+
+/// Whether `content` fits one federation rumor: at most
+/// [`MAX_FEDERATION_CONTENT_BYTES`] as measured by
+/// [`federation_content_encoded_len`].
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{federation_content_fits, MAX_FEDERATION_CONTENT_BYTES};
+///
+/// assert!(federation_content_fits(&"x".repeat(MAX_FEDERATION_CONTENT_BYTES)));
+/// assert!(!federation_content_fits(&"\"".repeat(MAX_FEDERATION_CONTENT_BYTES)));
+/// ```
+pub fn federation_content_fits(content: &str) -> bool {
+    federation_content_encoded_len(content) <= MAX_FEDERATION_CONTENT_BYTES
+}
 
 /// Maximum number of allowed kinds configured on one peer.
 pub const MAX_PEER_ALLOWED_KINDS: usize = 16;
@@ -278,7 +318,9 @@ pub struct SendFederationMessageRequest {
     pub peer: DidNostr,
     /// Rumor kind (must be permitted for this peer; typically `14`).
     pub kind: u16,
-    /// Inert UTF-8 message payload (<= 16 KiB).
+    /// Inert UTF-8 message payload: at most
+    /// [`MAX_FEDERATION_CONTENT_BYTES`] as it sits in the rumor
+    /// ([`federation_content_encoded_len`]).
     pub content: String,
     /// Optional local/remote member DID named inside the rumor.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -7,6 +7,12 @@
 //! and every time is a [`UnixTime`](stratum_node_core::UnixTime) parameter.
 //! Config text is opaque: the caller validates it before storing it.
 //!
+//! The read-write connection runs with `secure_delete` on, so a deleted
+//! row is overwritten in the file rather than left in a free page: the
+//! asking node holds a peer's memory answers in plaintext until they are
+//! read or pruned. Page images written before the delete may survive in
+//! the write-ahead log until it is checkpointed and reused.
+//!
 //! # Tables
 //!
 //! | Table | Holds |
@@ -24,13 +30,18 @@
 //! | `member` | Since schema 2, rebuilt in schema 3. One row per member DID: state (`reserved`, `provisioned`, `active`, `cancelled`, `suspended`, `removed`), the invitation consumed, the provisioning operation ID, the promised pod URL, the transition times and the last provisioning failure; since schema 3 the generation, the suspension number and remembered state, the earliest purge time, the removal's archive or waiver, the current archive claim, the purge progress, the `over_quota` flag and the last measurement. |
 //! | `application`, `installation`, `grant_record`, `app_key`, `job`, `lease` | Since schema 4 (Step 3b). The catalogue, installations with their grant record and application keys, jobs and their leases. See [Step 3b-2](#step-3b-2-applications-installations-jobs-and-leases). |
 //! | `workspace_slot` | Since schema 4; used since Step 3b-3. One row per workspace slot the runner has reported: its state, the owner and generation it is reserved for or assigned to, its sizes, the start of an unfinished wipe and why it is quarantined. See [Step 3b-3](#step-3b-3-workspace-slots). |
+//! | `federation_peer`, `federation_outbox`, `federation_inbox` | Since schema 5 (Step 4a). Trusted peer nodes, the durable outbox of wrapped messages and the inbox, deduplicated by sender, recipient and rumor ID. |
+//! | `memory_grant` | Since schema 6 (Step 4e). A member's grant of read access to named memory namespaces for one principal on one trusted peer, with the signed request that made it; at most one `active` row per grantor, peer and grantee. See [Step 4e](#step-4e-memory-grants). |
+//! | `memory_request_seen`, `memory_remote_request` | Since schema 6. The event IDs of federated memory requests already executed, and the requests this node's members have sent with their answers. Both are pruned. |
 //!
 //! # Schema versions
 //!
 //! Version 1 is the Step 1 schema; version 2 adds invitations and members;
 //! version 3 adds generations, suspension, removal, purge and the quota flag;
-//! version 4 ([`DB_SCHEMA_VERSION`]) adds the Step 3b catalogue, installations,
-//! grants, application keys, jobs, leases and workspace slots. [`Store::open`]
+//! version 4 adds the Step 3b catalogue, installations, grants, application
+//! keys, jobs, leases and workspace slots; version 5 adds federation peers,
+//! the outbox and the inbox; version 6 ([`DB_SCHEMA_VERSION`]) adds memory
+//! grants. [`Store::open`]
 //! (or [`Store::open_with_grace`]) migrates an older file in one immediate
 //! transaction that also appends one `store.migrated` audit record, leaving
 //! every earlier audit
@@ -52,6 +63,31 @@
 //! and cancellation fix `purge_not_before` and revoke the key's unredeemed
 //! invitations. The store never reads the filesystem or a clock: pod data
 //! presence, the time, the grace and the quota decision are parameters.
+//!
+//! # Step 4e: memory grants
+//!
+//! An `active` member creates a grant with their own signed request
+//! ([`Store::create_memory_grant`]) and revokes it
+//! ([`Store::revoke_memory_grant`]). A second grant for the same grantor,
+//! peer and grantee replaces the first in one transaction, and a member
+//! holds at most 32 live grants. Withdrawing the peer
+//! ([`Store::withdraw_federation_peer`]) and archiving or removing the
+//! grantor ([`Store::record_archive`], [`Store::remove_member`]) revoke the
+//! grants inside those transactions; suspension revokes nothing. Expiry is
+//! not stored as a state: [`Store::live_memory_grant`] compares it.
+//!
+//! A federated request is answered through
+//! [`Store::record_memory_request_seen`] (one execution per signed
+//! request), [`Store::queue_memory_answer`] (the grant checked again in
+//! the transaction that queues the answer and audits the read) and
+//! [`Store::record_memory_refusal`], with [`Store::record_memory_refusal_tally`]
+//! and [`Store::queue_memory_status_answer`] for refusals before any grant
+//! is identified. The node queues its answers with
+//! [`Store::queue_federation_system_message`]. The inbox keeps no content
+//! for the two memory kinds. The asking side keeps its pending requests
+//! with [`Store::queue_memory_remote_request`] and
+//! [`Store::record_memory_remote_answer`], and [`Store::prune_memory`]
+//! bounds both tables.
 //!
 //! # Step 3b-2: applications, installations, jobs and leases
 //!
@@ -238,6 +274,7 @@ mod job;
 mod lease;
 mod lifecycle;
 mod membership;
+mod memory;
 mod mutation;
 mod schema;
 mod slot;
@@ -274,8 +311,8 @@ pub use audit::{
 pub use db::DatabaseError;
 pub use error::{
     ActivateError, ApplicationError, ApplyError, ChallengeError, ClaimError, FederationError,
-    InstallationError, InvitationError, JobError, MemberError, OpenError, OperationError,
-    PurgeError, RedeemError, SlotError, SnapshotError, TokenError,
+    InstallationError, InvitationError, JobError, MemberError, MemoryGrantError, OpenError,
+    OperationError, PurgeError, RedeemError, SlotError, SnapshotError, TokenError,
 };
 pub use federation::{
     FederationPeer, InboxCommit, InboxEntry, NewInboxMessage, NewOutboxMessage, NewPeer,
@@ -289,6 +326,10 @@ pub use lifecycle::{
 pub use membership::{
     Admission, Confirmation, Intake, Invitation, InvitationState, Member, NewInvitation,
     Provisioning, Redemption, MAX_LAST_ERROR_LEN,
+};
+pub use memory::{
+    MemoryAnswerCommit, MemoryGrant, MemoryRead, MemoryRefusal, MemoryRefusalTally,
+    MemoryRemoteRequest, MemoryRemoteState, NewMemoryGrant,
 };
 pub use mutation::{Mutation, OperationConflictError, Outcome, StoredResponse};
 pub use schema::{APPLICATION_ID, BUSY_TIMEOUT, DB_SCHEMA_VERSION};

@@ -548,3 +548,162 @@ async fn e3b_6_tenant_routes_are_rate_limited_per_member_and_for_the_node() {
     assert_eq!(get(&h, &h.a, target).await.status, 200, "refilled");
     assert_eq!(h.controller.tenant_requests().len(), 4);
 }
+
+/// A grant's or request's identifier: 64 lower-case hexadecimal digits.
+fn hex_id() -> String {
+    "ab".repeat(32)
+}
+
+/// MG10: the four memory targets are forwarded to `tenant.sock` for an
+/// active member with exactly the methods the controller serves; any
+/// other method is 405 with that `Allow`.
+#[tokio::test]
+async fn mg10_the_memory_routes_are_forwarded_with_their_methods() {
+    let h = harness().await;
+    let id = hex_id();
+    let revoke = format!("/api/v1/memory/grants/{id}/revoke");
+    let status = format!("/api/v1/memory/remote/{id}");
+    let forwarded = [
+        ("GET", "/api/v1/memory/grants".to_owned()),
+        ("POST", "/api/v1/memory/grants".to_owned()),
+        ("POST", revoke.clone()),
+        ("POST", "/api/v1/memory/remote".to_owned()),
+        ("GET", status.clone()),
+    ];
+    for (method, target) in &forwarded {
+        let r = if *method == "GET" {
+            get(&h, &h.a, target).await
+        } else {
+            post(&h, &h.a, target, b"{}").await
+        };
+        assert_eq!(r.status, 200, "{method} {target}: forwarded");
+    }
+    let seen: Vec<(String, String)> = h
+        .controller
+        .tenant_requests()
+        .into_iter()
+        .map(|req| (req.method, req.uri))
+        .collect();
+    let expected: Vec<(String, String)> = forwarded
+        .iter()
+        .map(|(method, target)| ((*method).to_owned(), target.clone()))
+        .collect();
+    assert_eq!(seen, expected, "each reached tenant.sock once, as sent");
+
+    for (method, target, allow) in [
+        ("GET", revoke.as_str(), "POST"),
+        ("GET", "/api/v1/memory/remote", "POST"),
+        ("POST", status.as_str(), "GET"),
+        ("DELETE", "/api/v1/memory/grants", "GET, POST"),
+        ("HEAD", status.as_str(), "GET"),
+    ] {
+        let body = (method == "POST").then_some(b"{}".as_slice());
+        let r = send(h.addr, &request(&h, Some(&h.a), method, target, body, "")).await;
+        assert_eq!(r.status, 405, "{method} {target}");
+        assert_eq!(r.header("allow"), Some(allow), "{method} {target}: Allow");
+    }
+    assert_eq!(
+        h.controller.tenant_requests().len(),
+        forwarded.len(),
+        "no refused method was forwarded"
+    );
+}
+
+/// MG10: `/api/v1/memory/federated`, the name a federated request is
+/// signed for, is no route: 404 for any method. So is any shape near a
+/// memory route: a prefix, a trailing `/`, an extra segment, an
+/// identifier that is short, upper-case or not hexadecimal, a query.
+/// Nothing is forwarded.
+#[tokio::test]
+async fn mg10_the_federated_name_and_near_shapes_are_not_routes() {
+    let h = harness().await;
+    let id = hex_id();
+    let targets = [
+        "/api/v1/memory/federated".to_owned(),
+        "/api/v1/memory".to_owned(),
+        "/api/v1/memory/".to_owned(),
+        "/api/v1/memory/grantsX".to_owned(),
+        "/api/v1/memory/grants/".to_owned(),
+        "/api/v1/memory/grants?x=1".to_owned(),
+        format!("/api/v1/memory/grants/{id}"),
+        format!("/api/v1/memory/grants/{id}/revoke/x"),
+        format!("/api/v1/memory/grants/{}/revoke", "AB".repeat(32)),
+        format!("/api/v1/memory/grants/{}/revoke", "ab".repeat(31)),
+        format!("/api/v1/memory/grants/{}/revoke", "zz".repeat(32)),
+        "/api/v1/memory/remote/".to_owned(),
+        format!("/api/v1/memory/remote/{id}/x"),
+        format!("/api/v1/memory/remote/{}", "AB".repeat(32)),
+        format!("/api/v1/memory/remote?x={id}"),
+    ];
+    for target in &targets {
+        let r = get(&h, &h.a, target).await;
+        assert_eq!(r.status, 404, "GET {target}");
+        let r = post(&h, &h.a, target, b"{}").await;
+        assert_eq!(r.status, 404, "POST {target}");
+    }
+    assert!(
+        h.controller.tenant_requests().is_empty(),
+        "nothing reached tenant.sock"
+    );
+}
+
+/// MG10: the memory routes take the other tenant routes' refusals before
+/// forwarding: an application key is 403 `app_forbidden` on either
+/// listener, a member on the proxy listener too, a suspended member 403
+/// `suspended` (revoking included: the gate admits only `active`
+/// members), and a provisioned or unknown key 403.
+#[tokio::test]
+async fn mg10_the_memory_routes_refuse_as_the_other_tenant_routes_do() {
+    let h = harness().await;
+    let proxy = h
+        .gate
+        .as_ref()
+        .expect("gate")
+        .proxy_addr()
+        .expect("proxy listener");
+    let revoke = format!("/api/v1/memory/grants/{}/revoke", hex_id());
+    for target in [
+        "/api/v1/memory/grants",
+        "/api/v1/memory/remote",
+        revoke.as_str(),
+    ] {
+        let r = post(&h, &key(APP), target, b"{}").await;
+        assert_eq!(
+            (r.status, r.error_code().as_str()),
+            (403, "app_forbidden"),
+            "{target}: app key"
+        );
+        let r = send(
+            proxy,
+            &request(&h, Some(&h.a), "POST", target, Some(b"{}"), ""),
+        )
+        .await;
+        assert_eq!(
+            (r.status, r.error_code().as_str()),
+            (403, "app_forbidden"),
+            "{target}: proxy listener"
+        );
+        let r = post(&h, &key(SUSPENDED), target, b"{}").await;
+        assert_eq!(
+            (r.status, r.error_code().as_str()),
+            (403, "suspended"),
+            "{target}: suspended"
+        );
+        for refused in [PROVISIONED, UNKNOWN] {
+            let r = post(&h, &key(refused), target, b"{}").await;
+            assert_eq!(
+                (r.status, r.error_code().as_str()),
+                (403, "forbidden"),
+                "{target}: key {refused}"
+            );
+        }
+    }
+    assert!(
+        h.controller.tenant_requests().is_empty(),
+        "nothing reached tenant.sock"
+    );
+    // Positive control: the active member is forwarded.
+    let r = post(&h, &h.a, &revoke, b"{}").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(h.controller.tenant_requests().len(), 1);
+}

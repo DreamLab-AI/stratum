@@ -10,7 +10,8 @@
 //! adds the schema 4 migration and application keys; Step 3b-2 adds the
 //! catalogue, installations and the grant record (`catalogue`), and jobs
 //! and leases (`jobs`). Step 3b-3 adds workspace slots (`slots`: E3b.28,
-//! E3b.29 and the slot transitions of E3b.30).
+//! E3b.29 and the slot transitions of E3b.30). Step 4e adds the schema 6
+//! migration and memory grants (`memory`: MG5 to MG8).
 
 mod app_keys;
 mod apply;
@@ -23,6 +24,7 @@ mod identity;
 mod jobs;
 mod lifecycle;
 mod membership;
+mod memory;
 mod migration;
 mod migration_v3;
 mod migration_v4;

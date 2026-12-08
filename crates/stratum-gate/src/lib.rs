@@ -121,8 +121,13 @@
 //! `Authorization`, `Content-Type` and `Content-Length` only. The
 //! controller authenticates it. The tenant route paths
 //! (`/api/v1/catalogue`, `/api/v1/installations`,
-//! `/api/v1/installations/<id>` and `/api/v1/installations/<id>/<action>`,
-//! exactly, with no query) go to `tenant.sock` with the same three fields,
+//! `/api/v1/installations/<id>` and `/api/v1/installations/<id>/<action>`;
+//! the session routes; and the Step 4e memory routes
+//! `/api/v1/memory/grants` (`GET`, `POST`),
+//! `/api/v1/memory/grants/<grant_id>/revoke` (`POST`),
+//! `/api/v1/memory/remote` (`POST`) and `/api/v1/memory/remote/<rumor_id>`
+//! (`GET`), each identifier 64 lower-case hexadecimal digits; all exactly,
+//! with no query) go to `tenant.sock` with the same three fields,
 //! for an `active` member whose signature the gate has verified. Refusals,
 //! in order: on the proxy listener, or when the claimed author is a listed
 //! application key, 403 `app_forbidden`; a method the path does not take,
@@ -134,7 +139,11 @@
 //! `rate_limited` with `Retry-After`; and, once the body is held, a
 //! `payload` tag that is not the body's SHA-256, 401. The requester is
 //! logged only once verified. The controller verifies the request again.
-//! Every other path is 404.
+//! Every other path is 404, `/api/v1/memory/federated` (the name a
+//! federated memory request is signed for, never an HTTP route) among
+//! them. Because only an `active` member is forwarded, a suspended member
+//! cannot revoke a memory grant through the gate, although the controller
+//! would allow it; a suspended grantor's grants answer nothing meanwhile.
 //!
 //! # The front page
 //!

@@ -623,7 +623,8 @@ pub struct FederationWrapRequest {
     pub kind: u16,
     /// Rumor tags.
     pub tags: Vec<Vec<String>>,
-    /// Inert UTF-8 rumor content (`<= 4096` bytes).
+    /// Inert UTF-8 rumor content: 1 to 4,096 bytes as it sits in the
+    /// rumor, escaped (`stratum_node_core::federation_content_encoded_len`).
     pub content: String,
     /// Rumor creation timestamp (whole Unix seconds).
     pub created_at: UnixTime,

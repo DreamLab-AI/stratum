@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use stratum_node_core::{
-    DidNostr, FederationRumor, PodPath, SignedEvent, UnixTime, UnsignedEvent, HTTP_AUTH_KIND,
-    MAX_FEDERATION_CONTENT_BYTES, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
+    federation_content_fits, DidNostr, FederationRumor, PodPath, SignedEvent, UnixTime,
+    UnsignedEvent, HTTP_AUTH_KIND, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
 };
 use zeroize::Zeroizing;
 
@@ -984,18 +984,21 @@ impl Custody {
     ///
     /// # Errors
     ///
-    /// A [`Refusal`]: 400 `bad_request` when the content exceeds
-    /// [`MAX_FEDERATION_CONTENT_BYTES`] or is empty, 500 `internal` on random
-    /// source or signing failure.
+    /// A [`Refusal`]: 400 `bad_request` when the content is empty or exceeds
+    /// [`MAX_FEDERATION_CONTENT_BYTES`](stratum_node_core::MAX_FEDERATION_CONTENT_BYTES) as it sits in the rumor, escaped
+    /// ([`federation_content_fits`]), 500 `internal` on random source or
+    /// signing failure. The escaped measure keeps the sealed and wrapped
+    /// event inside the receiving signer's 16 KiB request bound, and holds
+    /// every caller to the limit the controller's routes apply.
     pub fn wrap_federation(
         &self,
         request: &FederationWrapRequest,
     ) -> Result<FederationWrapResponse, Refusal> {
-        if request.content.is_empty() || request.content.len() > MAX_FEDERATION_CONTENT_BYTES {
+        if request.content.is_empty() || !federation_content_fits(&request.content) {
             return Err(Refusal::new(
                 400,
                 codes::BAD_REQUEST,
-                "federation message content must be 1..=4096 bytes",
+                "federation message content must be 1..=4096 bytes as escaped in the rumor",
             ));
         }
         let sender_hex = self.node.did().to_hex();
@@ -1168,6 +1171,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
 
+    use stratum_node_core::MAX_FEDERATION_CONTENT_BYTES;
+
     use super::*;
     use crate::testpoint;
 
@@ -1258,6 +1263,48 @@ mod tests {
                 refusal.current.expect("current"),
             )
         })
+    }
+
+    fn wrap_content(custody: &Custody, content: String) -> Result<(), (u16, &'static str)> {
+        let peer = stratum_node_core::NostrSecretKey::from_hex(&"02".repeat(32))
+            .expect("valid key")
+            .public();
+        custody
+            .wrap_federation(&FederationWrapRequest {
+                peer,
+                kind: 14,
+                tags: vec![vec!["p".to_owned(), peer.to_hex()]],
+                content,
+                created_at: UnixTime::from_secs(T0),
+            })
+            .map(drop)
+            .map_err(|refusal| (refusal.status, refusal.code))
+    }
+
+    /// The signer holds rumor content to 4,096 bytes as it sits in the
+    /// rumor, escaped, so every caller meets the same measure: 4,096
+    /// quotes (8,192 escaped) are refused, while 4,096 plain bytes and
+    /// 2,048 quotes (4,096 escaped) are wrapped. Empty content is refused.
+    #[test]
+    fn wrap_content_is_measured_escaped() {
+        let (_dir, keys) = fresh();
+        let custody = open(&keys);
+        let refused = Err((400, codes::BAD_REQUEST));
+        assert_eq!(
+            wrap_content(&custody, "\"".repeat(MAX_FEDERATION_CONTENT_BYTES)),
+            refused
+        );
+        assert_eq!(
+            wrap_content(&custody, format!("x{}", "\"".repeat(2048))),
+            refused,
+            "one escaped byte over"
+        );
+        assert_eq!(wrap_content(&custody, String::new()), refused);
+        assert_eq!(
+            wrap_content(&custody, "x".repeat(MAX_FEDERATION_CONTENT_BYTES)),
+            Ok(())
+        );
+        assert_eq!(wrap_content(&custody, "\"".repeat(2048)), Ok(()));
     }
 
     /// S09: a destroyed key's revision is remembered, so a delayed change

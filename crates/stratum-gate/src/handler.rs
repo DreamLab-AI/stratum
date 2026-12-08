@@ -47,21 +47,76 @@ const ADMISSION_PREFIX: &str = "/api/v1/admission/";
 /// The prefix of the installation tenant routes.
 const INSTALLATIONS_PREFIX: &str = "/api/v1/installations/";
 
-/// Whether `target`, as received, is exactly a tenant route path of the
-/// Step 3b contract: `/api/v1/catalogue`, `/api/v1/installations`,
-/// `/api/v1/installations/<id>` or `/api/v1/installations/<id>/<action>`,
-/// where each of `<id>` and `<action>` is one non-empty segment of
-/// lower-case letters, digits and `-`. Never a lexical prefix, never a
-/// query: `/api/v1/installationsX`, a trailing `/`, an extra segment or a
-/// `?` is not a tenant route.
 /// The interactive session attach route (Step 4b).
 const SESSION_ATTACH_TARGET: &str = "/api/v1/sessions/attach";
 
+/// The memory grant collection: `GET` lists the signer's grants, `POST`
+/// creates one (Step 4e).
+const MEMORY_GRANTS_TARGET: &str = "/api/v1/memory/grants";
+
+/// The asking node's memory request route: `POST` carries a member's
+/// request to a peer (Step 4e).
+const MEMORY_REMOTE_TARGET: &str = "/api/v1/memory/remote";
+
+/// A Step 4e memory member route, as its target names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryRoute {
+    /// `/api/v1/memory/grants`: `GET` and `POST`.
+    Grants,
+    /// `/api/v1/memory/grants/<grant_id>/revoke`: `POST`.
+    Revoke,
+    /// `/api/v1/memory/remote`: `POST`.
+    Remote,
+    /// `/api/v1/memory/remote/<rumor_id>`: `GET`.
+    RemoteStatus,
+}
+
+/// Whether `segment` is 64 lower-case hexadecimal digits: a grant's event
+/// ID or a request's rumor ID, as the controller parses them.
+fn is_hex_id(segment: &str) -> bool {
+    segment.len() == 64
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The memory route `target` names exactly, if any. Never a prefix or a
+/// query; `/api/v1/memory/federated`, the name the granting node's
+/// signature check uses, is no route at all.
+fn memory_route(target: &str) -> Option<MemoryRoute> {
+    match target {
+        MEMORY_GRANTS_TARGET => return Some(MemoryRoute::Grants),
+        MEMORY_REMOTE_TARGET => return Some(MemoryRoute::Remote),
+        _ => {}
+    }
+    if let Some(id) = target
+        .strip_prefix(MEMORY_GRANTS_TARGET)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|rest| rest.strip_suffix("/revoke"))
+    {
+        return is_hex_id(id).then_some(MemoryRoute::Revoke);
+    }
+    target
+        .strip_prefix(MEMORY_REMOTE_TARGET)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|id| is_hex_id(id))
+        .map(|_| MemoryRoute::RemoteStatus)
+}
+
+/// Whether `target`, as received, is exactly a tenant route path:
+/// `/api/v1/catalogue`, `/api/v1/installations`,
+/// `/api/v1/installations/<id>` or `/api/v1/installations/<id>/<action>`
+/// (Step 3b), where each of `<id>` and `<action>` is one non-empty segment
+/// of lower-case letters, digits and `-`; the session routes (Step 4b);
+/// or a memory route ([`memory_route`], Step 4e). Never a lexical prefix,
+/// never a query: `/api/v1/installationsX`, a trailing `/`, an extra
+/// segment or a `?` is not a tenant route.
 fn is_tenant_route(target: &str) -> bool {
     if target == "/api/v1/catalogue"
         || target == "/api/v1/installations"
         || target == SESSION_ATTACH_TARGET
         || target == SESSION_STREAM_TARGET
+        || memory_route(target).is_some()
     {
         return true;
     }
@@ -658,11 +713,20 @@ async fn web_surface(
 }
 
 /// The methods a tenant route path takes (contract, "Tenant routes"):
-/// `GET` on the catalogue; `GET` and `POST` on `/api/v1/installations`, on
-/// `/api/v1/installations/<id>` and on `/api/v1/installations/<id>/<action>`.
-/// The controller answers 404 for a listed method on a path it does not
-/// serve.
+/// `GET` on the catalogue and the session stream; `POST` on session
+/// attach; `GET` and `POST` on `/api/v1/installations`, on
+/// `/api/v1/installations/<id>` and on `/api/v1/installations/<id>/<action>`
+/// (the controller answers 404 for a listed method on a path it does not
+/// serve); and for the memory routes exactly what the controller serves:
+/// `GET` and `POST` on the grants, `POST` on a revoke and on remote, `GET`
+/// on a remote request.
 fn tenant_methods(target: &str) -> (&'static [&'static str], &'static str) {
+    match memory_route(target) {
+        Some(MemoryRoute::Grants) => return (&["GET", "POST"], "GET, POST"),
+        Some(MemoryRoute::Revoke | MemoryRoute::Remote) => return (&["POST"], "POST"),
+        Some(MemoryRoute::RemoteStatus) => return (&["GET"], "GET"),
+        None => {}
+    }
     match target {
         "/api/v1/catalogue" | SESSION_STREAM_TARGET => (&["GET"], "GET"),
         SESSION_ATTACH_TARGET => (&["POST"], "POST"),

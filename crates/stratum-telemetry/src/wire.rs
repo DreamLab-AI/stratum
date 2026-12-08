@@ -1,7 +1,9 @@
 //! The telemetry messages, carried as federation rumor content.
 //!
 //! Three kinds, each `<PREFIX><sender name>:<JSON>` and at most
-//! [`MAX_FEDERATION_CONTENT_BYTES`] long:
+//! [`MAX_FEDERATION_CONTENT_BYTES`] long as the content sits in the rumor,
+//! escaped ([`federation_content_encoded_len`]), the measure the
+//! administrator route and the signer hold it to:
 //!
 //! - `STRATUM_TELEMETRY:` a live `systemscape --probe` frame (`{"v":1,...}`),
 //!   unchanged from the timer script, so an older peer still reads it;
@@ -14,7 +16,9 @@
 //! it configured for the verified sender DID, never after the content.
 
 use serde_json::{json, Value};
-use stratum_node_core::MAX_FEDERATION_CONTENT_BYTES;
+use stratum_node_core::{
+    federation_content_encoded_len, federation_content_fits, MAX_FEDERATION_CONTENT_BYTES,
+};
 
 /// Prefix of a live frame.
 pub(crate) const FRAME: &str = "STRATUM_TELEMETRY:";
@@ -93,7 +97,7 @@ pub(crate) fn valid_frame(line: &str) -> bool {
 /// A live frame message, or `None` when it would not fit in one rumor.
 pub(crate) fn frame(name: &str, line: &str) -> Option<String> {
     let content = format!("{FRAME}{name}:{}", line.trim());
-    (content.len() <= MAX_FEDERATION_CONTENT_BYTES).then_some(content)
+    federation_content_fits(&content).then_some(content)
 }
 
 /// A want message.
@@ -102,23 +106,33 @@ pub(crate) fn want(name: &str, since: i64) -> String {
 }
 
 /// History messages carrying `rows` in order, each packed as full as the
-/// content limit allows. A row too large for a message on its own is dropped.
+/// content limit allows, counted in escaped bytes. A row too large for a
+/// message on its own is dropped.
+///
+/// JSON escapes each character on its own, so the escaped length of the
+/// message is the sum of the escaped lengths of its parts.
 pub(crate) fn history(name: &str, rows: &[Value]) -> Vec<String> {
     let head = format!("{HISTORY}{name}:{{\"v\":{VERSION},\"rows\":[");
     let tail = "]}";
-    let room = MAX_FEDERATION_CONTENT_BYTES.saturating_sub(head.len() + tail.len());
+    let room = MAX_FEDERATION_CONTENT_BYTES.saturating_sub(
+        federation_content_encoded_len(&head) + federation_content_encoded_len(tail),
+    );
     let mut messages = Vec::new();
     let mut body = String::new();
+    let mut used = 0usize;
     for row in rows {
         let text = row.to_string();
-        if text.len() > room {
+        let cost = federation_content_encoded_len(&text);
+        if cost > room {
             continue;
         }
-        let extra = text.len() + usize::from(!body.is_empty());
-        if body.len() + extra > room {
+        let extra = cost + usize::from(!body.is_empty());
+        if used + extra > room {
             messages.push(format!("{head}{body}{tail}"));
             body.clear();
+            used = 0;
         }
+        used += cost + usize::from(!body.is_empty());
         if !body.is_empty() {
             body.push(',');
         }
@@ -186,13 +200,57 @@ mod tests {
         assert!(sent.len() <= 4, "48 slots took {} messages", sent.len());
         let mut back = Vec::new();
         for message in &sent {
-            assert!(message.len() <= MAX_FEDERATION_CONTENT_BYTES);
+            assert!(
+                federation_content_fits(message),
+                "{} bytes escaped",
+                federation_content_encoded_len(message)
+            );
             let Some(Message::History(rows)) = parse(message) else {
                 panic!("unparseable chunk");
             };
             back.extend(rows);
         }
         assert_eq!(back, rows, "every row, in order");
+    }
+
+    /// A full history message passes the administrator route's limit,
+    /// which measures content as it sits in the rumor, escaped: the rows
+    /// are mostly quoted keys, so packing by raw length overfills it.
+    #[test]
+    fn a_full_history_message_fits_the_route_limit_escaped() {
+        let rows: Vec<Value> = (0..200).map(|i| row(1_795_000_000 + i * 150)).collect();
+        let name = "peer\"q";
+        let sent = history(name, &rows);
+        assert!(sent.len() > 1, "enough rows to fill a message");
+        let mut back = Vec::new();
+        for message in &sent {
+            let escaped = federation_content_encoded_len(message);
+            assert!(federation_content_fits(message), "{escaped} bytes escaped");
+            let Some(Message::History(rows)) = parse(message) else {
+                panic!("unparseable chunk");
+            };
+            back.extend(rows);
+        }
+        assert_eq!(back, rows, "every row, in order");
+        let first = federation_content_encoded_len(&sent[0]);
+        let one_row = federation_content_encoded_len(&rows[0].to_string());
+        assert!(
+            first + one_row + 1 > MAX_FEDERATION_CONTENT_BYTES,
+            "packed full: {first} escaped bytes leave no room for another row"
+        );
+    }
+
+    /// A frame that fits raw but not escaped is not sent; one that fits
+    /// escaped is.
+    #[test]
+    fn a_frame_is_measured_escaped() {
+        let pad = |n: usize| format!(r#"{{"v":1,"pad":"{}"}}"#, "\\\"".repeat(n));
+        let over = pad(1500);
+        assert!(format!("{FRAME}peer-a:{over}").len() <= MAX_FEDERATION_CONTENT_BYTES);
+        assert_eq!(frame("peer-a", &over), None, "fits raw, not escaped");
+        let under = pad(900);
+        let sent = frame("peer-a", &under).expect("fits escaped");
+        assert!(federation_content_fits(&sent));
     }
 
     #[test]

@@ -4,7 +4,9 @@
 //!   unwrapping in `stratum-signer` and committing to SQLite with live trust
 //!   enforcement and `(sender, recipient, rumor_id)` deduplication.
 //! - Retention: an hourly prune deletes delivered and received messages older
-//!   than [`RETENTION_SECS`]. A relay replays everything it still holds on
+//!   than [`RETENTION_SECS`]. The memory records of Step 4e have their own
+//!   prune, [`run_memory_prune`], every minute and whether or not this
+//!   worker runs. A relay replays everything it still holds on
 //!   every reconnect and deduplication rests on the stored rows, so an
 //!   inbound wrap older than [`REPLAY_WINDOW_SECS`] (shorter than the
 //!   retention) is refused before it is unwrapped: a pruned message can never
@@ -16,11 +18,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::ClientConfig;
-use stratum_node_core::{DidNostr, SignedEvent, UnixTime};
+use stratum_node_core::{DidNostr, SignedEvent, UnixTime, MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND};
+use stratum_signer::wire::FederationUnwrapResponse;
 use stratum_store::{InboxCommit, NewInboxMessage};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::memory::answer::{self, RequestWork};
+use crate::memory::remote;
 use crate::server::{until_shutdown, App};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -32,6 +37,10 @@ pub(crate) const RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 /// Inbound wraps older than this are refused unread: 6 days, inside the
 /// retention, so a refused wrap is one whose row may already be pruned.
 pub(crate) const REPLAY_WINDOW_SECS: u64 = 6 * 24 * 60 * 60;
+/// How long an executed memory request's event ID is kept: one hour,
+/// far past the signed request's 60-second freshness window, so a pruned
+/// request can never be run again.
+pub(crate) const MEMORY_SEEN_SECS: u64 = 60 * 60;
 /// How often the prune runs.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Rows deleted per table in one short write transaction.
@@ -63,41 +72,112 @@ pub(crate) fn outside_replay_window(created_at: UnixTime, now: UnixTime) -> bool
     now.as_secs().saturating_sub(created_at.as_secs()) > REPLAY_WINDOW_SECS
 }
 
-/// Deletes messages past the retention in short batches, each its own brief
-/// hold of the core lock, then sleeps until the next pass.
+/// Runs [`prune_pass`] now and then every [`PRUNE_INTERVAL`] until
+/// shutdown.
 async fn run_prune(app: App) {
     let shutdown = app.shutdown.subscribe();
     loop {
-        let cutoff = UnixTime::from_secs(app.clock.now().as_secs().saturating_sub(RETENTION_SECS));
-        let (mut inbox, mut outbox) = (0usize, 0usize);
-        loop {
-            let app_clone = app.clone();
-            let pass = tokio::task::spawn_blocking(move || {
-                app_clone.core().store.prune_federation(cutoff, PRUNE_BATCH)
-            })
-            .await;
-            match pass {
-                Ok(Ok((i, o))) => {
-                    inbox += i;
-                    outbox += o;
-                    if i < PRUNE_BATCH && o < PRUNE_BATCH {
-                        break;
-                    }
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "federation prune failed");
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
-        if inbox + outbox > 0 {
-            tracing::info!(inbox, outbox, "pruned federation messages past retention");
-        }
+        prune_pass(&app).await;
         tokio::select! {
             () = until_shutdown(shutdown.clone()) => return,
             () = tokio::time::sleep(PRUNE_INTERVAL) => {}
         }
+    }
+}
+
+/// One prune pass at the node's clock: messages past [`RETENTION_SECS`],
+/// in short batches, each batch its own brief hold of the core lock.
+pub(crate) async fn prune_pass(app: &App) {
+    let cutoff = UnixTime::from_secs(app.clock.now().as_secs().saturating_sub(RETENTION_SECS));
+    let (mut inbox, mut outbox) = (0usize, 0usize);
+    loop {
+        let app_clone = app.clone();
+        let pass = tokio::task::spawn_blocking(move || {
+            app_clone.core().store.prune_federation(cutoff, PRUNE_BATCH)
+        })
+        .await;
+        match pass {
+            Ok(Ok((i, o))) => {
+                inbox += i;
+                outbox += o;
+                if i < PRUNE_BATCH && o < PRUNE_BATCH {
+                    break;
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "federation prune failed");
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if inbox + outbox > 0 {
+        tracing::info!(inbox, outbox, "pruned federation messages past retention");
+    }
+}
+
+/// Runs [`prune_memory`] now and then every
+/// [`MEMORY_PRUNE_INTERVAL`](crate::memory::MEMORY_PRUNE_INTERVAL) until
+/// shutdown, on every node: a member can ask a peer without a federation
+/// CA configured, and an answer another member's node sent must not rest
+/// here past its ten minutes for want of the federation worker.
+pub(crate) async fn run_memory_prune(app: App) {
+    let shutdown = app.shutdown.subscribe();
+    loop {
+        prune_memory(&app).await;
+        tokio::select! {
+            () = until_shutdown(shutdown.clone()) => return,
+            () = tokio::time::sleep(app.memory.prune_interval) => {}
+        }
+    }
+}
+
+/// Writes the aggregated refusal records that are due
+/// ([`answer::flush_refusals`]), then deletes executed memory request
+/// records older than [`MEMORY_SEEN_SECS`] and the asking side's requests
+/// unchanged for
+/// [`MEMORY_REMOTE_ANSWERED_SECS`](stratum_node_core::MEMORY_REMOTE_ANSWERED_SECS),
+/// in short batches (Step 4e). Run every minute, so an unread answer is
+/// gone at most a minute after its ten minutes end.
+pub(crate) async fn prune_memory(app: &App) {
+    let flush_app = app.clone();
+    if tokio::task::spawn_blocking(move || answer::flush_refusals(&flush_app))
+        .await
+        .is_err()
+    {
+        tracing::warn!("memory refusal records not flushed");
+    }
+    let now = app.clock.now().as_secs();
+    let seen_cutoff = UnixTime::from_secs(now.saturating_sub(MEMORY_SEEN_SECS));
+    let remote_cutoff =
+        UnixTime::from_secs(now.saturating_sub(stratum_node_core::MEMORY_REMOTE_ANSWERED_SECS));
+    let (mut seen, mut remote) = (0usize, 0usize);
+    loop {
+        let app_clone = app.clone();
+        let pass = tokio::task::spawn_blocking(move || {
+            app_clone
+                .core()
+                .store
+                .prune_memory(seen_cutoff, remote_cutoff, PRUNE_BATCH)
+        })
+        .await;
+        match pass {
+            Ok(Ok((s, r))) => {
+                seen += s;
+                remote += r;
+                if s < PRUNE_BATCH && r < PRUNE_BATCH {
+                    break;
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "memory request prune failed");
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if seen + remote > 0 {
+        tracing::info!(seen, remote, "pruned memory request records");
     }
 }
 
@@ -313,78 +393,108 @@ async fn run_inbox_processor(app: App, mut in_rx: mpsc::Receiver<SignedEvent>) {
                 None => return,
             }
         };
-        if outside_replay_window(wrap.created_at(), app.clock.now()) {
-            tracing::debug!(
-                created_at = wrap.created_at().as_secs(),
-                "ignored inbound federation wrap older than the replay window"
-            );
-            continue;
-        }
-        let app_clone = app.clone();
-        let unwrap_res =
-            tokio::task::spawn_blocking(move || app_clone.signer.unwrap_federation(&wrap)).await;
-        let unwrapped = match unwrap_res {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "rejected unverifiable inbound federation gift wrap");
-                continue;
-            }
-            Err(_) => continue,
-        };
-
-        let recipient_member = unwrapped.rumor.tags.iter().find_map(|tag| {
-            if tag.first().map(String::as_str) == Some("recipient_member") {
-                tag.get(1).and_then(|v| v.parse::<DidNostr>().ok())
-            } else {
-                None
-            }
-        });
-        let now = app.clock.now();
-        let msg = NewInboxMessage {
-            sender: unwrapped.sender,
-            recipient: app.node_did,
-            rumor_id: unwrapped.rumor.id.clone(),
-            kind: unwrapped.rumor.kind,
-            content: unwrapped.rumor.content,
-            recipient_member,
-            created_at: UnixTime::from_secs(unwrapped.rumor.created_at),
-        };
-        let mut core = app.core();
-        match core.store.commit_federation_inbox(&msg, now) {
-            Ok(InboxCommit::Committed(entry)) => {
-                tracing::info!(
-                    sender = %entry.sender,
-                    rumor_id = %entry.rumor_id,
-                    kind = entry.kind,
-                    "committed inbound federation message"
-                );
-            }
-            Ok(InboxCommit::Duplicate) => {
-                tracing::debug!(
-                    sender = %msg.sender,
-                    rumor_id = %msg.rumor_id,
-                    "deduplicated inbound federation message"
-                );
-            }
-            Ok(InboxCommit::Rejected { reason }) => {
-                tracing::warn!(
-                    sender = %msg.sender,
-                    rumor_id = %msg.rumor_id,
-                    %reason,
-                    "rejected inbound federation message"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    sender = %msg.sender,
-                    rumor_id = %msg.rumor_id,
-                    error = %err,
-                    "failed to commit inbound federation message"
-                );
-            }
-            _ => {}
+        // A memory request is answered in its own task, so a slow read
+        // never holds up the inbox.
+        if let Some(work) = receive(&app, wrap).await {
+            let task_app = app.clone();
+            tokio::spawn(async move {
+                work.run(&task_app).await;
+            });
         }
     }
+}
+
+/// Takes one inbound wrap as the relay subscription delivers it: refuses
+/// it past the replay window, unwraps it in the signer, commits it to the
+/// inbox and, for a memory request (Step 4e) that passes the node's own
+/// checks, returns the work of answering it.
+pub(crate) async fn receive(app: &App, wrap: SignedEvent) -> Option<RequestWork> {
+    if outside_replay_window(wrap.created_at(), app.clock.now()) {
+        tracing::debug!(
+            created_at = wrap.created_at().as_secs(),
+            "ignored inbound federation wrap older than the replay window"
+        );
+        return None;
+    }
+    let app_clone = app.clone();
+    let unwrap_res =
+        tokio::task::spawn_blocking(move || app_clone.signer.unwrap_federation(&wrap)).await;
+    let unwrapped = match unwrap_res {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "rejected unverifiable inbound federation gift wrap");
+            return None;
+        }
+        Err(_) => return None,
+    };
+    accept(app, unwrapped)
+}
+
+/// Commits one verified rumor and dispatches on its kind: a memory
+/// request is returned as work, a memory answer is matched to the pending
+/// request it names. The content
+/// acted on is the rumor's own: the inbox row of a memory kind holds none.
+fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork> {
+    let rumor = unwrapped.rumor;
+    let recipient_member = rumor.tags.iter().find_map(|tag| {
+        if tag.first().map(String::as_str) == Some("recipient_member") {
+            tag.get(1).and_then(|v| v.parse::<DidNostr>().ok())
+        } else {
+            None
+        }
+    });
+    let now = app.clock.now();
+    let msg = NewInboxMessage {
+        sender: unwrapped.sender,
+        recipient: app.node_did,
+        rumor_id: rumor.id.clone(),
+        kind: rumor.kind,
+        content: rumor.content,
+        recipient_member,
+        created_at: UnixTime::from_secs(rumor.created_at),
+    };
+    let committed = app.core().store.commit_federation_inbox(&msg, now);
+    match committed {
+        Ok(InboxCommit::Committed(entry)) => {
+            tracing::info!(
+                sender = %entry.sender,
+                rumor_id = %entry.rumor_id,
+                kind = entry.kind,
+                "committed inbound federation message"
+            );
+            if msg.kind == MEMORY_REQUEST_KIND {
+                return answer::admit(app, msg.sender, &msg.rumor_id, msg.content, now);
+            }
+            if msg.kind == MEMORY_ANSWER_KIND {
+                remote::accept_answer(app, msg.sender, &rumor.tags, &msg.content, now);
+            }
+        }
+        Ok(InboxCommit::Duplicate) => {
+            tracing::debug!(
+                sender = %msg.sender,
+                rumor_id = %msg.rumor_id,
+                "deduplicated inbound federation message"
+            );
+        }
+        Ok(InboxCommit::Rejected { reason }) => {
+            tracing::warn!(
+                sender = %msg.sender,
+                rumor_id = %msg.rumor_id,
+                %reason,
+                "rejected inbound federation message"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                sender = %msg.sender,
+                rumor_id = %msg.rumor_id,
+                error = %err,
+                "failed to commit inbound federation message"
+            );
+        }
+        _ => {}
+    }
+    None
 }
 
 #[cfg(test)]
@@ -395,6 +505,8 @@ mod retention_tests {
 
     // The window must stay inside the retention, checked at compile time.
     const _: () = assert!(REPLAY_WINDOW_SECS < RETENTION_SECS);
+    // An executed request is remembered well past its freshness window.
+    const _: () = assert!(super::MEMORY_SEEN_SECS > 60);
 
     #[test]
     fn wraps_are_refused_only_past_the_window() {

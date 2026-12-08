@@ -3,7 +3,8 @@
 //!
 //! Everything here is a pure function so it can be tested without Postgres.
 //! `main.rs` calls [`admit`] before any tool code runs, so a refused call can
-//! never reach a query.
+//! never reach a query. On the grant socket it calls [`admit_grant`] instead,
+//! which admits two read tools and nothing else.
 
 use std::fmt;
 
@@ -100,10 +101,240 @@ pub(crate) fn admit(mode: SchemaMode, shared: SharedWrites, tool: &str) -> Resul
     Ok(())
 }
 
+/// The two tools the grant socket offers. Every other tool is refused there.
+pub(crate) const GRANT_TOOLS: [&str; 2] = ["memory_search", "memory_retrieve"];
+
+/// Most rows a search on the grant socket returns, and its default.
+pub(crate) const GRANT_MAX_LIMIT: i64 = 10;
+
+/// Most characters of a value a search row on the grant socket carries.
+/// The same number as `MAX_MEMORY_SNIPPET_CHARS` in `stratum-node-core`.
+pub(crate) const GRANT_SNIPPET_CHARS: usize = 300;
+
+/// Most bytes of a value a retrieve on the grant socket carries. The same
+/// number as `MAX_MEMORY_VALUE_BYTES` in `stratum-node-core`, sized so one
+/// value fits a single federation message.
+pub(crate) const GRANT_VALUE_BYTES: usize = 3000;
+
+/// Why a call on the grant socket was refused before any query ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrantRefusalReason {
+    /// The tool is not one of [`GRANT_TOOLS`].
+    ToolNotOffered,
+    /// No `namespace`, an empty one, or one that is not a string.
+    NamespaceRequired,
+    /// The namespace is `"*"`, which would read every namespace.
+    Wildcard,
+    /// A required string argument is absent or empty.
+    MissingArgument(&'static str),
+}
+
+/// A call refused on the grant socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GrantRefusal {
+    /// The tool that was refused.
+    pub(crate) tool: String,
+    /// Why.
+    pub(crate) reason: GrantRefusalReason,
+}
+
+impl fmt::Display for GrantRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tool = &self.tool;
+        match self.reason {
+            GrantRefusalReason::ToolNotOffered => write!(
+                f,
+                "{tool} refused: the grant socket offers memory_search and memory_retrieve only"
+            ),
+            GrantRefusalReason::NamespaceRequired => {
+                write!(f, "{tool} refused: the grant socket requires a namespace")
+            }
+            GrantRefusalReason::Wildcard => write!(
+                f,
+                "{tool} refused: the grant socket never reads every namespace (\"*\")"
+            ),
+            GrantRefusalReason::MissingArgument(field) => {
+                write!(f, "{tool} refused: missing required string field '{field}'")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GrantRefusal {}
+
+/// A call admitted on the grant socket, holding only the arguments it may
+/// use. The tool code is given these and nothing else the caller sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrantCall {
+    /// `memory_search` within one named namespace.
+    Search {
+        /// The search text.
+        query: String,
+        /// The one namespace searched; never `"*"`.
+        namespace: String,
+        /// Rows asked for, 1 to [`GRANT_MAX_LIMIT`].
+        limit: i64,
+    },
+    /// `memory_retrieve` of one key in one named namespace.
+    Retrieve {
+        /// The key.
+        key: String,
+        /// The one namespace read; never `"*"`.
+        namespace: String,
+    },
+}
+
+/// Decide whether a call on the grant socket may run, and with what.
+///
+/// The tool is judged first, so a tool that is not offered is refused before
+/// any argument is read. Then the namespace must be a non-empty string other
+/// than `"*"`; `limit` is clamped to 1 to [`GRANT_MAX_LIMIT`]. Any other
+/// argument the caller sent is dropped.
+///
+/// # Errors
+///
+/// A [`GrantRefusal`] naming the tool and the rule it broke.
+pub(crate) fn admit_grant(tool: &str, args: &Value) -> Result<GrantCall, GrantRefusal> {
+    let refuse = |reason| GrantRefusal {
+        tool: tool.to_owned(),
+        reason,
+    };
+    if !GRANT_TOOLS.contains(&tool) {
+        return Err(refuse(GrantRefusalReason::ToolNotOffered));
+    }
+    let namespace = match args.get("namespace").and_then(Value::as_str) {
+        None | Some("") => return Err(refuse(GrantRefusalReason::NamespaceRequired)),
+        Some(ALL_NAMESPACES) => return Err(refuse(GrantRefusalReason::Wildcard)),
+        Some(name) => name.to_owned(),
+    };
+    let required = |field: &'static str| {
+        args.get(field)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| refuse(GrantRefusalReason::MissingArgument(field)))
+    };
+    if tool == "memory_search" {
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_i64)
+            .unwrap_or(GRANT_MAX_LIMIT)
+            .clamp(1, GRANT_MAX_LIMIT);
+        Ok(GrantCall::Search {
+            query: required("query")?,
+            namespace,
+            limit,
+        })
+    } else {
+        Ok(GrantCall::Retrieve {
+            key: required("key")?,
+            namespace,
+        })
+    }
+}
+
+/// Whether a grant socket may be opened at all.
+///
+/// A table in the `agentbox` layout is taken to be a corpus another server
+/// governs unless the operator states otherwise with `--own-database`. A
+/// shared corpus is not one member's to grant, so the grant socket is
+/// refused there (decision D16).
+///
+/// # Errors
+///
+/// A message for the operator when the schema is `agentbox` and the
+/// database was not declared the server's own.
+pub(crate) fn grant_socket_permitted(mode: SchemaMode, shared: SharedWrites) -> Result<(), String> {
+    if mode == SchemaMode::AgentBox && shared != SharedWrites::Owned {
+        return Err(
+            "--grant-socket refused: the schema is agentbox and --own-database is not set. \
+             A shared corpus is not one member's to grant (decision D16). Start with \
+             --own-database only if this database is this member's own and nothing else \
+             writes it."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// The first [`GRANT_SNIPPET_CHARS`] characters of `value`.
+pub(crate) fn grant_snippet(value: &str) -> String {
+    value.chars().take(GRANT_SNIPPET_CHARS).collect()
+}
+
+/// At most [`GRANT_VALUE_BYTES`] bytes of `value`, cut on a character
+/// boundary, and whether anything was cut.
+pub(crate) fn grant_value(value: &str) -> (&str, bool) {
+    if value.len() <= GRANT_VALUE_BYTES {
+        return (value, false);
+    }
+    let mut end = GRANT_VALUE_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&value[..end], true)
+}
+
+/// Shape a search result for the grant socket.
+///
+/// `raw` is what the search tool returned. Each row keeps its namespace, its
+/// key, its score if it has one, and a snippet in place of the value; tags,
+/// metadata and source type are dropped. A row from any namespace but the one
+/// asked for is dropped, and at most [`GRANT_MAX_LIMIT`] rows are kept, so
+/// neither rule depends on the query that ran.
+pub(crate) fn grant_search_result(raw: &Value, namespace: &str) -> Value {
+    let rows: Vec<Value> = raw
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| row.get("namespace").and_then(Value::as_str) == Some(namespace))
+        .filter_map(|row| {
+            let key = row.get("key").and_then(Value::as_str)?;
+            let value = row.get("value").and_then(Value::as_str).unwrap_or_default();
+            let mut shaped = json!({
+                "namespace": namespace,
+                "key": key,
+                "snippet": grant_snippet(value),
+            });
+            if let Some(score) = row.get("score").and_then(Value::as_f64) {
+                shaped["score"] = json!(score);
+            }
+            Some(shaped)
+        })
+        .take(usize::try_from(GRANT_MAX_LIMIT).unwrap_or(usize::MAX))
+        .collect();
+    json!({ "count": rows.len(), "results": rows })
+}
+
+/// Shape a retrieve result for the grant socket.
+///
+/// `raw` is what the retrieve tool returned. A found entry in the namespace
+/// asked for keeps its key and at most [`GRANT_VALUE_BYTES`] bytes of its
+/// value, with `truncated` and `value_bytes` (the stored length); tags,
+/// metadata and source type are dropped. Anything else is a miss.
+pub(crate) fn grant_retrieve_result(raw: &Value, namespace: &str, key: &str) -> Value {
+    let found = raw.get("found").and_then(Value::as_bool) == Some(true)
+        && raw.get("namespace").and_then(Value::as_str) == Some(namespace);
+    let Some(value) = raw.get("value").and_then(Value::as_str).filter(|_| found) else {
+        return json!({ "found": false, "namespace": namespace, "key": key });
+    };
+    let (kept, truncated) = grant_value(value);
+    json!({
+        "found": true,
+        "namespace": namespace,
+        "key": key,
+        "value": kept,
+        "truncated": truncated,
+        "value_bytes": value.len(),
+    })
+}
+
 /// Turn a tool outcome into the MCP `tools/call` result object.
 ///
 /// The structured body always carries `"success"`: `true` on `Ok`, `false` on
-/// `Err` (with `"error"`, and `"refused": true` for a [`Refusal`]). It is
+/// `Err` (with `"error"`, and `"refused": true` for a [`Refusal`] or a
+/// [`GrantRefusal`]). It is
 /// emitted both as `structuredContent` and as the JSON text content, because
 /// callers differ in which they read. Failures also set `isError`.
 pub(crate) fn tool_result(outcome: anyhow::Result<Value>) -> Value {
@@ -120,6 +351,11 @@ pub(crate) fn tool_result(outcome: anyhow::Result<Value>) -> Value {
                 body["tool"] = Value::String(refusal.tool.clone());
                 body["schema_mode"] = Value::String(refusal.schema_mode.as_str().to_owned());
                 body["writes_enabled"] = Value::Bool(false);
+            }
+            if let Some(refusal) = err.downcast_ref::<GrantRefusal>() {
+                body["refused"] = Value::Bool(true);
+                body["tool"] = Value::String(refusal.tool.clone());
+                body["socket"] = Value::String("grant".to_owned());
             }
             (body, true)
         }
@@ -595,6 +831,301 @@ mod tests {
         let sql = vector_search_sql(&none);
         assert!(!sql.contains("MATERIALIZED"), "unfiltered keeps the index");
         assert!(sql.contains(NOT_EXPIRED_SQL), "expiry still applies");
+    }
+
+    /// MG25: every tool but the two reads is refused on the grant socket,
+    /// whatever its arguments are, including arguments that are not an
+    /// object at all: the tool is judged before any argument is read.
+    #[test]
+    fn mg25_grant_socket_refuses_every_other_tool_before_reading_arguments() {
+        let arguments = [
+            Value::Null,
+            json!("not an object"),
+            json!([1, 2, 3]),
+            json!({}),
+            json!({ "namespace": "notes", "key": "k", "value": "v", "query": "q" }),
+            json!({ "namespace": "*" }),
+        ];
+        for tool in [
+            "memory_store",
+            "memory_delete",
+            "memory_list",
+            "memory_health",
+            "memory_search ",
+            "MEMORY_SEARCH",
+            "",
+            "anything_else",
+        ] {
+            for args in &arguments {
+                let refusal = admit_grant(tool, args).expect_err("must refuse");
+                assert_eq!(
+                    refusal.reason,
+                    GrantRefusalReason::ToolNotOffered,
+                    "{tool:?} with {args}: refused for the tool, not for an argument"
+                );
+                assert_eq!(refusal.tool, tool, "the refusal names the tool");
+            }
+        }
+        assert_eq!(
+            GRANT_TOOLS,
+            ["memory_search", "memory_retrieve"],
+            "the two reads"
+        );
+        assert!(
+            GRANT_TOOLS.iter().all(|tool| !is_write_tool(tool)),
+            "neither is a write"
+        );
+    }
+
+    #[test]
+    fn mg25_a_grant_refusal_is_success_false_and_names_the_socket() {
+        let refusal =
+            admit_grant("memory_store", &json!({ "key": "k", "value": "v" })).expect_err("refused");
+        let result = tool_result(Err(refusal.into()));
+        assert_eq!(result["isError"], json!(true), "isError set");
+        let body = text_of(&result);
+        assert_eq!(body["success"], json!(false), "success false");
+        assert_eq!(body["refused"], json!(true), "refused");
+        assert_eq!(body["tool"], json!("memory_store"), "tool");
+        assert_eq!(body["socket"], json!("grant"), "names the grant socket");
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("message")
+                .contains("memory_search and memory_retrieve only"),
+            "says what is offered"
+        );
+    }
+
+    /// MG26: a namespace is required, non-empty and never `"*"`.
+    #[test]
+    fn mg26_grant_socket_requires_a_named_namespace() {
+        for tool in GRANT_TOOLS {
+            for (namespace, reason) in [
+                (None, GrantRefusalReason::NamespaceRequired),
+                (Some(json!("")), GrantRefusalReason::NamespaceRequired),
+                (Some(json!(null)), GrantRefusalReason::NamespaceRequired),
+                (Some(json!(7)), GrantRefusalReason::NamespaceRequired),
+                (
+                    Some(json!(["notes"])),
+                    GrantRefusalReason::NamespaceRequired,
+                ),
+                (Some(json!("*")), GrantRefusalReason::Wildcard),
+            ] {
+                let mut args = json!({ "query": "q", "key": "k" });
+                if let Some(value) = &namespace {
+                    args["namespace"] = value.clone();
+                }
+                assert_eq!(
+                    admit_grant(tool, &args).map_err(|refusal| refusal.reason),
+                    Err(reason),
+                    "{tool} with namespace {namespace:?}"
+                );
+            }
+        }
+        assert_eq!(
+            admit_grant(
+                "memory_retrieve",
+                &json!({ "key": "k", "namespace": "a*b" })
+            ),
+            Ok(GrantCall::Retrieve {
+                key: "k".to_owned(),
+                namespace: "a*b".to_owned()
+            }),
+            "only the bare wildcard is refused"
+        );
+        // The member socket's rule is unchanged: there `"*"` still means
+        // every namespace but the protected ones.
+        let bind = namespace_bind(Some("*"), &effective_protected(Vec::new()));
+        assert_eq!(bind.exact, None, "member socket unchanged");
+    }
+
+    /// MG26: `limit` above 10 is clamped, and nothing else the caller sent
+    /// survives admission.
+    #[test]
+    fn mg26_grant_socket_clamps_the_limit_and_drops_other_arguments() {
+        for (limit, admitted) in [
+            (json!(11), 10),
+            (json!(50), 10),
+            (json!(i64::MAX), 10),
+            (json!(10), 10),
+            (json!(3), 3),
+            (json!(0), 1),
+            (json!(-5), 1),
+            (json!("many"), 10),
+            (json!(null), 10),
+        ] {
+            let args = json!({
+                "query": "q", "namespace": "notes", "limit": limit,
+                "key": "ignored", "tags": ["x"], "value": "ignored",
+            });
+            assert_eq!(
+                admit_grant("memory_search", &args),
+                Ok(GrantCall::Search {
+                    query: "q".to_owned(),
+                    namespace: "notes".to_owned(),
+                    limit: admitted
+                }),
+                "limit {limit}"
+            );
+        }
+        assert_eq!(
+            admit_grant(
+                "memory_search",
+                &json!({ "query": "q", "namespace": "notes" })
+            ),
+            Ok(GrantCall::Search {
+                query: "q".to_owned(),
+                namespace: "notes".to_owned(),
+                limit: GRANT_MAX_LIMIT
+            }),
+            "no limit means 10, not the member socket's 50"
+        );
+        assert_eq!(
+            admit_grant("memory_search", &json!({ "namespace": "notes" }))
+                .map_err(|refusal| refusal.reason),
+            Err(GrantRefusalReason::MissingArgument("query")),
+            "a search needs a query"
+        );
+        assert_eq!(
+            admit_grant(
+                "memory_retrieve",
+                &json!({ "namespace": "notes", "key": "" })
+            )
+            .map_err(|refusal| refusal.reason),
+            Err(GrantRefusalReason::MissingArgument("key")),
+            "a retrieve needs a key"
+        );
+    }
+
+    /// MG26: a search row carries at most 300 characters and never the value.
+    #[test]
+    fn mg26_grant_search_rows_carry_a_snippet_and_stay_in_the_namespace() {
+        let long = "é".repeat(1000);
+        let raw = json!({
+            "count": 4,
+            "mode": "fulltext",
+            "results": [
+                { "namespace": "notes", "key": "a", "value": long, "tags": ["t"], "score": 0.5 },
+                { "namespace": "other", "key": "b", "value": "leak", "score": 0.9 },
+                { "namespace": "notes", "key": "c", "value": "short", "source_type": "s", "metadata": { "m": 1 } },
+                { "namespace": "notes", "value": "no key" },
+            ],
+        });
+        let shaped = grant_search_result(&raw, "notes");
+        assert_eq!(shaped["count"], json!(2), "two rows of the namespace");
+        let rows = shaped["results"].as_array().expect("rows");
+        assert_eq!(
+            rows[0],
+            json!({ "namespace": "notes", "key": "a", "snippet": "é".repeat(300), "score": 0.5 }),
+            "300 characters, not bytes, and no value or tags"
+        );
+        assert_eq!(
+            rows[1],
+            json!({ "namespace": "notes", "key": "c", "snippet": "short" }),
+            "a row without a score has none; metadata and source type are dropped"
+        );
+        assert!(
+            !shaped.to_string().contains("leak"),
+            "a row from another namespace is dropped even if the query returned it"
+        );
+        assert!(
+            shaped.get("mode").is_none(),
+            "the search mode is not exposed"
+        );
+
+        let many: Vec<Value> = (0..40)
+            .map(|index| json!({ "namespace": "notes", "key": format!("k{index}"), "value": "v" }))
+            .collect();
+        let shaped = grant_search_result(&json!({ "results": many }), "notes");
+        assert_eq!(shaped["count"], json!(10), "never more than 10 rows");
+        assert_eq!(
+            grant_search_result(&json!({}), "notes"),
+            json!({ "count": 0, "results": [] }),
+            "no results"
+        );
+    }
+
+    /// MG26: a retrieve carries at most 3,000 bytes, cut on a character
+    /// boundary, with `truncated` and `value_bytes`.
+    #[test]
+    fn mg26_grant_retrieve_cuts_a_long_value_on_a_character_boundary() {
+        let short = json!({ "found": true, "namespace": "notes", "key": "k", "value": "hello", "tags": ["t"] });
+        assert_eq!(
+            grant_retrieve_result(&short, "notes", "k"),
+            json!({
+                "found": true, "namespace": "notes", "key": "k", "value": "hello",
+                "truncated": false, "value_bytes": 5,
+            }),
+            "a short value is whole, and tags are dropped"
+        );
+
+        let exact = "a".repeat(GRANT_VALUE_BYTES);
+        let (kept, truncated) = grant_value(&exact);
+        assert_eq!(
+            (kept.len(), truncated),
+            (3000, false),
+            "exactly 3,000 bytes"
+        );
+
+        // 3,001 bytes of ASCII, then two-byte and three-byte characters that
+        // straddle the cut.
+        for (value, kept_bytes) in [
+            ("a".repeat(3001), 3000),
+            (format!("a{}", "é".repeat(1500)), 2999),
+            ("€".repeat(1001), 3000),
+            (format!("a{}", "€".repeat(1000)), 2998),
+        ] {
+            let raw = json!({ "found": true, "namespace": "notes", "key": "k", "value": value });
+            let shaped = grant_retrieve_result(&raw, "notes", "k");
+            let kept = shaped["value"].as_str().expect("value");
+            assert_eq!(kept.len(), kept_bytes, "{} bytes in", value.len());
+            assert!(kept.len() <= GRANT_VALUE_BYTES, "at most 3,000 bytes");
+            assert!(value.starts_with(kept), "a prefix, so valid text");
+            assert_eq!(shaped["truncated"], json!(true), "marked");
+            assert_eq!(shaped["value_bytes"], json!(value.len()), "stored length");
+        }
+
+        for raw in [
+            json!({ "found": false, "namespace": "notes", "key": "k" }),
+            json!({ "found": true, "namespace": "other", "key": "k", "value": "leak" }),
+            json!({ "found": true, "namespace": "notes", "key": "k" }),
+            json!({}),
+        ] {
+            assert_eq!(
+                grant_retrieve_result(&raw, "notes", "k"),
+                json!({ "found": false, "namespace": "notes", "key": "k" }),
+                "{raw} is a miss"
+            );
+        }
+    }
+
+    /// MG27: a shared corpus is not one member's to grant.
+    #[test]
+    fn mg27_grant_socket_is_refused_on_a_shared_agentbox_schema() {
+        for shared in [SharedWrites::Refused, SharedWrites::Unsafe] {
+            let message = grant_socket_permitted(SchemaMode::AgentBox, shared)
+                .expect_err("agentbox without --own-database must refuse");
+            assert!(
+                message.contains("--own-database"),
+                "names the flag: {message}"
+            );
+            assert!(message.contains("D16"), "names the decision: {message}");
+        }
+        assert!(
+            grant_socket_permitted(SchemaMode::AgentBox, SharedWrites::Owned).is_ok(),
+            "a database declared the member's own may be granted from"
+        );
+        for shared in [
+            SharedWrites::Refused,
+            SharedWrites::Unsafe,
+            SharedWrites::Owned,
+        ] {
+            assert!(
+                grant_socket_permitted(SchemaMode::Stratum, shared).is_ok(),
+                "the per-tenant schema is always the member's own"
+            );
+        }
     }
 
     #[test]

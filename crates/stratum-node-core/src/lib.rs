@@ -70,6 +70,14 @@
 //!   [`profile_card`] and [`profile_acl`] are the document and ACL a client
 //!   writes, and [`card_names_owner`] is `profile init`'s conservative
 //!   check of an existing card.
+//! - **Memory access from a federated node (Step 4e).**
+//!   [`MemoryGrantRequest`] is the body a member signs to grant one
+//!   principal on a trusted peer read access to named memory namespaces,
+//!   and [`MemoryGrantView`] is the stored grant. [`MemoryRequestEnvelope`]
+//!   and [`MemoryRequestBody`] are the request the grantee signs, carried
+//!   in a rumor of kind [`MEMORY_REQUEST_KIND`]; [`MemoryAnswer`] is the
+//!   answer, of kind [`MEMORY_ANSWER_KIND`], and [`fit_memory_answer`]
+//!   fits it to one rumor. The two kind numbers are provisional.
 //!
 //! The crate never reads a clock, a random source, the environment, the
 //! filesystem or the network. The current time, auxiliary signing
@@ -121,6 +129,7 @@ mod id;
 mod installations;
 mod manifest;
 mod members;
+mod memory;
 mod pod_path;
 mod profile;
 mod request;
@@ -141,11 +150,11 @@ pub use directory::DirectoryAppKey;
 pub use error_code::ErrorCode;
 pub use event::{ParseEventError, SignedEvent, UnsignedEvent};
 pub use federation::{
-    is_valid_relay_url, AddPeerRequest, FederationDirection, FederationMessageList,
-    FederationPeerView, FederationRumor, InboxMessageView, OutboxMessageView, OutboxState,
-    ParseDirectionError, PeerList, PeerState, SendFederationMessageRequest, WithdrawPeerRequest,
-    DEFAULT_FEDERATION_KIND, MAX_FEDERATION_CONTENT_BYTES, MAX_PEER_ALLOWED_KINDS,
-    NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
+    federation_content_encoded_len, federation_content_fits, is_valid_relay_url, AddPeerRequest,
+    FederationDirection, FederationMessageList, FederationPeerView, FederationRumor,
+    InboxMessageView, OutboxMessageView, OutboxState, ParseDirectionError, PeerList, PeerState,
+    SendFederationMessageRequest, WithdrawPeerRequest, DEFAULT_FEDERATION_KIND,
+    MAX_FEDERATION_CONTENT_BYTES, MAX_PEER_ALLOWED_KINDS, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
 };
 pub use grant::{render_container, render_offered, OfferedContainer, OfferedGrant};
 pub use id::{
@@ -171,6 +180,19 @@ pub use manifest::{
 pub use members::{
     ArchiveResponse, Enforcement, MemberActionRequest, MemberView, ParseRemovalArchiveError,
     RemovalArchive, RemoveRequest, RemoveResponse, ResumeResponse, SuspendResponse,
+};
+pub use memory::{
+    fit_memory_answer, is_memory_kind, is_valid_memory_namespace, MemoryAccess, MemoryAnswer,
+    MemoryAnswerStatus, MemoryGrantError, MemoryGrantList, MemoryGrantRequest,
+    MemoryGrantRevocation, MemoryGrantRevokeRequest, MemoryGrantState, MemoryGrantView, MemoryOp,
+    MemoryOperation, MemoryRequestBody, MemoryRequestEnvelope, MemoryRequestError, MemoryResult,
+    RemoteMemoryQueued, RemoteMemoryRequest, RemoteMemoryState, RemoteMemoryView,
+    DEFAULT_MEMORY_SEARCH_LIMIT, MAX_MEMORY_AUTHORIZATION_BYTES, MAX_MEMORY_GRANTS_PER_MEMBER,
+    MAX_MEMORY_GRANT_LIST, MAX_MEMORY_GRANT_NAMESPACES, MAX_MEMORY_GRANT_SECS,
+    MAX_MEMORY_KEY_BYTES, MAX_MEMORY_NAMESPACE_BYTES, MAX_MEMORY_QUERY_BYTES,
+    MAX_MEMORY_REQUEST_BODY_BYTES, MAX_MEMORY_SEARCH_LIMIT, MAX_MEMORY_SNIPPET_CHARS,
+    MAX_MEMORY_VALUE_BYTES, MEMORY_ANSWER_KIND, MEMORY_FEDERATED_PATH, MEMORY_REMOTE_ANSWERED_SECS,
+    MEMORY_REMOTE_PENDING_SECS, MEMORY_REQUEST_KIND, MEMORY_WIRE_VERSION,
 };
 pub use pod_path::{is_acl_path, is_valid_pod_query, ParsePodPathError, PodPath};
 pub use profile::{

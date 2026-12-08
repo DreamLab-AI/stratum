@@ -37,6 +37,7 @@ Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see 
 ### Nodes that talk to each other
 
 - **Federation.** Nodes exchange gift-wrapped Nostr messages through a TLS 1.3 relay with hybrid post-quantum key exchange. A node accepts messages only from peers its administrator introduced, stores each once, and can withdraw trust with an audit record.
+- **Memory shared on your terms.** Grant one person on a trusted peer node read access to named parts of your memory, with an expiry you set. Their signed request is checked against your grant and answered once. [Guide](docs/memory-grants.md)
 
 ### Operations you can account for
 

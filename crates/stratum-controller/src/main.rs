@@ -115,6 +115,14 @@ struct ServeArgs {
     /// PEM CA bundle trusted for TLS 1.3 LAN federation relays (Step 4a).
     #[arg(long)]
     federation_ca_file: Option<PathBuf>,
+    /// The directory of the members' read-only memory grant sockets, each
+    /// at DIR/MEMBER-HEX/memory-grant.sock (Step 4e). Without it,
+    /// memory grants are refused and federated memory requests answer
+    /// unavailable. At most 24 bytes long (for example /run/stratum-mg), so
+    /// the socket path fits a Unix socket address. Never mount it into a
+    /// workspace.
+    #[arg(long)]
+    memory_grant_dir: Option<PathBuf>,
     /// Debug-only file-backed test clock for end-to-end suites.
     #[cfg(debug_assertions)]
     #[arg(long, hide = true)]
@@ -308,6 +316,9 @@ fn serve(args: ServeArgs) -> Result<()> {
     }
     if let Some(ca_file) = args.federation_ca_file {
         options = options.with_federation_ca_file(ca_file);
+    }
+    if let Some(dir) = args.memory_grant_dir {
+        options = options.with_memory_grant_dir(dir);
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -10,7 +10,7 @@
 //! | 5 | The node sent a response that does not follow the API contract |
 //! | 6 | Changes were previewed but not applied: no confirmation |
 //! | 7 | A local check refused the node's answer (claim body, manifest signature, admission notice, probe, an offered grant the manifest does not render), a profile card that does not name its owner, or an ACL that would give an application `Control` |
-//! | 8 | A bounded wait ran out: `join` (the pod was not provisioned within `--wait-secs`) or `member suspend --wait` (the suspension was not yet enforced) |
+//! | 8 | A bounded wait ran out: `join` (the pod was not provisioned within `--wait-secs`), `member suspend --wait` (the suspension was not yet enforced) or `memory remote search`/`retrieve` (no answer within `--wait-secs`; `memory remote show` reads it later) |
 //! | 9 | `export`: the archive was written, but an entry changed, vanished or was skipped during the walk |
 //! | 10 | Server error `bad_request` |
 //! | 11 | Server error `unauthorized` |
@@ -54,6 +54,11 @@
 //! | 50 | Server error `workspace_mismatch` (a slot's marker or filesystem is not what the request expects; the slot is quarantined) |
 //! | 51 | `guide check` or `guide apply`: the proposal or plan file was refused by a local check (an unknown member, an unknown, reserved or repeated field, a value of the wrong type or with the shape of a secret, a plan changed after it was written); nothing about it was sent |
 //! | 52 | `guide apply`: the plan is stale (the node or its configuration is not what the plan was checked against); nothing was applied |
+//! | 53 | `memory remote`: the granting node answered `refused` (no live grant for this key, grantor and namespace, the grantor is not active, or the signed request did not verify; the granting node does not say which) |
+//! | 54 | `memory remote`: the granting node answered `stale` (the signed request was more than 60 seconds old or ahead when it arrived: clocks apart, or a node offline) |
+//! | 55 | `memory remote`: the granting node answered `busy` (more than 30 requests a minute on the grant) |
+//! | 56 | `memory remote`: the granting node answered `unavailable` (the grantor's memory could not be read) |
+//! | 57 | `memory remote`: no answer arrived within 120 seconds of sending; a later one is dropped |
 //! | 64 | Invalid command line |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
@@ -89,7 +94,8 @@ pub const REFUSED: u8 = 7;
 /// A bounded wait ran out. For `join`, the pod was not provisioned within
 /// the wait; rerun `join` to continue. For `member suspend --wait`, the
 /// suspension is still `enforcing`; `member show` reports when it is
-/// `enforced`.
+/// `enforced`. For `memory remote search` or `retrieve`, no answer arrived
+/// within `--wait-secs`; `memory remote show` reads it later.
 pub const TIMED_OUT: u8 = 8;
 /// `export`: the archive and manifest were written, but at least one entry
 /// changed, vanished or was skipped during the walk; the manifest lists
@@ -274,6 +280,22 @@ pub const WORKSPACE_WIPE_INCOMPLETE: u8 = 49;
 /// assert_eq!(exit::WORKSPACE_MISMATCH, 50);
 /// ```
 pub const WORKSPACE_MISMATCH: u8 = 50;
+/// `memory remote`: the granting node answered `refused`. A missing,
+/// revoked or expired grant, a grantor who is not `active`, a namespace not
+/// granted and a request that did not verify all give this one answer.
+pub const MEMORY_REFUSED: u8 = 53;
+/// `memory remote`: the granting node answered `stale`: the signed request
+/// was more than 60 seconds old or ahead of its clock when it arrived.
+pub const MEMORY_STALE: u8 = 54;
+/// `memory remote`: the granting node answered `busy`: more than 30
+/// requests a minute on the grant.
+pub const MEMORY_BUSY: u8 = 55;
+/// `memory remote`: the granting node answered `unavailable`: the
+/// grantor's memory could not be read.
+pub const MEMORY_UNAVAILABLE: u8 = 56;
+/// `memory remote`: no answer arrived within 120 seconds of sending, so the
+/// asking node marked the request `expired`; a later answer is dropped.
+pub const MEMORY_EXPIRED: u8 = 57;
 /// The command line could not be parsed.
 pub const USAGE: u8 = 64;
 
