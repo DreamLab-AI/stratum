@@ -12,13 +12,20 @@
 //! on the node. A read that waits for a slot past its deadline fails like
 //! a slow sidecar: the asker is told `unavailable`.
 //!
+//! One grantor holds at most [`MAX_READS_PER_GRANTOR`] of those reads at
+//! once, so a grant whose reads are slow cannot keep every slot busy and
+//! starve the other grants on the node. A read over that cap fails at
+//! once, before it waits for a node slot, and the asker is told
+//! `unavailable` as for a read that found no slot.
+//!
 //! What comes back is checked again here, even though the sidecar already
 //! bounds it: a row from a namespace other than the one asked for is
 //! dropped (MG24), a search keeps at most the limit asked for, and an
 //! answer line longer than [`MAX_SIDECAR_LINE_BYTES`] is an error.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -45,6 +52,11 @@ pub const MEMORY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most reads in flight on the node at once.
 pub const MAX_MEMORY_READS: usize = 4;
+
+/// The most reads in flight at once for one grantor, inside
+/// [`MAX_MEMORY_READS`]: half the node's slots, so a slow grant always
+/// leaves room for another.
+pub const MAX_READS_PER_GRANTOR: usize = 2;
 
 /// The longest answer line read from the sidecar: 64 KiB, far above what
 /// ten 300-character snippets or one 3,000-byte value take.
@@ -74,6 +86,56 @@ pub(crate) enum SidecarError {
     /// The tool reported a failure.
     #[error("memory sidecar refused or failed the call")]
     Tool,
+    /// The grantor already holds [`MAX_READS_PER_GRANTOR`] reads.
+    #[error("the grantor already holds the most reads allowed at once")]
+    Busy,
+}
+
+/// The reads each grantor holds, at most [`MAX_READS_PER_GRANTOR`]. A
+/// grantor holding none has no entry, so the map holds only grantors with
+/// a read waiting or running, never one per grantor ever seen.
+#[derive(Debug, Default)]
+struct GrantorSlots {
+    held: Mutex<HashMap<DidNostr, usize>>,
+}
+
+/// One grantor slot, given back when dropped.
+#[derive(Debug)]
+struct GrantorSlot {
+    slots: Arc<GrantorSlots>,
+    grantor: DidNostr,
+}
+
+impl GrantorSlots {
+    /// Takes a slot for `grantor`, or `None` when it holds the most.
+    fn take(self: &Arc<Self>, grantor: DidNostr) -> Option<GrantorSlot> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = held.entry(grantor).or_default();
+        if *count >= MAX_READS_PER_GRANTOR {
+            return None;
+        }
+        *count += 1;
+        Some(GrantorSlot {
+            slots: Arc::clone(self),
+            grantor,
+        })
+    }
+}
+
+impl Drop for GrantorSlot {
+    fn drop(&mut self) {
+        let mut held = self
+            .slots
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = held.get_mut(&self.grantor) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.grantor);
+            }
+        }
+    }
 }
 
 /// The grant sockets of every member under one directory, with the node's
@@ -83,6 +145,7 @@ pub(crate) struct GrantSidecar {
     dir: PathBuf,
     deadline: Duration,
     slots: Arc<Semaphore>,
+    grantor_slots: Arc<GrantorSlots>,
 }
 
 impl GrantSidecar {
@@ -92,7 +155,18 @@ impl GrantSidecar {
             dir,
             deadline,
             slots: Arc::new(Semaphore::new(MAX_MEMORY_READS)),
+            grantor_slots: Arc::default(),
         }
+    }
+
+    /// How many grantors hold a read slot now.
+    #[cfg(test)]
+    fn grantors_reading(&self) -> usize {
+        self.grantor_slots
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// The directory the sockets are under.
@@ -109,15 +183,20 @@ impl GrantSidecar {
     ///
     /// # Errors
     ///
-    /// [`SidecarError::Timeout`] when the deadline passes, waiting for a
-    /// slot included; the other variants for a missing socket, a failed
-    /// connection, a malformed answer or a failed tool call.
+    /// [`SidecarError::Busy`] at once when `member` already holds
+    /// [`MAX_READS_PER_GRANTOR`] reads; [`SidecarError::Timeout`] when the
+    /// deadline passes, waiting for a node slot included; the other
+    /// variants for a missing socket, a failed connection, a malformed
+    /// answer or a failed tool call.
     pub(crate) async fn read(
         &self,
         member: DidNostr,
         namespace: &str,
         op: MemoryOperation<'_>,
     ) -> Result<SidecarRead, SidecarError> {
+        // The grantor's slot first, so a read over its cap never waits in
+        // the node's queue ahead of another grantor's.
+        let _grantor_slot = self.grantor_slots.take(member).ok_or(SidecarError::Busy)?;
         let socket = self.socket(member);
         let call = async {
             let _slot = self
@@ -287,7 +366,7 @@ mod tests {
 
     use super::{
         parse_answer, request_line, GrantSidecar, SidecarError, GRANT_SOCKET_NAME,
-        MAX_MEMORY_READS, MAX_SIDECAR_LINE_BYTES,
+        MAX_MEMORY_READS, MAX_READS_PER_GRANTOR, MAX_SIDECAR_LINE_BYTES,
     };
 
     const SEARCH: MemoryOperation<'static> = MemoryOperation::Search {
@@ -541,27 +620,40 @@ mod tests {
         ));
     }
 
-    /// MG21: no more than four reads are in flight at once: with six
-    /// started against a socket that never answers, four connect and two
-    /// wait for a slot; every one fails once the deadline passes.
+    fn member_n(n: u8) -> stratum_node_core::DidNostr {
+        NostrSecretKey::from_hex(&format!("{n:02x}").repeat(32))
+            .expect("key")
+            .public()
+    }
+
+    /// MG21: no more than four reads are in flight on the node at once:
+    /// with two reads for each of three grantors against sockets that
+    /// never answer, four connect and two wait for a slot; every one fails
+    /// once the deadline passes.
     #[tokio::test]
     async fn mg21_a_slow_sidecar_times_out_and_at_most_four_reads_run() {
         let dir = short_dir();
         let peak = std::sync::Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
-        stand_in(
-            dir.path(),
-            member(),
-            Behaviour::Hang,
-            std::sync::Arc::clone(&peak),
-        );
+        let grantors = [member_n(0x11), member_n(0x12), member_n(0x13)];
+        for grantor in grantors {
+            stand_in(
+                dir.path(),
+                grantor,
+                Behaviour::Hang,
+                std::sync::Arc::clone(&peak),
+            );
+        }
         let sidecar =
             GrantSidecar::new(dir.path().to_path_buf(), std::time::Duration::from_secs(2));
-        let reads: Vec<_> = (0..MAX_MEMORY_READS + 2)
-            .map(|_| {
+        let reads: Vec<_> = grantors
+            .iter()
+            .flat_map(|&grantor| [grantor; MAX_READS_PER_GRANTOR])
+            .map(|grantor| {
                 let sidecar = sidecar.clone();
-                tokio::spawn(async move { sidecar.read(member(), "notes", SEARCH).await })
+                tokio::spawn(async move { sidecar.read(grantor, "notes", SEARCH).await })
             })
             .collect();
+        assert_eq!(reads.len(), MAX_MEMORY_READS + 2);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(
             peak.0.load(Ordering::SeqCst),
@@ -572,5 +664,63 @@ mod tests {
             let outcome = read.await.expect("task");
             assert!(matches!(outcome, Err(SidecarError::Timeout)), "{outcome:?}");
         }
+    }
+
+    /// MG21: one grantor holds at most two reads at once, so a slow grant
+    /// cannot take every slot on the node. A third read for that grantor
+    /// fails at once, as a read that found no slot does, while another
+    /// grantor's read is still served; once a held read ends, the grantor
+    /// reads again.
+    #[tokio::test]
+    async fn mg21_one_grantor_holds_at_most_two_reads() {
+        let dir = short_dir();
+        let slow = member_n(0x21);
+        let other = member_n(0x22);
+        let peak = std::sync::Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        stand_in(
+            dir.path(),
+            slow,
+            Behaviour::Hang,
+            std::sync::Arc::clone(&peak),
+        );
+        stand_in(
+            dir.path(),
+            other,
+            Behaviour::Answer,
+            std::sync::Arc::default(),
+        );
+        let sidecar =
+            GrantSidecar::new(dir.path().to_path_buf(), std::time::Duration::from_secs(2));
+        let held: Vec<_> = (0..MAX_READS_PER_GRANTOR)
+            .map(|_| {
+                let sidecar = sidecar.clone();
+                tokio::spawn(async move { sidecar.read(slow, "notes", SEARCH).await })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(peak.0.load(Ordering::SeqCst), MAX_READS_PER_GRANTOR);
+
+        let started = std::time::Instant::now();
+        let third = sidecar.read(slow, "notes", SEARCH).await;
+        assert!(matches!(third, Err(SidecarError::Busy)), "{third:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "refused without waiting"
+        );
+        assert_eq!(peak.0.load(Ordering::SeqCst), MAX_READS_PER_GRANTOR);
+
+        let served = sidecar.read(other, "notes", SEARCH).await;
+        assert_eq!(served.expect("another grantor is served").results.len(), 1);
+
+        for read in held {
+            let outcome = read.await.expect("task");
+            assert!(matches!(outcome, Err(SidecarError::Timeout)), "{outcome:?}");
+        }
+        assert_eq!(sidecar.grantors_reading(), 0, "nothing left held");
+        let again = sidecar.read(slow, "notes", SEARCH).await;
+        assert!(
+            matches!(again, Err(SidecarError::Timeout)),
+            "a slot again once the held reads ended: {again:?}"
+        );
     }
 }

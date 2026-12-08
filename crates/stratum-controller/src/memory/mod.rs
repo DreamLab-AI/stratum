@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use stratum_node_core::{DidNostr, EventId};
 
-pub use sidecar::{MAX_GRANT_DIR_BYTES, MAX_MEMORY_READS, MEMORY_READ_TIMEOUT};
+pub use sidecar::{
+    MAX_GRANT_DIR_BYTES, MAX_MEMORY_READS, MAX_READS_PER_GRANTOR, MEMORY_READ_TIMEOUT,
+};
 
 use rate::{RateLimit, GRANT_LIMIT, MEMBER_LIMIT, PEER_LIMIT};
 use sidecar::GrantSidecar;

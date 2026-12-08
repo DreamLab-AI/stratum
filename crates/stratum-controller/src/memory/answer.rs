@@ -18,7 +18,7 @@
 //! | 11 | the grantor is `active` | `refused` |
 //! | 12 | the grant names the namespace | `refused` |
 //! | 13 | at most 30 reads a minute under the grant | `busy` |
-//! | 14 | the read through the grantor's grant socket | `unavailable` |
+//! | 14 | the read through the grantor's grant socket, at most 2 at once per grantor and 4 on the node | `unavailable` |
 //! | 15 | the grant and the grantor checked again as the answer is queued | `refused`, the read discarded |
 //!
 //! Steps 10, 11 and 12 give the same bytes, so an asker cannot tell an
@@ -43,6 +43,7 @@ use stratum_node_core::{
 use stratum_signer::wire::FederationWrapRequest;
 use stratum_store::{Actor, MemoryAnswerCommit, MemoryRead, MemoryRefusal, NewOutboxMessage};
 
+use crate::memory::sidecar::SidecarError;
 use crate::server::App;
 
 /// A request that passed steps 4 and 5, waiting for the rest.
@@ -367,11 +368,17 @@ impl RequestWork {
             Ok(read) => read,
             Err(err) => {
                 tracing::warn!(error = %err, grantor = %admitted.grantor, "memory read failed");
+                // The asker sees `unavailable` either way; the reason is
+                // local.
+                let reason = match err {
+                    SidecarError::Busy => "grantor_busy",
+                    _ => "sidecar",
+                };
                 return self
                     .refuse(
                         app,
                         MemoryAnswerStatus::Unavailable,
-                        "sidecar",
+                        reason,
                         admitted.known,
                         now,
                     )
