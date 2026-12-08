@@ -246,7 +246,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(grant_socket) = &args.grant_socket {
         grant_socket_permitted(state.schema_mode, state.shared_writes)
             .map_err(anyhow::Error::msg)?;
-        if *grant_socket == args.socket {
+        if same_path(grant_socket, &args.socket)? {
             anyhow::bail!("--grant-socket must not be the path given to --socket");
         }
     }
@@ -296,6 +296,40 @@ async fn main() -> anyhow::Result<()> {
         let _ = std::fs::remove_file(path);
     }
     Ok(())
+}
+
+/// `path` made absolute, with `.` and `..` resolved, and its deepest
+/// existing ancestor canonicalised (symbolic links followed). The socket
+/// and its directory need not exist yet.
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    let mut normal = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    let mut rest = Vec::new();
+    let mut existing = normal.as_path();
+    while !existing.exists() {
+        let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+            break;
+        };
+        rest.push(name.to_owned());
+        existing = parent;
+    }
+    let mut out = existing.canonicalize()?;
+    out.extend(rest.iter().rev());
+    Ok(out)
+}
+
+/// Whether two socket paths name the same file once resolved.
+fn same_path(a: &Path, b: &Path) -> std::io::Result<bool> {
+    Ok(resolved(a)? == resolved(b)?)
 }
 
 /// Parses socket permissions written in octal, with or without `0o`.
@@ -1226,6 +1260,41 @@ mod tests {
         assert!(
             Args::try_parse_from(BASE.into_iter().chain(["--grant-socket-mode", "660"])).is_err(),
             "a mode without the socket means nothing"
+        );
+    }
+
+    /// L5: the grant socket may not be the member socket under another
+    /// spelling: `./x` and `x`, a `..` detour, or a symbolic link to the
+    /// directory.
+    #[test]
+    fn the_same_socket_under_another_spelling_is_the_same_path() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let base = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir(base.join("run")).expect("run directory");
+        std::os::unix::fs::symlink(base.join("run"), base.join("link")).expect("link");
+        let socket = base.join("run").join("memory.sock");
+        for alias in [
+            base.join("run").join(".").join("memory.sock"),
+            base.join("run").join("..").join("run").join("memory.sock"),
+            base.join("link").join("memory.sock"),
+        ] {
+            assert!(
+                same_path(&socket, &alias).expect("resolves"),
+                "{}",
+                alias.display()
+            );
+        }
+        assert!(
+            same_path(Path::new("./x.sock"), Path::new("x.sock")).expect("resolves"),
+            "relative spellings"
+        );
+        assert!(
+            !same_path(&socket, &base.join("run").join("memory-grant.sock")).expect("resolves"),
+            "positive control: another file"
+        );
+        assert!(
+            !same_path(&socket, &base.join("other").join("memory.sock")).expect("resolves"),
+            "positive control: another directory, not yet made"
         );
     }
 
