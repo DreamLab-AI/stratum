@@ -420,3 +420,23 @@ fn mg9_without_a_grant_directory_no_grant_is_made() {
     assert_eq!(node.audit_len(), before, "nothing audited");
     assert_eq!(grant_count(node), 0, "no grant stored");
 }
+
+/// A grant socket directory too long for `<dir>/<64 hex>/memory-grant.sock`
+/// to fit a Unix socket address is refused at start.
+#[test]
+fn a_grant_directory_too_long_for_a_socket_path_is_refused_at_start() {
+    let volume = crate::common::Volume::new();
+    let pod = crate::common::PodStandIn::start(volume.pods.clone());
+    let long = format!("/{}", "d".repeat(stratum_controller::MAX_GRANT_DIR_BYTES));
+    let refused = crate::common::Start::new(&volume, &pod)
+        .tune(move |options| options.with_memory_grant_dir(long))
+        .try_run();
+    assert!(
+        matches!(
+            refused,
+            Err(stratum_controller::BootError::MemoryGrantDirTooLong)
+        ),
+        "{:?}",
+        refused.err()
+    );
+}

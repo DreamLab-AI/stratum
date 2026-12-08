@@ -429,7 +429,13 @@ fn mg21_a_slow_grant_socket_answers_unavailable() {
         status(&s.ask(&s.search("notes"))),
         MemoryAnswerStatus::Unavailable
     );
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let elapsed = started.elapsed();
+    assert_eq!(s.socket.calls().len(), 1, "the read reached the socket");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(300),
+        "the deadline fired: {elapsed:?}"
+    );
+    assert!(elapsed < std::time::Duration::from_secs(10));
 }
 
 /// MG22: an answered request writes one `memory_grant.read` record with

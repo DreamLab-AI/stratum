@@ -541,9 +541,9 @@ mod tests {
         ));
     }
 
-    /// MG21: a sidecar slower than the deadline fails the read, and no
-    /// more than four reads are in flight at once: the fifth waits for a
-    /// slot and its deadline passes while it waits.
+    /// MG21: no more than four reads are in flight at once: with six
+    /// started against a socket that never answers, four connect and two
+    /// wait for a slot; every one fails once the deadline passes.
     #[tokio::test]
     async fn mg21_a_slow_sidecar_times_out_and_at_most_four_reads_run() {
         let dir = short_dir();
@@ -554,24 +554,23 @@ mod tests {
             Behaviour::Hang,
             std::sync::Arc::clone(&peak),
         );
-        let sidecar = GrantSidecar::new(
-            dir.path().to_path_buf(),
-            std::time::Duration::from_millis(300),
-        );
+        let sidecar =
+            GrantSidecar::new(dir.path().to_path_buf(), std::time::Duration::from_secs(2));
         let reads: Vec<_> = (0..MAX_MEMORY_READS + 2)
             .map(|_| {
                 let sidecar = sidecar.clone();
                 tokio::spawn(async move { sidecar.read(member(), "notes", SEARCH).await })
             })
             .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            peak.0.load(Ordering::SeqCst),
+            MAX_MEMORY_READS,
+            "four reads in flight while two wait"
+        );
         for read in reads {
             let outcome = read.await.expect("task");
             assert!(matches!(outcome, Err(SidecarError::Timeout)), "{outcome:?}");
         }
-        assert_eq!(
-            peak.1.load(Ordering::SeqCst),
-            MAX_MEMORY_READS,
-            "four connections at most, and four did run"
-        );
     }
 }
