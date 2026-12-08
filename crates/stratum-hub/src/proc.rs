@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -270,9 +270,23 @@ fn prepare_home(
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
+    // The directory outlives the child: a second session, or the hub after a
+    // restart, finds it already given away. A mode can be changed only by
+    // the owner (or with CAP_FOWNER, which the shipped unit does not grant),
+    // so a directory that is already as wanted is left alone, and one that
+    // is not is taken back first, which CAP_CHOWN allows.
+    let own = own_identity();
+    let want = identity.unwrap_or(own);
+    let meta = fs::metadata(&dir)?;
+    if meta.uid() == want.uid && meta.gid() == want.gid && meta.mode() & 0o7777 == 0o700 {
+        return Ok(());
+    }
+    if meta.uid() != own.uid {
+        std::os::unix::fs::chown(&dir, Some(own.uid), Some(own.gid))?;
+    }
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    if let Some(identity) = identity.filter(|i| *i != own_identity()) {
-        std::os::unix::fs::chown(&dir, Some(identity.uid), Some(identity.gid))?;
+    if want != own {
+        std::os::unix::fs::chown(&dir, Some(want.uid), Some(want.gid))?;
     }
     Ok(())
 }
@@ -452,6 +466,23 @@ mod tests {
         let keys: Vec<&str> = env.keys().map(String::as_str).collect();
         assert_eq!(keys, ["HOME", "LANG", "LOG_LEVEL", "PATH"]);
         assert_eq!(env["HOME"], "/", "never the daemon's home");
+    }
+
+    /// A server's home is prepared at every start. The second time it
+    /// already exists, and (for a child that runs as another user) no
+    /// longer belongs to the hub; found on a host, where the second
+    /// session of a per-connection server was refused.
+    #[test]
+    fn a_home_that_already_exists_is_accepted_and_a_loose_one_is_tightened() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let home = state.path().join("t");
+        prepare_home(&server(&[]), Some(state.path()), None).expect("first");
+        prepare_home(&server(&[]), Some(state.path()), None).expect("second");
+        let mode = |p: &Path| fs::metadata(p).expect("stat").mode() & 0o7777;
+        assert_eq!(mode(&home), 0o700);
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).expect("loosen");
+        prepare_home(&server(&[]), Some(state.path()), None).expect("third");
+        assert_eq!(mode(&home), 0o700, "a loose home is tightened again");
     }
 
     #[test]
