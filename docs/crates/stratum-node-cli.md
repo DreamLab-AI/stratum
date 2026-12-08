@@ -165,3 +165,20 @@ Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2
 **Restricted WAC.** The client evaluates only `acl:Authorization` statements with `acl:agent` (an IRI), `acl:agentClass foaf:Agent`, `acl:accessTo` and `acl:default` within the same pod and origin, and the modes Read, Write, Append and Control; anything else is refused with exit 44 rather than guessed at. It copies every inherited rule whose `acl:default` covers the container, never gives the application `Control`, and never gives everyone `Control`. `oxttl` is now a normal dependency, used for this parsing only.
 
 Known limits: the exit-code documentation gives `invalid` as HTTP 422, while an invalid manifest is 400; twelve job-only codes have no exit of their own and exit 21.
+
+## Step 4f additions: calendar schedules (slice 1)
+
+Contract: [Step 4f, slice 1](../expectations/step-4f.md), SJ31 to SJ33. Guide: [scheduled jobs](../scheduled-jobs.md). Tests: `cargo test -p stratum-node-cli --test schedule`.
+
+| Command | What it does |
+|---|---|
+| `app install <application> [--schedule <secs> \| --calendar "<cron>"] [--missed run-latest\|skip] …` | `--calendar` is parsed by `stratum-node-core`'s parser as the command line is read: a schedule the node would refuse for its form is exit 64 and nothing is sent. The preview adds the schedule, its next three runs in UTC, the missed-run rule and `SCHEDULE_STATEMENT`. The policy is always written into the request: the one asked for, or `skip` where the manifest allows nothing else, or `run_latest`. `--schedule` with `--calendar`, and `--missed` without `--calendar`, are exit 64. |
+| `app schedule <installation> show` | The schedule, the missed-run rule, paused or not, the revision and the next three runs. |
+| `app schedule <installation> set --calendar "<cron>" [--missed …] [--operation-id ID] [-y]`, `… pause`, `… resume` | Sends `POST /api/v1/installations/<id>/schedule`, addressed to the node its admission notice names. Asks first. Refuses an answer that is not the schedule asked for. |
+| `app run <installation> [--period <n>]` | `--period` is optional; without it the node takes the current minute of a calendar installation. |
+
+`app show` and `app list` show a calendar schedule's text, zone, policy and pause; `app jobs` shows each job's scheduled time. Exit codes: 58 (`schedule_too_frequent`, `schedule_fixed`) and 59 (`member_limit`). On the command line the policy is `run-latest`; on the wire it is `run_latest`.
+
+Library surface: `InstallOptions` gains `calendar` and `missed` (source-breaking for a struct literal); `Session::app_run` takes `Option<u64>`; new `Session::app_schedule_show`, `Session::app_schedule_change`, `ScheduleCommand`, `ScheduleOptions`, `SCHEDULE_STATEMENT`, `exit::SCHEDULE_REFUSED`, `exit::MEMBER_LIMIT`.
+
+Known limits: the next runs are computed from this machine's clock, not the node's. The client does not pre-check a schedule against the manifest's floor; the node refuses it (exit 58).

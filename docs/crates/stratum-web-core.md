@@ -61,3 +61,7 @@ It never calls `POST /api/v1/installations`, `…/consent` or `…/cleanup`: tho
 - No I/O, no clock, no random source, no browser type.
 - No cryptography of its own: hashing is RustCrypto `sha2`, verification is `stratum-node-core`'s, signing is the extension's.
 - No retries, apart from re-reading (never re-writing) while a pod is being provisioned.
+
+## Step 4f additions (slice 1)
+
+`installation_schedule(schedule_secs, calendar)` writes an installation's schedule for the page: a calendar schedule's own text with its zone (`30 6 * * 1-5 (UTC)`), `never run late` for the `skip` policy and `paused` while paused; otherwise the interval, as `schedule` writes it. The five fields are shown as written, never paraphrased. `Request::run` still names a period. Contract: [Step 4f, slice 1](../expectations/step-4f.md), SJ34.

@@ -128,6 +128,22 @@ curl -s http://127.0.0.1:7460/readyz
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
 
+## Upgrading from `0.1.0-alpha.12`
+
+The release after `0.1.0-alpha.12` adds calendar schedules and fair limits for jobs, the first slice of Step 4f, and changes the store. It has not been run on a host: the upgrade itself (a running node with a scheduled installation, migrated in place) is a case of its [contract](../docs/expectations/step-4f.md) that is still open. Guide: [scheduled jobs](../docs/scheduled-jobs.md).
+
+- **The store moves to schema 7, one way.** The controller migrates `stratum.db` at its first start, in one transaction. An older controller refuses a schema 7 store, so take a backup (`stratum backup`) before the upgrade: going back means restoring it. The migration also creates the columns and tables that the later slices of Step 4f (secrets, egress) will use; they stay empty and nothing reads them yet.
+- **Upgrade order.** Gate, signer and proxy first, then the controller, as for Step 3b. The source of those three does not change in this slice (the gate's embedded web bundle does).
+- **Two jobs of one installation no longer run together.** Before, two periods of one installation, or two manual runs, could run at once. Now the second waits for the first, for every kind of schedule. An application that relied on overlapping runs will see them queue.
+- **A member holds at most two running jobs by default** (`runner.max_concurrent_jobs_per_tenant`), where one member could hold every slot, and slots go to the member with the fewest running jobs first. With one member on the node and several installations, at most two now run at once: raise the setting to restore the old behaviour for that member.
+- **A member may hold 16 installations** that are active or waiting for consent (`limits.installations_per_tenant`). A member already above it keeps what they have and cannot add.
+- **Three new settings**, all applying without a restart: `limits.installations_per_tenant` (16), `limits.job_min_interval_secs` (300) and `runner.max_concurrent_jobs_per_tenant` (2). They are public, so **the node's public configuration hash changes** at the upgrade, the defaults included. A guided-setup plan may set them, as it may the other limits.
+- **Existing installations keep their interval** and have no calendar schedule. Nothing about an installation changes beyond the two rules above.
+- **Manifests.** A manifest may carry a `schedule` member. One without it is byte for byte what it was. A `0.1.0-alpha.12` node refuses a manifest that carries it.
+- **Clients.** An older `stratum` works against a newer node, except that it cannot read a job list that holds a job skipped as `late`, which only an installation made with `--missed skip` can produce. A newer client's `--calendar`, and `app run` without `--period`, are refused by an older node with 400.
+- **The web bundle** is rebuilt for the shared types and shows a calendar schedule's text. Nothing needs configuring.
+- **Before opening the node to more than a few members, raise `runner.max_concurrent_jobs`.** The default is four slots. No figure for how a node behaves at the defaults has been measured.
+
 ## Upgrading from `0.1.0-alpha.11`
 
 `0.1.0-alpha.12` adds the web front page and memory grants between federated nodes, and changes the store.

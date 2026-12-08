@@ -76,3 +76,17 @@ Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2
 | `runner.max_concurrent_jobs` | 1 to 256 | 4 | How many leases may be current at once, counted by the controller at claim |
 
 The runner's own ceilings are its flags, set separately in the tenant Compose file; nothing keeps the two in step. Step 3b-3 adds `limits.workspace_bytes_per_tenant`, which defaults to 10 GiB of usable capacity.
+
+## Step 4f additions: the fair limits (slice 1)
+
+Three settings, all `live` and all public, so they change the public configuration hash (the pinned default hash in `tests/public_hash.rs` was recomputed out of band, as before). Contract: [Step 4f, slice 1](../expectations/step-4f.md), SJ28.
+
+| Setting | Range | Default | What it bounds |
+|---|---|---|---|
+| `limits.installations_per_tenant` | 1 to 1,024 | 16 | Installations one member may hold that are `pending_consent` or `active`, checked when one is created |
+| `limits.job_min_interval_secs` | 300 to 31,536,000 | 300 | The smallest gap between two scheduled runs of one installation, checked at install and at a schedule change |
+| `runner.max_concurrent_jobs_per_tenant` | 1 to 256 | 2 | Current leases one member may hold, counted by the controller at claim beside `runner.max_concurrent_jobs` |
+
+Accessors: `Config::installations_per_tenant`, `job_min_interval_secs`, `max_concurrent_jobs_per_tenant`.
+
+Known limits: nothing ties `runner.max_concurrent_jobs_per_tenant` to `runner.max_concurrent_jobs`; a per-member value at or above the node's lets one member fill the node, and the field's description says so. A guided-setup plan may set all three, as it may the other limits.
