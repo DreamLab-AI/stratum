@@ -114,7 +114,32 @@ A member's pod is served from the same origin as the page, and a pod can hold fi
 
 ## Serving
 
-The gate's rows: how `/` and `/_stratum/assets/<build-id>/<name>` are served, the headers of each, the build ID, and the tests over the committed dist. They are numbered from WS60 so that they never collide with the rows above.
+The gate's rows: how `/` and `/_stratum/assets/<build-id>/<name>` are served, the headers of each, the build ID, and the tests over the committed dist. They are numbered from WS50; the browser rows below start at WS90. "gate" is `cargo test -p stratum-gate --test gate`, "real pod" is `--test real_pod` and "unit" is the crate's unit tests.
+
+| # | Expectation | Checked by |
+|---|---|---|
+| WS50 | The committed dist is five non-empty files. `index.html` names its assets only through `{{assets}}`, names nothing but the four assets, and holds no inline script, `style` element, `style` attribute, event-handler attribute or `javascript:` URL. `stratum_web_bg.wasm` starts with the WebAssembly magic. The check itself is shown to find each kind of inline code. | gate (`ws50_*`) |
+| WS51 | The build ID is the first 16 lower-case hex digits of the SHA-256 over the five files in order, each preceded by its name, a NUL, its decimal length and a line feed; computed once at start. | unit (`build_id_is_the_documented_digest`, against `sha256sum`), gate (`ws52`, recomputed in the test) |
+| WS52 | `GET /` is `index.html` with every token replaced by `/_stratum/assets/<build-id>` and no token left, with exactly the ten page fields in order. | gate, unit |
+| WS53 | `HEAD /` is the head of `GET /`, byte for byte, and no body. | gate |
+| WS54 | The page's policy is built from the directory's canonical origin and nothing in the request (`Host` case, `X-Forwarded-*`, `Forwarded`, `Referer`). `script-src` is the asset path and `'wasm-unsafe-eval'`; `style-src` is the asset path; neither allows `'self'`, inline, `data:`, `blob:` or a wildcard. | gate |
+| WS55 | Everything the served page loads is an asset of this build, and each is served. | gate |
+| WS56 | A page or asset request logs the route class `web`, no owner and no requester. | gate |
+| WS57 | Each asset is served at `/_stratum/assets/<build-id>/<name>` with its exact type, exactly the eight asset fields, the committed bytes and no `Content-Encoding`. | gate, unit |
+| WS58 | An asset's `ETag` is its own SHA-256, strong; `Cache-Control` is `public, max-age=31536000, immutable`. | gate |
+| WS59 | `If-None-Match` naming the tag (as written, weak, in a list, or `*`) is 304 with no body; a tag that does not match is the whole asset. `HEAD` has no body. | gate, unit |
+| WS60 | A connection is kept for the next request unless the caller asks to close. | gate |
+| WS61 | No fallback: a wrong build ID, an unknown name, any query, `.`/`..`, an encoded character, an empty or extra segment, a trailing slash, `/index.html` and every other path at or under `/_stratum` is 404, for any method and for a member-signed request, and reaches neither the pod server nor the controller. A query outside the grammar is 400. | gate, unit, real pod |
+| WS62 | A method other than `GET` or `HEAD` on the page or an asset is 405 with `Allow: GET, HEAD`. | gate |
+| WS63 | Another `Host` is 421 and another `Origin` 403 on the page and on an asset; the canonical `Origin` is accepted; no CORS field is sent. | gate |
+| WS64 | With no member directory the page and the assets are 503 `gate_unavailable`; a target that names nothing is still 404. | gate |
+| WS65 | The page and assets are still served after the directory's lease has run out, with the origin last held, while pod requests are 503. | gate |
+| WS66 | The proxy listener serves no page: 403 `app_forbidden`. | gate |
+| WS67 | Page and asset requests are counted by no rate bucket and take nothing from the signed limits. | gate |
+| WS68 | An unsigned `GET` or `HEAD` of any pod path other than exactly the profile card is 401 whatever `Sec-Fetch-Dest` and the other fetch metadata say, and is not forwarded. | gate, real pod |
+| WS69 | Every answer relayed from a pod, whatever its status and on either listener, carries exactly one `Content-Security-Policy: sandbox`, one `X-Content-Type-Options: nosniff` and one `Cache-Control: no-store`, replacing the pod server's; `Content-Security-Policy-Report-Only`, `Service-Worker-Allowed` and every `Access-Control-` field are removed. | gate, real pod, unit |
+| WS70 | The whole page or asset answer must be written within 60 seconds; past that the connection is closed. | unit (`a_slow_reader_is_cut_off_at_the_whole_answer_deadline`) |
+| WS71 | No compression: the gate sends the embedded bytes as they are. Known limit. | gate (WS57), docs |
 
 ## In a browser
 
@@ -122,11 +147,11 @@ None of these has been run. Each needs the built bundle, served by a real gate, 
 
 | # | Expectation | Checked by |
 |---|---|---|
-| WS50 | The page loads and starts under the gate's policy, Trusted Types directives included, with no policy violation reported. In particular the `wasm-bindgen` glue runs: it falls back to `new Function` only when `globalThis` is missing, which no supported browser lacks. If the Trusted Types directives break it, the gate drops those two directives and this row records why. | browser |
-| WS51 | A member signs in, lists the pod, uploads, previews a text file and an image, downloads, deletes, reads the profile and opens the applications screen. An invited key joins from `#/join/<invitation>`. | browser |
-| WS52 | The page and PodKey never both sign one request. PodKey's own interceptor leaves a request alone when it already carries `Authorization`. It still repeats a request answered 401, with a signature of its own, when its automatic signing is on for the origin; the run records what the member then sees and whether that setting should be advised against. | browser |
-| WS53 | An upload through the tunnel arrives with `Content-Length`, which the gate requires of a `PUT`. | browser |
-| WS54 | An HTML file and an SVG file in the pod are never rendered: not by a preview, not by a download, and not when their address is opened directly (401). | browser |
+| WS90 | The page loads and starts under the gate's policy, Trusted Types directives included, with no policy violation reported. In particular the `wasm-bindgen` glue runs: it falls back to `new Function` only when `globalThis` is missing, which no supported browser lacks. If the Trusted Types directives break it, the gate drops those two directives and this row records why. | browser |
+| WS91 | A member signs in, lists the pod, uploads, previews a text file and an image, downloads, deletes, reads the profile and opens the applications screen. An invited key joins from `#/join/<invitation>`. | browser |
+| WS92 | The page and PodKey never both sign one request. PodKey's own interceptor leaves a request alone when it already carries `Authorization`. It still repeats a request answered 401, with a signature of its own, when its automatic signing is on for the origin; the run records what the member then sees and whether that setting should be advised against. | browser |
+| WS93 | An upload through the tunnel arrives with `Content-Length`, which the gate requires of a `PUT`. | browser |
+| WS94 | An HTML file and an SVG file in the pod are never rendered: not by a preview, not by a download, and not when their address is opened directly (401). | browser |
 
 ## What this does not do, stated so that nobody relies on it
 
