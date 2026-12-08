@@ -24,7 +24,8 @@ use crate::log::{Entry, RouteClass};
 use crate::ratelimit::AdmissionRoute;
 use crate::replay::{ReserveError, REPLAY_RETENTION_SECS};
 use crate::upstream::{exchange, read_limited, relay, Outgoing, Target, UpstreamError};
-use crate::{len_u64, Shared};
+use crate::web::{self, WebSurface, WebTarget};
+use crate::{len_u64, Shared, WEB_RESPONSE_DEADLINE};
 use stratum_node_core::{DirectoryMemberState, MemberState};
 
 /// Largest request body on an admission route: 64 KiB.
@@ -317,7 +318,8 @@ impl Refusal {
 
     /// The whole answer. For `HEAD` the body is left out and
     /// `Content-Length` still states its length, so the fields are those
-    /// of the `GET` answer.
+    /// of the `GET` answer. Every refusal carries `X-Content-Type-Options:
+    /// nosniff`: its body is JSON and is never to be read as anything else.
     fn encode(&self, framing: Framing) -> Vec<u8> {
         #[derive(Serialize)]
         struct Inner<'a> {
@@ -336,7 +338,7 @@ impl Refusal {
         })
         .unwrap_or_default();
         let mut out = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n",
             self.status,
             crate::http::reason(self.status),
             body.len()
@@ -475,9 +477,26 @@ enum Route {
     Admission(AdmissionRoute),
     /// A tenant route path, forwarded to `tenant.sock` (Step 3b-2).
     Tenant,
+    /// The front page or one of its assets, answered from memory.
+    Web(WebTarget),
 }
 
-fn classify(path: &str, target: &str, entry: &mut Entry) -> Result<Route, Refusal> {
+fn classify(
+    path: &str,
+    target: &str,
+    web: &WebSurface,
+    entry: &mut Entry,
+) -> Result<Route, Refusal> {
+    // `/` and everything at or under `/_stratum` end here, served or 404:
+    // no later branch, and so no upstream, ever sees such a path. The
+    // target is matched as received, so a query names nothing.
+    if WebSurface::owns(path) {
+        entry.route = RouteClass::Web;
+        return web
+            .resolve(target)
+            .map(Route::Web)
+            .ok_or_else(|| Refusal::not_found("not_found"));
+    }
     if is_tenant_route(target) {
         entry.route = RouteClass::Tenant;
         return Ok(Route::Tenant);
@@ -545,7 +564,7 @@ async fn handle(
     entry: &mut Entry,
     listener: ListenerKind,
 ) -> Result<ConnectionEnd, Stop> {
-    let route = classify(head.path(), &head.target, entry)?;
+    let route = classify(head.path(), &head.target, &shared.web, entry)?;
     // Without a directory the canonical origin is unknown, so decision 2
     // cannot be taken and the request is refused as decision 3 would.
     let directory = shared
@@ -565,7 +584,77 @@ async fn handle(
             admission(shared, conn, head, entry, &directory, route).await
         }
         Route::Tenant => tenant(shared, conn, head, entry, &directory, listener).await,
+        Route::Web(target) => {
+            web_surface(shared, conn, head, entry, &directory, target, listener).await
+        }
     }
+}
+
+/// The front page (`/`) or one of its assets, answered from what is
+/// embedded in the binary. The grammar, the 404 for a target that names
+/// nothing, the directory (503) and `Host` and `Origin` (421, 403) have
+/// been decided. Then, in order:
+///
+/// 1. the proxy listener: 403 `app_forbidden`. The page is for a member's
+///    browser, which reaches the member listener only;
+/// 2. a method other than `GET` or `HEAD`: 405 with `Allow`;
+/// 3. the answer, from memory: the page with a policy built from the
+///    directory's canonical origin, or the asset, or 304 for an asset
+///    whose entity tag `If-None-Match` names. `HEAD` gets the same head and
+///    no body.
+///
+/// No `Authorization` is read, no signature checked, no token taken and no
+/// upstream contacted. The directory's lease is not tested: the page holds
+/// nothing a membership decision protects, and every request the page then
+/// makes is judged on its own. The answer must be written within
+/// [`WEB_RESPONSE_DEADLINE`], past which the connection is closed.
+async fn web_surface(
+    shared: &Arc<Shared>,
+    conn: &mut Conn<TcpStream>,
+    head: &RequestHead,
+    entry: &mut Entry,
+    directory: &Directory,
+    target: WebTarget,
+    listener: ListenerKind,
+) -> Result<ConnectionEnd, Stop> {
+    if listener == ListenerKind::Proxy {
+        return Err(Stop::Refuse(Refusal::app_forbidden(
+            "the front page is not served on the proxy listener",
+            "proxy_web_forbidden",
+        )));
+    }
+    if !matches!(head.method.as_str(), "GET" | "HEAD") {
+        return Err(Stop::Refuse(Refusal::method_not_allowed("GET, HEAD")));
+    }
+    let end = if head.close {
+        ConnectionEnd::Close
+    } else {
+        ConnectionEnd::KeepAlive
+    };
+    let response = match target {
+        WebTarget::Page => shared.web.page(&directory.origin.origin, end),
+        WebTarget::Asset(id) => shared.web.asset(id, head.all("if-none-match"), end),
+    };
+    let body = match Framing::for_method(&head.method) {
+        Framing::WithBody => response.body,
+        Framing::HeadOnly => &[],
+    };
+    let written = web::write(
+        conn,
+        &response.head,
+        body,
+        shared.timeouts.body,
+        WEB_RESPONSE_DEADLINE,
+    )
+    .await;
+    if written.is_err() {
+        entry.decision = "web_timeout";
+        return Ok(ConnectionEnd::Close);
+    }
+    entry.decision = response.decision;
+    entry.status = Some(response.status);
+    entry.bytes_out = len_u64(response.head.len()) + len_u64(body.len());
+    Ok(end)
 }
 
 /// The methods a tenant route path takes (contract, "Tenant routes"):
@@ -1066,7 +1155,83 @@ async fn pod(
             )))
         }
     };
+    let mut answer = answer;
+    confine_pod_answer(&mut answer.head);
     Ok(respond(shared, conn, head, entry, answer).await)
+}
+
+/// The fields the gate sets itself on every answer relayed from a pod,
+/// whatever the pod server sent under those names.
+const POD_ANSWER_FIELDS: [(&str, &str); 3] = [
+    ("X-Content-Type-Options", "nosniff"),
+    ("Content-Security-Policy", "sandbox"),
+    ("Cache-Control", "no-store"),
+];
+
+/// The only fields of a pod server's answer that are relayed, in lower
+/// case; every other field is dropped, known or not. A pod's URLs share
+/// their origin with the front page, and a browser applies some response
+/// fields to the whole origin even on a `fetch` answer (`Clear-Site-Data`,
+/// `Strict-Transport-Security`, `Alt-Svc`, `Accept-CH`, the reporting
+/// fields), so a field is passed only because a pod client needs it:
+///
+/// - the representation: `Content-Type`, `Content-Encoding`;
+/// - validators and ranges: `ETag`, `Last-Modified`, `Content-Range`,
+///   `Accept-Ranges`;
+/// - where a resource is and what belongs to it: `Location`, `Link`;
+/// - what the caller may do: `WAC-Allow`, `Allow`, `Accept-Patch`,
+///   `Accept-Post`, `Accept-Put`, `MS-Author-Via`, `Updates-Via`;
+/// - refusals: `WWW-Authenticate`, `Retry-After`;
+/// - `Date` and `Vary`.
+///
+/// `Content-Length` is listed because [`relay`] reads it to state the
+/// length of a body-less answer; `relay` writes the framing itself and
+/// never passes the pod server's. Adding a name here widens what a pod
+/// server can say to a browser on the node's origin.
+const POD_RELAYED_FIELDS: [&str; 20] = [
+    "accept-patch",
+    "accept-post",
+    "accept-put",
+    "accept-ranges",
+    "allow",
+    "content-encoding",
+    "content-length",
+    "content-range",
+    "content-type",
+    "date",
+    "etag",
+    "last-modified",
+    "link",
+    "location",
+    "ms-author-via",
+    "retry-after",
+    "updates-via",
+    "vary",
+    "wac-allow",
+    "www-authenticate",
+];
+
+/// Whether `name` is one of [`POD_RELAYED_FIELDS`], compared ASCII
+/// case-insensitively.
+fn is_pod_relayed_field(name: &str) -> bool {
+    POD_RELAYED_FIELDS
+        .iter()
+        .any(|keep| name.eq_ignore_ascii_case(keep))
+}
+
+/// Confines an answer from a pod before it is relayed: a member's file
+/// shares its origin with the front page, so it is never to be sniffed into
+/// another type, never to run as a document with that origin, never to be
+/// kept by a cache, and never to carry a field that acts on the origin.
+/// Only [`POD_RELAYED_FIELDS`] are kept, then [`POD_ANSWER_FIELDS`] are
+/// added, so the pod server's own values for those three are gone with
+/// everything else; the unsigned profile read sets the same three.
+fn confine_pod_answer(head: &mut crate::http::ResponseHead) {
+    head.headers.retain(|(name, _)| is_pod_relayed_field(name));
+    for (name, value) in POD_ANSWER_FIELDS {
+        head.headers
+            .push((name.to_owned(), value.as_bytes().to_vec()));
+    }
 }
 
 /// An admission route: the method, the application-key refusal (E3b.9),
@@ -1484,6 +1649,151 @@ async fn respond(
         Err((_, written)) => {
             entry.bytes_out = written;
             ConnectionEnd::Close
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{is_dropped_response_field, ResponseHead};
+
+    /// Fields that act on the whole origin, or on the browser beyond the
+    /// one answer, when a browser sees them on a same-origin answer.
+    const ORIGIN_WIDE: [&str; 30] = [
+        "Clear-Site-Data",
+        "NEL",
+        "Report-To",
+        "Reporting-Endpoints",
+        "Strict-Transport-Security",
+        "Alt-Svc",
+        "Accept-CH",
+        "Critical-CH",
+        "Set-Cookie",
+        "Set-Cookie2",
+        "Refresh",
+        "Service-Worker-Allowed",
+        "Content-Security-Policy",
+        "Content-Security-Policy-Report-Only",
+        "X-Content-Type-Options",
+        "Cache-Control",
+        "Expires",
+        "Pragma",
+        "Access-Control-Allow-Origin",
+        "Access-Control-Allow-Credentials",
+        "Access-Control-Expose-Headers",
+        "Cross-Origin-Opener-Policy",
+        "Cross-Origin-Embedder-Policy",
+        "Cross-Origin-Resource-Policy",
+        "Origin-Agent-Cluster",
+        "Permissions-Policy",
+        "Document-Policy",
+        "Timing-Allow-Origin",
+        "SourceMap",
+        "X-Unknown-To-The-Gate",
+    ];
+
+    #[test]
+    fn the_relayed_fields_are_exactly_the_documented_list() {
+        let mut sorted = POD_RELAYED_FIELDS;
+        sorted.sort_unstable();
+        assert_eq!(sorted, POD_RELAYED_FIELDS, "sorted, so a duplicate shows");
+        for pair in POD_RELAYED_FIELDS.windows(2) {
+            assert_ne!(pair[0], pair[1], "{} listed twice", pair[0]);
+        }
+        for name in POD_RELAYED_FIELDS {
+            assert_eq!(name, name.to_ascii_lowercase(), "{name} in lower case");
+            assert!(is_pod_relayed_field(name), "{name} kept");
+            assert!(
+                is_pod_relayed_field(&name.to_ascii_uppercase()),
+                "{name} kept in upper case"
+            );
+            // `relay` would drop it anyway, and silently: only the framing
+            // input may be both listed and dropped.
+            assert_eq!(
+                is_dropped_response_field(name),
+                name == "content-length",
+                "{name}: listed fields reach the caller"
+            );
+        }
+        for (set, _) in POD_ANSWER_FIELDS {
+            assert!(!is_pod_relayed_field(set), "{set} is the gate's to set");
+        }
+    }
+
+    #[test]
+    fn origin_wide_and_unknown_fields_are_not_relayed() {
+        for name in ORIGIN_WIDE {
+            assert!(!is_pod_relayed_field(name), "{name} dropped");
+            assert!(
+                !is_pod_relayed_field(&name.to_ascii_lowercase()),
+                "{name} dropped in lower case"
+            );
+        }
+        // No prefix or substring match: a listed name with more around it
+        // is another field.
+        for name in ["ETag2", "X-ETag", "Link-Template", "Content-Type ", ""] {
+            assert!(!is_pod_relayed_field(name), "{name:?} dropped");
+        }
+    }
+
+    #[test]
+    fn confining_keeps_listed_fields_in_order_then_adds_the_gates_three() {
+        let mut headers: Vec<(String, Vec<u8>)> = vec![
+            ("Content-Type".to_owned(), b"text/html".to_vec()),
+            ("content-length".to_owned(), b"2".to_vec()),
+            ("Cache-Control".to_owned(), b"public".to_vec()),
+            ("ETag".to_owned(), b"\"e\"".to_vec()),
+            ("Link".to_owned(), b"<a.acl>; rel=\"acl\"".to_vec()),
+            ("link".to_owned(), b"<b>; rel=\"type\"".to_vec()),
+        ];
+        headers.extend(
+            ORIGIN_WIDE
+                .iter()
+                .map(|name| ((*name).to_owned(), b"x".to_vec())),
+        );
+        let mut head = ResponseHead {
+            status: 200,
+            headers,
+        };
+        confine_pod_answer(&mut head);
+        let got: Vec<(&str, &[u8])> = head
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_slice()))
+            .collect();
+        let want: [(&str, &[u8]); 8] = [
+            ("Content-Type", b"text/html"),
+            ("content-length", b"2"),
+            ("ETag", b"\"e\""),
+            ("Link", b"<a.acl>; rel=\"acl\""),
+            ("link", b"<b>; rel=\"type\""),
+            ("X-Content-Type-Options", b"nosniff"),
+            ("Content-Security-Policy", b"sandbox"),
+            ("Cache-Control", b"no-store"),
+        ];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_refusal_is_json_that_is_not_to_be_sniffed() {
+        let refusal = Refusal::new(404, "not_found", "no such resource", "not_found");
+        for framing in [Framing::WithBody, Framing::HeadOnly] {
+            let raw = refusal.encode(framing);
+            let text = String::from_utf8(raw).expect("UTF-8");
+            let (head, _) = text.split_once("\r\n\r\n").expect("a head");
+            let sniff: Vec<&str> = head
+                .lines()
+                .filter(|line| {
+                    line.to_ascii_lowercase()
+                        .starts_with("x-content-type-options:")
+                })
+                .collect();
+            assert_eq!(sniff, ["X-Content-Type-Options: nosniff"], "{framing:?}");
+            assert!(
+                head.contains("\r\nContent-Type: application/json\r\n"),
+                "{framing:?}: JSON"
+            );
         }
     }
 }

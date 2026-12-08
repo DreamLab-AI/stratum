@@ -69,9 +69,22 @@
 //! The upstream request carries the parsed method, the validated path and
 //! query, the body, the `Authorization` value unchanged and only
 //! `Content-Type`, `Content-Length`, `Accept`, `If-Match`, `If-None-Match`
-//! and `Range`; the gate sets `Host` itself. The response loses
-//! `Set-Cookie`, every `Access-Control-*` field and every hop-by-hop field;
-//! the gate sets its own framing.
+//! and `Range`; the gate sets `Host` itself. The gate sets its own framing
+//! on the response.
+//!
+//! A member's file shares its origin with the front page, so of a pod
+//! server's answer, whatever its status and on either listener, only the
+//! fields a pod client needs are relayed: `Content-Type`,
+//! `Content-Encoding`, `ETag`, `Last-Modified`, `Content-Range`,
+//! `Accept-Ranges`, `Location`, `Link`, `WAC-Allow`, `Allow`,
+//! `Accept-Patch`, `Accept-Post`, `Accept-Put`, `MS-Author-Via`,
+//! `Updates-Via`, `WWW-Authenticate`, `Retry-After`, `Date` and `Vary`.
+//! Every other field is dropped, known to the gate or not, and the gate
+//! then adds `Content-Security-Policy: sandbox`, `X-Content-Type-Options:
+//! nosniff` and `Cache-Control: no-store`. A controller's answer loses only
+//! `Set-Cookie`, every `Access-Control-*` field, `Service-Worker-Allowed`
+//! and the hop-by-hop fields. The gate's own refusals are JSON with
+//! `X-Content-Type-Options: nosniff`.
 //!
 //! # The profile read
 //!
@@ -122,6 +135,33 @@
 //! `payload` tag that is not the body's SHA-256, 401. The requester is
 //! logged only once verified. The controller verifies the request again.
 //! Every other path is 404.
+//!
+//! # The front page
+//!
+//! `/` is a single-page application, embedded in the binary and served from
+//! memory with its four assets at `/_stratum/assets/<build-id>/<name>`
+//! (`app.css`, `boot.js`, `stratum_web.js`, `stratum_web_bg.wasm`). The
+//! build identifier is the first 16 hexadecimal digits of a SHA-256 over
+//! the five embedded files, computed once at start, so a new build has new
+//! asset URLs. These are the only routes besides the profile read that need
+//! no signature. They are served on the member listener only (403
+//! `app_forbidden` on the proxy listener), to `GET` and `HEAD` only (405),
+//! under the same `Host` and `Origin` rules as every route, and need a
+//! directory (503) because the page's `Content-Security-Policy` names the
+//! canonical origin; the lease is not tested. A target is matched byte for
+//! byte as received: a query, another identifier, another name or any
+//! other path at or under `/_stratum` is 404, and `/index.html` is not the
+//! page. Nothing at or under `/_stratum` is ever forwarded.
+//!
+//! The page is `no-store` and carries a policy that allows script and
+//! style from `<canonical origin>/_stratum/assets/` only, never `'self'`,
+//! so it cannot load a member's file as code. An asset is immutable for a
+//! year under a strong `ETag` (its own SHA-256), answers a matching
+//! `If-None-Match` with 304, and is sandboxed if opened as a document.
+//! Nothing is compressed. The whole answer must be written within
+//! [`WEB_RESPONSE_DEADLINE`]. No rate bucket counts these requests: the
+//! gate keeps no per-address limit on any route, and they cost it no
+//! upstream exchange, no lock and no memory beyond the connection.
 //!
 //! # The directory
 //!
@@ -174,8 +214,10 @@
 //! # Request log
 //!
 //! One JSON line per request goes to standard output (or the writer given to
-//! [`GateOptions::with_log_writer`]): time, method, route class, owner key,
-//! requester key, decision, status and byte counts. Never an `Authorization`
+//! [`GateOptions::with_log_writer`]): time, method, route class (`pod`,
+//! `admission`, `tenant`, `web` for the front page and everything under
+//! `/_stratum`, `other`, or `unparsed`), owner key, requester key, decision,
+//! status and byte counts. Never an `Authorization`
 //! value, a query string or a body.
 //!
 //! # Examples
@@ -201,6 +243,7 @@ mod poller;
 mod ratelimit;
 mod replay;
 mod upstream;
+mod web;
 pub mod wire;
 
 use std::io::Write;
@@ -233,6 +276,7 @@ use crate::directory::{ListenerKind, State};
 use crate::log::RequestLog;
 use crate::ratelimit::{AdmissionLimiter, PodRateLimiter};
 use crate::replay::ReplayCache;
+use crate::web::WebSurface;
 
 /// Most connections served at once: 256. Further callers wait in the
 /// kernel's listen backlog until one closes.
@@ -374,6 +418,12 @@ pub const MAX_PROFILE_READS: usize = 32;
 /// written: 10 seconds. Past it the connection is closed with no answer.
 pub const PROFILE_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Longest the gate takes to write the front page or one of its assets,
+/// head and body: 60 seconds. Past it the connection is closed. The routes
+/// are unsigned, so this bounds how long a caller that reads slowly, but
+/// never stalls, can hold a connection.
+pub const WEB_RESPONSE_DEADLINE: Duration = Duration::from_secs(60);
+
 /// The default listen address, `127.0.0.1:7461`.
 pub const DEFAULT_LISTEN: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 7461);
@@ -424,6 +474,8 @@ pub(crate) struct Shared {
     pub(crate) policy: RequestPolicy,
     /// Slots for unsigned profile reads in flight.
     pub(crate) profile_slots: Arc<Semaphore>,
+    /// The embedded front page and its assets.
+    pub(crate) web: WebSurface,
 }
 
 /// Whether the listen address may be non-loopback.
@@ -921,6 +973,8 @@ async fn start_resolved(
         reconnect_max: options.reconnect_max,
         policy: RequestPolicy::new(),
         profile_slots: Arc::new(Semaphore::new(MAX_PROFILE_READS)),
+        // The build identifier and the entity tags, computed once.
+        web: WebSurface::embedded(),
     });
     let body_budget = Arc::clone(&shared.body_budget);
     let proxy_body_budget = Arc::clone(&shared.proxy_body_budget);
@@ -942,7 +996,7 @@ async fn start_resolved(
             None,
             rx,
         )));
-        tracing::info!(addr = %local, boot = %boot_id, "stratum-gate listening");
+        tracing::info!(addr = %local, boot = %boot_id, web = %shared.web.build_id(), "stratum-gate listening");
         addrs.push(local);
         shutdown.push(tx);
     }

@@ -812,7 +812,9 @@ pub fn response_framing(head: &ResponseHead, method: &str) -> Option<Framing> {
 
 /// Header fields never passed from an upstream response to the caller: the
 /// hop-by-hop and framing fields (the gate sets its own framing), cookies,
-/// and every CORS field. Names are compared ASCII case-insensitively.
+/// every CORS field, and `Service-Worker-Allowed`, which would let a script
+/// stored in a pod widen the scope of a service worker on the node's
+/// origin. Names are compared ASCII case-insensitively.
 pub fn is_dropped_response_field(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
@@ -826,6 +828,7 @@ pub fn is_dropped_response_field(name: &str) -> bool {
             | "content-length"
             | "set-cookie"
             | "set-cookie2"
+            | "service-worker-allowed"
     ) || lower.starts_with("proxy-")
         || lower.starts_with("access-control-")
 }
@@ -1138,6 +1141,8 @@ mod tests {
             "Transfer-Encoding",
             "Proxy-Authenticate",
             "Keep-Alive",
+            "Service-Worker-Allowed",
+            "service-worker-allowed",
         ] {
             assert!(is_dropped_response_field(name), "{name} dropped");
         }
