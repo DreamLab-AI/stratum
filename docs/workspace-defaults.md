@@ -36,8 +36,17 @@ the image (preserving the runner's `image_has_volumes` contract).
 
 On first `stratum attach` (when the tenant's private tmux server at
 `/run/tmux/stratum.sock` has no session yet), `/usr/local/bin/stratum-workspace-attach`
-seeds eight named tabs inside the tenant's isolated tmux server and focuses
-`alpha`:
+opens eight named tabs inside the tenant's isolated tmux server and focuses
+`alpha`.
+
+The tabs are declared, not scripted: the node's default is
+`/etc/stratum/sessions.toml` (`deploy/workspace/sessions.toml`), and the attach
+script applies it with `stratum-sessions apply`
+([`stratum-sessions`](crates/stratum-sessions.md),
+[contract](expectations/step-4b-sessions.md)). **Built, not run on a host:**
+no workspace image has been built with `stratum-sessions` yet. An image
+without it (an older one, or the slim `deploy/Dockerfile.workspace`) seeds the
+same eight tabs from the script, as before.
 
 ### Monitoring Tabs (4)
 
@@ -57,12 +66,42 @@ seeds eight named tabs inside the tenant's isolated tmux server and focuses
 | `6` | `gamma` | `/workspace` | Parallel task / third harness shell |
 | `7` | `delta` | `/workspace` | Parallel task / fourth harness shell |
 
+### Changing the Layout
+
+A member keeps their own declaration at `/workspace/.stratum-auth/sessions.toml`.
+It can reorder or disable the tabs above by slug (`system`, `sessions`,
+`activity`, `federation`, `alpha`, `beta`, `gamma`, `delta`), add tabs, and
+choose which tab is focused. It cannot change what one of the node's tabs
+runs. For example, to put `alpha` first and add a log tab:
+
+```toml
+schema = "stratum-sessions/1"
+
+[[sessions.tabs]]
+slug = "alpha"
+order = 1
+
+[[sessions.tabs]]
+slug = "logs"
+command = ["tail", "-F", "/workspace/app.log"]
+on_exit = "restart"
+```
+
+`stratum-sessions check` validates it; `stratum-sessions apply --reorder`
+applies it to the running session. An apply opens what is missing and never
+closes a tab or restarts a running command. A declaration that is refused
+does not stop an attach: the node's default is used and `stratum-sessions
+list` says why. `stratum-sessions list`, `send <slug> <text>` and `pick`
+work from any tab.
+
 ### Persistence & Non-Destructive Reconnect
 
 - Detaching (`Ctrl-b d`) or losing SSH leaves all eight tabs and running
   processes alive inside the tenant's container.
 - Re-running `stratum attach` reattaches to the existing tmux session without
-  disturbing any ad-hoc manual tabs or panes the tenant created.
+  disturbing any ad-hoc manual tabs or panes the tenant created. The declared
+  tabs are applied only when the session does not exist; a default work tab
+  the tenant closed stays closed until `stratum-sessions apply --reopen`.
 - Suspending the tenant (`stratum member suspend`) stops the workspace
   container immediately, terminating the tmux server and all child processes.
 
