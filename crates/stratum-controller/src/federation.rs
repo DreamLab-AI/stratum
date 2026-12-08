@@ -16,13 +16,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::ClientConfig;
-use stratum_node_core::{DidNostr, SignedEvent, UnixTime, MEMORY_REQUEST_KIND};
+use stratum_node_core::{DidNostr, SignedEvent, UnixTime, MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND};
 use stratum_signer::wire::FederationUnwrapResponse;
 use stratum_store::{InboxCommit, NewInboxMessage};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::memory::answer::{self, RequestWork};
+use crate::memory::remote;
 use crate::server::{until_shutdown, App};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -396,7 +397,9 @@ pub(crate) async fn receive(app: &App, wrap: SignedEvent) -> Option<RequestWork>
     accept(app, unwrapped)
 }
 
-/// Commits one verified rumor and dispatches on its kind. The content
+/// Commits one verified rumor and dispatches on its kind: a memory
+/// request is returned as work, a memory answer is matched to the pending
+/// request it names. The content
 /// acted on is the rumor's own: the inbox row of a memory kind holds none.
 fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork> {
     let rumor = unwrapped.rumor;
@@ -428,6 +431,9 @@ fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork>
             );
             if msg.kind == MEMORY_REQUEST_KIND {
                 return answer::admit(app, msg.sender, &msg.rumor_id, msg.content, now);
+            }
+            if msg.kind == MEMORY_ANSWER_KIND {
+                remote::accept_answer(app, msg.sender, &rumor.tags, &msg.content, now);
             }
         }
         Ok(InboxCommit::Duplicate) => {

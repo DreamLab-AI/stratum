@@ -21,6 +21,9 @@ pub(crate) const PEER_LIMIT: usize = 120;
 /// answered `busy`.
 pub(crate) const GRANT_LIMIT: usize = 30;
 
+/// Requests a minute one member may ask their node to carry to a peer.
+pub(crate) const MEMBER_LIMIT: usize = 30;
+
 /// Keys with no admission in the last window are forgotten once the map
 /// holds this many, so a stream of distinct keys cannot grow it without
 /// bound.

@@ -5,7 +5,8 @@
 //! (`api/memory.rs`); a federated request is checked against it
 //! ([`answer`]) and read through the member's read-only grant socket
 //! ([`sidecar`]), which cannot write, cannot read an unnamed namespace
-//! and bounds its own output.
+//! and bounds its own output. On the asking node, [`remote`] matches an
+//! inbound answer to the member's pending request.
 //!
 //! Without `--memory-grant-dir` the node has no grant sockets: grant
 //! creation is refused and every federated request that reaches the read
@@ -13,6 +14,7 @@
 
 pub(crate) mod answer;
 pub(crate) mod rate;
+pub(crate) mod remote;
 pub(crate) mod sidecar;
 
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ use stratum_node_core::{DidNostr, EventId};
 
 pub use sidecar::{MAX_GRANT_DIR_BYTES, MAX_MEMORY_READS, MEMORY_READ_TIMEOUT};
 
-use rate::{RateLimit, GRANT_LIMIT, PEER_LIMIT};
+use rate::{RateLimit, GRANT_LIMIT, MEMBER_LIMIT, PEER_LIMIT};
 use sidecar::GrantSidecar;
 
 /// The node's memory grant machinery, held by the application state.
@@ -37,6 +39,10 @@ pub(crate) struct Memory {
     pub(crate) grant_rate: RateLimit<EventId>,
     /// Requests dropped by the peer rate since start, for the log.
     pub(crate) dropped: AtomicU64,
+    /// Requests a minute each member may ask this node to carry.
+    pub(crate) member_rate: RateLimit<DidNostr>,
+    /// Inbound answers that named no pending request, since start.
+    pub(crate) answers_dropped: AtomicU64,
 }
 
 impl Memory {
@@ -48,6 +54,8 @@ impl Memory {
             peer_rate: RateLimit::new(PEER_LIMIT),
             grant_rate: RateLimit::new(GRANT_LIMIT),
             dropped: AtomicU64::new(0),
+            member_rate: RateLimit::new(MEMBER_LIMIT),
+            answers_dropped: AtomicU64::new(0),
         }
     }
 
