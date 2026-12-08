@@ -258,16 +258,27 @@ fn e3b_1_the_signer_process_holds_only_unix_sockets() {
     let dirs = dirs();
     let signer = spawn(&dirs);
     let pid = signer.child.id();
-    let held = socket_inodes(pid);
+    let net = PathBuf::from(format!("/proc/{pid}/net"));
+    // The descriptor list and the kernel's table are two separate reads. The
+    // connection `spawn` used to see the signer answer may be closed between
+    // them, which leaves a descriptor that is in no table. Such a socket is
+    // gone on the next look; one of another family stays, and fails here.
+    let mut looks = 0;
+    let held = loop {
+        let held = socket_inodes(pid);
+        let unix = table_inodes(&net.join("unix"), 6);
+        let other: Vec<&String> = held.iter().filter(|inode| !unix.contains(*inode)).collect();
+        if other.is_empty() {
+            break held;
+        }
+        looks += 1;
+        assert!(looks < 40, "sockets {other:?} are not Unix sockets");
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert!(
         held.len() >= 2,
         "the two listening sockets are held: {held:?}"
     );
-    let net = PathBuf::from(format!("/proc/{pid}/net"));
-    let unix = table_inodes(&net.join("unix"), 6);
-    for inode in &held {
-        assert!(unix.contains(inode), "socket {inode} is a Unix socket");
-    }
     for table in ["tcp", "tcp6", "udp", "udp6", "raw", "raw6"] {
         let inet = table_inodes(&net.join(table), 9);
         assert!(held.is_disjoint(&inet), "no {table} socket is held");
