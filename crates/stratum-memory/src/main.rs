@@ -98,8 +98,9 @@ struct Args {
     /// Second Unix socket for the node's controller, offering `memory_search`
     /// and `memory_retrieve` only, within a named namespace and with bounded
     /// output (e.g. `/var/lib/stratum-memory-grant/<owner>/memory-grant.sock`).
-    /// Never mount it into a workspace. Refused when the schema is `agentbox`
-    /// and `--own-database` is not set.
+    /// Never mount it into a workspace. Refused in the directory of --socket
+    /// or below it, which the runner mounts into the workspace, and when the
+    /// schema is `agentbox` and `--own-database` is not set.
     #[arg(long)]
     grant_socket: Option<PathBuf>,
     /// Octal permissions for the grant socket (default 0600: the owner alone).
@@ -249,6 +250,12 @@ async fn main() -> anyhow::Result<()> {
         if same_path(grant_socket, &args.socket)? {
             anyhow::bail!("--grant-socket must not be the path given to --socket");
         }
+        if inside_socket_dir(grant_socket, &args.socket)? {
+            anyhow::bail!(
+                "--grant-socket must not be in the directory of --socket, or below it: the \
+                 runner mounts that directory into the member's workspace"
+            );
+        }
     }
     let mode = parse_mode(&args.mode)?;
     let grant_mode = parse_mode(&args.grant_socket_mode)?;
@@ -330,6 +337,18 @@ fn resolved(path: &Path) -> std::io::Result<PathBuf> {
 /// Whether two socket paths name the same file once resolved.
 fn same_path(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(resolved(a)? == resolved(b)?)
+}
+
+/// Whether `grant`, once resolved, lies in the directory of `socket` or
+/// below it. The runner mounts the directory holding a member's
+/// `memory.sock` into their workspace, so a grant socket there would be
+/// reachable from the workspace.
+fn inside_socket_dir(grant: &Path, socket: &Path) -> std::io::Result<bool> {
+    let socket = resolved(socket)?;
+    let Some(dir) = socket.parent() else {
+        return Ok(false);
+    };
+    Ok(resolved(grant)?.starts_with(dir))
 }
 
 /// Parses socket permissions written in octal, with or without `0o`.
@@ -1263,6 +1282,44 @@ mod tests {
         );
     }
 
+    /// MG28: a grant socket beside the member socket, below its directory,
+    /// or reached there through a symbolic link or a `..` detour, would be
+    /// in the workspace's mount of that directory and is refused; one in
+    /// a directory of its own is not.
+    #[test]
+    fn a_grant_socket_in_the_member_sockets_directory_is_refused() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let base = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir(base.join("run")).expect("run directory");
+        std::os::unix::fs::symlink(base.join("run"), base.join("link")).expect("link");
+        let socket = base.join("run").join("memory.sock");
+        for inside in [
+            base.join("run").join("memory-grant.sock"),
+            base.join("run").join("grant").join("memory-grant.sock"),
+            base.join("link").join("memory-grant.sock"),
+            base.join("other")
+                .join("..")
+                .join("run")
+                .join("memory-grant.sock"),
+        ] {
+            assert!(
+                inside_socket_dir(&inside, &socket).expect("resolves"),
+                "{}",
+                inside.display()
+            );
+        }
+        for outside in [
+            base.join("grant").join("memory-grant.sock"),
+            base.join("run-grant").join("memory-grant.sock"),
+        ] {
+            assert!(
+                !inside_socket_dir(&outside, &socket).expect("resolves"),
+                "positive control: {}",
+                outside.display()
+            );
+        }
+    }
+
     /// L5: the grant socket may not be the member socket under another
     /// spelling: `./x` and `x`, a `..` detour, or a symbolic link to the
     /// directory.
@@ -1290,7 +1347,7 @@ mod tests {
         );
         assert!(
             !same_path(&socket, &base.join("run").join("memory-grant.sock")).expect("resolves"),
-            "positive control: another file"
+            "positive control: another file (refused by inside_socket_dir instead)"
         );
         assert!(
             !same_path(&socket, &base.join("other").join("memory.sock")).expect("resolves"),
