@@ -1,0 +1,62 @@
+[package]
+name = "stratum-web"
+description = "The Stratum web front page: a WebAssembly view layer over stratum-web-core, served by stratum-gate"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Everything that touches the browser is compiled for wasm32 only, so a native
+# `cargo test --workspace` builds an empty library and needs no wasm toolchain.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+stratum-node-core.workspace = true
+stratum-web-core.workspace = true
+sha2.workspace = true
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+# Not called by this crate. `k256`, through `stratum-node-core`, depends on
+# getrandom 0.4, which compiles for wasm32-unknown-unknown only with this
+# feature; it selects the browser's `crypto.getRandomValues`.
+getrandom-wasm = { workspace = true }
+web-sys = { workspace = true, features = [
+    "Blob",
+    "BlobPropertyBag",
+    "Clipboard",
+    "Crypto",
+    "Document",
+    "Element",
+    "Event",
+    "EventTarget",
+    "File",
+    "FileList",
+    "Headers",
+    "HtmlAnchorElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "KeyboardEvent",
+    "Location",
+    "Navigator",
+    "Node",
+    "NodeList",
+    "ReferrerPolicy",
+    "Request",
+    "RequestCache",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestMode",
+    "RequestRedirect",
+    "Response",
+    "Url",
+    "Window",
+] }
+
+[lints]
+workspace = true

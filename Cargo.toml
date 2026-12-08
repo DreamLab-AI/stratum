@@ -24,6 +24,7 @@ stratum-work-wire = { version = "=0.1.0-alpha.11", path = "crates/stratum-work-w
 stratum-node-sdk = { version = "=0.1.0-alpha.11", path = "crates/stratum-node-sdk" }
 stratum-federation = { version = "=0.1.0-alpha.11", path = "crates/stratum-federation" }
 stratum-egress = { version = "=0.1.0-alpha.11", path = "crates/stratum-egress" }
+stratum-web-core = { version = "=0.1.0-alpha.11", path = "crates/stratum-web-core" }
 
 # `age` 0.13 is the first release with post-quantum hybrid recipients
 # (`age::pq`); the X25519 and SSH APIs sit behind `legacy` and are left off.
@@ -86,6 +87,18 @@ webpki-roots = "1"
 zeroize = { version = "1", features = ["derive"] }
 zstd = { version = "0.14", default-features = false }
 
+# The web front page (`stratum-web`), compiled for wasm32 only. wasm-bindgen is
+# pinned exactly: the glue the `wasm-bindgen` command-line tool writes must come
+# from the same version as the crate, and `scripts/build-web.sh` refuses to run
+# when they differ.
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = "0.3"
+# getrandom 0.4 as `k256` pulls it in; named apart from the 0.3 entry above
+# because only the wasm32 build needs its `wasm_js` feature.
+getrandom-wasm = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
 proptest = "1"
 
 [workspace.lints.rust]
@@ -131,3 +144,10 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# The web front page alone, built by `scripts/build-web.sh` with
+# `--profile web`: optimised for size, because the bundle is downloaded.
+[profile.web]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
