@@ -3,7 +3,8 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use stratum_node_core::{
-    is_valid_relay_url, DidNostr, FederationDirection, OutboxState, PeerState, UnixTime,
+    is_memory_kind, is_valid_relay_url, DidNostr, FederationDirection, OutboxState, PeerState,
+    UnixTime,
 };
 
 use crate::audit::{self, action, Actor, AuditDetail};
@@ -100,7 +101,9 @@ pub struct InboxEntry {
     pub rumor_id: String,
     /// Inner rumor kind.
     pub kind: u16,
-    /// Plaintext content from the verified inner rumor.
+    /// Plaintext content from the verified inner rumor. Always empty for
+    /// the two memory kinds (Step 4e): their content is never stored, so
+    /// for those rows `rumor_id` cannot be recomputed from the row.
     pub content: String,
     /// Optional recipient member DID.
     pub recipient_member: Option<DidNostr>,
@@ -289,6 +292,52 @@ fn fetch_outbox(tx: &Connection, rumor_id: &str) -> Result<Option<OutboxEntry>, 
         Some(row) => Ok(Some(row_to_outbox(row)?)),
         None => Ok(None),
     }
+}
+
+/// Queues a wrapped message in the caller's transaction: the peer checks
+/// of [`Store::queue_federation_message`], the duplicate check, the outbox
+/// row and the `federation.message_queued` record, whose detail starts
+/// from `base`.
+pub(crate) fn queue_outbox(
+    tx: &Connection,
+    actor: Actor,
+    msg: &NewOutboxMessage,
+    base: &AuditDetail,
+    now: UnixTime,
+) -> Result<OutboxEntry, FederationError> {
+    let peer = fetch_peer(tx, msg.peer)?.ok_or(FederationError::UnknownPeer)?;
+    if peer.state != PeerState::Trusted
+        || !peer.directions.allows_outbound()
+        || !peer.allowed_kinds.contains(&msg.kind)
+    {
+        return Err(FederationError::PeerNotTrusted);
+    }
+    if fetch_outbox(tx, &msg.rumor_id)?.is_some() {
+        return Err(FederationError::DuplicateOutbox);
+    }
+    tx.execute(
+        "INSERT INTO federation_outbox \
+         (rumor_id, peer, kind, wrap_json, state, attempts, relay_ok, last_error, \
+          next_retry_at, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, 'queued', 0, 0, NULL, ?5, ?5, ?5)",
+        params![
+            msg.rumor_id,
+            msg.peer.to_string(),
+            i64::from(msg.kind),
+            msg.wrap_json,
+            time_to_sql(now)?,
+        ],
+    )?;
+    let mut detail = base.clone();
+    detail.insert("peer".to_owned(), msg.peer.to_string());
+    detail.insert("rumor_id".to_owned(), msg.rumor_id.clone());
+    detail.insert("kind".to_owned(), msg.kind.to_string());
+    detail.insert(
+        "outcome".to_owned(),
+        OutboxState::Queued.as_str().to_owned(),
+    );
+    audit::append(tx, now, actor, action::FEDERATION_MESSAGE_QUEUED, &detail)?;
+    Ok(fetch_outbox(tx, &msg.rumor_id)?.ok_or(DatabaseError::corrupt("federation row"))?)
 }
 
 fn truncate_error(err: &str) -> String {
@@ -557,6 +606,38 @@ impl Store {
         Ok(Outcome::Fresh { value, response })
     }
 
+    /// Queues a wrapped outbound federation message without an
+    /// administrator's signature, for a message the node itself sends:
+    /// the answer to a federated memory request ([`Actor::System`]) or a
+    /// request a member asked the node to carry
+    /// ([`Actor::Principal`]).
+    ///
+    /// It makes the same peer checks as
+    /// [`queue_federation_message`](Self::queue_federation_message) (the
+    /// peer is known, `trusted`, allows outbound delivery and allows the
+    /// kind), refuses a rumor already in the outbox, and appends the same
+    /// `federation.message_queued` record, under `actor`. There is no
+    /// replay table entry: the caller decides who may send and how often.
+    /// Whether the node's egress is enabled is the caller's check, as it
+    /// is for the administrator's route.
+    ///
+    /// # Errors
+    ///
+    /// [`FederationError::UnknownPeer`], [`FederationError::PeerNotTrusted`],
+    /// [`FederationError::DuplicateOutbox`] and
+    /// [`FederationError::Database`]. Nothing is written on an error.
+    pub fn queue_federation_system_message(
+        &mut self,
+        actor: Actor,
+        msg: &NewOutboxMessage,
+        now: UnixTime,
+    ) -> Result<OutboxEntry, FederationError> {
+        let tx = self.write()?;
+        let entry = queue_outbox(&tx, actor, msg, &AuditDetail::new(), now)?;
+        tx.commit()?;
+        Ok(entry)
+    }
+
     /// Returns queued outbound messages due for delivery at or before `now`
     /// whose target peer is still trusted and permits outbound delivery.
     ///
@@ -678,6 +759,15 @@ impl Store {
     /// not permitted, writes zero inbox rows and appends a
     /// `federation.message_rejected` audit record.
     ///
+    /// For the two memory kinds (Step 4e,
+    /// [`is_memory_kind`](stratum_node_core::is_memory_kind)) the row is
+    /// committed with **empty content**, and the returned entry is the row
+    /// as stored, so neither a query nor an answer rests in the inbox or
+    /// appears in a listing. `rumor_id` is still the sender's digest over
+    /// the real content: for these rows it deduplicates and correlates
+    /// but cannot be recomputed from the row. The caller acts on the
+    /// content it passed in, not on the returned entry.
+    ///
     /// # Errors
     ///
     /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
@@ -714,6 +804,13 @@ impl Store {
             });
         }
 
+        // A memory request or answer is acted on by the caller and never
+        // stored.
+        let content = if is_memory_kind(msg.kind) {
+            ""
+        } else {
+            msg.content.as_str()
+        };
         let now_sql = time_to_sql(now)?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO federation_inbox \
@@ -724,7 +821,7 @@ impl Store {
                 msg.recipient.to_string(),
                 msg.rumor_id,
                 i64::from(msg.kind),
-                msg.content,
+                content,
                 msg.recipient_member.map(|d| d.to_string()),
                 time_to_sql(msg.created_at)?,
                 now_sql,
@@ -753,7 +850,7 @@ impl Store {
             recipient: msg.recipient,
             rumor_id: msg.rumor_id.clone(),
             kind: msg.kind,
-            content: msg.content.clone(),
+            content: content.to_owned(),
             recipient_member: msg.recipient_member,
             created_at: msg.created_at,
             received_at: now,

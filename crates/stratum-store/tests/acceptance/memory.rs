@@ -1,17 +1,23 @@
 //! Step 4e memory grants in the store: creation and replacement (MG5),
 //! revocation by the grantor (MG6), by peer withdrawal (MG7) and by the
-//! grantor's archive or removal (MG8), and the schema 6 migration.
+//! grantor's archive or removal (MG8), and the schema 6 migration; then
+//! the node's own messages, the inbox without content (MG23), one
+//! execution per signed request (MG15), the grant checked again when the
+//! answer is queued (MG17), the audit of a read (MG22), the asking side's
+//! pending requests (MG29, MG30) and pruning.
 
 use std::time::Duration;
 
 use stratum_node_core::{
     DidNostr, EventId, FederationDirection, MemberState, MemoryGrantRevocation, MemoryGrantState,
-    Sha256Digest, UnixTime, MAX_MEMORY_GRANTS_PER_MEMBER, MAX_MEMORY_GRANT_SECS,
-    MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND,
+    MemoryOp, OutboxState, Sha256Digest, UnixTime, MAX_MEMORY_GRANTS_PER_MEMBER,
+    MAX_MEMORY_GRANT_SECS, MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND,
 };
 use stratum_store::{
-    action, Actor, ArchivePolicy, MemoryGrant, MemoryGrantError, Mutation, NewArchive,
-    NewMemoryGrant, NewPeer, Outcome, Removal, Store, StoredResponse, DB_SCHEMA_VERSION,
+    action, Actor, ArchivePolicy, FederationError, InboxCommit, MemoryAnswerCommit, MemoryGrant,
+    MemoryGrantError, MemoryRead, MemoryRefusal, MemoryRemoteState, Mutation, NewArchive,
+    NewInboxMessage, NewMemoryGrant, NewOutboxMessage, NewPeer, Outcome, Removal, Store,
+    StoredResponse, DB_SCHEMA_VERSION,
 };
 
 use crate::app_keys::admit_active_member;
@@ -809,4 +815,627 @@ fn a_schema_5_file_migrates_to_6_and_reads_as_5_until_then() {
     create(&mut store, 3, alice, &new_grant(did(20), &["notes"]))
         .expect("the migrated file takes a grant");
     store.verify_audit().expect("audit chain valid");
+}
+
+/// A 64-hex rumor ID made of one repeated byte.
+fn rumor(byte: u8) -> String {
+    format!("{byte:02x}").repeat(32)
+}
+
+fn outbound(byte: u8, kind: u16) -> NewOutboxMessage {
+    NewOutboxMessage {
+        rumor_id: rumor(byte),
+        peer: peer(),
+        kind,
+        wrap_json: r#"{"kind":1059}"#.to_owned(),
+    }
+}
+
+#[test]
+fn the_node_queues_its_own_message_under_the_same_peer_checks() {
+    let fx = fixture();
+    let (mut store, _) = bound(&fx.path);
+    let answer = outbound(0xa1, MEMORY_ANSWER_KIND);
+
+    assert_eq!(
+        store.queue_federation_system_message(Actor::System, &answer, at(100)),
+        Err(FederationError::UnknownPeer),
+        "unknown peer"
+    );
+    trust(&mut store, 1, FederationDirection::Both, &[14]);
+    assert_eq!(
+        store.queue_federation_system_message(Actor::System, &answer, at(100)),
+        Err(FederationError::PeerNotTrusted),
+        "kind not allowed"
+    );
+    trust(
+        &mut store,
+        2,
+        FederationDirection::Inbound,
+        &[MEMORY_REQUEST_KIND, MEMORY_ANSWER_KIND],
+    );
+    assert_eq!(
+        store.queue_federation_system_message(Actor::System, &answer, at(100)),
+        Err(FederationError::PeerNotTrusted),
+        "outbound not allowed"
+    );
+    assert!(
+        store.federation_outbox(10).expect("outbox").is_empty(),
+        "no refusal queued anything"
+    );
+
+    trust_for_memory(&mut store, 3);
+    let entry = store
+        .queue_federation_system_message(Actor::System, &answer, at(100))
+        .expect("no administrator signature is needed");
+    assert_eq!(entry.state, OutboxState::Queued, "queued");
+    assert_eq!(entry.kind, MEMORY_ANSWER_KIND, "kind");
+    assert_eq!(
+        store.due_federation_outbox(at(100), 10).expect("due").len(),
+        1,
+        "the outbox worker will deliver it"
+    );
+    assert_eq!(
+        store.queue_federation_system_message(Actor::System, &answer, at(101)),
+        Err(FederationError::DuplicateOutbox),
+        "the same rumor twice"
+    );
+
+    let alice = did(10);
+    store
+        .queue_federation_system_message(
+            Actor::Principal(alice),
+            &outbound(0xa2, MEMORY_REQUEST_KIND),
+            at(102),
+        )
+        .expect("a member's request");
+    let entries = store.audit_entries(0, 10_000).expect("audit");
+    let queued: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.record().action() == action::FEDERATION_MESSAGE_QUEUED)
+        .collect();
+    assert_eq!(queued.len(), 2, "the same audit action, once per message");
+    assert_eq!(queued[0].record().actor(), Actor::System, "the node");
+    assert_eq!(
+        queued[1].record().actor(),
+        Actor::Principal(alice),
+        "the member"
+    );
+    assert_eq!(
+        queued[0].record().detail()["rumor_id"],
+        rumor(0xa1),
+        "names the rumor"
+    );
+
+    store
+        .withdraw_federation_peer(&mutation(4, admin(), at(110)), peer(), |_| {
+            StoredResponse::new(200, b"{}".to_vec())
+        })
+        .expect("withdraw");
+    assert_eq!(
+        store.queue_federation_system_message(
+            Actor::System,
+            &outbound(0xa3, MEMORY_ANSWER_KIND),
+            at(111)
+        ),
+        Err(FederationError::PeerNotTrusted),
+        "withdrawn"
+    );
+    store.verify_audit().expect("audit chain valid");
+}
+
+#[test]
+fn mg23_the_inbox_keeps_no_content_for_the_memory_kinds() {
+    let fx = fixture();
+    let (mut store, _) = bound(&fx.path);
+    trust_for_memory(&mut store, 1);
+    let inbound = |byte: u8, kind: u16, content: &str| NewInboxMessage {
+        sender: peer(),
+        recipient: did(6),
+        rumor_id: rumor(byte),
+        kind,
+        content: content.to_owned(),
+        recipient_member: None,
+        created_at: at(100),
+    };
+
+    let request = inbound(
+        0xb1,
+        MEMORY_REQUEST_KIND,
+        r#"{"v":1,"body":"secret query"}"#,
+    );
+    let InboxCommit::Committed(entry) = store
+        .commit_federation_inbox(&request, at(100))
+        .expect("commit")
+    else {
+        panic!("a memory request from a trusted peer is committed");
+    };
+    assert_eq!(entry.content, "", "the returned row has no content");
+    assert_eq!(entry.rumor_id, rumor(0xb1), "and the sender's rumor ID");
+
+    let answer = inbound(0xb2, MEMORY_ANSWER_KIND, r#"{"v":1,"status":"ok"}"#);
+    assert!(
+        matches!(
+            store
+                .commit_federation_inbox(&answer, at(100))
+                .expect("commit"),
+            InboxCommit::Committed(_)
+        ),
+        "an answer is committed"
+    );
+    let message = inbound(0xb3, 14, "hello");
+    store
+        .commit_federation_inbox(&message, at(100))
+        .expect("commit");
+
+    let mut listed = store.federation_inbox(10).expect("inbox");
+    listed.sort_by(|a, b| a.rumor_id.cmp(&b.rumor_id));
+    let contents: Vec<(u16, &str)> = listed
+        .iter()
+        .map(|entry| (entry.kind, entry.content.as_str()))
+        .collect();
+    assert_eq!(
+        contents,
+        [
+            (MEMORY_REQUEST_KIND, ""),
+            (MEMORY_ANSWER_KIND, ""),
+            (14, "hello")
+        ],
+        "only the ordinary message keeps its content"
+    );
+    let at_rest: i64 = raw(&fx.path)
+        .query_row(
+            "SELECT count(*) FROM federation_inbox WHERE content LIKE '%secret%' OR content LIKE '%status%'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(
+        at_rest, 0,
+        "neither the query nor the answer is in the file"
+    );
+
+    assert_eq!(
+        store
+            .commit_federation_inbox(&request, at(101))
+            .expect("commit"),
+        InboxCommit::Duplicate,
+        "the rumor ID still deduplicates"
+    );
+}
+
+#[test]
+fn mg15_a_signed_request_is_recorded_once_and_pruned_after_its_window() {
+    let fx = fixture();
+    let (mut store, _) = bound(&fx.path);
+
+    assert!(
+        store
+            .record_memory_request_seen(event(1), at(100))
+            .expect("record"),
+        "first copy"
+    );
+    assert!(
+        !store
+            .record_memory_request_seen(event(1), at(130))
+            .expect("record"),
+        "the same signed request in a second rumor is not new"
+    );
+    for n in 2..6 {
+        assert!(
+            store
+                .record_memory_request_seen(event(n), at(100 + u64::from(n)))
+                .expect("record"),
+            "request {n}"
+        );
+    }
+    assert!(
+        store
+            .record_memory_request_seen(event(9), at(5000))
+            .expect("record"),
+        "a recent one"
+    );
+
+    // One hour after the first five; the recent one is inside the hour.
+    let cutoff = at(3700 + 6 - 3600);
+    assert_eq!(
+        store.prune_memory(cutoff, at(0), 3).expect("prune"),
+        (3, 0),
+        "a batch"
+    );
+    assert_eq!(
+        store.prune_memory(cutoff, at(0), 3).expect("prune"),
+        (2, 0),
+        "the rest"
+    );
+    assert_eq!(
+        store.prune_memory(cutoff, at(0), 3).expect("prune"),
+        (0, 0),
+        "nothing older is left"
+    );
+    assert!(
+        !store
+            .record_memory_request_seen(event(9), at(5001))
+            .expect("record"),
+        "the recent record survived"
+    );
+    assert!(
+        store
+            .record_memory_request_seen(event(1), at(5002))
+            .expect("record"),
+        "a pruned one is new again, long after its signature went stale"
+    );
+}
+
+/// A granting store with one live grant from alice to bob for `notes`.
+fn store_with_grant(path: &std::path::Path) -> (Store, DidNostr, MemoryGrant) {
+    let (mut store, alice) = granting_store(path);
+    let grant = create(&mut store, 2, alice, &new_grant(did(20), &["notes"])).expect("grant");
+    (store, alice, grant)
+}
+
+fn read_of(grant: &MemoryGrant, namespace: &str) -> MemoryRead {
+    MemoryRead {
+        grant_id: grant.grant_id,
+        op: MemoryOp::Search,
+        namespace: namespace.to_owned(),
+        results: 3,
+        request_event: event(700),
+    }
+}
+
+#[test]
+fn mg22_an_answered_request_queues_the_answer_and_audits_the_read() {
+    let fx = fixture();
+    let (mut store, alice, grant) = store_with_grant(&fx.path);
+
+    let commit = store
+        .queue_memory_answer(
+            &read_of(&grant, "notes"),
+            &outbound(0xc1, MEMORY_ANSWER_KIND),
+            at(300),
+        )
+        .expect("queue");
+    let MemoryAnswerCommit::Queued(entry) = commit else {
+        panic!("the grant holds, so the answer is queued: {commit:?}");
+    };
+    assert_eq!(entry.rumor_id, rumor(0xc1), "the answer rumor");
+    assert_eq!(entry.state, OutboxState::Queued, "queued");
+
+    let reads = actions(&store, action::MEMORY_GRANT_READ);
+    assert_eq!(reads.len(), 1, "one read record");
+    let keys: Vec<&str> = reads[0].keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "grant",
+            "grantee",
+            "grantor",
+            "namespace",
+            "op",
+            "outcome",
+            "peer",
+            "request",
+            "results",
+            "rumor_id"
+        ],
+        "grant, principals, operation, namespace, count and the request: no query, key or content"
+    );
+    assert_eq!(reads[0]["grant"], grant.grant_id.to_hex(), "grant");
+    assert_eq!(reads[0]["grantor"], alice.to_string(), "grantor");
+    assert_eq!(reads[0]["grantee"], did(20).to_string(), "grantee");
+    assert_eq!(reads[0]["peer"], peer().to_string(), "peer");
+    assert_eq!(reads[0]["op"], "search", "operation");
+    assert_eq!(reads[0]["namespace"], "notes", "namespace");
+    assert_eq!(reads[0]["results"], "3", "count");
+    assert_eq!(reads[0]["request"], event(700).to_hex(), "request event");
+    assert_eq!(
+        actions(&store, action::FEDERATION_MESSAGE_QUEUED).len(),
+        1,
+        "and the usual queue record"
+    );
+    store.verify_audit().expect("audit chain valid");
+}
+
+#[test]
+fn mg17_a_grant_that_went_while_the_read_ran_queues_nothing() {
+    let answer = |byte| outbound(byte, MEMORY_ANSWER_KIND);
+    let assert_gone = |store: &mut Store, read: &MemoryRead, time: UnixTime, what: &str| {
+        assert_eq!(
+            store
+                .queue_memory_answer(read, &answer(0xd1), time)
+                .expect("queue"),
+            MemoryAnswerCommit::GrantGone,
+            "{what}"
+        );
+        assert!(
+            store.federation_outbox(10).expect("outbox").is_empty(),
+            "{what}: nothing queued"
+        );
+        assert!(
+            actions(store, action::MEMORY_GRANT_READ).is_empty(),
+            "{what}: no read recorded"
+        );
+    };
+
+    // Revoked by the grantor while the read ran.
+    let fx = fixture();
+    let (mut store, alice, grant) = store_with_grant(&fx.path);
+    store
+        .revoke_memory_grant(&mutation(3, alice, at(290)), grant.grant_id, ok)
+        .expect("revoke");
+    assert_gone(&mut store, &read_of(&grant, "notes"), at(300), "revoked");
+
+    // The grantor was suspended while the read ran; the grant row is
+    // still active.
+    let fx = fixture();
+    let (mut store, alice, grant) = store_with_grant(&fx.path);
+    suspend(&mut store, 3, alice);
+    assert_gone(&mut store, &read_of(&grant, "notes"), at(300), "suspended");
+    store
+        .resume_member(&mutation(4, admin(), at(310)), alice, |_| {
+            StoredResponse::new(200, b"{}".to_vec())
+        })
+        .expect("resume");
+    assert!(
+        matches!(
+            store
+                .queue_memory_answer(&read_of(&grant, "notes"), &answer(0xd2), at(320))
+                .expect("queue"),
+            MemoryAnswerCommit::Queued(_)
+        ),
+        "and answers again once resumed"
+    );
+
+    // Expired, a namespace outside the grant, another peer, a replaced grant.
+    let fx = fixture();
+    let (mut store, alice, grant) = store_with_grant(&fx.path);
+    assert_gone(
+        &mut store,
+        &read_of(&grant, "notes"),
+        at(100_000),
+        "expired",
+    );
+    assert_gone(
+        &mut store,
+        &read_of(&grant, "plans"),
+        at(300),
+        "ungranted namespace",
+    );
+    let elsewhere = NewOutboxMessage {
+        peer: did(0x31),
+        ..answer(0xd3)
+    };
+    assert_eq!(
+        store
+            .queue_memory_answer(&read_of(&grant, "notes"), &elsewhere, at(300))
+            .expect("queue"),
+        MemoryAnswerCommit::GrantGone,
+        "an answer addressed to a node the grant does not name"
+    );
+    create(&mut store, 5, alice, &new_grant(did(20), &["plans"])).expect("replace");
+    assert_gone(&mut store, &read_of(&grant, "notes"), at(300), "replaced");
+}
+
+#[test]
+fn a_refusal_is_audited_with_principals_and_a_reason_only() {
+    let fx = fixture();
+    let (mut store, alice) = granting_store(&fx.path);
+    let rumor_id = rumor(0xe1);
+
+    store
+        .record_memory_refusal(
+            &MemoryRefusal {
+                peer: peer(),
+                rumor_id: &rumor_id,
+                reason: "no_grant",
+                request_event: Some(event(701)),
+                grantor: Some(alice),
+                grantee: Some(did(20)),
+            },
+            at(300),
+        )
+        .expect("refusal");
+    store
+        .record_memory_refusal(
+            &MemoryRefusal {
+                peer: peer(),
+                rumor_id: "not a rumor id\n",
+                reason: "malformed",
+                request_event: None,
+                grantor: None,
+                grantee: None,
+            },
+            at(301),
+        )
+        .expect("refusal");
+
+    let refused = actions(&store, action::MEMORY_GRANT_REFUSED);
+    assert_eq!(refused.len(), 2, "one record each");
+    assert_eq!(refused[0]["reason"], "no_grant", "reason");
+    assert_eq!(refused[0]["rumor_id"], rumor_id, "rumor");
+    assert_eq!(refused[0]["request"], event(701).to_hex(), "request");
+    assert_eq!(refused[0]["grantor"], alice.to_string(), "grantor");
+    let keys: Vec<&str> = refused[1].keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["outcome", "peer", "reason"],
+        "an early refusal names only what is known, and no malformed rumor ID"
+    );
+    assert_eq!(
+        store.append_audit(
+            at(302),
+            Actor::System,
+            action::MEMORY_GRANT_READ,
+            &stratum_store::AuditDetail::new()
+        ),
+        Err(stratum_store::AppendAuditError::InvalidAction(
+            stratum_store::InvalidActionError
+        )),
+        "the memory actions are reserved: only the store writes them"
+    );
+    store.verify_audit().expect("audit chain valid");
+}
+
+#[test]
+fn mg29_mg30_a_remote_request_is_pending_until_the_node_asked_answers() {
+    let fx = fixture();
+    let (mut store, alice) = granting_store(&fx.path);
+    let carol = did(12);
+    let request = outbound(0xf1, MEMORY_REQUEST_KIND);
+    let accepted = |entry: &stratum_store::OutboxEntry| {
+        StoredResponse::new(202, entry.rumor_id.as_bytes().to_vec())
+    };
+
+    let first = store
+        .queue_memory_remote_request(&mutation(2, alice, at(400)), &request, accepted)
+        .expect("queue");
+    assert!(!first.is_replayed(), "queued");
+    let resend = store
+        .queue_memory_remote_request(
+            &mutation(2, alice, at(401)),
+            &outbound(0xf2, MEMORY_REQUEST_KIND),
+            accepted,
+        )
+        .expect("resend");
+    assert!(resend.is_replayed(), "a resend queues nothing");
+    assert_eq!(resend.response(), first.response(), "the first rumor ID");
+    assert_eq!(
+        store.federation_outbox(10).expect("outbox").len(),
+        1,
+        "one rumor"
+    );
+
+    let row = store
+        .memory_remote_request(&rumor(0xf1))
+        .expect("read")
+        .expect("one pending row");
+    assert_eq!(row.member, alice, "the member who asked");
+    assert_eq!(row.peer, peer(), "the node asked");
+    assert_eq!(row.state, MemoryRemoteState::Pending, "pending");
+    assert_eq!(row.answer, None, "no answer yet");
+    assert_eq!(row.created_at, at(400), "queued at");
+
+    let content = r#"{"v":1,"status":"ok","truncated":false,"results":[]}"#;
+    assert!(
+        !store
+            .record_memory_remote_answer(&rumor(0xf1), did(0x31), content, at(280), at(410))
+            .expect("answer"),
+        "an answer from a node other than the one asked is dropped"
+    );
+    assert!(
+        !store
+            .record_memory_remote_answer(&rumor(0xf9), peer(), content, at(280), at(410))
+            .expect("answer"),
+        "an answer for an unknown rumor is dropped"
+    );
+    assert!(
+        !store
+            .record_memory_remote_answer(&rumor(0xf1), peer(), content, at(401), at(521))
+            .expect("answer"),
+        "an answer after the request expired is not stored (MG30)"
+    );
+    assert_eq!(
+        store
+            .memory_remote_request(&rumor(0xf1))
+            .expect("read")
+            .expect("row")
+            .state,
+        MemoryRemoteState::Pending,
+        "still pending after all three"
+    );
+
+    assert!(
+        store
+            .record_memory_remote_answer(&rumor(0xf1), peer(), content, at(300), at(420))
+            .expect("answer"),
+        "the node asked answers in time"
+    );
+    let answered = store
+        .memory_remote_request(&rumor(0xf1))
+        .expect("read")
+        .expect("row");
+    assert_eq!(answered.state, MemoryRemoteState::Answered, "answered");
+    assert_eq!(answered.answer.as_deref(), Some(content), "with the answer");
+    assert_eq!(answered.updated_at, at(420), "at");
+    assert!(
+        !store
+            .record_memory_remote_answer(&rumor(0xf1), peer(), "second", at(300), at(421))
+            .expect("answer"),
+        "a second answer does not replace the first"
+    );
+
+    assert!(
+        !store
+            .delete_memory_remote_request(&rumor(0xf1), carol)
+            .expect("delete"),
+        "another member cannot remove it"
+    );
+    assert!(
+        store
+            .delete_memory_remote_request(&rumor(0xf1), alice)
+            .expect("delete"),
+        "the member who asked removes it once read"
+    );
+    assert_eq!(
+        store.memory_remote_request(&rumor(0xf1)).expect("read"),
+        None,
+        "gone after it is read"
+    );
+    store.verify_audit().expect("audit chain valid");
+}
+
+#[test]
+fn prune_removes_remote_requests_by_their_last_change() {
+    let fx = fixture();
+    let (mut store, alice) = granting_store(&fx.path);
+    let queue = |store: &mut Store, n: u16, byte: u8, time: UnixTime| {
+        store
+            .queue_memory_remote_request(
+                &mutation(n, alice, time),
+                &outbound(byte, MEMORY_REQUEST_KIND),
+                |_| StoredResponse::new(202, b"{}".to_vec()),
+            )
+            .expect("queue");
+    };
+    queue(&mut store, 2, 0x01, at(400)); // answered late: kept
+    queue(&mut store, 3, 0x02, at(400)); // never answered: pruned
+    queue(&mut store, 4, 0x03, at(1500)); // recent: kept
+    assert!(
+        store
+            .record_memory_remote_answer(&rumor(0x01), peer(), "{}", at(0), at(1400))
+            .expect("answer"),
+        "answered"
+    );
+
+    // Ten minutes before 1700.
+    assert_eq!(
+        store.prune_memory(at(0), at(1100), 10).expect("prune"),
+        (0, 1),
+        "one row is older than the cutoff"
+    );
+    assert_eq!(
+        store.memory_remote_request(&rumor(0x02)).expect("read"),
+        None,
+        "the stale pending row"
+    );
+    assert!(
+        store
+            .memory_remote_request(&rumor(0x01))
+            .expect("read")
+            .is_some(),
+        "an answered row is kept ten minutes from its answer, not its request"
+    );
+    assert!(
+        store
+            .memory_remote_request(&rumor(0x03))
+            .expect("read")
+            .is_some(),
+        "a recent row is kept"
+    );
+    assert_eq!(
+        store.federation_outbox(10).expect("outbox").len(),
+        3,
+        "pruning the pending rows leaves the outbox alone"
+    );
 }

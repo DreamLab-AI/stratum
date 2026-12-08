@@ -70,6 +70,17 @@
 //! grants inside those transactions; suspension revokes nothing. Expiry is
 //! not stored as a state: [`Store::live_memory_grant`] compares it.
 //!
+//! A federated request is answered through
+//! [`Store::record_memory_request_seen`] (one execution per signed
+//! request), [`Store::queue_memory_answer`] (the grant checked again in
+//! the transaction that queues the answer and audits the read) and
+//! [`Store::record_memory_refusal`]. The node queues its own messages with
+//! [`Store::queue_federation_system_message`]. The inbox keeps no content
+//! for the two memory kinds. The asking side keeps its pending requests
+//! with [`Store::queue_memory_remote_request`] and
+//! [`Store::record_memory_remote_answer`], and [`Store::prune_memory`]
+//! bounds both tables.
+//!
 //! # Step 3b-2: applications, installations, jobs and leases
 //!
 //! The administrator approves, withdraws, approves again and disables
@@ -308,7 +319,10 @@ pub use membership::{
     Admission, Confirmation, Intake, Invitation, InvitationState, Member, NewInvitation,
     Provisioning, Redemption, MAX_LAST_ERROR_LEN,
 };
-pub use memory::{MemoryGrant, NewMemoryGrant};
+pub use memory::{
+    MemoryAnswerCommit, MemoryGrant, MemoryRead, MemoryRefusal, MemoryRemoteRequest,
+    MemoryRemoteState, NewMemoryGrant,
+};
 pub use mutation::{Mutation, OperationConflictError, Outcome, StoredResponse};
 pub use schema::{APPLICATION_ID, BUSY_TIMEOUT, DB_SCHEMA_VERSION};
 pub use slot::{

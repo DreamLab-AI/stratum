@@ -14,15 +14,15 @@
 use rusqlite::{params, Connection, Row};
 use stratum_node_core::{
     is_valid_memory_namespace, DidNostr, EventId, FederationDirection, MemberState, MemoryAccess,
-    MemoryGrantRevocation, MemoryGrantState, MemoryGrantView, PeerState, UnixTime,
+    MemoryGrantRevocation, MemoryGrantState, MemoryGrantView, MemoryOp, PeerState, UnixTime,
     MAX_MEMORY_GRANTS_PER_MEMBER, MAX_MEMORY_GRANT_NAMESPACES, MAX_MEMORY_GRANT_SECS,
     MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND,
 };
 
 use crate::audit::{self, action, Actor, AuditDetail};
 use crate::db::{did_from_sql, time_from_sql, time_to_sql, to_sql_int, DatabaseError};
-use crate::error::MemoryGrantError;
-use crate::federation::fetch_peer;
+use crate::error::{FederationError, MemoryGrantError};
+use crate::federation::{fetch_peer, queue_outbox, NewOutboxMessage, OutboxEntry};
 use crate::membership::{member, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schema::DB_SCHEMA_VERSION;
@@ -599,5 +599,438 @@ impl Store {
             return Ok(None);
         }
         Ok(fetch_active(&self.conn, grantor, peer, grantee)?.filter(|grant| grant.is_live(now)))
+    }
+}
+
+/// One read made under a grant, as [`Store::queue_memory_answer`] records
+/// it. It holds no query, key or content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRead {
+    /// The grant the request was answered under.
+    pub grant_id: EventId,
+    /// The operation that ran.
+    pub op: MemoryOp,
+    /// The one namespace read.
+    pub namespace: String,
+    /// How many results the answer carries.
+    pub results: u64,
+    /// The event ID of the grantee's signed request.
+    pub request_event: EventId,
+}
+
+/// What [`Store::queue_memory_answer`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemoryAnswerCommit {
+    /// The grant still held; the answer is in the outbox and the read is
+    /// audited.
+    Queued(OutboxEntry),
+    /// The grant was revoked or expired, no longer names the namespace or
+    /// the peer, or its grantor is no longer `active`. Nothing was
+    /// written: the caller discards what it read and answers `refused`.
+    GrantGone,
+}
+
+/// A federated memory request that was refused, as
+/// [`Store::record_memory_refusal`] audits it.
+///
+/// It names principals and a reason only: never the namespace, the query
+/// or a key, which are the asker's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryRefusal<'a> {
+    /// The verified sender node.
+    pub peer: DidNostr,
+    /// The rumor the request arrived in.
+    pub rumor_id: &'a str,
+    /// Why, in the caller's own fixed vocabulary. A `'static` string, so
+    /// it cannot be text taken from the request.
+    pub reason: &'static str,
+    /// The event ID of the grantee's signed request, once it verified.
+    pub request_event: Option<EventId>,
+    /// The member the request named, once the body parsed.
+    pub grantor: Option<DidNostr>,
+    /// The signer of the request, once it verified.
+    pub grantee: Option<DidNostr>,
+}
+
+/// A request one of this node's members sent to a peer, and its answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRemoteRequest {
+    /// The rumor the request left in; the answer names it.
+    pub rumor_id: String,
+    /// The member who asked.
+    pub member: DidNostr,
+    /// The peer node asked.
+    pub peer: DidNostr,
+    /// The stored state. `pending` rows are never rewritten as `expired`:
+    /// the caller derives that from `created_at`.
+    pub state: MemoryRemoteState,
+    /// The answer's content, once one arrived.
+    pub answer: Option<String>,
+    /// When the request was queued.
+    pub created_at: UnixTime,
+    /// When the row last changed.
+    pub updated_at: UnixTime,
+}
+
+/// The stored state of a [`MemoryRemoteRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MemoryRemoteState {
+    /// No answer has arrived.
+    Pending,
+    /// The answer is stored.
+    Answered,
+    /// Written by nothing today; read as given.
+    Expired,
+}
+
+impl MemoryRemoteState {
+    /// Storage spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Answered => "answered",
+            Self::Expired => "expired",
+        }
+    }
+
+    fn from_sql(raw: &str) -> Result<Self, DatabaseError> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "answered" => Ok(Self::Answered),
+            "expired" => Ok(Self::Expired),
+            _ => Err(DatabaseError::corrupt("memory remote request state")),
+        }
+    }
+}
+
+/// Whether `text` is 64 lowercase hexadecimal digits, the form of a rumor
+/// ID.
+fn is_rumor_id(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn fetch_remote(
+    conn: &Connection,
+    rumor_id: &str,
+) -> Result<Option<MemoryRemoteRequest>, DatabaseError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT rumor_id, member, peer, state, answer, created_at, updated_at \
+         FROM memory_remote_request WHERE rumor_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![rumor_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let member: String = row.get(1)?;
+    let peer: String = row.get(2)?;
+    let state: String = row.get(3)?;
+    let created_at: i64 = row.get(5)?;
+    let updated_at: i64 = row.get(6)?;
+    Ok(Some(MemoryRemoteRequest {
+        rumor_id: row.get(0)?,
+        member: did_from_sql(&member)?,
+        peer: did_from_sql(&peer)?,
+        state: MemoryRemoteState::from_sql(&state)?,
+        answer: row.get(4)?,
+        created_at: time_from_sql(created_at)?,
+        updated_at: time_from_sql(updated_at)?,
+    }))
+}
+
+impl Store {
+    /// Queues the answer to a federated memory request that read under a
+    /// grant, checking the grant again in the same transaction (MG17).
+    ///
+    /// A grant can be revoked, or its grantor suspended, while the read
+    /// runs. In one immediate transaction the grant must still be
+    /// `active` and unexpired at `now`, name `read.namespace`, name
+    /// `msg.peer` as its peer, and its grantor must be an `active` member.
+    /// If so the message is queued with the checks of
+    /// [`queue_federation_system_message`](Self::queue_federation_system_message)
+    /// and one `memory_grant.read` record is appended: grant, grantor,
+    /// grantee, peer, operation, namespace, result count, the request's
+    /// event ID and the answer's rumor ID. If not, nothing is written and
+    /// [`MemoryAnswerCommit::GrantGone`] is returned.
+    ///
+    /// # Errors
+    ///
+    /// [`FederationError::UnknownPeer`], [`FederationError::PeerNotTrusted`],
+    /// [`FederationError::DuplicateOutbox`] and
+    /// [`FederationError::Database`]. Nothing is written on an error.
+    pub fn queue_memory_answer(
+        &mut self,
+        read: &MemoryRead,
+        msg: &NewOutboxMessage,
+        now: UnixTime,
+    ) -> Result<MemoryAnswerCommit, FederationError> {
+        let tx = self.write()?;
+        let grant = fetch_grant(&tx, read.grant_id)?.filter(|grant| {
+            grant.is_live(now) && grant.allows(&read.namespace) && grant.peer == msg.peer
+        });
+        let Some(grant) = grant else {
+            return Ok(MemoryAnswerCommit::GrantGone);
+        };
+        let grantor_active =
+            member(&tx, grant.grantor)?.is_some_and(|found| found.state() == MemberState::Active);
+        if !grantor_active {
+            return Ok(MemoryAnswerCommit::GrantGone);
+        }
+        let entry = queue_outbox(&tx, Actor::System, msg, &AuditDetail::new(), now)?;
+        let mut detail = grant_detail(&AuditDetail::new(), &grant);
+        detail.insert("op".to_owned(), read.op.as_str().to_owned());
+        detail.insert("namespace".to_owned(), read.namespace.clone());
+        detail.insert("results".to_owned(), read.results.to_string());
+        detail.insert("request".to_owned(), read.request_event.to_hex());
+        detail.insert("rumor_id".to_owned(), msg.rumor_id.clone());
+        detail.insert("outcome".to_owned(), "answered".to_owned());
+        audit::append(&tx, now, Actor::System, action::MEMORY_GRANT_READ, &detail)?;
+        tx.commit()?;
+        Ok(MemoryAnswerCommit::Queued(entry))
+    }
+
+    /// Appends one `memory_grant.refused` record for a federated memory
+    /// request that was not answered `ok`.
+    ///
+    /// The reason is local: the asker is sent only a status. A rumor ID
+    /// that is not 64 lowercase hexadecimal digits is left out of the
+    /// record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails.
+    pub fn record_memory_refusal(
+        &mut self,
+        refusal: &MemoryRefusal<'_>,
+        now: UnixTime,
+    ) -> Result<(), DatabaseError> {
+        let mut detail = AuditDetail::new();
+        detail.insert("peer".to_owned(), refusal.peer.to_string());
+        detail.insert("reason".to_owned(), refusal.reason.to_owned());
+        if is_rumor_id(refusal.rumor_id) {
+            detail.insert("rumor_id".to_owned(), refusal.rumor_id.to_owned());
+        }
+        if let Some(event) = refusal.request_event {
+            detail.insert("request".to_owned(), event.to_hex());
+        }
+        if let Some(grantor) = refusal.grantor {
+            detail.insert("grantor".to_owned(), grantor.to_string());
+        }
+        if let Some(grantee) = refusal.grantee {
+            detail.insert("grantee".to_owned(), grantee.to_string());
+        }
+        detail.insert("outcome".to_owned(), "refused".to_owned());
+        let tx = self.write()?;
+        audit::append(
+            &tx,
+            now,
+            Actor::System,
+            action::MEMORY_GRANT_REFUSED,
+            &detail,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records the event ID of a federated memory request about to be
+    /// executed, and returns whether it was new (MG15).
+    ///
+    /// `false` means the same signed request already arrived, in this or
+    /// another rumor: the caller stops and sends nothing, since the first
+    /// copy was answered. Rows are kept until
+    /// [`prune_memory`](Self::prune_memory) removes them, which must be
+    /// later than the signed request's freshness window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails.
+    pub fn record_memory_request_seen(
+        &mut self,
+        event_id: EventId,
+        now: UnixTime,
+    ) -> Result<bool, DatabaseError> {
+        let tx = self.write()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO memory_request_seen (event_id, received_at) VALUES (?1, ?2)",
+            params![event_id.to_hex(), time_to_sql(now)?],
+        )?;
+        tx.commit()?;
+        Ok(inserted == 1)
+    }
+
+    /// Queues a memory request a member asked this node to carry to a
+    /// peer, and records it as pending, in one transaction (MG29).
+    ///
+    /// The member is the mutation's signer; that they are an `active`
+    /// member is the caller's check. The replay check binds the operation
+    /// ID to `federation.message_queued` and the peer, so a resend returns
+    /// the stored response and queues nothing. The message is queued with
+    /// the checks of
+    /// [`queue_federation_system_message`](Self::queue_federation_system_message),
+    /// under the member as actor, and one `pending` row is written under
+    /// the rumor ID.
+    ///
+    /// # Errors
+    ///
+    /// [`FederationError::UnknownPeer`], [`FederationError::PeerNotTrusted`],
+    /// [`FederationError::DuplicateOutbox`],
+    /// [`FederationError::OperationConflict`] and
+    /// [`FederationError::Database`]. Nothing is written on an error.
+    pub fn queue_memory_remote_request<F>(
+        &mut self,
+        mutation: &Mutation,
+        msg: &NewOutboxMessage,
+        respond: F,
+    ) -> Result<Outcome<OutboxEntry>, FederationError>
+    where
+        F: FnOnce(&OutboxEntry) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let bound = mutation.bound_to(format!("memory-remote:{}", msg.peer));
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::FEDERATION_MESSAGE_QUEUED)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let now = bound.now();
+        let member = Actor::Principal(bound.actor());
+        let entry = queue_outbox(&tx, member, msg, &mutation_detail(&bound), now)?;
+        tx.execute(
+            "INSERT INTO memory_remote_request \
+             (rumor_id, member, peer, state, answer, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'pending', NULL, ?4, ?4)",
+            params![
+                msg.rumor_id,
+                bound.actor().to_string(),
+                msg.peer.to_string(),
+                time_to_sql(now)?,
+            ],
+        )?;
+        let response = respond(&entry);
+        mutation::record(&tx, &bound, action::FEDERATION_MESSAGE_QUEUED, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh {
+            value: entry,
+            response,
+        })
+    }
+
+    /// Stores the answer to a pending remote request, and returns whether
+    /// it was stored.
+    ///
+    /// The row must be `pending`, its peer must be `sender` (the verified
+    /// sender of the answer) and it must have been queued at or after
+    /// `pending_since`, the caller's expiry bound. An answer for an
+    /// unknown rumor, from another node, to a request already answered or
+    /// to one that has expired changes nothing and returns `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails.
+    pub fn record_memory_remote_answer(
+        &mut self,
+        rumor_id: &str,
+        sender: DidNostr,
+        answer: &str,
+        pending_since: UnixTime,
+        now: UnixTime,
+    ) -> Result<bool, DatabaseError> {
+        let tx = self.write()?;
+        let changed = tx.execute(
+            "UPDATE memory_remote_request SET state = 'answered', answer = ?3, updated_at = ?5 \
+             WHERE rumor_id = ?1 AND peer = ?2 AND state = 'pending' AND created_at >= ?4",
+            params![
+                rumor_id,
+                sender.to_string(),
+                answer,
+                time_to_sql(pending_since)?,
+                time_to_sql(now)?,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Returns one remote request by its rumor ID.
+    ///
+    /// Only the member who asked may be shown it; the caller compares
+    /// [`MemoryRemoteRequest::member`] with the signer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
+    pub fn memory_remote_request(
+        &self,
+        rumor_id: &str,
+    ) -> Result<Option<MemoryRemoteRequest>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        fetch_remote(&self.conn, rumor_id)
+    }
+
+    /// Deletes a remote request once its answer has been read by the
+    /// member who asked, and returns whether a row went.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails.
+    pub fn delete_memory_remote_request(
+        &mut self,
+        rumor_id: &str,
+        member: DidNostr,
+    ) -> Result<bool, DatabaseError> {
+        let tx = self.write()?;
+        let deleted = tx.execute(
+            "DELETE FROM memory_remote_request WHERE rumor_id = ?1 AND member = ?2",
+            params![rumor_id, member.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(deleted == 1)
+    }
+
+    /// Deletes at most `batch` executed-request records received before
+    /// `seen_cutoff` and at most `batch` remote requests last changed
+    /// before `remote_cutoff`, whatever their state, returning how many of
+    /// each went.
+    ///
+    /// Call it repeatedly until both counts are below `batch`. The
+    /// controller passes one hour ago and ten minutes ago. `seen_cutoff`
+    /// must be further back than the signed request's freshness window,
+    /// or a pruned request replayed inside the window would run again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails.
+    pub fn prune_memory(
+        &mut self,
+        seen_cutoff: UnixTime,
+        remote_cutoff: UnixTime,
+        batch: usize,
+    ) -> Result<(usize, usize), DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok((0, 0));
+        }
+        let batch = to_sql_int(u64::try_from(batch).map_err(|_| DatabaseError::out_of_range())?)?;
+        let tx = self.write()?;
+        let seen = tx.execute(
+            "DELETE FROM memory_request_seen WHERE rowid IN \
+             (SELECT rowid FROM memory_request_seen WHERE received_at < ?1 \
+              ORDER BY received_at LIMIT ?2)",
+            params![time_to_sql(seen_cutoff)?, batch],
+        )?;
+        let remote = tx.execute(
+            "DELETE FROM memory_remote_request WHERE rowid IN \
+             (SELECT rowid FROM memory_remote_request WHERE updated_at < ?1 \
+              ORDER BY updated_at LIMIT ?2)",
+            params![time_to_sql(remote_cutoff)?, batch],
+        )?;
+        tx.commit()?;
+        Ok((seen, remote))
     }
 }
