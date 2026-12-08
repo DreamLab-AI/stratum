@@ -719,6 +719,33 @@ static FIELDS: &[FieldDescriptor] = &[
         apply_class: ApplyClass::Live,
         rule: None,
     },
+    FieldDescriptor {
+        path: "limits.installations_per_tenant",
+        value_type: ValueType::Integer { min: 1, max: 1024 },
+        default: StaticDefault::Int(16),
+        description: "Largest number of installations one member may hold that are waiting             for consent or active. A further install is refused with 409 member_limit;             withdrawn and removed installations do not count. Lowering it takes nothing             away: a member already above it keeps what they have and cannot add. At least 1             and at most 1024.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.job_min_interval_secs",
+        value_type: ValueType::Integer {
+            min: 300,
+            max: 31_536_000,
+        },
+        default: StaticDefault::Int(300),
+        description: "Smallest gap, in seconds, between two scheduled runs of one             installation. An install or a schedule change whose schedule runs more often is             refused with 409 schedule_too_frequent; an application's manifest may ask for a             larger gap. Raising it changes no existing installation. At least 300 and at             most 31536000 (365 days).",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "runner.max_concurrent_jobs_per_tenant",
+        value_type: ValueType::Integer { min: 1, max: 256 },
+        default: StaticDefault::Int(2),
+        description: "Largest number of job containers one member may have running at             once. A member's further jobs stay pending while other members' jobs are             claimed; the member with the fewest running jobs is served first. A value at or             above runner.max_concurrent_jobs lets one member fill the node. Lowering it             stops no running job. At least 1 and at most 256.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
 ];
 
 #[cfg(test)]
