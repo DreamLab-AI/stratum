@@ -440,7 +440,7 @@ fn mg9_a_node_started_without_grant_sockets_answers_unavailable() {
     );
 }
 
-/// The hourly prune, one pass driven at the node's clock: an executed
+/// The memory prune, one pass driven at the node's clock: an executed
 /// request's record is kept for an hour, so a copy inside the signed
 /// request's minute is never run twice, and is deleted after it.
 #[test]
@@ -462,11 +462,11 @@ fn the_prune_forgets_an_executed_request_after_an_hour() {
     };
 
     s.node().clock.advance(3599);
-    block_on(s.node().handle().prune_federation_now());
+    block_on(s.node().handle().prune_memory_now());
     assert!(!gone(&s), "kept for the hour");
 
     s.node().clock.advance(2);
-    block_on(s.node().handle().prune_federation_now());
+    block_on(s.node().handle().prune_memory_now());
     assert!(gone(&s), "deleted after the hour");
 }
 

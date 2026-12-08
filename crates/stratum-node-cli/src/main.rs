@@ -280,7 +280,8 @@ enum MemoryGrantCommand {
     /// grantee; you hold at most 32. Before asking, it says what a grant
     /// cannot promise: if the peer node holds the grantee's key it is the
     /// grantee, and answers rest in plaintext on the asking node, readable
-    /// by its operator, for up to ten minutes. Prints the grant and the
+    /// by its operator, for about ten minutes (at most eleven) when unread.
+    /// Prints the grant and the
     /// command the grantee runs.
     Create(MemoryGrantArgs),
     /// List your grants, live and revoked, newest first (at most 64).

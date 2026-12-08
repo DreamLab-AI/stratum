@@ -42,8 +42,8 @@ The grantee asks through their own node. Your node checks the grantee's own \
 signature on every request, so the peer node cannot ask in their name \
 without their key; if the peer node holds the grantee's key, it is the \
 grantee. Each answer rests in plaintext on the asking node, where its \
-operator can read it, until the grantee reads it or for at most ten \
-minutes. Revoking stops the next request; an answer already sent is not \
+operator can read it, until the grantee reads it or, unread, for about ten \
+minutes (at most eleven). Revoking stops the next request; an answer already sent is not \
 recalled.";
 
 /// When a grant ends.

@@ -4,7 +4,9 @@
 //!   unwrapping in `stratum-signer` and committing to SQLite with live trust
 //!   enforcement and `(sender, recipient, rumor_id)` deduplication.
 //! - Retention: an hourly prune deletes delivered and received messages older
-//!   than [`RETENTION_SECS`]. A relay replays everything it still holds on
+//!   than [`RETENTION_SECS`]. The memory records of Step 4e have their own
+//!   prune, [`run_memory_prune`], every minute and whether or not this
+//!   worker runs. A relay replays everything it still holds on
 //!   every reconnect and deduplication rests on the stored rows, so an
 //!   inbound wrap older than [`REPLAY_WINDOW_SECS`] (shorter than the
 //!   retention) is refused before it is unwrapped: a pruned message can never
@@ -84,8 +86,7 @@ async fn run_prune(app: App) {
 }
 
 /// One prune pass at the node's clock: messages past [`RETENTION_SECS`],
-/// then the memory request records ([`prune_memory`]), each table in short
-/// batches, each batch its own brief hold of the core lock.
+/// in short batches, each batch its own brief hold of the core lock.
 pub(crate) async fn prune_pass(app: &App) {
     let cutoff = UnixTime::from_secs(app.clock.now().as_secs().saturating_sub(RETENTION_SECS));
     let (mut inbox, mut outbox) = (0usize, 0usize);
@@ -113,14 +114,30 @@ pub(crate) async fn prune_pass(app: &App) {
     if inbox + outbox > 0 {
         tracing::info!(inbox, outbox, "pruned federation messages past retention");
     }
-    prune_memory(app).await;
+}
+
+/// Runs [`prune_memory`] now and then every
+/// [`MEMORY_PRUNE_INTERVAL`](crate::memory::MEMORY_PRUNE_INTERVAL) until
+/// shutdown, on every node: a member can ask a peer without a federation
+/// CA configured, and an answer another member's node sent must not rest
+/// here past its ten minutes for want of the federation worker.
+pub(crate) async fn run_memory_prune(app: App) {
+    let shutdown = app.shutdown.subscribe();
+    loop {
+        prune_memory(&app).await;
+        tokio::select! {
+            () = until_shutdown(shutdown.clone()) => return,
+            () = tokio::time::sleep(app.memory.prune_interval) => {}
+        }
+    }
 }
 
 /// Deletes executed memory request records older than
 /// [`MEMORY_SEEN_SECS`] and the asking side's requests unchanged for
 /// [`MEMORY_REMOTE_ANSWERED_SECS`](stratum_node_core::MEMORY_REMOTE_ANSWERED_SECS),
-/// in short batches (Step 4e).
-async fn prune_memory(app: &App) {
+/// in short batches (Step 4e). Run every minute, so an unread answer is
+/// gone at most a minute after its ten minutes end.
+pub(crate) async fn prune_memory(app: &App) {
     let now = app.clock.now().as_secs();
     let seen_cutoff = UnixTime::from_secs(now.saturating_sub(MEMORY_SEEN_SECS));
     let remote_cutoff =

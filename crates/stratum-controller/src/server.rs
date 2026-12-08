@@ -229,6 +229,7 @@ pub struct ServeOptions {
     federation_ca_file: Option<PathBuf>,
     memory_grant_dir: Option<PathBuf>,
     memory_read_timeout: Duration,
+    memory_prune_interval: Duration,
 }
 
 impl ServeOptions {
@@ -258,6 +259,7 @@ impl ServeOptions {
             federation_ca_file: None,
             memory_grant_dir: None,
             memory_read_timeout: crate::memory::MEMORY_READ_TIMEOUT,
+            memory_prune_interval: crate::memory::MEMORY_PRUNE_INTERVAL,
         }
     }
 
@@ -282,6 +284,17 @@ impl ServeOptions {
     #[must_use]
     pub fn with_memory_read_timeout(mut self, timeout: Duration) -> Self {
         self.memory_read_timeout = timeout;
+        self
+    }
+
+    /// Replaces how often the memory records (executed federated requests,
+    /// and remote requests with their answers) are pruned, every minute
+    /// by default. For tests, which would otherwise wait a minute; the
+    /// `stratumd` binary always uses the default.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_memory_prune_interval(mut self, interval: Duration) -> Self {
+        self.memory_prune_interval = interval;
         self
     }
 
@@ -674,14 +687,22 @@ impl ServerHandle {
     }
 
     /// Runs one pass of the federation worker's hourly prune now, at the
-    /// node's clock: delivered and received messages past retention,
-    /// executed memory request records older than an hour, and remote
-    /// memory requests unchanged for ten minutes. The worker itself runs
-    /// only with `--federation-ca-file`; this is the same pass, for tests
-    /// that drive the clock by hand.
+    /// node's clock: delivered and received messages past retention. The
+    /// worker itself runs only with `--federation-ca-file`; this is the
+    /// same pass, for tests that drive the clock by hand.
     #[doc(hidden)]
     pub async fn prune_federation_now(&self) {
         crate::federation::prune_pass(&self.app).await;
+    }
+
+    /// Runs one pass of the memory prune now, at the node's clock:
+    /// executed memory request records older than an hour, and remote
+    /// memory requests unchanged for ten minutes. The node runs the same
+    /// pass every minute, with or without `--federation-ca-file`; this is
+    /// for tests that drive the clock by hand.
+    #[doc(hidden)]
+    pub async fn prune_memory_now(&self) {
+        crate::federation::prune_memory(&self.app).await;
     }
 
     /// Asks the runner for `GET /v1/info` through the controller's own
@@ -981,6 +1002,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         memory: crate::memory::Memory::new(
             options.memory_grant_dir.clone(),
             options.memory_read_timeout,
+            options.memory_prune_interval,
         ),
         shutdown,
         state_lock: Mutex::new(Some(state_lock)),
@@ -1074,7 +1096,8 @@ fn work_state(options: &ServeOptions) -> Result<(Option<RunnerHandle>, ProxyView
 }
 
 /// Starts every background task: the pod sockets and tasks on a node with
-/// pods, the key sync worker, and the work workers.
+/// pods, the key sync worker, the work workers, the federation worker and
+/// the memory prune.
 fn spawn_background(
     app: &App,
     sockets: Option<PodSockets>,
@@ -1094,6 +1117,11 @@ fn spawn_background(
     let fed_app = app.clone();
     background.push(tokio::spawn(async move {
         crate::federation::run(fed_app).await;
+        Ok(())
+    }));
+    let memory_app = app.clone();
+    background.push(tokio::spawn(async move {
+        crate::federation::run_memory_prune(memory_app).await;
         Ok(())
     }));
     background

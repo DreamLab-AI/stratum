@@ -30,6 +30,11 @@ pub use sidecar::{
 use rate::{RateLimit, GRANT_LIMIT, MEMBER_LIMIT, PEER_LIMIT};
 use sidecar::GrantSidecar;
 
+/// How often the memory records are pruned: every minute, so an answer
+/// unread on the asking node is deleted within a minute of its ten
+/// minutes ending.
+pub(crate) const MEMORY_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// The node's memory grant machinery, held by the application state.
 #[derive(Debug)]
 pub(crate) struct Memory {
@@ -45,12 +50,19 @@ pub(crate) struct Memory {
     pub(crate) member_rate: RateLimit<DidNostr>,
     /// Inbound answers that named no pending request, since start.
     pub(crate) answers_dropped: AtomicU64,
+    /// How often the memory records are pruned.
+    pub(crate) prune_interval: Duration,
 }
 
 impl Memory {
     /// Grant sockets under `grant_dir`, if given, each read bounded by
-    /// `read_timeout`.
-    pub(crate) fn new(grant_dir: Option<PathBuf>, read_timeout: Duration) -> Self {
+    /// `read_timeout`, and the memory records pruned every
+    /// `prune_interval`.
+    pub(crate) fn new(
+        grant_dir: Option<PathBuf>,
+        read_timeout: Duration,
+        prune_interval: Duration,
+    ) -> Self {
         Self {
             sidecar: grant_dir.map(|dir| GrantSidecar::new(dir, read_timeout)),
             peer_rate: RateLimit::new(PEER_LIMIT),
@@ -58,6 +70,7 @@ impl Memory {
             dropped: AtomicU64::new(0),
             member_rate: RateLimit::new(MEMBER_LIMIT),
             answers_dropped: AtomicU64::new(0),
+            prune_interval,
         }
     }
 

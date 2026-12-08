@@ -57,7 +57,10 @@ impl GrantNode {
         Self::start_full(Grants::Enabled, tune)
     }
 
-    fn start_full(grants: Grants, tune: impl FnOnce(ServeOptions) -> ServeOptions) -> Self {
+    pub(crate) fn start_full(
+        grants: Grants,
+        tune: impl FnOnce(ServeOptions) -> ServeOptions,
+    ) -> Self {
         let volume = Volume::new();
         let pod = PodStandIn::start(volume.pods.clone());
         // Short, as a deployment's must be: the socket path is

@@ -24,7 +24,10 @@ struct Asking {
 
 impl Asking {
     fn start() -> Self {
-        let g = GrantNode::start_with(Grants::Disabled);
+        Self::start_on(GrantNode::start_with(Grants::Disabled))
+    }
+
+    fn start_on(g: GrantNode) -> Self {
         let peer = PeerSigner::start();
         active(&g.node, &tenant_a());
         trusted_peer(&g.node, peer.did);
@@ -212,7 +215,7 @@ fn mg30_a_late_answer_is_dropped_and_an_answer_is_read_once() {
     );
 }
 
-/// The hourly prune, one pass driven at the node's clock: a remote
+/// The memory prune, one pass driven at the node's clock: a remote
 /// request unchanged for ten minutes is deleted, and one younger is kept.
 #[test]
 fn the_prune_deletes_a_remote_request_after_ten_minutes() {
@@ -222,14 +225,43 @@ fn the_prune_deletes_a_remote_request_after_ten_minutes() {
     let held = || node.store().memory_remote_request(&rumor).expect("store");
 
     node.clock.advance(599);
-    block_on(node.handle().prune_federation_now());
+    block_on(node.handle().prune_memory_now());
     assert!(held().is_some(), "kept for ten minutes");
     assert_eq!(a.status(&tenant_a(), &rumor).json()["state"], "expired");
 
     node.clock.advance(2);
-    block_on(node.handle().prune_federation_now());
+    block_on(node.handle().prune_memory_now());
     assert!(held().is_none(), "deleted after ten minutes");
     assert_eq!(a.status(&tenant_a(), &rumor).status, 404);
+}
+
+/// MG30, at rest: an answer nobody reads is deleted from the asking
+/// node's store about ten minutes after it arrived, by the node's own
+/// periodic memory prune, which runs on a node with no federation CA
+/// (none of these test nodes has one) and with no pass driven by hand.
+/// Positive control: the answer is still stored at 599 seconds.
+#[test]
+fn an_unread_answer_is_deleted_by_the_periodic_prune_without_a_federation_ca() {
+    let tick = std::time::Duration::from_millis(50);
+    let a = Asking::start_on(GrantNode::start_full(Grants::Disabled, move |options| {
+        options.with_memory_prune_interval(tick)
+    }));
+    let node = a.node();
+    let rumor = a.ask(&tenant_a());
+    a.answer_from(&a.peer, &rumor, &ok_answer());
+    let held = || node.store().memory_remote_request(&rumor).expect("store");
+    assert!(held().is_some_and(|row| row.answer.is_some()), "answered");
+
+    node.clock.advance(599);
+    std::thread::sleep(tick * 6);
+    assert!(held().is_some(), "kept for ten minutes");
+
+    node.clock.advance(2);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while held().is_some() && std::time::Instant::now() < deadline {
+        std::thread::sleep(tick);
+    }
+    assert!(held().is_none(), "the unread answer is gone from the store");
 }
 
 /// The remote route's refusals: egress off, a peer not trusted for
