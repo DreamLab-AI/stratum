@@ -391,6 +391,7 @@ pub use directory::{
 };
 pub use fsutil::ReadFileError;
 pub use listener::{MAX_CONNECTIONS, REQUEST_BODY_TIMEOUT, REQUEST_HEAD_TIMEOUT};
+pub use memory::{MAX_GRANT_DIR_BYTES, MAX_MEMORY_READS, MEMORY_READ_TIMEOUT};
 pub use pod::{FreeSpace, ManualFreeSpace, StatvfsFreeSpace, PINNED_POD_VERSION};
 pub use podarchive::{PodArchiveError, PodArchiveFacts, MAX_POD_ENTRIES};
 pub use projection::{ProjectionError, CONFIG_FILE_NAME, PROJECTION_REPAIRED_ACTION};

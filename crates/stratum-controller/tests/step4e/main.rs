@@ -8,7 +8,9 @@
 //! |---|---|
 //! | `common` | the Step 2 harness (`tests/step2/common.rs`), included as is |
 //! | `support` | a node with memory grants, peers and grant bodies |
+//! | `peer` | a peer node's signer, a stand-in grant socket, signed requests |
 //! | `grants` | the grant routes: MG1 to MG7, MG9 |
+//! | `answer` | the granting node's answer: MG11 to MG18, MG20 to MG24 |
 
 #[path = "../step2/common.rs"]
 #[expect(
@@ -17,5 +19,7 @@
 )]
 mod common;
 
+mod answer;
 mod grants;
+mod peer;
 mod support;

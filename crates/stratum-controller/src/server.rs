@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use stratum_node_core::DidNostr;
+use stratum_node_core::{DidNostr, SignedEvent};
 use stratum_signer::wire::{CreateKeyRequest, LeaseId};
 use stratum_store::{Actor, ConfirmedKeyState, KeyConfirmation, NewAppKey, Store};
 use tokio::sync::{broadcast, watch, Notify};
@@ -228,6 +228,7 @@ pub struct ServeOptions {
     app_key_fault: Option<AppKeyFault>,
     federation_ca_file: Option<PathBuf>,
     memory_grant_dir: Option<PathBuf>,
+    memory_read_timeout: Duration,
 }
 
 impl ServeOptions {
@@ -256,6 +257,7 @@ impl ServeOptions {
             app_key_fault: None,
             federation_ca_file: None,
             memory_grant_dir: None,
+            memory_read_timeout: crate::memory::MEMORY_READ_TIMEOUT,
         }
     }
 
@@ -263,10 +265,23 @@ impl ServeOptions {
     /// member's read-only memory grant socket is
     /// `<dir>/<member hex>/memory-grant.sock`. Without it, grant creation
     /// is refused and every federated memory request answers
-    /// `unavailable`.
+    /// `unavailable`. The directory must be at most
+    /// [`MAX_GRANT_DIR_BYTES`](crate::MAX_GRANT_DIR_BYTES) (24) bytes long,
+    /// such as `/run/stratum-mg`, so the socket path fits a Unix socket
+    /// address; [`start`] refuses a longer one.
     #[must_use]
     pub fn with_memory_grant_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.memory_grant_dir = Some(dir.into());
+        self
+    }
+
+    /// Replaces the deadline of one read through a grant socket,
+    /// [`MEMORY_READ_TIMEOUT`](crate::MEMORY_READ_TIMEOUT) (10 s) by
+    /// default. For tests, which would otherwise wait ten seconds; the
+    /// `stratumd` binary always uses the default.
+    #[must_use]
+    pub fn with_memory_read_timeout(mut self, timeout: Duration) -> Self {
+        self.memory_read_timeout = timeout;
         self
     }
 
@@ -646,6 +661,18 @@ impl ServerHandle {
         self.app.runner().map(RunnerHandle::socket)
     }
 
+    /// Hands one inbound federation gift wrap to the node exactly as its
+    /// relay subscription would, and returns once it is committed and, if
+    /// it carries a memory request (Step 4e), once that request is answered
+    /// or dropped. The node needs no relay or federation CA for this: it is
+    /// the seam the two-node tests use in place of a relay.
+    #[doc(hidden)]
+    pub async fn receive_federation_wrap(&self, wrap: SignedEvent) {
+        if let Some(work) = crate::federation::receive(&self.app, wrap).await {
+            work.run(&self.app).await;
+        }
+    }
+
     /// Asks the runner for `GET /v1/info` through the controller's own
     /// runner handle (Step 3b-2), or `None` when the node runs no work. For
     /// diagnostics and tests.
@@ -902,6 +929,11 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         );
     }
     let federation_tls = load_federation_tls(options.federation_ca_file.as_deref())?;
+    if let Some(dir) = &options.memory_grant_dir {
+        if !crate::memory::sidecar::grant_dir_fits(dir) {
+            return Err(BootError::MemoryGrantDirTooLong);
+        }
+    }
     let (shutdown, _) = watch::channel(false);
     let (runner, proxy_view) = work_state(&options)?;
     let (pods, sockets) = pod_setup
@@ -935,7 +967,10 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         session_revocations: broadcast::channel(64).0,
         federation_tls,
         federation_wake: Arc::new(Notify::new()),
-        memory: crate::memory::Memory::new(options.memory_grant_dir.clone()),
+        memory: crate::memory::Memory::new(
+            options.memory_grant_dir.clone(),
+            options.memory_read_timeout,
+        ),
         shutdown,
         state_lock: Mutex::new(Some(state_lock)),
     }));

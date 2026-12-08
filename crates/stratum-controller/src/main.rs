@@ -118,7 +118,9 @@ struct ServeArgs {
     /// The directory of the members' read-only memory grant sockets, each
     /// at DIR/MEMBER-HEX/memory-grant.sock (Step 4e). Without it,
     /// memory grants are refused and federated memory requests answer
-    /// unavailable. Never mount it into a workspace.
+    /// unavailable. At most 24 bytes long (for example /run/stratum-mg), so
+    /// the socket path fits a Unix socket address. Never mount it into a
+    /// workspace.
     #[arg(long)]
     memory_grant_dir: Option<PathBuf>,
     /// Debug-only file-backed test clock for end-to-end suites.

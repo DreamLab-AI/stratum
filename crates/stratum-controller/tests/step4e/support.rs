@@ -1,7 +1,10 @@
 //! A node with memory grants: the grant socket directory, federation
 //! egress on, peers added by the administrator, and grant bodies.
 
+use std::path::PathBuf;
+
 use serde_json::{json, Value};
+use stratum_controller::ServeOptions;
 use stratum_node_core::{DidNostr, NostrSecretKey, MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND};
 
 use crate::common::{admin, bind, key, op, Node, PodStandIn, Resp, Start, Volume};
@@ -34,6 +37,8 @@ pub(crate) enum Grants {
 /// `Enabled`, a memory grant socket directory.
 pub(crate) struct GrantNode {
     pub(crate) node: Node,
+    pub(crate) grant_dir: PathBuf,
+    _grant_tmp: tempfile::TempDir,
     _pod: PodStandIn,
     _volume: Volume,
 }
@@ -44,13 +49,25 @@ impl GrantNode {
     }
 
     pub(crate) fn start_with(grants: Grants) -> Self {
+        Self::start_full(grants, |options| options)
+    }
+
+    /// A node with memory grants and `tune` applied to its options.
+    pub(crate) fn start_tuned(tune: impl FnOnce(ServeOptions) -> ServeOptions) -> Self {
+        Self::start_full(Grants::Enabled, tune)
+    }
+
+    fn start_full(grants: Grants, tune: impl FnOnce(ServeOptions) -> ServeOptions) -> Self {
         let volume = Volume::new();
         let pod = PodStandIn::start(volume.pods.clone());
-        let grant_dir = volume.dir.path().join("memory-grant");
-        std::fs::create_dir_all(&grant_dir).expect("grant directory");
-        let dir = grant_dir;
+        // Short, as a deployment's must be: the socket path is
+        // `<dir>/<64 hex>/memory-grant.sock` and must fit a socket address.
+        let grant_tmp = short_dir();
+        let grant_dir = grant_tmp.path().to_path_buf();
+        let dir = grant_dir.clone();
         let node = Start::new(&volume, &pod)
             .tune(move |options| {
+                let options = tune(options);
                 if grants == Grants::Enabled {
                     options.with_memory_grant_dir(dir)
                 } else {
@@ -65,6 +82,8 @@ impl GrantNode {
         );
         Self {
             node,
+            grant_dir,
+            _grant_tmp: grant_tmp,
             _pod: pod,
             _volume: volume,
         }
@@ -163,4 +182,38 @@ pub(crate) fn revoke(node: &Node, key: &NostrSecretKey, grant: &str) -> Resp {
         &format!("/api/v1/memory/grants/{grant}/revoke"),
         &json!({"node": node.did.to_string(), "operation_id": op("revoke")}),
     )
+}
+
+/// A fresh directory under `/tmp`, short enough to hold grant sockets
+/// whatever `TMPDIR` is; removed when dropped.
+fn short_dir() -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("mg")
+        .tempdir_in("/tmp")
+        .expect("short temporary directory");
+    assert!(
+        dir.path().as_os_str().len() <= stratum_controller::MAX_GRANT_DIR_BYTES,
+        "{} is too long for a grant socket directory",
+        dir.path().display()
+    );
+    dir
+}
+
+/// The administrator applies `changes` on the head revision.
+pub(crate) fn apply(node: &Node, changes: &[Value]) {
+    let head = node.admin_get(&admin(), "/api/v1/config").json()["head_revision"]
+        .as_u64()
+        .expect("head");
+    let body = json!({
+        "node": node.did.to_string(),
+        "operation_id": op("apply"),
+        "base_revision": head,
+        "changes": changes,
+    });
+    let applied = node.admin_post(
+        &admin(),
+        "/api/v1/config/apply",
+        body.to_string().as_bytes(),
+    );
+    assert_eq!(applied.status, 200, "apply: {}", applied.text());
 }

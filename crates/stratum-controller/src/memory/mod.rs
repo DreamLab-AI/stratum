@@ -2,30 +2,58 @@
 //!
 //! The granting node's controller is the single enforcement point. A
 //! member's grant is a row in the store made by their own signed request
-//! (`api/memory.rs`).
+//! (`api/memory.rs`); a federated request is checked against it
+//! ([`answer`]) and read through the member's read-only grant socket
+//! ([`sidecar`]), which cannot write, cannot read an unnamed namespace
+//! and bounds its own output.
 //!
-//! Without `--memory-grant-dir` the node has no grant sockets, and grant
-//! creation is refused.
+//! Without `--memory-grant-dir` the node has no grant sockets: grant
+//! creation is refused and every federated request that reaches the read
+//! answers `unavailable`.
+
+pub(crate) mod answer;
+pub(crate) mod rate;
+pub(crate) mod sidecar;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+use stratum_node_core::{DidNostr, EventId};
+
+pub use sidecar::{MAX_GRANT_DIR_BYTES, MAX_MEMORY_READS, MEMORY_READ_TIMEOUT};
+
+use rate::{RateLimit, GRANT_LIMIT, PEER_LIMIT};
+use sidecar::GrantSidecar;
 
 /// The node's memory grant machinery, held by the application state.
 #[derive(Debug)]
 pub(crate) struct Memory {
-    /// The directory of the members' grant sockets, when
-    /// `--memory-grant-dir` was given.
-    grant_dir: Option<PathBuf>,
+    /// The grant sockets, when `--memory-grant-dir` was given.
+    pub(crate) sidecar: Option<GrantSidecar>,
+    /// Requests a minute per peer (step 5); over it, dropped unanswered.
+    pub(crate) peer_rate: RateLimit<DidNostr>,
+    /// Reads a minute per grant (step 13); over it, `busy`.
+    pub(crate) grant_rate: RateLimit<EventId>,
+    /// Requests dropped by the peer rate since start, for the log.
+    pub(crate) dropped: AtomicU64,
 }
 
 impl Memory {
-    /// Grant sockets under `grant_dir`, if given.
-    pub(crate) fn new(grant_dir: Option<PathBuf>) -> Self {
-        Self { grant_dir }
+    /// Grant sockets under `grant_dir`, if given, each read bounded by
+    /// `read_timeout`.
+    pub(crate) fn new(grant_dir: Option<PathBuf>, read_timeout: Duration) -> Self {
+        Self {
+            sidecar: grant_dir.map(|dir| GrantSidecar::new(dir, read_timeout)),
+            peer_rate: RateLimit::new(PEER_LIMIT),
+            grant_rate: RateLimit::new(GRANT_LIMIT),
+            dropped: AtomicU64::new(0),
+        }
     }
 
     /// The directory of the grant sockets, when memory grants are enabled
     /// on this node.
     pub(crate) fn grant_dir(&self) -> Option<&Path> {
-        self.grant_dir.as_deref()
+        self.sidecar.as_ref().map(GrantSidecar::dir)
     }
 }

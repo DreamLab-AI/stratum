@@ -1,0 +1,535 @@
+//! The granting node's answer to a federated request: MG11 to MG18 and
+//! MG20 to MG24. The peer is a real signer of its own, so every request
+//! is a real gift wrap sealed by the peer's node key and every answer is
+//! opened with it; the member's memory is a stand-in grant socket.
+
+use std::sync::{mpsc, Arc, Mutex};
+
+use serde_json::{json, Value};
+use stratum_node_core::{MemoryAnswerStatus, NostrSecretKey};
+
+use crate::common::{active, admin, key, operation_body, tenant_a, tenant_b, Node, ORIGIN};
+use crate::peer::{
+    answers, deliver, retrieve, rows, search, Behaviour, Opened, PeerSigner, Signed, StandIn,
+};
+use crate::support::{create_grant, grant_body, grantee, revoke, trusted_peer, GrantNode};
+
+/// A node with tenant A active, a real peer trusted for memory, A's grant
+/// of `notes` to the grantee on that peer, and A's stand-in grant socket.
+struct Granting {
+    g: GrantNode,
+    peer: PeerSigner,
+    socket: StandIn,
+    grant: String,
+}
+
+impl Granting {
+    fn start(behaviour: Behaviour) -> Self {
+        Self::start_on(GrantNode::start(), behaviour)
+    }
+
+    fn start_on(g: GrantNode, behaviour: Behaviour) -> Self {
+        let peer = PeerSigner::start();
+        active(&g.node, &tenant_a());
+        trusted_peer(&g.node, peer.did);
+        let made = create_grant(
+            &g.node,
+            &tenant_a(),
+            &grant_body(&g.node, peer.did, grantee().public(), &["notes"]),
+        );
+        assert_eq!(made.status, 200, "grant: {}", made.text());
+        let grant = made.json()["grant_id"].as_str().expect("id").to_owned();
+        let socket = StandIn::start(&g.grant_dir, tenant_a().public(), behaviour);
+        Self {
+            g,
+            peer,
+            socket,
+            grant,
+        }
+    }
+
+    fn node(&self) -> &Node {
+        &self.g.node
+    }
+
+    /// A search body from the peer for A's `namespace`.
+    fn search(&self, namespace: &str) -> Value {
+        search(
+            self.node().did,
+            self.peer.did,
+            tenant_a().public(),
+            namespace,
+        )
+    }
+
+    /// Sends `content` in a fresh rumor; returns the answers naming it and
+    /// the rumor ID.
+    fn send(&self, content: String) -> (Vec<Opened>, String) {
+        let (wrap, rumor) = self
+            .peer
+            .request(self.node().did, content, self.node().now());
+        deliver(self.node(), &wrap);
+        let named = answers(self.node(), &self.peer)
+            .into_iter()
+            .filter(|opened| opened.tag("e") == Some(rumor.as_str()))
+            .collect();
+        (named, rumor)
+    }
+
+    /// Sends the grantee's ordinary signed request for `body`; returns the
+    /// one answer. The clock then moves on a second: the same body signed
+    /// in the same second is the same signed request, which the node runs
+    /// once (MG15).
+    fn ask(&self, body: &Value) -> Opened {
+        let content = Signed::new(&grantee(), body, self.node().now()).content();
+        let (mut new, _) = self.send(content);
+        self.node().clock.advance(1);
+        assert_eq!(new.len(), 1, "one answer: {new:?}");
+        new.remove(0)
+    }
+
+    /// The `memory_grant.*` audit records, oldest first.
+    fn memory_audit(&self) -> Vec<(String, std::collections::BTreeMap<String, String>)> {
+        self.node()
+            .store()
+            .audit_entries(0, 100_000)
+            .expect("audit")
+            .into_iter()
+            .filter(|entry| entry.record().action().starts_with("memory_grant."))
+            .map(|entry| {
+                (
+                    entry.record().action().to_owned(),
+                    entry.record().detail().clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn status(opened: &Opened) -> MemoryAnswerStatus {
+    opened.answer.status
+}
+
+fn suspend(node: &Node, key: &NostrSecretKey) {
+    let r = node.admin_post(
+        &admin(),
+        &format!("/api/v1/members/{}/suspend", key.public().to_hex()),
+        &operation_body(node, "suspend"),
+    );
+    assert_eq!(r.status, 200, "suspend: {}", r.text());
+}
+
+fn resume(node: &Node, key: &NostrSecretKey) {
+    let r = node.admin_post(
+        &admin(),
+        &format!("/api/v1/members/{}/resume", key.public().to_hex()),
+        &operation_body(node, "resume"),
+    );
+    assert_eq!(r.status, 200, "resume: {}", r.text());
+}
+
+/// MG11: a request from a trusted peer, signed by the grantee, for a
+/// granted namespace, yields an answer rumor naming the request with
+/// `status: ok`, carrying the rows the grant socket returned, and a
+/// retrieve carries the value.
+#[test]
+fn mg11_a_granted_request_is_answered_ok_naming_the_request() {
+    let s = Granting::start(Behaviour::Body(rows(&[
+        ("notes", "plan"),
+        ("notes", "risks"),
+    ])));
+    let content = Signed::new(&grantee(), &s.search("notes"), s.node().now()).content();
+    let (new, rumor) = s.send(content);
+    assert_eq!(new.len(), 1);
+    let answer = &new[0];
+    assert_eq!(answer.tag("e"), Some(rumor.as_str()), "names the request");
+    assert_eq!(answer.tag("p"), Some(s.peer.did.to_hex().as_str()));
+    assert_eq!(status(answer), MemoryAnswerStatus::Ok);
+    assert!(!answer.answer.truncated);
+    let keys: Vec<&str> = answer
+        .answer
+        .results
+        .iter()
+        .map(|r| r.key.as_str())
+        .collect();
+    assert_eq!(keys, ["plan", "risks"]);
+    assert_eq!(
+        answer.answer.results[0].snippet.as_deref(),
+        Some("about plan")
+    );
+    let calls = s.socket.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["params"]["name"], "memory_search");
+    assert_eq!(
+        calls[0]["params"]["arguments"],
+        json!({"query": "release plan", "namespace": "notes", "limit": 5})
+    );
+}
+
+#[test]
+fn mg11_a_retrieve_carries_the_value() {
+    let s = Granting::start(Behaviour::Body(json!({
+        "success": true, "found": true, "namespace": "notes", "key": "plan",
+        "value": "ship on Friday", "truncated": false, "value_bytes": 14
+    })));
+    let body = retrieve(
+        s.node().did,
+        s.peer.did,
+        tenant_a().public(),
+        "notes",
+        "plan",
+    );
+    let answer = s.ask(&body);
+    assert_eq!(status(&answer), MemoryAnswerStatus::Ok);
+    assert_eq!(answer.answer.results.len(), 1);
+    assert_eq!(
+        answer.answer.results[0].value.as_deref(),
+        Some("ship on Friday")
+    );
+    assert_eq!(s.socket.calls()[0]["params"]["name"], "memory_retrieve");
+}
+
+/// MG12: a request signed by a key other than the grantee, covering
+/// another URL or method, or whose body hash differs, answers `refused`
+/// and reads nothing.
+#[test]
+fn mg12_a_wrong_signer_url_method_or_body_is_refused_and_reads_nothing() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    let body = s.search("notes");
+    let now = s.node().now();
+    let other = key(0x45);
+    let signer = grantee();
+    let mut wrong_url = Signed::new(&signer, &body, now);
+    wrong_url.url = format!("{ORIGIN}/api/v1/memory/grants");
+    let mut wrong_method = Signed::new(&signer, &body, now);
+    wrong_method.method = "PUT";
+    let mut other_body = body.clone();
+    other_body["namespace"] = json!("private");
+    let swapped = Signed::new(&grantee(), &body, now).content_with(&other_body.to_string());
+    for content in [
+        Signed::new(&other, &body, now).content(),
+        wrong_url.content(),
+        wrong_method.content(),
+        swapped,
+    ] {
+        let (new, _) = s.send(content);
+        assert_eq!(new.len(), 1);
+        assert_eq!(status(&new[0]), MemoryAnswerStatus::Refused);
+    }
+    assert_eq!(s.socket.calls().len(), 0, "nothing read");
+    let answer = s.ask(&body);
+    assert_eq!(status(&answer), MemoryAnswerStatus::Ok, "positive control");
+    assert_eq!(s.socket.calls().len(), 1);
+}
+
+/// MG13: a request signed more than 60 seconds before or after the node's
+/// time answers `stale` and reads nothing.
+#[test]
+fn mg13_a_request_outside_the_minute_answers_stale() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    let body = s.search("notes");
+    let now = s.node().now();
+    for at in [now - 61, now + 61] {
+        let (new, _) = s.send(Signed::new(&grantee(), &body, at).content());
+        assert_eq!(status(&new[0]), MemoryAnswerStatus::Stale, "signed at {at}");
+    }
+    assert_eq!(s.socket.calls().len(), 0);
+    for at in [now - 60, now + 60] {
+        let (new, _) = s.send(Signed::new(&grantee(), &body, at).content());
+        assert_eq!(status(&new[0]), MemoryAnswerStatus::Ok, "edge {at}");
+    }
+}
+
+/// MG14: a body naming another node, or a peer other than the verified
+/// sender, answers `refused`.
+#[test]
+fn mg14_a_body_bound_to_another_node_or_peer_is_refused() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    let elsewhere = key(0x70).public();
+    let mut other_node = s.search("notes");
+    other_node["node"] = json!(elsewhere.to_string());
+    let mut other_peer = s.search("notes");
+    other_peer["peer"] = json!(elsewhere.to_string());
+    for body in [other_node, other_peer] {
+        assert_eq!(status(&s.ask(&body)), MemoryAnswerStatus::Refused, "{body}");
+    }
+    assert_eq!(s.socket.calls().len(), 0);
+    assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
+}
+
+/// MG15: the same signed request in a second rumor is neither executed
+/// nor answered.
+#[test]
+fn mg15_the_same_signed_request_in_a_second_rumor_is_not_run_again() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    let content = Signed::new(&grantee(), &s.search("notes"), s.node().now()).content();
+    let (first, first_rumor) = s.send(content.clone());
+    assert_eq!(status(&first[0]), MemoryAnswerStatus::Ok);
+    s.node().clock.advance(1);
+    let (second, second_rumor) = s.send(content);
+    assert_ne!(first_rumor, second_rumor, "a different rumor");
+    assert_eq!(second.len(), 0, "no second answer");
+    assert_eq!(s.socket.calls().len(), 1, "read once");
+    let reasons: Vec<String> = s
+        .memory_audit()
+        .into_iter()
+        .filter(|(action, _)| action == "memory_grant.refused")
+        .map(|(_, detail)| detail["reason"].clone())
+        .collect();
+    assert_eq!(reasons, ["replay"]);
+}
+
+/// MG16: an expired grant, a revoked grant, a suspended grantor, an
+/// unknown grantor and an ungranted namespace each answer the same bytes,
+/// and nothing is read.
+#[test]
+fn mg16_every_missing_permission_answers_the_same_bytes() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    let node = s.node();
+    let mut contents: Vec<String> = Vec::new();
+
+    contents.push(s.ask(&s.search("private")).rumor.content);
+    let mut unknown = s.search("notes");
+    unknown["grantor"] = json!(tenant_b().public().to_string());
+    contents.push(s.ask(&unknown).rumor.content);
+
+    suspend(node, &tenant_a());
+    contents.push(s.ask(&s.search("notes")).rumor.content);
+    resume(node, &tenant_a());
+    let resumed = s.ask(&s.search("notes"));
+    assert_eq!(status(&resumed), MemoryAnswerStatus::Ok, "works on resume");
+
+    node.clock.advance(3600);
+    contents.push(s.ask(&s.search("notes")).rumor.content);
+    node.clock.set(node.now() - 3601);
+    assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
+
+    let revoked = revoke(node, &tenant_a(), &s.grant);
+    assert_eq!(revoked.status, 200);
+    contents.push(s.ask(&s.search("notes")).rumor.content);
+
+    assert_eq!(contents.len(), 5);
+    assert!(
+        contents
+            .iter()
+            .all(|c| c == r#"{"v":1,"status":"refused"}"#),
+        "{contents:?}"
+    );
+    assert_eq!(
+        s.socket.calls().len(),
+        2,
+        "only the two positive controls read"
+    );
+}
+
+/// MG17: a grant revoked, or a grantor suspended, while the read runs
+/// yields `refused`, and what was read is not sent.
+#[test]
+fn mg17_a_grant_gone_during_the_read_answers_refused() {
+    for change in ["revoke", "suspend"] {
+        let (entered_tx, entered) = mpsc::sync_channel(1);
+        let (release_tx, release) = mpsc::channel();
+        let s = Granting::start(Behaviour::Gate {
+            body: rows(&[("notes", "plan")]),
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release)),
+        });
+        let content = Signed::new(&grantee(), &s.search("notes"), s.node().now()).content();
+        let (wrap, _) = s.peer.request(s.node().did, content, s.node().now());
+        std::thread::scope(|scope| {
+            let delivery = scope.spawn(|| deliver(s.node(), &wrap));
+            entered.recv().expect("the read started");
+            match change {
+                "revoke" => assert_eq!(revoke(s.node(), &tenant_a(), &s.grant).status, 200),
+                _ => suspend(s.node(), &tenant_a()),
+            }
+            release_tx.send(()).expect("release");
+            delivery.join().expect("delivered");
+        });
+        let sent = answers(s.node(), &s.peer);
+        assert_eq!(sent.len(), 1, "{change}");
+        assert_eq!(status(&sent[0]), MemoryAnswerStatus::Refused, "{change}");
+        assert_eq!(sent[0].answer.results.len(), 0);
+        assert!(
+            !sent[0].rumor.content.contains("plan"),
+            "the read is discarded"
+        );
+        let audit = s.memory_audit();
+        assert!(audit
+            .iter()
+            .all(|(action, _)| action != "memory_grant.read"));
+        assert!(audit
+            .iter()
+            .any(|(_, detail)| detail.get("reason").map(String::as_str) == Some("grant_gone")));
+    }
+}
+
+/// MG18: with egress off, a request is neither read nor answered, and the
+/// refusal is audited.
+#[test]
+fn mg18_with_egress_off_nothing_is_read_or_answered() {
+    let g = GrantNode::start();
+    let s = Granting::start_on(g, Behaviour::Body(rows(&[("notes", "plan")])));
+    let change = json!({"path": "federation.egress_enabled", "value": false});
+    crate::support::apply(s.node(), &[change]);
+    let content = Signed::new(&grantee(), &s.search("notes"), s.node().now()).content();
+    let (new, _) = s.send(content);
+    assert_eq!(new.len(), 0, "no answer");
+    assert_eq!(s.socket.calls().len(), 0, "no read");
+    let reasons: Vec<String> = s
+        .memory_audit()
+        .into_iter()
+        .filter_map(|(_, detail)| detail.get("reason").cloned())
+        .collect();
+    assert_eq!(reasons, ["egress"]);
+
+    crate::support::apply(
+        s.node(),
+        &[json!({"path": "federation.egress_enabled", "value": true})],
+    );
+    assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
+}
+
+/// MG21: a grant socket that is absent or reports an error yields
+/// `unavailable`.
+#[test]
+fn mg21_an_absent_or_failing_grant_socket_answers_unavailable() {
+    let s = Granting::start(Behaviour::Error);
+    assert_eq!(
+        status(&s.ask(&s.search("notes"))),
+        MemoryAnswerStatus::Unavailable
+    );
+    assert_eq!(s.socket.calls().len(), 1, "it was asked");
+
+    let g = GrantNode::start();
+    let absent = Granting::start_on(g, Behaviour::Body(rows(&[])));
+    std::fs::remove_file(
+        absent
+            .g
+            .grant_dir
+            .join(tenant_a().public().to_hex())
+            .join("memory-grant.sock"),
+    )
+    .expect("remove the socket");
+    assert_eq!(
+        status(&absent.ask(&absent.search("notes"))),
+        MemoryAnswerStatus::Unavailable
+    );
+}
+
+/// MG21: a grant socket slower than the deadline yields `unavailable`.
+#[test]
+fn mg21_a_slow_grant_socket_answers_unavailable() {
+    let g = GrantNode::start_tuned(|options| {
+        options.with_memory_read_timeout(std::time::Duration::from_millis(300))
+    });
+    let s = Granting::start_on(g, Behaviour::Hang);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        status(&s.ask(&s.search("notes"))),
+        MemoryAnswerStatus::Unavailable
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// MG22: an answered request writes one `memory_grant.read` record with
+/// the grant, grantee, peer, operation, namespace and count, and no
+/// query, key or content.
+#[test]
+fn mg22_an_answered_read_is_audited_without_its_content() {
+    let s = Granting::start(Behaviour::Body(rows(&[
+        ("notes", "plan"),
+        ("notes", "risks"),
+    ])));
+    let answer = s.ask(&s.search("notes"));
+    assert_eq!(status(&answer), MemoryAnswerStatus::Ok);
+    let reads: Vec<_> = s
+        .memory_audit()
+        .into_iter()
+        .filter(|(action, _)| action == "memory_grant.read")
+        .collect();
+    assert_eq!(reads.len(), 1);
+    let detail = &reads[0].1;
+    assert_eq!(detail["grant"], s.grant);
+    assert_eq!(detail["grantee"], grantee().public().to_string());
+    assert_eq!(detail["grantor"], tenant_a().public().to_string());
+    assert_eq!(detail["peer"], s.peer.did.to_string());
+    assert_eq!(detail["op"], "search");
+    assert_eq!(detail["namespace"], "notes");
+    assert_eq!(detail["results"], "2");
+    let text = format!("{detail:?}");
+    for secret in ["release plan", "about plan", "risks"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+}
+
+/// MG23: the inbox row for a memory request has empty content, and the
+/// administrator's listing shows the row with empty content.
+#[test]
+fn mg23_the_inbox_keeps_no_memory_content() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    let answer = s.ask(&s.search("notes"));
+    assert_eq!(status(&answer), MemoryAnswerStatus::Ok);
+    let inbox = s.node().store().federation_inbox(100).expect("inbox");
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].content, "");
+    let listing = s.node().admin_get(&admin(), "/api/v1/federation/messages");
+    assert_eq!(listing.status, 200);
+    let text = listing.text();
+    assert!(
+        !text.contains("release plan") && !text.contains("about plan"),
+        "{text}"
+    );
+    assert_eq!(listing.json()["inbox"][0]["content"], "");
+}
+
+/// MG24: a row from a namespace the request did not name never reaches
+/// the asker, even if the grant socket returns it.
+#[test]
+fn mg24_no_answer_names_a_namespace_the_request_did_not() {
+    let s = Granting::start(Behaviour::Body(rows(&[
+        ("notes", "plan"),
+        ("private", "diary"),
+    ])));
+    let answer = s.ask(&s.search("notes"));
+    assert_eq!(status(&answer), MemoryAnswerStatus::Ok);
+    assert!(answer.answer.results.iter().all(|r| r.namespace == "notes"));
+    assert!(!answer.rumor.content.contains("private"));
+    assert!(!answer.rumor.content.contains("diary"));
+    assert_eq!(
+        answer.answer.results.len(),
+        1,
+        "positive control: the granted row"
+    );
+}
+
+/// MG20, end to end: a retrieve value at the bound, made of characters
+/// JSON escapes, arrives cut to fit with its stored length.
+#[test]
+fn mg20_a_long_escaped_value_arrives_cut_to_the_content_limit() {
+    let value = "\"".repeat(3000);
+    let s = Granting::start(Behaviour::Body(json!({
+        "success": true, "found": true, "namespace": "notes", "key": "plan",
+        "value": value, "truncated": true, "value_bytes": 7000
+    })));
+    let body = retrieve(
+        s.node().did,
+        s.peer.did,
+        tenant_a().public(),
+        "notes",
+        "plan",
+    );
+    let answer = s.ask(&body);
+    assert_eq!(status(&answer), MemoryAnswerStatus::Ok);
+    assert!(answer.rumor.content.len() <= 4096);
+    assert!(answer.answer.truncated);
+    assert_eq!(answer.answer.results[0].value_bytes, Some(7000));
+    assert_ne!(
+        answer.answer.results[0]
+            .value
+            .as_deref()
+            .unwrap_or("")
+            .len(),
+        0
+    );
+}
