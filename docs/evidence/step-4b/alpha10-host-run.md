@@ -66,6 +66,7 @@ More cases were run inside the same workspace, and the faults found were fixed a
 | D16, the store back | `flush` still reported the record as not stored, although a search found it in the store. The store was a `stratum-memory` from before `0.1.0-alpha.9`, whose answers carry no `success`; the recorder does not count such an answer. | version skew, not a recorder fault |
 | **S12**, limit | An `add` with the skill limit lowered to 0 exited 3 with a message naming the limit, and the index was unchanged. | that part passed |
 | **T29**, part | `stratum-sessions apply` and `list` work on the image's tmux 3.3a. The crate's own tmux tests were not run there. | part |
+| **T28**, part | A member declaration adding one tab took effect at once with `stratum-sessions apply` (nine tabs, the new one marked `member`). A malformed member file did not stop an apply (exit 0, the node tabs kept) and the member's running tab was left open and reported as drift. With the file removed the list was the eight node tabs again. Not checked across a worker restart, and `--reorder` was not run. | part |
 | Persistence | The workspace and its eight tabs survived the node's restart for alpha.11; a new attach found them as they were. | observed |
 
 What the pass found:
@@ -74,4 +75,4 @@ What the pass found:
 - **Which process serves a member's socket matters more than which image is installed.** On this node one member's socket was served by an older host-run `stratum-memory` bridged to the shared corpus, not by that member's container. Starting an upgraded container on the same path silently moved the member's memory tool to a different, nearly empty database. It was put back within minutes. An upgrade of memory sidecars has to begin by asking each socket what serves it.
 - The test record and its spool file were removed afterwards.
 
-Still not run: a real decline end to end (D15), isolation from a job and another member (D17), M7, M8 against a released sidecar, P9, S12's linking half, T28, T30, T31, the slot wipe of member directories, the gateway and meta.
+Still not run: a real decline end to end (D15), isolation from a job and another member (D17), M7, M8 against a released sidecar, P9, S12's linking half, T28 across a restart, T30, T31, the slot wipe of member directories, the gateway and meta.
