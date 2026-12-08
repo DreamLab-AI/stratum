@@ -74,8 +74,15 @@ time = { version = "0.3", default-features = false, features = ["std", "formatti
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
 toml = "1"
 toml_edit = "0.25"
-ureq = { version = "3.5", default-features = false }
+# Bounded to the 3.5 series: the `stratum` client's TLS transport implements
+# `ureq::unversioned::transport::Connector`, which ureq exempts from semver.
+# ureq's own TLS features stay off, because they turn on `rustls/tls12` for
+# every crate built with it (docs/expectations/public-origin.md, PO12).
+ureq = { version = "~3.5.2", default-features = false }
 walkdir = "2.5"
+# The Mozilla root certificates as data, for the `stratum` client's TLS
+# transport to the public origin. No code beyond the list.
+webpki-roots = "1"
 zeroize = { version = "1", features = ["derive"] }
 zstd = { version = "0.14", default-features = false }
 

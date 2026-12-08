@@ -1,7 +1,8 @@
 //! `stratum attach`: interactive terminal attachment to a member's persistent
 //! workspace worker (`tmux` inside a hardened `workspace/1` container) over the
 //! gate's WebSocket stream (`POST /api/v1/sessions/attach` followed by
-//! `GET /api/v1/sessions/stream`).
+//! `GET /api/v1/sessions/stream`), on the loopback transport or inside TLS
+//! to the public origin.
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -20,9 +21,11 @@ use crate::client::MAX_RESPONSE_BYTES;
 use crate::error::CliError;
 use crate::exit;
 use crate::gate::{error_from, GateClient, Head, Request, Route, JSON};
-use crate::origin::GateTarget;
+use crate::origin::{GateTarget, GateTransport};
 use crate::redact;
 use crate::session::{to_body, Session};
+use crate::tls::{self, TlsStream};
+use crate::url::LoopbackUrl;
 
 const ATTACH_PATH: &str = "/api/v1/sessions/attach";
 const STREAM_PATH: &str = "/api/v1/sessions/stream";
@@ -83,9 +86,56 @@ fn current_winsize() -> Option<(u16, u16)> {
     Some(clamp_term_size(ws.ws_col, ws.ws_row))
 }
 
-fn connect_addr(target: &GateTarget) -> Result<SocketAddr, CliError> {
-    let host = target.connect().connect_host();
-    let port = target.connect().port();
+/// The session stream's connection: the socket itself on the loopback
+/// transport, or a TLS session over it.
+///
+/// Reads and writes go through TLS when there is one; readiness and the
+/// blocking mode are always those of the socket underneath.
+enum Wire {
+    Plain(TcpStream),
+    Tls(Box<TlsStream>),
+}
+
+impl Wire {
+    /// Returns the socket, for `poll` and for socket options.
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Plain(socket) => socket,
+            Self::Tls(stream) => stream.get_ref(),
+        }
+    }
+}
+
+impl io::Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(socket) => socket.read(buf),
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl io::Write for Wire {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(socket) => socket.write(buf),
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    /// On TLS, sends the records a write left buffered; `WouldBlock` when
+    /// the socket cannot take them yet.
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(socket) => socket.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn connect_addr(connect: &LoopbackUrl) -> Result<SocketAddr, CliError> {
+    let host = connect.connect_host();
+    let port = connect.port();
     let ip: IpAddr = if let Some(v6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         IpAddr::V6(
             v6.parse::<Ipv6Addr>()
@@ -114,11 +164,28 @@ fn random_mask() -> Result<[u8; 4], CliError> {
     Ok(mask)
 }
 
-fn write_all_nb(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
+/// Waits until the socket can be written, at most ten seconds.
+fn wait_writable(stream: &Wire) -> io::Result<()> {
     let timeout = Timespec {
         tv_sec: 10,
         tv_nsec: 0,
     };
+    let mut fds = [PollFd::new(stream.socket(), PollFlags::OUT)];
+    let ready = poll(&mut fds, Some(&timeout))
+        .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    if ready == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "write to gate timed out",
+        ));
+    }
+    Ok(())
+}
+
+/// Writes all of `data` and sees it onto the socket, whether the socket is
+/// blocking or not. Over TLS a write can leave records buffered, so the
+/// flush is part of the write: nothing lingers until the next read.
+fn write_all_nb(stream: &mut Wire, mut data: &[u8]) -> io::Result<()> {
     while !data.is_empty() {
         match stream.write(data) {
             Ok(0) => {
@@ -129,33 +196,30 @@ fn write_all_nb(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
             }
             Ok(n) => data = &data[n..],
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                let mut fds = [PollFd::new(&*stream, PollFlags::OUT)];
-                let ready = poll(&mut fds, Some(&timeout))
-                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-                if ready == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "write to gate timed out",
-                    ));
-                }
-            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => wait_writable(stream)?,
             Err(err) => return Err(err),
         }
     }
-    Ok(())
+    loop {
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => wait_writable(stream)?,
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn unreachable(target: &GateTarget, message: String) -> CliError {
     CliError::Unreachable {
-        url: target.connect().join(STREAM_PATH),
+        url: target.dialled_url(STREAM_PATH),
         message,
     }
 }
 
 fn send_masked_frame(
     target: &GateTarget,
-    stream: &mut TcpStream,
+    stream: &mut Wire,
     opcode: ws::Opcode,
     payload: &[u8],
 ) -> Result<(), CliError> {
@@ -227,17 +291,27 @@ fn parse_handshake_head(raw: &[u8]) -> Result<HandshakeHead, CliError> {
 /// Connects to the gate's `GET /api/v1/sessions/stream` and performs the
 /// RFC 6455 WebSocket upgrade handshake, returning the stream and any bytes
 /// already read past the response head.
-fn open_stream(
-    target: &GateTarget,
-    auth: &str,
-    ticket: &str,
-) -> Result<(TcpStream, Vec<u8>), CliError> {
-    let addr = connect_addr(target)?;
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|err| unreachable(target, format!("could not reach gate at {addr}: {err}")))?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+fn open_stream(target: &GateTarget, auth: &str, ticket: &str) -> Result<(Wire, Vec<u8>), CliError> {
+    let mut stream = match target.transport() {
+        GateTransport::Loopback(connect) => {
+            let addr = connect_addr(connect)?;
+            let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|err| {
+                unreachable(target, format!("could not reach gate at {addr}: {err}"))
+            })?;
+            let _ = socket.set_nodelay(true);
+            let _ = socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+            let _ = socket.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+            Wire::Plain(socket)
+        }
+        // The same TLS rules as every other request to the origin; the
+        // handshake offers HTTP/1.1 alone, which the upgrade needs.
+        GateTransport::Tls(options) => Wire::Tls(Box::new(tls::connect(
+            target.origin(),
+            options,
+            CONNECT_TIMEOUT,
+            HANDSHAKE_TIMEOUT,
+        )?)),
+    };
 
     let ws_key = random_ws_key()?;
     let request = format!(
@@ -316,8 +390,8 @@ fn open_stream(
         ));
     }
 
-    let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(None);
+    let _ = stream.socket().set_read_timeout(None);
+    let _ = stream.socket().set_write_timeout(None);
     Ok((stream, rest))
 }
 
@@ -329,7 +403,7 @@ enum LoopFlow {
 
 fn drain_ws_frames(
     target: &GateTarget,
-    stream: &mut TcpStream,
+    stream: &mut Wire,
     ws_buf: &mut Vec<u8>,
     stdout: &mut io::Stdout,
 ) -> Result<LoopFlow, CliError> {
@@ -377,7 +451,7 @@ enum StdinMode {
 
 fn pump_terminal(
     target: &GateTarget,
-    stream: &mut TcpStream,
+    stream: &mut Wire,
     mut ws_buf: Vec<u8>,
     initial_size: (u16, u16),
     stdin_mode: StdinMode,
@@ -387,6 +461,7 @@ fn pump_terminal(
         return Ok(());
     }
     stream
+        .socket()
         .set_nonblocking(true)
         .map_err(|err| CliError::Local(format!("setting stream non-blocking: {err}")))?;
 
@@ -402,7 +477,7 @@ fn pump_terminal(
 
     loop {
         let mut fds = Vec::with_capacity(2);
-        fds.push(PollFd::new(&*stream, PollFlags::IN));
+        fds.push(PollFd::new(stream.socket(), PollFlags::IN));
         if !stdin_eof {
             fds.push(PollFd::new(&stdin, PollFlags::IN));
         }
@@ -505,7 +580,7 @@ impl Session {
             options.rows.unwrap_or(detected.1),
         );
 
-        let gate = GateClient::new(target.clone());
+        let gate = GateClient::new(target.clone())?;
         let attach_req = AttachRequest {
             cols,
             rows,

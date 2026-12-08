@@ -81,7 +81,7 @@ impl Session {
         if !container.is_container() {
             return Err(CliError::Usage(format!("{container} is not a container")));
         }
-        let gate = GateClient::new(target.clone());
+        let gate = GateClient::new(target.clone())?;
         let response = gate.fetch(
             &Request::new("GET", container.as_str(), LD_JSON),
             Some(&key),
@@ -225,7 +225,7 @@ impl Session {
         if !self.confirmed(&format!("delete {resource}?"), confirmation)? {
             return Err(CliError::NotConfirmed);
         }
-        let gate = GateClient::new(target.clone());
+        let gate = GateClient::new(target.clone())?;
         let response = gate.fetch(
             &Request::new("DELETE", resource.as_str(), ANY),
             Some(&key),
@@ -256,7 +256,7 @@ impl Session {
                 "--json reports on the resource and needs -o <file> for its bytes".to_owned(),
             ));
         }
-        let gate = GateClient::new(target.clone());
+        let gate = GateClient::new(target.clone())?;
         let request = Request::new("GET", resource.as_str(), ANY);
         let (head, streamed) = match output {
             Some(path) => {
@@ -359,7 +359,7 @@ impl Session {
             WriteCondition::IfMatch(etag) => Precondition::IfMatch(etag),
             WriteCondition::CreateOnly => Precondition::CreateOnly,
         };
-        let gate = GateClient::new(target.clone()).with_busy_retries(*self.output());
+        let gate = GateClient::new(target.clone())?.with_busy_retries(*self.output());
         let request = Request::new("PUT", resource.as_str(), ANY)
             .with_body(&body, content_type)
             .with_precondition(precondition);

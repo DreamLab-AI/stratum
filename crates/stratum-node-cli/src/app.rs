@@ -589,7 +589,7 @@ impl Session {
         let key = self.key()?;
         let tenant = Tenant {
             session: self,
-            gate: GateClient::new(target.clone()).with_busy_retries(*self.output()),
+            gate: GateClient::new(target.clone())?.with_busy_retries(*self.output()),
             owner: key.public(),
             key,
         };

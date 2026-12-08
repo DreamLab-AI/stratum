@@ -6,6 +6,7 @@ use std::net::Ipv6Addr;
 use std::str::FromStr;
 
 use crate::error::CliError;
+use crate::tls::TlsOptions;
 use crate::url::LoopbackUrl;
 
 /// The scheme of a canonical origin.
@@ -15,8 +16,9 @@ pub enum Scheme {
     /// `http://`: only for a node whose canonical origin is itself a local
     /// plain-HTTP address, such as a test deployment.
     Http,
-    /// `https://`: the public origin. The client has no TLS transport yet, so
-    /// it is reached through `--connect`.
+    /// `https://`: the public origin, reached over TLS
+    /// ([`GateTarget::over_tls`]) or, on the node's own host, through
+    /// `--connect`.
     Https,
 }
 
@@ -222,74 +224,130 @@ pub enum ParseOriginError {
 }
 
 /// Where a tenant command sends its requests: the canonical origin it signs
-/// for, and the local plain-HTTP address it connects to.
+/// for, and how it gets there.
 ///
-/// The client has no TLS transport in Step 2. It opens plain HTTP to the
-/// connect address, sends `Host: <canonical authority>` and signs
-/// `<canonical origin><path>`, so the gate sees exactly the request it
-/// would see behind the public origin. The connect address must be a
-/// loopback literal (an address in `127.0.0.0/8`, `[::1]`, or `localhost`,
-/// which is dialled as `127.0.0.1` without a name lookup), because a signed
-/// request sent in clear text off the machine could be captured and spent.
+/// Whatever the transport, the client sends `Host: <canonical authority>`
+/// and signs `<canonical origin><path>`, so the gate sees exactly the same
+/// request. There are two transports ([`GateTransport`]):
+///
+/// - **Loopback** ([`GateTarget::new`]): plain HTTP to a loopback literal
+///   (an address in `127.0.0.0/8`, `[::1]`, or `localhost`, which is dialled
+///   as `127.0.0.1` without a name lookup). Plain HTTP never leaves the
+///   machine, because a signed request sent in clear text could be captured
+///   and spent.
+/// - **TLS** ([`GateTarget::over_tls`]): TLS 1.3 to the host and port of an
+///   `https://` origin, with the certificate verified for that host
+///   ([`TlsOptions`]).
 ///
 /// # Examples
 ///
 /// ```
-/// use stratum_node_cli::GateTarget;
+/// use stratum_node_cli::{GateTarget, GateTransport, TlsOptions};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let target = GateTarget::new(
-///     "https://stratum.visionclaw.pro".parse()?,
+/// // On the node's host: plain HTTP to the gate's loopback listener.
+/// let local = GateTarget::new(
+///     "https://stratum.example".parse()?,
 ///     Some("127.0.0.1:7461".parse()?),
 /// )?;
-/// assert_eq!(target.connect().authority(), "127.0.0.1:7461");
+/// assert_eq!(local.connect().authority(), "127.0.0.1:7461");
 ///
-/// // The remote transport arrives with the public origin.
-/// assert!(GateTarget::new("https://stratum.visionclaw.pro".parse()?, None).is_err());
+/// // From anywhere else: TLS to the public origin.
+/// let remote = GateTarget::over_tls("https://stratum.example".parse()?, TlsOptions::new())?;
+/// assert!(matches!(remote.transport(), GateTransport::Tls(_)));
+/// assert_eq!(remote.origin().url("/pods/"), "https://stratum.example/pods/");
+///
+/// // `new` never opens TLS: an https:// origin needs a connect address there.
+/// assert!(GateTarget::new("https://stratum.example".parse()?, None).is_err());
 ///
 /// // A local http:// origin is reached at its own address.
-/// let local = GateTarget::new("http://127.0.0.1:7461".parse()?, None)?;
-/// assert_eq!(local.connect().authority(), "127.0.0.1:7461");
+/// let plain = GateTarget::new("http://127.0.0.1:7461".parse()?, None)?;
+/// assert_eq!(plain.connect().authority(), "127.0.0.1:7461");
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateTarget {
     origin: CanonicalOrigin,
-    connect: LoopbackUrl,
+    route: Route,
+}
+
+/// How a [`GateTarget`] is reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Route {
+    Loopback(LoopbackUrl),
+    Tls(TlsOptions),
+}
+
+/// The transport of a [`GateTarget`], as [`GateTarget::transport`] returns
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GateTransport<'a> {
+    /// Plain HTTP to this loopback address.
+    Loopback(&'a LoopbackUrl),
+    /// TLS 1.3 to the canonical origin's own host and port, under these
+    /// options.
+    Tls(&'a TlsOptions),
 }
 
 impl GateTarget {
-    /// Builds a target from `--origin` and the optional `--connect`.
+    /// Builds a loopback target from `--origin` and the optional
+    /// `--connect`. This constructor never yields a TLS target; use
+    /// [`over_tls`](Self::over_tls) for that.
     ///
     /// # Errors
     ///
-    /// [`CliError::Usage`] when an `https://` origin has no connect address
-    /// (the remote transport arrives with the public origin), when an
-    /// `http://` origin without one is not itself on a loopback address, or
-    /// when the connect address has a path.
+    /// [`CliError::Usage`] when an `https://` origin has no connect address,
+    /// when an `http://` origin without one is not itself on a loopback
+    /// address, or when the connect address has a path.
     pub fn new(origin: CanonicalOrigin, connect: Option<ConnectAddress>) -> Result<Self, CliError> {
         let connect = match connect {
             Some(address) => address.0,
             None => match origin.scheme() {
                 Scheme::Https => {
                     return Err(CliError::Usage(format!(
-                        "{origin} is an https:// origin and this client has no TLS transport yet: \
-                         the remote transport arrives with the public origin. Reach the gate on \
-                         this machine with --connect <host:port>"
+                        "{origin} is an https:// origin and no connect address was given:                          a loopback target needs --connect <host:port>, and the public origin                          is reached over tls instead"
                     )))
                 }
                 Scheme::Http => format!("http://{}:{}", origin.host(), origin.port())
                     .parse::<LoopbackUrl>()
                     .map_err(|_| {
                         CliError::Usage(format!(
-                            "{origin} is not a loopback address; pass --connect <host:port> with \
-                             a loopback address to reach the gate"
+                            "{origin} is plain http:// and not a loopback address, so nothing                              is sent to it; pass --connect <host:port> with a loopback address                              to reach the gate, or use the node's https:// origin"
                         ))
                     })?,
             },
         };
-        Ok(Self { origin, connect })
+        Ok(Self {
+            origin,
+            route: Route::Loopback(connect),
+        })
+    }
+
+    /// Builds a target reached over TLS 1.3 at the host and port of an
+    /// `https://` origin.
+    ///
+    /// The options are checked here, so a root file that cannot be used is
+    /// reported before any command runs.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::Usage`] when `origin` is not `https://` (plain HTTP is
+    /// only ever sent to loopback) or when the options name a root file
+    /// that cannot be read, holds no certificate, or that its group or
+    /// others may write.
+    pub fn over_tls(origin: CanonicalOrigin, options: TlsOptions) -> Result<Self, CliError> {
+        if origin.scheme() != Scheme::Https {
+            return Err(CliError::Usage(format!(
+                "{origin} is not an https:// origin; tls is only opened to https://"
+            )));
+        }
+        options.client_config()?;
+        Ok(Self {
+            origin,
+            route: Route::Tls(options),
+        })
     }
 
     /// Returns the canonical origin requests are signed for.
@@ -297,9 +355,39 @@ impl GateTarget {
         &self.origin
     }
 
+    /// Returns how requests are sent.
+    pub fn transport(&self) -> GateTransport<'_> {
+        match &self.route {
+            Route::Loopback(address) => GateTransport::Loopback(address),
+            Route::Tls(options) => GateTransport::Tls(options),
+        }
+    }
+
     /// Returns the loopback address requests are sent to.
+    ///
+    /// Prefer [`transport`](Self::transport), which covers both transports.
+    ///
+    /// # Panics
+    ///
+    /// On a target built by [`over_tls`](Self::over_tls), which has no
+    /// loopback address. A target from [`new`](Self::new) never panics.
     pub fn connect(&self) -> &LoopbackUrl {
-        &self.connect
+        match &self.route {
+            Route::Loopback(address) => address,
+            Route::Tls(_) => panic!(
+                "GateTarget::connect called on a tls target for {}; use GateTarget::transport",
+                self.origin
+            ),
+        }
+    }
+
+    /// Returns the URL of `path` as dialled, for naming a transport
+    /// failure: on the loopback address, or on the canonical origin.
+    pub(crate) fn dialled_url(&self, path: &str) -> String {
+        match &self.route {
+            Route::Loopback(address) => address.join(path),
+            Route::Tls(_) => self.origin.url(path),
+        }
     }
 }
 
@@ -408,15 +496,53 @@ mod tests {
     fn https_without_connect_is_refused_and_http_needs_loopback() {
         let https: CanonicalOrigin = "https://a.example".parse().expect("origin");
         let err = GateTarget::new(https, None).expect_err("refused");
-        assert!(
-            err.to_string()
-                .contains("remote transport arrives with the public origin"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("--connect <host:port>"), "{err}");
         let far: CanonicalOrigin = "http://a.example:7461".parse().expect("origin");
         assert!(GateTarget::new(far, None).is_err());
         let near: CanonicalOrigin = "http://localhost:7461".parse().expect("origin");
         let target = GateTarget::new(near, None).expect("loopback");
         assert_eq!(target.connect().connect_host(), "127.0.0.1");
+    }
+
+    #[test]
+    fn tls_is_opened_to_https_origins_only() {
+        let https: CanonicalOrigin = "https://a.example:8443".parse().expect("origin");
+        let target = GateTarget::over_tls(https, TlsOptions::new()).expect("tls target");
+        assert_eq!(target.transport(), GateTransport::Tls(&TlsOptions::new()));
+        assert_eq!(
+            target.dialled_url("/pods/"),
+            "https://a.example:8443/pods/",
+            "a tls target is dialled at the canonical origin"
+        );
+        for plain in ["http://a.example:7461", "http://127.0.0.1:7461"] {
+            let origin: CanonicalOrigin = plain.parse().expect("origin");
+            let err = GateTarget::over_tls(origin, TlsOptions::new()).expect_err("refused");
+            assert_eq!(err.code(), "usage", "{plain}: {err}");
+        }
+    }
+
+    #[test]
+    fn plain_http_is_never_sent_off_the_machine() {
+        // No pairing of origin and connect address yields a loopback
+        // transport whose address is not a loopback literal.
+        for connect in ["192.0.2.1:7461", "stratum.example:80", "0.0.0.0:7461"] {
+            assert!(connect.parse::<ConnectAddress>().is_err(), "{connect}");
+        }
+        for origin in ["http://192.0.2.1:7461", "http://stratum.example"] {
+            let origin: CanonicalOrigin = origin.parse().expect("origin");
+            let err = GateTarget::new(origin.clone(), None).expect_err("refused");
+            assert!(err.to_string().contains("not a loopback address"), "{err}");
+            let local = GateTarget::new(origin, Some("127.0.0.1:7461".parse().expect("connect")))
+                .expect("loopback connect");
+            assert!(matches!(local.transport(), GateTransport::Loopback(_)));
+        }
+    }
+
+    #[test]
+    fn a_root_file_that_cannot_be_used_is_refused_when_the_target_is_built() {
+        let https: CanonicalOrigin = "https://a.example".parse().expect("origin");
+        let options = TlsOptions::new().with_ca_file("/nonexistent/roots.pem".into());
+        let err = GateTarget::over_tls(https, options).expect_err("refused");
+        assert_eq!(err.code(), "usage", "{err}");
     }
 }

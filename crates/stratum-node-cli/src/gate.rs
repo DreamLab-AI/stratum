@@ -1,5 +1,6 @@
 //! A small blocking HTTP client for the gate: plain HTTP to a loopback
-//! address, `Host` and signed URLs naming the canonical origin.
+//! address or TLS 1.3 to the public origin, `Host` and signed URLs naming
+//! the canonical origin either way.
 
 use std::io::{self, Read as _, Write};
 use std::thread;
@@ -8,12 +9,15 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
 use stratum_node_core::{ErrorCode, NostrSecretKey, Sha256Digest};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Connector as _, TcpConnector};
 
 use crate::client::{self, MAX_RESPONSE_BYTES};
 use crate::error::CliError;
-use crate::origin::GateTarget;
+use crate::origin::{GateTarget, GateTransport};
 use crate::output::{sanitize, Output};
 use crate::redact;
+use crate::tls;
 use crate::wire::ErrorEnvelope;
 
 /// The `User-Agent` sent with every request.
@@ -255,13 +259,18 @@ impl<'a> Request<'a> {
 
 /// A client bound to one [`GateTarget`].
 ///
-/// As for the loopback API client: proxies, redirects, compression and TLS
-/// are off, so a signed request goes only to the address it was meant for
-/// and a `3xx` is returned to the caller, never followed. The URL handed to
-/// ureq names the connect address literal (never resolved); `Host` and the
-/// signed URL name the canonical origin. Bodies are always sent from memory,
-/// so every request carries `Content-Length` and never `Transfer-Encoding`,
+/// As for the loopback API client: proxies, redirects and compression are
+/// off, so a signed request goes only to the address it was meant for and a
+/// `3xx` is returned to the caller, never followed. `Host` and the signed
+/// URL name the canonical origin. Bodies are always sent from memory, so
+/// every request carries `Content-Length` and never `Transfer-Encoding`,
 /// which the gate refuses.
+///
+/// On the loopback transport the URL handed to ureq names the connect
+/// address literal (never resolved) and ureq has no TLS at all. On the TLS
+/// transport the URL is the canonical one, the host is resolved, and the
+/// agent's connector chain ends in [`tls::Connector`], which refuses
+/// anything that is not `https`: such an agent cannot send clear text.
 #[derive(Debug)]
 pub(crate) struct GateClient {
     target: GateTarget,
@@ -291,12 +300,18 @@ const DATE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 impl GateClient {
     /// Builds a client for `target`.
-    pub(crate) fn new(target: GateTarget) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// On a TLS target, the errors of building its TLS configuration (a
+    /// root file that changed since the target was built).
+    pub(crate) fn new(target: GateTarget) -> Result<Self, CliError> {
+        let over_tls = matches!(target.transport(), GateTransport::Tls(_));
         let config = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)
-            .https_only(false)
+            .https_only(over_tls)
             .user_agent(USER_AGENT)
             .accept(ureq::config::AutoHeaderValue::None)
             .accept_encoding(ureq::config::AutoHeaderValue::None)
@@ -306,11 +321,20 @@ impl GateClient {
             .timeout_recv_body(Some(BODY_TIMEOUT))
             .max_idle_connections(0)
             .build();
-        Self {
+        let agent = match target.transport() {
+            GateTransport::Loopback(_) => ureq::Agent::new_with_config(config),
+            GateTransport::Tls(options) => ureq::Agent::with_parts(
+                config,
+                ().chain(TcpConnector::default())
+                    .chain(tls::Connector::new(options)?),
+                DefaultResolver::default(),
+            ),
+        };
+        Ok(Self {
             target,
-            agent: ureq::Agent::new_with_config(config),
+            agent,
             busy: None,
-        }
+        })
     }
 
     /// Makes [`fetch`](Self::fetch) and [`stream`](Self::stream) send a
@@ -512,12 +536,15 @@ impl GateClient {
         authorization: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>, CliError> {
         let url = self.url(request.path);
-        let connect = format!(
-            "http://{}:{}{}",
-            self.target.connect().connect_host(),
-            self.target.connect().port(),
-            request.path
-        );
+        let connect = match self.target.transport() {
+            GateTransport::Loopback(address) => format!(
+                "http://{}:{}{}",
+                address.connect_host(),
+                address.port(),
+                request.path
+            ),
+            GateTransport::Tls(_) => url.clone(),
+        };
         let builder = ureq::http::Request::builder()
             .method(request.method)
             .uri(&connect)
@@ -643,7 +670,7 @@ fn transport_error(url: &str, err: &ureq::Error) -> CliError {
         ureq::Error::Timeout(_) => "timed out".to_owned(),
         ureq::Error::ConnectionFailed => "connection failed".to_owned(),
         ureq::Error::HostNotFound => "host not found".to_owned(),
-        ureq::Error::Io(io) => io.kind().to_string(),
+        ureq::Error::Io(io) => tls::failure_of(io).unwrap_or_else(|| io.kind().to_string()),
         ureq::Error::Protocol(_) => "the connection closed without a valid response".to_owned(),
         other => return CliError::Protocol(sanitize(&other.to_string())),
     };

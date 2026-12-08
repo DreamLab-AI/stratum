@@ -882,7 +882,7 @@ impl Session {
         .map_err(|err| archive_error(&err))?;
         let created_at = client::now()?;
         let mut walk = Walk {
-            gate: GateClient::new(target.clone()).with_busy_retries(*self.output()),
+            gate: GateClient::new(target.clone())?.with_busy_retries(*self.output()),
             key: &key,
             root: PodPath::pod_root(&me),
             archive: tar::Builder::new(encoder),

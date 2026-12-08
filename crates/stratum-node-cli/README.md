@@ -3,9 +3,8 @@
 > [!WARNING]
 > **Pre-release (`0.1.0-alpha`).** Commands, output, exit codes and the
 > library API may change before 0.1.0. Nothing built on it has been deployed
-> yet. The client has no TLS: it talks to loopback addresses only, and
-> reaches a node's public origin through a local address (`--connect`) until
-> the remote transport arrives with the public origin.
+> yet. The TLS transport to a node's public origin is new and has not been
+> run against a real origin.
 
 `stratum` is the client for a [Stratum](https://github.com/DreamLab-AI/stratum)
 node. The administrator uses it on the node's loopback administrative API,
@@ -13,7 +12,8 @@ over plain HTTP, with the operator's own Nostr key: setup, configuration,
 backups, invitations and members, including suspending and removing a
 member, and the catalogue of applications members may install. A tenant uses
 it with their own key to join a node, to read, write and export their pod
-through the node's gate, to publish a small public profile, and to install,
+through the node's gate (over TLS 1.3 at the node's public origin, or on
+loopback on the node's own host), to publish a small public profile, and to install,
 run and withdraw applications whose jobs work on their pod. Anyone can read a member's profile with no key at all. It
 never sees the node key or the node's state volume; `stratum setup` reads the
 bootstrap token file only because the operator points it there.
@@ -28,6 +28,9 @@ cargo install stratum-node-cli
 ```
 
 This installs the `stratum` binary. Minimum supported Rust version: 1.89.
+The TLS transport uses `rustls` with the `aws-lc-rs` provider, which is
+built from C sources, so the build needs a C compiler (and, on targets
+without pre-generated bindings, CMake).
 
 ## Global options
 
@@ -37,12 +40,20 @@ This installs the `stratum` binary. Minimum supported Rust version: 1.89.
 | `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The signing key: one `nsec1…` line in a regular file with no access for group or others (`0600`). Symbolic links are refused. The operator's key for administrator commands; the tenant's own key for `join`, `pod` and `export`. |
 | `--json` | | off | Machine-readable output: one JSON value on standard output; run-time errors as one JSON object on standard error. Command-line usage errors are plain text with exit status 64. |
 
-Tenant commands (`join`, `pod …`, `export`, `profile …`, `app …`) take two more options:
+Tenant commands (`join`, `pod …`, `export`, `profile …`, `app …`, `attach`) take four more options:
 
 | Option | Environment | Meaning |
 |---|---|---|
 | `--origin <ORIGIN>` | `STRATUM_ORIGIN` | The node's canonical origin, such as `https://stratum.visionclaw.pro`: `https://` or `http://`, a lowercase host, no default port, no path. Every request names its authority in `Host` and is signed over `<origin><path>`. |
-| `--connect <HOST:PORT>` | `STRATUM_CONNECT` | The gate's loopback address, such as `127.0.0.1:7461`: an address in `127.0.0.0/8`, `[::1]` or `localhost`, with a port. Requests go there over plain HTTP. Required for an `https://` origin, which is otherwise refused with a message that the remote transport arrives with the public origin. An `http://` origin without it is reached at its own host and port, which must then be a loopback address. |
+| `--connect <HOST:PORT>` | `STRATUM_CONNECT` | The gate's loopback address, such as `127.0.0.1:7461`: an address in `127.0.0.0/8`, `[::1]` or `localhost`, with a port. Requests go there over plain HTTP; for use on the node's own host. Without it, an `https://` origin is reached over TLS 1.3 at its own host and port, and an `http://` origin is reached at its own host and port, which must then be a loopback address. |
+| `--ca-file <FILE>` | `STRATUM_CA_FILE` | Over TLS only. Trust the certificates in this PEM file *instead of* the built-in public roots: for a private deployment whose origin is signed by its own authority. Refused if its group or others may write it. |
+| `--require-hybrid` | `STRATUM_REQUIRE_HYBRID` | Over TLS only. Refuse a session that does not use the hybrid post-quantum key exchange `X25519MLKEM768`. |
+
+Plain HTTP is only ever sent to a loopback address. Over TLS the client
+speaks TLS 1.3 only, always verifies the server's certificate against the
+root set and the origin's host name (no option turns that off), and prefers
+the hybrid key exchange, falling back to a classical group only when the
+server offers no hybrid one; see [Public origin](#public-origin).
 
 Proxy environment variables are ignored and redirects are never followed:
 a signed request goes only to the URL it was signed for. `localhost` is
@@ -279,7 +290,9 @@ origin from that line:
 ```sh
 stratum key generate --out ~/.config/stratum/me.nsec
 export STRATUM_KEY_FILE=~/.config/stratum/me.nsec
-export STRATUM_ORIGIN=https://stratum.visionclaw.pro STRATUM_CONNECT=127.0.0.1:7461
+# Over TLS to the public origin. On the node's own host, add
+# STRATUM_CONNECT=127.0.0.1:7461 to use the gate's loopback listener.
+export STRATUM_ORIGIN=https://stratum.example
 stratum join --invitation <id> --node did:nostr:<node hex>
 ```
 
@@ -595,6 +608,41 @@ their final name with a move that never replaces an existing file
 An existing file is never overwritten, and a process killed mid-write leaves
 at most the hidden temporary file, never a partial key or resume file.
 
+## Public origin
+
+With an `https://` origin and no `--connect`, tenant commands open TLS to
+the origin's own host and port:
+
+```sh
+export STRATUM_ORIGIN=https://stratum.example
+stratum pod ls
+stratum attach
+```
+
+- **TLS 1.3 only**, with `rustls` and the `aws-lc-rs` provider. A server
+  that offers only TLS 1.2 is refused.
+- **Certificates are always verified** against the Mozilla roots built into
+  the binary and the origin's host name. `--ca-file` swaps the root set for
+  a private authority's; there is no way to skip verification.
+- **Hybrid key exchange preferred.** `X25519MLKEM768` is offered first. A
+  server without it gets a classical group; TLS 1.3 authenticates the
+  negotiation, so only the server itself can cause that. With
+  `--require-hybrid` the client offers the hybrid group alone and refuses a
+  server without it, so a command that succeeds ran under the hybrid group.
+- **The same request as on loopback.** `Host` is the canonical authority and
+  the signature covers `<origin><path>`, which is what the node's gate
+  checks against its configured `node.canonical_origin`. The gate trusts no
+  forwarded header.
+- A handshake failure exits 2, names the reason, and sends no request.
+
+Administrator commands (`--url`) stay on loopback plain HTTP: the
+administrative API is not served through the public origin.
+
+For the operator, the tunnel connector runs on the node's host, points at
+the gate's loopback listener (`http://127.0.0.1:7461`) with the `Host`
+header left as the public name, and the node opens no inbound port. See the
+[client reference](https://github.com/DreamLab-AI/stratum/blob/main/docs/crates/stratum-node-cli.md#public-origin).
+
 ## Library
 
 The binary is a thin `clap` front end over the `stratum_node_cli` library,
@@ -602,11 +650,16 @@ which exposes the commands (`Session`), key files, `--set` parsing and the
 exit codes so they can be tested and reused:
 
 ```rust
-use stratum_node_cli::{exit, parse_changes, LoopbackUrl};
+use stratum_node_cli::{exit, parse_changes, GateTarget, KeyExchange, LoopbackUrl, TlsOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url: LoopbackUrl = "http://[::1]:7460".parse()?;
     assert_eq!(url.join("/readyz"), "http://[::1]:7460/readyz");
+
+    // A tenant target over TLS, refusing anything but the hybrid key exchange.
+    let strict = TlsOptions::new().with_key_exchange(KeyExchange::RequireHybrid);
+    let target = GateTarget::over_tls("https://stratum.example".parse()?, strict)?;
+    assert_eq!(target.origin().url("/pods/"), "https://stratum.example/pods/");
 
     let changes = parse_changes(["node.name=alpha", "federation.egress_enabled=false"])?;
     assert_eq!(changes.len(), 2);

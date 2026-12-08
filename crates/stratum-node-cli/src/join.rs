@@ -118,7 +118,7 @@ impl Session {
     pub fn join(&self, target: &GateTarget, options: &JoinOptions) -> Result<u8, CliError> {
         let key = self.key()?;
         let me = key.public();
-        let gate = GateClient::new(target.clone());
+        let gate = GateClient::new(target.clone())?;
         let pod_url = target.origin().url(PodPath::pod_root(&me).as_str());
         let notice = fetch_notice(&gate, options)?;
 

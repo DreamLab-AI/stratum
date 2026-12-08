@@ -1,6 +1,6 @@
 [package]
 name = "stratum-node-cli"
-description = "The `stratum` client for Stratum pod nodes: operator key files, bootstrap, config, backup, invitations and members over the loopback API; join, pod access and export for tenants through the gate"
+description = "The `stratum` client for Stratum pod nodes: operator key files, bootstrap, config, backup, invitations and members over the loopback API; join, pod access and export for tenants through the gate, on loopback or over TLS 1.3 to the public origin"
 keywords = ["nostr", "nip-98", "cli", "stratum", "solid"]
 categories = ["command-line-utilities", "authentication"]
 readme = "README.md"
@@ -33,12 +33,17 @@ clap = { workspace = true, features = ["env"] }
 getrandom.workspace = true
 hex.workspace = true
 rustix = { workspace = true, features = ["termios", "event", "stdio"] }
+# The TLS transport to the public origin: the workspace's one TLS stack
+# (rustls with aws-lc-rs, TLS 1.3 only, preferring X25519MLKEM768; ADR D14).
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
+webpki-roots.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
 # Parses the governing ACLs the client must evaluate before it writes a

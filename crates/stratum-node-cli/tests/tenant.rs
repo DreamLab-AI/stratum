@@ -634,21 +634,12 @@ fn admission_errors_map_to_their_exit_codes() {
     }
 }
 
+/// An `https://` origin without `--connect` is reached over TLS now
+/// (`tests/public_origin.rs`); what stays refused is plain HTTP to anything
+/// but loopback.
 #[test]
-fn https_without_connect_is_refused_and_http_needs_a_loopback_origin() {
+fn plain_http_needs_a_loopback_address() {
     let fx = Fixture::new();
-    let run = fx.run_env(
-        "http://127.0.0.1:9",
-        &["pod", "ls", "--origin", "https://stratum.test"],
-        &[],
-    );
-    assert_eq!(run.code, i32::from(exit::USAGE), "stderr: {}", run.stderr);
-    assert!(
-        run.stderr
-            .contains("the remote transport arrives with the public origin"),
-        "{}",
-        run.stderr
-    );
     let run = fx.run_env(
         "http://127.0.0.1:9",
         &[
