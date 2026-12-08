@@ -35,8 +35,14 @@ consent_file = "/etc/stratum/gateway-consent.toml"
 
 # Bounds, all optional. Shown with their defaults.
 [limits]
-max_request_bytes = 16777216
-max_response_bytes = 16777216
+# One request body, and the body bytes in hand at once: for one member, and
+# for every member together. A request counts from before its body is read
+# until it has been sent, so these bound the memory members can make the
+# gateway hold: about twice max_in_flight_bytes at the very worst.
+max_request_bytes = 4194304
+max_in_flight_bytes_per_member = 16777216
+max_in_flight_bytes = 268435456
+max_response_bytes = 4194304
 max_stream_bytes = 67108864
 max_line_bytes = 1048576
 header_timeout_secs = 10
@@ -45,14 +51,19 @@ connect_timeout_secs = 15
 response_timeout_secs = 300
 stream_idle_secs = 120
 request_timeout_secs = 1800
+# Each member has max_connections_per_member connections of their own, so no
+# member can use up another's. `check` refuses a file whose members, times
+# that, exceed max_connections: with more than 16 members, raise it.
 max_connections = 256
+max_connections_per_member = 16
 max_in_flight_per_member = 8
 
 # A model on this machine. `local` means the name resolves only to addresses
 # that are not public, and the gateway refuses to connect to any other; no
 # consent is needed. Plain http is accepted to this machine. To a model
 # elsewhere on your own network, use https, or add `plaintext_lan = true` to
-# accept prompts crossing that network unencrypted.
+# accept prompts crossing that network unencrypted. A route with a key_file
+# cannot set plaintext_lan: a key is never sent in clear.
 [[route]]
 name = "house"
 base_url = "http://127.0.0.1:8085/v1"   # requests go to <base_url>/chat/completions
@@ -77,6 +88,12 @@ key_file = "/etc/stratum/gateway/provider.key"
 input_price = 3000000
 output_price = 15000000
 max_output_tokens = 32768
+# Off unless set, because each lets a member have the provider do more than
+# generate tokens, outside what a budget counts and outside the workspace's
+# own network rules:
+#   anthropic_beta = ["a-beta-name"]   # the `anthropic-beta` names passed on
+#   server_tools = true                # tools the provider itself runs
+#                                      # (web search, code execution, connectors)
 models = [
     # The name a member asks for, and the name the upstream is sent.
     { name = "big", upstream = "vendor-big-2026" },

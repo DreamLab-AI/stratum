@@ -8,9 +8,9 @@ use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::time::Duration;
 
 use common::{
-    call, chat, eventually, get, key_file, logs, member, openai_answer, post, raw, route, scratch,
-    socket, start, try_start, usage_today, write_consent, Canned, Fake, Now, ALICE, BOB, BODY_MARK,
-    KEY_MARK,
+    call, chat, eventually, get, half_sent, key_file, logs, member, openai_answer, post, raw,
+    route, scratch, send_only, socket, start, try_start, usage_today, write_consent, Canned, Fake,
+    Now, ALICE, BOB, BODY_MARK, KEY_MARK,
 };
 use serde_json::{json, Value};
 
@@ -129,9 +129,18 @@ async fn g2_g3_g17_the_socket_is_the_member_and_only_the_routes_key_goes_upstrea
     let headers = &seen[0].headers;
     assert_eq!(headers["authorization"], format!("Bearer {key}"));
     assert_eq!(headers["accept"], "application/json");
-    assert_eq!(headers["anthropic-beta"], "a-beta");
     assert_eq!(headers["accept-encoding"], "identity");
-    for dropped in ["x-stratum-member", "x-api-key", "cookie", "x-forwarded-for"] {
+    assert_eq!(
+        seen[0].path, "/v1/chat/completions",
+        "the member's query string is not passed on"
+    );
+    for dropped in [
+        "x-stratum-member",
+        "x-api-key",
+        "cookie",
+        "x-forwarded-for",
+        "anthropic-beta",
+    ] {
         assert!(
             !headers.contains_key(dropped),
             "{dropped} reached the upstream"
@@ -143,7 +152,6 @@ async fn g2_g3_g17_the_socket_is_the_member_and_only_the_routes_key_goes_upstrea
         [
             "accept",
             "accept-encoding",
-            "anthropic-beta",
             "authorization",
             "content-length",
             "content-type",
@@ -676,7 +684,7 @@ async fn g16_concurrent_requests_cannot_pass_a_limit() {
     })
     .await;
     let body = format!(
-        "[limits]\nmax_in_flight_per_member = 64\n{}{}",
+        "[limits]\nmax_in_flight_per_member = 64\nmax_connections_per_member = 64\n{}{}",
         house(&fake, ""),
         member(ALICE, &["house"], DAILY_1000)
     );
@@ -840,9 +848,9 @@ async fn g18_g22_what_is_charged_when_the_upstream_fails() {
         usage_today(&alice).await,
         json!([{
             "route": "house", "model": "hangs", "requests": 1, "estimated_requests": 1,
-            "input_tokens": sent, "output_tokens": 0, "cost_micros": 0,
+            "input_tokens": sent, "output_tokens": 100, "cost_micros": 0,
         }]),
-        "sent and unanswered: the estimate"
+        "sent and unanswered: the upstream may generate all 100 tokens the request allowed"
     );
 
     let got = post(&alice, CHAT, &streamed("stalls")).await;
@@ -927,7 +935,11 @@ async fn g19_the_surface_is_seven_endpoints() {
     let counted = post(&alice, "/v1/messages/count_tokens?beta=true", &chat("big")).await;
     assert_eq!(counted.status, 200, "{}", counted.text());
     assert_eq!(counted.json(), json!({"input_tokens": 42}));
-    assert_eq!(fake.seen()[0].path, "/v1/messages/count_tokens?beta=true");
+    assert_eq!(
+        fake.seen()[0].path,
+        "/v1/messages/count_tokens",
+        "a route that allows no beta passes no query on"
+    );
     assert_eq!(
         post(&alice, "/v1/messages/count_tokens", &chat("nothing"))
             .await
@@ -1014,17 +1026,19 @@ async fn g20_g21_a_request_is_bounded_and_its_output_limit_is_the_routes() {
 }
 
 #[tokio::test]
-async fn g23_a_member_has_a_bounded_number_of_requests_in_flight() {
+async fn g23_a_member_has_a_bounded_number_of_requests_and_connections_of_their_own() {
     let dir = scratch();
     let fake = Fake::start(|_| Canned::Hang).await;
     let body = format!(
-        "[limits]\nmax_in_flight_per_member = 2\nmax_connections = 6\n{}{}{}",
+        "[limits]\nmax_in_flight_per_member = 2\nmax_connections_per_member = 3\n\
+         max_connections = 6\n{}{}{}",
         house(&fake, ""),
         member(ALICE, &["house"], ""),
         member(BOB, &["house"], "")
     );
     let gateway = start(dir.path(), &body, &Now::noon());
     let alice = socket(dir.path(), ALICE);
+    let bob = socket(dir.path(), BOB);
 
     let mut hanging = Vec::new();
     for _ in 0..2 {
@@ -1048,41 +1062,36 @@ async fn g23_a_member_has_a_bounded_number_of_requests_in_flight() {
         "reading usage is not a request in flight"
     );
 
-    // Bob's own two are his; with Alice's two, four connections are held.
-    let bob = socket(dir.path(), BOB);
-    for _ in 0..2 {
-        let bob = bob.clone();
-        hanging.push(tokio::spawn(async move {
-            post(&bob, CHAT, &chat("house-model")).await
-        }));
+    // M5: a third connection that sends nothing is Alice's last. The next
+    // is told so and closed at once, and none of it is Bob's concern.
+    let idle = tokio::net::UnixStream::connect(&alice)
+        .await
+        .expect("connect");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    let turned_away = raw(&alice, b"GET /healthz HTTP/1.1\r\nhost: gateway\r\n\r\n").await;
+    assert!(
+        turned_away.starts_with("HTTP/1.1 503") && turned_away.contains("retry-after: 1"),
+        "a fourth connection is turned away: {turned_away:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "at once, not after a timeout"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            get(&bob, "/healthz").await.status,
+            200,
+            "Bob is served while Alice holds every connection she may"
+        );
     }
-    eventually("Bob's two reach the upstream", || async {
-        fake.count() == 4
+    drop(idle);
+    eventually("Alice has room again", || async {
+        raw(&alice, b"GET /healthz HTTP/1.1\r\nhost: gateway\r\n\r\n")
+            .await
+            .starts_with("HTTP/1.1 200")
     })
     .await;
-
-    // Two idle connections take the last of the six: the next waits,
-    // unanswered, until one of them goes.
-    let idle = [
-        tokio::net::UnixStream::connect(&alice)
-            .await
-            .expect("connect"),
-        tokio::net::UnixStream::connect(&bob)
-            .await
-            .expect("connect"),
-    ];
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let waiting = tokio::time::timeout(Duration::from_millis(300), get(&alice, "/healthz")).await;
-    assert!(
-        waiting.is_err(),
-        "a seventh connection is not served while six are held"
-    );
-    drop(idle);
-    assert_eq!(
-        get(&alice, "/healthz").await.status,
-        200,
-        "and is served once there is room"
-    );
 
     // A member who goes away frees the place.
     for call in &hanging {
@@ -1324,5 +1333,396 @@ async fn g28_g29_a_local_route_never_leaves_and_plain_http_stays_on_this_machine
         "refused by the address, not by a failed connection"
     );
     assert_eq!(usage_today(&alice).await, json!([]), "and charged nothing");
+    gateway.shutdown().await;
+}
+
+/// A local Anthropic-style route named `claude` offering `big`.
+fn claude(fake: &Fake, extra: &str) -> String {
+    route(
+        "claude",
+        "anthropic",
+        "local",
+        &fake.url(),
+        &format!("models = [\"big\"]\n{extra}"),
+    )
+}
+
+/// The member's one usage row for today, once `requests` have settled.
+async fn row_after(socket: &std::path::Path, requests: u64) -> Value {
+    eventually("the request settles", || async {
+        usage_today(socket).await[0]["requests"] == requests
+    })
+    .await;
+    usage_today(socket).await[0].clone()
+}
+
+#[tokio::test]
+async fn g13_h1_a_stream_cut_before_its_end_is_not_charged_a_running_count() {
+    let dir = scratch();
+    // `message_start` says one output token; the text follows; the final
+    // `message_delta` and `message_stop` never come.
+    let begun: Vec<Vec<u8>> = ANTHROPIC_STREAM[..2]
+        .iter()
+        .map(|piece| piece.as_bytes().to_vec())
+        .collect();
+    let arrived: usize = begun.iter().map(Vec::len).sum();
+    assert!(arrived > 100, "more bytes than the 100 tokens reserved");
+    let running = [
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":1}}\n\n",
+    ];
+    let fake = Fake::start(move |seen| {
+        if seen.path == "/v1/messages" {
+            Canned::Stream {
+                pieces: begun.clone(),
+                gap: Duration::from_millis(5),
+                then_hang: true,
+            }
+        } else {
+            // An OpenAI-style upstream that reports usage in every chunk
+            // and ends without `[DONE]`.
+            Canned::stream(&running)
+        }
+    })
+    .await;
+    let body = format!(
+        "{}{}{}",
+        claude(&fake, ""),
+        house(&fake, ""),
+        member(ALICE, &["claude", "house"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+
+    // The member reads up to the text and goes away.
+    let mut stream = send_only(&alice, "/v1/messages", &streamed("big")).await;
+    let mut read = Vec::new();
+    while !String::from_utf8_lossy(&read).contains(BODY_MARK) {
+        let mut buffer = [0_u8; 1024];
+        let count = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer)
+            .await
+            .expect("read");
+        assert!(count > 0, "the stream ended before the text");
+        read.extend_from_slice(&buffer[..count]);
+    }
+    drop(stream);
+    let row = row_after(&alice, 1).await;
+    assert_eq!(row["route"], "claude", "{row}");
+    assert_eq!(
+        row["input_tokens"], 30,
+        "input is final at the start: {row}"
+    );
+    assert_eq!(
+        row["output_tokens"], 100,
+        "the bytes that arrived, at most the reservation, not the 1 of message_start: {row}"
+    );
+    assert_eq!(row["estimated_requests"], 1, "{row}");
+
+    // The same check on the OpenAI path: a count without the end marker is
+    // a running count, so the bytes are charged where they are more.
+    let got = post(&alice, CHAT, &streamed("house-model")).await;
+    assert_eq!(got.text(), running.concat());
+    eventually("the second stream settles", || async {
+        usage_today(&alice)
+            .await
+            .as_array()
+            .is_some_and(|rows| rows.len() == 2)
+    })
+    .await;
+    let row = usage_today(&alice).await[1].clone();
+    assert_eq!(row["input_tokens"], 9, "{row}");
+    assert_eq!(
+        row["output_tokens"],
+        running.concat().len().min(100),
+        "{row}"
+    );
+    assert_eq!(row["estimated_requests"], 1, "{row}");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g18_m3_a_member_who_leaves_a_sent_request_is_charged_its_reservation() {
+    let dir = scratch();
+    let fake = Fake::start(|_| Canned::Hang).await;
+    let body = format!("{}{}", house(&fake, ""), member(ALICE, &["house"], ""));
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+
+    let stream = send_only(&alice, CHAT, &chat("house-model")).await;
+    eventually("the request reaches the upstream", || async {
+        fake.count() == 1
+    })
+    .await;
+    // Gone while the upstream is still generating: it may finish, and bill.
+    drop(stream);
+    let row = row_after(&alice, 1).await;
+    assert_eq!(
+        row["output_tokens"], 100,
+        "every token the request allowed: {row}"
+    );
+    assert_eq!(row["estimated_requests"], 1, "{row}");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g37_a_hostile_count_is_capped_and_cannot_break_the_database() {
+    let dir = scratch();
+    let fake = Fake::start(|_| {
+        Canned::json(
+            200,
+            &json!({"choices": [], "usage": {
+                "prompt_tokens": u64::MAX, "completion_tokens": u64::MAX,
+            }}),
+        )
+    })
+    .await;
+    let budgets = "[[member.budget]]\nname = \"all\"\nperiod = \"month\"\ntokens = 1000000\n";
+    let body = format!(
+        "{}{}",
+        house(&fake, "input_price = 1000000\noutput_price = 1000000"),
+        member(ALICE, &["house"], budgets)
+    );
+    let now = Now::noon();
+    let gateway = start(dir.path(), &body, &now);
+    let alice = socket(dir.path(), ALICE);
+
+    for _ in 0..3 {
+        assert_eq!(post(&alice, CHAT, &chat("house-model")).await.status, 200);
+    }
+    let sent = u64::try_from(
+        serde_json::to_vec(&fake.seen()[0].body)
+            .expect("serialises")
+            .len(),
+    )
+    .expect("a length");
+    let row = usage_today(&alice).await[0].clone();
+    assert_eq!(
+        row["input_tokens"],
+        3 * (4 * sent + 16_384),
+        "four times the request's bytes and 16384, each time: {row}"
+    );
+    assert_eq!(
+        row["output_tokens"], 1200,
+        "four times the 100 reserved: {row}"
+    );
+    assert_eq!(
+        row["estimated_requests"], 3,
+        "a capped count is marked: {row}"
+    );
+    assert!(
+        logs().contains("reported more than the request could use"),
+        "and logged"
+    );
+    let report = get(&alice, "/stratum/usage").await.json();
+    assert!(
+        report["budgets"][0]["tokens"]["used"]
+            .as_u64()
+            .expect("a number")
+            < 1_000_000,
+        "three such answers do not exhaust the budget: {report}"
+    );
+
+    // The restart that an unbounded count used to make impossible.
+    gateway.shutdown().await;
+    let gateway = start(dir.path(), &body, &now);
+    assert_eq!(usage_today(&alice).await[0], row, "usage is read back");
+    assert_eq!(post(&alice, CHAT, &chat("house-model")).await.status, 200);
+    gateway.shutdown().await;
+    let database = rusqlite::Connection::open(dir.path().join("state/usage.sqlite")).expect("open");
+    let kinds: String = database
+        .query_row(
+            "SELECT typeof(input_tokens) || typeof(output_tokens) || typeof(cost_micros) FROM usage",
+            [],
+            |row| row.get(0),
+        )
+        .expect("one row");
+    assert_eq!(
+        kinds, "integerintegerinteger",
+        "every counter is a whole number"
+    );
+}
+
+#[tokio::test]
+async fn g38_the_request_bytes_a_member_has_in_hand_are_bounded() {
+    let dir = scratch();
+    let fake = answering().await;
+    let body = format!(
+        "[limits]\nmax_request_bytes = 2048\nmax_in_flight_bytes_per_member = 4096\n\
+         max_in_flight_bytes = 6144\n{}{}{}",
+        house(&fake, ""),
+        member(ALICE, &["house"], ""),
+        member(BOB, &["house"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+    let bob = socket(dir.path(), BOB);
+
+    // Two requests that declare 2048 bytes each and send none of them.
+    let held = [
+        half_sent(&alice, CHAT, 2048).await,
+        half_sent(&alice, CHAT, 2048).await,
+    ];
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let got = post(&alice, CHAT, &chat("house-model")).await;
+    assert_eq!(got.status, 429, "{}", got.text());
+    assert_eq!(got.code(), "too_many_requests");
+    assert!(
+        got.text().contains("request bytes in hand"),
+        "{}",
+        got.text()
+    );
+    assert_eq!(
+        post(&bob, CHAT, &chat("house-model")).await.status,
+        200,
+        "Bob has room of his own"
+    );
+    // The node's 6144 holds Alice's 4096 and one more of 2048, not two.
+    let bobs = half_sent(&bob, CHAT, 2048).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        post(&bob, CHAT, &chat("house-model")).await.code(),
+        "too_many_requests",
+        "the node's limit counts every member"
+    );
+    drop(bobs);
+    drop(held);
+    eventually("the bytes are given back", || async {
+        post(&alice, CHAT, &chat("house-model")).await.status == 200
+    })
+    .await;
+
+    // A body of many small values inside one field is sent on as it is;
+    // one with more top-level fields than any request has is refused.
+    let mut nested = chat("house-model");
+    nested["messages"] = json!(vec![0; 500]);
+    assert_eq!(post(&alice, CHAT, &nested).await.status, 200);
+    assert_eq!(
+        fake.seen().last().expect("seen").body["messages"],
+        json!(vec![0; 500])
+    );
+    let mut wide = chat("house-model");
+    for index in 0..200 {
+        wide[format!("k{index}")] = json!(0);
+    }
+    let before = fake.count();
+    let got = post(&alice, CHAT, &wide).await;
+    assert_eq!(got.status, 400, "{}", got.text());
+    assert_eq!(fake.count(), before, "and not sent");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g39_beta_names_the_query_and_upstream_run_tools_are_refused_unless_the_route_allows() {
+    let dir = scratch();
+    let fake = Fake::start(|seen| {
+        if seen.path.starts_with("/open") {
+            Canned::json(200, &openai_answer(1, 1))
+        } else {
+            Canned::json(
+                200,
+                &json!({"content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+            )
+        }
+    })
+    .await;
+    let body = format!(
+        "{}{}{}{}",
+        claude(&fake, ""),
+        route(
+            "open",
+            "anthropic",
+            "local",
+            &format!("{}/open", fake.url()),
+            "models = [\"open-big\"]\nanthropic_beta = [\"a-beta\"]\nserver_tools = true"
+        ),
+        house(&fake, ""),
+        member(ALICE, &["claude", "open", "house"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+    let beta = [("anthropic-beta", "b-beta, a-beta")];
+    let query = "?beta=true&api_key=members-own&x";
+
+    // By default: no beta name, no query, no tool the upstream runs.
+    let path = format!("/v1/messages{query}");
+    let got = call(&alice, "POST", &path, &beta, Some(&chat("big"))).await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    let seen = fake.seen();
+    assert_eq!(seen[0].path, "/v1/messages", "no query");
+    assert!(!seen[0].headers.contains_key("anthropic-beta"), "no beta");
+
+    let mut searching = chat("big");
+    searching["tools"] = json!([
+        {"name": "mine", "input_schema": {"type": "object"}},
+        {"type": "web_search_20250305", "name": "web_search"},
+    ]);
+    let got = post(&alice, "/v1/messages", &searching).await;
+    assert_eq!(got.status, 403, "{}", got.text());
+    assert_eq!(got.code(), "server_tools_not_allowed");
+    assert!(got.text().contains("tools[1]"), "{}", got.text());
+    let mut connecting = chat("big");
+    connecting["mcp_servers"] = json!([{"type": "url", "url": "https://example.com/mcp"}]);
+    assert_eq!(
+        post(&alice, "/v1/messages", &connecting).await.code(),
+        "server_tools_not_allowed"
+    );
+    let mut browsing = chat("house-model");
+    browsing["web_search_options"] = json!({});
+    assert_eq!(
+        post(&alice, CHAT, &browsing).await.code(),
+        "server_tools_not_allowed"
+    );
+    assert_eq!(fake.count(), 1, "none of the three was sent");
+    assert_eq!(
+        usage_today(&alice).await.as_array().map(Vec::len),
+        Some(1),
+        "nor charged"
+    );
+
+    // A client's own tools are the client's business.
+    let mut own = chat("big");
+    own["tools"] = json!([{"name": "mine", "input_schema": {"type": "object"}}]);
+    assert_eq!(post(&alice, "/v1/messages", &own).await.status, 200);
+
+    // Where the operator allows: the named beta alone, `beta=true` alone.
+    let mut open = searching.clone();
+    open["model"] = json!("open-big");
+    let path = format!("/v1/messages{query}");
+    let got = call(&alice, "POST", &path, &beta, Some(&open)).await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    let seen = fake.seen();
+    let last = seen.last().expect("seen");
+    assert_eq!(last.path, "/open/v1/messages?beta=true");
+    assert_eq!(last.headers["anthropic-beta"], "a-beta");
+    assert_eq!(last.body["tools"][1]["type"], "web_search_20250305");
+    assert!(!logs().contains("members-own"), "a query was logged");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g24_an_answer_compressed_unasked_is_not_passed_on() {
+    let dir = scratch();
+    let key = format!("sk-{KEY_MARK}-squeezed");
+    // Not really gzip: what matters is that the gateway cannot read it.
+    let fake = Fake::start(|_| Canned::Compressed(b"\x1f\x8b opaque".to_vec())).await;
+    let body = format!(
+        "{}{}",
+        house(
+            &fake,
+            &format!("key_file = \"{}\"", key_file(dir.path(), "squeezed", &key))
+        ),
+        member(ALICE, &["house"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+    let got = post(&alice, CHAT, &chat("house-model")).await;
+    assert_eq!(got.status, 502, "{}", got.text());
+    assert_eq!(got.code(), "upstream_error");
+    assert!(got.text().contains("compressed"), "{}", got.text());
+    assert!(!got.headers.contains_key("content-encoding"));
+    let row = row_after(&alice, 1).await;
+    assert_eq!(
+        row["output_tokens"], 100,
+        "answered 200 and unreadable: the reservation: {row}"
+    );
     gateway.shutdown().await;
 }

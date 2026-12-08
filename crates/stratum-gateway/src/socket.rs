@@ -104,6 +104,10 @@ impl Binder {
         self.next += 1;
         let staged = self.staging.join(format!("{}.sock", self.next));
         let listener = UnixListener::bind(&staged).map_err(io_error(path))?;
+        // The mode first: once the socket is another user's, changing its
+        // mode would need a capability the unit does not grant.
+        fs::set_permissions(&staged, fs::Permissions::from_mode(self.mode))
+            .map_err(io_error(path))?;
         if let Some(uid) = self.owner {
             if uid != rustix::process::getuid().as_raw() {
                 std::os::unix::fs::chown(&staged, Some(uid), None).map_err(|source| {
@@ -115,8 +119,6 @@ impl Binder {
                 })?;
             }
         }
-        fs::set_permissions(&staged, fs::Permissions::from_mode(self.mode))
-            .map_err(io_error(path))?;
         fs::rename(&staged, path).map_err(io_error(path))?;
         Ok(listener)
     }

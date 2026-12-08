@@ -23,7 +23,7 @@ fn base(dir: &Path) -> String {
             r#"socket_mode = "600"
 
 [limits]
-max_connections = 8
+max_connections = 32
 
 [[route]]
 name = "house"
@@ -86,8 +86,20 @@ fn g29_g30_each_bad_setting_is_refused_by_name() {
         ("socket_mode = \"600\"", "socket_mode = \"600\"\nsurprise = 1", "unknown field"),
         ("socket_mode = \"600\"", "socket_mode = \"rw\"", "not an octal number"),
         ("socket_mode = \"600\"", "socket_mode = \"1777\"", "above 777"),
-        ("max_connections = 8", "max_connections = 0", "limits.max_connections must be at least 1"),
-        ("max_connections = 8", "max_conections = 8", "unknown field"),
+        ("max_connections = 32", "max_connections = 0", "limits.max_connections must be at least 1"),
+        ("max_connections = 32", "max_conections = 8", "unknown field"),
+        // M5: every member's connections fit, so none can use up another's.
+        ("max_connections = 32", "max_connections = 15", "raise max_connections to at least 16"),
+        ("max_connections = 32", "max_connections = 32\nmax_connections_per_member = 7", "must be at least limits.max_in_flight_per_member"),
+        // M1: the bytes in hand are bounded, per member and in all.
+        ("max_connections = 32", "max_connections = 32\nmax_request_bytes = 33554432", "max_request_bytes must be at most limits.max_in_flight_bytes_per_member"),
+        ("max_connections = 32", "max_connections = 32\nmax_in_flight_bytes = 1048576", "max_in_flight_bytes_per_member must be at most limits.max_in_flight_bytes"),
+        ("max_connections = 32", "max_connections = 32\nmax_in_flight_bytes = 8589934592", "must be at most 4294967295"),
+        // L3: a key never crosses a network in clear.
+        ("models = [\"house-model\"]", "models = [\"house-model\"]\nplaintext_lan = true\nkey_file = \"/etc/hostname\"", "would send the key across the network unencrypted"),
+        // M4: beta names are an Anthropic-style route's, one name each.
+        ("models = [\"house-model\"]", "models = [\"house-model\"]\nanthropic_beta = [\"a-beta\"]", "applies only to a route of the anthropic API"),
+        ("api = \"openai\"\nlocality = \"remote\"", "api = \"anthropic\"\nanthropic_beta = [\"a,b\"]\nlocality = \"remote\"", "one beta name"),
         ("name = \"house\"", "name = \"House\"", "route name"),
         ("name = \"house\"", "name = \"provider\"", "route \"provider\" is listed twice"),
         ("api = \"openai\"\nlocality = \"local\"", "api = \"gemini\"\nlocality = \"local\"", "unknown variant"),
@@ -203,6 +215,13 @@ fn g30_a_key_file_must_be_a_private_regular_file_holding_one_key() {
     std::fs::remove_file(&key).expect("remove the link");
     std::fs::create_dir(&key).expect("a directory");
     assert!(refused("a directory").contains("not a regular file"));
+
+    // L5: the file is opened once and checked through that descriptor. A
+    // pipe at the path is refused without waiting for a writer.
+    std::fs::remove_dir(&key).expect("remove the directory");
+    let made = Command::new("mkfifo").arg(&key).status().expect("mkfifo");
+    assert!(made.success(), "mkfifo");
+    assert!(refused("a pipe").contains("not a regular file"));
 }
 
 #[test]
@@ -298,7 +317,32 @@ fn g30_check_prints_sockets_routes_and_consent_and_never_a_key() {
         "{refused:?}"
     );
 
-    std::fs::copy(FIXTURE_CA, d.join("ca.pem")).expect("copy the fixture");
+    // L5: whoever can write the certificate authorities chooses which
+    // upstreams are believed, so the file must be the operator's alone.
+    let ca = d.join("ca.pem");
+    std::fs::copy(FIXTURE_CA, &ca).expect("copy the fixture");
+    std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+    let refused = check(&path);
+    assert!(!refused.status.success(), "a ca_file anyone can write");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("writable by group or others"),
+        "{refused:?}"
+    );
+    std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+    // And so must the configuration itself.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).expect("chmod");
+    let refused = check(&path);
+    assert!(
+        !refused.status.success(),
+        "a configuration the group can write"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("configuration file") && stderr.contains("writable by group or others"),
+        "{stderr}"
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
 
     let output = check(&path);
     let stdout = String::from_utf8_lossy(&output.stdout);

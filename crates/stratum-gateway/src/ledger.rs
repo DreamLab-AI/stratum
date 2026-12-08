@@ -9,6 +9,10 @@
 //! start. A request in flight when the process is killed is never settled
 //! and so is not counted: at most `max_in_flight_per_member` requests a
 //! member.
+//!
+//! What an upstream reports is not trusted without bound: a count is capped
+//! at a multiple of what the request reserved, every sum saturates, and the
+//! database is repaired at start if a counter in it is not a whole number.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -39,6 +43,24 @@ const SCHEMA_VERSION: i64 = 1;
 const MAX_BATCH: usize = 256;
 /// How long the writer waits before trying a failed write again.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+/// The most output tokens one request is charged, as a multiple of the
+/// output it reserved. An upstream that keeps the output limit it was sent
+/// never reports more than the reservation itself.
+pub(crate) const OUTPUT_CAP_MULTIPLE: u64 = 4;
+/// The most input tokens one request is charged, as a multiple of the bytes
+/// it reserved, plus [`INPUT_CAP_ALLOWANCE`].
+pub(crate) const INPUT_CAP_MULTIPLE: u64 = 4;
+/// Input tokens allowed on top of the multiple, for what an upstream adds
+/// to a short request (a chat template, a tool preamble).
+pub(crate) const INPUT_CAP_ALLOWANCE: u64 = 16_384;
+/// The counter columns of the `usage` table.
+const COUNTER_COLUMNS: [&str; 5] = [
+    "requests",
+    "estimated",
+    "input_tokens",
+    "output_tokens",
+    "cost_micros",
+];
 
 /// Why the usage database could not be opened.
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +81,22 @@ pub enum LedgerError {
         path: PathBuf,
         /// What `SQLite` said.
         reason: String,
+    },
+    /// A counter in the database is neither a whole number nor a number
+    /// that can be repaired into one.
+    #[error(
+        "usage database {path}: column {column} of the row for {row} holds a {found}, not a \
+         number; correct or delete that row with sqlite3"
+    )]
+    Corrupt {
+        /// The database file.
+        path: PathBuf,
+        /// The counter column.
+        column: &'static str,
+        /// The row: its member, day, route and model.
+        row: String,
+        /// The `SQLite` type found.
+        found: String,
     },
     /// The database was written by a later version of the gateway.
     #[error("usage database {path} has schema version {found}; this build reads {SCHEMA_VERSION}")]
@@ -377,6 +415,7 @@ impl Ledger {
                 params![today - KEEP_DAYS],
             )
             .map_err(database)?;
+        repair(&connection, path)?;
         let usage = load(&connection).map_err(database)?;
 
         let (sender, receiver) = mpsc::channel();
@@ -472,6 +511,8 @@ impl Ledger {
             reserved_output: ask.output_tokens,
             prices: ask.prices,
             progress: Progress::NotSent,
+            streamed: false,
+            ended: false,
         })
     }
 
@@ -591,6 +632,65 @@ impl Ledger {
     }
 }
 
+/// Makes every counter a whole number that is not negative, so [`load`]
+/// cannot fail on one. `SQLite` turns an integer sum that overflows into a
+/// floating-point number; a build that added without saturating could leave
+/// one behind, and it is clamped here to the largest counter. Anything that
+/// is not a number at all is refused, naming the row.
+fn repair(connection: &Connection, path: &Path) -> Result<(), LedgerError> {
+    let database = |error: rusqlite::Error| LedgerError::Database {
+        path: path.to_owned(),
+        reason: error.to_string(),
+    };
+    for column in COUNTER_COLUMNS {
+        // A cast of a real to an integer truncates and clamps to the range.
+        let repaired = connection
+            .execute(
+                &format!(
+                    "UPDATE usage SET {column} = CAST(MAX({column}, 0) AS INTEGER) \
+                     WHERE typeof({column}) = 'real' \
+                        OR (typeof({column}) = 'integer' AND {column} < 0)"
+                ),
+                [],
+            )
+            .map_err(database)?;
+        if repaired > 0 {
+            tracing::warn!(
+                column,
+                rows = repaired,
+                "usage database held counters that were not whole numbers; clamped"
+            );
+        }
+        let odd = connection
+            .query_row(
+                &format!(
+                    "SELECT member, day, route, model, typeof({column}) FROM usage \
+                     WHERE typeof({column}) <> 'integer' LIMIT 1"
+                ),
+                [],
+                |row| {
+                    let (member, day, route, model): (String, i64, String, String) =
+                        (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+                    Ok(LedgerError::Corrupt {
+                        path: path.to_owned(),
+                        column,
+                        row: format!("member {member}, day {day}, route {route}, model {model}"),
+                        found: row.get(4)?,
+                    })
+                },
+            )
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(database(other)),
+            })?;
+        if let Some(corrupt) = odd {
+            return Err(corrupt);
+        }
+    }
+    Ok(())
+}
+
 fn load(connection: &Connection) -> rusqlite::Result<BTreeMap<Key, Counters>> {
     let mut statement = connection.prepare(
         "SELECT member, day, route, model, requests, estimated, input_tokens, output_tokens, \
@@ -625,19 +725,32 @@ fn stored(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+/// The statement that adds one settled request to its row. Each sum
+/// saturates at the largest integer: `SQLite` would otherwise turn an
+/// overflowing sum into a floating-point number, which cannot be read back.
+fn upsert_sql() -> String {
+    let sums: Vec<String> = COUNTER_COLUMNS
+        .iter()
+        .map(|column| {
+            format!(
+                "{column} = CASE WHEN {column} > {max} - excluded.{column} THEN {max} \
+                 ELSE {column} + excluded.{column} END",
+                max = i64::MAX
+            )
+        })
+        .collect();
+    format!(
+        "INSERT INTO usage (member, day, route, model, requests, estimated, input_tokens, \
+         output_tokens, cost_micros) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         ON CONFLICT (member, day, route, model) DO UPDATE SET {}",
+        sums.join(", ")
+    )
+}
+
 fn write_batch(connection: &mut Connection, batch: &[(Key, Counters)]) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
     {
-        let mut statement = transaction.prepare_cached(
-            "INSERT INTO usage (member, day, route, model, requests, estimated, input_tokens, \
-             output_tokens, cost_micros) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT (member, day, route, model) DO UPDATE SET
-                 requests = requests + excluded.requests,
-                 estimated = estimated + excluded.estimated,
-                 input_tokens = input_tokens + excluded.input_tokens,
-                 output_tokens = output_tokens + excluded.output_tokens,
-                 cost_micros = cost_micros + excluded.cost_micros",
-        )?;
+        let mut statement = transaction.prepare_cached(&upsert_sql())?;
         for (key, counters) in batch {
             statement.execute(params![
                 key.member,
@@ -747,6 +860,11 @@ pub(crate) struct Hold {
     reserved_output: u64,
     prices: Prices,
     progress: Progress,
+    /// The answer is a stream, so the bytes received follow what has been
+    /// generated.
+    streamed: bool,
+    /// The answer ended properly, so what was reported is final.
+    ended: bool,
 }
 
 impl Hold {
@@ -775,11 +893,23 @@ impl Hold {
         }
     }
 
-    /// The upstream reported the request's output tokens so far.
+    /// The upstream reported the request's output tokens so far. A running
+    /// count until [`Hold::ended`] is called.
     pub(crate) fn report_output(&mut self, tokens: u64) {
         if let Progress::Sent { output, .. } = &mut self.progress {
             *output = Some(tokens);
         }
+    }
+
+    /// The answer is a stream: its bytes arrive as it is generated.
+    pub(crate) fn streamed(&mut self) {
+        self.streamed = true;
+    }
+
+    /// The answer ended properly: a whole body was read to its end, or a
+    /// stream's end marker was read. What was reported is now final.
+    pub(crate) fn ended(&mut self) {
+        self.ended = true;
     }
 
     /// Ends the reservation and charges nothing: the upstream refused the
@@ -788,9 +918,20 @@ impl Hold {
         self.progress = Progress::NotSent;
     }
 
-    /// What the request is charged: the upstream's report where there is
-    /// one, otherwise the estimate (its bytes as input; the answer's bytes,
-    /// at most the reservation, as output).
+    /// What the request is charged.
+    ///
+    /// - The answer ended properly: the output the upstream reported, or
+    ///   without a report the answer's bytes, at most the reservation.
+    /// - A stream was cut after some of it arrived: the larger of those
+    ///   bytes (at most the reservation) and the last count reported. A
+    ///   count read before the end is a running count, never taken alone.
+    /// - Anything else that was sent (no answer in time, the member gone
+    ///   before the answer, a body that broke): the whole reserved output,
+    ///   because the upstream may have generated all of it.
+    ///
+    /// Input is the upstream's report or the request's bytes. Both are
+    /// capped at a multiple of the reservation, so no report, however
+    /// large, costs a member more than that.
     fn charge(&self) -> Option<Counters> {
         let Progress::Sent {
             received,
@@ -800,11 +941,37 @@ impl Hold {
         else {
             return None;
         };
-        let input_tokens = input.unwrap_or(self.reserved_input);
-        let output_tokens = output.unwrap_or(received.min(self.reserved_output));
+        let by_bytes = received.min(self.reserved_output);
+        let (uncapped_output, known) = if self.ended {
+            (output.unwrap_or(by_bytes), output.is_some())
+        } else if self.streamed && received > 0 {
+            (by_bytes.max(output.unwrap_or(0)), false)
+        } else {
+            (self.reserved_output, false)
+        };
+        let input_cap = self
+            .reserved_input
+            .saturating_mul(INPUT_CAP_MULTIPLE)
+            .saturating_add(INPUT_CAP_ALLOWANCE);
+        let output_cap = self.reserved_output.saturating_mul(OUTPUT_CAP_MULTIPLE);
+        let uncapped_input = input.unwrap_or(self.reserved_input);
+        let input_tokens = uncapped_input.min(input_cap);
+        let output_tokens = uncapped_output.min(output_cap);
+        let capped = input_tokens < uncapped_input || output_tokens < uncapped_output;
+        if capped {
+            tracing::warn!(
+                route = %self.key.route,
+                model = %self.key.model,
+                reported_input = uncapped_input,
+                reported_output = uncapped_output,
+                input_cap,
+                output_cap,
+                "an upstream reported more than the request could use; capped"
+            );
+        }
         Some(Counters {
             requests: 1,
-            estimated: u64::from(input.is_none() || output.is_none()),
+            estimated: u64::from(input.is_none() || !known || capped),
             input_tokens,
             output_tokens,
             cost_micros: self.prices.cost(input_tokens, output_tokens),
@@ -937,6 +1104,7 @@ mod tests {
         first.sent();
         first.report_input(10);
         first.report_output(5);
+        first.ended();
         drop(first);
         let second = ledger
             .reserve(&ask(&budgets, 40, 20))
@@ -962,14 +1130,15 @@ mod tests {
         let report = ledger.report(MEMBER, &budgets);
         assert_eq!(report["day"]["usage"], json!([]), "never sent: {report}");
 
-        let mut hold = ledger.reserve(&ask(&budgets, 400, 100)).expect("fits");
-        hold.sent();
-        hold.received(30);
-        drop(hold);
-        let mut hold = ledger.reserve(&ask(&budgets, 400, 100)).expect("fits");
-        hold.sent();
-        hold.received(5_000);
-        drop(hold);
+        // A whole answer read to its end without usage: its bytes, then
+        // the reservation when there are more bytes than that.
+        for bytes in [30, 5_000] {
+            let mut hold = ledger.reserve(&ask(&budgets, 400, 100)).expect("fits");
+            hold.sent();
+            hold.received(bytes);
+            hold.ended();
+            drop(hold);
+        }
         let usage = &ledger.report(MEMBER, &budgets)["day"]["usage"][0];
         assert_eq!(usage["requests"], 2, "{usage}");
         assert_eq!(usage["estimated_requests"], 2, "{usage}");
@@ -979,6 +1148,176 @@ mod tests {
             "30 bytes, then the reservation of 100: {usage}"
         );
         ledger.close();
+    }
+
+    /// One request's charge: `(input, output, estimated)`.
+    fn charged(ledger: &Arc<Ledger>, shape: impl FnOnce(&mut Hold)) -> (u64, u64, u64) {
+        let budgets = budget(Some(u64::MAX), None, Period::Day);
+        let before = ledger.report(MEMBER, &budgets)["day"]["usage"][0].clone();
+        let mut hold = ledger.reserve(&ask(&budgets, 400, 100)).expect("fits");
+        hold.sent();
+        shape(&mut hold);
+        drop(hold);
+        let after = ledger.report(MEMBER, &budgets)["day"]["usage"][0].clone();
+        let grew =
+            |field: &str| after[field].as_u64().unwrap_or(0) - before[field].as_u64().unwrap_or(0);
+        (
+            grew("input_tokens"),
+            grew("output_tokens"),
+            grew("estimated_requests"),
+        )
+    }
+
+    #[test]
+    fn a_running_count_never_replaces_the_estimate_before_the_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = open(dir.path(), NOON);
+        // H1: a stream cut after `message_start` said "1 output token".
+        assert_eq!(
+            charged(&ledger, |hold| {
+                hold.streamed();
+                hold.report_input(25);
+                hold.report_output(1);
+                hold.received(60);
+            }),
+            (25, 60, 1),
+            "the bytes that arrived, not the placeholder count"
+        );
+        assert_eq!(
+            charged(&ledger, |hold| {
+                hold.streamed();
+                hold.report_output(80);
+                hold.received(60);
+            }),
+            (400, 80, 1),
+            "the larger of the bytes and the running count"
+        );
+        assert_eq!(
+            charged(&ledger, |hold| {
+                hold.streamed();
+                hold.report_input(25);
+                hold.report_output(17);
+                hold.received(900);
+                hold.ended();
+            }),
+            (25, 17, 0),
+            "after the end marker the count is the charge"
+        );
+    }
+
+    #[test]
+    fn a_sent_request_with_no_known_outcome_is_charged_its_whole_reservation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = open(dir.path(), NOON);
+        // M3: sent, then a timeout or the member gone before any answer.
+        assert_eq!(charged(&ledger, |_| {}), (400, 100, 1));
+        assert_eq!(
+            charged(&ledger, Hold::streamed),
+            (400, 100, 1),
+            "a stream that was cut before any of it arrived"
+        );
+        assert_eq!(
+            charged(&ledger, |hold| hold.received(30)),
+            (400, 100, 1),
+            "a whole answer that broke part way: all of it was generated"
+        );
+    }
+
+    #[test]
+    fn a_reported_count_is_capped_at_a_multiple_of_the_reservation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = open(dir.path(), NOON);
+        assert_eq!(
+            charged(&ledger, |hold| {
+                hold.report_input(u64::MAX);
+                hold.report_output(u64::MAX);
+                hold.ended();
+            }),
+            (
+                400 * INPUT_CAP_MULTIPLE + INPUT_CAP_ALLOWANCE,
+                100 * OUTPUT_CAP_MULTIPLE,
+                1
+            ),
+            "capped, and counted as estimated"
+        );
+        assert_eq!(
+            charged(&ledger, |hold| {
+                hold.report_input(1_000);
+                hold.report_output(150);
+                hold.ended();
+            }),
+            (1_000, 150, 0),
+            "a report a little over the reservation is taken as it is"
+        );
+    }
+
+    #[test]
+    fn a_counter_saturates_in_the_database_and_a_broken_one_is_repaired_at_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("usage.sqlite");
+        let budgets = budget(None, Some(u64::MAX), Period::Day);
+        let ledger = open(dir.path(), NOON);
+        ledger.close();
+        let day = i64::try_from(NOON).expect("fits") / DAY_SECS;
+        let other = Connection::open(&path).expect("second connection");
+        // A row at the largest counter, as a hostile count once left it.
+        other
+            .execute(
+                "INSERT INTO usage VALUES (?1, ?2, 'r', 'm', 1, 0, ?3, ?3, ?3)",
+                params![MEMBER, day, i64::MAX],
+            )
+            .expect("insert");
+        let ledger = open(dir.path(), NOON);
+        let mut hold = ledger.reserve(&ask(&budgets, 10, 10)).expect("fits");
+        hold.sent();
+        hold.report_input(10);
+        hold.report_output(10);
+        hold.ended();
+        drop(hold);
+        ledger.close();
+        let (kind, value): (String, i64) = other
+            .query_row(
+                "SELECT typeof(input_tokens), input_tokens FROM usage",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("one row");
+        assert_eq!((kind.as_str(), value), ("integer", i64::MAX), "saturated");
+        open(dir.path(), NOON).close();
+
+        // What an unsaturated sum leaves: a real. Clamped at the next start.
+        other
+            .execute_batch(
+                "UPDATE usage SET output_tokens = 9.3e18, cost_micros = -5, requests = 2.0",
+            )
+            .expect("break");
+        let ledger = open(dir.path(), NOON);
+        let row = ledger.report(MEMBER, &budgets)["day"]["usage"][0].clone();
+        assert_eq!(row["output_tokens"], i64::MAX, "{row}");
+        assert_eq!(row["cost_micros"], 0, "{row}");
+        assert_eq!(row["requests"], 2, "{row}");
+        ledger.close();
+        let kinds: String = other
+            .query_row(
+                "SELECT typeof(output_tokens) || typeof(cost_micros) || typeof(requests) \
+                 FROM usage",
+                [],
+                |row| row.get(0),
+            )
+            .expect("one row");
+        assert_eq!(kinds, "integerintegerinteger", "rewritten as whole numbers");
+
+        // Not a number at all: refused, naming the row and the column.
+        other
+            .execute_batch("UPDATE usage SET estimated = 'many'")
+            .expect("break");
+        let clock = Clock::from_fn(move || UNIX_EPOCH + Duration::from_secs(NOON));
+        let error = Ledger::open(dir.path(), &path, clock).expect_err("refused");
+        let text = error.to_string();
+        assert!(
+            text.contains("column estimated") && text.contains("route r") && text.contains("text"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1012,6 +1351,7 @@ mod tests {
             hold.sent();
             hold.report_input(50);
             hold.report_output(45);
+            hold.ended();
             drop(hold);
             ledger.close();
         }

@@ -62,10 +62,30 @@ pub(crate) fn from_body(api: Api, body: &[u8]) -> Reported {
         .unwrap_or_default()
 }
 
+/// Whether a `data:` payload is the API's end-of-stream marker: `[DONE]`
+/// (`OpenAI` style) or an event of type `message_stop` (Anthropic style).
+/// Only after it is a count read from the stream the request's final count.
+fn is_end(api: Api, data: &[u8]) -> bool {
+    match api {
+        Api::Openai => data.trim_ascii() == b"[DONE]",
+        Api::Anthropic => {
+            contains(data, b"message_stop")
+                && serde_json::from_slice::<Value>(data).is_ok_and(|event| {
+                    event.get("type").and_then(Value::as_str) == Some("message_stop")
+                })
+        }
+    }
+}
+
+/// The payload of a `data:` line of a server-sent event stream.
+fn payload(line: &[u8]) -> Option<&[u8]> {
+    line.strip_prefix(b"data:")
+}
+
 /// The usage in one line of a server-sent event stream, if it is a `data:`
 /// line that carries any.
 fn from_line(api: Api, line: &[u8]) -> Reported {
-    let Some(data) = line.strip_prefix(b"data:") else {
+    let Some(data) = payload(line) else {
         return Reported::default();
     };
     // Most lines are text deltas: skip the parse unless the word is there.
@@ -105,6 +125,8 @@ pub(crate) struct Lines {
     /// The current line outgrew the limit: its remainder is passed through.
     overlong: bool,
     reported: Reported,
+    /// The end-of-stream marker has been read.
+    ended: bool,
 }
 
 impl Lines {
@@ -115,6 +137,7 @@ impl Lines {
             partial: Vec::new(),
             overlong: false,
             reported: Reported::default(),
+            ended: false,
         }
     }
 
@@ -132,7 +155,7 @@ impl Lines {
             } else {
                 self.partial.extend_from_slice(head);
                 let line = std::mem::take(&mut self.partial);
-                self.reported.merge(from_line(self.api, &line));
+                self.read(&line);
                 ready.extend_from_slice(&line);
                 continue;
             }
@@ -153,13 +176,26 @@ impl Lines {
     /// What is left when the stream ends without a final newline.
     pub(crate) fn finish(&mut self) -> Vec<u8> {
         let line = std::mem::take(&mut self.partial);
-        self.reported.merge(from_line(self.api, &line));
+        self.read(&line);
         line
     }
 
-    /// The usage read so far.
+    fn read(&mut self, line: &[u8]) {
+        self.reported.merge(from_line(self.api, line));
+        if payload(line).is_some_and(|data| is_end(self.api, data)) {
+            self.ended = true;
+        }
+    }
+
+    /// The usage read so far. A running count until [`Lines::ended`].
     pub(crate) fn reported(&self) -> Reported {
         self.reported
+    }
+
+    /// Whether the stream's end marker has been read, which makes the usage
+    /// read so far the request's final usage.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended
     }
 }
 
@@ -239,6 +275,34 @@ mod tests {
             },
             "the delta replaces the output and keeps the input"
         );
+    }
+
+    #[test]
+    fn a_count_is_final_only_after_the_end_marker() {
+        let mut lines = Lines::new(Api::Anthropic, 1024);
+        lines.push(
+            b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n",
+        );
+        lines.push(
+            b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"message_stop\"}}\n\n",
+        );
+        lines.push(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}\n\n");
+        assert!(
+            !lines.ended(),
+            "text that spells the marker is not the marker"
+        );
+        lines.push(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        assert!(lines.ended(), "message_stop ends an Anthropic stream");
+
+        let mut lines = Lines::new(Api::Openai, 1024);
+        lines.push(
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+        );
+        assert!(!lines.ended(), "a usage chunk alone is a running count");
+        lines.push(b"data: [DONE]");
+        assert!(!lines.ended(), "the line is not whole yet");
+        lines.finish();
+        assert!(lines.ended(), "[DONE] ends an OpenAI stream");
     }
 
     #[test]

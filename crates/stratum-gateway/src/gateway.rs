@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch};
 
 use crate::config::{Config, Locality};
 use crate::consent::{Consents, Verdict};
@@ -98,7 +98,6 @@ impl Gateway {
         }
         binder.finish();
 
-        let connections = Arc::new(Semaphore::new(config.limits.max_connections));
         let shared = Arc::new(Shared::new(config, Arc::clone(&ledger), consents, dialer));
         let (stop, stopped) = watch::channel(false);
         let (alive, ended) = mpsc::channel(1);
@@ -107,7 +106,6 @@ impl Gateway {
                 listener,
                 Arc::clone(&shared),
                 index,
-                Arc::clone(&connections),
                 stopped.clone(),
                 alive.clone(),
             ));

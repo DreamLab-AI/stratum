@@ -69,6 +69,9 @@ pub enum Canned {
         gap: Duration,
         then_hang: bool,
     },
+    /// A 200 answer that says it is gzip-compressed, though none was asked
+    /// for.
+    Compressed(Vec<u8>),
     /// No answer at all.
     Hang,
 }
@@ -210,6 +213,15 @@ where
             let mut response = Response::new(Pieces(body));
             match handler(&seen) {
                 Canned::Hang => std::future::pending::<()>().await,
+                Canned::Compressed(body) => {
+                    let headers = response.headers_mut();
+                    headers.insert(
+                        "content-type",
+                        "application/json".parse().expect("a header"),
+                    );
+                    headers.insert("content-encoding", "gzip".parse().expect("a header"));
+                    let _ = pieces.send(Bytes::from(body)).await;
+                }
                 Canned::Whole {
                     status,
                     content_type,
@@ -357,6 +369,30 @@ pub async fn raw(socket: &Path, request: &[u8]) -> String {
     let mut answer = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
     String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// Writes the head of a POST declaring `length` body bytes and sends none of
+/// them, so the request stays half-sent for as long as the stream is kept.
+pub async fn half_sent(socket: &Path, path: &str, length: usize) -> UnixStream {
+    let mut stream = UnixStream::connect(socket).await.expect("connect");
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nhost: gateway\r\ncontent-type: application/json\r\n\
+         content-length: {length}\r\n\r\n"
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .expect("write the head");
+    stream
+}
+
+/// Sends a whole POST and returns the open stream without reading the
+/// answer, so the test can read part of it, or none, and go away.
+pub async fn send_only(socket: &Path, path: &str, body: &Value) -> UnixStream {
+    let bytes = serde_json::to_vec(body).expect("serialises");
+    let mut stream = half_sent(socket, path, bytes.len()).await;
+    stream.write_all(&bytes).await.expect("write the body");
+    stream
 }
 
 /// A scratch directory with a short path: a member's socket path must fit

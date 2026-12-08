@@ -28,7 +28,7 @@ use std::sync::Mutex;
 
 use serde::Deserialize;
 
-use crate::config::{is_valid_member, owned_by_us, Route};
+use crate::config::{is_valid_member, open_checked, Follow, Route};
 
 /// The only schema this build reads.
 const SCHEMA: &str = "stratum-gateway-consent/1";
@@ -161,29 +161,11 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 /// record's content beyond its position.
 fn read(path: &Path) -> Result<BTreeSet<Record>, String> {
     let shown = path.display();
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("consent_file {shown}: {e}"))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "consent_file {shown} is a symlink; name the real file"
-        ));
-    }
-    if !meta.is_file() {
-        return Err(format!("consent_file {shown} is not a regular file"));
-    }
-    if meta.mode() & 0o022 != 0 {
-        return Err(format!(
-            "consent_file {shown} is writable by group or others"
-        ));
-    }
-    if !owned_by_us(&meta) {
-        return Err(format!(
-            "consent_file {shown} is owned by neither root nor the gateway's user"
-        ));
-    }
+    let file = open_checked(path, Follow::No, 0o022)
+        .map_err(|why| format!("consent_file {why}"))?
+        .map_err(|e| format!("consent_file {shown}: {e}"))?;
     let mut text = String::new();
-    fs::File::open(path)
-        .map_err(|e| format!("consent_file {shown}: {e}"))?
-        .take(MAX_CONSENT_BYTES + 1)
+    file.take(MAX_CONSENT_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|e| format!("consent_file {shown}: {e}"))?;
     if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_CONSENT_BYTES {

@@ -19,8 +19,9 @@ name = "stratum-gateway"
 path = "src/main.rs"
 
 [features]
-# Compiles in `Overrides`, which lets a test point a `remote` route at a
-# stand-in on loopback and move the clock. The daemon's binary is built
+# Compiles in `Config::parse_for_tests` and `Gateway::start_with_clock`, which
+# let a test point a `remote` route at a stand-in on loopback and move the
+# clock. The daemon's binary is built
 # without it; the tests get it through the dev-dependency below.
 test-util = []
 
@@ -35,7 +36,9 @@ rustix.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `raw_value`: a request is split into its top-level fields without building
+# a tree of everything inside them.
+serde_json = { workspace = true, features = ["raw_value"] }
 # The address test of the egress proxy, applied here to each route.
 stratum-egress.workspace = true
 thiserror.workspace = true

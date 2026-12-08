@@ -5,6 +5,7 @@
 //! only addresses of the kind the route declares (public for `remote`, not
 //! public for `local`), and opens one HTTP/1.1 connection per request.
 
+use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::config::{Config, Locality, Route};
+use crate::config::{open_checked, Config, Follow, Locality, Route};
 
 /// Why the certificate authorities could not be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -182,8 +183,15 @@ fn client_config(ca_file: &Path) -> Result<Arc<ClientConfig>, TlsError> {
         path: shown.clone(),
         reason,
     };
-    let certificates: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_file)
-        .map_err(|e| read(e.to_string()))?
+    // Whoever can write this file chooses which upstreams are believed. A
+    // system bundle is often a symlink, so the target is what is checked.
+    let mut file = open_checked(ca_file, Follow::Yes, 0o022)
+        .map_err(|why| read(why.replace(&shown, "it")))?
+        .map_err(|e| read(e.to_string()))?;
+    let mut pem = Vec::new();
+    file.read_to_end(&mut pem)
+        .map_err(|e| read(e.to_string()))?;
+    let certificates: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<_, _>>()
         .map_err(|e| read(e.to_string()))?;
     let mut roots = RootCertStore::empty();
@@ -217,6 +225,8 @@ mod tests {
             port: 443,
             path_prefix: String::new(),
             plaintext_lan: false,
+            anthropic_beta: std::collections::BTreeSet::new(),
+            server_tools: crate::config::ServerTools::Refused,
             key: None,
             auth: AuthStyle::Bearer,
             models: Vec::new(),

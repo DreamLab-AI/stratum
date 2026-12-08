@@ -5,6 +5,10 @@
 //! nothing else, and no header or field of the request is read for who is
 //! asking. Bodies are held in memory for the life of the request and are
 //! never logged or stored.
+//!
+//! A request body is split into its top-level fields and no further, so the
+//! memory it takes is about its own size whatever is nested inside it; the
+//! bytes a member, and the node, may have in hand at once are bounded.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -21,8 +25,11 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use serde_json::{json, Map, Value};
-use tokio::net::UnixListener;
+use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use serde_json::{json, Value};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
@@ -41,16 +48,22 @@ const WRITE_ALLOWANCE: Duration = Duration::from_secs(30);
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Pieces of a streamed answer waiting for the member to read them.
 const STREAM_BACKLOG: usize = 16;
-/// The request headers of a member that reach an upstream.
-const FORWARDED_REQUEST_HEADERS: [&str; 3] = ["accept", "anthropic-version", "anthropic-beta"];
+/// The request headers of a member that reach an upstream as they are.
+/// `anthropic-beta` reaches one only through [`allowed_beta`].
+const FORWARDED_REQUEST_HEADERS: [&str; 2] = ["accept", "anthropic-version"];
+/// Most top-level fields of a request body. Both APIs define a few dozen.
+const MAX_FIELDS: usize = 128;
+/// Most choices (`n`) one request may ask for.
+const MAX_CHOICES: u64 = 128;
+/// What a connection over a member's limit is sent before it is closed.
+const TURNED_AWAY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\n\
+    connection: close\r\ncontent-length: 0\r\n\r\n";
+/// Tool types of the Anthropic API that the client runs, by prefix. Every
+/// other typed tool is taken to be one the upstream runs.
+const ANTHROPIC_CLIENT_TOOLS: [&str; 4] = ["bash_", "text_editor_", "computer_", "memory_"];
 /// The answer headers of an upstream that reach a member.
-const FORWARDED_ANSWER_HEADERS: [&str; 5] = [
-    "content-type",
-    "content-encoding",
-    "retry-after",
-    "request-id",
-    "x-request-id",
-];
+const FORWARDED_ANSWER_HEADERS: [&str; 4] =
+    ["content-type", "retry-after", "request-id", "x-request-id"];
 
 /// What every listener shares.
 #[derive(Debug)]
@@ -61,8 +74,13 @@ pub(crate) struct Shared {
     pub(crate) dialer: Dialer,
     /// A model name of an API to its route and its place in that route.
     pub(crate) models: BTreeMap<(Api, String), (usize, usize)>,
-    /// One per member, in the configuration's order.
+    /// Requests in flight: one per member, in the configuration's order.
     pub(crate) in_flight: Vec<Arc<Semaphore>>,
+    /// Connections served: one per member.
+    pub(crate) connections: Vec<Arc<Semaphore>>,
+    /// Request-body bytes in hand: one per member, then the node's.
+    pub(crate) bytes: Vec<Arc<Semaphore>>,
+    pub(crate) all_bytes: Arc<Semaphore>,
 }
 
 impl Shared {
@@ -78,11 +96,17 @@ impl Shared {
                 models.insert((route.api, model.name.clone()), (route_index, model_index));
             }
         }
-        let in_flight = config
-            .members
-            .iter()
-            .map(|_| Arc::new(Semaphore::new(config.limits.max_in_flight_per_member)))
-            .collect();
+        let each = |permits: usize| -> Vec<Arc<Semaphore>> {
+            config
+                .members
+                .iter()
+                .map(|_| Arc::new(Semaphore::new(permits)))
+                .collect()
+        };
+        let in_flight = each(config.limits.max_in_flight_per_member);
+        let connections = each(config.limits.max_connections_per_member);
+        let bytes = each(config.limits.max_in_flight_bytes_per_member);
+        let all_bytes = Arc::new(Semaphore::new(config.limits.max_in_flight_bytes));
         Self {
             config,
             ledger,
@@ -90,6 +114,9 @@ impl Shared {
             dialer,
             models,
             in_flight,
+            connections,
+            bytes,
+            all_bytes,
         }
     }
 }
@@ -138,11 +165,15 @@ type Reply = Response<Answer>;
 /// Accepts connections on one member's socket until `shutdown` changes.
 /// `alive` is held by every task this starts, so the gateway can wait for
 /// them to end.
+///
+/// A member has `max_connections_per_member` connections and no share in
+/// anyone else's: the configuration is refused unless `max_connections`
+/// covers every member's, so a member who opens connections and sends
+/// nothing uses up only their own.
 pub(crate) async fn serve(
     listener: UnixListener,
     shared: Arc<Shared>,
     member: usize,
-    connections: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
     alive: mpsc::Sender<()>,
 ) {
@@ -153,16 +184,7 @@ pub(crate) async fn serve(
         + WRITE_ALLOWANCE;
     let header_timeout = limits.header_timeout();
     loop {
-        // The permit comes first, so a flood waits in the kernel's backlog
-        // instead of becoming tasks.
-        let permit = tokio::select! {
-            permit = Arc::clone(&connections).acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => return,
-            },
-            _ = shutdown.changed() => return,
-        };
-        let stream = tokio::select! {
+        let stream: UnixStream = tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => stream,
                 Err(error) => {
@@ -172,6 +194,11 @@ pub(crate) async fn serve(
                 }
             },
             _ = shutdown.changed() => return,
+        };
+        // Over the limit: told so and closed here, without a task.
+        let Ok(permit) = Arc::clone(&shared.connections[member]).try_acquire_owned() else {
+            let _ = stream.try_write(TURNED_AWAY);
+            continue;
         };
         let shared = Arc::clone(&shared);
         let mut stop = shutdown.clone();
@@ -336,6 +363,156 @@ struct Shaped {
     output_tokens: u64,
 }
 
+/// A request body's top-level fields, each value kept as the text it
+/// arrived as. Nothing nested is built into a tree, so a body of many small
+/// values costs about its own size and not many times it; a duplicate key
+/// keeps its last value, so none reaches an upstream twice.
+struct Fields(BTreeMap<String, Box<RawValue>>);
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Top;
+
+        impl<'de> Visitor<'de> for Top {
+            type Value = Fields;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
+                let mut fields = BTreeMap::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    fields.insert(name, map.next_value::<Box<RawValue>>()?);
+                    if fields.len() > MAX_FIELDS {
+                        return Err(de::Error::custom("too many fields"));
+                    }
+                }
+                Ok(Fields(fields))
+            }
+        }
+
+        deserializer.deserialize_map(Top)
+    }
+}
+
+impl Fields {
+    /// A field read as `T`: absent, read, or not a `T`.
+    fn read<T: DeserializeOwned>(&self, name: &str) -> Option<Result<T, ()>> {
+        self.0
+            .get(name)
+            .map(|raw| serde_json::from_str(raw.get()).map_err(|_| ()))
+    }
+
+    /// Whether a field is present and not `null`.
+    fn holds(&self, name: &str) -> bool {
+        self.0
+            .get(name)
+            .is_some_and(|raw| raw.get().trim() != "null")
+    }
+
+    /// A whole number in a field, if the field is present.
+    fn whole(&self, field: &str) -> Result<Option<u64>, String> {
+        match self.read::<Option<u64>>(field) {
+            None => Ok(None),
+            Some(Ok(value)) => Ok(value),
+            Some(Err(())) => Err(format!("{field} must be a whole number")),
+        }
+    }
+
+    fn set<T: Serialize + ?Sized>(&mut self, name: &str, value: &T) {
+        let text = serde_json::to_string(value).expect("a value the gateway writes serialises");
+        let raw = RawValue::from_string(text).expect("and is JSON");
+        self.0.insert(name.to_owned(), raw);
+    }
+
+    /// The body to send: every field, its value as it arrived unless the
+    /// gateway set it.
+    fn to_body(&self) -> Vec<u8> {
+        let room: usize = self
+            .0
+            .iter()
+            .map(|(name, value)| name.len() + value.get().len() + 8)
+            .sum();
+        let mut body = Vec::with_capacity(room + 2);
+        serde_json::to_writer(&mut body, &self.0).expect("raw fields serialise");
+        body
+    }
+}
+
+/// The `type` of one tool definition; everything else in it is skipped.
+#[derive(Deserialize)]
+struct ToolHead {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+}
+
+/// Whether a tool of this type is run by the client. An unknown type is
+/// taken to be the upstream's.
+fn client_tool(api: Api, kind: Option<&str>) -> bool {
+    match (api, kind) {
+        (_, None | Some("custom")) | (Api::Openai, Some("function")) => true,
+        (Api::Anthropic, Some(kind)) => ANTHROPIC_CLIENT_TOOLS
+            .iter()
+            .any(|prefix| kind.starts_with(prefix)),
+        (Api::Openai, Some(_)) => false,
+    }
+}
+
+/// Walks a `tools` array one definition at a time, keeping none of it, and
+/// yields the position of the first tool the upstream would run.
+struct ToolScan(Api);
+
+impl<'de> Visitor<'de> for ToolScan {
+    type Value = Option<usize>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array of tool definitions")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut tools: A) -> Result<Option<usize>, A::Error> {
+        let mut found = None;
+        let mut position = 0;
+        while let Some(tool) = tools.next_element::<ToolHead>()? {
+            if found.is_none() && !client_tool(self.0, tool.kind.as_deref()) {
+                found = Some(position);
+            }
+            position += 1;
+        }
+        Ok(found)
+    }
+}
+
+/// What in a request asks the upstream to act for the member beyond
+/// generating tokens (a tool it runs itself, a connector), if anything.
+/// `Err` is a `tools` field that is not an array of definitions.
+fn server_side(api: Api, fields: &Fields) -> Result<Option<String>, String> {
+    let connectors: &[&str] = match api {
+        Api::Anthropic => &["mcp_servers", "container"],
+        Api::Openai => &["web_search_options"],
+    };
+    if let Some(field) = connectors.iter().find(|field| fields.holds(field)) {
+        return Ok(Some((*field).to_owned()));
+    }
+    if !fields.holds("tools") {
+        return Ok(None);
+    }
+    let raw = fields.0.get("tools").map_or("[]", |raw| raw.get());
+    let found = serde_json::Deserializer::from_str(raw)
+        .deserialize_seq(ToolScan(api))
+        .map_err(|_| "tools must be an array of tool definitions".to_owned())?;
+    Ok(found.map(|position| format!("tools[{position}]")))
+}
+
+/// The places a request holds until it is over.
+struct Room {
+    /// One of the member's requests in flight.
+    slot: OwnedSemaphorePermit,
+    /// The body's bytes, of the member's and of the node's; given back once
+    /// the request has been sent.
+    bytes: Option<[OwnedSemaphorePermit; 2]>,
+}
+
 /// One request on one member's socket.
 struct Call {
     shared: Arc<Shared>,
@@ -469,16 +646,7 @@ impl Call {
 
         let Ok(slot) = Arc::clone(&shared.in_flight[self.member]).try_acquire_owned() else {
             refused("too_many_requests");
-            let mut response = refuse(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_requests",
-                "too many requests in flight for this member",
-                None,
-            );
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            return response;
+            return busy("too many requests in flight for this member");
         };
         if endpoint.metered() && !shared.ledger.writable() {
             refused("ledger_unavailable");
@@ -501,6 +669,19 @@ impl Call {
             refused("request_too_large");
             return too_large();
         }
+        // Room for the body is taken before any of it is read: its declared
+        // length, or the largest it may be.
+        let need = u32::try_from(declared.unwrap_or(most).max(1)).unwrap_or(u32::MAX);
+        let own = Arc::clone(&shared.bytes[self.member]).try_acquire_many_owned(need);
+        let all = Arc::clone(&shared.all_bytes).try_acquire_many_owned(need);
+        let (Ok(own), Ok(all)) = (own, all) else {
+            refused("too_many_requests");
+            return busy("too many request bytes in hand; send fewer or smaller requests at once");
+        };
+        let room = Room {
+            slot,
+            bytes: Some([own, all]),
+        };
         let body = match read_request(body, limits.max_request_bytes, limits.body_timeout()).await {
             Ok(body) => body,
             Err(refusal) => {
@@ -508,19 +689,21 @@ impl Call {
                 return refusal;
             }
         };
-        let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(&body) else {
+        let Ok(mut fields) = serde_json::from_slice::<Fields>(&body) else {
             refused("invalid_request");
-            return invalid_request("the body must be a JSON object");
+            return invalid_request(
+                "the body must be a JSON object of at most 128 top-level fields",
+            );
         };
         drop(body);
-        let Some(name) = fields.get("model").and_then(Value::as_str) else {
+        let Some(Ok(name)) = fields.read::<String>("model") else {
             refused("invalid_request");
             return invalid_request("the body must name a model");
         };
 
         // Unknown, not granted and wrong API are one answer: a member
         // learns nothing of routes that are not theirs.
-        let Some((route, model)) = self.select(endpoint.api(), name) else {
+        let Some((route, model)) = self.select(endpoint.api(), &name) else {
             refused("model_not_found");
             return refuse(
                 StatusCode::NOT_FOUND,
@@ -556,8 +739,34 @@ impl Call {
             }
         }
 
+        if endpoint.metered() && route.server_tools == crate::config::ServerTools::Refused {
+            match server_side(endpoint.api(), &fields) {
+                Ok(None) => {}
+                Ok(Some(what)) => {
+                    refused("server_tools_not_allowed");
+                    let message = format!(
+                        "route {} does not allow a request to make the upstream act beyond \
+                         generating tokens ({what}); ask the node's operator",
+                        route.name
+                    );
+                    return refuse(
+                        StatusCode::FORBIDDEN,
+                        "server_tools_not_allowed",
+                        &message,
+                        None,
+                    );
+                }
+                Err(message) => {
+                    refused("invalid_request");
+                    return invalid_request(&message);
+                }
+            }
+        }
         let outgoing = match shape(endpoint, route, model, &mut fields) {
-            Ok(outgoing) => outgoing,
+            Ok(outgoing) => {
+                drop(fields);
+                outgoing
+            }
             Err(message) => {
                 refused("invalid_request");
                 return invalid_request(&message);
@@ -601,12 +810,27 @@ impl Call {
             .run(
                 upstream,
                 delivery,
-                slot,
+                room,
                 self.stop.clone(),
                 self.alive.clone(),
             )
             .await
     }
+}
+
+/// 429 `too_many_requests`: the member is over a limit on what they have in
+/// hand at once, and may try again at once.
+fn busy(message: &str) -> Reply {
+    let mut response = refuse(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too_many_requests",
+        message,
+        None,
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
 }
 
 fn too_large() -> Reply {
@@ -637,40 +861,28 @@ async fn read_request(body: Incoming, most: usize, within: Duration) -> Result<B
     }
 }
 
-/// A whole number in a request field, if the field is present.
-fn whole(fields: &Map<String, Value>, field: &str) -> Result<Option<u64>, String> {
-    match fields.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| format!("{field} must be a whole number")),
-    }
-}
-
 /// Rewrites the request for its upstream: the upstream's model name, an
 /// output limit within the route's, and usage asked for on an `OpenAI`
-/// stream. The body is serialised again, so its key order is not kept.
+/// stream. Every other field is sent as the text it arrived as.
 fn shape(
     endpoint: Endpoint,
     route: &Route,
     model: &Model,
-    fields: &mut Map<String, Value>,
+    fields: &mut Fields,
 ) -> Result<Shaped, String> {
-    fields.insert("model".to_owned(), Value::String(model.upstream.clone()));
+    fields.set("model", model.upstream.as_str());
     if !endpoint.metered() {
-        let body = serde_json::to_vec(fields).map_err(|_| "unserialisable body".to_owned())?;
         return Ok(Shaped {
-            body,
+            body: fields.to_body(),
             delivery: Delivery::Whole,
             output_tokens: 0,
         });
     }
     let asked = match endpoint {
-        Endpoint::ChatCompletions => {
-            whole(fields, "max_tokens")?.max(whole(fields, "max_completion_tokens")?)
-        }
-        Endpoint::Messages | Endpoint::CountTokens => whole(fields, "max_tokens")?,
+        Endpoint::ChatCompletions => fields
+            .whole("max_tokens")?
+            .max(fields.whole("max_completion_tokens")?),
+        Endpoint::Messages | Endpoint::CountTokens => fields.whole("max_tokens")?,
     };
     let limit = match asked {
         Some(asked) if asked > route.max_output_tokens => {
@@ -683,33 +895,29 @@ fn shape(
         None => {
             // Written in, so the reservation is a limit the upstream is
             // asked to keep.
-            fields.insert(
-                route.max_tokens_field.as_str().to_owned(),
-                Value::from(route.max_output_tokens),
-            );
+            fields.set(route.max_tokens_field.as_str(), &route.max_output_tokens);
             route.max_output_tokens
         }
     };
     let choices = match endpoint {
-        Endpoint::ChatCompletions => whole(fields, "n")?.unwrap_or(1),
+        Endpoint::ChatCompletions => fields.whole("n")?.unwrap_or(1),
         Endpoint::Messages | Endpoint::CountTokens => 1,
     };
-    if choices == 0 {
-        return Err("n must be at least 1".to_owned());
+    if choices == 0 || choices > MAX_CHOICES {
+        return Err(format!("n must be between 1 and {MAX_CHOICES}"));
     }
-    let stream = fields.get("stream").and_then(Value::as_bool) == Some(true);
+    let stream = matches!(fields.read::<bool>("stream"), Some(Ok(true)));
     if stream && endpoint == Endpoint::ChatCompletions && route.stream_usage {
-        let options = fields
-            .entry("stream_options")
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !options.is_object() {
-            *options = Value::Object(Map::new());
-        }
-        options["include_usage"] = Value::Bool(true);
+        // The member's other options are kept, each as it arrived.
+        let mut options = match fields.read::<Fields>("stream_options") {
+            Some(Ok(options)) => options,
+            _ => Fields(BTreeMap::new()),
+        };
+        options.set("include_usage", &true);
+        fields.set("stream_options", &options.0);
     }
-    let body = serde_json::to_vec(fields).map_err(|_| "unserialisable body".to_owned())?;
     Ok(Shaped {
-        body,
+        body: fields.to_body(),
         delivery: if stream {
             Delivery::Stream
         } else {
@@ -717,6 +925,36 @@ fn shape(
         },
         output_tokens: limit.saturating_mul(choices),
     })
+}
+
+/// The one query a member may pass on: `beta=true`, on an Anthropic-style
+/// route whose operator allows a beta. Nothing else a member writes after
+/// the `?` reaches an upstream.
+fn allowed_query(route: &Route, query: Option<&str>) -> Option<&'static str> {
+    let asked = query?.split('&').any(|pair| pair == "beta=true");
+    (asked && route.api == Api::Anthropic && !route.anthropic_beta.is_empty())
+        .then_some("beta=true")
+}
+
+/// The member's `anthropic-beta` names that the route's operator allows,
+/// as one header value, if any are.
+fn allowed_beta(route: &Route, headers: &hyper::HeaderMap) -> Option<HeaderValue> {
+    if route.api != Api::Anthropic || route.anthropic_beta.is_empty() {
+        return None;
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for value in headers.get_all("anthropic-beta") {
+        let Ok(text) = value.to_str() else { continue };
+        for name in text.split(',').map(str::trim) {
+            if route.anthropic_beta.contains(name) && !kept.contains(&name) {
+                kept.push(name);
+            }
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    HeaderValue::from_str(&kept.join(",")).ok()
 }
 
 /// The `Host` value for a route: the name, with the port when it is not the
@@ -735,8 +973,9 @@ fn host_header(route: &Route) -> String {
     }
 }
 
-/// The request sent upstream. From the member it carries the body and three
-/// headers; everything else, the key included, comes from the route.
+/// The request sent upstream. From the member it carries the body, two
+/// headers, and the beta names and query the route allows; everything else,
+/// the key included, comes from the route.
 fn build_request(
     route: &Route,
     endpoint: Endpoint,
@@ -744,18 +983,15 @@ fn build_request(
     body: Vec<u8>,
 ) -> Request<Full<Bytes>> {
     let mut target = format!("{}{}", route.path_prefix, endpoint.suffix());
-    if let Some(query) = parts.uri.query() {
+    if let Some(query) = allowed_query(route, parts.uri.query()) {
         target.push('?');
         target.push_str(query);
     }
     let mut request = Request::new(Full::new(Bytes::from(body)));
     *request.method_mut() = Method::POST;
-    // A member's query cannot break out of the target: hyper parsed it.
-    *request.uri_mut() = target.parse().unwrap_or_else(|_| {
-        format!("{}{}", route.path_prefix, endpoint.suffix())
-            .parse()
-            .expect("a configured path prefix and a fixed suffix form a URI")
-    });
+    *request.uri_mut() = target
+        .parse()
+        .expect("a configured path prefix, a fixed suffix and a fixed query form a URI");
     let headers = request.headers_mut();
     if let Ok(host) = HeaderValue::from_str(&host_header(route)) {
         headers.insert(header::HOST, host);
@@ -777,6 +1013,9 @@ fn build_request(
         if let Some(value) = parts.headers.get(name) {
             headers.insert(HeaderName::from_static(name), value.clone());
         }
+    }
+    if let Some(beta) = allowed_beta(route, &parts.headers) {
+        headers.insert("anthropic-beta", beta);
     }
     if route.api == Api::Anthropic && !headers.contains_key("anthropic-version") {
         headers.insert(
@@ -840,7 +1079,7 @@ impl Exchange<'_> {
         mut self,
         request: Request<Full<Bytes>>,
         delivery: Delivery,
-        slot: OwnedSemaphorePermit,
+        mut room: Room,
         stop: watch::Receiver<bool>,
         alive: mpsc::Sender<()>,
     ) -> Reply {
@@ -876,8 +1115,8 @@ impl Exchange<'_> {
                     "the upstream closed the connection without an answer",
                 );
             }
-            // Charged the estimate when the reservation drops: the upstream
-            // may still be generating.
+            // Charged its whole reservation when it drops: the upstream may
+            // generate, and bill, every token the request allowed.
             Err(_) => {
                 return self.fail(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -886,6 +1125,8 @@ impl Exchange<'_> {
                 );
             }
         };
+        // The request has been written: its bytes are no longer in hand.
+        drop(room.bytes.take());
         let (head, body) = response.into_parts();
         let status = head.status;
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -904,9 +1145,27 @@ impl Exchange<'_> {
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.trim_start().starts_with("text/event-stream"));
+        // Asked for uncompressed; an answer that is compressed anyway can be
+        // neither metered nor searched for the key, so it is not passed on.
+        let encoded = head
+            .headers
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"));
+        if encoded {
+            if !status.is_success() {
+                if let Some(hold) = self.hold.take() {
+                    hold.release();
+                }
+            }
+            return self.fail(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "the upstream's answer was compressed, which the gateway cannot meter",
+            );
+        }
         if status.is_success() && delivery == Delivery::Stream && event_stream {
             self.log(status, "streaming");
-            return self.pump(&head, body, slot, stop, alive);
+            return self.pump(&head, body, room.slot, stop, alive);
         }
         self.whole(&head, body).await
     }
@@ -957,6 +1216,8 @@ impl Exchange<'_> {
             if let Some(tokens) = reported.output {
                 hold.report_output(tokens);
             }
+            // Read to its end: what it reported is final.
+            hold.ended();
         }
         if self.leaks(&bytes) {
             tracing::error!(route = %self.route.name, "an upstream answer held the route's key and was withheld");
@@ -1027,6 +1288,9 @@ impl Exchange<'_> {
         let mut lines = Lines::new(self.route.api, limits.max_line_bytes);
         let route = self.route.clone();
         let mut hold = self.hold.take();
+        if let Some(hold) = &mut hold {
+            hold.streamed();
+        }
         let deadline = self.deadline;
         tokio::spawn(async move {
             let _slot = slot;
@@ -1059,13 +1323,7 @@ impl Exchange<'_> {
                 let ready = lines.push(&data);
                 if let Some(hold) = &mut hold {
                     hold.received(length);
-                    let reported = lines.reported();
-                    if let Some(tokens) = reported.input {
-                        hold.report_input(tokens);
-                    }
-                    if let Some(tokens) = reported.output {
-                        hold.report_output(tokens);
-                    }
+                    note(hold, &lines);
                 }
                 if leaks(&ready) {
                     break Some("a line held the route's key");
@@ -1081,13 +1339,7 @@ impl Exchange<'_> {
                 None => {
                     let rest = lines.finish();
                     if let Some(hold) = &mut hold {
-                        let reported = lines.reported();
-                        if let Some(tokens) = reported.input {
-                            hold.report_input(tokens);
-                        }
-                        if let Some(tokens) = reported.output {
-                            hold.report_output(tokens);
-                        }
+                        note(hold, &lines);
                     }
                     if !rest.is_empty() && !leaks(&rest) {
                         let _ = pieces.send(Ok(Bytes::from(rest))).await;
@@ -1098,10 +1350,26 @@ impl Exchange<'_> {
                     let _ = pieces.send(Err(Cut)).await;
                 }
             }
-            // Settles from the last report, or the estimate.
+            // Settles from the final report if the end marker was read, and
+            // otherwise from the estimate.
             drop(hold);
         });
         response
+    }
+}
+
+/// Passes what a stream has reported so far to the reservation. The counts
+/// are running counts until the stream's end marker has been read.
+fn note(hold: &mut Hold, lines: &Lines) {
+    let reported = lines.reported();
+    if let Some(tokens) = reported.input {
+        hold.report_input(tokens);
+    }
+    if let Some(tokens) = reported.output {
+        hold.report_output(tokens);
+    }
+    if lines.ended() {
+        hold.ended();
     }
 }
 
@@ -1149,15 +1417,24 @@ mod tests {
             max_output_tokens: 1000,
             stream_usage: true,
             max_tokens_field: MaxTokensField::MaxTokens,
+            anthropic_beta: std::collections::BTreeSet::new(),
+            server_tools: crate::config::ServerTools::Refused,
         };
         (route, model)
     }
 
+    fn fields_of(body: &Value) -> Fields {
+        serde_json::from_slice(&serde_json::to_vec(body).expect("serialises"))
+            .expect("the test body is an object")
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "each caller writes its body in place"
+    )]
     fn shape_for(endpoint: Endpoint, body: Value) -> Result<(Value, Shaped), String> {
         let (route, model) = route(endpoint.api());
-        let Value::Object(mut fields) = body else {
-            return Err("the test body is not an object".to_owned());
-        };
+        let mut fields = fields_of(&body);
         let shaped = shape(endpoint, &route, &model, &mut fields)?;
         let sent = serde_json::from_slice(&shaped.body).expect("the shaped body is JSON");
         Ok((sent, shaped))
@@ -1194,6 +1471,8 @@ mod tests {
             json!({"model": "fast", "max_tokens": -1}),
             json!({"model": "fast", "max_tokens": "many"}),
             json!({"model": "fast", "n": 0}),
+            json!({"model": "fast", "n": 129}),
+            json!({"model": "fast", "max_tokens": 5.5}),
         ] {
             assert!(
                 shape_for(Endpoint::ChatCompletions, body.clone()).is_err(),
@@ -1238,6 +1517,134 @@ mod tests {
         .expect("shaped");
         assert_eq!(sent, json!({"model": "vendor-model-7", "messages": []}));
         assert_eq!(shaped.output_tokens, 0);
+    }
+
+    #[test]
+    fn a_body_is_split_at_the_top_level_and_what_is_inside_is_sent_as_it_arrived() {
+        let text = br#"{"model":"fast","max_tokens":7,"messages":[ {"content":"a  b"} ],"model":"other","Model":"shadow"}"#;
+        let mut fields: Fields = serde_json::from_slice(text).expect("an object");
+        assert_eq!(
+            fields.read::<String>("model"),
+            Some(Ok("other".to_owned())),
+            "a duplicate key keeps its last value"
+        );
+        let (route, model) = route(Api::Openai);
+        let shaped = shape(Endpoint::ChatCompletions, &route, &model, &mut fields).expect("shaped");
+        assert_eq!(
+            String::from_utf8(shaped.body).expect("text"),
+            r#"{"Model":"shadow","max_tokens":7,"messages":[ {"content":"a  b"} ],"model":"vendor-model-7"}"#,
+            "one model field, the gateway's, last; nested text untouched"
+        );
+
+        for bad in [&b"[1]"[..], b"7", b"{\"a\":}", b"{\"model\":\"m\"} x"] {
+            assert!(serde_json::from_slice::<Fields>(bad).is_err(), "{bad:?}");
+        }
+        let mut many = String::from("{");
+        for index in 0..=MAX_FIELDS {
+            many.push_str("\"k");
+            many.push_str(&index.to_string());
+            many.push_str("\":0,");
+        }
+        many.push_str("\"model\":\"m\"}");
+        assert!(
+            serde_json::from_str::<Fields>(&many).is_err(),
+            "more top-level fields than any request has"
+        );
+        // Deep nesting is skipped over without recursion, not followed: it
+        // costs the gateway nothing and is the upstream's to refuse.
+        let deep = format!("{{\"a\":{}{}}}", "[".repeat(100_000), "]".repeat(100_000));
+        assert!(serde_json::from_str::<Fields>(&deep).is_ok(), "skipped");
+    }
+
+    #[test]
+    fn a_tool_the_upstream_runs_is_found_and_a_clients_own_is_not() {
+        let found = |api, body: Value| server_side(api, &fields_of(&body));
+        for body in [
+            json!({"model": "m"}),
+            json!({"model": "m", "tools": null, "mcp_servers": null}),
+            json!({"tools": [{"name": "mine", "input_schema": {}}, {"type": "custom", "name": "x"}]}),
+            json!({"tools": [{"type": "bash_20250124", "name": "bash"}, {"type": "text_editor_20250728", "name": "e"}]}),
+        ] {
+            assert_eq!(found(Api::Anthropic, body.clone()), Ok(None), "{body}");
+        }
+        assert_eq!(
+            found(
+                Api::Anthropic,
+                json!({"tools": [{"name": "mine"}, {"type": "web_search_20250305", "name": "web_search"}]})
+            ),
+            Ok(Some("tools[1]".to_owned()))
+        );
+        assert_eq!(
+            found(
+                Api::Anthropic,
+                json!({"tools": [{"type": "something_new_20270101"}]})
+            ),
+            Ok(Some("tools[0]".to_owned())),
+            "an unknown type is taken to be the upstream's"
+        );
+        assert_eq!(
+            found(
+                Api::Anthropic,
+                json!({"mcp_servers": [{"url": "https://example.com"}]})
+            ),
+            Ok(Some("mcp_servers".to_owned()))
+        );
+        assert_eq!(
+            found(
+                Api::Openai,
+                json!({"tools": [{"type": "function", "function": {"name": "f"}}]})
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            found(Api::Openai, json!({"tools": [{"type": "web_search"}]})),
+            Ok(Some("tools[0]".to_owned()))
+        );
+        assert_eq!(
+            found(Api::Openai, json!({"web_search_options": {}})),
+            Ok(Some("web_search_options".to_owned()))
+        );
+        for bad in [
+            json!({"tools": "all"}),
+            json!({"tools": [7]}),
+            json!({"tools": [{"type": 7}]}),
+        ] {
+            assert!(found(Api::Anthropic, bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_an_allowed_beta_and_its_query_pass() {
+        let (mut route, _) = route(Api::Anthropic);
+        let mut headers = hyper::HeaderMap::new();
+        headers.append("anthropic-beta", HeaderValue::from_static("a-beta, other"));
+        headers.append("anthropic-beta", HeaderValue::from_static("third,a-beta"));
+        assert_eq!(
+            allowed_beta(&route, &headers),
+            None,
+            "none allowed by default"
+        );
+        assert_eq!(allowed_query(&route, Some("beta=true")), None);
+        route.anthropic_beta = ["a-beta".to_owned(), "third".to_owned()].into();
+        assert_eq!(
+            allowed_beta(&route, &headers),
+            Some(HeaderValue::from_static("a-beta,third")),
+            "the allowed names, once each"
+        );
+        assert_eq!(
+            allowed_query(&route, Some("key=1&beta=true&x")),
+            Some("beta=true"),
+            "and nothing else of the query"
+        );
+        assert_eq!(allowed_query(&route, Some("beta=false&key=1")), None);
+        assert_eq!(allowed_query(&route, None), None);
+        route.api = Api::Openai;
+        assert_eq!(
+            allowed_beta(&route, &headers),
+            None,
+            "not on an OpenAI route"
+        );
+        assert_eq!(allowed_query(&route, Some("beta=true")), None);
     }
 
     #[test]

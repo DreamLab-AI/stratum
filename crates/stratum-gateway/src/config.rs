@@ -3,7 +3,9 @@
 //! The file is TOML and every table refuses keys it does not know.
 //! [`Config::parse`] checks everything that can be checked without opening a
 //! connection: names, grants, budgets, each route's URL and plaintext rule,
-//! and the ownership and mode of every file and directory it names.
+//! and the ownership and mode of every file and directory it names. A file
+//! is opened first and checked through the open descriptor, so what is
+//! checked is what is read.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -65,10 +67,17 @@ fn widen(n: usize) -> u64 {
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Limits {
-    /// Largest accepted request body in bytes (default 16 MiB).
+    /// Largest accepted request body in bytes (default 4 MiB).
     pub max_request_bytes: usize,
+    /// Most request-body bytes of one member held at once (default 16 MiB).
+    /// A request counts its declared length, or `max_request_bytes` when it
+    /// declares none, from before its body is read until it has been sent.
+    pub max_in_flight_bytes_per_member: usize,
+    /// Most request-body bytes held at once across every member (default
+    /// 256 MiB), counted the same way.
+    pub max_in_flight_bytes: usize,
     /// Largest buffered (not streamed) upstream answer in bytes (default
-    /// 16 MiB); a larger one is answered 502.
+    /// 4 MiB); a larger one is answered 502.
     pub max_response_bytes: usize,
     /// Most bytes of one streamed answer (default 64 MiB); the stream is cut
     /// there.
@@ -88,8 +97,12 @@ pub struct Limits {
     pub stream_idle_secs: u64,
     /// Seconds one request may take in all (default 1800).
     pub request_timeout_secs: u64,
-    /// Connections served at once across every member (default 256).
+    /// Connections served at once across every member (default 256). At
+    /// least `max_connections_per_member` for each configured member.
     pub max_connections: usize,
+    /// Connections of one member served at once (default 16); one more is
+    /// closed as it is accepted.
+    pub max_connections_per_member: usize,
     /// Requests of one member in flight at once (default 8).
     pub max_in_flight_per_member: usize,
 }
@@ -97,8 +110,10 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_request_bytes: 16 * 1024 * 1024,
-            max_response_bytes: 16 * 1024 * 1024,
+            max_request_bytes: 4 * 1024 * 1024,
+            max_in_flight_bytes_per_member: 16 * 1024 * 1024,
+            max_in_flight_bytes: 256 * 1024 * 1024,
+            max_response_bytes: 4 * 1024 * 1024,
             max_stream_bytes: 64 * 1024 * 1024,
             max_line_bytes: 1024 * 1024,
             header_timeout_secs: 10,
@@ -108,6 +123,7 @@ impl Default for Limits {
             stream_idle_secs: 120,
             request_timeout_secs: 1800,
             max_connections: 256,
+            max_connections_per_member: 16,
             max_in_flight_per_member: 8,
         }
     }
@@ -117,6 +133,11 @@ impl Limits {
     fn validate(&self) -> Result<(), ConfigError> {
         let positive = [
             ("max_request_bytes", widen(self.max_request_bytes)),
+            (
+                "max_in_flight_bytes_per_member",
+                widen(self.max_in_flight_bytes_per_member),
+            ),
+            ("max_in_flight_bytes", widen(self.max_in_flight_bytes)),
             ("max_response_bytes", widen(self.max_response_bytes)),
             ("max_stream_bytes", self.max_stream_bytes),
             ("max_line_bytes", widen(self.max_line_bytes)),
@@ -128,6 +149,10 @@ impl Limits {
             ("request_timeout_secs", self.request_timeout_secs),
             ("max_connections", widen(self.max_connections)),
             (
+                "max_connections_per_member",
+                widen(self.max_connections_per_member),
+            ),
+            (
                 "max_in_flight_per_member",
                 widen(self.max_in_flight_per_member),
             ),
@@ -136,6 +161,44 @@ impl Limits {
             if value == 0 {
                 return Err(invalid(format!("limits.{name} must be at least 1")));
             }
+        }
+        if self.max_request_bytes > self.max_in_flight_bytes_per_member {
+            return Err(invalid(
+                "limits.max_request_bytes must be at most limits.max_in_flight_bytes_per_member",
+            ));
+        }
+        if self.max_in_flight_bytes_per_member > self.max_in_flight_bytes {
+            return Err(invalid(
+                "limits.max_in_flight_bytes_per_member must be at most limits.max_in_flight_bytes",
+            ));
+        }
+        // Counted in permits of a semaphore, taken 32 bits at a time.
+        if u32::try_from(self.max_in_flight_bytes).is_err() {
+            return Err(invalid(
+                "limits.max_in_flight_bytes must be at most 4294967295",
+            ));
+        }
+        if self.max_connections_per_member < self.max_in_flight_per_member {
+            return Err(invalid(
+                "limits.max_connections_per_member must be at least \
+                 limits.max_in_flight_per_member: each request in flight holds a connection",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses limits under which one member's connections could keep
+    /// another member from being served.
+    fn fit(&self, members: usize) -> Result<(), ConfigError> {
+        let needed = members.saturating_mul(self.max_connections_per_member);
+        if needed > self.max_connections {
+            return Err(invalid(format!(
+                "limits.max_connections is {} and {members} members may each hold \
+                 limits.max_connections_per_member = {}; raise max_connections to at least \
+                 {needed} (and LimitNOFILE with it), or lower the per-member limit, so no \
+                 member's connections can use up another's",
+                self.max_connections, self.max_connections_per_member
+            )));
         }
         Ok(())
     }
@@ -242,6 +305,16 @@ impl MaxTokensField {
     }
 }
 
+/// Whether a route passes on a request that asks the upstream to run a
+/// tool or a connector itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerTools {
+    /// Such a request is refused. The default.
+    Refused,
+    /// The operator set `server_tools = true`.
+    Allowed,
+}
+
 /// A budget's period, a UTC calendar unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -312,6 +385,11 @@ pub struct Route {
     pub(crate) max_output_tokens: u64,
     pub(crate) stream_usage: bool,
     pub(crate) max_tokens_field: MaxTokensField,
+    /// The values of a member's `anthropic-beta` header that reach the
+    /// upstream. Empty: the header, and `?beta=true`, are dropped.
+    pub(crate) anthropic_beta: BTreeSet<String>,
+    /// Whether a request may define tools the upstream itself runs.
+    pub(crate) server_tools: ServerTools,
 }
 
 impl Route {
@@ -447,6 +525,10 @@ struct RawRoute {
     #[serde(default = "default_true")]
     stream_usage: bool,
     max_tokens_field: Option<MaxTokensField>,
+    #[serde(default)]
+    anthropic_beta: Vec<String>,
+    #[serde(default)]
+    server_tools: bool,
 }
 
 /// The default `max_output_tokens` of a route.
@@ -495,10 +577,16 @@ impl Config {
     /// [`ConfigError::Read`] if the file cannot be read, otherwise the errors
     /// of [`Config::parse`].
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        let read = |source| ConfigError::Read {
             path: path.to_owned(),
             source,
-        })?;
+        };
+        // Whoever can write this file can grant routes and name key files.
+        let mut file = open_checked(path, Follow::Yes, 0o022)
+            .map_err(|why| invalid(format!("the configuration file {why}")))?
+            .map_err(read)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(read)?;
         Self::parse(&text)
     }
 
@@ -584,6 +672,7 @@ impl Config {
             }
             members.push(member);
         }
+        raw.limits.fit(members.len())?;
 
         let config = Self {
             socket_dir: raw.socket_dir,
@@ -802,6 +891,13 @@ fn validate_route(raw: RawRoute, rules: Rules) -> Result<Route, ConfigError> {
             "route {name}: plaintext_lan applies only to a local route over http"
         )));
     }
+    if raw.plaintext_lan && raw.key_file.is_some() {
+        return Err(invalid(format!(
+            "route {name}: plaintext_lan with key_file would send the key across the network \
+             unencrypted; a route with a key uses https (or http to this machine only)"
+        )));
+    }
+    let anthropic_beta = validate_beta(&name, raw.api, raw.anthropic_beta)?;
     if raw.max_output_tokens == 0 {
         return Err(invalid(format!(
             "route {name}: max_output_tokens must be at least 1"
@@ -850,7 +946,40 @@ fn validate_route(raw: RawRoute, rules: Rules) -> Result<Route, ConfigError> {
         max_output_tokens: raw.max_output_tokens,
         stream_usage: raw.stream_usage,
         max_tokens_field,
+        anthropic_beta,
+        server_tools: if raw.server_tools {
+            ServerTools::Allowed
+        } else {
+            ServerTools::Refused
+        },
     })
+}
+
+/// A route's allowed `anthropic-beta` names.
+fn validate_beta(
+    name: &str,
+    api: Api,
+    values: Vec<String>,
+) -> Result<BTreeSet<String>, ConfigError> {
+    if api != Api::Anthropic && !values.is_empty() {
+        return Err(invalid(format!(
+            "route {name}: anthropic_beta applies only to a route of the anthropic API"
+        )));
+    }
+    let mut allowed = BTreeSet::new();
+    for value in values {
+        let plain = !value.is_empty()
+            && value.len() <= 128
+            && value.bytes().all(|b| b.is_ascii_graphic() && b != b',');
+        if !plain {
+            return Err(invalid(format!(
+                "route {name}: each of anthropic_beta is one beta name: 1 to 128 visible \
+                 ASCII characters without a comma"
+            )));
+        }
+        allowed.insert(value);
+    }
+    Ok(allowed)
 }
 
 /// A route's models: each a name, or a table with its upstream name and
@@ -902,29 +1031,78 @@ fn validate_models(
     Ok(models)
 }
 
+/// Whether [`open_checked`] follows a symlink at the path's last part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Follow {
+    /// A symlink is opened through, and its target is what is checked.
+    Yes,
+    /// A symlink is refused.
+    No,
+}
+
+/// Opens `path` for reading and checks what was opened, through the open
+/// descriptor: a regular file, owned by root or the gateway's user, with
+/// none of the `forbidden` mode bits. Nothing is checked by path and then
+/// opened by path again, so the file read is the file checked.
+///
+/// The outer error is a refusal, worded to follow the file's name in a
+/// message; the inner one is the operating system's.
+pub(crate) fn open_checked(
+    path: &Path,
+    follow: Follow,
+    forbidden: u32,
+) -> Result<io::Result<fs::File>, String> {
+    use rustix::fs::{Mode, OFlags};
+    let shown = path.display();
+    // Non-blocking, so a FIFO put at the path cannot hang the gateway.
+    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    if follow == Follow::No {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let file = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(descriptor) => fs::File::from(descriptor),
+        Err(rustix::io::Errno::LOOP) if follow == Follow::No => {
+            return Err(format!("{shown} is a symlink; name the real file"));
+        }
+        Err(errno) => return Ok(Err(errno.into())),
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => return Ok(Err(error)),
+    };
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a regular file"));
+    }
+    if meta.permissions().mode() & forbidden != 0 {
+        let who = if forbidden & 0o044 == 0 {
+            "writable"
+        } else {
+            "readable"
+        };
+        return Err(format!("{shown} is {who} by group or others"));
+    }
+    if !owned_by_us(&meta) {
+        return Err(format!(
+            "{shown} is owned by neither root nor the gateway's user"
+        ));
+    }
+    Ok(Ok(file))
+}
+
 /// Reads a key file: a regular file, not a symlink, owned by root or the
 /// gateway's user, with no group or other permission bits, holding one key
 /// of visible ASCII. The message never includes the content.
 fn read_key_file(path: &Path) -> Result<Secret, String> {
     let shown = path.display();
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("key_file {shown}: {e}"))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("key_file {shown} is a symlink; name the real file"));
-    }
-    if !meta.is_file() {
-        return Err(format!("key_file {shown} is not a regular file"));
-    }
-    if meta.permissions().mode() & 0o077 != 0 {
-        return Err(format!(
-            "key_file {shown} is readable by group or others; chmod 600 it"
-        ));
-    }
-    if !owned_by_us(&meta) {
-        return Err(format!(
-            "key_file {shown} is owned by neither root nor the gateway's user"
-        ));
-    }
-    let file = fs::File::open(path).map_err(|e| format!("key_file {shown}: {e}"))?;
+    let file = open_checked(path, Follow::No, 0o077)
+        .map_err(|why| {
+            if why.contains("readable by group") {
+                format!("key_file {why}; chmod 600 it")
+            } else {
+                format!("key_file {why}")
+            }
+        })?
+        .map_err(|e| format!("key_file {shown}: {e}"))?;
     let mut text = Zeroizing::new(String::new());
     file.take(MAX_KEY_FILE_BYTES + 1)
         .read_to_string(&mut text)
