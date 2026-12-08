@@ -1,6 +1,6 @@
 {
   "name": "stratum-report",
-  "version": "0.1.0-alpha.9",
+  "version": "0.1.0-alpha.10",
   "image_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
   "profile": "job",
   "containers": [

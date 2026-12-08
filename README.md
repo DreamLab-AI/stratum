@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/stratum-hero.svg" alt="Stratum, personal data pods on a shared host. Pre-release 0.1.0-alpha.9, loopback and LAN only. Verified on a host: steps 0 to 4a and step 4b slice 1. Built and awaiting its host run: the workspace profile and the MCP hub. Planned: the model gateway, the public origin and step 5." width="100%">
+  <img src="assets/stratum-hero.svg" alt="Stratum, personal data pods on a shared host. Pre-release 0.1.0-alpha.10, loopback and LAN only. Verified on a host: steps 0 to 4a and step 4b slice 1. Built and awaiting its host run: the workspace profile and the MCP hub. Planned: the model gateway, the public origin and step 5." width="100%">
 </p>
 
 Stratum lets a group run applications and interactive coding workspaces on one machine while each member controls access to their own data. The operator invites members and approves the software the node can run. Each member brings a Nostr key, gets a personal [Solid pod](https://solidproject.org/), and decides which applications may read or write which parts of it. Stratum is written in Rust and is in alpha: it runs on loopback, and nodes talk to each other only over a private local area network (LAN).
 
 ## What you get
 
-Every feature carries one of three states. **Verified** means it passed an acceptance run on a real host, and the run's record is linked. **Built** means it is in `0.1.0-alpha.9` and passes its automated tests, but no host-run record is in this repository: either the host run is still to come, or the roadmap reports one whose record is not here, and the cell says which. **Planned** means it is on the roadmap and not built.
+Every feature carries one of three states. **Verified** means it passed an acceptance run on a real host, and the run's record is linked. **Built** means it is in `0.1.0-alpha.10` and passes its automated tests, but no host-run record is in this repository: either the host run is still to come, or the roadmap reports one whose record is not here, and the cell says which. **Planned** means it is on the roadmap and not built.
 
 | Feature | What it does | State |
 |---|---|---|
@@ -70,13 +70,13 @@ Stratum runs on a headless Linux host over SSH. The host needs systemd, cgroup v
 
 ## Status and roadmap
 
-<p align="center"><img src="assets/roadmap-strata.svg" alt="Roadmap as layers, oldest at the bottom. Verified on a host: steps 0 and 1, 2, 3a, 3b, 4a and 4b slice 1. Built and awaiting a host run: in 0.1.0-alpha.9, step 4b slice 2 (workspace profile, MCP hub, shared-memory rule); since then and unreleased, the rest of step 4b, the step 4c model gateway and skills added at run time. Planned: the public origin, steps 4d to 4f, multi-repo workspaces, service nodes and governed corpus packages, and step 5." width="800"></p>
+<p align="center"><img src="assets/roadmap-strata.svg" alt="Roadmap as layers, oldest at the bottom. Verified on a host: steps 0 and 1, 2, 3a, 3b, 4a and 4b slice 1. Built and awaiting a host run: in 0.1.0-alpha.9, step 4b slice 2 (workspace profile, MCP hub, shared-memory rule); in 0.1.0-alpha.10, the rest of step 4b, the step 4c model gateway, skills added at run time and multi-repo workspaces. Planned: the public origin, steps 4d to 4f, service nodes and governed corpus packages, and step 5." width="800"></p>
 
 | State | What |
 |---|---|
 | Verified on a host | Fresh install, membership and pods, suspension and departure, isolated jobs and grants, workspace slots, LAN federation, interactive workspaces |
-| Built, awaiting host run | Workspace profile with its ownership ledger, `stratum-hub`, the shared-memory single-writer rule, the workspace floor file, the decline recorder, the declared workspace tabs (`stratum-sessions`), the model gateway with per-member budgets (`stratum-gateway`, tested only against stand-in upstreams), skills added at run time (a member skill store with a size limit). Everything after the workspace floor file in this row is on `main` and not yet in a release |
-| Planned | Public origin, multi-repo workspaces with meta, service nodes and governed corpus packages, memory access from a peer, scheduled jobs with egress, knowledge sync and full restore |
+| Built, awaiting host run | Workspace profile with its ownership ledger, `stratum-hub`, the shared-memory single-writer rule, the workspace floor file, the decline recorder, the declared workspace tabs (`stratum-sessions`), the model gateway with per-member budgets (`stratum-gateway`, tested only against stand-in upstreams), skills added at run time (a member skill store with a size limit)., meta as an opt-in profile feature (image stage never built). Everything after the workspace floor file in this row arrived in `0.1.0-alpha.10` |
+| Planned | Public origin, service nodes and governed corpus packages, memory access from a peer, scheduled jobs with egress, knowledge sync and full restore |
 
 [Full roadmap](docs/design/roadmap.md)
 

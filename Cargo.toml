@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-only"
@@ -15,15 +15,15 @@ authors = ["DreamLab AI"]
 # Sibling crates are pinned exactly because pre-release versions are not
 # semver-compatible with one another.
 [workspace.dependencies]
-stratum-node-core = { version = "=0.1.0-alpha.9", path = "crates/stratum-node-core" }
-stratum-node-config = { version = "=0.1.0-alpha.9", path = "crates/stratum-node-config" }
-stratum-store = { version = "=0.1.0-alpha.9", path = "crates/stratum-store" }
-stratum-signer = { version = "=0.1.0-alpha.9", path = "crates/stratum-signer" }
-stratum-gate = { version = "=0.1.0-alpha.9", path = "crates/stratum-gate" }
-stratum-work-wire = { version = "=0.1.0-alpha.9", path = "crates/stratum-work-wire" }
-stratum-node-sdk = { version = "=0.1.0-alpha.9", path = "crates/stratum-node-sdk" }
-stratum-federation = { version = "=0.1.0-alpha.9", path = "crates/stratum-federation" }
-stratum-egress = { version = "=0.1.0-alpha.9", path = "crates/stratum-egress" }
+stratum-node-core = { version = "=0.1.0-alpha.10", path = "crates/stratum-node-core" }
+stratum-node-config = { version = "=0.1.0-alpha.10", path = "crates/stratum-node-config" }
+stratum-store = { version = "=0.1.0-alpha.10", path = "crates/stratum-store" }
+stratum-signer = { version = "=0.1.0-alpha.10", path = "crates/stratum-signer" }
+stratum-gate = { version = "=0.1.0-alpha.10", path = "crates/stratum-gate" }
+stratum-work-wire = { version = "=0.1.0-alpha.10", path = "crates/stratum-work-wire" }
+stratum-node-sdk = { version = "=0.1.0-alpha.10", path = "crates/stratum-node-sdk" }
+stratum-federation = { version = "=0.1.0-alpha.10", path = "crates/stratum-federation" }
+stratum-egress = { version = "=0.1.0-alpha.10", path = "crates/stratum-egress" }
 
 # `age` 0.13 is the first release with post-quantum hybrid recipients
 # (`age::pq`); the X25519 and SSH APIs sit behind `legacy` and are left off.

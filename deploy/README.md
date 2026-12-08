@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.9 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.10 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -128,6 +128,15 @@ curl -s http://127.0.0.1:7460/readyz
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
 
+## Upgrading from `0.1.0-alpha.9`
+
+`0.1.0-alpha.10` adds the decline recorder (`stratum-floor`), declared workspace tabs (`stratum-sessions`), the finished member skill store, the model gateway (`stratum-gateway`, optional and off unless configured) and meta as an opt-in profile feature. The schema (v5), the federation protocol and the published crates' interfaces are unchanged, so a node with no workhorse workspace needs only the new images. None of these has had its run on a host.
+
+1. Load the new images and bring both projects up from the alpha.10 `deploy/` directory with the same env files and overlays.
+2. **Per-slot directories must exist before the upgrade.** Where the runner is given `--workspace-auth-root`, `--workspace-cache-root` or `--workspace-member-skills-root`, an authorised wipe now empties `<root>/<slot>` and a reserve checks it, so `<root>/<slot>` must exist, owned by the workspace user, for every slot under each configured root. A slot whose directory is missing can be neither wiped nor reserved. A wipe also deletes the `env` file an operator wrote in the slot's credential directory, and resets the directory's mode to 0700.
+3. **Workhorse workspaces** need a rebuilt workspace image carrying `stratum-floor` and `stratum-sessions` (the bundle command under [Host side](#host-side) names them). An older image keeps working: its attach script seeds the tabs as before and records no declines.
+4. The signer serves administration ahead of signing requests waiting on a key's lock. No configuration changes.
+
 ## Upgrading from `0.1.0-alpha.8`
 
 `0.1.0-alpha.9` adds the workspace profile and the MCP hub, and stops `stratum-memory` writing to a shared memory corpus it does not own. The controller, signer, gate, pod, runner, schema (v5) and the published crates' interfaces are unchanged, so a node with no workhorse workspace needs only the new images.
@@ -191,19 +200,19 @@ The runner refuses to start if the tenant daemon reports `live-restore` on, a cg
 The report application and the test probe are job images, built from this repository on the node's daemon and loaded into the tenant daemon by the administrator, as the tenant daemon user (contract, "Catalogue, manifest, consent"; host preparation item 8, which `prepare --image` also does):
 
 ```sh
-docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.9 .
-docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.9 .
-docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.9
-docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.9
+docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.10 .
+docker build -f deploy/Dockerfile --target probe  -t stratum-probe:0.1.0-alpha.10 .
+docker save -o <archives>/report.tar stratum-report:0.1.0-alpha.10
+docker save -o <archives>/probe.tar  stratum-probe:0.1.0-alpha.10
 # then, as the tenant daemon user:
 docker load -i <archives>/report.tar
-docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.9   # the image ID to approve
+docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.10   # the image ID to approve
 ```
 
 Neither image declares a `VOLUME` (the runner and approval refuse one that does). Each has a manifest in `crates/stratum-report/manifests/` (`report.json`, `probe.json`); its `image_id` is a zero digest until the image is built. Put the loaded image's ID in before approving:
 
 ```sh
-jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.9)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
+jq --arg id "$(docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.10)"    '.image_id = $id' crates/stratum-report/manifests/report.json > <manifest out>
 stratum --key-file ./operator.nsec application add <manifest out>
 ```
 
