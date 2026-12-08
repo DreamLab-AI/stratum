@@ -53,6 +53,10 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `profile init [--replace]` | Tenant. Writes the public profile card `/pods/<key>/profile/card` and its ACL, reading first and creating only what is missing. A card that names the owner is left alone. A card that does not is reported and left alone, exit 7, unless `--replace`. An existing ACL is kept as it is. | tenant key | gate |
 | `profile show <did>` | Reads any member's profile with an unsigned request and prints it. Needs no key. Exit 13 when there is none. | no | gate |
 | `export -o ARCHIVE [--force]` | Tenant. Walks the caller's own pod into a `.tar.zst` archive with a manifest file beside it. Without `--force` neither name is ever replaced, even by a file that appears during the walk. | tenant key | gate |
+| `memory grant create --peer DID --grantee DID --namespace NAME… (--expires-in D \| --expires-at UNIX) [--operation-id ID] [-y]` | Tenant (Step 4e). Grants a principal on a trusted peer read access to named namespaces of the member's memory, at most 90 days; the node DID comes from the unsigned admission notice, which must name `--origin`. Checks the grant's own rules before sending (64), notes what a grant cannot promise on standard error with `--yes` too, and prints the command the grantee runs. | tenant key | gate |
+| `memory grant list`, `memory grant revoke GRANT [--operation-id ID] [-y]` | Tenant. The member's grants, newest first; revokes one (asks first). | tenant key | gate |
+| `memory remote search QUERY [--limit N]`, `memory remote retrieve KEY`, with `--peer DID --grantor DID --grantor-origin ORIGIN --namespace NAME [--wait-secs N]` | Tenant. Signs the inner request for `<grantor origin>/api/v1/memory/federated` over the exact body (which names the granting node as `node` and this node as `peer`), has the member's node carry it, and polls every 2 s for up to `--wait-secs` (0 to 120, default 30). The inner header is never printed; answer text is escaped. | tenant key | gate |
+| `memory remote show ID` | Tenant. A request the member sent: pending, answered (shown once) or expired. | tenant key | gate |
 
 `--set` values are typed by the schema: `true`/`false`, decimal integers, strings as written, and lists either comma-separated or by repeating the path (`path=` is the empty list).
 
@@ -68,7 +72,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 5 | The node's response does not follow the API contract |
 | 6 | Previewed but not applied: no confirmation |
 | 7 | A local check refused the node's answer (claim body, backup manifest, admission notice, probe, a removal answer that contradicts the request), or a profile card that does not name its owner |
-| 8 | A bounded wait ran out: `join` (the pod was not provisioned within `--wait-secs`) or `member suspend --wait` (the suspension is still `enforcing`) |
+| 8 | A bounded wait ran out: `join` (the pod was not provisioned within `--wait-secs`), `member suspend --wait` (the suspension is still `enforcing`) or `memory remote` (no answer within `--wait-secs`) |
 | 9 | `export`: the archive was written, but an entry changed, vanished or was skipped during the walk |
 | 10–20 | One per server error code: `bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `payload_too_large`, `unsupported_media_type`, `invalid` (also an invalid preview), `too_many_challenges`, `backup_refused`, `internal` |
 | 21 | A server error code the client does not know |
@@ -82,6 +86,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 44 | A governing ACL holds a statement the client does not evaluate |
 | 51 | `guide`: the proposal or plan file was refused by a local check; nothing about it was sent |
 | 52 | `guide apply`: the plan is stale; nothing was applied |
+| 53–57 | `memory remote`: the granting node answered `refused`, `stale`, `busy` or `unavailable`, or no answer arrived within 120 seconds of sending (`expired`) |
 | 64 | Invalid command line, or a command that needs `--key-file` without one |
 
 `app_forbidden` exits with the status of `forbidden` (12). For `suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`, `pod_unavailable`, `insufficient_storage`, `app_forbidden` and `rate_limited` a `hint:` line says what to do (the `hint` member under `--json`).

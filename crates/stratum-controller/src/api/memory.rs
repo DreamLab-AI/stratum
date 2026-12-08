@@ -13,8 +13,11 @@
 //! answer need an `active`
 //! member (a `suspended` one is 403 `suspended`), checked before any
 //! stored response is looked up (MG2). Revoking needs only a member: it
-//! removes access, so a suspended member may still revoke, and the store
-//! refuses a grant the signer did not make as unknown (MG6).
+//! removes access, so a suspended member may still revoke here, and the
+//! store refuses a grant the signer did not make as unknown (MG6). The
+//! gate forwards tenant routes for `active` members only, so through the
+//! gate a suspended member cannot revoke; their grants answer nothing
+//! while they are suspended.
 //!
 //! **The grant.** Its identifier is the request's event ID and the
 //! grantor is the signer, never a body member. The `Authorization` value

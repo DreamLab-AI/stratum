@@ -1,0 +1,94 @@
+# Memory grants: reading a member's memory from a federated node
+
+A member can let one principal on a trusted peer node read chosen namespaces of their memory. The principal asks from their own node; the request and its answer travel as federation messages; the granting node checks every request against the grant before it reads anything, and reads only through a read-only socket. What it promises, and how each promise is checked: [the contract](expectations/step-4e.md). Built, not yet run on two hosts.
+
+**Pre-release.** The two federation message kinds, **24510** (request) and **24511** (answer), are provisional and may change before this step is ticked. Nodes on different numbers cannot talk.
+
+## What a grant is, and what it is not
+
+- **Read only.** A grant allows `search` and `retrieve` in the namespaces it names, and nothing else: no write, no list, no other namespace.
+- **One principal, one peer.** The grantee is a key. Every request must carry that key's own signature, made for the granting node, so the peer node cannot ask in the grantee's name without the key. If the peer node holds the grantee's key, it *is* the grantee: no check can tell them apart.
+- **Answers rest briefly on the asking node.** An answer waits in plaintext in the asking node's database until the grantee reads it, for at most ten minutes, and that node's operator can read it there. It is shown once, then deleted (with SQLite's `secure_delete`; older page images can remain in the write-ahead log until it is checkpointed).
+- **Small answers.** One message each way. A search returns at most 10 entries of at most 300 characters; a retrieve at most about 3,000 bytes of a value, cut, with its stored length. Everything is fitted to 4,096 bytes as it sits in the message.
+- **At most 90 days, at most 32 live grants.** A new grant to the same peer and grantee replaces the old one.
+- **Revocation stops the next request.** An answer already sent is not recalled. Withdrawing the peer, or archiving or removing the member, revokes their grants for good; suspending the member pauses them.
+- **Tenant memory only.** A shared corpus is never granted (decision D16).
+
+## For the administrator: switching it on
+
+Each node needs four things.
+
+1. **Federation with the peer, both ways, for both kinds.** On each node, trust the other with kinds 24510 and 24511 in both directions. `--kind` replaces the default list, so repeat any kind already allowed, such as 14:
+
+   ```sh
+   stratum federation peer add did:nostr:<other node hex> --relay wss://relay.stratum.example \
+       --directions both --kind 14 --kind 24510 --kind 24511 --yes
+   stratum config apply --set federation.egress_enabled=true --yes
+   ```
+
+   Removing either memory kind, or narrowing the direction, revokes every grant that names the peer, and adding them back revives none.
+
+2. **A distinct canonical origin** (`node.canonical_origin`) on each node. A grantee's request is signed for the granting node's origin.
+
+3. **Clocks within a minute.** A request older or newer than 60 seconds on arrival answers `stale`. Run time synchronisation on both hosts.
+
+4. **On the granting node: grant sockets for the controller.** For each member who may grant:
+
+   - Run their memory server with a second, read-only socket, in a directory tree of its own:
+
+     ```sh
+     stratum-memory --socket /var/lib/stratum-memory/<member hex>/memory.sock \
+         --grant-socket /var/lib/stratum-memory-grant/<member hex>/memory-grant.sock \
+         --pg-db <database> --pg-user <user> --pg-password-file <file>
+     ```
+
+     The grant socket must not be in the directory of `--socket` or below it: the runner mounts that directory into the member's workspace, and the server refuses to start otherwise. It refuses too on a shared `agentbox` corpus unless `--own-database` states that the database is the member's own. `--grant-socket-mode` defaults to `600`; the controller (user `65532` in `deploy/compose.yml`) must be able to connect, so run the server as that user or give the socket a group both share.
+
+   - Start the controller with `--memory-grant-dir <dir>`, where `<dir>/<member hex>/memory-grant.sock` is each member's grant socket. The directory path must be at most 24 bytes long (a Unix socket address holds 107 bytes), such as `/run/stratum-mg`. `deploy/compose.yml` mounts no grant directory: add a read-only bind of `/var/lib/stratum-memory-grant` to `/run/stratum-mg` on the `node` service, beside the federation override's `--federation-ca-file`. Never mount it into a workspace.
+
+   Without `--memory-grant-dir`, members cannot grant (403 "memory grants are not enabled on this node"); a grant made before a restart without the flag answers `unavailable` and nothing is read.
+
+The asking node needs no grant directory: its controller only carries requests and keeps answers.
+
+**What the administrator sees.** Every grant, revocation, read and refusal is in the hash-chained audit log in `stratum.db` (no client command lists it yet) (`memory_grant.created`, `memory_grant.revoked`, `memory_grant.read`, `memory_grant.refused` with a reason), without the query, key or any content. Memory messages appear in `stratum federation messages` with empty content.
+
+## For a member: granting
+
+Through your node's gate, with your own key (`--origin`, `--connect` and `--key-file` as for every tenant command):
+
+```sh
+stratum memory grant create --origin https://node-a.stratum.example \
+    --peer did:nostr:<peer node hex> --grantee did:nostr:<principal hex> \
+    --namespace project-notes --expires-in 30d
+```
+
+It says what a grant cannot promise, asks, and prints the grant and the command the grantee runs, with your node's DID and origin and your DID. `--yes` grants without asking; to retry after a lost response, pass the printed `--operation-id` and `--expires-at`. `stratum memory grant list` shows your grants; `stratum memory grant revoke <grant id>` revokes one. A suspended member cannot revoke through the gate; their grants answer nothing until they are resumed.
+
+## For the grantee: asking
+
+On your own node, as one of its active members, with the key the grant names:
+
+```sh
+stratum memory remote search "release plan" --origin https://node-b.stratum.example \
+    --peer did:nostr:<granting node hex> --grantor did:nostr:<grantor hex> \
+    --grantor-origin https://node-a.stratum.example --namespace project-notes
+stratum memory remote retrieve plan ...the same flags...
+```
+
+It waits up to `--wait-secs` (default 30, at most 120) and prints the answer. With `--wait-secs 0` it prints the request's identifier; `stratum memory remote show <id>` reads the answer within two minutes of sending. Exit codes: 0 answered, 53 refused (no live grant, wrong key, grantor not active or namespace not granted: the granting node does not say which), 54 stale (clocks), 55 busy (over 30 requests a minute on the grant), 56 unavailable (the memory could not be read), 57 no answer within two minutes, 8 the wait ended first.
+
+## A run on two nodes
+
+Contract cases MG31 to MG37 need two real nodes and a relay. None has been run. Node A grants, node B asks.
+
+**Setup.** On both: the federation override (`deploy/compose.federation.yml`, `STRATUM_FEDERATION_CA_FILE`), distinct canonical origins (`https://node-a.stratum.example`, `https://node-b.stratum.example`), synchronised clocks, peers added both ways with kinds 14, 24510 and 24511, and `federation.egress_enabled = true`. On A: member **A** active, their memory server running with `--grant-socket` as above with entries in `project-notes` and in `private`, and the controller started with `--memory-grant-dir /run/stratum-mg` and that directory mounted. On B: member **G** active (the grantee) and a second active member **T**. Record each node's DID (`stratum status`).
+
+1. **MG31.** A: `stratum memory grant create --peer <B> --grantee <G> --namespace project-notes --expires-in 1d --yes`. G on B: `stratum memory remote search <word in project-notes> --peer <A node> --grantor <A> --grantor-origin https://node-a.stratum.example --namespace project-notes` prints A's snippets, exit 0. The same with `--namespace private` exits 53.
+2. **MG32.** A: `stratum memory grant revoke <grant id> --yes`. G: the search exits 53. A grants again; G's search exits 0.
+3. **MG33.** Administrator of A: `stratum member suspend <A> --yes`; G's search exits 53. `stratum member resume <A> --yes`; it exits 0. `stratum federation peer withdraw <B> --yes`; G's search gets no answer (57 or 8). Add B again with the same kinds; G's search still exits 53 until A grants again.
+4. **MG34.** G: search with `--wait-secs 0` and note the identifier; stop B's controller at once; start it after more than two minutes. `stratum memory remote show <id>` reports `expired` (57); B's log shows the answer arrived and was dropped, and A's `stratum federation messages` shows it published late.
+5. **MG35.** Set B's clock 90 seconds ahead (time synchronisation off); G's search exits 54. Correct it; exit 0.
+6. **MG36.** Time 20 searches by G with the default wait and record the distribution. No figure is assumed.
+7. **MG37.** T on B runs G's search with T's own key: exit 53. On A, the `audit` table of the state directory's `stratum.db`, opened read-only (the client has no command that lists audit records), holds a `memory_grant.refused` record with reason `grant` for it and no `memory_grant.read`.
+
+Record the run under `docs/evidence/` and mark each case in the contract.
