@@ -13,7 +13,7 @@ use crate::db::{
 use crate::error::FederationError;
 use crate::membership::{require_administrator, AdminRefusal};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
-use crate::schema::DB_SCHEMA_VERSION;
+use crate::schema::STEP5_SCHEMA_VERSION;
 use crate::store::{mutation_detail, Store};
 
 /// Maximum length of `last_error` stored on an outbox entry.
@@ -263,7 +263,10 @@ fn row_to_inbox(row: &Row<'_>) -> Result<InboxEntry, DatabaseError> {
     })
 }
 
-fn fetch_peer(tx: &Connection, peer: DidNostr) -> Result<Option<FederationPeer>, DatabaseError> {
+pub(crate) fn fetch_peer(
+    tx: &Connection,
+    peer: DidNostr,
+) -> Result<Option<FederationPeer>, DatabaseError> {
     let mut stmt = tx.prepare(
         "SELECT peer, relay_url, directions, allowed_kinds, state, updated_at \
          FROM federation_peer WHERE peer = ?1",
@@ -306,7 +309,7 @@ impl Store {
     ///
     /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
     pub fn federation_peers(&self) -> Result<Vec<FederationPeer>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP5_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
@@ -327,7 +330,7 @@ impl Store {
     ///
     /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
     pub fn federation_peer(&self, peer: DidNostr) -> Result<Option<FederationPeer>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP5_SCHEMA_VERSION {
             return Ok(None);
         }
         fetch_peer(&self.conn, peer)
@@ -406,6 +409,10 @@ impl Store {
 
     /// Withdraws trust from a federation peer (administrator-signed).
     ///
+    /// Every live memory grant that names the peer is revoked in the same
+    /// transaction, with reason `peer_withdrawn` and one
+    /// `memory_grant.revoked` record each (Step 4e).
+    ///
     /// # Errors
     ///
     /// Returns [`FederationError`] if no administrator is bound, the signer is
@@ -449,6 +456,19 @@ impl Store {
             Actor::Principal(admin),
             action::FEDERATION_PEER_WITHDRAWN,
             &detail,
+        )?;
+        // Step 4e: every live memory grant that names the peer goes with
+        // it, in this transaction, so trusting the peer again restores
+        // none of them.
+        let mut cause = mutation_detail(&bound);
+        cause.insert("cause".to_owned(), "peer_withdrawal".to_owned());
+        crate::memory::revoke_grants(
+            &tx,
+            crate::memory::GrantScope::Peer(peer),
+            stratum_node_core::MemoryGrantRevocation::PeerWithdrawn,
+            Actor::Principal(admin),
+            &cause,
+            bound.now(),
         )?;
         let value = fetch_peer(&tx, peer)?.ok_or(DatabaseError::corrupt("federation row"))?;
         let response = respond(&value);
@@ -548,7 +568,7 @@ impl Store {
         now: UnixTime,
         limit: usize,
     ) -> Result<Vec<(OutboxEntry, String)>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP5_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
@@ -746,7 +766,7 @@ impl Store {
     ///
     /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
     pub fn federation_outbox(&self, limit: usize) -> Result<Vec<OutboxEntry>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP5_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let limit = to_sql_int(u64::try_from(limit).map_err(|_| DatabaseError::out_of_range())?)?;
@@ -770,7 +790,7 @@ impl Store {
     ///
     /// Returns [`DatabaseError`] if SQLite fails or stored data is corrupt.
     pub fn federation_inbox(&self, limit: usize) -> Result<Vec<InboxEntry>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP5_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let limit = to_sql_int(u64::try_from(limit).map_err(|_| DatabaseError::out_of_range())?)?;
@@ -806,7 +826,7 @@ impl Store {
         cutoff: UnixTime,
         batch: usize,
     ) -> Result<(usize, usize), DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP5_SCHEMA_VERSION {
             return Ok((0, 0));
         }
         let cutoff = time_to_sql(cutoff)?;

@@ -824,7 +824,41 @@ pub enum FederationError {
     Database(#[from] DatabaseError),
 }
 
+/// The reasons a memory grant operation can be refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MemoryGrantError {
+    /// The signer is not an `active` member: unknown, not yet active,
+    /// suspended or removed.
+    #[error("the signer is not an active member")]
+    MemberNotActive,
+    /// The grant breaks one of its own rules: its namespaces, its expiry,
+    /// or a grantee who is the grantor or the peer node.
+    #[error("the memory grant is not valid")]
+    InvalidGrant,
+    /// The peer is unknown, withdrawn, does not allow both directions, or
+    /// lacks one of the two memory kinds. One refusal for all four.
+    #[error("the peer is not trusted for memory access")]
+    PeerNotEligible,
+    /// The grantor already holds the most live grants a member may.
+    #[error("the member holds the maximum number of live memory grants")]
+    TooManyGrants,
+    /// No such grant, or the signer is not its grantor.
+    #[error("memory grant is unknown")]
+    UnknownGrant,
+    /// The grant was already revoked.
+    #[error("memory grant is already revoked")]
+    AlreadyRevoked,
+    /// The operation ID was already used by a different request.
+    #[error(transparent)]
+    OperationConflict(#[from] OperationConflictError),
+    /// The database rejected the operation, including a failed audit insert.
+    #[error("database error")]
+    Database(#[from] DatabaseError),
+}
+
 database_from!(
+    MemoryGrantError,
     FederationError,
     SlotError,
     ApplicationError,
@@ -844,6 +878,7 @@ database_from!(
 );
 
 replay_from!(
+    MemoryGrantError,
     FederationError,
     SlotError,
     ApplicationError,

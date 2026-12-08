@@ -614,7 +614,9 @@ impl Store {
     /// archive's generation and suspension number must be the member's
     /// current ones. The claim replaces any earlier one in the same
     /// suspension; a `member.archived` audit record (with the reference) is
-    /// appended and `respond`'s response stored. Whether the suspension is
+    /// appended and `respond`'s response stored. The member's live memory
+    /// grants are revoked in the same transaction (Step 4e), and a later
+    /// resume does not bring them back. Whether the suspension is
     /// enforced, and that no backup or other archive runs, are the
     /// controller's checks.
     ///
@@ -679,6 +681,11 @@ impl Store {
             action::MEMBER_ARCHIVED,
             &detail,
         )?;
+        // Step 4e: an archived member's memory grants are revoked here,
+        // not left for the removal that normally follows.
+        let mut cause = mutation_detail(&bound);
+        cause.insert("cause".to_owned(), "archive".to_owned());
+        crate::memory::revoke_member_grants(&tx, did, admin, &cause, bound.now())?;
         let response = respond(&updated);
         mutation::record(&tx, &bound, action::MEMBER_ARCHIVED, &response)?;
         tx.commit()?;
@@ -700,7 +707,8 @@ impl Store {
     /// never less than [`MIN_PURGE_GRACE`]; every unredeemed invitation for
     /// the key is revoked; a `member.removed` audit record (basis, earliest
     /// purge, revoked invitations) is appended and `respond`'s response
-    /// stored. The pod data is untouched.
+    /// stored. The member's live memory grants are revoked (Step 4e). The
+    /// pod data is untouched.
     ///
     /// # Errors
     ///
@@ -786,6 +794,8 @@ impl Store {
             &cause,
             bound.now(),
         )?;
+        // Step 4e: a key that returns later inherits no memory grant.
+        crate::memory::revoke_member_grants(&tx, did, admin, &cause, bound.now())?;
         let updated = member(&tx, did)?.ok_or(DatabaseError::corrupt("member"))?;
         let mut detail = member_detail(&bound, &updated);
         match basis {

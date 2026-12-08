@@ -156,6 +156,17 @@ pub mod action {
     pub const FEDERATION_MESSAGE_RECEIVED: &str = "federation.message_received";
     /// An inbound federation message was rejected (untrusted peer, direction or kind).
     pub const FEDERATION_MESSAGE_REJECTED: &str = "federation.message_rejected";
+    /// A member granted a principal on a trusted peer read access to named
+    /// memory namespaces.
+    pub const MEMORY_GRANT_CREATED: &str = "memory_grant.created";
+    /// A memory grant was revoked: by its grantor, by a newer grant, by the
+    /// peer's withdrawal or by the grantor's removal.
+    pub const MEMORY_GRANT_REVOKED: &str = "memory_grant.revoked";
+    /// A federated memory request was answered from a grant. The record
+    /// never holds the query, a key or any content.
+    pub const MEMORY_GRANT_READ: &str = "memory_grant.read";
+    /// A federated memory request was refused, with the local reason.
+    pub const MEMORY_GRANT_REFUSED: &str = "memory_grant.refused";
 
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
@@ -177,7 +188,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 60] = [
+    pub(crate) const RESERVED: [&str; 64] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -238,6 +249,10 @@ pub mod action {
         FEDERATION_MESSAGE_DELIVERED,
         FEDERATION_MESSAGE_RECEIVED,
         FEDERATION_MESSAGE_REJECTED,
+        MEMORY_GRANT_CREATED,
+        MEMORY_GRANT_REVOKED,
+        MEMORY_GRANT_READ,
+        MEMORY_GRANT_REFUSED,
     ];
 }
 
