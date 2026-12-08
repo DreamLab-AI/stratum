@@ -816,6 +816,12 @@ pub enum FederationError {
     /// A message with this rumor ID is already queued.
     #[error("federation rumor is already in the outbox")]
     DuplicateOutbox,
+    /// The message's kind is not one this path may queue: the node's own
+    /// messages are the two memory kinds only, a member's remote request
+    /// is the request kind only, and a memory answer is the answer kind
+    /// only (Step 4e).
+    #[error("this path does not queue a message of that kind")]
+    KindNotAllowed,
     /// The operation ID was already used by a different request.
     #[error(transparent)]
     OperationConflict(#[from] OperationConflictError),

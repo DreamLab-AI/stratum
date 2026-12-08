@@ -759,7 +759,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`FederationError::UnknownPeer`], [`FederationError::PeerNotTrusted`],
+    /// [`FederationError::KindNotAllowed`] for a message not of
+    /// [`MEMORY_ANSWER_KIND`], [`FederationError::UnknownPeer`],
+    /// [`FederationError::PeerNotTrusted`],
     /// [`FederationError::DuplicateOutbox`] and
     /// [`FederationError::Database`]. Nothing is written on an error.
     pub fn queue_memory_answer(
@@ -768,6 +770,9 @@ impl Store {
         msg: &NewOutboxMessage,
         now: UnixTime,
     ) -> Result<MemoryAnswerCommit, FederationError> {
+        if msg.kind != MEMORY_ANSWER_KIND {
+            return Err(FederationError::KindNotAllowed);
+        }
         let tx = self.write()?;
         let grant = fetch_grant(&tx, read.grant_id)?.filter(|grant| {
             grant.is_live(now) && grant.allows(&read.namespace) && grant.peer == msg.peer
@@ -876,7 +881,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`FederationError::UnknownPeer`], [`FederationError::PeerNotTrusted`],
+    /// [`FederationError::KindNotAllowed`] for a message not of
+    /// [`MEMORY_REQUEST_KIND`], [`FederationError::UnknownPeer`],
+    /// [`FederationError::PeerNotTrusted`],
     /// [`FederationError::DuplicateOutbox`],
     /// [`FederationError::OperationConflict`] and
     /// [`FederationError::Database`]. Nothing is written on an error.
@@ -889,6 +896,9 @@ impl Store {
     where
         F: FnOnce(&OutboxEntry) -> StoredResponse,
     {
+        if msg.kind != MEMORY_REQUEST_KIND {
+            return Err(FederationError::KindNotAllowed);
+        }
         let tx = self.write()?;
         let bound = mutation.bound_to(format!("memory-remote:{}", msg.peer));
         if let ReplayCheck::Replayed(stored) =

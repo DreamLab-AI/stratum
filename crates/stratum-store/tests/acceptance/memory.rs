@@ -1439,3 +1439,86 @@ fn prune_removes_remote_requests_by_their_last_change() {
         "pruning the pending rows leaves the outbox alone"
     );
 }
+
+/// The node's own queue paths take only their own kinds, even to a peer
+/// that allows more: kind 14 needs the administrator's signature.
+#[test]
+fn the_node_queues_only_memory_kinds_on_its_own_paths() {
+    let fx = fixture();
+    let (mut store, alice, grant) = store_with_grant(&fx.path);
+    let peer_kinds = store
+        .federation_peer(peer())
+        .expect("read")
+        .expect("peer")
+        .allowed_kinds;
+    assert!(peer_kinds.contains(&14), "the peer allows kind 14");
+
+    assert_eq!(
+        store.queue_federation_system_message(Actor::System, &outbound(0xb1, 14), at(100)),
+        Err(FederationError::KindNotAllowed),
+        "kind 14 on the system path"
+    );
+    let accepted = |entry: &stratum_store::OutboxEntry| {
+        StoredResponse::new(202, entry.rumor_id.as_bytes().to_vec())
+    };
+    for kind in [14, MEMORY_ANSWER_KIND] {
+        assert_eq!(
+            store
+                .queue_memory_remote_request(
+                    &mutation(30, alice, at(100)),
+                    &outbound(0xb2, kind),
+                    accepted
+                )
+                .err(),
+            Some(FederationError::KindNotAllowed),
+            "kind {kind} as a remote request"
+        );
+    }
+    for kind in [14, MEMORY_REQUEST_KIND] {
+        assert_eq!(
+            store
+                .queue_memory_answer(&read_of(&grant, "notes"), &outbound(0xb3, kind), at(100))
+                .err(),
+            Some(FederationError::KindNotAllowed),
+            "kind {kind} as an answer"
+        );
+    }
+    assert!(
+        store.federation_outbox(10).expect("outbox").is_empty(),
+        "nothing queued"
+    );
+    assert_eq!(
+        store
+            .memory_remote_request(&rumor(0xb2))
+            .expect("read")
+            .map(|row| row.rumor_id),
+        None,
+        "no pending row"
+    );
+
+    store
+        .queue_federation_system_message(
+            Actor::System,
+            &outbound(0xb4, MEMORY_ANSWER_KIND),
+            at(101),
+        )
+        .expect("positive control: an answer kind");
+    store
+        .queue_memory_remote_request(
+            &mutation(31, alice, at(101)),
+            &outbound(0xb5, MEMORY_REQUEST_KIND),
+            accepted,
+        )
+        .expect("positive control: a request kind");
+    let commit = store
+        .queue_memory_answer(
+            &read_of(&grant, "notes"),
+            &outbound(0xb6, MEMORY_ANSWER_KIND),
+            at(102),
+        )
+        .expect("positive control: an answer under the grant");
+    assert!(
+        matches!(commit, MemoryAnswerCommit::Queued(_)),
+        "{commit:?}"
+    );
+}

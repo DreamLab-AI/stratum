@@ -619,11 +619,14 @@ impl Store {
     /// `federation.message_queued` record, under `actor`. There is no
     /// replay table entry: the caller decides who may send and how often.
     /// Whether the node's egress is enabled is the caller's check, as it
-    /// is for the administrator's route.
+    /// is for the administrator's route. Only the two memory kinds
+    /// ([`is_memory_kind`]) are queued here: any other kind needs the
+    /// administrator's route.
     ///
     /// # Errors
     ///
-    /// [`FederationError::UnknownPeer`], [`FederationError::PeerNotTrusted`],
+    /// [`FederationError::KindNotAllowed`], [`FederationError::UnknownPeer`],
+    /// [`FederationError::PeerNotTrusted`],
     /// [`FederationError::DuplicateOutbox`] and
     /// [`FederationError::Database`]. Nothing is written on an error.
     pub fn queue_federation_system_message(
@@ -632,6 +635,9 @@ impl Store {
         msg: &NewOutboxMessage,
         now: UnixTime,
     ) -> Result<OutboxEntry, FederationError> {
+        if !is_memory_kind(msg.kind) {
+            return Err(FederationError::KindNotAllowed);
+        }
         let tx = self.write()?;
         let entry = queue_outbox(&tx, actor, msg, &AuditDetail::new(), now)?;
         tx.commit()?;
