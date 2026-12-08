@@ -1002,3 +1002,194 @@ pub fn fit_memory_answer(mut answer: MemoryAnswer) -> MemoryAnswer {
     answer.results.truncate(keep);
     answer
 }
+
+/// The most grants `GET /api/v1/memory/grants` lists: the signer's newest
+/// 64, live and revoked.
+pub const MAX_MEMORY_GRANT_LIST: usize = 64;
+
+/// How long the asking node waits for an answer: a request still pending
+/// 120 seconds after it was queued reads `expired`, and a later answer is
+/// dropped.
+pub const MEMORY_REMOTE_PENDING_SECS: u64 = 120;
+
+/// How long the asking node keeps an answer nobody has read: 10 minutes.
+pub const MEMORY_REMOTE_ANSWERED_SECS: u64 = 600;
+
+/// The answer to `GET /api/v1/memory/grants`: the signer's own grants,
+/// newest first, at most [`MAX_MEMORY_GRANT_LIST`].
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::MemoryGrantList;
+///
+/// # fn main() -> Result<(), serde_json::Error> {
+/// let list: MemoryGrantList = serde_json::from_str(r#"{"grants":[]}"#)?;
+/// assert!(list.grants.is_empty());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MemoryGrantList {
+    /// The grants, newest first.
+    pub grants: Vec<MemoryGrantView>,
+}
+
+/// The body of `POST /api/v1/memory/grants/{grant_id}/revoke`, signed by
+/// the grantor.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::MemoryGrantRevokeRequest;
+///
+/// # fn main() -> Result<(), serde_json::Error> {
+/// let body: MemoryGrantRevokeRequest = serde_json::from_str(concat!(
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","#,
+///     r#""operation_id":"revoke-1"}"#,
+/// ))?;
+/// assert_eq!(body.operation_id.as_str(), "revoke-1");
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryGrantRevokeRequest {
+    /// The node the request is addressed to.
+    pub node: DidNostr,
+    /// Idempotency: a resend returns the stored response.
+    pub operation_id: OperationId,
+}
+
+/// The body of `POST /api/v1/memory/remote` on the asking node: a member
+/// asks their own node to carry a federated memory request to a peer.
+///
+/// `authorization` and `body` are the request as the grantee signed it for
+/// the granting node (see [`MemoryRequestEnvelope`]); the asking node
+/// checks their sizes, not the signature, which only the granting node
+/// can judge.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::RemoteMemoryRequest;
+///
+/// # fn main() -> Result<(), serde_json::Error> {
+/// let body: RemoteMemoryRequest = serde_json::from_str(concat!(
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","#,
+///     r#""peer":"did:nostr:c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5","#,
+///     r#""authorization":"Nostr e30=","body":"{}","operation_id":"ask-1"}"#,
+/// ))?;
+/// assert_eq!(body.envelope().body(), "{}");
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteMemoryRequest {
+    /// The asking node: the one the request is addressed to.
+    pub node: DidNostr,
+    /// The granting node to carry the request to.
+    pub peer: DidNostr,
+    /// The grantee's NIP-98 `Authorization` value for the granting node.
+    pub authorization: String,
+    /// The exact body the grantee signed.
+    pub body: String,
+    /// Idempotency: a resend returns the stored response.
+    pub operation_id: OperationId,
+}
+
+impl RemoteMemoryRequest {
+    /// The envelope the request travels in.
+    pub fn envelope(&self) -> MemoryRequestEnvelope {
+        MemoryRequestEnvelope::new(self.authorization.clone(), self.body.clone())
+    }
+}
+
+/// The answer to `POST /api/v1/memory/remote` (202): the rumor the request
+/// left in, by which its answer is read.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::RemoteMemoryQueued;
+///
+/// # fn main() -> Result<(), serde_json::Error> {
+/// let queued: RemoteMemoryQueued = serde_json::from_str(concat!(
+///     r#"{"rumor_id":"abababababababababababababababababababababababababababababababab","#,
+///     r#""peer":"did:nostr:c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"}"#,
+/// ))?;
+/// assert_eq!(queued.rumor_id.len(), 64);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RemoteMemoryQueued {
+    /// The request's rumor ID, 64 lowercase hexadecimal digits.
+    pub rumor_id: String,
+    /// The granting node asked.
+    pub peer: DidNostr,
+}
+
+/// Where a remote memory request stands, as the member who asked is shown
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RemoteMemoryState {
+    /// No answer yet, and fewer than [`MEMORY_REMOTE_PENDING_SECS`] have
+    /// passed.
+    Pending,
+    /// The answer arrived; it is shown once and then deleted.
+    Answered,
+    /// No answer arrived in time; a later one is dropped.
+    Expired,
+}
+
+impl RemoteMemoryState {
+    /// Wire spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Answered => "answered",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+impl fmt::Display for RemoteMemoryState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The answer to `GET /api/v1/memory/remote/{rumor_id}`.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{MemoryAnswerStatus, RemoteMemoryState, RemoteMemoryView};
+///
+/// # fn main() -> Result<(), serde_json::Error> {
+/// let view: RemoteMemoryView = serde_json::from_str(concat!(
+///     r#"{"rumor_id":"abababababababababababababababababababababababababababababababab","#,
+///     r#""peer":"did:nostr:c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5","#,
+///     r#""state":"answered","answer":{"v":1,"status":"refused"}}"#,
+/// ))?;
+/// assert_eq!(view.state, RemoteMemoryState::Answered);
+/// assert_eq!(view.answer.map(|a| a.status), Some(MemoryAnswerStatus::Refused));
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteMemoryView {
+    /// The request's rumor ID.
+    pub rumor_id: String,
+    /// The granting node asked.
+    pub peer: DidNostr,
+    /// Where the request stands.
+    pub state: RemoteMemoryState,
+    /// The granting node's answer, when `state` is `answered`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<MemoryAnswer>,
+}

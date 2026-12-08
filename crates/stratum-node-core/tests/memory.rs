@@ -5,14 +5,16 @@ use std::time::Duration;
 
 use stratum_node_core::{
     fit_memory_answer, is_memory_kind, is_valid_memory_namespace, DidNostr, MemoryAccess,
-    MemoryAnswer, MemoryAnswerStatus, MemoryGrantError, MemoryGrantRequest, MemoryGrantRevocation,
-    MemoryGrantState, MemoryGrantView, MemoryOp, MemoryOperation, MemoryRequestBody,
-    MemoryRequestEnvelope, MemoryRequestError, MemoryResult, UnixTime, DEFAULT_FEDERATION_KIND,
-    DEFAULT_MEMORY_SEARCH_LIMIT, HTTP_AUTH_KIND, MAX_FEDERATION_CONTENT_BYTES,
-    MAX_MEMORY_AUTHORIZATION_BYTES, MAX_MEMORY_GRANT_NAMESPACES, MAX_MEMORY_GRANT_SECS,
-    MAX_MEMORY_KEY_BYTES, MAX_MEMORY_NAMESPACE_BYTES, MAX_MEMORY_QUERY_BYTES,
-    MAX_MEMORY_REQUEST_BODY_BYTES, MAX_MEMORY_SEARCH_LIMIT, MEMORY_ANSWER_KIND,
-    MEMORY_REQUEST_KIND, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
+    MemoryAnswer, MemoryAnswerStatus, MemoryGrantError, MemoryGrantList, MemoryGrantRequest,
+    MemoryGrantRevocation, MemoryGrantRevokeRequest, MemoryGrantState, MemoryGrantView, MemoryOp,
+    MemoryOperation, MemoryRequestBody, MemoryRequestEnvelope, MemoryRequestError, MemoryResult,
+    RemoteMemoryQueued, RemoteMemoryRequest, RemoteMemoryState, RemoteMemoryView, UnixTime,
+    DEFAULT_FEDERATION_KIND, DEFAULT_MEMORY_SEARCH_LIMIT, HTTP_AUTH_KIND,
+    MAX_FEDERATION_CONTENT_BYTES, MAX_MEMORY_AUTHORIZATION_BYTES, MAX_MEMORY_GRANT_LIST,
+    MAX_MEMORY_GRANT_NAMESPACES, MAX_MEMORY_GRANT_SECS, MAX_MEMORY_KEY_BYTES,
+    MAX_MEMORY_NAMESPACE_BYTES, MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_REQUEST_BODY_BYTES,
+    MAX_MEMORY_SEARCH_LIMIT, MEMORY_ANSWER_KIND, MEMORY_REMOTE_ANSWERED_SECS,
+    MEMORY_REMOTE_PENDING_SECS, MEMORY_REQUEST_KIND, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
 };
 
 const NODE: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
@@ -701,4 +703,102 @@ fn fitting_keeps_an_already_truncated_flag() {
         fit_memory_answer(answer).truncated,
         "the sidecar's truncation survives"
     );
+}
+
+#[test]
+fn route_bodies_refuse_unknown_members_and_round_trip() {
+    let revoke = format!(r#"{{"node":"did:nostr:{NODE}","operation_id":"revoke-1"}}"#);
+    let parsed: MemoryGrantRevokeRequest = serde_json::from_str(&revoke).expect("parses");
+    assert_eq!(serde_json::to_string(&parsed).expect("json"), revoke);
+    let extra = format!(r#"{{"node":"did:nostr:{NODE}","operation_id":"r","x":1}}"#);
+    assert!(serde_json::from_str::<MemoryGrantRevokeRequest>(&extra).is_err());
+
+    let remote = format!(
+        r#"{{"node":"did:nostr:{NODE}","peer":"did:nostr:{PEER}","authorization":"Nostr e30=","body":"{{}}","operation_id":"ask-1"}}"#
+    );
+    let parsed: RemoteMemoryRequest = serde_json::from_str(&remote).expect("parses");
+    assert_eq!(serde_json::to_string(&parsed).expect("json"), remote);
+    assert_eq!(parsed.envelope().authorization(), "Nostr e30=");
+    assert_eq!(parsed.envelope().body(), "{}");
+    let extra = remote.replacen('{', r#"{"grantor":"x","#, 1);
+    assert!(serde_json::from_str::<RemoteMemoryRequest>(&extra).is_err());
+}
+
+#[test]
+fn a_remote_view_carries_an_answer_only_when_there_is_one() {
+    let pending = RemoteMemoryView {
+        rumor_id: "ab".repeat(32),
+        peer: did(PEER),
+        state: RemoteMemoryState::Pending,
+        answer: None,
+    };
+    let text = serde_json::to_string(&pending).expect("json");
+    assert!(!text.contains("answer"), "{text}");
+    assert!(text.contains(r#""state":"pending""#), "{text}");
+
+    let answered = RemoteMemoryView {
+        state: RemoteMemoryState::Answered,
+        answer: Some(MemoryAnswer::status(MemoryAnswerStatus::Refused)),
+        ..pending
+    };
+    let text = serde_json::to_string(&answered).expect("json");
+    assert!(
+        text.ends_with(r#""answer":{"v":1,"status":"refused"}}"#),
+        "{text}"
+    );
+    let back: RemoteMemoryView = serde_json::from_str(&text).expect("parses");
+    assert_eq!(back, answered);
+    for state in [
+        RemoteMemoryState::Pending,
+        RemoteMemoryState::Answered,
+        RemoteMemoryState::Expired,
+    ] {
+        assert_eq!(
+            serde_json::to_string(&state).expect("json"),
+            format!("\"{state}\"")
+        );
+    }
+    let list = MemoryGrantList { grants: Vec::new() };
+    assert_eq!(
+        serde_json::to_string(&list).expect("json"),
+        r#"{"grants":[]}"#
+    );
+    let queued = RemoteMemoryQueued {
+        rumor_id: "cd".repeat(32),
+        peer: did(PEER),
+    };
+    let back: RemoteMemoryQueued =
+        serde_json::from_str(&serde_json::to_string(&queued).expect("json")).expect("parses");
+    assert_eq!(back, queued);
+}
+
+#[test]
+fn the_asking_windows_are_two_minutes_and_ten() {
+    assert_eq!(MEMORY_REMOTE_PENDING_SECS, 120);
+    assert_eq!(MEMORY_REMOTE_ANSWERED_SECS, 600);
+    assert_eq!(MAX_MEMORY_GRANT_LIST, 64);
+}
+
+/// A retrieve value at the sidecar's 3,000-byte bound, made of characters
+/// JSON escapes, is over the content limit once escaped: fitting it drops
+/// the only result. The controller cuts such a value further itself.
+#[test]
+fn an_escape_heavy_value_at_the_bound_does_not_fit_whole() {
+    let value = "\u{1}".repeat(3000);
+    let answer = MemoryAnswer {
+        status: MemoryAnswerStatus::Ok,
+        truncated: false,
+        results: vec![MemoryResult {
+            namespace: "notes".to_owned(),
+            key: "plan".to_owned(),
+            score: None,
+            snippet: None,
+            value: Some(value),
+            value_bytes: None,
+        }],
+    };
+    assert!(answer.to_content().len() > MAX_FEDERATION_CONTENT_BYTES);
+    let fitted = fit_memory_answer(answer);
+    assert!(fitted.truncated);
+    assert!(fitted.results.is_empty(), "the one result is dropped");
 }
