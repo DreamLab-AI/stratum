@@ -859,3 +859,30 @@ fn an_envelope_is_measured_as_it_sits_in_the_rumor() {
     let plain = MemoryRequestEnvelope::new("Nostr e30=".to_owned(), "x".repeat(1024));
     assert_eq!(plain.check(), Ok(()), "positive control");
 }
+
+/// L6: an answer and a result with a member the wire does not define are
+/// refused, as the request types are.
+#[test]
+fn an_answer_or_result_with_an_unknown_member_is_refused() {
+    let ok = r#"{"v":1,"status":"ok","truncated":false,"results":[{"namespace":"notes","key":"plan","snippet":"s"}]}"#;
+    assert!(
+        serde_json::from_str::<MemoryAnswer>(ok).is_ok(),
+        "positive control"
+    );
+    let refused = r#"{"v":1,"status":"refused"}"#;
+    assert!(
+        serde_json::from_str::<MemoryAnswer>(refused).is_ok(),
+        "positive control"
+    );
+    for bad in [
+        r#"{"v":1,"status":"ok","truncated":false,"results":[],"extra":1}"#,
+        r#"{"v":1,"status":"refused","namespace":"private"}"#,
+        r#"{"v":1,"status":"ok","truncated":false,"results":[{"namespace":"notes","key":"plan","tags":["x"]}]}"#,
+    ] {
+        assert!(serde_json::from_str::<MemoryAnswer>(bad).is_err(), "{bad}");
+    }
+    assert!(
+        serde_json::from_str::<MemoryResult>(r#"{"namespace":"n","key":"k","metadata":{}}"#)
+            .is_err()
+    );
+}

@@ -793,6 +793,7 @@ impl fmt::Display for MemoryAnswerStatus {
 /// result carries `value`, at most [`MAX_MEMORY_VALUE_BYTES`] bytes of it,
 /// and `value_bytes` when it was cut. Absent members are not written.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryResult {
     /// The namespace the entry is in: the one the request named.
     pub namespace: String,
@@ -864,6 +865,7 @@ struct AnswerOut<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AnswerIn {
     v: u32,
     status: MemoryAnswerStatus,
