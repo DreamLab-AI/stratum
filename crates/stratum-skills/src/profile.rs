@@ -22,6 +22,14 @@
 //! [feature.mcp.notes]
 //! command = "/usr/local/bin/notes-mcp"
 //! ```
+//!
+//! Beside the features, one table says what the projector does with skills
+//! ([`MemberSkills`]):
+//!
+//! ```toml
+//! [skills]
+//! member = "link"   # default "search"
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -30,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{bail, ensure, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -459,6 +467,24 @@ pub(crate) struct Analysis {
     pub(crate) clashes: Vec<Clash>,
 }
 
+/// What the projector does with the member store's skills (`[skills]
+/// member`): skills made on the node, which its administrator has not
+/// reviewed.
+///
+/// A skill linked into a harness's skill folder is loaded by the harness
+/// itself, without the notice `skills_load` puts on a member skill. So
+/// linking is the profile author's explicit choice, and never the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MemberSkills {
+    /// Never linked; found through the discovery MCP server alone.
+    #[default]
+    Search,
+    /// Each one that can work in the workspace is linked into every
+    /// harness's skill folder.
+    Link,
+}
+
 /// A validated profile.
 #[derive(Debug)]
 pub(crate) struct Profile {
@@ -466,6 +492,8 @@ pub(crate) struct Profile {
     pub(crate) sha256: String,
     /// Features sorted by name.
     pub(crate) features: Vec<Feature>,
+    /// What to do with member skills.
+    pub(crate) member_skills: MemberSkills,
     resolves: BTreeMap<(Harness, String), Resolution>,
 }
 
@@ -474,9 +502,18 @@ pub(crate) struct Profile {
 struct RawProfile {
     schema: String,
     #[serde(default)]
+    skills: RawSkills,
+    #[serde(default)]
     feature: Vec<RawFeature>,
     #[serde(default)]
     resolve: Vec<RawResolve>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSkills {
+    #[serde(default)]
+    member: MemberSkills,
 }
 
 #[derive(Deserialize)]
@@ -664,6 +701,7 @@ impl Profile {
         let mut profile = Self {
             sha256: hex::encode(Sha256::digest(text.as_bytes())),
             features,
+            member_skills: raw.skills.member,
             resolves: BTreeMap::new(),
         };
         let claims = profile.claims();
@@ -1263,5 +1301,34 @@ value = ["/bin/other"]
         );
         let p = Profile::parse(&ok).expect("references are accepted");
         assert_eq!(p.features[0].referenced_env(), ["X_KEY", "X_TOKEN"]);
+    }
+
+    /// S7. Linking member skills is something a profile has to say.
+    #[test]
+    fn member_skills_are_search_only_unless_the_profile_says_link() {
+        let parse = |tail: &str| Profile::parse(&format!("schema = \"stratum-profile/1\"\n{tail}"));
+        assert_eq!(MemberSkills::default(), MemberSkills::Search);
+        for (tail, want) in [
+            ("", MemberSkills::Search),
+            ("[skills]\n", MemberSkills::Search),
+            ("[skills]\nmember = \"search\"\n", MemberSkills::Search),
+            ("[skills]\nmember = \"link\"\n", MemberSkills::Link),
+        ] {
+            assert_eq!(parse(tail).expect(tail).member_skills, want, "{tail:?}");
+        }
+        assert_eq!(
+            Profile::parse(GOOD).expect("good").member_skills,
+            MemberSkills::Search,
+            "a profile written before the table existed links nothing"
+        );
+        for tail in [
+            "[skills]\nmember = \"Link\"\n",
+            "[skills]\nmember = \"all\"\n",
+            "[skills]\nmember = true\n",
+            "[skills]\nmembers = \"link\"\n",
+            "[skill]\nmember = \"link\"\n",
+        ] {
+            assert!(parse(tail).is_err(), "{tail:?} must be rejected");
+        }
     }
 }

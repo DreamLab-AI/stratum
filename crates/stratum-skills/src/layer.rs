@@ -8,6 +8,10 @@
 //!   and the name is reported as a clash;
 //! - a skill's [`Origin`] is the store it was read from, whatever its index
 //!   entry says, and a member skill is never Tier 0;
+//! - a member entry whose name is not a skill name, or that names a
+//!   requirement which is not a plain name, is left out and noted: the index
+//!   is a file a member can write, and these strings go on to probes and
+//!   into reports;
 //! - a member index that is missing means no member skills; one that cannot
 //!   be read or parsed is noted and otherwise ignored, so a file a member can
 //!   write cannot take the reviewed skills out of discovery.
@@ -20,6 +24,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use crate::catalogue::{check_name, Index, IndexEntry, Origin};
+use crate::member::plain;
 
 /// One skill and the store that holds its files.
 #[derive(Debug, Clone)]
@@ -38,6 +43,19 @@ pub(crate) struct Layered {
     pub(crate) clashes: Vec<String>,
     /// Anything else about the member store worth telling its owner.
     pub(crate) notes: Vec<String>,
+}
+
+impl Layered {
+    /// One line per member skill hidden by a reviewed skill of its name, as
+    /// every reader words it.
+    pub(crate) fn clash_lines(&self) -> Vec<String> {
+        self.clashes
+            .iter()
+            .map(|name| {
+                format!("{name}: the member store also has a skill of this name; the reviewed one is used")
+            })
+            .collect()
+    }
 }
 
 /// Reads the reviewed store and, when given, the member store over it.
@@ -94,6 +112,19 @@ pub(crate) fn read(reviewed: &Path, member: Option<&Path>) -> Result<Layered> {
         }
         if reviewed_names.contains(&entry.name) {
             out.clashes.push(entry.name);
+            continue;
+        }
+        let requirements = [
+            &entry.commands,
+            &entry.sidecars,
+            &entry.mcp,
+            &entry.credentials,
+        ];
+        if requirements.into_iter().flatten().any(|r| !plain(r)) {
+            out.notes.push(format!(
+                "member skill {} left out: it names a requirement that is not a plain name",
+                entry.name
+            ));
             continue;
         }
         if !names.insert(entry.name.clone()) {

@@ -95,6 +95,16 @@ pub(crate) struct Staged {
     pub(crate) rewrites: usize,
 }
 
+impl Staged {
+    /// The bytes its tree takes when written: the lengths of its files.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.files
+            .values()
+            .map(|(bytes, _)| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+            .fold(0, u64::saturating_add)
+    }
+}
+
 /// Builds the store at `out` from `source` and `entries`.
 ///
 /// # Errors
