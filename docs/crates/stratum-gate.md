@@ -8,9 +8,9 @@ Diagrams: [the gate request filter](../diagrams/node/04-gate.md) · [Step 3b-2 e
 
 The gate is the only listener a remote caller reaches on a node that has members. It treats every byte arriving on its listener as hostile, whether or not it carries a valid signature. It holds no key, no database and no state volume: only an in-memory copy of the member directory, a replay cache and a random boot identifier that changes at every start.
 
-It is trusted for three things only: the membership check, confining callers to pod and admission routes, and filtering headers. The pod server verifies every signature and access rule again. It is a separate binary so that a controller restart does not interrupt pod traffic.
+It is trusted for three things only: the membership check, confining callers to pod and admission routes, and filtering headers. It also serves the node's front page, a single-page application embedded in the binary, from memory. The pod server verifies every signature and access rule again. It is a separate binary so that a controller restart does not interrupt pod traffic.
 
-It has two listeners. The member listener serves members, admission and the one unsigned request, the read of a member's public profile card. The optional proxy listener (`--proxy-listen`) is for the pod proxy of Step 3b-2 and admits only application keys listed in the directory, each on its owner's pod. Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.
+It has two listeners. The member listener serves members, admission and the unsigned requests: the read of a member's public profile card, and the front page with its assets. The optional proxy listener (`--proxy-listen`) is for the pod proxy of Step 3b-2 and admits only application keys listed in the directory, each on its owner's pod. Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.
 
 It speaks to two upstreams. Pod requests go over plain HTTP to the pod server's `host:port`. Admission requests go over a Unix socket (`tenant.sock`) to the controller, which authenticates them itself. A third socket (`gate.sock`) carries the member directory from the controller to the gate.
 
@@ -45,7 +45,76 @@ A request is read under a strict HTTP/1.1 grammar and refused with 400 if it bre
 10. By a clock read immediately before it, the event is reserved in the replay cache: refused if dated before the gate's start during its first 60 seconds, if it has left the 60-second signing window while its body arrived, or if it was used before (401), and 503 if the cache is full.
 11. The request is built from the parsed parts, with a fixed list of headers, and sent once. No answer is 502; too slow is 504.
 
-Admission routes are served on the member listener only. They pass the grammar, `Host` and `Origin`, a refusal of any application key (403 `app_forbidden`), the per-minute limit on `redeem` (429), a 64 KiB body bound, and then go to the controller's tenant socket. The tenant route paths of Step 3b, `/api/v1/catalogue`, `/api/v1/installations`, `/api/v1/installations/<id>` and `/api/v1/installations/<id>/<action>`, matched exactly with no query, go to the tenant socket too, for an `active` member only. Refusals, in order: on the proxy listener, or from a claimed author that is a listed application key, 403 `app_forbidden`; a method the path does not take, 405; a directory lease that has run out, 503 `gate_unavailable`; a claimed author who is not an `active` member, 403 (`suspended`, or `forbidden`); a declared body over 64 KiB, 413. The gate does not verify the signature on these routes; the controller does. Their log lines carry the route class `tenant`. Every other path is 404.
+Admission routes are served on the member listener only. They pass the grammar, `Host` and `Origin`, a refusal of any application key (403 `app_forbidden`), the per-minute limit on `redeem` (429), a 64 KiB body bound, and then go to the controller's tenant socket. The tenant route paths of Step 3b, `/api/v1/catalogue`, `/api/v1/installations`, `/api/v1/installations/<id>` and `/api/v1/installations/<id>/<action>`, matched exactly with no query, go to the tenant socket too, for an `active` member only. Refusals, in order: on the proxy listener, or from a claimed author that is a listed application key, 403 `app_forbidden`; a method the path does not take, 405; a directory lease that has run out, 503 `gate_unavailable`; a claimed author who is not an `active` member, 403 (`suspended`, or `forbidden`); a declared body over 64 KiB, 413. The gate does not verify the signature on these routes; the controller does. Their log lines carry the route class `tenant`.
+
+The front page, `/`, and its assets under `/_stratum/assets/<build-id>/` are answered by the gate itself; see [The front page](#the-front-page). Every other path is 404.
+
+## The front page
+
+The gate embeds the five files of `crates/stratum-gate/web-dist/` at compile time (`index.html`, `app.css`, `boot.js`, `stratum_web.js`, `stratum_web_bg.wasm`), so building the server needs no WebAssembly toolchain and the gate reads no file to serve them. `scripts/build-web.sh` writes that directory, and it is committed.
+
+At start the gate computes one **build ID**: the first 16 lower-case hexadecimal digits of the SHA-256 over the five files in the order above, each preceded by its name, a NUL, its length in decimal and a line feed. It also computes each asset's SHA-256. The build ID is logged on the `stratum-gate listening` line as `web`.
+
+| Target, exactly as received | Answer |
+|---|---|
+| `/` | `index.html`, with every `{{assets}}` replaced by `/_stratum/assets/<build-id>`. Nothing else is templated. |
+| `/_stratum/assets/<build-id>/<name>`, where `<name>` is `app.css`, `boot.js`, `stratum_web.js` or `stratum_web_bg.wasm` | That file's bytes. |
+| Anything else at or under `/_stratum`, and either target above with a query | 404 `not_found`. |
+
+There is no fallback to the page: `/index.html` and every unknown path are 404. The comparison is byte for byte, so another build ID, another name, an encoded character, `.` or `..`, an empty segment or a trailing `/` names nothing.
+
+The decisions, in order, each refusal ending the connection:
+
+1. The grammar (400), then the target: 404 unless it is one of the two shapes above.
+2. A directory must be held (503 `gate_unavailable`), because the page's policy names the canonical origin. Then `Host` must be the canonical authority (421) and any `Origin` the canonical origin (403), as on every route.
+3. On the proxy listener: 403 `app_forbidden`. The page is for a member's browser, which reaches the member listener only.
+4. A method other than `GET` or `HEAD`: 405 with `Allow: GET, HEAD`.
+5. The answer, written from memory. `HEAD` gets the same head and no body.
+
+No `Authorization` is read and no signature is checked; a signed request is treated as an unsigned one. The directory's lease is not tested, so the page is still served while the controller is away, with the origin of the directory last held; every request the page then makes is judged on its own.
+
+The page is answered with exactly these fields, in this order (`<origin>` is the directory's canonical origin, never the request's `Host` or any forwarding header):
+
+```
+Content-Type: text/html; charset=utf-8
+Content-Length: <n>
+Cache-Control: no-store
+Content-Security-Policy: default-src 'none'; script-src <origin>/_stratum/assets/ 'wasm-unsafe-eval'; script-src-attr 'none'; style-src <origin>/_stratum/assets/; style-src-attr 'none'; connect-src 'self'; img-src blob:; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: no-referrer
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Resource-Policy: same-origin
+Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+```
+
+An asset is answered with exactly these:
+
+```
+Content-Type: <text/css; charset=utf-8 | text/javascript; charset=utf-8 | application/wasm>
+Content-Length: <n>
+ETag: "<the file's SHA-256, 64 hex digits>"
+Cache-Control: public, max-age=31536000, immutable
+X-Content-Type-Options: nosniff
+Cross-Origin-Resource-Policy: same-origin
+Referrer-Policy: no-referrer
+Content-Security-Policy: default-src 'none'; sandbox; frame-ancestors 'none'
+```
+
+A request whose `If-None-Match` names the asset's entity tag (as written, with a `W/` prefix, in a list, or as `*`) is answered 304 with the same fields less `Content-Type` and `Content-Length`, and no body. Both answers add `Connection: close` when the caller asked to close; otherwise the connection serves the next request, so a browser loads the page and its assets on one. `Range` is ignored.
+
+The log line of such a request has the route class `web`, no owner and no requester, and the decision `web_page`, `web_asset`, `web_not_modified` or `web_timeout`, or a refusal's (`not_found`, `no_directory`, `misdirected`, `origin_refused`, `proxy_web_forbidden`, `method_not_allowed`). It never holds the asset's name.
+
+No rate bucket counts these requests. The gate keeps no per-address limit on any route (behind a tunnel every caller arrives from the connector's one address), and a page or asset costs it no upstream exchange, no lock beyond reading the directory and no memory beyond the connection. What bounds them is the 256 connections, the stall bound on every write, and a deadline of 60 seconds for the whole answer (`WEB_RESPONSE_DEADLINE`), past which the connection is closed. They take nothing from the signed limits.
+
+### Why members' files may share the page's origin
+
+A member can store any bytes in a pod, and a pod's URLs are on the same origin as the page. Four properties of the gate keep that from mattering, and each is tested:
+
+- **A browser cannot load a pod file as code or as a document.** Such a load carries no `Authorization`, and an unsigned `GET` or `HEAD` of any pod path other than exactly `/pods/<key>/profile/card` is 401 before anything is forwarded. The gate reads no `Sec-Fetch-*` field, so what the browser says the load is for changes nothing.
+- **The page's policy does not allow the origin.** Script and style come from `<origin>/_stratum/assets/` alone, never `'self'`, and nothing at or under `/_stratum` is ever forwarded to the pod server or the controller.
+- **Every answer relayed from a pod is confined.** Whatever its status, and whatever the pod server sent under those names, it carries exactly one `Content-Security-Policy: sandbox`, one `X-Content-Type-Options: nosniff` and one `Cache-Control: no-store`; a `Content-Security-Policy-Report-Only` is removed. The unsigned profile read carries the same three.
+- **A pod cannot widen a service worker's scope or open the origin to others.** `Service-Worker-Allowed` is removed from every relayed answer, with `Set-Cookie` and every `Access-Control-` field.
 
 ## Invariants it holds
 
@@ -55,7 +124,7 @@ Admission routes are served on the member listener only. They pass the grammar, 
 - The proxy listener holds at most 16 connections and 128 MiB of bodies, counted within the global 256 connections and 512 MiB. A setting above either is refused at start with `StartError::ProxyLimit`, never silently capped; lower figures work. When a host name resolves to several addresses, they share the one limit, and a listener takes its permits only after it has accepted a connection, so an idle address reserves nothing.
 - Signed pod requests pass token buckets: 10 a second, burst 20, per key; 20 a second, burst 20, for all application keys together; 40 a second, burst 40, for the node. A request refused 429 reserves no replay entry and is not forwarded. The limits are constants, not configuration.
 - The unsigned profile read carries no `Authorization`, no body and no conditional field upstream, and a caller cannot tell a private card from a missing one.
-- A request is built from what the gate parsed. Only `Authorization`, `Content-Type`, `Content-Length`, `Accept`, `If-Match`, `If-None-Match` and `Range` reach the pod server; `Set-Cookie`, every `Access-Control-` field and every hop-by-hop field are removed from the answer.
+- A request is built from what the gate parsed. Only `Authorization`, `Content-Type`, `Content-Length`, `Accept`, `If-Match`, `If-None-Match` and `Range` reach the pod server; `Set-Cookie`, every `Access-Control-` field, `Service-Worker-Allowed` and every hop-by-hop field are removed from the answer.
 - A signed event is reserved in the replay cache, atomically, before the request is sent, and kept until 60 seconds after its own `created_at`. A full cache refuses; it never evicts a live entry.
 - A request whose body finishes arriving after the directory's lease has run out is never forwarded. A write holds a permit from once its body is in memory until the pod server has answered, taken under the same lock that tests the lease and the pause. The upstream request is not abandoned when the caller disconnects.
 - An event that is already outside its window when it would be reserved is refused, never reserved, so a slow request cannot put back an event another request has purged.
@@ -65,19 +134,24 @@ Admission routes are served on the member listener only. They pass the grammar, 
 - A directory from a different epoch replaces the held one whatever its revision number. The lease is at most 300 seconds, measured on a monotonic clock from the moment the poll it answers was sent, and one deadline covers the whole poll.
 - A member in a state the gate does not know is refused in both roles while the rest of the directory is kept.
 - The log line holds no `Authorization` value, query string or body.
+- Nothing at or under `/_stratum`, and no request for `/`, reaches the pod server or the controller, whatever the method and whoever signs it.
+- The front page's `Content-Security-Policy` is built from the directory's canonical origin and from nothing in the request, and never allows `'self'` for script or style.
+- Every answer relayed from a pod carries `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, each once and set by the gate.
 
 ## What it deliberately does not do
 
 - No TLS and no secrets: it holds no key and no database, and it never signs anything.
 - No retry of an upstream request, and no second connection to the pod server for one request.
 - No membership changes: the directory is the controller's, and the gate only reads it.
-- No unsigned read other than the profile card, whatever a member's ACLs make public.
+- No unsigned read of a pod other than the profile card, whatever a member's ACLs make public.
+- No file served from disk and no fallback route: the front page is the five embedded files, and a path that is not exactly one of them is 404.
+- No compression, no `Range` and no CORS on the front page.
 - No measuring of pods: the controller measures and marks an owner `over_quota` in the directory; the gate only refuses `PUT` to that owner.
 - No signing for applications: the pod proxy signs, through the signer, and the gate only checks.
 
 ## Known limits
 
-- With no directory, every route answers 503, admission included. After the controller is stopped, pod traffic for existing members continues until the lease (at most 300 seconds) runs out.
+- With no directory, every route answers 503, admission and the front page included. After the controller is stopped, pod traffic for existing members continues until the lease (at most 300 seconds) runs out.
 - A body may take up to 300 seconds to arrive, but an event more than 60 seconds old is refused as stale once the body is in, so an upload slower than about a minute is read in full and then refused. The pod server checks the same window.
 - An event whose upstream exchange fails stays spent for 60 seconds, so a caller whose request ended in 502 or 504 must sign a new event.
 - A connection that closes or times out before a complete head arrives is ended without a response and without a log line.
@@ -85,6 +159,11 @@ Admission routes are served on the member listener only. They pass the grammar, 
 - Rate tokens are taken before the replay reservation and the send, so a request then refused at the reservation, or ending in 502 or 504, has spent its tokens.
 - A requester in a state the gate does not know is 403 `forbidden` before the body but 403 `suspended` when the same state is met after it.
 - Binding the proxy listener to the `proxy-gate` address alone rests on the Compose network alias; the gate binds whatever the name resolves to and does not itself check which network an address belongs to.
+- The front page is sent uncompressed: the gate writes the embedded bytes as they are, and their sizes are those of the committed dist (recorded in `docs/expectations/web-surface.md`). A tunnel or proxy in front may compress.
+- The front page and its assets are counted by no rate limit. An unsigned caller can ask for them as fast as the 256 connections allow; each answer comes from memory.
+- A browser that holds an asset caches it for a year without asking again. A new build changes the build ID, and so every asset URL; the page itself is never stored.
+- A cache between the caller and the gate may no longer keep an answer relayed from a pod: the gate now sets `Cache-Control: no-store` on all of them, where it used to pass the pod server's value.
+- A refusal on the front page's routes is the gate's JSON error, not a page.
 - The replay cache and the body budget are in memory. After a restart the replay cache is empty, and the first 60 seconds are covered by refusing events dated before the start.
 
 ## Step 3b-2 additions
