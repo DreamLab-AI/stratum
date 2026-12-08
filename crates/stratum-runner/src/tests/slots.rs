@@ -26,9 +26,9 @@ use stratum_node_core::{DidNostr, ImageId, WorkspaceMode};
 use stratum_work_wire::lease::LeaseId;
 use stratum_work_wire::runner::{
     slot_container_name, BlockedEntry, ClientError, ContainerState, CreateRequest, ReserveRequest,
-    Reserved, RunnerClient, SlotMarker, SlotProblem, SlotRole, WipeRequest, Wiped, WorkspaceMount,
-    LABEL_NODE, LABEL_PROFILE, LABEL_ROLE, LABEL_RUNNER, LABEL_SLOT, WIPE_REPORT_TARGET,
-    WORKSPACE_TARGET,
+    Reserved, RunnerClient, SlotMarker, SlotProblem, SlotRole, WipeRequest, Wiped,
+    WorkspaceEnsureRequest, WorkspaceMount, LABEL_NODE, LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE,
+    LABEL_RUNNER, LABEL_SLOT, ROLE_WORKSPACE, WIPE_REPORT_TARGET, WORKSPACE_TARGET,
 };
 use tokio::sync::oneshot;
 
@@ -38,7 +38,7 @@ use crate::fake::{FakeBackend, FakeCgroup};
 use crate::profile::{build_spec, expected, mount_workspace, JOB_USER};
 use crate::refusal::Refusal;
 use crate::server::{bind_socket, serve};
-use crate::service::{Runner, RunnerConfig, StartError};
+use crate::service::{Runner, RunnerConfig, StartError, WorkspaceExtras};
 use crate::slots::marker::{
     Marker, MarkerDir, MarkerRead, ReportReadError, WriteStage, MARKER_VERSION,
 };
@@ -279,6 +279,31 @@ impl Site {
     async fn runner(&self) -> TestRunner {
         self.runner_with(Box::new(FakeSlotProbe::new(self.facts_dir())))
             .await
+    }
+
+    /// A runner that also starts workspace workers, from `image(1)`, with
+    /// `extras`.
+    async fn workspace_runner(&self, extras: WorkspaceExtras) -> TestRunner {
+        let store = SlotStore::open(
+            self.config(),
+            Box::new(FakeSlotProbe::new(self.facts_dir())),
+            wipe_image(),
+        )
+        .expect("the workspace root passes the start checks")
+        .with_timings(Self::timings());
+        let config = RunnerConfig {
+            node: node(),
+            lease_bridge: BRIDGE.to_owned(),
+            ceilings: Ceilings::DEFAULT,
+        };
+        let cgroup = FakeCgroup::new(&self.backend);
+        Arc::new(
+            Runner::start_with_slots(config, self.backend.clone(), cgroup, store)
+                .await
+                .expect("the runner starts")
+                .with_workspace_image(Some(image(1)))
+                .with_workspace_extras(extras),
+        )
     }
 
     fn set_facts(&self, slot: &str, facts: &SlotFacts) {
@@ -3469,4 +3494,139 @@ async fn e3b_29_i1_a_blocked_entry_is_answered_in_printable_characters_only() {
             "printable: {text:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// Step 4b: the member skill store follows the slot
+// ---------------------------------------------------------------------
+
+/// Where the member skill store appears in a workspace worker.
+const MEMBER_SKILLS_TARGET: &str = "/var/lib/stratum-skills-member";
+
+/// The member-store mount and variable of every container made so far,
+/// by owner (hex): `(owner, role, mount sources at the target, has the
+/// variable)`.
+fn member_store_of_each(site: &Site) -> Vec<(String, String, Vec<String>, bool)> {
+    site.backend
+        .created_specs()
+        .iter()
+        .filter(|spec| spec.labels.contains_key(LABEL_OWNER))
+        .map(|spec| {
+            (
+                spec.labels[LABEL_OWNER].clone(),
+                spec.labels.get(LABEL_ROLE).cloned().unwrap_or_default(),
+                spec.mounts
+                    .iter()
+                    .filter(|m| m.target == MEMBER_SKILLS_TARGET)
+                    .map(|m| m.source.clone())
+                    .collect(),
+                spec.env.names().contains(&"STRATUM_SKILLS_MEMBER_STORE"),
+            )
+        })
+        .collect()
+}
+
+/// S1: each member's workspace mounts the member store of its own slot and
+/// no other, read-write; a job of the same member on the same slot gets
+/// neither the mount nor the variable.
+#[tokio::test]
+async fn s1_a_member_store_is_mounted_only_in_its_own_members_workspace_and_never_in_a_job() {
+    let site = Site::new();
+    let extras = WorkspaceExtras {
+        member_skills_root: Some("/var/lib/stratum-skills-member".to_owned()),
+        ..WorkspaceExtras::default()
+    };
+    let runner = site.workspace_runner(extras).await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    site.plant_marker(&marker_for("slot1", did(3), 1));
+
+    for (owner, slot) in [(did(2), "slot0"), (did(3), "slot1")] {
+        let ensured = runner
+            .ensure_workspace(&WorkspaceEnsureRequest {
+                owner,
+                generation: 1,
+                slot: slot.to_owned(),
+            })
+            .await
+            .expect("the workspace starts");
+        assert!(!ensured.reused);
+    }
+    runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect("a job on the member's own slot");
+
+    let store = |slot: &str| vec![format!("/var/lib/stratum-skills-member/{slot}")];
+    let workspace = ROLE_WORKSPACE.to_owned();
+    let found = member_store_of_each(&site);
+    let of = |owner: DidNostr, role: &str| -> Vec<_> {
+        found
+            .iter()
+            .filter(|(hex, found_role, _, _)| *hex == owner.to_hex() && found_role == role)
+            .map(|(_, _, sources, named)| (sources.clone(), *named))
+            .collect()
+    };
+    assert_eq!(
+        of(did(2), &workspace),
+        [(store("slot0"), true)],
+        "the first member's workspace: its own slot's store only"
+    );
+    assert_eq!(
+        of(did(3), &workspace),
+        [(store("slot1"), true)],
+        "the second member's workspace: its own slot's store only"
+    );
+    let jobs: Vec<_> = found
+        .iter()
+        .filter(|(_, role, _, _)| *role != workspace)
+        .collect();
+    assert!(!jobs.is_empty(), "the job was made");
+    for (owner, role, sources, named) in jobs {
+        assert!(
+            sources.is_empty() && !named,
+            "a job ({role:?} of {owner}) has no member store: {sources:?} {named}"
+        );
+    }
+    for spec in site.backend.created_specs() {
+        for mount in spec
+            .mounts
+            .iter()
+            .filter(|m| m.target == MEMBER_SKILLS_TARGET)
+        {
+            assert!(!mount.read_only, "read-write for its member");
+        }
+        assert!(
+            spec.mounts.iter().all(|m| m.target == MEMBER_SKILLS_TARGET
+                || !m.source.starts_with("/var/lib/stratum-skills-member")),
+            "the store is mounted nowhere else: {:?}",
+            spec.mounts
+        );
+    }
+}
+
+/// With the option off, a workspace worker has no member store and no
+/// environment at all: the worker of before.
+#[tokio::test]
+async fn a_workspace_without_the_member_store_option_has_no_mount_and_no_variable() {
+    let site = Site::new();
+    let runner = site.workspace_runner(WorkspaceExtras::default()).await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    runner
+        .ensure_workspace(&WorkspaceEnsureRequest {
+            owner: did(2),
+            generation: 1,
+            slot: "slot0".to_owned(),
+        })
+        .await
+        .expect("the workspace starts");
+    let specs: Vec<ContainerSpec> = site
+        .backend
+        .created_specs()
+        .into_iter()
+        .filter(|spec| spec.labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE))
+        .collect();
+    assert_eq!(specs.len(), 1);
+    let targets: Vec<&str> = specs[0].mounts.iter().map(|m| m.target.as_str()).collect();
+    assert_eq!(targets, ["/workspace"], "the slot alone");
+    assert!(specs[0].env.expose().is_empty(), "{:?}", specs[0].env);
 }

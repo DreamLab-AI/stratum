@@ -2340,6 +2340,44 @@ fn the_floor_override_adds_one_read_only_mount_from_a_variable() {
     );
 }
 
+/// The member skill store (Step 4b) reaches the runner as one flag from a
+/// variable that is off when unset. The defaults file gives the runner no
+/// mount for it (the runner only names the host path to the tenant daemon)
+/// and no flag in it defaults to a literal host path.
+#[test]
+fn the_member_skill_store_is_one_flag_from_a_variable_and_no_runner_mount() {
+    let text = deploy_file("tenant-compose.defaults.yml");
+    let (overlay, _) = parse_project(&text).expect("defaults override");
+    assert_eq!(
+        overlay.services.keys().collect::<Vec<_>>(),
+        ["runner"],
+        "only the runner is touched"
+    );
+    let runner = &overlay.services["runner"];
+    assert!(
+        runner.mounts.is_empty(),
+        "the defaults add no mount to the runner"
+    );
+    let flags: Vec<&String> = runner
+        .command
+        .iter()
+        .filter(|arg| arg.starts_with("--workspace-member-skills-root"))
+        .collect();
+    assert_eq!(
+        flags,
+        ["--workspace-member-skills-root=${STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT:-}"],
+        "one flag, empty (off) unless the variable is set"
+    );
+    for arg in &runner.command {
+        if let Some((flag, value)) = arg.split_once('=') {
+            assert!(
+                !value.starts_with('/') && !value.contains(":-/"),
+                "{flag} defaults to a literal host path: {value}"
+            );
+        }
+    }
+}
+
 /// E3b.33 (runner, 3b-3): layered as Compose layers them, the runner has
 /// the base file's three mounts and the workspace root, and nothing else.
 #[test]

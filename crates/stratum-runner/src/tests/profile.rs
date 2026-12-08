@@ -349,6 +349,11 @@ fn a_workspace_with_no_extras_is_unchanged() {
     );
     assert_eq!(spec.mounts.len(), 1, "the slot alone");
     assert_eq!(spec.mounts[0].target, "/workspace");
+    assert!(
+        spec.env.expose().is_empty(),
+        "no environment: {:?}",
+        spec.env
+    );
     assert_eq!(spec.extra_hosts, Vec::<String>::new());
     assert_eq!(spec.nofile, None);
     assert_eq!(spec.nano_cpus, 4_000_000_000);
@@ -493,4 +498,129 @@ fn the_floor_file_is_mounted_read_only_at_both_targets_in_a_workspace_only() {
         ),
         "a job never gets the floor"
     );
+}
+
+/// The member skill store is one slot's directory, mounted read-write at
+/// its fixed target and named in the worker's environment. Nothing else
+/// about the worker changes, and a job gets neither the mount nor the
+/// variable.
+#[test]
+fn the_member_skill_store_is_mounted_read_write_and_named_in_a_workspace_only() {
+    use crate::profile::{
+        workspace_spec, WorkspaceSizing, WorkspaceSockets, WORKSPACE_MEMBER_SKILLS_TARGET,
+    };
+    use crate::validate::Ceilings;
+    const TARGET: &str = "/var/lib/stratum-skills-member";
+    assert_eq!(WORKSPACE_MEMBER_SKILLS_TARGET, TARGET);
+    let build = |store: Option<&str>| {
+        let sockets = WorkspaceSockets {
+            skills_dir: Some("/var/lib/stratum/skills".into()),
+            member_skills_source: store.map(str::to_owned),
+            ..WorkspaceSockets::default()
+        };
+        workspace_spec(
+            &node(),
+            &super::did(2),
+            1,
+            "slot0",
+            "/srv/ws/slot0",
+            &super::image(0xcd),
+            &Ceilings::DEFAULT,
+            &sockets,
+            &WorkspaceSizing::default(),
+        )
+    };
+    let off = build(None);
+    assert!(
+        off.mounts.iter().all(|m| m.target != TARGET),
+        "off by default"
+    );
+    assert!(
+        off.env.expose().is_empty(),
+        "and no variable: {:?}",
+        off.env
+    );
+
+    let on = build(Some("/var/lib/stratum-skills-member/slot0"));
+    let mounts: Vec<_> = on.mounts.iter().filter(|m| m.target == TARGET).collect();
+    assert_eq!(mounts.len(), 1, "mounted once");
+    assert_eq!(mounts[0].source, "/var/lib/stratum-skills-member/slot0");
+    assert!(!mounts[0].read_only, "the member writes it");
+    assert_eq!(on.mounts.len(), off.mounts.len() + 1, "nothing else added");
+    assert!(
+        on.mounts
+            .iter()
+            .find(|m| m.target == "/run/skills")
+            .expect("the reviewed store")
+            .read_only,
+        "the reviewed store stays read-only"
+    );
+    let env: Vec<&str> = on.env.expose().iter().map(|var| var.as_str()).collect();
+    assert_eq!(
+        env,
+        ["STRATUM_SKILLS_MEMBER_STORE=/var/lib/stratum-skills-member"],
+        "the one variable, naming the target and never the host path"
+    );
+
+    // Everything but the mount and the variable is as without the store.
+    let mut same = on.clone();
+    same.mounts.retain(|m| m.target != TARGET);
+    same.env = off.env.clone();
+    assert_eq!(
+        format!("{same:?}"),
+        format!("{off:?}"),
+        "the rest unchanged"
+    );
+    let hardening = |s: &crate::backend::ContainerSpec| {
+        (
+            s.network_mode.clone(),
+            s.readonly_rootfs,
+            s.security_opt.clone(),
+            s.cap_drop.clone(),
+            s.user.clone(),
+        )
+    };
+    assert_eq!(hardening(&on), hardening(&off), "hardening unchanged");
+    assert_eq!(
+        hardening(&on),
+        (
+            "none".to_owned(),
+            true,
+            vec!["no-new-privileges".to_owned()],
+            vec!["ALL".to_owned()],
+            "65532:65532".to_owned(),
+        )
+    );
+
+    let job = spec();
+    assert!(
+        job.mounts.iter().all(|m| m.target != TARGET),
+        "a job never gets the member store"
+    );
+    assert!(
+        !job.env.names().contains(&"STRATUM_SKILLS_MEMBER_STORE"),
+        "nor the variable: {:?}",
+        job.env
+    );
+}
+
+/// The shipped MCP registry starts the skills server with the member store
+/// named in its arguments, at the path this runner mounts it. A harness
+/// that hands its MCP servers a reduced environment would otherwise lose
+/// the variable; a path with nothing at it serves as no member store.
+#[test]
+fn the_shipped_skills_server_entry_names_the_member_store_where_the_runner_mounts_it() {
+    use crate::profile::WORKSPACE_MEMBER_SKILLS_TARGET;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/workhorse/mcp.json"
+    );
+    let text = std::fs::read_to_string(path).expect("the shipped registry");
+    let registry: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let entry = &registry["mcpServers"]["stratum-skills"];
+    assert_eq!(
+        entry["args"],
+        json!(["serve", "--member-store", WORKSPACE_MEMBER_SKILLS_TARGET])
+    );
+    assert!(entry.get("env").is_none(), "no environment of its own");
 }

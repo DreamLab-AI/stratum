@@ -12,7 +12,9 @@
     "stratum-skills": {
       "command": "/usr/local/bin/stratum-skills",
       "args": [
-        "serve"
+        "serve",
+        "--member-store",
+        "/var/lib/stratum-skills-member"
       ]
     },
     "browser-gpu": {

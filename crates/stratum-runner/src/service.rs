@@ -254,8 +254,9 @@ pub struct Runner<B, C> {
 }
 
 /// The optional workspace-worker additions a workstation node turns on and
-/// a slimmer node leaves off: sidecar sockets, the skill store, a cache
-/// directory per slot, `/etc/hosts` entries for the sidecars, and sizes
+/// a slimmer node leaves off: sidecar sockets, the skill store, a cache,
+/// credential and member-skill directory per slot, `/etc/hosts` entries
+/// for the sidecars, and sizes
 /// above the `workspace/1` defaults. The default adds nothing, so a worker
 /// is created exactly as before.
 #[derive(Debug, Clone, Default)]
@@ -272,6 +273,9 @@ pub struct WorkspaceExtras {
     /// Host directory holding one credential directory per slot
     /// (`<root>/<slot>`), mounted over the slot's `.stratum-auth`.
     pub auth_root: Option<String>,
+    /// Host directory holding one member skill store per slot
+    /// (`<root>/<slot>`), mounted read-write in that slot's worker only.
+    pub member_skills_root: Option<String>,
     /// `name:ip` entries for the worker's `/etc/hosts`.
     pub extra_hosts: Vec<String>,
     /// Sizes before the runner's ceilings clamp them.

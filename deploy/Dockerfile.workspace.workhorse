@@ -49,7 +49,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 65532 stratum \
  && useradd --uid 65532 --gid 65532 --home-dir /home/stratum --shell /usr/bin/fish --no-create-home stratum \
- && install -d -m 0755 -o 65532 -g 65532 /workspace /etc/stratum /cache \
+ && install -d -m 0755 -o 65532 -g 65532 /workspace /etc/stratum /cache /var/lib/stratum-skills-member \
  && install -d -m 0755 /nix /nix/store /opt/stratum /opt/stratum/bin \
  && install -d -m 0700 -o 65532 -g 65532 /run/tmux /run/egress /run/memory /run/telemetry /run/sidecars /home/stratum \
  && install -d -m 0755 /run/skills

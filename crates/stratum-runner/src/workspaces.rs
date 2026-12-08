@@ -181,6 +181,10 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             )
         });
         let extras = &self.workspace_extras;
+        let per_slot = |root: &Option<String>| {
+            root.as_ref()
+                .map(|root| format!("{}/{}", root.trim_end_matches('/'), slot))
+        };
         WorkspaceSockets {
             egress_socket: self.workspace_egress_socket.clone(),
             memory_socket,
@@ -188,16 +192,12 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             sidecar_dir: extras.sidecar_dir.clone(),
             skills_dir: extras.skills_dir.clone(),
             floor_file: extras.floor_file.clone(),
-            // One cache directory per slot, as one slot per owner: the
-            // cache follows the slot, never another owner's.
-            cache_source: extras
-                .cache_root
-                .as_ref()
-                .map(|root| format!("{}/{}", root.trim_end_matches('/'), slot)),
-            auth_source: extras
-                .auth_root
-                .as_ref()
-                .map(|root| format!("{}/{}", root.trim_end_matches('/'), slot)),
+            // One directory per slot, as one slot per owner: the cache,
+            // the credentials and the member skill store follow the slot,
+            // never another owner's.
+            cache_source: per_slot(&extras.cache_root),
+            auth_source: per_slot(&extras.auth_root),
+            member_skills_source: per_slot(&extras.member_skills_root),
             extra_hosts: extras.extra_hosts.clone(),
         }
     }

@@ -119,6 +119,39 @@ fn an_empty_member_store_serves_the_same_as_none() {
     assert_eq!(with.load("alpha", None), without.load("alpha", None));
 }
 
+/// A workspace image carries the variable's consumer whether or not the
+/// node mounts a member store, so a path that names nothing, an empty
+/// directory or something that is not a directory must each serve exactly
+/// the reviewed skills.
+#[test]
+fn a_member_store_path_that_is_missing_empty_or_not_a_directory_serves_as_none() {
+    let n = node();
+    let mut without = n.server(None);
+    let want = (
+        without.list(Listing::All),
+        without.search("wardley", 8, Listing::All),
+        without.load("alpha", None),
+    );
+    let missing = n.member.join("never/made");
+    assert!(!missing.exists());
+    let empty = n.work.join("empty-store");
+    fs::create_dir_all(&empty).expect("mkdir");
+    let file = n.work.join("a-file");
+    fs::write(&file, b"not a store").expect("write");
+    for (what, path) in [("missing", &missing), ("empty", &empty), ("a file", &file)] {
+        let mut with = n.server(Some(path));
+        let got = (
+            with.list(Listing::All),
+            with.search("wardley", 8, Listing::All),
+            with.load("alpha", None),
+        );
+        assert_eq!(got, want, "{what}");
+        with.cache = None; // and after the next recompute
+        assert_eq!(with.list(Listing::All), want.0, "{what}, recomputed");
+    }
+    assert!(!missing.exists(), "serving never creates the store");
+}
+
 #[test]
 fn member_skills_are_found_marked_and_loaded_with_a_notice() {
     let n = node();
