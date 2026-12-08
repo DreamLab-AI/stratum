@@ -31,6 +31,7 @@ use stratum_work_wire::runner::{
 
 use crate::backend::{BindMount, ContainerSpec, SpecEnv};
 use crate::validate::Ceilings;
+use zeroize::Zeroizing;
 
 /// The user every job runs as, overriding the image's own `User`.
 pub const JOB_USER: &str = "65532:65532";
@@ -272,6 +273,14 @@ pub const WORKSPACE_CACHE_TARGET: &str = "/cache";
 /// over the slot's own `.stratum-auth`, so the attach script's paths stay
 /// the same while the files live outside the slot that jobs can mount.
 pub const WORKSPACE_AUTH_TARGET: &str = "/workspace/.stratum-auth";
+/// Where a slot's member skill store appears inside a workspace worker:
+/// the writable store `stratum-skills add` fills, layered under the
+/// reviewed one at [`WORKSPACE_SKILLS_TARGET`]. Outside `/workspace`, so a
+/// job granted the slot never sees it.
+pub const WORKSPACE_MEMBER_SKILLS_TARGET: &str = "/var/lib/stratum-skills-member";
+/// The variable `stratum-skills` reads the member store's path from, set
+/// in a workspace worker that has one.
+pub const MEMBER_SKILLS_ENV: &str = "STRATUM_SKILLS_MEMBER_STORE";
 
 /// A workspace worker's sizes before the runner's ceilings clamp them. The
 /// default is the `workspace/1` contract's; a node that runs heavier
@@ -340,6 +349,11 @@ pub struct WorkspaceSockets {
     /// granted the slot runs as the same user as the worker: with this set,
     /// harness logins and the secrets file never enter the slot a job sees.
     pub auth_source: Option<String>,
+    /// Host path to this slot's member skill store (mounted read-write at
+    /// [`WORKSPACE_MEMBER_SKILLS_TARGET`], which [`MEMBER_SKILLS_ENV`] then
+    /// names in the worker's environment). Member-written and unreviewed;
+    /// the reviewed store beside it stays read-only.
+    pub member_skills_source: Option<String>,
     /// `name:ip` entries for the container's `/etc/hosts`: each sidecar's
     /// name on its own loopback address, where the in-container bridge
     /// listens.
@@ -408,7 +422,7 @@ pub fn workspace_spec(
         name: workspace_container_name(node, owner, generation),
         image: image.clone(),
         labels,
-        env: SpecEnv::default(),
+        env: workspace_env(sockets),
         cmd: vec![
             "/bin/sh".to_owned(),
             "-c".to_owned(),
@@ -433,6 +447,19 @@ pub fn workspace_spec(
         extra_hosts: sockets.extra_hosts.clone(),
         nofile: sizing.nofile.map(signed),
     }
+}
+
+/// A workspace worker's environment: empty, or the member skill store's
+/// path inside the worker when that store is mounted. Every `exec` into the
+/// worker inherits it, so the attach script, its tmux panes and the
+/// `stratum-skills serve` each harness starts all read the same store.
+fn workspace_env(sockets: &WorkspaceSockets) -> SpecEnv {
+    if sockets.member_skills_source.is_none() {
+        return SpecEnv::default();
+    }
+    SpecEnv::new(vec![Zeroizing::new(format!(
+        "{MEMBER_SKILLS_ENV}={WORKSPACE_MEMBER_SKILLS_TARGET}"
+    ))])
 }
 
 /// The slot, then each optional host-prepared mount a workspace worker gets.
@@ -503,6 +530,13 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
         mounts.push(BindMount {
             source: dir.clone(),
             target: WORKSPACE_AUTH_TARGET.to_owned(),
+            read_only: false,
+        });
+    }
+    if let Some(ref dir) = sockets.member_skills_source {
+        mounts.push(BindMount {
+            source: dir.clone(),
+            target: WORKSPACE_MEMBER_SKILLS_TARGET.to_owned(),
             read_only: false,
         });
     }

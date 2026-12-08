@@ -290,6 +290,12 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
     tmux -S "$TMUX_SOCK" set-environment -g https_proxy "http://127.0.0.1:8118"
   fi
   tmux -S "$TMUX_SOCK" set-environment -g STRATUM_MEMORY_SOCKET "$MEMORY_SOCK"
+  # The member skill store, when the runner mounted one: it set the variable
+  # in the container, so this script has it; name it to the tmux server too,
+  # so every pane's `stratum-skills` (serve, add, remove) reads the same store.
+  if [ -n "${STRATUM_SKILLS_MEMBER_STORE:-}" ]; then
+    tmux -S "$TMUX_SOCK" set-environment -g STRATUM_SKILLS_MEMBER_STORE "$STRATUM_SKILLS_MEMBER_STORE"
+  fi
   tmux -S "$TMUX_SOCK" set-environment -g PATH "$PATH"
   # The projected harness configs name secrets as ${VAR}, which each harness
   # expands from its own environment: push every name in the secrets file

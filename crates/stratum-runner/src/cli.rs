@@ -130,6 +130,14 @@ pub struct ServeArgs {
     /// where a job granted that slot can read them.
     #[arg(long, default_value = "")]
     pub workspace_auth_root: String,
+    /// Optional host directory holding one member skill store per slot
+    /// (`<root>/<slot>`, made in advance by root, owned by the tenant-mapped
+    /// 65532, mode 0700), mounted read-write at
+    /// `/var/lib/stratum-skills-member` in that slot's workspace worker
+    /// (never a job), which also gets `STRATUM_SKILLS_MEMBER_STORE` naming
+    /// that path. Nothing limits its size.
+    #[arg(long, default_value = "")]
+    pub workspace_member_skills_root: String,
     /// `/etc/hosts` entries for workspace workers, `name:ip`, where `ip` is an
     /// IPv4 loopback address (`127.0.0.0/8`); repeat the flag or separate
     /// entries with commas. Empty entries are ignored.
@@ -258,6 +266,10 @@ impl ServeArgs {
             floor_file,
             cache_root: path("workspace-cache-root", &self.workspace_cache_root)?,
             auth_root: path("workspace-auth-root", &self.workspace_auth_root)?,
+            member_skills_root: path(
+                "workspace-member-skills-root",
+                &self.workspace_member_skills_root,
+            )?,
             extra_hosts,
             sizing: WorkspaceSizing {
                 cpus_milli,
@@ -584,14 +596,15 @@ mod tests {
         assert_eq!(extras.floor_file, None);
         assert_eq!(extras.cache_root, None);
         assert_eq!(extras.auth_root, None);
+        assert_eq!(extras.member_skills_root, None);
         assert_eq!(extras.extra_hosts, Vec::<String>::new());
         assert_eq!(extras.sizing, crate::profile::WorkspaceSizing::default());
         // Compose passes an empty value when the variable is unset.
-        let args = parse(&["--workspace-extra-host="]).expect("empty value");
-        assert_eq!(
-            args.workspace_extras().expect("ignored").extra_hosts,
-            Vec::<String>::new()
-        );
+        let args = parse(&["--workspace-extra-host=", "--workspace-member-skills-root="])
+            .expect("empty values");
+        let extras = args.workspace_extras().expect("ignored");
+        assert_eq!(extras.extra_hosts, Vec::<String>::new());
+        assert_eq!(extras.member_skills_root, None, "empty is off");
     }
 
     #[test]
@@ -605,6 +618,8 @@ mod tests {
             "/var/lib/stratum-cache",
             "--workspace-auth-root",
             "/var/lib/stratum-auth/",
+            "--workspace-member-skills-root",
+            "/var/lib/stratum-skills-member/",
             "--workspace-extra-host=systemone:127.0.10.1,comfyui:127.0.10.2",
             "--workspace-extra-host",
             "loom:127.0.10.3",
@@ -635,6 +650,11 @@ mod tests {
         assert_eq!(extras.cache_root.as_deref(), Some("/var/lib/stratum-cache"));
         assert_eq!(extras.auth_root.as_deref(), Some("/var/lib/stratum-auth"));
         assert_eq!(
+            extras.member_skills_root.as_deref(),
+            Some("/var/lib/stratum-skills-member"),
+            "trailing slash trimmed"
+        );
+        assert_eq!(
             extras.extra_hosts,
             [
                 "systemone:127.0.10.1",
@@ -658,6 +678,9 @@ mod tests {
             vec!["--workspace-extra-host=x:127.0.0.2,X:127.0.0.3"],
             vec!["--workspace-skills-dir", "relative/path"],
             vec!["--workspace-cache-root", "/a/../b"],
+            vec!["--workspace-member-skills-root", "skills-member"],
+            vec!["--workspace-member-skills-root", "/var/lib/../etc"],
+            vec!["--workspace-member-skills-root", "/var/lib/skills/.."],
             vec!["--workspace-pids", "0"],
         ] {
             let args = parse(&bad).expect("parses");

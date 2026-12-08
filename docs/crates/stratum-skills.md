@@ -140,7 +140,9 @@ Things the projector does not do, stated so they are not mistaken for guarantees
 
 The reviewed store is made by `build` from the catalogue, shipped to the host and mounted read-only. A second, **member store** can be layered over it for skills made on the node, for instance by a harness or a skill-authoring tool inside a workspace. It has the same layout (`sha256/<hex>/` trees, a link per name, `index.json` in the same format) and no `egress-allowlist.txt`.
 
-Its location is `--member-store <dir>` on `serve`, `add` and `remove`, or the environment variable `STRATUM_SKILLS_MEMBER_STORE` when the flag is absent. With neither, `serve` reads the reviewed store alone, as before, and `add` and `remove` stop with an error.
+Its location is `--member-store <dir>` on `serve`, `add` and `remove`, or the environment variable `STRATUM_SKILLS_MEMBER_STORE` when the flag is absent. With neither, `serve` reads the reviewed store alone, as before, and `add` and `remove` stop with an error. A location that names nothing, an empty directory or something that is not a directory is served as no member store.
+
+In a workspace, the runner provides it when the node sets `--workspace-member-skills-root` ([`stratum-runner`](stratum-runner.md#member-skill-store)): that slot's directory is mounted read-write at `/var/lib/stratum-skills-member` and the variable names that path. The registry in `deploy/workhorse/mcp.json` also starts `serve` with `--member-store /var/lib/stratum-skills-member`, so a harness that gives its MCP servers a reduced environment still reads the store; on a node without the mount that path is an empty directory in the image and nothing changes.
 
 ### A build that skips a broken skill
 
@@ -187,16 +189,18 @@ Nothing inspects what a member skill says. A skill is instructions to an agent, 
 
 - **M1. `check` and `project` read only the reviewed store.** A member skill is not in the `check` report and is never linked into a harness's skill directory. It is reachable through the MCP server alone.
 - **M2. Derived requirements are guesses.** `audit` matches patterns. It can name a command a skill only mentions, which makes the skill unavailable until the author states the list (`requires_tools: []`), and it can miss one, which makes the skill look available where it will not work. A member skill's `requires_mcp` is recorded and, as for reviewed skills, not probed by `serve`.
-- **M3. No limit on the store as a whole.** Only the 64 MiB per-file limit applies. Nothing caps the number of skills or their total size, and a hard link to a file outside the directory is not detected.
+- **M3. No limit on the store as a whole.** Only the 64 MiB per-file limit applies. Nothing caps the number of skills or their total size, and a hard link to a file outside the directory is not detected. The runner's mount adds no quota either: the store is bounded only by the host filesystem its root is on.
 - **M4. The notice is on `skills_load` only.** A harness that reads a file from the member store directly sees no notice; the stored front matter does say `provenance: member:<name>`.
-- **M5. Up to 30 seconds, and only for a server that was given the store.** A `serve` started without the member store never sees it. The registry shipped in `deploy/workhorse/mcp.json` passes no flag, so it relies on the environment variable reaching the server.
+- **M5. Up to 30 seconds, and only for a server that was given the store.** A `serve` started without the member store never sees it. The registry shipped in `deploy/workhorse/mcp.json` passes the fixed path the runner mounts it at; a registry of the operator's own must pass the flag too, or rely on the environment variable reaching the server.
 - **M6. The lock is advisory.** It serialises `add` and `remove`. A process that writes the store without them is not serialised, and the lock file is never removed.
 - **M7. A tolerant build can ship a short store.** Exit status 0 no longer means every catalogued skill was carried. A pipeline that must not ship without one uses `--strict` or reads standard error. A skipped skill's link and tree from an earlier build into the same `--out` stay on disk, unindexed.
 - **M8. Paths inside a member skill are not rewritten to the member store.** References to reviewed skills are rewritten to `/run/skills/<name>` as in a build; a member skill that refers to its own files by an absolute path must use the member store's path.
 
+- **M9. The store outlives a slot's wipe.** The member store is a directory per slot outside the slot's filesystem, and a wipe does not empty it. The operator empties it before the slot goes to another member.
+
 ### What is not built
 
-The runner does not yet mount a writable member store into a workspace, and nothing sets `STRATUM_SKILLS_MEMBER_STORE` there, so on a deployed node this is not reachable from inside a workspace without the operator arranging both. None of it has had a host run.
+`check` and `project` do not read the member store (M1), and nothing limits its size (M3). The runner's mount and variable are built and tested but none of this has had a host run: a skill added inside a real workspace being found by `skills_search` there, and surviving a workspace restart, is still to be observed.
 
 ## Files
 

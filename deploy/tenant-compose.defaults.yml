@@ -24,6 +24,12 @@
 #   STRATUM_WORKSPACE_AUTH_ROOT     host dir holding one credential dir per slot,
 #                                   mounted over /workspace/.stratum-auth in
 #                                   workspaces only (never in jobs)
+#   STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT  host dir holding one member skill store
+#                                   per slot, mounted read-write at
+#                                   /var/lib/stratum-skills-member in that
+#                                   slot's workspace only (never in jobs), which
+#                                   also gets STRATUM_SKILLS_MEMBER_STORE. No
+#                                   size limit
 #   STRATUM_WORKSPACE_EXTRA_HOSTS   name:127.0.0.N,... one loopback address per
 #                                   sidecar name, for the worker's /etc/hosts
 #   STRATUM_WORKSPACE_CPUS / _MEMORY_BYTES / _PIDS / _TMP_BYTES / _HOME_BYTES /
@@ -66,6 +72,7 @@ services:
       - --workspace-floor-check-path=${STRATUM_WORKSPACE_FLOOR_CHECK_PATH:-}
       - --workspace-cache-root=${STRATUM_WORKSPACE_CACHE_ROOT:-}
       - --workspace-auth-root=${STRATUM_WORKSPACE_AUTH_ROOT:-}
+      - --workspace-member-skills-root=${STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT:-}
       - --workspace-extra-host=${STRATUM_WORKSPACE_EXTRA_HOSTS:-}
       - --workspace-cpus=${STRATUM_WORKSPACE_CPUS:-4}
       - --workspace-memory-bytes=${STRATUM_WORKSPACE_MEMORY_BYTES:-4294967296}
