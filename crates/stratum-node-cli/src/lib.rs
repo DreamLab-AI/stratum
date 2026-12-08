@@ -151,7 +151,10 @@ mod wire;
 mod workspace;
 
 pub use admin::{parse_duration, InviteOptions, MAX_INVITATION_LIFETIME};
-pub use app::{InstallOptions, OPERATOR_STATEMENT, WORKSPACE_STATEMENT};
+pub use app::{
+    InstallOptions, ScheduleCommand, ScheduleOptions, OPERATOR_STATEMENT, SCHEDULE_STATEMENT,
+    WORKSPACE_STATEMENT,
+};
 pub use application::ApplicationAction;
 pub use attach::AttachOptions;
 pub use changes::{parse_changes, ParseChangeError};

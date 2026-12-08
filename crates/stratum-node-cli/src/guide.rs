@@ -70,6 +70,9 @@ const GUIDED: &[&str] = &[
     "limits.job_max_timeout_secs",
     "runner.max_concurrent_jobs",
     "limits.workspace_bytes_per_tenant",
+    "limits.installations_per_tenant",
+    "limits.job_min_interval_secs",
+    "runner.max_concurrent_jobs_per_tenant",
 ];
 
 /// The fields a plan may never change, each with the reason shown to the
@@ -1300,7 +1303,7 @@ mod tests {
         let proposal = format!(r#"{{"stratum_proposal": 1, "changes": [{entries}]}}"#);
         let problems = read_proposal(proposal.as_bytes()).expect_err("refused");
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("at most 18 fields"), "{problems:?}");
+        assert!(problems[0].contains("at most 21 fields"), "{problems:?}");
     }
 
     #[test]

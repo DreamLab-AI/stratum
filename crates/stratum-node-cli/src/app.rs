@@ -1,7 +1,7 @@
 //! `stratum app …`: a member's applications, through the gate. The
 //! catalogue, installing with the ACL preview, conditional writes and
-//! read-back, the installation reads, manual runs, withdrawal with its ACL
-//! cleanup, and resume after a restore.
+//! read-back, the installation reads, manual runs, calendar schedules,
+//! withdrawal with its ACL cleanup, and resume after a restore.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -9,27 +9,32 @@ use std::fmt::Write as _;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value as Json};
 use stratum_node_core::{
-    check_schedule_secs, render_offered, ApplicationId, Catalogue, CatalogueEntry, CleanupRequest,
-    CleanupResponse, ConsentRequest, ConsentResponse, ContainerPath, CreateInstallationRequest,
-    CreateInstallationResponse, DidNostr, GrantState, InstallationActionRequest, InstallationId,
-    InstallationList, InstallationState, InstallationView, JobList, NostrSecretKey, OfferedGrant,
-    OperationId, PodPath, ResumeInstallationResponse, RunRequest, RunResponse, Sha256Digest,
-    WithdrawResponse, WorkspaceMode,
+    calendar_time_text, check_schedule_secs, render_offered, ApplicationId, CalendarSchedule,
+    Catalogue, CatalogueEntry, CleanupRequest, CleanupResponse, ConsentRequest, ConsentResponse,
+    ContainerPath, CreateInstallationRequest, CreateInstallationResponse, DidNostr, GrantState,
+    InstallationActionRequest, InstallationId, InstallationList, InstallationState,
+    InstallationView, JobList, MissedPolicy, NostrSecretKey, OfferedGrant, OperationId, PodPath,
+    ResumeInstallationResponse, RunRequest, RunResponse, ScheduleAction, ScheduleRequest,
+    ScheduleResponse, ScheduleView, Sha256Digest, UnixTime, WithdrawResponse, WorkspaceMode,
+    MISSED_GRACE_SECS,
 };
 
 use crate::acl::{self, AclDocument, Authorisation, Governing};
-use crate::client::MAX_RESPONSE_BYTES;
+use crate::client::{self, MAX_RESPONSE_BYTES};
 use crate::error::CliError;
 use crate::exit;
 use crate::gate::{GateClient, Precondition, Request, Route, ANY, JSON};
 use crate::origin::GateTarget;
 use crate::output::sanitize;
 use crate::session::{operation_id, to_body, Confirmation, Session};
+use crate::wire::NoticeResponse;
 
 /// `GET` route: the catalogue of approved applications.
 const CATALOGUE: &str = "/api/v1/catalogue";
 /// The installations route; each installation is `INSTALLATIONS/<id>`.
 const INSTALLATIONS: &str = "/api/v1/installations";
+/// `GET` route, unsigned: the admission notice, which names the node.
+const NOTICE: &str = "/api/v1/admission/notice";
 /// The media type an ACL is written with.
 const TURTLE: &str = "text/turtle";
 /// The largest ACL read.
@@ -61,6 +66,20 @@ pub const OPERATOR_STATEMENT: &str = "The node's operator has root on the host: 
 pub const WORKSPACE_STATEMENT: &str = "the exact size is given after consent. Workspaces are not \
      backed up, and the operator can read them.";
 
+/// What `app install` and `app schedule` print about every calendar
+/// schedule before they ask: the three things a crontab line does not say
+/// by itself.
+///
+/// # Examples
+///
+/// ```
+/// let statement = stratum_node_cli::SCHEDULE_STATEMENT;
+/// assert!(statement.contains("UTC"));
+/// assert!(statement.contains("at most the latest missed run"));
+/// assert!(statement.contains("never two runs at once"));
+/// ```
+pub const SCHEDULE_STATEMENT: &str = "Times are UTC and do not follow local or summer time.      After the node was down, or while the member was suspended, at most the latest missed run      is made up, once. There are never two runs at once: a run still going when the next is due      delays it.";
+
 /// What `app install` prints when the node recorded the consent but could
 /// prepare no workspace slot.
 const NO_SLOT_NOTICE: &str = "no workspace slot could be prepared now; the node assigns one when \
@@ -79,11 +98,21 @@ const NO_SLOT_NOTICE: &str = "no workspace slot could be prepared now; the node 
 /// let options = InstallOptions {
 ///     application: "0123456789abcdef0123456789abcdef".parse()?,
 ///     schedule_secs: 3600,
+///     calendar: None,
+///     missed: None,
 ///     workspace: WorkspaceMode::None,
 ///     operation_id: None,
 ///     confirmation: Confirmation::Assumed,
 /// };
 /// assert_eq!(options.schedule_secs, 3600);
+///
+/// // `stratum app install <application> --calendar "30 6 * * 1-5" --yes`
+/// let weekdays = InstallOptions {
+///     schedule_secs: 0,
+///     calendar: Some("30 6 * * 1-5".parse()?),
+///     ..options
+/// };
+/// assert!(weekdays.calendar.is_some());
 /// # Ok(())
 /// # }
 /// ```
@@ -91,16 +120,23 @@ const NO_SLOT_NOTICE: &str = "no workspace slot could be prepared now; the node 
 pub struct InstallOptions {
     /// The application to install, as the catalogue lists it.
     pub application: ApplicationId,
-    /// The schedule interval in seconds: 0 for manual runs only, otherwise
-    /// 300 to 604800.
+    /// The schedule interval in seconds: 0 for manual runs only or with a
+    /// calendar schedule, otherwise 300 to 604800.
     pub schedule_secs: u64,
+    /// A calendar schedule, read in UTC; `schedule_secs` must then be 0.
+    pub calendar: Option<CalendarSchedule>,
+    /// What becomes of missed runs of a calendar schedule; `None` takes
+    /// `skip` where the application's manifest allows nothing else, and
+    /// `run_latest` otherwise. Only with `calendar`.
+    pub missed: Option<MissedPolicy>,
     /// The workspace asked for; no more than the manifest allows. Every mode
     /// other than `none` is refused by a node without workspace slots, or
     /// with none free.
     pub workspace: WorkspaceMode,
     /// The operation ID of the create request; random when `None`. Pass the
-    /// one a previous run printed, with the same application, schedule and
-    /// workspace, to continue that installation rather than create another.
+    /// one a previous run printed, with the same application, schedule,
+    /// missed-run policy and workspace, to continue that installation
+    /// rather than create another.
     /// The consent's operation ID is derived from it, so a continued run
     /// sends the same consent again and the node answers the one it
     /// recorded.
@@ -195,9 +231,20 @@ impl Session {
         })
     }
 
-    /// `stratum app install <application> [--schedule <secs>] [--workspace
-    /// none|read|write] [--yes]`: installs an application in the caller's
-    /// pod. Signed.
+    /// `stratum app install <application> [--schedule <secs> | --calendar
+    /// "<cron>"] [--missed run-latest|skip] [--workspace none|read|write]
+    /// [--yes]`: installs an application in the caller's pod. Signed.
+    ///
+    /// **Calendar schedules.** `calendar` is the five cron fields, read in
+    /// UTC, already parsed by the node's own parser
+    /// ([`CalendarSchedule`]), so a schedule the node would refuse for its
+    /// form never leaves the client. The preview shows the schedule, its
+    /// next three runs in UTC, the missed-run rule in force and
+    /// [`SCHEDULE_STATEMENT`]. A schedule that runs more often than the
+    /// node or the application allows, or a policy the application
+    /// forbids, is refused by the node (`schedule_too_frequent`,
+    /// `schedule_fixed`: exit 58), and so is an installation past the
+    /// member's limit (`member_limit`: exit 59); nothing was stored.
     ///
     /// 1. Reads the catalogue entry, and creates the installation
     ///    (`pending_consent`), which gives the application's key and the
@@ -246,8 +293,10 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// [`CliError::Usage`] for a schedule out of range, a workspace above
-    /// the manifest's or an application not in the catalogue;
+    /// [`CliError::Usage`] for a schedule out of range, an interval beside
+    /// a calendar schedule, a missed-run policy without a calendar
+    /// schedule, a workspace above the manifest's or an application not in
+    /// the catalogue;
     /// [`CliError::NotConfirmed`]; [`CliError::Refused`] for an offer that
     /// is not the one the manifest renders, or an ACL that would give the
     /// application `Control`; [`CliError::AclNotEvaluated`];
@@ -266,6 +315,20 @@ impl Session {
                 "--schedule must be 0 (manual runs only) or 300 to 604800 seconds".to_owned(),
             )
         })?;
+        if options.calendar.is_some() && options.schedule_secs != 0 {
+            return Err(CliError::Usage(
+                "--schedule and --calendar exclude each other: an installation runs on an \
+                 interval or on a calendar"
+                    .to_owned(),
+            ));
+        }
+        if options.missed.is_some() && options.calendar.is_none() {
+            return Err(CliError::Usage(
+                "--missed goes with --calendar: an interval always makes up its latest missed \
+                 run"
+                .to_owned(),
+            ));
+        }
         let operation = operation_id(options.operation_id.as_deref())?;
         self.with_tenant(target, |tenant| tenant.install(options, &operation))
     }
@@ -371,15 +434,25 @@ impl Session {
                 if let Some(at) = job.next_eligible_at {
                     let _ = write!(line, "  next attempt after {at}");
                 }
+                if let Some(at) = job.scheduled_for {
+                    let _ = write!(line, "  scheduled for {}", calendar_time_text(at));
+                }
                 self.output().line(&line)?;
             }
             Ok(exit::OK)
         })
     }
 
-    /// `stratum app run <installation> --period <n> [--yes]`: creates the
+    /// `stratum app run <installation> [--period <n>] [--yes]`: creates the
     /// job for period `n` if none exists. Asks first. Signed. A period that
     /// already has a job answers that job.
+    ///
+    /// Without a period the node takes the current minute, which only an
+    /// installation on a calendar schedule has: a run in the minute of a
+    /// scheduled run answers that run's job, and a run while another job
+    /// of the installation is pending or running is refused (`conflict`),
+    /// because an installation never runs two jobs at once. A manual or
+    /// interval installation must name its period.
     ///
     /// # Errors
     ///
@@ -389,14 +462,18 @@ impl Session {
         &self,
         target: &GateTarget,
         installation: &InstallationId,
-        period: u64,
+        period: Option<u64>,
         operation_id_arg: Option<&str>,
         confirmation: Confirmation,
     ) -> Result<u8, CliError> {
         let operation = operation_id(operation_id_arg)?;
+        let named = period.map_or_else(
+            || "the current minute".to_owned(),
+            |period| format!("period {period}"),
+        );
         self.with_tenant(target, |tenant| {
             if !self.confirmed(
-                &format!("run period {period} of installation {installation} now?"),
+                &format!("run {named} of installation {installation} now?"),
                 confirmation,
             )? {
                 return Err(CliError::NotConfirmed);
@@ -415,11 +492,87 @@ impl Session {
                 "job": answer.job,
                 "state": answer.state,
             }))?;
-            self.output().line(&format!(
-                "period {period}: job {} is {}",
-                answer.job, answer.state
-            ))?;
+            self.output()
+                .line(&format!("{named}: job {} is {}", answer.job, answer.state))?;
             Ok(exit::OK)
+        })
+    }
+
+    /// `stratum app schedule <installation> show`: prints the
+    /// installation's schedule. For a calendar schedule: the five fields
+    /// and their zone, the missed-run rule, whether it is paused, its
+    /// revision and, unless it is paused, its next three runs in UTC.
+    /// Signed.
+    ///
+    /// # Errors
+    ///
+    /// Key, transport, protocol and server errors.
+    pub fn app_schedule_show(
+        &self,
+        target: &GateTarget,
+        installation: &InstallationId,
+    ) -> Result<u8, CliError> {
+        self.with_tenant(target, |tenant| {
+            let (view, _raw) = tenant.installation(installation)?;
+            let now = client::now()?;
+            let next = view
+                .schedule
+                .as_ref()
+                .filter(|schedule| !schedule.paused)
+                .and_then(|schedule| schedule.calendar().ok())
+                .map(|calendar| next_runs(&calendar, now))
+                .unwrap_or_default();
+            self.output().json(&json!({
+                "installation": installation,
+                "schedule_secs": view.schedule_secs,
+                "schedule": view.schedule,
+                "next_runs": next,
+            }))?;
+            self.output()
+                .line(&format!("installation: {installation}"))?;
+            if let Some(schedule) = &view.schedule {
+                for line in describe_schedule(schedule, &next) {
+                    self.output().line(&line)?;
+                }
+            } else {
+                self.output()
+                    .line(&format!("schedule: {}", interval_text(view.schedule_secs)))?;
+                self.output().line(
+                    "this installation has no calendar schedule, and cannot be given one: \
+                     install the application again with --calendar",
+                )?;
+            }
+            Ok(exit::OK)
+        })
+    }
+
+    /// `stratum app schedule <installation> set --calendar "<cron>"
+    /// [--missed run-latest|skip]`, `… pause` and `… resume`: changes the
+    /// installation's calendar schedule. Asks first. Signed.
+    ///
+    /// `set` shows the new schedule, its next three runs in UTC and
+    /// [`SCHEDULE_STATEMENT`] before it asks. Every change starts the
+    /// schedule again from the node's time: nothing that fell earlier
+    /// runs, and nothing is run to make up for a pause. A paused schedule
+    /// makes no run; `stratum app run` still works.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::NotConfirmed`]; [`CliError::Refused`] when the node
+    /// names an origin other than the one it was reached at, or answers
+    /// with a schedule that is not the one asked for; and key, transport,
+    /// protocol and server errors (`schedule_too_frequent` and
+    /// `schedule_fixed`: exit 58; `not_found` for an installation that is
+    /// not the caller's).
+    pub fn app_schedule_change(
+        &self,
+        target: &GateTarget,
+        installation: &InstallationId,
+        options: &ScheduleOptions,
+    ) -> Result<u8, CliError> {
+        let operation = operation_id(options.operation_id.as_deref())?;
+        self.with_tenant(target, |tenant| {
+            tenant.change_schedule(installation, options, &operation)
         })
     }
 
@@ -632,6 +785,123 @@ impl Tenant<'_> {
             "operation id: {operation} (to retry after a lost response, pass --operation-id \
              {operation}{flags}: the retry must send the same request)"
         ))
+    }
+
+    /// The node behind the gate, from its unsigned admission notice, which
+    /// must name the origin the client was given.
+    fn node(&self) -> Result<DidNostr, CliError> {
+        let (notice, _raw): (NoticeResponse, Json) = self
+            .gate
+            .fetch(&Request::new("GET", NOTICE, JSON), None, MAX_RESPONSE_BYTES)?
+            .into_json(Route::Admission)?;
+        let origin = self.gate.target().origin().as_str();
+        if notice.origin != origin {
+            return Err(CliError::Refused(format!(
+                "the node reports its origin as {}, not {origin}",
+                sanitize(&notice.origin)
+            )));
+        }
+        Ok(notice.node)
+    }
+
+    /// Prints what a schedule change will do and returns its action, the
+    /// question to ask, and the flags a retry must repeat.
+    fn preview_schedule_change(
+        &self,
+        installation: &InstallationId,
+        command: &ScheduleCommand,
+        now: UnixTime,
+    ) -> Result<(ScheduleAction, String, String), CliError> {
+        let output = self.session.output();
+        Ok(match command {
+            ScheduleCommand::Set { calendar, missed } => {
+                output.line(&format!("installation: {installation}"))?;
+                output.line(&format!("new schedule: {calendar} ({})", calendar.tz()))?;
+                output.line(&format!(
+                    "next runs: {}",
+                    runs_text(&next_runs(calendar, now))
+                ))?;
+                output.line(&match missed {
+                    Some(policy) => format!("missed runs: {}", missed_text(*policy)),
+                    None => "missed runs: the rule in force is kept".to_owned(),
+                })?;
+                output.line(SCHEDULE_STATEMENT)?;
+                (
+                    ScheduleAction::Set,
+                    format!("set this schedule on installation {installation}?"),
+                    format!(
+                        " --calendar \"{calendar}\"{}",
+                        missed.map(missed_flag).unwrap_or_default()
+                    ),
+                )
+            }
+            ScheduleCommand::Pause => (
+                ScheduleAction::Pause,
+                format!(
+                    "pause the schedule of installation {installation}? No run is made until it \
+                     is resumed; `stratum app run` still works"
+                ),
+                String::new(),
+            ),
+            ScheduleCommand::Resume => (
+                ScheduleAction::Resume,
+                format!(
+                    "resume the schedule of installation {installation}? It starts again from \
+                     now; nothing that fell during the pause runs"
+                ),
+                String::new(),
+            ),
+        })
+    }
+
+    /// Sets, pauses or resumes `installation`'s calendar schedule.
+    fn change_schedule(
+        &self,
+        installation: &InstallationId,
+        options: &ScheduleOptions,
+        operation: &OperationId,
+    ) -> Result<u8, CliError> {
+        let output = self.session.output();
+        let now = client::now()?;
+        let (action, question, flags) =
+            self.preview_schedule_change(installation, &options.command, now)?;
+        if !self.session.confirmed(&question, options.confirmation)? {
+            return Err(CliError::NotConfirmed);
+        }
+        let node = self.node()?;
+        self.note_operation(operation, &flags)?;
+        let (schedule, missed) = match &options.command {
+            ScheduleCommand::Set { calendar, missed } => (Some(calendar.clone()), *missed),
+            ScheduleCommand::Pause | ScheduleCommand::Resume => (None, None),
+        };
+        let body = to_body(&ScheduleRequest {
+            node,
+            operation_id: operation.clone(),
+            action,
+            schedule,
+            missed,
+        })?;
+        let (answer, _raw): (ScheduleResponse, Json) =
+            self.post(&format!("{INSTALLATIONS}/{installation}/schedule"), &body)?;
+        let now_is = &answer.schedule;
+        check_schedule_answer(&options.command, now_is)?;
+        let next = now_is
+            .calendar()
+            .ok()
+            .filter(|_| !now_is.paused)
+            .map(|calendar| next_runs(&calendar, now))
+            .unwrap_or_default();
+        output.json(&json!({
+            "operation_id": operation.as_str(),
+            "installation": installation,
+            "action": action.as_str(),
+            "schedule": now_is,
+            "next_runs": next,
+        }))?;
+        for line in describe_schedule(now_is, &next) {
+            output.line(&line)?;
+        }
+        Ok(exit::OK)
     }
 
     /// `GET /api/v1/installations/<id>`, checked to name `installation` and
@@ -943,10 +1213,25 @@ impl Tenant<'_> {
                 options.workspace, options.application, manifest.workspace
             )));
         }
-        let schedule_flag = if options.schedule_secs == 0 {
-            String::new()
-        } else {
-            format!(" --schedule {}", options.schedule_secs)
+        // The policy sent with a calendar schedule: the one asked for, or
+        // the only one the application's manifest allows, or run_latest.
+        // It is always written, so the signed request says which.
+        let missed = options.calendar.as_ref().map(|_| {
+            options.missed.unwrap_or_else(|| {
+                if manifest.schedule.is_some_and(|s| s.forbids_late_runs()) {
+                    MissedPolicy::Skip
+                } else {
+                    MissedPolicy::RunLatest
+                }
+            })
+        });
+        let schedule_flag = match (&options.calendar, options.schedule_secs) {
+            (Some(calendar), _) => format!(
+                " --calendar \"{calendar}\"{}",
+                options.missed.map(missed_flag).unwrap_or_default()
+            ),
+            (None, 0) => String::new(),
+            (None, secs) => format!(" --schedule {secs}"),
         };
         let workspace_flag = if options.workspace == WorkspaceMode::None {
             String::new()
@@ -959,6 +1244,8 @@ impl Tenant<'_> {
             application: options.application,
             schedule_secs: options.schedule_secs,
             workspace: options.workspace,
+            schedule: options.calendar.clone(),
+            missed,
         })?;
         let (created, _raw): (CreateInstallationResponse, Json) =
             self.post(INSTALLATIONS, &body)?;
@@ -1001,17 +1288,27 @@ impl Tenant<'_> {
             if view.state == InstallationState::Active {
                 // The installation must be the one this run asks for: the
                 // operation ID alone does not say so.
+                let same_calendar = match (&options.calendar, &view.schedule) {
+                    (None, None) => true,
+                    (Some(asked), Some(held)) => {
+                        asked.as_str() == held.cron && Some(held.missed) == missed
+                    }
+                    _ => false,
+                };
                 if view.application != options.application
                     || view.schedule_secs != options.schedule_secs
+                    || !same_calendar
                     || view.workspace != options.workspace
                     || view.app_did != Some(app)
                 {
                     return Err(CliError::Refused(format!(
                         "installation {installation} is active, but it is not the one this \
-                         command asks for: the node holds application {}, schedule {} s and \
+                         command asks for: the node holds application {}, schedule {} and \
                          workspace {}. Run install again with the flags of the run that made it, \
                          or without --operation-id for a new installation",
-                        view.application, view.schedule_secs, view.workspace
+                        view.application,
+                        sanitize(&view_schedule_text(&view)),
+                        view.workspace
                     )));
                 }
                 output.note(&format!(
@@ -1072,17 +1369,27 @@ impl Tenant<'_> {
             ),
             format!("image: {}", manifest.image_id),
             format!("application key: {app}"),
-            format!(
+        ];
+        let next = match &options.calendar {
+            Some(calendar) => next_runs(calendar, client::now()?),
+            None => Vec::new(),
+        };
+        match (&options.calendar, missed) {
+            (Some(calendar), Some(policy)) => {
+                preview.push(format!("schedule: {calendar} ({})", calendar.tz()));
+                preview.push(format!("next runs: {}", runs_text(&next)));
+                preview.push(format!("missed runs: {}", missed_text(policy)));
+                preview.push(SCHEDULE_STATEMENT.to_owned());
+            }
+            _ => preview.push(format!(
                 "schedule: {}",
-                if options.schedule_secs == 0 {
-                    "manual runs only".to_owned()
-                } else {
-                    format!("every {} s", options.schedule_secs)
-                }
-            ),
+                interval_text(options.schedule_secs)
+            )),
+        }
+        preview.extend([
             workspace_preview(options.workspace, created.workspace_min_usable_bytes),
             format!("grant sha256: {}", grant.sha256),
-        ];
+        ]);
         for plan in &plans {
             preview.extend(Self::describe_plan(plan));
         }
@@ -1101,6 +1408,10 @@ impl Tenant<'_> {
             "app_did": app,
             "grant_sha256": grant.sha256,
             "statement": OPERATOR_STATEMENT,
+            "schedule_secs": options.schedule_secs,
+            "schedule": options.calendar,
+            "missed": missed,
+            "next_runs": next,
             "workspace_mode": options.workspace,
             "workspace_min_usable_bytes": created.workspace_min_usable_bytes,
             "workspace_statement": if options.workspace == WorkspaceMode::None {
@@ -1677,6 +1988,188 @@ fn describe_entry(entry: &CatalogueEntry) -> Vec<String> {
             operations.join(", ")
         ));
     }
+    if let Some(schedule) = manifest.schedule {
+        if let Some(secs) = schedule.min_interval_secs {
+            lines.push(format!("  schedule: at least {secs} s between two runs"));
+        }
+        if schedule.forbids_late_runs() {
+            lines.push(
+                "  schedule: never run late (calendar schedules with --missed skip only)"
+                    .to_owned(),
+            );
+        }
+    }
+    lines
+}
+
+/// A change `stratum app schedule` makes.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::{Confirmation, ScheduleCommand, ScheduleOptions};
+/// use stratum_node_core::MissedPolicy;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // `stratum app schedule <installation> set --calendar "0 6 * * *" --missed skip --yes`
+/// let options = ScheduleOptions {
+///     command: ScheduleCommand::Set {
+///         calendar: "0 6 * * *".parse()?,
+///         missed: Some(MissedPolicy::Skip),
+///     },
+///     operation_id: None,
+///     confirmation: Confirmation::Assumed,
+/// };
+/// assert!(matches!(options.command, ScheduleCommand::Set { .. }));
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScheduleCommand {
+    /// Replace the schedule, and the missed-run policy when one is given.
+    Set {
+        /// The new schedule, read in UTC.
+        calendar: CalendarSchedule,
+        /// The new policy; `None` keeps the one in force.
+        missed: Option<MissedPolicy>,
+    },
+    /// Make no run until resumed.
+    Pause,
+    /// Make runs again, from now.
+    Resume,
+}
+
+/// Options for [`Session::app_schedule_change`].
+#[derive(Debug, Clone)]
+pub struct ScheduleOptions {
+    /// The change.
+    pub command: ScheduleCommand,
+    /// The operation ID of the request; random when `None`. Pass the one a
+    /// previous run printed, with the same change, to send it again.
+    pub operation_id: Option<String>,
+    /// Whether to ask first.
+    pub confirmation: Confirmation,
+}
+
+/// Refuses an answer to a schedule change that is not the schedule asked
+/// for.
+fn check_schedule_answer(command: &ScheduleCommand, now_is: &ScheduleView) -> Result<(), CliError> {
+    let as_asked = match command {
+        ScheduleCommand::Set { calendar, missed } => {
+            now_is.cron == calendar.as_str()
+                && now_is.tz == calendar.tz()
+                && missed.is_none_or(|policy| policy == now_is.missed)
+        }
+        ScheduleCommand::Pause => now_is.paused,
+        ScheduleCommand::Resume => !now_is.paused,
+    };
+    if as_asked {
+        return Ok(());
+    }
+    Err(CliError::Refused(format!(
+        "the node answered with a schedule that is not the one asked for: {} ({}), {}{}",
+        sanitize(&now_is.cron),
+        sanitize(&now_is.tz),
+        now_is.missed,
+        if now_is.paused { ", paused" } else { "" }
+    )))
+}
+
+/// The next three runs of `calendar` after `now`.
+fn next_runs(calendar: &CalendarSchedule, now: UnixTime) -> Vec<UnixTime> {
+    let mut runs = Vec::with_capacity(3);
+    let mut after = now;
+    while runs.len() < 3 {
+        let Some(next) = calendar.next_after(after) else {
+            break;
+        };
+        runs.push(next);
+        after = next;
+    }
+    runs
+}
+
+/// Runs as `2026-12-09 06:30 UTC; 2026-12-10 06:30 UTC; …`.
+fn runs_text(runs: &[UnixTime]) -> String {
+    if runs.is_empty() {
+        return "none".to_owned();
+    }
+    runs.iter()
+        .map(|run| calendar_time_text(*run))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The missed-run rule of `policy`, in words.
+fn missed_text(policy: MissedPolicy) -> String {
+    match policy {
+        MissedPolicy::Skip => {
+            format!("skip: a run more than {MISSED_GRACE_SECS} s late is not made at all")
+        }
+        _ => "run-latest: at most the latest missed run is made up, once, however late".to_owned(),
+    }
+}
+
+/// The `--missed` flag that names `policy`, with its leading space.
+fn missed_flag(policy: MissedPolicy) -> String {
+    match policy {
+        MissedPolicy::Skip => " --missed skip".to_owned(),
+        _ => " --missed run-latest".to_owned(),
+    }
+}
+
+/// An interval schedule in words.
+fn interval_text(schedule_secs: u64) -> String {
+    if schedule_secs == 0 {
+        "manual runs only".to_owned()
+    } else {
+        format!("every {schedule_secs} s")
+    }
+}
+
+/// An installation's schedule on one line: its calendar text where it has
+/// one, with its zone, policy and pause, otherwise its interval.
+fn view_schedule_text(view: &InstallationView) -> String {
+    match &view.schedule {
+        Some(schedule) => {
+            let mut text = format!(
+                "{} ({}), missed runs: {}",
+                sanitize(&schedule.cron),
+                sanitize(&schedule.tz),
+                match schedule.missed {
+                    MissedPolicy::Skip => "skip",
+                    _ => "run-latest",
+                }
+            );
+            if schedule.paused {
+                text.push_str(", paused");
+            }
+            text
+        }
+        None => interval_text(view.schedule_secs),
+    }
+}
+
+/// The human lines of a calendar schedule, for `app schedule`.
+fn describe_schedule(schedule: &ScheduleView, next: &[UnixTime]) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "schedule: {} ({})",
+            sanitize(&schedule.cron),
+            sanitize(&schedule.tz)
+        ),
+        format!("missed runs: {}", missed_text(schedule.missed)),
+        format!("paused: {}", if schedule.paused { "yes" } else { "no" }),
+        format!("revision: {}", schedule.rev),
+    ];
+    if schedule.paused {
+        lines.push("next runs: none while paused; `stratum app run` still works".to_owned());
+    } else if schedule.calendar().is_ok() {
+        lines.push(format!("next runs: {}", runs_text(next)));
+    } else {
+        lines.push("next runs: this client cannot evaluate the schedule's zone".to_owned());
+    }
     lines
 }
 
@@ -1694,6 +2187,9 @@ pub(crate) fn summary_line(view: &InstallationView) -> String {
         view.jobs.succeeded,
         view.jobs.failed,
     );
+    if view.schedule.is_some() {
+        let _ = write!(line, "  schedule {}", view_schedule_text(view));
+    }
     if !view.key_reasons.is_empty() {
         let reasons: Vec<&str> = view.key_reasons.iter().map(|r| r.as_str()).collect();
         let _ = write!(line, "  key disabled: {}", reasons.join(", "));
@@ -1725,14 +2221,7 @@ fn describe_view(view: &InstallationView) -> Vec<String> {
             view.app_did
                 .map_or_else(|| "-".to_owned(), |d| d.to_string())
         ),
-        format!(
-            "schedule: {}",
-            if view.schedule_secs == 0 {
-                "manual runs only".to_owned()
-            } else {
-                format!("every {} s", view.schedule_secs)
-            }
-        ),
+        format!("schedule: {}", view_schedule_text(view)),
         format!("workspace: {}", view.workspace),
         format!("created at: {}", view.created_at),
         format!("activated at: {}", time(view.activated_at)),

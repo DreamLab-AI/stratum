@@ -398,8 +398,34 @@ fn server_hint(code: &str) -> Option<&'static str> {
                  same --operation-id (or `stratum app list`) to finish it; after a consent the \
                  node keeps trying, and `stratum app show` reports when it is active"
             }
-            _ => return None,
+            _ => return schedule_hint(code),
         }
     };
     Some(hint)
+}
+
+/// The advice for the server error codes of Step 4f (calendar schedules
+/// and the fair limits), or `None`.
+fn schedule_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "schedule_too_frequent" => Some(
+            "the schedule runs more often than this node or this application allows; the \
+             message above gives the smallest gap accepted. Nothing was stored: choose a \
+             schedule whose closest two runs are at least that far apart (midnight and month \
+             ends count)",
+        ),
+        "schedule_fixed" => Some(
+            "the schedule cannot be what was asked. Either the installation was made manual or \
+             on an interval, which it keeps for life (install the application again with \
+             --calendar), or the application allows only `--missed skip` on a calendar \
+             schedule and no interval. Nothing was stored",
+        ),
+        "member_limit" => Some(
+            "you already hold the most installations this node allows a member \
+             (limits.installations_per_tenant), counting those waiting for consent. Nothing \
+             was stored: withdraw one with `stratum app withdraw`, or ask the administrator to \
+             raise the limit",
+        ),
+        _ => None,
+    }
 }

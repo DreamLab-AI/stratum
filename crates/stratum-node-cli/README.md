@@ -130,11 +130,13 @@ Nothing waits for the clock.
 | `stratum profile init [--replace]` | Writes your public profile document: the card `profile/card` and the ACL beside it, changing nothing already right; see below. |
 | `stratum profile show <did>` | Prints any member's public profile, read with an unsigned `GET` (no key needed, even if one is configured). Exit 13 with "no public profile" when the gate answers 404. |
 | `stratum app catalogue` | Lists the applications the node has approved: name, version, image ID, each granted container with its modes and operations, and the most workspace it may be given. |
-| `stratum app install <application> [--schedule <secs>] [--workspace none\|read\|write] [--operation-id id] [--yes]` | Installs an application; see [Applications](#applications). `--schedule` is 0 (manual runs only, the default) or 300 to 604800 seconds. |
+| `stratum app install <application> [--schedule <secs> \| --calendar "<cron>"] [--missed run-latest\|skip] [--workspace none\|read\|write] [--operation-id id] [--yes]` | Installs an application; see [Applications](#applications). `--schedule` is 0 (manual runs only, the default) or 300 to 604800 seconds. `--calendar` is five cron fields read in UTC; see [Calendar schedules](#calendar-schedules). |
 | `stratum app list` | Your installations: state, application, grant, job counts, key-disable reasons and any ACL cleanup still pending. |
 | `stratum app show <installation>` | One installation: state, application key, schedule, workspace, key-disable reasons, grant, pending cleanup, the enforcement parts (`authorisation`, `keys`, `work`) while a withdrawal or suspension is being enforced, and job counts. |
 | `stratum app jobs <installation>` | Its jobs: period, state, attempts, outcome, and the resource, SHA-256 and length the job reported. |
-| `stratum app run <installation> --period <n> [--yes]` | Creates the job for period `n` if it has none (a period that has one answers that job). Asks first. |
+| `stratum app run <installation> [--period <n>] [--yes]` | Creates the job for period `n` if it has none (a period that has one answers that job). Asks first. Without `--period`, an installation on a calendar schedule runs for the current minute (UTC); a manual or interval installation must name its period. |
+| `stratum app schedule <installation> show` | Prints a calendar schedule: its five fields and zone, the missed-run rule, whether it is paused, its revision and its next three runs in UTC. |
+| `stratum app schedule <installation> set --calendar "<cron>" [--missed run-latest\|skip] [--operation-id id] [--yes]`, `… pause`, `… resume` | Changes a calendar schedule. Asks first. Every change starts the schedule again from the node's time: nothing that fell earlier runs. A paused schedule makes no run; `app run` still works. |
 | `stratum app withdraw <installation> [--yes]` | Withdraws the installation, then removes its authorisation from each granted container's ACL and reports the cleanup. Asks first. Exit 43 while any container's cleanup is still pending. |
 | `stratum app cleanup <installation> [--yes]` | Finishes an interrupted cleanup: for each container the node lists as pending, edits the installation's authorisation out of its ACL with `If-Match`, reads it back and reports it at once. Asks first. |
 | `stratum app resume <installation> [--yes]` | After a restore, enables the installation's key again (removes the `restore` reason only). Asks first. |
@@ -499,6 +501,47 @@ survives a restart of the node or of this machine. While your membership is
 suspended the tenant routes refuse (exit 34) and nothing is shown; it is
 shown again after you are resumed.
 
+## Calendar schedules
+
+*First slice of Step 4f: built and tested against one node with a settable
+clock; not yet run on a host.* An installation can run on a calendar instead
+of an interval:
+
+```sh
+stratum app install 0123456789abcdef0123456789abcdef --calendar "30 6 * * 1-5"
+stratum app schedule <installation> show
+stratum app schedule <installation> set --calendar "0 */6 * * *" --missed skip
+stratum app schedule <installation> pause
+stratum app schedule <installation> resume
+stratum app run <installation>
+```
+
+- **Five cron fields, read in UTC**: `minute hour day-of-month month
+  day-of-week`, each `*`, a number, a list `a,b`, a range `a-b`, or a step
+  `*/n` or `a-b/n`. Day of week is 0 to 6, Sunday 0. Names, `@` macros, a
+  sixth field, `L`, `W`, `#`, `?` and 7 for Sunday are refused, and so is a
+  schedule that restricts both day fields. The schedule is parsed by the
+  node's own parser as the command line is read: a refusal is exit 64, names
+  the rule, and nothing is sent.
+- **UTC only.** A schedule does not follow local or summer time.
+- **At most the latest missed run.** After the node was down, or while you
+  were suspended, one run is made up: the latest. `--missed skip` drops even
+  that one if it is more than 300 seconds old; `--missed run-latest` is the
+  default. An application may allow only `skip`.
+- **Never two runs at once.** A run still going when the next is due delays
+  it, and `app run` is refused (`conflict`, exit 14) while another job of
+  the installation is waiting or running.
+- **The preview** of `app install --calendar`, and of `app schedule … set`,
+  prints the next three runs in UTC and the missed-run rule before it asks.
+- **Refusals by the node**: exit 58 for a schedule that runs more often than
+  the node or the application allows (`schedule_too_frequent`), or that
+  cannot be what was asked (`schedule_fixed`: an installation made manual or
+  on an interval keeps that for life); exit 59 at install when you already
+  hold the most installations the node allows a member (`member_limit`).
+
+The full account, for members, authors and administrators, is in the
+repository's `docs/scheduled-jobs.md`.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -560,11 +603,14 @@ shown again after you are resumed.
 | 55 | `memory remote`: `busy` (over 30 requests a minute on the grant) |
 | 56 | `memory remote`: `unavailable` (the grantor's memory could not be read) |
 | 57 | `memory remote`: no answer within 120 seconds of sending |
-| 64 | Invalid command line |
+| 58 | `schedule_too_frequent` or `schedule_fixed` (the schedule runs more often than the node or the application allows; or the installation has no calendar schedule to change; or the application allows only `--missed skip`. Nothing was stored) |
+| 59 | `member_limit` (you already hold the most installations the node allows a member, counting those waiting for consent. Nothing was stored) |
+| 64 | Invalid command line, a calendar schedule the parser refuses included; nothing was sent |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
 in Step 2, 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
-38 was given to it), 39 to 50 in Step 3b, 51 and 52 with guided setup, and 53 to 57 in Step 4e. Code 37 is unassigned: an
+38 was given to it), 39 to 50 in Step 3b, 51 and 52 with guided setup, 53 to 57 in Step 4e, and 58 and 59 with
+calendar schedules (Step 4f, slice 1). Code 37 is unassigned: an
 earlier pre-release gave it to `lease_expired` when that was only the gate's
 log name for a decision. `lease_expired` is now the pod proxy's answer to a
 job; it and the other codes only a job or the controller meets

@@ -1301,6 +1301,17 @@ fn tenant_post(
                 "state": "pending_consent",
                 "generation": 1,
                 "schedule_secs": body["schedule_secs"],
+                // Step 4f: a calendar schedule as the controller shows it.
+                "schedule": match body.get("schedule") {
+                    Some(schedule) if !schedule.is_null() => json!({
+                        "cron": schedule["cron"],
+                        "tz": schedule["tz"],
+                        "missed": body.get("missed").cloned().unwrap_or(json!("run_latest")),
+                        "paused": false,
+                        "rev": 1,
+                    }),
+                    _ => Json::Null,
+                },
                 "workspace": "none",
                 "app_did": app,
                 "created_at": now(),
@@ -1333,6 +1344,7 @@ fn tenant_post(
         }
         ["installations", id, action] => {
             let refuse_consent = st.apps.refuse_consent.take();
+            let st_node = st.node;
             match *action {
                 "consent" => st.apps.consents.push(body.clone()),
                 "cleanup" => st.apps.cleanups.push(body.clone()),
@@ -1359,8 +1371,39 @@ fn tenant_post(
                     inst.view["activated_at"] = json!(now());
                     ok_json(&json!({"state": "active", "workspace": null}))
                 }
+                "schedule" => {
+                    // Step 4f: set, pause or resume a calendar schedule.
+                    if body["node"] != json!(st_node) {
+                        return envelope(403, "forbidden", "request names another node");
+                    }
+                    if inst.view["schedule"].is_null() {
+                        return envelope(409, "schedule_fixed", "no calendar schedule");
+                    }
+                    match body["action"].as_str() {
+                        Some("set") => {
+                            inst.view["schedule"]["cron"] = body["schedule"]["cron"].clone();
+                            inst.view["schedule"]["tz"] = body["schedule"]["tz"].clone();
+                            if let Some(missed) = body.get("missed").filter(|m| !m.is_null()) {
+                                inst.view["schedule"]["missed"] = missed.clone();
+                            }
+                        }
+                        Some("pause") => inst.view["schedule"]["paused"] = json!(true),
+                        Some("resume") => inst.view["schedule"]["paused"] = json!(false),
+                        _ => return envelope(400, "bad_request", "unknown action"),
+                    }
+                    inst.view["schedule"]["rev"] =
+                        json!(inst.view["schedule"]["rev"].as_u64().unwrap_or(1) + 1);
+                    ok_json(&json!({"schedule": inst.view["schedule"]}))
+                }
                 "run" => {
-                    let period = body["period"].as_u64().unwrap_or(0);
+                    // Step 4f: without a period, the current minute of a
+                    // calendar installation; any other must name one.
+                    if body.get("period").is_none() && inst.view["schedule"].is_null() {
+                        return envelope(400, "bad_request", "period is required");
+                    }
+                    let period = body["period"]
+                        .as_u64()
+                        .unwrap_or_else(|| now().as_secs() / 60);
                     let job = format!("{:032x}", 0xab00 + period);
                     if !inst.jobs.iter().any(|j| j["period"] == json!(period)) {
                         inst.jobs.push(json!({

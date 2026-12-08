@@ -216,7 +216,7 @@ fn describe_reads_only_readyz_and_the_signed_configuration() {
     }
     assert_eq!(
         fields.iter().filter(|f| f["guided"] == true).count(),
-        18,
+        21,
         "the guided fields"
     );
 }
