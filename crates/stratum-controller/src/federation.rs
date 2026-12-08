@@ -70,43 +70,50 @@ pub(crate) fn outside_replay_window(created_at: UnixTime, now: UnixTime) -> bool
     now.as_secs().saturating_sub(created_at.as_secs()) > REPLAY_WINDOW_SECS
 }
 
-/// Deletes messages past the retention in short batches, each its own brief
-/// hold of the core lock, then sleeps until the next pass.
+/// Runs [`prune_pass`] now and then every [`PRUNE_INTERVAL`] until
+/// shutdown.
 async fn run_prune(app: App) {
     let shutdown = app.shutdown.subscribe();
     loop {
-        let cutoff = UnixTime::from_secs(app.clock.now().as_secs().saturating_sub(RETENTION_SECS));
-        let (mut inbox, mut outbox) = (0usize, 0usize);
-        loop {
-            let app_clone = app.clone();
-            let pass = tokio::task::spawn_blocking(move || {
-                app_clone.core().store.prune_federation(cutoff, PRUNE_BATCH)
-            })
-            .await;
-            match pass {
-                Ok(Ok((i, o))) => {
-                    inbox += i;
-                    outbox += o;
-                    if i < PRUNE_BATCH && o < PRUNE_BATCH {
-                        break;
-                    }
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "federation prune failed");
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
-        if inbox + outbox > 0 {
-            tracing::info!(inbox, outbox, "pruned federation messages past retention");
-        }
-        prune_memory(&app).await;
+        prune_pass(&app).await;
         tokio::select! {
             () = until_shutdown(shutdown.clone()) => return,
             () = tokio::time::sleep(PRUNE_INTERVAL) => {}
         }
     }
+}
+
+/// One prune pass at the node's clock: messages past [`RETENTION_SECS`],
+/// then the memory request records ([`prune_memory`]), each table in short
+/// batches, each batch its own brief hold of the core lock.
+pub(crate) async fn prune_pass(app: &App) {
+    let cutoff = UnixTime::from_secs(app.clock.now().as_secs().saturating_sub(RETENTION_SECS));
+    let (mut inbox, mut outbox) = (0usize, 0usize);
+    loop {
+        let app_clone = app.clone();
+        let pass = tokio::task::spawn_blocking(move || {
+            app_clone.core().store.prune_federation(cutoff, PRUNE_BATCH)
+        })
+        .await;
+        match pass {
+            Ok(Ok((i, o))) => {
+                inbox += i;
+                outbox += o;
+                if i < PRUNE_BATCH && o < PRUNE_BATCH {
+                    break;
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "federation prune failed");
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if inbox + outbox > 0 {
+        tracing::info!(inbox, outbox, "pruned federation messages past retention");
+    }
+    prune_memory(app).await;
 }
 
 /// Deletes executed memory request records older than

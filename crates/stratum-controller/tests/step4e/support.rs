@@ -88,6 +88,38 @@ impl GrantNode {
             _volume: volume,
         }
     }
+
+    /// Stops the node and starts it again on the same volume and pod, with
+    /// a grant socket directory or without one. The store, and so every
+    /// grant and peer, carries over; the new node's clock starts again at
+    /// the harness's epoch.
+    pub(crate) fn restart(self, grants: Grants) -> Self {
+        let Self {
+            node,
+            grant_dir,
+            _grant_tmp: grant_tmp,
+            _pod: pod,
+            _volume: volume,
+        } = self;
+        node.stop();
+        let dir = grant_dir.clone();
+        let node = Start::new(&volume, &pod)
+            .tune(move |options| {
+                if grants == Grants::Enabled {
+                    options.with_memory_grant_dir(dir)
+                } else {
+                    options
+                }
+            })
+            .run();
+        Self {
+            node,
+            grant_dir,
+            _grant_tmp: grant_tmp,
+            _pod: pod,
+            _volume: volume,
+        }
+    }
 }
 
 /// The administrator adds `peer` with `kinds` and `directions`.

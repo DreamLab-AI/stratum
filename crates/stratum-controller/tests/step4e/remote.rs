@@ -8,7 +8,7 @@ use stratum_node_core::{
 };
 
 use crate::common::{active, admin, operation_body, tenant_a, tenant_b, Node, Resp};
-use crate::peer::{deliver, rows, search, Behaviour, PeerSigner, Signed, StandIn};
+use crate::peer::{block_on, deliver, rows, search, Behaviour, PeerSigner, Signed, StandIn};
 use crate::support::{
     add_peer, apply, create_grant, grant_body, grantee, tenant_get, tenant_post, trusted_peer,
     GrantNode, Grants,
@@ -210,6 +210,26 @@ fn mg30_a_late_answer_is_dropped_and_an_answer_is_read_once() {
         404,
         "an answer unread for ten minutes is gone"
     );
+}
+
+/// The hourly prune, one pass driven at the node's clock: a remote
+/// request unchanged for ten minutes is deleted, and one younger is kept.
+#[test]
+fn the_prune_deletes_a_remote_request_after_ten_minutes() {
+    let a = Asking::start();
+    let node = a.node();
+    let rumor = a.ask(&tenant_a());
+    let held = || node.store().memory_remote_request(&rumor).expect("store");
+
+    node.clock.advance(599);
+    block_on(node.handle().prune_federation_now());
+    assert!(held().is_some(), "kept for ten minutes");
+    assert_eq!(a.status(&tenant_a(), &rumor).json()["state"], "expired");
+
+    node.clock.advance(2);
+    block_on(node.handle().prune_federation_now());
+    assert!(held().is_none(), "deleted after ten minutes");
+    assert_eq!(a.status(&tenant_a(), &rumor).status, 404);
 }
 
 /// The remote route's refusals: egress off, a peer not trusted for

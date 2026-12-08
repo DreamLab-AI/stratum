@@ -6,13 +6,17 @@
 use std::sync::{mpsc, Arc, Mutex};
 
 use serde_json::{json, Value};
-use stratum_node_core::{MemoryAnswerStatus, NostrSecretKey};
+use stratum_node_core::{
+    MemoryAnswerStatus, MemoryRequestEnvelope, NostrSecretKey, RequestPolicy, UnixTime,
+    UnverifiedRequest,
+};
 
 use crate::common::{active, admin, key, operation_body, tenant_a, tenant_b, Node, ORIGIN};
 use crate::peer::{
-    answers, deliver, retrieve, rows, search, Behaviour, Opened, PeerSigner, Signed, StandIn,
+    answers, block_on, deliver, retrieve, rows, search, Behaviour, Opened, PeerSigner, Signed,
+    StandIn,
 };
-use crate::support::{create_grant, grant_body, grantee, revoke, trusted_peer, GrantNode};
+use crate::support::{create_grant, grant_body, grantee, revoke, trusted_peer, GrantNode, Grants};
 
 /// A node with tenant A active, a real peer trusted for memory, A's grant
 /// of `notes` to the grantee on that peer, and A's stand-in grant socket.
@@ -388,6 +392,82 @@ fn mg18_with_egress_off_nothing_is_read_or_answered() {
         &[json!({"path": "federation.egress_enabled", "value": true})],
     );
     assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
+}
+
+/// MG9, the answering side: a node started without `--memory-grant-dir`
+/// keeps the grants it holds but reads nothing. A request under a live
+/// grant answers `unavailable`, audited with reason `disabled` (not
+/// `sidecar`), and no grant socket is asked. Positive control: the same
+/// node, before its restart, answers `ok` through the socket.
+#[test]
+fn mg9_a_node_started_without_grant_sockets_answers_unavailable() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
+    assert_eq!(s.socket.calls().len(), 1, "read with the flag");
+
+    let Granting {
+        g,
+        peer,
+        socket,
+        grant,
+    } = s;
+    let s = Granting {
+        g: g.restart(Grants::Disabled),
+        peer,
+        socket,
+        grant,
+    };
+    // The restarted clock starts at the epoch again: move past the
+    // second the first request was signed in, so this is a new request.
+    s.node().clock.advance(5);
+    assert_eq!(
+        status(&s.ask(&s.search("notes"))),
+        MemoryAnswerStatus::Unavailable
+    );
+    assert_eq!(s.socket.calls().len(), 1, "no grant socket was asked");
+    let last = s.memory_audit().pop().expect("an audit record");
+    assert_eq!(last.0, "memory_grant.refused");
+    assert_eq!(last.1.get("reason").map(String::as_str), Some("disabled"));
+    let held = s
+        .node()
+        .store()
+        .memory_grant(s.grant.parse().expect("grant id"))
+        .expect("store")
+        .expect("the grant is kept");
+    assert_eq!(
+        held.view().state,
+        stratum_node_core::MemoryGrantState::Active
+    );
+}
+
+/// The hourly prune, one pass driven at the node's clock: an executed
+/// request's record is kept for an hour, so a copy inside the signed
+/// request's minute is never run twice, and is deleted after it.
+#[test]
+fn the_prune_forgets_an_executed_request_after_an_hour() {
+    let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
+    let content = Signed::new(&grantee(), &s.search("notes"), s.node().now()).content();
+    let envelope = MemoryRequestEnvelope::parse(&content).expect("an envelope");
+    let event = UnverifiedRequest::parse(envelope.authorization(), &RequestPolicy::new())
+        .expect("a NIP-98 header")
+        .claimed_event_id();
+    let (answered, _) = s.send(content);
+    assert_eq!(answered.len(), 1, "executed once");
+    // Recording the event again succeeds only once its record is gone.
+    let gone = |s: &Granting| {
+        s.node()
+            .store()
+            .record_memory_request_seen(event, UnixTime::from_secs(s.node().now()))
+            .expect("store")
+    };
+
+    s.node().clock.advance(3599);
+    block_on(s.node().handle().prune_federation_now());
+    assert!(!gone(&s), "kept for the hour");
+
+    s.node().clock.advance(2);
+    block_on(s.node().handle().prune_federation_now());
+    assert!(gone(&s), "deleted after the hour");
 }
 
 /// MG21: a grant socket that is absent or reports an error yields

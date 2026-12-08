@@ -673,6 +673,17 @@ impl ServerHandle {
         }
     }
 
+    /// Runs one pass of the federation worker's hourly prune now, at the
+    /// node's clock: delivered and received messages past retention,
+    /// executed memory request records older than an hour, and remote
+    /// memory requests unchanged for ten minutes. The worker itself runs
+    /// only with `--federation-ca-file`; this is the same pass, for tests
+    /// that drive the clock by hand.
+    #[doc(hidden)]
+    pub async fn prune_federation_now(&self) {
+        crate::federation::prune_pass(&self.app).await;
+    }
+
     /// Asks the runner for `GET /v1/info` through the controller's own
     /// runner handle (Step 3b-2), or `None` when the node runs no work. For
     /// diagnostics and tests.
