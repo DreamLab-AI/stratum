@@ -54,3 +54,24 @@ With both fixes, after a restart over existing home directories: eight resident 
 ## Not run
 
 P8 and P9 (each harness lists its servers; a minimal profile), M7 (a protected-namespace write), M8 and D15 to D17 (a real decline, a forced store failure, isolation from a job), S12, T28 to T31, the slot wipe of member directories, the signer under load, the model gateway (not deployed), and meta (not in the image).
+
+## Second pass the same day, and `0.1.0-alpha.11`
+
+More cases were run inside the same workspace, and the faults found were fixed and released as `0.1.0-alpha.11`, which all three nodes then ran (same lock on each, federation six of six again). The tenant runner and the workspace image stayed on alpha.10.
+
+| Case | Observed | Verdict |
+|---|---|---|
+| **P8**, Claude Code only | `claude mcp list`: 20 projected servers, 18 connected. The external HTTPS entry failed on name resolution (a workspace has no resolver; the harness's MCP client did not use the proxy), and one relayed service refused the request because this slot has no token configured. Codex and `OpenCode` started (`--version`); their listings were not taken. | part |
+| **D16** | The recorder was driven with a hook payload written by hand and labelled as a test; no agent declined anything. With the store's socket path wrong: the hook exited 0, the record was in the spool at mode 0600, and the next-prompt line said one record was not yet in the store. | first half passed |
+| D16, the store back | `flush` still reported the record as not stored, although a search found it in the store. The store was a `stratum-memory` from before `0.1.0-alpha.9`, whose answers carry no `success`; the recorder does not count such an answer. | version skew, not a recorder fault |
+| **S12**, limit | An `add` with the skill limit lowered to 0 exited 3 with a message naming the limit, and the index was unchanged. | that part passed |
+| **T29**, part | `stratum-sessions apply` and `list` work on the image's tmux 3.3a. The crate's own tmux tests were not run there. | part |
+| Persistence | The workspace and its eight tabs survived the node's restart for alpha.11; a new attach found them as they were. | observed |
+
+What the pass found:
+
+- **A member's private database in the shared table layout.** `stratum-memory` from alpha.9 treats the `agentbox` layout as a corpus another server governs and makes it read-only. The layout does not say who owns the database. `0.1.0-alpha.11` adds `--own-database`.
+- **Which process serves a member's socket matters more than which image is installed.** On this node one member's socket was served by an older host-run `stratum-memory` bridged to the shared corpus, not by that member's container. Starting an upgraded container on the same path silently moved the member's memory tool to a different, nearly empty database. It was put back within minutes. An upgrade of memory sidecars has to begin by asking each socket what serves it.
+- The test record and its spool file were removed afterwards.
+
+Still not run: a real decline end to end (D15), isolation from a job and another member (D17), M7, M8 against a released sidecar, P9, S12's linking half, T28, T30, T31, the slot wipe of member directories, the gateway and meta.
