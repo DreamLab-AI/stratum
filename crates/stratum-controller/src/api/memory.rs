@@ -37,10 +37,10 @@ use axum::routing::{get, post};
 use axum::{Extension, Router};
 use stratum_node_core::{
     ErrorCode, EventId, FederationDirection, MemoryAnswer, MemoryGrantList, MemoryGrantRequest,
-    MemoryGrantRevokeRequest, MemoryRequestEnvelope, PeerState, RemoteMemoryQueued,
-    RemoteMemoryRequest, RemoteMemoryState, RemoteMemoryView, UnixTime, VerifiedRequest,
-    MAX_FEDERATION_CONTENT_BYTES, MAX_MEMORY_GRANT_LIST, MEMORY_ANSWER_KIND,
-    MEMORY_REMOTE_ANSWERED_SECS, MEMORY_REMOTE_PENDING_SECS, MEMORY_REQUEST_KIND,
+    MemoryGrantRevokeRequest, PeerState, RemoteMemoryQueued, RemoteMemoryRequest,
+    RemoteMemoryState, RemoteMemoryView, UnixTime, VerifiedRequest, MAX_MEMORY_GRANT_LIST,
+    MEMORY_ANSWER_KIND, MEMORY_REMOTE_ANSWERED_SECS, MEMORY_REMOTE_PENDING_SECS,
+    MEMORY_REQUEST_KIND,
 };
 use stratum_signer::wire::FederationWrapRequest;
 use stratum_store::{
@@ -236,14 +236,6 @@ fn remote_error(err: FederationError) -> ApiError {
     }
 }
 
-/// Whether the envelope's content, as it sits in the rumor's JSON, is
-/// within the federation content limit: escaped, not raw, or the double
-/// gift wrap outgrows the signer's request bound.
-fn envelope_fits(envelope: &MemoryRequestEnvelope) -> bool {
-    serde_json::to_string(&envelope.to_content())
-        .is_ok_and(|quoted| quoted.len().saturating_sub(2) <= MAX_FEDERATION_CONTENT_BYTES)
-}
-
 /// The checks of `POST /api/v1/memory/remote` that need `Core`: the
 /// signature and an active member, the stored response, the body, egress,
 /// the peer, the envelope's size and the member's rate.
@@ -283,11 +275,6 @@ fn remote_intent(
     envelope
         .check()
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
-    if !envelope_fits(&envelope) {
-        return Err(ApiError::bad_request(
-            "request content is over the federation content limit once encoded",
-        ));
-    }
     drop(core);
     if !app.memory.member_rate.admit(verified.signer(), now) {
         return Err(ApiError::coded(
@@ -408,9 +395,7 @@ fn remote_status(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response,
 
 #[cfg(test)]
 mod tests {
-    use stratum_node_core::MemoryRequestEnvelope;
-
-    use super::{envelope_fits, grant_in_path, rumor_in_path};
+    use super::{grant_in_path, rumor_in_path};
 
     #[test]
     fn the_grant_identifier_is_64_hex_digits_in_its_place() {
@@ -440,14 +425,5 @@ mod tests {
         ] {
             assert!(rumor_in_path(&bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn an_envelope_fits_by_its_escaped_length() {
-        let plain = MemoryRequestEnvelope::new("Nostr e30=".to_owned(), "x".repeat(1000));
-        assert!(envelope_fits(&plain), "positive control");
-        let escaped = MemoryRequestEnvelope::new("Nostr e30=".to_owned(), "\\".repeat(1024));
-        assert!(escaped.check().is_ok(), "within the raw caps");
-        assert!(!envelope_fits(&escaped));
     }
 }

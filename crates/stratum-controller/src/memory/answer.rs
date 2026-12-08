@@ -36,10 +36,9 @@
 use std::sync::atomic::Ordering;
 
 use stratum_node_core::{
-    verify_request, DidNostr, EventId, ExpectedRequest, MemberState, MemoryAnswer,
-    MemoryAnswerStatus, MemoryRequestBody, MemoryRequestEnvelope, PeerState, RequestPolicy,
-    UnixTime, VerifyRequestError, MAX_FEDERATION_CONTENT_BYTES, MEMORY_ANSWER_KIND,
-    MEMORY_FEDERATED_PATH,
+    fit_memory_answer, verify_request, DidNostr, EventId, ExpectedRequest, MemberState,
+    MemoryAnswer, MemoryAnswerStatus, MemoryRequestBody, MemoryRequestEnvelope, PeerState,
+    RequestPolicy, UnixTime, VerifyRequestError, MEMORY_ANSWER_KIND, MEMORY_FEDERATED_PATH,
 };
 use stratum_signer::wire::FederationWrapRequest;
 use stratum_store::{Actor, MemoryAnswerCommit, MemoryRead, MemoryRefusal, NewOutboxMessage};
@@ -263,74 +262,6 @@ fn decide(app: &App, work: &RequestWork, now: UnixTime) -> Verdict {
     }))
 }
 
-/// The length of an answer's content as it sits in a rumor's JSON: the
-/// content string escaped. It is never less than the raw length.
-fn encoded_len(answer: &MemoryAnswer) -> usize {
-    serde_json::to_string(&answer.to_content())
-        .map_or(usize::MAX, |quoted| quoted.len().saturating_sub(2))
-}
-
-/// Whether an answer fits: its content, escaped, is within the federation
-/// content limit. Escaped, not raw: a raw 4,096 bytes of characters JSON
-/// escapes grows past the signer's 16 KiB request bound once wrapped and
-/// wrapped again, and neither side's signer would take it.
-fn fits(answer: &MemoryAnswer) -> bool {
-    encoded_len(answer) <= MAX_FEDERATION_CONTENT_BYTES
-}
-
-/// Fits an `ok` answer to the content limit (MG20), measured escaped
-/// ([`fits`]). An answer that fits is unchanged. Otherwise `truncated` is
-/// set and something is always removed, so the flag is never untrue:
-/// results are dropped from the end while more than one remains, and a
-/// lone retrieve value still too long is cut to its longest prefix that
-/// fits, on a character boundary, keeping its stored length in
-/// `value_bytes`. A lone result that cannot fit at all is dropped.
-pub(crate) fn fit(answer: MemoryAnswer) -> MemoryAnswer {
-    if answer.status != MemoryAnswerStatus::Ok || fits(&answer) {
-        return answer;
-    }
-    let mut answer = answer;
-    answer.truncated = true;
-    if answer.results.len() > 1 {
-        answer.results.pop();
-        while answer.results.len() > 1 && !fits(&answer) {
-            answer.results.pop();
-        }
-        if fits(&answer) {
-            return answer;
-        }
-    }
-    let Some(mut lone) = answer.results.pop() else {
-        return answer;
-    };
-    let Some(value) = lone.value.take() else {
-        return answer;
-    };
-    lone.value_bytes = lone.value_bytes.or(Some(byte_count(value.len())));
-    answer.results.push(lone);
-    // The longest prefix shorter than the whole whose answer fits: the
-    // encoding grows with the prefix, so a binary search finds it.
-    let ends: Vec<usize> = value.char_indices().map(|(start, _)| start).collect();
-    let try_end = |answer: &mut MemoryAnswer, end: usize| {
-        answer.results[0].value = Some(value[..end].to_owned());
-        fits(answer)
-    };
-    let (mut low, mut high) = (0usize, ends.len().saturating_sub(1));
-    while low < high {
-        let mid = low + (high - low).div_ceil(2);
-        if try_end(&mut answer, ends[mid]) {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    let end = ends.get(low).copied().unwrap_or(0);
-    if end == 0 || !try_end(&mut answer, end) {
-        answer.results.clear();
-    }
-    answer
-}
-
 /// A length or count as stored: `usize` to `u64`, which cannot fail on
 /// the targets the node runs on.
 fn byte_count(n: usize) -> u64 {
@@ -447,7 +378,7 @@ impl RequestWork {
                     .await;
             }
         };
-        let answer = fit(MemoryAnswer {
+        let answer = fit_memory_answer(MemoryAnswer {
             status: MemoryAnswerStatus::Ok,
             truncated: read.truncated,
             results: read.results,
@@ -536,109 +467,10 @@ impl RequestWork {
 #[cfg(test)]
 mod tests {
     use stratum_node_core::{
-        DidNostr, MemoryAnswer, MemoryAnswerStatus, MemoryResult, NostrSecretKey, UnixTime,
-        MAX_FEDERATION_CONTENT_BYTES, MEMORY_ANSWER_KIND,
+        DidNostr, MemoryAnswer, MemoryAnswerStatus, NostrSecretKey, UnixTime, MEMORY_ANSWER_KIND,
     };
 
-    use super::{answer_rumor, fit};
-
-    fn value_result(value: String, value_bytes: Option<u64>) -> MemoryResult {
-        MemoryResult {
-            namespace: "notes".to_owned(),
-            key: "plan".to_owned(),
-            score: None,
-            snippet: None,
-            value: Some(value),
-            value_bytes,
-        }
-    }
-
-    fn snippet_result(index: usize) -> MemoryResult {
-        MemoryResult {
-            namespace: "notes".to_owned(),
-            key: format!("key-{index}"),
-            score: Some(0.5),
-            snippet: Some("s".repeat(300)),
-            value: None,
-            value_bytes: None,
-        }
-    }
-
-    /// MG20: an answer that fits is unchanged; one that does not is cut to
-    /// the limit from the end, with `truncated` set.
-    #[test]
-    fn mg20_an_answer_never_exceeds_the_content_limit() {
-        let small = MemoryAnswer::ok((0..3).map(snippet_result).collect());
-        assert_eq!(fit(small.clone()), small, "positive control: unchanged");
-
-        let big = MemoryAnswer::ok((0..20).map(snippet_result).collect());
-        let fitted = fit(big);
-        assert!(super::encoded_len(&fitted) <= MAX_FEDERATION_CONTENT_BYTES);
-        assert!(fitted.truncated);
-        assert!(!fitted.results.is_empty() && fitted.results.len() < 20);
-        assert_eq!(fitted.results[0].key, "key-0", "dropped from the end");
-    }
-
-    /// A lone retrieve value that escapes past the limit is cut, not
-    /// dropped, and keeps its stored length.
-    #[test]
-    fn mg20_a_lone_value_too_long_once_escaped_is_cut_not_dropped() {
-        let answer = MemoryAnswer::ok(vec![value_result("\u{1}é".repeat(1000), None)]);
-        assert!(answer.to_content().len() > MAX_FEDERATION_CONTENT_BYTES);
-        let fitted = fit(answer);
-        assert!(super::encoded_len(&fitted) <= MAX_FEDERATION_CONTENT_BYTES);
-        assert!(fitted.truncated);
-        assert_eq!(fitted.results.len(), 1, "the value is kept");
-        let kept = fitted.results[0].value.as_deref().expect("value");
-        assert!(!kept.is_empty() && kept.len() < 3000);
-        assert_eq!(
-            fitted.results[0].value_bytes,
-            Some(3000),
-            "the stored length"
-        );
-
-        let cut = MemoryAnswer {
-            status: MemoryAnswerStatus::Ok,
-            truncated: true,
-            results: vec![value_result("\"".repeat(3000), Some(9000))],
-        };
-        let fitted = fit(cut);
-        assert!(super::encoded_len(&fitted) <= MAX_FEDERATION_CONTENT_BYTES);
-        assert_eq!(fitted.results[0].value_bytes, Some(9000), "the sidecar's");
-    }
-
-    /// MG20: snippets made of characters JSON escapes fit measured
-    /// escaped, and the flag is true exactly when something went.
-    #[test]
-    fn mg20_escaped_snippets_are_dropped_until_the_encoding_fits() {
-        // A quote is two bytes in the content and four once the content
-        // is itself a JSON string: six such snippets fit raw, not encoded.
-        let heavy = |index: usize| MemoryResult {
-            snippet: Some("\"".repeat(300)),
-            ..snippet_result(index)
-        };
-        let answer = MemoryAnswer::ok((0..6).map(heavy).collect());
-        assert!(
-            answer.to_content().len() <= MAX_FEDERATION_CONTENT_BYTES,
-            "raw fits"
-        );
-        assert!(super::encoded_len(&answer) > MAX_FEDERATION_CONTENT_BYTES);
-        let fitted = fit(answer);
-        assert!(super::encoded_len(&fitted) <= MAX_FEDERATION_CONTENT_BYTES);
-        assert!(fitted.truncated);
-        assert!(fitted.results.len() < 6);
-        assert_ne!(fitted.results.len(), 0);
-
-        // One byte over once "false" becomes "true" would fit whole: a
-        // result still goes, so `truncated` is not untrue.
-        let mut edge = MemoryAnswer::ok(vec![snippet_result(0), snippet_result(1)]);
-        while super::encoded_len(&edge) <= MAX_FEDERATION_CONTENT_BYTES {
-            edge.results[1].key.push('k');
-        }
-        let fitted = fit(edge);
-        assert!(fitted.truncated);
-        assert_eq!(fitted.results.len(), 1);
-    }
+    use super::answer_rumor;
 
     #[test]
     fn the_answer_rumor_names_the_asker_and_the_request() {
