@@ -6,6 +6,13 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # basic-toml is unmaintained and has no fixed release. It is pulled only at
+    # build time, by the `age` crate's translation macros (i18n-embed-fl, via
+    # i18n-config), to read age's own bundled message files. No Stratum input
+    # reaches it. Drop this entry when age moves off i18n-config's use of it.
+    "RUSTSEC-2026-0374",
+]
 
 [licenses]
 version = 2
@@ -18,6 +25,9 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
+    # webpki-roots: Mozilla's root certificate list, shipped as data in the
+    # client for TLS to a public origin. A permissive data licence.
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "Unicode-3.0",
