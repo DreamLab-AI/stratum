@@ -16,10 +16,13 @@
 #    /run/sidecars, writes every registry server and the pinned skills into
 #    each harness (`stratum-skills project`), and checks every skill in the
 #    background (report in /workspace/.stratum/skills-check.md).
-# 5. Seeds the default 8-tab tmux layout (4 monitoring: System, Sessions,
-#    Activity, Federation + 4 work: alpha, beta, gamma, delta) on first
-#    attach without disturbing existing sessions or ad-hoc user tabs on
-#    reconnect.
+# 5. Opens the declared tabs on first attach (`stratum-sessions apply`:
+#    /etc/stratum/sessions.toml, with the member's own
+#    /workspace/.stratum-auth/sessions.toml over it; by default 4
+#    monitoring tabs, System, Sessions, Activity, Federation, and 4 work
+#    tabs, alpha, beta, gamma, delta) without disturbing existing sessions
+#    or ad-hoc user tabs on reconnect. An image without `stratum-sessions`
+#    seeds the same eight tabs imperatively, as before.
 
 set -euo pipefail
 
@@ -30,6 +33,7 @@ AUTH_ROOT="/workspace/.stratum-auth"
 EGRESS_SOCK="/run/egress/egress.sock"
 MEMORY_SOCK="/run/memory/memory.sock"
 BRIDGE_BIN="/usr/local/bin/stratum-ws-bridge"
+SESSIONS_BIN="/usr/local/bin/stratum-sessions"
 
 export HOME="/home/stratum"
 export TERM="${TERM:-xterm-256color}"
@@ -265,19 +269,9 @@ if [ -f "$TMUX_CONF" ]; then
   TMUX_ARGS+=(-f "$TMUX_CONF")
 fi
 
-# 4. Seed default 8-tab layout if session does not exist yet
-if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
-  # Tab 0: System (systemscape or top)
-  if [ -x /usr/local/bin/systemscape ]; then
-    SYS_CMD="exec /usr/local/bin/systemscape"
-  else
-    SYS_CMD="exec top"
-  fi
-  tmux "${TMUX_ARGS[@]}" new-session -d -s "$SESSION" -n "System" -c /workspace \
-    "${PROXY_ENV_ARGS[@]}" "/bin/bash -lc '$SYS_CMD || exec $SHELL_BIN'"
-  tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:0" @stratum-owned 1
-
-  # Export terminal, proxy & auth env globally into the tmux server for all windows/panes
+# Terminal, proxy and auth environment, set globally in the tmux server for
+# every window and pane. Needs a running server.
+push_tmux_environment() {
   tmux -u -S "$TMUX_SOCK" set-environment -g COLORTERM "truecolor"
   tmux -u -S "$TMUX_SOCK" set-environment -g LANG "C.UTF-8"
   tmux -u -S "$TMUX_SOCK" set-environment -g LC_ALL "C.UTF-8"
@@ -310,6 +304,49 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   if [ "${TMPDIR:-}" ]; then
     tmux -S "$TMUX_SOCK" set-environment -g TMPDIR "$TMPDIR"
   fi
+}
+
+# 4. Tabs, when the session does not exist yet. The declared layout is
+# applied by `stratum-sessions apply`, which creates the session and its tabs
+# and never ends a running one. A member's own declaration that is refused
+# does not stop the attach: the node's default is applied and the reason is
+# in the log and in `stratum-sessions list`.
+if [ -x "$SESSIONS_BIN" ] && ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
+  # A new tmux server takes its global environment from the process that
+  # starts it, so everything exported above reaches the first tabs. The
+  # memory socket is the one name the seeding sets without exporting.
+  export STRATUM_MEMORY_SOCKET="$MEMORY_SOCK"
+  # A server that is already running (an attach to a second session name)
+  # takes this attach's values before its tabs start.
+  if tmux -S "$TMUX_SOCK" list-sessions >/dev/null 2>&1; then
+    push_tmux_environment
+  fi
+  SESSIONS_ARGS=(--socket "$TMUX_SOCK" --session "$SESSION")
+  if [ -f "$TMUX_CONF" ]; then
+    SESSIONS_ARGS+=(--config "$TMUX_CONF")
+  fi
+  if ! "$SESSIONS_BIN" "${SESSIONS_ARGS[@]}" apply >/tmp/stratum-sessions-apply.log 2>&1; then
+    echo "stratum-sessions apply reported a failure; see /tmp/stratum-sessions-apply.log" >&2
+  fi
+  if tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
+    push_tmux_environment
+  fi
+fi
+
+# Fallback: an image without `stratum-sessions`, or an apply that left no
+# session. Seeds the same eight tabs imperatively.
+if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
+  # Tab 0: System (systemscape or top)
+  if [ -x /usr/local/bin/systemscape ]; then
+    SYS_CMD="exec /usr/local/bin/systemscape"
+  else
+    SYS_CMD="exec top"
+  fi
+  tmux "${TMUX_ARGS[@]}" new-session -d -s "$SESSION" -n "System" -c /workspace \
+    "${PROXY_ENV_ARGS[@]}" "/bin/bash -lc '$SYS_CMD || exec $SHELL_BIN'"
+  tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:0" @stratum-owned 1
+
+  push_tmux_environment
 
   # Tab 1: Sessions (workspace tab overview & switcher)
   SESS_CMD="while :; do clear; echo '=== Stratum Workspace Sessions ==='; tmux -S $TMUX_SOCK list-windows -t $SESSION -F '  #I: #W  (#{window_panes} panes)  cmd=#{pane_current_command}  #{?window_active,[active],}'; echo; echo 'Harnesses: claude | codex | agy | opencode --standalone --auto'; echo 'Memory MCP: $([ -S $MEMORY_SOCK ] && echo connected || echo unavailable)  |  Egress Proxy: $([ -S $EGRESS_SOCK ] && echo allowlist-active || echo offline)'; sleep 3; done"

@@ -302,18 +302,20 @@ A node whose one operator works in their workspace all day (the machine an Agent
 | Cache | A per-slot directory at `/cache` for cargo, npm, uv and pip caches and temporary build files, outside the fixed-size slot | `STRATUM_WORKSPACE_CACHE_ROOT` |
 | Member skill store | A per-slot directory at `/var/lib/stratum-skills-member`, writable by the member, for skills added on the running node; unreviewed, and with no size limit. See [Adding a skill on a running node](#adding-a-skill-on-a-running-node) | `STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT` |
 | Check | Inside the worker, every skill is judged against what is really there: commands on `PATH`, each sidecar end to end, each MCP server's `initialize` and `tools/list`, credentials. The report is `/workspace/.stratum/skills-check.md` | `stratum-skills check` |
+| Tabs | The tmux tabs a workspace opens, declared in one file and applied on attach without ending a running tab. A member reorders, disables and adds tabs in a file of their own in `/workspace/.stratum-auth`. Built, not run on a host | `deploy/workspace/sessions.toml`, `stratum-sessions apply`, [`stratum-sessions`](../docs/crates/stratum-sessions.md) |
 
 ### Building it
 
 On an Agentbox host (the bundler reads its `/nix/store`), with this repository checked out:
 
 ```sh
-cargo build --release --target x86_64-unknown-linux-musl -p stratum-skills -p stratum-egress -p stratum-floor
+cargo build --release --target x86_64-unknown-linux-musl -p stratum-skills -p stratum-egress -p stratum-floor -p stratum-sessions
 B=target/x86_64-unknown-linux-musl/release
 $B/stratum-skills build --source /opt/agentbox/skills --catalogue deploy/skills/catalogue.toml --out <store>
 $B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/Dockerfile.workspace.workhorse \
-  --out <ctx> --binary $B/stratum-ws-bridge --binary $B/stratum-skills --binary $B/stratum-floor \
-  --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml --etc deploy/workspace/tmux.conf --etc deploy/workspace/stratum-workspace-attach.sh
+  --out <ctx> --binary $B/stratum-ws-bridge --binary $B/stratum-skills --binary $B/stratum-floor --binary $B/stratum-sessions \
+  --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml --etc deploy/workspace/tmux.conf --etc deploy/workspace/sessions.toml \
+  --etc deploy/workspace/stratum-workspace-attach.sh
 ```
 
 `stratum-skills build` leaves out a catalogued skill it cannot carry (no `SKILL.md`, an unreadable file), prints `skipped <name>: <why>` on standard error and still exits 0; add `--strict` to make the first such skill fail the build.
