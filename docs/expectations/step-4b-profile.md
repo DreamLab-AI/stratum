@@ -14,7 +14,7 @@ Left out, with where it goes:
 
 | Left out | Goes to |
 |---|---|
-| `stratum-sessions` and declarative tabs (D09) | Its own slice of Step 4b. |
+| `stratum-sessions` and declarative tabs (D09) | Its own slice of Step 4b, since built: [declared workspace tabs](step-4b-sessions.md). |
 | A hub per member with that member's credentials | With the D05 package contract. The alpha.9 hub is node-shared, for a single-operator node. |
 | Harness plugins installed from the skill store | Open under D15. |
 | A Rust writer for a shared memory corpus | Gated on the conformance suite (D16 item 6). |
