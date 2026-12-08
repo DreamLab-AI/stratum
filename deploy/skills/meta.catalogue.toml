@@ -1,0 +1,121 @@
+# Catalogue entries for meta's own six skills (https://github.com/gitkb/meta,
+# MIT), for a node that turns on multi-repo workspaces
+# (docs/multi-repo-workspaces.md). They are kept apart from catalogue.toml
+# because their text is not in the Agentbox skill source that catalogue is
+# built from: `stratum-skills build` takes one catalogue and one source
+# directory, and an entry whose directory is missing is reported as broken
+# (and fails a `--strict` build). A node that wants them builds its store
+# from both:
+#
+#   cat deploy/skills/catalogue.toml deploy/skills/meta.catalogue.toml > <catalogue>
+#   cp -r <meta checkout at the pinned commit>/claude-plugin/skills/meta-* <source>/
+#   stratum-skills build --source <source> --catalogue <catalogue> --out <store>
+#
+# The image built with WITH_META=1 keeps the same six directories, from the
+# commit it was built from, at /usr/local/share/meta/skills, so the text can
+# be taken from the image instead of a checkout.
+#
+# NOT YET BUILT INTO A STORE (contract case MR19). The names are the six
+# skill directories in meta's source at commit
+# 40b48fcd5086cd7e0a51403132539cca0aa6f8b7. `action = "keep"` carries each
+# one as upstream wrote it: its text still describes `meta init skills`,
+# which a Stratum workspace does not use (the store and the projector place
+# skills), and plugin installs, which need the egress allowlist. None is
+# Tier 0: they are found with `skills_search`, and only matter in a
+# directory that has a `.meta.yaml`.
+
+[[skill]]
+name = "meta-workspace"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["meta", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "The .meta.yaml format, tags, nested meta repositories and the pull-only primary checkout."
+
+[[skill]]
+name = "meta-git"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["meta", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Cloning, updating, committing and recovering across repositories with `meta git`."
+
+[[skill]]
+name = "meta-exec"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["meta", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Running one command in every selected repository with `meta exec`."
+
+[[skill]]
+name = "meta-plugins"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["meta", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "How meta finds and starts plugins, including those a workspace carries in `.meta/plugins/`."
+
+[[skill]]
+name = "meta-worktree"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["meta", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Worktree sets with `meta git worktree`; in Stratum they go under /workspace/meta-sets."
+
+[[skill]]
+name = "meta-safety"
+action = "keep"
+merge_into = ""
+class = "toolchain"
+tier0 = false
+commands = ["meta", "git"]
+python = []
+node = []
+sidecars = []
+mcp = []
+credentials = []
+egress_hosts = []
+rewrites = []
+notes = "Checking dependents and committing before a change that spans repositories."

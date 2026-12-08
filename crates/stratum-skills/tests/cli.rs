@@ -478,3 +478,256 @@ fn the_member_store_variable_reaches_check_and_project() {
         n.path("member/notes")
     );
 }
+
+// ---- tool-filter (contract cases MR2, MR4, MR5, MR6) ----------------------
+
+/// A stand-in MCP server: appends every line it receives to the file named
+/// by its first argument, answers `initialize`, `tools/list` (three tools)
+/// and `tools/call`, and exits 7 when its input ends.
+const FAKE_SERVER: &str = r#"log="$1"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"capabilities":{}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"look"},{"name":"save"},{"name":"brand_new"}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ran"}]}}\n' "$id" ;;
+  esac
+done
+exit 7
+"#;
+
+const TOOL_GROUPS: &str = "schema = \"stratum-tool-groups/1\"\n\n\
+    [group.read]\ntools = [\"look\"]\n\n[group.write]\ntools = [\"save\"]\n";
+
+struct Filtered {
+    tmp: tempfile::TempDir,
+}
+
+impl Filtered {
+    fn new(groups: &str) -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(tmp.path().join("groups.toml"), groups).expect("groups");
+        fs::write(tmp.path().join("server.sh"), FAKE_SERVER).expect("server");
+        Self { tmp }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.tmp.path().join(name).to_string_lossy().into_owned()
+    }
+
+    /// Runs `tool-filter` with `flags`, then the stand-in server after
+    /// `--`, feeding it `input` and closing its input.
+    fn run(&self, flags: &[&str], env: &[(&str, &str)], input: &str) -> Output {
+        use std::io::Write as _;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_stratum-skills"));
+        cmd.args(["tool-filter", "--tools", &self.path("groups.toml")])
+            .args(flags)
+            .args(["--", "sh", &self.path("server.sh"), &self.path("seen.log")])
+            .env_remove("RUST_BACKTRACE")
+            .env_remove("RUST_LIB_BACKTRACE")
+            .env_remove("STRATUM_TEST_FILTER_NEEDS")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().expect("run stratum-skills tool-filter");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write the input");
+        child.wait_with_output().expect("wait")
+    }
+
+    /// What the stand-in server received.
+    fn seen(&self) -> String {
+        fs::read_to_string(self.path("seen.log")).unwrap_or_default()
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// MR2, MR5, MR6, through the real binary and a real child process.
+#[test]
+fn tool_filter_hides_and_refuses_what_is_not_granted_and_ends_as_the_server_does() {
+    let node = Filtered::new(TOOL_GROUPS);
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"save","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"look","arguments":{}}}"#,
+        "\n",
+        "this is not json\n",
+    );
+    let out = node.run(&["--grant", "read"], &[], input);
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "the server's own exit status, once our input ended: {}",
+        text(&out.stderr)
+    );
+    let answers: Vec<serde_json::Value> = text(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a JSON line"))
+        .collect();
+    let by_id = |id: u64| {
+        answers
+            .iter()
+            .find(|a| a["id"] == id)
+            .unwrap_or_else(|| panic!("no answer to {id}: {answers:?}"))
+    };
+    assert_eq!(
+        by_id(2)["result"]["tools"],
+        serde_json::json!([{"name": "look"}]),
+        "the listing holds the granted tool alone"
+    );
+    assert_eq!(by_id(3)["result"]["isError"], true, "the refusal");
+    assert!(
+        by_id(3)["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("`save`") && t.contains("`write`")),
+        "{:?}",
+        by_id(3)
+    );
+    assert_eq!(by_id(4)["result"]["content"][0]["text"], "ran");
+    assert!(
+        answers.iter().any(|a| a["error"]["code"] == -32700),
+        "the line that is not JSON is answered: {answers:?}"
+    );
+
+    let seen = node.seen();
+    assert!(
+        !seen.contains("save") && !seen.contains("not json"),
+        "the refused call and the bad line never reached the server:\n{seen}"
+    );
+    assert_eq!(
+        seen.lines().count(),
+        3,
+        "initialize, the listing, one call:\n{seen}"
+    );
+    assert!(seen.contains(r#""name":"look""#), "{seen}");
+
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("no group names") && stderr.contains("brand_new"),
+        "the unlisted tool is named: {stderr}"
+    );
+}
+
+/// MR4: nothing is started on a bad grant, a bad file or a missing variable.
+#[test]
+fn tool_filter_refuses_to_start_the_server_on_a_bad_grant_file_or_environment() {
+    let node = Filtered::new(TOOL_GROUPS);
+    let out = node.run(&["--grant", "raed"], &[], "");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("names no group"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let out = node.run(
+        &["--grant", "read", "--need-env", "STRATUM_TEST_FILTER_NEEDS"],
+        &[],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("STRATUM_TEST_FILTER_NEEDS"),
+        "{}",
+        text(&out.stderr)
+    );
+    let out = node.run(
+        &["--grant", "read", "--need-env", "STRATUM_TEST_FILTER_NEEDS"],
+        &[("STRATUM_TEST_FILTER_NEEDS", "")],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "an empty value is not a value");
+
+    let bad = Filtered::new(&TOOL_GROUPS.replace("\"save\"", "\"look\""));
+    let out = bad.run(&["--grant", "read"], &[], "");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("in group"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    for n in [&node, &bad] {
+        assert_eq!(n.seen(), "", "the server was never started");
+    }
+
+    // With the variable set, the server starts and ends as usual.
+    let out = node.run(
+        &["--grant", "read", "--need-env", "STRATUM_TEST_FILTER_NEEDS"],
+        &[("STRATUM_TEST_FILTER_NEEDS", "/somewhere")],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
+}
+
+/// MR5: `--audit` and `--check`.
+#[test]
+fn tool_filter_audit_compares_the_server_with_the_file_and_check_reads_the_file_alone() {
+    let node = Filtered::new(TOOL_GROUPS);
+    let out = node.run(&["--audit"], &[], "");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("offers 3 tool(s)") && stdout.contains("lists 2"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("offered and in no group: brand_new"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("listed and not offered"), "{stdout}");
+
+    let exact = Filtered::new(
+        &TOOL_GROUPS.replace("tools = [\"save\"]", "tools = [\"save\", \"brand_new\"]"),
+    );
+    let out = exact.run(&["--audit"], &[], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("tool groups match the server"));
+
+    let more = Filtered::new(&TOOL_GROUPS.replace(
+        "tools = [\"save\"]",
+        "tools = [\"save\", \"brand_new\", \"gone\"]",
+    ));
+    let out = more.run(&["--audit"], &[], "");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("listed and not offered: gone"));
+
+    let fresh = Filtered::new(TOOL_GROUPS);
+    let out = run(
+        &[
+            "tool-filter",
+            "--tools",
+            &fresh.path("groups.toml"),
+            "--grant",
+            "read",
+            "--check",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.starts_with("tool groups ok: 2 group(s), 2 tool(s), sha256 ")
+            && stdout.trim_end().ends_with("granted: read (1 tool(s))"),
+        "{stdout}"
+    );
+    assert_eq!(fresh.seen(), "", "`--check` starts nothing");
+}
