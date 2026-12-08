@@ -68,6 +68,14 @@ Left out, with where it goes:
 | F2 | The runner refuses to start on a floor file that is missing, empty, over 64 KiB, not a regular file, or writable by group or others, and never prints its content. | tests |
 | F3 | In a real workspace the harness loads the floor in a session and a subagent, and the member cannot change or unmount it. | host |
 
+## Member skill store (`stratum-runner`, `stratum-skills`)
+
+| # | Expectation | Checked by |
+|---|---|---|
+| S1 | With a member skill root set, each workspace container has its own slot's directory read-write at the member store path and the variable naming it; no other member's directory is mounted there; a job container has neither; nothing else about the container changes. | tests |
+| S2 | A member skill that takes a reviewed skill's name is refused by `add`, and one written into the store directly is hidden and reported: the reviewed skill is the one served. | tests |
+| S3 | In a real workspace, a skill added with `stratum-skills add` is found by `skills_search` there within a minute, and is still found after the workspace is restarted. | host |
+
 ## Shared memory
 
 | # | Expectation | Checked by |

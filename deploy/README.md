@@ -300,6 +300,7 @@ A node whose one operator works in their workspace all day (the machine an Agent
 | Profile | Features that depend on a service on the node (the hub's servers, a shared memory), each with the servers, hooks, settings and instruction text it adds. Applied on attach under an ownership ledger; a feature whose service does not answer is left out whole and reported | `deploy/workhorse/profile.toml`, `stratum-skills project --profile`, [`stratum-skills`](../docs/crates/stratum-skills.md) |
 | Hub | A host daemon that runs stdio MCP servers and serves them over Unix sockets in the sidecar directory, so the credentials stay on the host. Shared servers answer at `http://stratum-hub:9720/<name>/mcp`; a stateful server gets its own socket and one process per connection | `stratum-hub`, `deploy/host/stratum-hub.service`, `deploy/examples/hub.example.toml`, [`stratum-hub`](../docs/crates/stratum-hub.md) |
 | Cache | A per-slot directory at `/cache` for cargo, npm, uv and pip caches and temporary build files, outside the fixed-size slot | `STRATUM_WORKSPACE_CACHE_ROOT` |
+| Member skill store | A per-slot directory at `/var/lib/stratum-skills-member`, writable by the member, for skills added on the running node; unreviewed, and with no size limit. See [Adding a skill on a running node](#adding-a-skill-on-a-running-node) | `STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT` |
 | Check | Inside the worker, every skill is judged against what is really there: commands on `PATH`, each sidecar end to end, each MCP server's `initialize` and `tools/list`, credentials. The report is `/workspace/.stratum/skills-check.md` | `stratum-skills check` |
 
 ### Building it
@@ -355,7 +356,15 @@ stratum-skills remove <name>
 
 `add` refuses a directory with no `SKILL.md`, a name the reviewed store already has, a link that leaves the directory and a file over 64 MiB. Requirements come from `requires_tools: ["…"]` and its sibling keys in the `SKILL.md` front matter, or from what the audit finds where a key is absent. A `stratum-skills serve` that was started with the same variable (or `--member-store`) lists the skill within 30 seconds, with `"origin": "member"`, and loads it under a one-line notice that nobody reviewed it. A member skill never replaces a reviewed one, is never pinned into a harness and adds nothing to the egress allowlist.
 
-Not built yet: the runner does not mount a member store into a workspace or set the variable there, so today this needs the operator to provide both a writable directory and the variable where `serve` runs. It has not had a host run. Details, the threat model and the known limits are in [`stratum-skills`](../docs/crates/stratum-skills.md#skills-added-at-run-time).
+To give each workspace a member store, as root make one directory per slot under a root of your choosing, each owned by the tenant-mapped 65532 and mode 0700 (`<member-skills-root>/<slot>`, for every slot: the runner does not make them), add the root to the tenant env file and recreate the runner with `deploy/tenant-compose.defaults.yml`:
+
+```sh
+STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT=/var/lib/stratum-skills-member
+```
+
+Each workspace container then has its own slot's directory read-write at `/var/lib/stratum-skills-member` and `STRATUM_SKILLS_MEMBER_STORE` set to that path, so `stratum-skills add <skill dir>` in a pane needs nothing else, and the `stratum-skills` MCP server every harness starts reads it. A job container gets neither, and one member's directory is never mounted into another member's workspace. A workspace that was already running gets the mount when it is next recreated. Leave the variable unset and nothing changes.
+
+Three things to know before turning it on. Nothing limits the store's size: it is member-writable, persistent and bounded only by the filesystem the root is on, so put the root on a filesystem of its own if that matters. A slot's wipe does not empty it: empty `<member-skills-root>/<slot>` before the slot goes to another member. And this has not had a host run: the runner's mount and variable are covered by tests, while a skill added inside a real workspace being found there and surviving a restart is still to be observed. Details, the threat model and the known limits are in [`stratum-skills`](../docs/crates/stratum-skills.md#skills-added-at-run-time) and [`stratum-runner`](../docs/crates/stratum-runner.md#member-skill-store).
 
 ### Growing a slot
 

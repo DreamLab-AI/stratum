@@ -25,6 +25,20 @@ Before a job's signing window is opened, the runner reads the limits the kernel 
 
 The runner refuses to start when the path is not absolute, or the file is missing, is not a regular file, is a symlink, is empty, is over 64 KiB, or is writable by group or others. It never reads the content into a log or an error. Nothing else about the container changes: read-only root, `no-new-privileges`, dropped capabilities and network `none` stay as they are. A member cannot alter or unmount the file because the mount is read-only and the workspace user is 65532 without capabilities. `--workspace-floor-check-path <path>` names where the runner itself sees the file when it runs in a container (the override `deploy/tenant-compose.floor.yml` binds it at `/run/floor/floor.md`, and `STRATUM_WORKSPACE_FLOOR_CHECK_PATH` carries that path); the checks run there while the mount source stays the host path, and errors name both. It is ignored when the floor file is empty. Through a bind mount the runner sees a symlink's target, so the symlink refusal holds only when the runner examines the host path directly; under Compose the operator's root-owned mode 0644 file is what guards it, and the size, emptiness, regular-file and mode checks still hold. The check runs once at start, so a file changed to something unsafe afterwards is not noticed until the next start. The decline recorder that would store a `DECLINED:` report in the tenant's store is not built; the floor carries only the text.
 
+## Member skill store
+
+`--workspace-member-skills-root <host path>` (Compose variable `STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT`, empty means off) names a host directory holding one directory per slot, `<root>/<slot>`. The runner bind-mounts that slot's directory read-write into the slot's `workspace/1` container at `/var/lib/stratum-skills-member` and sets `STRATUM_SKILLS_MEMBER_STORE` to that path in the container's environment, so `stratum-skills add`, `remove` and `serve` there use it as the [member store](stratum-skills.md#skills-added-at-run-time). A job container never gets the mount or the variable, and the path is outside `/workspace`, so a job granted the slot does not see it. With the option off the worker is created exactly as before, with no environment.
+
+The directories follow the cache and credential roots: root makes `<root>/<slot>` in advance for every slot, owned by the tenant-mapped 65532 and mode 0700. The runner does not create or examine them, and refuses only a path that is not absolute or contains `..`. A worker mounts the directory of its own slot and no other, and a slot has one owner, so one member's store is never mounted into another member's workspace.
+
+What it does not do:
+
+- **No size limit.** The cache and credential roots have no quota mechanism to reuse, and this adds none. The store is member-writable and persistent, bounded only by the host filesystem the root is on (`stratum-skills add` refuses a single file over 64 MiB, but a member can write the directory directly). An operator who needs a bound puts the root on a filesystem of its own.
+- **No mount options.** The Engine's bind mounts take no `nosuid`, `nodev` or `noexec`, so none is set. The worker's hardening is unchanged and covers the first two: with `no-new-privileges` a set-user-ID file gains nothing, and user 65532 with every capability dropped cannot make a device node. `noexec` would be wrong here, because a skill may carry scripts that a harness runs from the store.
+- **Not emptied by a wipe.** Wiping a slot empties the slot's filesystem only. Before a slot goes to another member, the operator empties `<root>/<slot>`, as for the cache and credential directories; otherwise the next member starts with the previous member's unreviewed skills.
+
+A running worker keeps its mounts and environment until it is recreated. This has not had a host run.
+
 ## Routes on `runner.sock`
 
 | Route | Answer | Refusals |
