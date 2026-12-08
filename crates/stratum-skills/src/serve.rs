@@ -11,7 +11,8 @@
 //! - `skills_load(name, file?)`: the skill's `SKILL.md` (or one file inside
 //!   the skill), stamped with its digest and provenance. Refused for a skill
 //!   that is unavailable, with the reason.
-//! - `skills_list(include_unavailable?)`: every skill and whether it works.
+//! - `skills_list(include_unavailable?)`: every skill and whether it works,
+//!   and, with a member store, how many skills and bytes that store holds.
 //!
 //! Every result says whether the skill is `reviewed` or `member` (made on
 //! this node, reviewed by nobody), and loading a member skill puts a notice
@@ -39,6 +40,7 @@ use crate::build::STORE_MOUNT;
 use crate::catalogue::{IndexEntry, Origin};
 use crate::check::{probe_command, probe_sidecar};
 use crate::layer::{self, Layered};
+use crate::member::{self, Usage};
 
 const AVAILABILITY_TTL: Duration = Duration::from_secs(30);
 const DESCRIPTION_CHARS: usize = 400;
@@ -75,6 +77,9 @@ struct Server {
     corpus: Corpus,
     /// The member index as last read, to tell when it changes.
     member_seen: Option<String>,
+    /// What the member store held when its index was last read; `None`
+    /// when there is no member store.
+    member_usage: Option<Usage>,
     cache: Option<(Instant, BTreeMap<String, Vec<String>>)>,
 }
 
@@ -95,6 +100,7 @@ fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
 
 impl Corpus {
     fn new(layered: Layered) -> Self {
+        let clashes = layered.clash_lines();
         let mut docs = Vec::new();
         let mut df: HashMap<String, f64> = HashMap::new();
         for layer::Layer { entry, store } in layered.skills {
@@ -127,13 +133,6 @@ impl Corpus {
             .map(|(t, d)| (t, ((n - d + 0.5) / (d + 0.5) + 1.0).ln()))
             .collect();
         let avg_len = docs.iter().map(|d| d.len).sum::<f64>() / n;
-        let clashes = layered
-            .clashes
-            .iter()
-            .map(|name| {
-                format!("{name}: the member store also has a skill of this name; the reviewed one is used")
-            })
-            .collect();
         Self {
             docs,
             idf,
@@ -169,6 +168,7 @@ impl Server {
             sidecars: sidecars.to_path_buf(),
             corpus: Corpus::new(layered),
             member_seen: member.and_then(member_index_text),
+            member_usage: member.and_then(member::usage),
             cache: None,
         })
     }
@@ -188,6 +188,7 @@ impl Server {
             log_member_store(&layered);
             self.corpus = Corpus::new(layered);
             self.member_seen = now;
+            self.member_usage = member::usage(member);
         }
     }
 
@@ -348,7 +349,11 @@ impl Server {
                 })
             })
             .collect();
-        self.with_clashes(json!({ "skills": skills }))
+        let mut result = json!({ "skills": skills });
+        if let Some(usage) = self.member_usage {
+            result["member_store"] = json!(usage);
+        }
+        self.with_clashes(result)
     }
 
     /// `result` with a `clashes` list, when there is a clash to show.

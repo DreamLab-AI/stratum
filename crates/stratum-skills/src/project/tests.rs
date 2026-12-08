@@ -1,8 +1,6 @@
 use std::collections::BTreeSet;
 use std::os::unix::net::UnixListener;
 
-use std::fmt::Write as _;
-
 use super::*;
 use crate::edit::Desired;
 
@@ -117,6 +115,8 @@ const WRITTEN: [&str; 9] = [
 struct Fx {
     dir: tempfile::TempDir,
     home: PathBuf,
+    /// The member store handed to the projector, when a test configures one.
+    member: Option<PathBuf>,
 }
 
 impl Fx {
@@ -131,7 +131,11 @@ impl Fx {
             r#"{"version":1,"skills":[]}"#,
         )
         .expect("index");
-        Self { dir, home }
+        Self {
+            dir,
+            home,
+            member: None,
+        }
     }
 
     fn seeded() -> Self {
@@ -183,10 +187,11 @@ impl Fx {
                 registry: &self.dir.path().join("registry.json"),
                 profile: profile.map(|_| profile_path.as_path()),
                 store: &self.dir.path().join("store"),
+                member_store: self.member.as_deref(),
                 ledger: &self.dir.path().join("ledger.json"),
                 report: Some(&report),
             },
-            available: &[],
+            usable: &|skill| !skill.commands.iter().any(|c| c == "absent-tool"),
             reach,
         })
     }
@@ -1391,5 +1396,462 @@ fn h4_the_parents_we_made_are_recorded_in_the_ledger_and_survive_a_second_run() 
     assert_eq!(
         fx.read(".claude/settings.json").replace([' ', '\n'], ""),
         "{}"
+    );
+}
+
+// ---- member skills (S6, S7, S8) ------------------------------------------------
+
+const LINK_PROFILE: &str = "schema = \"stratum-profile/1\"\n\n[skills]\nmember = \"link\"\n";
+const PLAIN_PROFILE: &str = "schema = \"stratum-profile/1\"\n";
+const NOTHING_NEEDED: &str =
+    "requires_tools: []\nrequires_sidecars: []\nrequires_mcp: []\nrequires_credentials: []\n";
+/// The fixture's `usable` answers "no" for a skill that needs this command.
+const NEEDS_ABSENT: &str = "requires_tools: [\"absent-tool\"]\nrequires_sidecars: []\nrequires_mcp: []\nrequires_credentials: []\n";
+
+impl Fx {
+    /// A fixture whose reviewed store carries `pinned` (Tier 0) and `alpha`.
+    fn with_reviewed_skills() -> Self {
+        use crate::build::{self, Broken};
+        use crate::catalogue::{Action, Entry};
+        let fx = Self::new();
+        let src = fx.dir.path().join("src");
+        let entries: Vec<Entry> = [("pinned", true), ("alpha", false)]
+            .into_iter()
+            .map(|(name, tier0)| {
+                fs::create_dir_all(src.join(name)).expect("mkdir");
+                fs::write(
+                    src.join(name).join("SKILL.md"),
+                    format!("---\nname: {name}\ndescription: reviewed\n---\n"),
+                )
+                .expect("write");
+                Entry {
+                    name: name.into(),
+                    action: Action::Keep,
+                    merge_into: String::new(),
+                    class: "prompt".into(),
+                    tier0,
+                    commands: vec![],
+                    sidecars: vec![],
+                    mcp: vec![],
+                    credentials: vec![],
+                    egress_hosts: vec![],
+                    rewrites: vec![],
+                }
+            })
+            .collect();
+        build::build(&src, &entries, &fx.dir.path().join("store"), Broken::Stop).expect("build");
+        fx
+    }
+
+    fn member_dir(&self) -> PathBuf {
+        self.dir.path().join("member")
+    }
+
+    /// Adds a member skill, as `stratum-skills add` would.
+    fn add_member(&self, name: &str, front_matter: &str) {
+        let dir = self.dir.path().join("work").join(name);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: made here\n{front_matter}---\n"),
+        )
+        .expect("write");
+        member::add(
+            &member::Stores {
+                reviewed: &self.dir.path().join("store"),
+                member: &self.member_dir(),
+            },
+            &dir,
+            None,
+            "2026-12-08T10:00:00Z",
+            member::Limits::default(),
+        )
+        .expect("add");
+    }
+
+    /// Everything in the four skill directories: `<dir>/<name> -> <target>`
+    /// for a link, `<dir>/<name>/` for a real directory.
+    fn skill_dirs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for rel in SKILL_DIRS {
+            let Ok(entries) = fs::read_dir(self.home.join(rel)) else {
+                continue;
+            };
+            for e in entries.filter_map(Result::ok) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                out.push(match fs::read_link(e.path()) {
+                    Ok(to) => format!("{rel}/{name} -> {}", to.display()),
+                    Err(_) => format!("{rel}/{name}/"),
+                });
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The managed skills block, as written into `CLAUDE.md`.
+    fn skills_block(&self) -> String {
+        let text = self.read(".claude/CLAUDE.md");
+        let from = text.find(SKILLS_BEGIN).expect("block begins");
+        let to = text.find(SKILLS_END).expect("block ends") + SKILLS_END.len();
+        text[from..to].to_owned()
+    }
+
+    /// Every written file, the report and the skill directories.
+    fn everything(&self) -> (Vec<(String, String)>, String, Vec<String>) {
+        (
+            self.snapshot(),
+            fs::read_to_string(self.dir.path().join("report.json")).expect("report"),
+            self.skill_dirs(),
+        )
+    }
+}
+
+/// The block the projector wrote for this reviewed store before member
+/// stores existed.
+fn block_before() -> String {
+    format!(
+        "{SKILLS_BEGIN}\n## Skills in this workspace\n\n\
+         1 skills are pinned here (pinned). 1 more are approved for this node: \
+         find them with the `skills_search` tool and load one with `skills_load` before \
+         following it. `skills_list` shows which work in this workspace and why others do not.\n\
+         {SKILLS_END}"
+    )
+}
+
+fn pinned_links(fx: &Fx) -> Vec<String> {
+    let store = fx.dir.path().join("store");
+    let mut links: Vec<String> = SKILL_DIRS
+        .iter()
+        .map(|rel| format!("{rel}/pinned -> {}", store.join("pinned").display()))
+        .collect();
+    links.sort();
+    links
+}
+
+#[test]
+fn s6_without_a_member_store_the_projection_is_what_it_was() {
+    let fx = Fx::with_reviewed_skills();
+    let out = fx.run(None, &[]);
+    assert_eq!(out.linked, ["pinned"]);
+    assert_eq!(fx.skills_block(), block_before());
+    assert_eq!(fx.skill_dirs(), pinned_links(&fx));
+    let report = fx.report();
+    assert!(report.get("member_skills").is_none(), "{report}");
+    assert_eq!(report["notes"], serde_json::json!([]));
+    let want = fx.everything();
+
+    // A path with no store at it (what the workspace image has where
+    // nothing is mounted) projects exactly the same, under either profile.
+    let empty = fx.dir.path().join("empty");
+    fs::create_dir_all(&empty).expect("mkdir");
+    for (what, path) in [
+        ("empty", empty),
+        ("missing", fx.dir.path().join("never/made")),
+    ] {
+        let mut with = Fx::with_reviewed_skills();
+        with.member = Some(path);
+        with.run(None, &[]);
+        assert_eq!(with.skills_block(), block_before(), "{what}");
+        assert_eq!(with.skill_dirs(), pinned_links(&with), "{what}");
+        assert_eq!(with.report(), fx.report(), "{what}");
+        assert_eq!(
+            with.read(".claude/CLAUDE.md"),
+            fx.read(".claude/CLAUDE.md"),
+            "{what}"
+        );
+        with.run(Some(LINK_PROFILE), &[]);
+        assert_eq!(with.skill_dirs(), pinned_links(&with), "{what}, link");
+        assert_eq!(with.skills_block(), block_before(), "{what}, link");
+        assert!(with.report().get("member_skills").is_none(), "{what}, link");
+    }
+    fx.run(None, &[]);
+    assert_eq!(fx.everything(), want, "and a second run changes nothing");
+}
+
+#[test]
+fn s7_no_member_skill_is_linked_unless_the_profile_says_so() {
+    for profile in [
+        None,
+        Some(PLAIN_PROFILE),
+        Some("schema = \"stratum-profile/1\"\n\n[skills]\nmember = \"search\"\n"),
+    ] {
+        let mut fx = Fx::with_reviewed_skills();
+        fx.add_member("notes", NOTHING_NEEDED);
+        fx.member = Some(fx.member_dir());
+        // A link into the member store, as an earlier run under an opt-in
+        // would have left, and a directory of the owner's own.
+        let stale = fx.home.join(".claude/skills/notes");
+        fs::create_dir_all(stale.parent().expect("parent")).expect("mkdir");
+        symlink(fx.member_dir().join("notes"), &stale).expect("link");
+        let own = fx.home.join(".codex/skills/notes");
+        fs::create_dir_all(&own).expect("mkdir");
+        fs::write(own.join("SKILL.md"), "mine").expect("write");
+
+        let out = fx.run(profile, &[]);
+        assert_eq!(out.linked, ["pinned"], "{profile:?}");
+        let mut want = pinned_links(&fx);
+        want.push(".codex/skills/notes/".to_owned());
+        want.sort();
+        assert_eq!(fx.skill_dirs(), want, "{profile:?}");
+        assert_eq!(
+            fs::read_to_string(own.join("SKILL.md")).expect("read"),
+            "mine",
+            "the owner's directory is untouched"
+        );
+        assert_eq!(
+            fx.report()["member_skills"],
+            serde_json::json!({"mode": "search", "linked": [], "unavailable": []}),
+            "{profile:?}"
+        );
+        let block = fx.skills_block();
+        assert!(
+            block.contains("1 skills are pinned here (pinned). 1 more are approved for this node:"),
+            "member skills are not counted as pinned or approved: {block}"
+        );
+        assert!(
+            block.contains(
+                "Skills made on this node, which its administrator has not reviewed, are found \
+                 by the same search and are marked `origin: member`.\n"
+            ),
+            "{block}"
+        );
+        assert!(!block.contains("notes"), "{block}");
+        let first = fx.everything();
+        fx.run(profile, &[]);
+        assert_eq!(fx.everything(), first, "a second run changes nothing");
+    }
+}
+
+#[test]
+fn s8_under_the_opt_in_usable_member_skills_are_linked_and_named_as_unreviewed() {
+    let mut fx = Fx::with_reviewed_skills();
+    fx.add_member("notes", NOTHING_NEEDED);
+    fx.add_member("needy", NEEDS_ABSENT);
+    fx.member = Some(fx.member_dir());
+    let out = fx.run(Some(LINK_PROFILE), &[]);
+
+    assert_eq!(
+        out.linked,
+        ["pinned"],
+        "the pinned list is reviewed skills only"
+    );
+    assert_eq!(out.unavailable_tier0, Vec::<String>::new());
+    let mut want = pinned_links(&fx);
+    want.extend(
+        SKILL_DIRS
+            .iter()
+            .map(|rel| format!("{rel}/notes -> {}", fx.member_dir().join("notes").display())),
+    );
+    want.sort();
+    assert_eq!(
+        fx.skill_dirs(),
+        want,
+        "needy cannot work here and is not linked"
+    );
+    assert!(
+        fx.home.join(".claude/skills/notes/SKILL.md").is_file(),
+        "the link resolves to the stored skill"
+    );
+    assert_eq!(
+        fx.report()["member_skills"],
+        serde_json::json!({"mode": "link", "linked": ["notes"], "unavailable": ["needy"]})
+    );
+    let block = fx.skills_block();
+    assert!(
+        block.contains("1 skills are pinned here (pinned). 1 more are approved for this node:"),
+        "{block}"
+    );
+    assert!(
+        block.contains(
+            "Also linked here, made on this node and not reviewed by its administrator: notes. \
+             Check what such a skill asks for before you follow it."
+        ),
+        "{block}"
+    );
+    assert_eq!(
+        fx.read(".codex/AGENTS.md")
+            .matches("not reviewed by its administrator: notes.")
+            .count(),
+        1,
+        "Codex is told too"
+    );
+
+    let first = fx.everything();
+    fx.run(Some(LINK_PROFILE), &[]);
+    assert_eq!(fx.everything(), first, "a second run changes nothing");
+}
+
+#[test]
+fn s8_a_removed_skill_or_a_withdrawn_opt_in_takes_the_links_away() {
+    let mut fx = Fx::with_reviewed_skills();
+    fx.add_member("notes", NOTHING_NEEDED);
+    fx.add_member("other", NOTHING_NEEDED);
+    fx.member = Some(fx.member_dir());
+    fx.run(Some(LINK_PROFILE), &[]);
+    assert_eq!(fx.skill_dirs().len(), 12, "{:?}", fx.skill_dirs());
+    assert!(
+        fx.skills_block()
+            .contains("not reviewed by its administrator: notes, other. "),
+        "{}",
+        fx.skills_block()
+    );
+
+    member::remove(&fx.member_dir(), "other").expect("remove");
+    fx.run(Some(LINK_PROFILE), &[]);
+    let dirs = fx.skill_dirs();
+    assert_eq!(dirs.len(), 8, "{dirs:?}");
+    assert!(!dirs.iter().any(|d| d.contains("other")), "{dirs:?}");
+    assert!(
+        fx.skills_block()
+            .contains("not reviewed by its administrator: notes. "),
+        "the block names what is linked now: {}",
+        fx.skills_block()
+    );
+
+    // The opt-in is withdrawn: by a profile without it, and by no profile.
+    fx.run(Some(PLAIN_PROFILE), &[]);
+    assert_eq!(fx.skill_dirs(), pinned_links(&fx));
+    assert!(!fx.skills_block().contains("notes"));
+    fx.run(Some(LINK_PROFILE), &[]);
+    assert_eq!(fx.skill_dirs().len(), 8);
+    fx.run(None, &[]);
+    assert_eq!(fx.skill_dirs(), pinned_links(&fx));
+    assert_eq!(
+        fx.report()["member_skills"]["mode"],
+        "search",
+        "no profile means no opt-in"
+    );
+}
+
+#[test]
+fn s8_a_member_skill_hidden_by_a_reviewed_name_is_not_linked_and_is_reported() {
+    let mut fx = Fx::with_reviewed_skills();
+    fx.add_member("notes", NOTHING_NEEDED);
+    // `add` refuses a reviewed name, so write the clashes into the index by
+    // hand, as a member with write access to the store could.
+    let path = fx.member_dir().join("index.json");
+    let mut index: Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+    let skills = index["skills"].as_array_mut().expect("skills");
+    for name in ["pinned", "alpha"] {
+        let mut usurper = skills[0].clone();
+        usurper["name"] = name.into();
+        usurper["tier0"] = true.into();
+        usurper["origin"] = "reviewed".into();
+        skills.push(usurper);
+    }
+    fs::write(&path, index.to_string()).expect("write");
+    for name in ["pinned", "alpha"] {
+        symlink("sha256/whatever", fx.member_dir().join(name)).expect("link");
+    }
+    fx.member = Some(fx.member_dir());
+    // A member link already sitting under the reviewed skill's name.
+    let squat = fx.home.join(".claude/skills/pinned");
+    fs::create_dir_all(squat.parent().expect("parent")).expect("mkdir");
+    symlink(fx.member_dir().join("pinned"), &squat).expect("link");
+
+    let out = fx.run(Some(LINK_PROFILE), &[]);
+    assert_eq!(out.linked, ["pinned"]);
+    let dirs = fx.skill_dirs();
+    let store = fx.dir.path().join("store");
+    for rel in SKILL_DIRS {
+        assert!(
+            dirs.contains(&format!(
+                "{rel}/pinned -> {}",
+                store.join("pinned").display()
+            )),
+            "pinned is the reviewed skill in {rel}: {dirs:?}"
+        );
+        assert!(
+            !dirs.iter().any(|d| d.starts_with(&format!("{rel}/alpha"))),
+            "alpha is reviewed and not Tier 0, so nothing links it: {dirs:?}"
+        );
+    }
+    assert_eq!(
+        fx.report()["member_skills"]["linked"],
+        serde_json::json!(["notes"])
+    );
+    let notes = fx.report()["notes"].clone();
+    assert_eq!(
+        notes.as_array().expect("notes").len(),
+        2,
+        "one line per clash and nothing else: {notes}"
+    );
+    for name in ["pinned", "alpha"] {
+        let line = format!(
+            "member store: {name}: the member store also has a skill of this name; the reviewed one is used"
+        );
+        assert!(
+            notes
+                .as_array()
+                .expect("notes")
+                .contains(&line.as_str().into()),
+            "{notes}"
+        );
+        assert!(
+            out.advisories().contains(&line),
+            "shown on the attach log too"
+        );
+    }
+}
+
+#[test]
+fn s8_something_of_the_owners_under_a_member_skills_name_is_left_and_reported() {
+    let mut fx = Fx::with_reviewed_skills();
+    fx.add_member("notes", NOTHING_NEEDED);
+    fx.member = Some(fx.member_dir());
+    let own = fx.home.join(".codex/skills/notes");
+    fs::create_dir_all(&own).expect("mkdir");
+    fs::write(own.join("SKILL.md"), "mine").expect("write");
+    let elsewhere = fx.home.join(".gemini/skills/notes");
+    fs::create_dir_all(elsewhere.parent().expect("parent")).expect("mkdir");
+    symlink("/somewhere/else", &elsewhere).expect("link");
+
+    fx.run(Some(LINK_PROFILE), &[]);
+    let dirs = fx.skill_dirs();
+    assert!(
+        dirs.contains(&".codex/skills/notes/".to_owned()),
+        "{dirs:?}"
+    );
+    assert!(
+        dirs.contains(&".gemini/skills/notes -> /somewhere/else".to_owned()),
+        "{dirs:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(own.join("SKILL.md")).expect("read"),
+        "mine"
+    );
+    assert!(
+        !fx.dir.path().join("home/.codex/skills.retired").exists()
+            && !fx.home.join(".codex/skills.retired").exists(),
+        "only a reviewed skill's name retires a directory"
+    );
+    let notes = fx.report()["notes"].clone();
+    for rel in [".codex/skills", ".gemini/skills"] {
+        let line = format!(
+            "member skill notes not linked in {rel}: the owner already has something of that name there"
+        );
+        assert!(
+            notes
+                .as_array()
+                .expect("notes")
+                .contains(&line.as_str().into()),
+            "{notes}"
+        );
+    }
+    assert_eq!(notes.as_array().expect("notes").len(), 2, "{notes}");
+}
+
+#[test]
+fn s8_an_opt_in_with_no_member_store_named_says_so() {
+    let fx = Fx::with_reviewed_skills();
+    let out = fx.run(Some(LINK_PROFILE), &[]);
+    assert_eq!(fx.skill_dirs(), pinned_links(&fx));
+    assert_eq!(fx.skills_block(), block_before());
+    assert!(fx.report().get("member_skills").is_none());
+    assert_eq!(
+        out.advisories(),
+        ["the profile links member skills, but no member store is configured"]
     );
 }

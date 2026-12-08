@@ -13,15 +13,17 @@ A Stratum workspace is a hardened container a member attaches to. `stratum-skill
 | `audit <root>` | Records, per skill under `<root>`, the commands, MCP servers, endpoints, packages, host paths and credential variables it appears to need. The output feeds a reviewed table; nothing installs from it. |
 | `closure <paths>` | Lists the Nix runtime closure an image must carry. |
 | `build --source --catalogue --out [--strict]` | Makes the content-addressed skill store from the reviewed catalogue. A skill that cannot be carried is left out and reported; `--strict` fails at the first one. |
-| `check` | Decides, inside a workspace, which skills can work there (commands on `PATH`, sidecar sockets, MCP servers that answer, credential variables set). |
+| `check [--member-store <dir>]` | Decides, inside a workspace, which skills can work there (commands on `PATH`, sidecar sockets, MCP servers that answer, credential variables set). Where there is a member store its skills are checked too, and every skill says its origin. |
 | `serve [--member-store <dir>]` | The Tier 1 discovery MCP server (`skills_search`, `skills_load`, `skills_list`) over stdio, over the reviewed store and, when one is named, the member store. |
-| `add <dir> [--name] [--store] [--member-store]` | Adds one skill directory to the member store on a running node, unreviewed. Described under [Skills added at run time](#skills-added-at-run-time). |
+| `add <dir> [--name] [--store] [--member-store] [--member-max-bytes] [--member-max-skills]` | Adds one skill directory to the member store on a running node, unreviewed. Exits 3, adding nothing, when the store would grow past a limit. Described under [Skills added at run time](#skills-added-at-run-time). |
 | `remove <name> [--member-store]` | Removes a skill from the member store. It cannot touch the reviewed store. |
 | `project` | On every attach: writes the registry, the profile's features and the pinned skills into every harness. Described below. |
 | `profile check --profile <file> [--mcp <registry>]` | Validates a profile offline (schema, names, unknown keys, clashes) and prints its sha256. Exit status is non-zero on any error. |
 | `bundle` | Stages the workhorse workspace image's build context from the tools on the host's `PATH`. |
 
-`project` flags: `--home`, `--mcp` (the registry), `--store`, `--sidecars`, `--state` (the ledger), and two optional ones, `--profile <file>` and `--report <file>`.
+`project` flags: `--home`, `--mcp` (the registry), `--store`, `--sidecars`, `--state` (the ledger), and three optional ones, `--profile <file>`, `--report <file>` and `--member-store <dir>`.
+
+**Exit status.** 0 on success, 1 on any failure, 2 for a command line clap rejects, and 3 from `add` alone when the member store is full.
 
 ## The workspace profile
 
@@ -29,6 +31,9 @@ One TOML document declares the workspace's agent environment as a list of **feat
 
 ```toml
 schema = "stratum-profile/1"
+
+[skills]                                    # optional
+member = "search"                           # "search" (default) | "link": see Skills, below
 
 [[feature]]
 name = "shared-memory"                      # [a-z0-9][a-z0-9-]{0,62}; "registry" is reserved
@@ -130,19 +135,21 @@ Things the projector does not do, stated so they are not mistaken for guarantees
 
 ## The report
 
-`--report <file>` writes JSON with the schema `stratum-projection-report/1`: the sha256 of the profile and the registry, one entry per feature (`applied` or `omitted`, with each unanswered requirement and the unset `env` names), every clash, everything left alone because the owner got there first, and notes. It has no timestamp.
+`--report <file>` writes JSON with the schema `stratum-projection-report/1`: the sha256 of the profile and the registry, one entry per feature (`applied` or `omitted`, with each unanswered requirement and the unset `env` names), every clash, everything left alone because the owner got there first, and notes. It has no timestamp. Where there is a member store it also has `member_skills`: the `mode` the profile asked for, and the member skills `linked` and `unavailable`; a member skill hidden by a reviewed name is a line in `notes`.
 
 ## Skills
 
 `project` also links each available Tier 0 skill into every harness's skill directory as a link into the read-only store, moves a real directory with a catalogued skill's name aside to `<dir>.retired/` (never deletes it), and keeps one short managed block in the two instruction files that says how to find the rest.
 
+Skills in the [member store](#skills-added-at-run-time) are not linked. A profile can ask for them to be, with `[skills] member = "link"`; what that does, and what it gives up, is under [`check` and `project`](#check-and-project).
+
 ## Skills added at run time
 
 The reviewed store is made by `build` from the catalogue, shipped to the host and mounted read-only. A second, **member store** can be layered over it for skills made on the node, for instance by a harness or a skill-authoring tool inside a workspace. It has the same layout (`sha256/<hex>/` trees, a link per name, `index.json` in the same format) and no `egress-allowlist.txt`.
 
-Its location is `--member-store <dir>` on `serve`, `add` and `remove`, or the environment variable `STRATUM_SKILLS_MEMBER_STORE` when the flag is absent. With neither, `serve` reads the reviewed store alone, as before, and `add` and `remove` stop with an error. A location that names nothing, an empty directory or something that is not a directory is served as no member store.
+Its location is `--member-store <dir>` on `serve`, `check`, `project`, `add` and `remove`, or the environment variable `STRATUM_SKILLS_MEMBER_STORE` when the flag is absent. With neither, `serve`, `check` and `project` read the reviewed store alone, as before, and `add` and `remove` stop with an error. There is a member store at a location when it holds an `index.json` file. A location that names nothing, an empty directory or something that is not a directory is no member store, and `serve`, `check` and `project` then write and answer exactly what they do with none named.
 
-In a workspace, the runner provides it when the node sets `--workspace-member-skills-root` ([`stratum-runner`](stratum-runner.md#member-skill-store)): that slot's directory is mounted read-write at `/var/lib/stratum-skills-member` and the variable names that path. The registry in `deploy/workhorse/mcp.json` also starts `serve` with `--member-store /var/lib/stratum-skills-member`, so a harness that gives its MCP servers a reduced environment still reads the store; on a node without the mount that path is an empty directory in the image and nothing changes.
+In a workspace, the runner provides it when the node sets `--workspace-member-skills-root` ([`stratum-runner`](stratum-runner.md#member-skill-store)): that slot's directory is mounted read-write at `/var/lib/stratum-skills-member` and the variable names that path. The registry in `deploy/workhorse/mcp.json` also starts `serve` with `--member-store /var/lib/stratum-skills-member`, so a harness that gives its MCP servers a reduced environment still reads the store; on a node without the mount that path is an empty directory in the image and nothing changes. The attach script gives `check` and `project` no such flag: they find the store through the variable, which the runner sets only where it mounts one.
 
 ### A build that skips a broken skill
 
@@ -162,9 +169,70 @@ The name is the directory's name, or `--name`. A changed skill of the same name 
 
 **Requirements.** `build` does not derive requirements; it copies them from the reviewed catalogue. `add` has no catalogue, so for each of `requires_tools`, `requires_sidecars`, `requires_mcp` and `requires_credentials` it uses the list stated in the `SKILL.md` front matter, written the way the store writes it (`requires_tools: ["ffmpeg", "jq"]`, on one line), and where a key is absent it uses what `audit` finds: commands, MCP servers and credential variables. `audit` cannot find sidecars, so those are empty unless stated. The stored `SKILL.md` carries the result, as a reviewed skill's does.
 
-**Refused**, with nothing written: a name that is not a skill name (below); a name the reviewed store already has; a reviewed store whose index cannot be read (the clash could not be ruled out); no `SKILL.md`; a link that points outside the directory (a link that stays inside is copied as the file it points to); a file larger than the build's 64 MiB limit (which `build` silently leaves out of a reviewed skill); a stated requirement list that is not a one-line list of plain names; a directory that cannot be walked.
+**Refused**, with nothing written and exit status 1: a name that is not a skill name (below); a name the reviewed store already has; a reviewed store whose index cannot be read (the clash could not be ruled out); no `SKILL.md`; a link that points outside the directory (a link that stays inside is copied as the file it points to); a file larger than the build's 64 MiB limit (which `build` silently leaves out of a reviewed skill); a stated requirement list that is not a one-line list of plain names; a directory that cannot be walked.
 
 **Skill names** are now checked by one rule everywhere, the catalogue included: 1 to 64 bytes, starting with an ASCII letter or digit, then letters, digits, `.`, `_` or `-`, and not `sha256`, `index.json` or `egress-allowlist.txt`. All 128 catalogue names already satisfy it.
+
+### The size limit
+
+`add` holds the member store to two limits:
+
+| Limit | Flag | Variable, when the flag is absent | Default |
+|---|---|---|---|
+| Bytes of skill trees | `--member-max-bytes <n>` | `STRATUM_SKILLS_MEMBER_MAX_BYTES` | 268,435,456 (256 MiB) |
+| Skills in the index | `--member-max-skills <n>` | `STRATUM_SKILLS_MEMBER_MAX_SKILLS` | 256 |
+
+Each is a whole number. `0` admits nothing; there is no value that means "no limit". A variable that is set and is not a whole number stops `add` with an error (exit 1) and is never read as the default. An empty variable counts as unset.
+
+**What is measured.** Bytes are the lengths of the regular files under the store's `sha256/` directory, added up: every tree on disk, including one the index no longer names (left by an interrupted `add`, or put there some other way). It is length, not disk blocks, and links are not followed. The index and the name links are not counted. Skills are the entries in `index.json`.
+
+**When.** After the skill has been read and addressed, and inside the same `flock` that serialises `add` and `remove`, so the numbers cannot move between the measurement and the write. Two `add`s started together that each fit and do not fit together end with exactly one stored.
+
+**The rule.** `add` refuses when it would leave the store both larger than it is and over a limit. So on a store that is already over a limit (the limit was lowered, or something was written directly), a skill can still be replaced by a smaller one, replacing a skill is never refused for the count, and adding identical content again is still `unchanged`. `remove` is never refused.
+
+**The refusal** writes no tree, link or index, prints one line on standard error and exits **3**:
+
+```text
+Error: the member store is full: with big it would hold 5282 bytes, and the limit is 3000 (--member-max-bytes or STRATUM_SKILLS_MEMBER_MAX_BYTES); it holds 1143 bytes in 1 skill(s) now; nothing was added; `stratum-skills remove <name>` makes room
+```
+
+While a replacement is being made, the old and the new tree are both on disk for a moment; the limit is on what is left afterwards.
+
+**What it is not.** The limits are read by the `add` the member runs, from that member's own command line and environment, and the member can write the directory without `add` at all. They stop an honest author, or a skill-authoring tool in a loop, from filling the host filesystem by accident. They are not a quota a member cannot exceed; that takes a filesystem quota on the member skill root, which the runner does not set (M3).
+
+`skills_list` reports what the store holds as `"member_store": {"skills": n, "bytes": n}`, measured when the server last read the member index, and `check` reports the same (below). Neither reports the limits, because a limit given to `add` by flag is not known to them.
+
+### `check` and `project`
+
+Both read the member store through the same code as `serve` (`src/layer.rs`), so the three agree: a skill's origin is the store it was read from, a member skill with a reviewed skill's name is hidden and reported, a member skill is never Tier 0, and a member index that cannot be read is reported and ignored while the reviewed skills carry on.
+
+**`check`**, where there is a member store:
+
+- probes and judges member skills exactly as reviewed ones, sharing each probe;
+- gives every skill an `origin` (`reviewed` or `member`) in the JSON report and an `origin` column in the Markdown one, and a member skill its `added` time in the JSON;
+- adds `member_store` to the JSON report (`skills`, `bytes`, `clashes`, `notes`) and a "Member store" section to the Markdown one, which says how many of the skills listed are member-made and unreviewed, what the store holds, and one line per hidden or left-out skill.
+
+Without a member store none of these appear: the report has the keys and the Markdown the text it had before. `check` still exits 0 whatever it finds.
+
+**`project`** does not link member skills into a harness's skill folder unless the profile asks:
+
+```toml
+[skills]
+member = "link"     # default "search"
+```
+
+The reason it is a choice, and off by default: a skill linked into a harness's folder is loaded by the harness itself. It does not pass through `skills_load`, so it does not carry the unreviewed notice (M4), and the harness shows it beside the pinned, reviewed skills. D15 makes the profile the one declaration of what the projector writes, so the profile is where that is accepted. The profile is the node administrator's file; the shipped workhorse profile does not set it.
+
+| | `member = "search"`, or no `[skills]` table, or no profile | `member = "link"` |
+|---|---|---|
+| Member skills in harness skill folders | None. | Each one that can work here (its commands, sidecars and credential variables are present; the same test as Tier 0), as a link to `<member store>/<name>`. |
+| A link into the member store already in a skill folder | Removed. | Removed unless it is one of the links wanted now. |
+| The managed instruction block | Says that skills made on the node are unreviewed, found by the same search and marked `origin: member`. Names none. | Names the linked ones as made on the node and not reviewed by its administrator. |
+| Report `member_skills` | `{"mode": "search", "linked": [], "unavailable": []}` | The names linked, and those that cannot work here. |
+
+In both modes the "pinned" and "approved" counts in the block are reviewed skills only, a member skill hidden by a reviewed name is a `member store: …` line in the report's notes and on the attach log, and a real directory in a skill folder is retired only for a *reviewed* skill's name. Under `link`, something of the owner's that already has a member skill's name in a folder (a directory, or a link elsewhere) is left alone and reported. `link` with no member store named is reported and links nothing.
+
+A link into the member store is treated as the projector's own, as a link into the reviewed store always was. A member who wants a skill of theirs in a harness folder on a node that has not opted in keeps a real directory there; the projector does not touch that.
 
 ### Provenance
 
@@ -175,21 +243,22 @@ Readers decide `origin` from **which store an entry was read from**, never from 
 - `skills_search` and `skills_list` results carry `origin`, and `added` for a member skill.
 - `skills_load` of a member skill starts with one line, `> Notice: <name> is a member-made skill, added on this node at <time> and not reviewed by its administrator. …`, followed by the usual stamp, which names the file's real path. A reviewed skill loads exactly as before.
 - A member skill with a reviewed skill's name is hidden. The name is listed under `clashes` in every `skills_search` and `skills_list` result and logged on the server's standard error. `add` refuses to create such a skill; this covers an index written some other way, or a reviewed skill that arrived later.
+- A member index entry that names a requirement which is not a plain name (letters, digits, `.`, `_`, `+`, `-`, at most 64 bytes: what `add` itself writes) is left out and reported, by `serve`, `check` and `project` alike. Those strings go on to probes and into reports, and the index is a file a member can write.
 - A member index that is missing means no member skills. One that cannot be read or parsed is logged and ignored, and the reviewed skills are served.
 
 A running `serve` re-reads the member index, when its text has changed, in the same recompute that refreshes availability, at most every 30 seconds. An added or removed skill therefore appears or goes without a restart, up to 30 seconds later.
 
 ### Threat model
 
-Whoever can run `add` can also write the member store directly, so its contents are untrusted every time they are read, and the checks in `add` are not a barrier against the member. They stop an honest author or tool from storing something broken, oversized, misnamed or pulled in through a stray link, and from carrying a provenance line that claims review. What holds whatever the store contains: a member skill cannot replace or pass as a reviewed one, is never Tier 0, adds nothing to the egress allowlist, and loads with the notice.
+Whoever can run `add` can also write the member store directly, so its contents are untrusted every time they are read, and the checks in `add` are not a barrier against the member. They stop an honest author or tool from storing something broken, oversized, misnamed or pulled in through a stray link, from filling the store past its limits, and from carrying a provenance line that claims review. What holds whatever the store contains: a member skill cannot replace or pass as a reviewed one in `serve`, `check` or `project`, is never Tier 0, adds nothing to the egress allowlist, loads with the notice, and is in no harness's skill folder by the projector's hand unless the node's profile says `member = "link"`.
 
 Nothing inspects what a member skill says. A skill is instructions to an agent, and an unreviewed one can ask for anything the workspace already allows; the notice and the `origin` field are what the agent and the member have to go on.
 
 ### Known limits
 
-- **M1. `check` and `project` read only the reviewed store.** A member skill is not in the `check` report and is never linked into a harness's skill directory. It is reachable through the MCP server alone.
+- **M1. A linked member skill carries no notice in the harness.** Under `[skills] member = "link"` the harness loads the skill from its own folder. The only statements that it is unreviewed are the managed block in `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` and the stored `provenance: member:<name>`; Antigravity and `OpenCode` have no instruction file from the projector, so there the front matter is all there is. Links are made on attach: a skill added later is linked at the next attach, and one removed leaves a dangling link until then. Every usable member skill is linked, up to the store's limit of skills, and a harness that reads every skill's description at start pays for each. If the member store stops being named to `project` at all, links it made earlier stay, dangling.
 - **M2. Derived requirements are guesses.** `audit` matches patterns. It can name a command a skill only mentions, which makes the skill unavailable until the author states the list (`requires_tools: []`), and it can miss one, which makes the skill look available where it will not work. A member skill's `requires_mcp` is recorded and, as for reviewed skills, not probed by `serve`.
-- **M3. No limit on the store as a whole.** Only the 64 MiB per-file limit applies. Nothing caps the number of skills or their total size, and a hard link to a file outside the directory is not detected. The runner's mount adds no quota either: the store is bounded only by the host filesystem its root is on.
+- **M3. The size limit is not a quota.** `add` enforces it on itself ([above](#the-size-limit)); a member can pass a larger limit or write the directory directly. It counts file lengths, so a sparse file counts in full and a hard link is counted once per name. A hard link to a file outside a skill directory is still not detected by `add`. The runner's mount adds no quota: against a member who means to, the store is bounded only by the host filesystem its root is on.
 - **M4. The notice is on `skills_load` only.** A harness that reads a file from the member store directly sees no notice; the stored front matter does say `provenance: member:<name>`.
 - **M5. Up to 30 seconds, and only for a server that was given the store.** A `serve` started without the member store never sees it. The registry shipped in `deploy/workhorse/mcp.json` passes the fixed path the runner mounts it at; a registry of the operator's own must pass the flag too, or rely on the environment variable reaching the server.
 - **M6. The lock is advisory.** It serialises `add` and `remove`. A process that writes the store without them is not serialised, and the lock file is never removed.
@@ -200,15 +269,15 @@ Nothing inspects what a member skill says. A skill is instructions to an agent, 
 
 ### What is not built
 
-`check` and `project` do not read the member store (M1), and nothing limits its size (M3). The runner's mount and variable are built and tested but none of this has had a host run: a skill added inside a real workspace being found by `skills_search` there, and surviving a workspace restart, is still to be observed.
+A quota the member cannot exceed (M3), and a notice inside the harness for a linked member skill (M1). Everything in this section is built and tested in this repository, and none of it has had a host run. Still to be observed in a real workspace: a skill added there being found by `skills_search` and surviving a restart (S3); and the attach-time `check` report marking it member-made, the opt-in linking it into each harness, and `add` refusing past a limit with exit 3 (S12). In particular, that the attach script's `check` and `project` see `STRATUM_SKILLS_MEMBER_STORE` has only been tested by setting the variable for the binary, not on a node.
 
 ## Files
 
 | Path | What |
 |---|---|
 | `src/build.rs` | The store build; reading, rewriting and addressing one skill (`stage`, `place`), shared with `add`. |
-| `src/member.rs` | `add` and `remove`: the member store. |
-| `src/layer.rs` | Reading the reviewed and member stores as one list. |
+| `src/member.rs` | `add` and `remove`: the member store, its limits and what it holds. |
+| `src/layer.rs` | Reading the reviewed and member stores as one list, for `serve`, `check` and `project`. |
 | `src/lock.rs` | The exclusive file lock used by `project` and by `add` and `remove`. |
 | `src/serve.rs` | The discovery MCP server. |
 | `src/profile.rs` | Profile schema, validation, clash analysis, `profile check`. |
@@ -218,3 +287,4 @@ Nothing inspects what a member skill says. A skill is instructions to an agent, 
 | `src/ledger.rs` | Ledger format and migration. |
 | `src/reach.rs` | Service probes behind `requires`. |
 | `testdata/golden/` | Expected output per harness for the golden tests. |
+| `tests/cli.rs` | The binary run as a command: exit statuses, the limits' flags and variables, and unchanged output without a member store. |

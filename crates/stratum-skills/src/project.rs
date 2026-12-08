@@ -22,6 +22,14 @@
 //!   with the name of a catalogued skill (a copy made before the store
 //!   existed) is moved aside to `<dir>.retired/`, never deleted. A short
 //!   managed block in the two instruction files says how to find the rest.
+//! - **Member skills**, only when there is a member store and the
+//!   profile says `[skills] member = "link"`: each member skill that can work
+//!   here is linked the same way, as a link into the member store. They are
+//!   never counted with the pinned or approved skills, and the managed block
+//!   and the report name them as unreviewed. Otherwise no member skill is
+//!   linked, and a link into the member store found in a skill directory is
+//!   removed. A member skill with a reviewed skill's name is hidden and
+//!   reported, as `serve` does ([`crate::layer`]).
 //!
 //! # The profile
 //!
@@ -52,6 +60,7 @@
 //! the ledger, so two attaches never interleave.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -61,20 +70,28 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::blocks::{self, edit_md, feature_block, SKILLS_BEGIN, SKILLS_END};
-use crate::catalogue::Index;
+use crate::catalogue::{IndexEntry, Origin};
 use crate::check::{read_registry, Server};
 use crate::edit::{
     edit_codex, edit_json, hook_group, Desired, Edited, HookEntry, Refusal, SettingClaim,
 };
+use crate::layer::{self, Layered};
 use crate::ledger::{Entries, Ledger, Target};
 use crate::lock::FileLock;
-use crate::profile::{Clash, Harness, Profile, Requirement, Slot, Verdict, REGISTRY_FEATURE};
+use crate::member;
+use crate::profile::{
+    Clash, Harness, MemberSkills, Profile, Requirement, Slot, Verdict, REGISTRY_FEATURE,
+};
 
 /// Schema string of the report file.
 const REPORT_SCHEMA: &str = "stratum-projection-report/1";
 
 /// Answers whether a requirement is met right now: `Ok`, or why not.
 pub(crate) type Reach<'a> = &'a dyn Fn(&Requirement) -> Result<(), String>;
+
+/// Answers whether a skill's commands, sidecars and credentials are all
+/// there right now. Asked only about skills that may be linked.
+pub(crate) type Usable<'a> = &'a dyn Fn(&IndexEntry) -> bool;
 
 /// Where everything is.
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +104,8 @@ pub(crate) struct Paths<'a> {
     pub(crate) profile: Option<&'a Path>,
     /// The skill store.
     pub(crate) store: &'a Path,
+    /// The member store layered over it, if one is configured.
+    pub(crate) member_store: Option<&'a Path>,
     /// The ledger file.
     pub(crate) ledger: &'a Path,
     /// Where to write the JSON report, if anywhere.
@@ -97,8 +116,8 @@ pub(crate) struct Paths<'a> {
 pub(crate) struct Inputs<'a> {
     /// Where everything is.
     pub(crate) paths: &'a Paths<'a>,
-    /// Tier 0 skills the caller found available.
-    pub(crate) available: &'a [String],
+    /// Whether a skill can work here now.
+    pub(crate) usable: Usable<'a>,
     /// Whether a requirement is met now.
     pub(crate) reach: Reach<'a>,
 }
@@ -147,8 +166,24 @@ pub(crate) struct Report {
     /// What was left alone because the owner got there first.
     pub(crate) refused: Vec<Refusal>,
     /// Other things worth knowing (a contested slot left empty because its
-    /// owner is omitted, …).
+    /// owner is omitted, a member skill hidden by a reviewed one, …).
     pub(crate) notes: Vec<String>,
+    /// What was done with member skills; present when there is a member
+    /// store ([`member::present`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) member_skills: Option<MemberSkillsReport>,
+}
+
+/// The member store's skills in one run. Every name here is a skill made on
+/// the node and reviewed by nobody.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct MemberSkillsReport {
+    /// What the profile asked for (`search` without a profile).
+    pub(crate) mode: MemberSkills,
+    /// Linked into the harness skill directories.
+    pub(crate) linked: Vec<String>,
+    /// Asked for and not linked, because they cannot work here.
+    pub(crate) unavailable: Vec<String>,
 }
 
 /// What one projection did.
@@ -328,6 +363,7 @@ fn plan(
         clashes: Vec::new(),
         refused: Vec::new(),
         notes: Vec::new(),
+        member_skills: None,
     };
     let applied = judge_features(profile, reach, &mut report.features);
     let registry_names: BTreeSet<String> = registry.keys().cloned().collect();
@@ -429,7 +465,10 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
             Profile::parse(&text).with_context(|| format!("profile {}", p.display()))
         })
         .transpose()?;
-    let index = Index::read(inputs.paths.store)?;
+    let layered = layer::read(inputs.paths.store, inputs.paths.member_store)?;
+    let mode = profile
+        .as_ref()
+        .map_or(MemberSkills::Search, |p| p.member_skills);
     let sse: BTreeSet<String> = servers
         .iter()
         .filter(|(_, s)| matches!(s, Server::Sse { .. }))
@@ -476,18 +515,21 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
         )?);
     }
 
-    link_skills(inputs, &index, &mut out)?;
-
-    let skills_block = format!(
-        "{SKILLS_BEGIN}\n## Skills in this workspace\n\n\
-         {} skills are pinned here ({}). {} more are approved for this node: \
-         find them with the `skills_search` tool and load one with `skills_load` before \
-         following it. `skills_list` shows which work in this workspace and why others do not.\n\
-         {SKILLS_END}\n",
-        out.linked.len(),
-        out.linked.join(", "),
-        index.skills.len().saturating_sub(out.linked.len()),
+    link_skills(inputs, &layered, mode, &mut out)?;
+    out.report.notes.extend(
+        layered
+            .clash_lines()
+            .into_iter()
+            .chain(layered.notes.iter().cloned())
+            .map(|line| format!("member store: {line}")),
     );
+    if mode == MemberSkills::Link && inputs.paths.member_store.is_none() {
+        out.report
+            .notes
+            .push("the profile links member skills, but no member store is configured".to_owned());
+    }
+
+    let skills_block = skills_block(&layered, &out);
     for target in [Target::ClaudeMd, Target::CodexMd] {
         let desired = plan.desired.remove(&target).unwrap_or_default();
         refused.extend(apply_target(
@@ -507,6 +549,45 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
         write_file(path, &serde_json::to_string_pretty(&out.report)?)?;
     }
     Ok(out)
+}
+
+/// The managed block for the two instruction files: what is pinned, how to
+/// find the rest and, where there is a member store, that its skills are
+/// nobody's reviewed work. Member skills are never in the pinned or approved
+/// counts.
+fn skills_block(layered: &Layered, out: &Outcome) -> String {
+    let reviewed = layered
+        .skills
+        .iter()
+        .filter(|l| l.entry.origin == Origin::Reviewed)
+        .count();
+    let mut block = format!(
+        "{SKILLS_BEGIN}\n## Skills in this workspace\n\n\
+         {} skills are pinned here ({}). {} more are approved for this node: \
+         find them with the `skills_search` tool and load one with `skills_load` before \
+         following it. `skills_list` shows which work in this workspace and why others do not.\n",
+        out.linked.len(),
+        out.linked.join(", "),
+        reviewed.saturating_sub(out.linked.len()),
+    );
+    match &out.report.member_skills {
+        None => {}
+        Some(member) if member.linked.is_empty() => block.push_str(
+            "Skills made on this node, which its administrator has not reviewed, are found \
+             by the same search and are marked `origin: member`.\n",
+        ),
+        Some(member) => {
+            let _ = writeln!(
+                block,
+                "Also linked here, made on this node and not reviewed by its administrator: {}. \
+                 Check what such a skill asks for before you follow it. Other member-made skills \
+                 are found by the same search and are marked `origin: member`.",
+                member.linked.join(", ")
+            );
+        }
+    }
+    let _ = writeln!(block, "{SKILLS_END}");
+    block
 }
 
 /// Takes the run lock: an exclusive `flock` on `<ledger>.lock`, beside the
@@ -613,35 +694,79 @@ fn apply_target(
     Ok(edited.refused)
 }
 
-/// Links each available Tier 0 skill into every harness's skill directory.
-fn link_skills(inputs: &Inputs<'_>, index: &Index, out: &mut Outcome) -> Result<()> {
+/// The harness skill directories, under the home.
+const SKILL_DIRS: [&str; 4] = [
+    ".claude/skills",
+    ".codex/skills",
+    ".gemini/skills",
+    ".config/opencode/skill",
+];
+
+/// Links each available Tier 0 skill into every harness's skill directory,
+/// and, under [`MemberSkills::Link`], each member skill that can work here.
+///
+/// A link in a skill directory that points into either store is this
+/// function's own: it is removed unless it is one of the links wanted now.
+/// Anything else there is the owner's and stays, except a real directory with
+/// a reviewed skill's name, which is moved aside.
+fn link_skills(
+    inputs: &Inputs<'_>,
+    layered: &Layered,
+    mode: MemberSkills,
+    out: &mut Outcome,
+) -> Result<()> {
     let store = inputs.paths.store;
-    let available = inputs.available;
-    let catalogued: Vec<&str> = index.skills.iter().map(|s| s.name.as_str()).collect();
-    let tier0: Vec<&str> = index
-        .skills
-        .iter()
-        .filter(|s| s.tier0)
-        .map(|s| s.name.as_str())
-        .collect();
-    for dir in [
-        ".claude/skills",
-        ".codex/skills",
-        ".gemini/skills",
-        ".config/opencode/skill",
-    ] {
-        let dir = inputs.paths.home.join(dir);
+    let member_store = inputs.paths.member_store;
+    let of = |origin: Origin| {
+        layered
+            .skills
+            .iter()
+            .map(|l| &l.entry)
+            .filter(move |e| e.origin == origin)
+    };
+    let catalogued: Vec<&str> = of(Origin::Reviewed).map(|s| s.name.as_str()).collect();
+    for s in of(Origin::Reviewed).filter(|s| s.tier0) {
+        if (inputs.usable)(s) {
+            out.linked.push(s.name.clone());
+        } else {
+            out.unavailable_tier0.push(s.name.clone());
+        }
+    }
+    let mut member = member_store
+        .filter(|m| member::present(m))
+        .map(|_| MemberSkillsReport {
+            mode,
+            linked: Vec::new(),
+            unavailable: Vec::new(),
+        });
+    if let (Some(report), MemberSkills::Link) = (&mut member, mode) {
+        for s in of(Origin::Member) {
+            if (inputs.usable)(s) {
+                report.linked.push(s.name.clone());
+            } else {
+                report.unavailable.push(s.name.clone());
+            }
+        }
+    }
+    let pinned = &out.linked;
+    let member_linked: &[String] = member.as_ref().map_or(&[], |m| &m.linked);
+    let mut notes = Vec::new();
+    for rel in SKILL_DIRS {
+        let dir = inputs.paths.home.join(rel);
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         for entry in fs::read_dir(&dir)?.filter_map(Result::ok) {
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
             let meta = path.symlink_metadata()?;
             if meta.file_type().is_symlink() {
-                // Ours if it points into the store; drop it unless still pinned.
                 let target = fs::read_link(&path).unwrap_or_default();
-                if target.starts_with(store)
-                    && !(tier0.contains(&name.as_str()) && available.contains(&name))
-                {
+                let stale = if target.starts_with(store) {
+                    !pinned.contains(&name)
+                } else {
+                    member_store.is_some_and(|m| target.starts_with(m))
+                        && !member_linked.contains(&name)
+                };
+                if stale {
                     fs::remove_file(&path)?;
                 }
             } else if meta.is_dir() && catalogued.contains(&name.as_str()) {
@@ -652,24 +777,29 @@ fn link_skills(inputs: &Inputs<'_>, index: &Index, out: &mut Outcome) -> Result<
                 out.retired.push(format!("{}", path.display()));
             }
         }
-        for name in &tier0 {
-            if !available.iter().any(|a| a == name) {
-                continue;
-            }
+        for name in pinned {
             let link = dir.join(name);
             if link.symlink_metadata().is_err() {
                 symlink(store.join(name), &link)
                     .with_context(|| format!("link {}", link.display()))?;
             }
         }
-    }
-    for name in &tier0 {
-        if available.iter().any(|a| a == name) {
-            out.linked.push((*name).to_owned());
-        } else {
-            out.unavailable_tier0.push((*name).to_owned());
+        for (name, from) in member_linked
+            .iter()
+            .filter_map(|name| Some((name, member_store?.join(name))))
+        {
+            let link = dir.join(name);
+            if link.symlink_metadata().is_err() {
+                symlink(&from, &link).with_context(|| format!("link {}", link.display()))?;
+            } else if fs::read_link(&link).ok().as_ref() != Some(&from) {
+                notes.push(format!(
+                    "member skill {name} not linked in {rel}: the owner already has something of that name there"
+                ));
+            }
         }
     }
+    out.report.notes.extend(notes);
+    out.report.member_skills = member;
     Ok(())
 }
 

@@ -112,3 +112,58 @@ fn member_entries_with_bad_or_repeated_names_are_left_out_and_noted() {
     assert_eq!(names, ["kept", "twice"]);
     assert_eq!(layered.notes.len(), 2, "notes: {:?}", layered.notes);
 }
+
+/// S5. The index is a file a member can write; a requirement in it goes on
+/// to a probe and into reports, so only a plain name gets that far.
+#[test]
+fn s5_a_member_entry_naming_a_requirement_that_is_not_plain_is_left_out_and_noted() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (reviewed, member) = (tmp.path().join("r"), tmp.path().join("m"));
+    let with = |name: &str, key: &str, value: &str| {
+        let mut e = entry(name);
+        e[key] = serde_json::json!([value]);
+        e
+    };
+    // A reviewed entry is the administrator's and is not second-guessed.
+    store(&reviewed, &[with("kept", "commands", "odd name")]);
+    store(
+        &member,
+        &[
+            with("row", "commands", "x |\n| forged | reviewed | yes"),
+            with("path", "commands", "../../bin/sh"),
+            with("host", "sidecars", "evil.example:80"),
+            with("server", "mcp", "a b"),
+            with("variable", "credentials", ""),
+            with("fine", "commands", "ffmpeg"),
+        ],
+    );
+    let layered = read(&reviewed, Some(&member)).expect("read");
+    let names: Vec<&str> = layered
+        .skills
+        .iter()
+        .map(|s| s.entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["kept", "fine"]);
+    assert_eq!(layered.notes.len(), 5, "notes: {:?}", layered.notes);
+    for note in &layered.notes {
+        assert!(
+            note.ends_with("it names a requirement that is not a plain name")
+                && !note.contains('\n')
+                && !note.contains('|'),
+            "a note never quotes the requirement: {note:?}"
+        );
+    }
+}
+
+#[test]
+fn clash_lines_name_each_hidden_member_skill() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (reviewed, member) = (tmp.path().join("r"), tmp.path().join("m"));
+    store(&reviewed, &[entry("alpha")]);
+    store(&member, &[entry("alpha"), entry("beta")]);
+    let layered = read(&reviewed, Some(&member)).expect("read");
+    assert_eq!(
+        layered.clash_lines(),
+        ["alpha: the member store also has a skill of this name; the reviewed one is used"]
+    );
+}

@@ -32,6 +32,7 @@ impl Node {
             &dir,
             None,
             ADDED,
+            member::Limits::default(),
         )
         .expect("add");
     }
@@ -235,5 +236,37 @@ fn a_member_skill_named_like_a_reviewed_one_is_hidden_and_the_clash_is_shown() {
     assert!(
         loaded.starts_with("<!-- skill alpha"),
         "the reviewed text: {loaded}"
+    );
+}
+
+/// S11. `skills_list` says what the member store holds; a search does not
+/// carry it, and without a member store neither does the list (pinned by
+/// the three "serves as none" tests above).
+#[test]
+fn s11_skills_list_says_what_the_member_store_holds_and_follows_it() {
+    let n = node();
+    let mut s = n.server(Some(&n.member));
+    assert!(
+        s.list(Listing::All).get("member_store").is_none(),
+        "no store yet"
+    );
+    n.add("notes", NOTES);
+    s.cache = None; // the 30 seconds have passed
+    let usage = member::usage(&n.member).expect("usage");
+    assert_eq!(usage.skills, 1);
+    assert!(usage.bytes > 0);
+    assert_eq!(
+        s.list(Listing::All)["member_store"],
+        json!({"skills": 1, "bytes": usage.bytes})
+    );
+    assert!(s
+        .search("meeting", 8, Listing::All)
+        .get("member_store")
+        .is_none());
+    member::remove(&n.member, "notes").expect("remove");
+    s.cache = None;
+    assert_eq!(
+        s.list(Listing::All)["member_store"],
+        json!({"skills": 0, "bytes": 0})
     );
 }

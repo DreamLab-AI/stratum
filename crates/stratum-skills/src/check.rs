@@ -7,6 +7,13 @@
 //! bridge), every MCP server it calls completes `initialize` and
 //! `tools/list`, and every credential variable it needs is set. Each probe
 //! runs once and is shared by all skills that need it.
+//!
+//! Where there is a member store, its skills are read over the reviewed
+//! ones ([`crate::layer`]) and judged by the same probes. Every skill then
+//! carries its origin, and the report says what the member store holds and
+//! which of its skills are hidden or left out. Without one (none named, or
+//! nothing at the path named), the report is what it was before member
+//! stores existed.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -25,7 +32,9 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::catalogue::Index;
+use crate::catalogue::Origin;
+use crate::layer;
+use crate::member::{self, Usage};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MCP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,6 +55,25 @@ pub(crate) struct SkillResult {
     pub(crate) available: bool,
     /// Why not, one line per missing requirement.
     pub(crate) missing: Vec<String>,
+    /// The store the skill was read from; present on every skill when
+    /// there is a member store, and on none otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<Origin>,
+    /// When a member skill was added, as its index says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) added: Option<String>,
+}
+
+/// The member store, as `check` found it.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MemberStore {
+    /// What it holds.
+    #[serde(flatten)]
+    pub(crate) usage: Usage,
+    /// One line per member skill hidden by a reviewed skill of its name.
+    pub(crate) clashes: Vec<String>,
+    /// Entries left out, or why the whole store was ignored.
+    pub(crate) notes: Vec<String>,
 }
 
 /// The whole report.
@@ -56,15 +84,33 @@ pub(crate) struct Report {
     pub(crate) mcp: BTreeMap<String, Probe>,
     pub(crate) credentials: BTreeMap<String, Probe>,
     pub(crate) skills: Vec<SkillResult>,
+    /// Present when there is a member store ([`member::present`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) member_store: Option<MemberStore>,
 }
 
-/// Runs every probe the store's skills need and judges each skill.
+/// The stores `check` reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stores<'a> {
+    /// The reviewed store.
+    pub(crate) reviewed: &'a Path,
+    /// The member store layered over it, if one is configured.
+    pub(crate) member: Option<&'a Path>,
+}
+
+/// Runs every probe the skills of both stores need, and judges each skill.
 ///
 /// # Errors
 ///
-/// When the store index or the MCP registry cannot be read.
-pub(crate) fn check(store: &Path, sidecar_dir: &Path, mcp_registry: &Path) -> Result<Report> {
-    let index = Index::read(store)?;
+/// When the reviewed store's index or the MCP registry cannot be read. The
+/// member store never fails the check.
+pub(crate) fn check(
+    stores: &Stores<'_>,
+    sidecar_dir: &Path,
+    mcp_registry: &Path,
+) -> Result<Report> {
+    let member = stores.member;
+    let layered = layer::read(stores.reviewed, member)?;
     let registry = read_registry(mcp_registry)?;
     let mut report = Report {
         commands: BTreeMap::new(),
@@ -72,8 +118,15 @@ pub(crate) fn check(store: &Path, sidecar_dir: &Path, mcp_registry: &Path) -> Re
         mcp: BTreeMap::new(),
         credentials: BTreeMap::new(),
         skills: Vec::new(),
+        member_store: member.and_then(member::usage).map(|usage| MemberStore {
+            usage,
+            clashes: layered.clash_lines(),
+            notes: layered.notes.clone(),
+        }),
     };
-    for s in &index.skills {
+    let with_origin = report.member_store.is_some();
+    let entries = || layered.skills.iter().map(|l| &l.entry);
+    for s in entries() {
         for c in &s.commands {
             report
                 .commands
@@ -108,7 +161,7 @@ pub(crate) fn check(store: &Path, sidecar_dir: &Path, mcp_registry: &Path) -> Re
             });
         }
     }
-    for s in &index.skills {
+    for s in entries() {
         let mut missing = Vec::new();
         let mut need = |kind: &str, names: &[String], probes: &BTreeMap<String, Probe>| {
             for n in names {
@@ -129,6 +182,8 @@ pub(crate) fn check(store: &Path, sidecar_dir: &Path, mcp_registry: &Path) -> Re
             tier0: s.tier0,
             available: missing.is_empty(),
             missing,
+            origin: with_origin.then_some(s.origin),
+            added: s.added.clone(),
         });
     }
     Ok(report)
@@ -450,6 +505,9 @@ pub(crate) fn markdown(r: &Report) -> String {
         "# Skill check\n\n{avail} of {} skills available.\n\n",
         r.skills.len()
     );
+    if let Some(m) = &r.member_store {
+        member_section(&mut s, r, m);
+    }
     for (title, probes) in [
         ("Sidecars", &r.sidecars),
         ("MCP servers", &r.mcp),
@@ -467,14 +525,22 @@ pub(crate) fn markdown(r: &Report) -> String {
         }
         s.push('\n');
     }
-    s.push_str("## Skills\n\n| skill | tier 0 | available | missing |\n|---|---|---|---|\n");
+    let with_origin = r.member_store.is_some();
+    s.push_str(if with_origin {
+        "## Skills\n\n| skill | origin | tier 0 | available | missing |\n|---|---|---|---|---|\n"
+    } else {
+        "## Skills\n\n| skill | tier 0 | available | missing |\n|---|---|---|---|\n"
+    });
     let mut rows: Vec<&SkillResult> = r.skills.iter().collect();
     rows.sort_by_key(|x| (x.available, x.name.clone()));
     for x in rows {
+        let _ = write!(s, "| {} |", x.name);
+        if let Some(origin) = x.origin.filter(|_| with_origin) {
+            let _ = write!(s, " {} |", origin.as_str());
+        }
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {} |",
-            x.name,
+            " {} | {} | {} |",
             if x.tier0 { "yes" } else { "" },
             if x.available { "yes" } else { "**no**" },
             x.missing.join("; ").replace('|', "/")
@@ -482,6 +548,37 @@ pub(crate) fn markdown(r: &Report) -> String {
     }
     s
 }
+
+/// The member store's part of the Markdown report. Clash lines and notes
+/// can quote what a member wrote in their index, so each is flattened to one
+/// line of text that cannot start a table row or a heading.
+fn member_section(s: &mut String, r: &Report, m: &MemberStore) {
+    let listed = r
+        .skills
+        .iter()
+        .filter(|x| x.origin == Some(Origin::Member))
+        .count();
+    let _ = write!(
+        s,
+        "## Member store\n\n{listed} of the skills below are member-made: added on this node and \
+         not reviewed by its administrator. The member store holds {} skill(s) in {} bytes.\n\n",
+        m.usage.skills, m.usage.bytes
+    );
+    let one_line = |text: &str| -> String {
+        text.chars()
+            .map(|c| if c.is_control() || c == '|' { ' ' } else { c })
+            .collect()
+    };
+    for line in m.clashes.iter().chain(&m.notes) {
+        let _ = writeln!(s, "- {}", one_line(line));
+    }
+    if !(m.clashes.is_empty() && m.notes.is_empty()) {
+        s.push('\n');
+    }
+}
+
+#[cfg(test)]
+mod stores_tests;
 
 #[cfg(test)]
 mod tests {

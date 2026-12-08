@@ -8,7 +8,8 @@
 //! - `build` makes the content-addressed store from the reviewed catalogue.
 //! - `check` decides, inside a workspace, which skills can work there.
 //! - `serve` is the Tier 1 discovery MCP server (`skills_search`, `skills_load`).
-//! - `add` and `remove` change the member store on a running node.
+//! - `add` and `remove` change the member store on a running node; `add`
+//!   exits 3 when that store is full.
 //! - `project` writes the node's MCP servers and Tier 0 skills into every harness.
 //! - `bundle` stages the workhorse workspace image from Nix store closures.
 
@@ -34,6 +35,7 @@ use std::fs;
 use std::io;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -101,6 +103,11 @@ enum Cmd {
         /// Also write the Markdown report here (otherwise it is printed).
         #[arg(long)]
         markdown: Option<PathBuf>,
+        /// The member store, whose skills are checked too and marked as
+        /// member-made; by default `STRATUM_SKILLS_MEMBER_STORE`, and
+        /// without either only the skill store is checked.
+        #[arg(long)]
+        member_store: Option<PathBuf>,
     },
     /// Write the MCP registry and the available Tier 0 skills into every
     /// harness under HOME.
@@ -132,6 +139,11 @@ enum Cmd {
         /// Write the machine-readable report here.
         #[arg(long)]
         report: Option<PathBuf>,
+        /// The member store; by default `STRATUM_SKILLS_MEMBER_STORE`. Its
+        /// skills are linked into a harness only when the profile says
+        /// `[skills] member = "link"`.
+        #[arg(long)]
+        member_store: Option<PathBuf>,
     },
     /// Stage the workhorse workspace image's build context from the tools
     /// on this host's PATH.
@@ -177,20 +189,7 @@ enum Cmd {
     },
     /// Add the skill in DIR to the member store, unreviewed, for a running
     /// `serve` to pick up within 30 seconds.
-    Add {
-        /// A directory holding a `SKILL.md`.
-        dir: PathBuf,
-        /// The skill's name; by default the directory's name.
-        #[arg(long)]
-        name: Option<String>,
-        /// The reviewed skill store, read to refuse a name it already has.
-        #[arg(long, default_value = "/run/skills")]
-        store: PathBuf,
-        /// The member store to write (created if absent); by default
-        /// `STRATUM_SKILLS_MEMBER_STORE`.
-        #[arg(long)]
-        member_store: Option<PathBuf>,
-    },
+    Add(AddArgs),
     /// Remove the skill NAME from the member store.
     Remove {
         /// The skill's name.
@@ -201,8 +200,36 @@ enum Cmd {
     },
 }
 
-/// The environment variable naming the member store, for `serve`, `add` and
-/// `remove` when `--member-store` is not given.
+/// What `stratum-skills add` takes.
+#[derive(Debug, clap::Args)]
+struct AddArgs {
+    /// A directory holding a `SKILL.md`.
+    dir: PathBuf,
+    /// The skill's name; by default the directory's name.
+    #[arg(long)]
+    name: Option<String>,
+    /// The reviewed skill store, read to refuse a name it already has.
+    #[arg(long, default_value = "/run/skills")]
+    store: PathBuf,
+    /// The member store to write (created if absent); by default
+    /// `STRATUM_SKILLS_MEMBER_STORE`.
+    #[arg(long)]
+    member_store: Option<PathBuf>,
+    /// The most bytes of skill trees the member store may hold after
+    /// this; by default `STRATUM_SKILLS_MEMBER_MAX_BYTES`, else
+    /// 268435456 (256 MiB). Over it, nothing is added and the exit
+    /// status is 3.
+    #[arg(long)]
+    member_max_bytes: Option<u64>,
+    /// The most skills the member store may hold after this; by default
+    /// `STRATUM_SKILLS_MEMBER_MAX_SKILLS`, else 256. Over it, nothing is
+    /// added and the exit status is 3.
+    #[arg(long)]
+    member_max_skills: Option<u64>,
+}
+
+/// The environment variable naming the member store, for `serve`, `check`,
+/// `project`, `add` and `remove` when `--member-store` is not given.
 const MEMBER_STORE_ENV: &str = "STRATUM_SKILLS_MEMBER_STORE";
 
 /// The member store: the flag, else the environment variable when it is set
@@ -221,6 +248,45 @@ fn required_member_store(flag: Option<PathBuf>) -> Result<PathBuf> {
         .with_context(|| format!("no member store: give --member-store or set {MEMBER_STORE_ENV}"))
 }
 
+/// One limit on the member store: the flag, else the environment variable
+/// `var` when it is set and not empty, else `default`.
+///
+/// # Errors
+///
+/// When the variable holds something that is not a whole number. It is never
+/// read as the default: a limit somebody set and mistyped would otherwise
+/// silently become a different one.
+fn member_limit(flag: Option<u64>, var: &str, default: u64) -> Result<u64> {
+    if let Some(n) = flag {
+        return Ok(n);
+    }
+    let Some(value) = std::env::var_os(var).filter(|v| !v.is_empty()) else {
+        return Ok(default);
+    };
+    let text = value.to_string_lossy();
+    text.trim()
+        .parse()
+        .ok()
+        .with_context(|| format!("{var} is {text:?}, which is not a whole number"))
+}
+
+/// The limits `add` holds the member store to, from its two flags, the
+/// environment and the defaults.
+fn member_limits(max_bytes: Option<u64>, max_skills: Option<u64>) -> Result<member::Limits> {
+    Ok(member::Limits {
+        max_bytes: member_limit(max_bytes, member::MAX_BYTES_ENV, member::DEFAULT_MAX_BYTES)?,
+        max_skills: member_limit(
+            max_skills,
+            member::MAX_SKILLS_ENV,
+            member::DEFAULT_MAX_SKILLS,
+        )?,
+    })
+}
+
+/// Exit status when `add` refuses because the member store is full. Every
+/// other failure is 1, and a bad command line is clap's 2.
+const EXIT_STORE_FULL: u8 = 3;
+
 /// What `stratum-skills profile` can do.
 #[derive(Debug, Subcommand)]
 enum ProfileCmd {
@@ -236,8 +302,23 @@ enum ProfileCmd {
     },
 }
 
-fn main() -> Result<()> {
-    match Cli::parse().cmd {
+fn main() -> ExitCode {
+    match run(Cli::parse().cmd) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // The same text a `main` that returns the error would print.
+            writeln!(io::stderr().lock(), "Error: {e:?}").ok();
+            if e.downcast_ref::<member::StoreFull>().is_some() {
+                ExitCode::from(EXIT_STORE_FULL)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn run(cmd: Cmd) -> Result<()> {
+    match cmd {
         Cmd::Audit { root, out } => run_audit(&root, out),
         Cmd::Closure { roots, names_only } => run_closure(
             &roots,
@@ -268,25 +349,23 @@ fn main() -> Result<()> {
             mcp,
             json,
             markdown,
-        } => run_check(&store, &sidecars, &mcp, json, markdown),
+            member_store: flag,
+        } => run_check(
+            &check::Stores {
+                reviewed: &store,
+                member: member_store(flag).as_deref(),
+            },
+            &sidecars,
+            &mcp,
+            json,
+            markdown,
+        ),
         Cmd::Serve {
             store,
             sidecars,
             member_store: flag,
         } => serve::serve(&store, member_store(flag).as_deref(), &sidecars),
-        Cmd::Add {
-            dir,
-            name,
-            store,
-            member_store: flag,
-        } => run_add(
-            &member::Stores {
-                reviewed: &store,
-                member: &required_member_store(flag)?,
-            },
-            &dir,
-            name.as_deref(),
-        ),
+        Cmd::Add(args) => run_add(args),
         Cmd::Remove {
             name,
             member_store: flag,
@@ -302,12 +381,14 @@ fn main() -> Result<()> {
             state,
             profile,
             report,
+            member_store: flag,
         } => run_project(
             &project::Paths {
                 home: &home,
                 registry: &mcp,
                 profile: profile.as_deref(),
                 store: &store,
+                member_store: member_store(flag).as_deref(),
                 ledger: &state,
                 report: report.as_deref(),
             },
@@ -422,14 +503,20 @@ fn run_build(source: &Path, catalogue: &Path, out: &Path, broken: build::Broken)
     Ok(())
 }
 
-fn run_add(stores: &member::Stores<'_>, dir: &Path, name: Option<&str>) -> Result<()> {
+fn run_add(args: AddArgs) -> Result<()> {
     use time::format_description::well_known::Rfc3339;
+    let member = required_member_store(args.member_store)?;
+    let stores = member::Stores {
+        reviewed: &args.store,
+        member: &member,
+    };
+    let limits = member_limits(args.member_max_bytes, args.member_max_skills)?;
     let now = time::OffsetDateTime::now_utc()
         .replace_nanosecond(0)
         .context("truncate the time to seconds")?
         .format(&Rfc3339)
         .context("format the time")?;
-    let added = member::add(stores, dir, name, &now)?;
+    let added = member::add(&stores, &args.dir, args.name.as_deref(), &now, limits)?;
     let line = match &added {
         member::Added::New { digest } => format!("added sha256:{}", &digest[..12]),
         member::Added::Unchanged { digest } => {
@@ -448,13 +535,13 @@ fn run_add(stores: &member::Stores<'_>, dir: &Path, name: Option<&str>) -> Resul
 }
 
 fn run_check(
-    store: &Path,
+    stores: &check::Stores<'_>,
     sidecars: &Path,
     mcp: &Path,
     json: Option<PathBuf>,
     markdown: Option<PathBuf>,
 ) -> Result<()> {
-    let report = check::check(store, sidecars, mcp)?;
+    let report = check::check(stores, sidecars, mcp)?;
     if let Some(path) = json {
         fs::write(&path, serde_json::to_string_pretty(&report)?)
             .with_context(|| format!("write {}", path.display()))?;
@@ -477,26 +564,19 @@ fn run_check(
 }
 
 fn run_project(paths: &project::Paths<'_>, sidecars: &Path) -> Result<()> {
-    let index = catalogue::Index::read(paths.store)?;
-    let available: Vec<String> = index
-        .skills
-        .iter()
-        .filter(|s| s.tier0)
-        .filter(|s| {
-            s.commands.iter().all(|c| check::probe_command(c).ok)
-                && s.sidecars
-                    .iter()
-                    .all(|x| check::probe_sidecar(sidecars, x).ok)
-                && s.credentials
-                    .iter()
-                    .all(|v| std::env::var(v).is_ok_and(|x| !x.is_empty()))
-        })
-        .map(|s| s.name.clone())
-        .collect();
+    let usable = |s: &catalogue::IndexEntry| {
+        s.commands.iter().all(|c| check::probe_command(c).ok)
+            && s.sidecars
+                .iter()
+                .all(|x| check::probe_sidecar(sidecars, x).ok)
+            && s.credentials
+                .iter()
+                .all(|v| std::env::var(v).is_ok_and(|x| !x.is_empty()))
+    };
     let reach = |r: &profile::Requirement| reach::probe(sidecars, r);
     let out = project::project(&project::Inputs {
         paths,
-        available: &available,
+        usable: &usable,
         reach: &reach,
     })?;
     let mut stdout = io::stdout().lock();
@@ -522,6 +602,22 @@ fn run_project(paths: &project::Paths<'_>, sidecars: &Path) -> Result<()> {
         },
         out.retired.len()
     )?;
+    if let Some(member) = &out.report.member_skills {
+        writeln!(
+            stdout,
+            "member-made, unreviewed skills linked: {}; unavailable: {}",
+            if member.linked.is_empty() {
+                "none".to_owned()
+            } else {
+                member.linked.join(", ")
+            },
+            if member.unavailable.is_empty() {
+                "none".to_owned()
+            } else {
+                member.unavailable.join(", ")
+            },
+        )?;
+    }
     for line in out.advisories() {
         writeln!(stdout, "{line}")?;
     }
