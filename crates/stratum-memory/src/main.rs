@@ -305,32 +305,29 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `path` made absolute, with `.` and `..` resolved, and its deepest
-/// existing ancestor canonicalised (symbolic links followed). The socket
-/// and its directory need not exist yet.
+/// `path` made absolute and resolved as the kernel would: component by
+/// component, each existing component canonicalised (symbolic links
+/// followed) before a following `..` applies to it. Components that do
+/// not exist yet are kept as written, so the socket and its directory
+/// need not exist.
 fn resolved(path: &Path) -> std::io::Result<PathBuf> {
     use std::path::Component;
-    let mut normal = PathBuf::new();
+    let mut out = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                normal.pop();
+                out.pop();
             }
-            other => normal.push(other),
+            Component::Normal(name) => {
+                out.push(name);
+                if out.exists() {
+                    out = out.canonicalize()?;
+                }
+            }
+            other => out.push(other),
         }
     }
-    let mut rest = Vec::new();
-    let mut existing = normal.as_path();
-    while !existing.exists() {
-        let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
-            break;
-        };
-        rest.push(name.to_owned());
-        existing = parent;
-    }
-    let mut out = existing.canonicalize()?;
-    out.extend(rest.iter().rev());
     Ok(out)
 }
 
@@ -1292,8 +1289,22 @@ mod tests {
         let base = dir.path().canonicalize().expect("canonical");
         std::fs::create_dir(base.join("run")).expect("run directory");
         std::os::unix::fs::symlink(base.join("run"), base.join("link")).expect("link");
+        // A link into a directory below the socket's, followed by `..`:
+        // the kernel follows the link first, so `elsewhere/deep/..` is
+        // the socket's directory, not `elsewhere`.
+        std::fs::create_dir(base.join("run").join("deep")).expect("deep directory");
+        std::fs::create_dir(base.join("elsewhere")).expect("elsewhere directory");
+        std::os::unix::fs::symlink(
+            base.join("run").join("deep"),
+            base.join("elsewhere").join("deep"),
+        )
+        .expect("deep link");
         let socket = base.join("run").join("memory.sock");
         for inside in [
+            base.join("elsewhere")
+                .join("deep")
+                .join("..")
+                .join("memory-grant.sock"),
             base.join("run").join("memory-grant.sock"),
             base.join("run").join("grant").join("memory-grant.sock"),
             base.join("link").join("memory-grant.sock"),
@@ -1311,6 +1322,7 @@ mod tests {
         for outside in [
             base.join("grant").join("memory-grant.sock"),
             base.join("run-grant").join("memory-grant.sock"),
+            base.join("elsewhere").join("memory-grant.sock"),
         ] {
             assert!(
                 !inside_socket_dir(&outside, &socket).expect("resolves"),
