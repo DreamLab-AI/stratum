@@ -158,7 +158,7 @@ Run once, on 8 December 2026: Chrome driven by automation, against a node served
 
 Also seen in that run: the "no extension" state of the doorway (WS25), before the provider was installed; and a download through a link with `download` and a `blob:` address, which the policy (`default-src 'none'`) reported no violation for (WS32).
 
-Limit observed in that run: after joining, the invitation was still in the address bar. That is what WS27 now removes. The build with the replacement has not been run in a browser.
+Limit observed in that run: after joining, the invitation was still in the address bar. That is what WS27 now removes. A second run the same day, against the rebuilt bundle, loaded a join link and saw the address become `#/join` at once; see the record.
 
 ## What this does not do, stated so that nobody relies on it
 

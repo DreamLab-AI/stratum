@@ -28,3 +28,17 @@ After the join, the invitation was still in the address bar. The page at that bu
 - Anything about the build that followed the security review: a request bound to the key it was planned for (WS19), a half-done membership waiting for "Continue joining" (WS29a) and the invitation leaving the address (WS27).
 - A browser other than Chrome, a browser that ignores the `download` attribute, or a phone.
 - A member whose key is changed in the extension during a session, a suspended member, or a node with invitations closed.
+
+## Second run, same day, rebuilt bundle
+
+After the review fixes the bundle was rebuilt (a module of 455,131 bytes) and the node's gate replaced. The same browser and test provider were used, with the key that had joined in the first run.
+
+| Check | Result |
+|---|---|
+| A join link was loaded: `#/join/<32 characters>` | The address became `#/join` at once (WS27). |
+| Sign in with a key that is already a member | "This key is already a member here", then the pod. One signature, for the admission operation. |
+| Listing, upload of a text file, preview of it as text | Passed. The listing showed the files of the first run and the new one. |
+| Profile and applications screens | Passed. |
+| Policy | Zero `securitypolicyviolation` events through the run. |
+
+Nine signatures were asked for in all: the admission operation, two listings, one `PUT`, one `GET` of the file, the profile card and its `.acl`, the catalogue and the installations. The join itself was not repeated, so the stop before a pending join continues (WS29a) has not been seen in a browser. WS92 is still open.
