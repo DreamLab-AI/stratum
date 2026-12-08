@@ -435,7 +435,9 @@ fn seed_started_lease(node: &Node, volume: &Volume) {
                 application: APPLICATION.to_owned(),
                 schedule_secs: 0,
                 workspace_mode: stratum_store::WorkspaceMode::None,
+                calendar: None,
             },
+            &stratum_store::InstallBounds::UNBOUNDED,
             ok,
         )
         .expect("create installation");
@@ -461,6 +463,7 @@ fn seed_started_lease(node: &Node, volume: &Volume) {
                 deadline: UnixTime::from_secs(now.as_secs() + 600),
                 now,
                 max_current: 4,
+                max_current_per_member: 4,
             },
         )
         .expect("claim");

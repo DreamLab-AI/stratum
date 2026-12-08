@@ -226,7 +226,9 @@ fn seed(node: &Node, signer_admin: &PathBuf, owner: &NostrSecretKey, app: u8, ta
                 application: application.clone(),
                 schedule_secs: 0,
                 workspace_mode: stratum_store::WorkspaceMode::None,
+                calendar: None,
             },
+            &stratum_store::InstallBounds::UNBOUNDED,
             ok,
         )
         .expect("create installation");
@@ -728,6 +730,7 @@ fn e3b_22_a_revoked_leases_window_is_closed_and_not_reopened_after_resume() {
                     deadline: UnixTime::from_secs(deadline),
                     now,
                     max_current: 4,
+                    max_current_per_member: 4,
                 },
             )
             .expect("claim");

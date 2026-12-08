@@ -180,7 +180,9 @@ fn seed(
                 application,
                 schedule_secs,
                 workspace_mode: stratum_store::WorkspaceMode::None,
+                calendar: None,
             },
+            &stratum_store::InstallBounds::UNBOUNDED,
             ok,
         )
         .expect("create installation");
@@ -761,13 +763,25 @@ fn node_activation(node: &Node, seeded: &Seeded) -> u64 {
 
 /// `runner.max_concurrent_jobs` (default 4) is counted from current leases
 /// at claim: five eligible jobs give four claims while none can start.
+///
+/// Repaired for Step 4f (SJ18, SJ19; `docs/expectations/step-4f.md`,
+/// "Changes to earlier contracts"). The five jobs were five periods of one
+/// installation of one member, which no longer run together: an
+/// installation holds one current lease, and a member two by default. They
+/// are now one job each of five installations, with
+/// `runner.max_concurrent_jobs_per_tenant` raised above the node's bound,
+/// so that the node's bound is still the one this test meets.
 #[test]
 fn e3b_19_max_concurrent_jobs_bounds_the_claims() {
     let work = work_node();
     let signer_admin = work.volume.signer_admin.clone();
-    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xa7, 0xb7, 0);
-    for period in 1..=5 {
-        job(&work.node, &seeded, period);
+    apply_config(
+        &work.node,
+        &json!([{"path": "runner.max_concurrent_jobs_per_tenant", "value": 8}]),
+    );
+    for n in 0..5_u8 {
+        let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xa7, 0xb0 + n, 0);
+        job(&work.node, &seeded, u64::from(n) + 1);
     }
     wait_for("four claims", ACT, || {
         work.node.store().current_lease_count().expect("count") == 4
@@ -940,6 +954,7 @@ fn claim_directly(node: &Node, job: &str, lease: u8) -> String {
                 deadline: UnixTime::from_secs(now.as_secs() + 3_600),
                 now,
                 max_current: 4,
+                max_current_per_member: 4,
             },
         )
         .expect("claim");

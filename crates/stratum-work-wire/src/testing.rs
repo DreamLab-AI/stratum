@@ -171,6 +171,10 @@ pub struct RecordedCreate {
     pub lease_deadline: UnixTime,
     /// `STRATUM_PERIOD`.
     pub period: u64,
+    /// `STRATUM_PERIOD_START`, when the request carried one.
+    pub period_start: Option<UnixTime>,
+    /// `STRATUM_PERIOD_END`, when the request carried one.
+    pub period_end: Option<UnixTime>,
     /// Whether a workspace was asked for.
     pub workspace: bool,
     /// The workspace mount asked for: the slot and the mode.
@@ -913,6 +917,8 @@ fn record_create(request: &CreateRequest, state: &Mutex<RunnerState>) {
             env_names,
             lease_deadline: request.env.lease_deadline,
             period: request.env.period,
+            period_start: request.env.period_start,
+            period_end: request.env.period_end,
             workspace: request.workspace.is_some(),
             mount: request.workspace.clone(),
             not_after: request.not_after,

@@ -176,11 +176,26 @@ impl App {
         job_ceilings(self.core().runtime.running.config())
     }
 
-    /// The running configuration's `runner.max_concurrent_jobs` (live).
+    /// The running configuration's `runner.max_concurrent_jobs` and
+    /// `runner.max_concurrent_jobs_per_tenant` (both live), read together.
     /// Takes `Core` briefly, as [`job_ceilings`](Self::job_ceilings).
-    pub(crate) fn max_concurrent_jobs(&self) -> u32 {
-        self.core().runtime.running.config().max_concurrent_jobs()
+    pub(crate) fn job_concurrency(&self) -> Concurrency {
+        let core = self.core();
+        let config = core.runtime.running.config();
+        Concurrency {
+            node: u64::from(config.max_concurrent_jobs()),
+            per_member: u64::from(config.max_concurrent_jobs_per_tenant()),
+        }
     }
+}
+
+/// How many leases may be current at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Concurrency {
+    /// On the node: `runner.max_concurrent_jobs`.
+    pub(crate) node: u64,
+    /// For one member: `runner.max_concurrent_jobs_per_tenant`.
+    pub(crate) per_member: u64,
 }
 
 #[cfg(test)]

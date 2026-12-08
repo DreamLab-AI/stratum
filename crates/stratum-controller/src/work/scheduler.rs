@@ -1,8 +1,9 @@
-//! The scheduler: periods, eligible jobs and launches.
+//! The scheduler: periods, calendar occurrences, eligible jobs and
+//! launches.
 //!
 //! Each pass, on a wake (`App::work.scheduler`) or every second:
 //!
-//! 1. **Periods** (E3b.20). For every scheduled installation (`active`,
+//! 1. **Periods** (E3b.20). For every interval installation (`active`,
 //!    `schedule_secs > 0`, owner `active`, application not disabled) the
 //!    latest ended period without a job becomes a job and the earlier
 //!    ended periods without one are recorded `skipped`. The skips are
@@ -10,16 +11,31 @@
 //!    never hides a period: the next pass starts from the highest period
 //!    with a job. Manual runs (`run`) are the API's; their jobs appear here
 //!    as eligible jobs.
-//! 2. **Claims** (E3b.19). Eligible jobs, oldest first, up to the free room
-//!    under `runner.max_concurrent_jobs` (the claim counts current leases
-//!    again in its own transaction, so two owners cannot race past it). A
+//! 2. **Calendar occurrences** (Step 4f). For every calendar installation
+//!    the scheduler runs (`active`, unpaused, owner `active`, application
+//!    not disabled, key enabled) the store considers the occurrences since
+//!    the installation's cursor in one transaction
+//!    (`Store::consider_calendar`): at most one job, for the latest, and
+//!    one `schedule.missed` record for the rest; nothing while a job of
+//!    the installation is `pending` or `running`. The clock is this
+//!    process's; the arithmetic is `stratum-node-core`'s and reads none.
+//!    Then every calendar job under the `skip` policy that waited more
+//!    than 300 s for its first lease is recorded `skipped`, outcome `late`
+//!    (`Store::skip_late_jobs`).
+//! 3. **Claims** (E3b.19, Step 4f). Eligible jobs in the store's order
+//!    (the member with the fewest current leases first, then the oldest
+//!    job; one job of an installation at a time; no member past
+//!    `runner.max_concurrent_jobs_per_tenant`), up to the free room under
+//!    `runner.max_concurrent_jobs`. The claim counts the node's, the
+//!    installation's and the member's current leases again in its own
+//!    transaction, so two owners cannot race past any of them. A
 //!    job's next attempt waits, beyond the store's backoff, until each
 //!    earlier lease's container is shown stopped and its window closed
 //!    (**settled**, under the owner lock, by a list that rule 3 lets prove
 //!    absence). Nothing is claimed while the runner answers for another
 //!    node, or does not answer. The secret is drawn here, its hash goes to
 //!    the claim, and the secret itself moves into the launch task.
-//! 3. **Launches** run as their own tasks (`work::launch`), ended at
+//! 4. **Launches** run as their own tasks (`work::launch`), ended at
 //!    shutdown.
 //!
 //! Every wake cause other than `Jobs` may be a revocation committed
@@ -29,11 +45,11 @@
 use std::time::Duration;
 
 use stratum_node_core::{
-    DidNostr, ImageId, InstallationId, JobCeilings, JobLimits, ManifestRule, Schedule, UnixTime,
-    ValidManifest,
+    CalendarSchedule, DidNostr, ImageId, InstallationId, JobCeilings, JobLimits, ManifestRule,
+    Schedule, UnixTime, ValidManifest,
 };
 use stratum_store::{
-    Actor, ClaimArgs, JobError, LeaseState, NewJob, SlotState, Store,
+    Actor, CalendarPass, ClaimArgs, JobError, LeaseState, NewJob, SlotState, Store,
     WorkspaceMode as StoreWorkspaceMode,
 };
 use stratum_work_wire::lease::{LeaseId, LeaseSecret, MonoNanos, NOT_AFTER_MARGIN};
@@ -42,7 +58,7 @@ use tokio::task::JoinSet;
 
 use super::launch::{self, Launch};
 use super::runner::{self as work_runner, check_node, with_store};
-use super::wake::WakeCause;
+use super::wake::{Concurrency, WakeCause};
 use crate::convert::ToWire;
 use crate::server::App;
 
@@ -77,12 +93,51 @@ pub(crate) async fn run(app: App) {
     launches.shutdown().await;
 }
 
-/// One pass: periods, then claims.
+/// One pass: periods, calendar occurrences, then claims.
 async fn pass(app: &App, launches: &mut JoinSet<launch::Ended>) {
     if let Some(Err(err)) = with_store(app, periods).await {
         tracing::warn!(error = %err, "the scheduler could not create period jobs");
     }
+    if let Some(Err(err)) = with_store(app, occurrences).await {
+        tracing::warn!(error = %err, "the scheduler could not consider calendar occurrences");
+    }
     claims(app, launches).await;
+}
+
+/// Considers the occurrences of every calendar installation up to `now`,
+/// then records the `skip` jobs that waited too long for a lease. One
+/// installation's failure is logged and does not stop the others.
+fn occurrences(store: &mut Store, now: UnixTime) -> Result<(), JobError> {
+    let installations = store.calendar_installations().map_err(JobError::from)?;
+    for installation in installations {
+        match store.consider_calendar(installation.id(), &new_id()?, now) {
+            Ok(CalendarPass::Moved { job, missed }) => {
+                tracing::info!(
+                    installation = installation.id(),
+                    job = job.as_ref().map(|job| job.id()),
+                    missed = missed.map(|missed| missed.count),
+                    reason = missed.map(|missed| missed.reason.as_str()),
+                    "calendar occurrences considered"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    installation = installation.id(),
+                    error = %err,
+                    "a calendar installation could not be considered"
+                );
+            }
+        }
+    }
+    for job in store.skip_late_jobs(now).map_err(JobError::from)? {
+        tracing::warn!(
+            job = job.id(),
+            installation = job.installation_id(),
+            "a calendar job was not claimed within 300 s under the skip policy; skipped as late"
+        );
+    }
+    Ok(())
 }
 
 /// Creates the latest ended period's job of every scheduled installation,
@@ -176,8 +231,9 @@ impl From<String> for Refused {
     }
 }
 
-/// Reads the eligible jobs and what their launches need, with room for
-/// at most `max_current` current leases. A job whose application's
+/// Reads the eligible jobs and what their launches need, in the store's
+/// claim order, with room for at most `limits.node` current leases and
+/// `limits.per_member` for one member. A job whose application's
 /// manifest asks for a limit above the current `ceilings` (lowered since
 /// the approval) is failed `limit_above_ceiling`, as the contract has
 /// launch refuse it; a job whose installation has a workspace and whose
@@ -188,12 +244,12 @@ impl From<String> for Refused {
 fn candidates(
     store: &mut Store,
     now: UnixTime,
-    max_current: u64,
+    limits: Concurrency,
     ceilings: &JobCeilings,
     settled: &work_runner::WorkState,
 ) -> Vec<Candidate> {
     let room = match store.current_lease_count() {
-        Ok(count) => max_current.saturating_sub(count),
+        Ok(count) => limits.node.saturating_sub(count),
         Err(err) => {
             tracing::warn!(error = %err, "the scheduler could not count current leases");
             return Vec::new();
@@ -203,7 +259,7 @@ fn candidates(
         return Vec::new();
     }
     let limit = usize::try_from(room.saturating_mul(2)).unwrap_or(usize::MAX);
-    let jobs = match store.eligible_jobs(now, limit) {
+    let jobs = match store.eligible_jobs(now, limit, limits.per_member) {
         Ok(jobs) => jobs,
         Err(err) => {
             tracing::warn!(error = %err, "the scheduler could not read eligible jobs");
@@ -285,10 +341,7 @@ fn candidate(
     let image = crate::convert::image_id(application.image_id()).map_err(|u| u.what.to_owned())?;
     let installation_id =
         crate::convert::installation_id(installation.id()).map_err(|u| u.what.to_owned())?;
-    let bounds = installation
-        .activated_at()
-        .and_then(|at| Schedule::new(installation.schedule_secs(), at).ok())
-        .and_then(|schedule| schedule.period_bounds(job.period()));
+    let bounds = period_bounds(&installation, job.period()).map_err(|e| e.to_string())?;
     let mut unsettled = Vec::new();
     for lease in store.leases_of_job(job.id()).map_err(|e| e.to_string())? {
         if lease.state() == LeaseState::Claimed || lease.state() == LeaseState::Started {
@@ -312,6 +365,31 @@ fn candidate(
         workspace: workspace.mount,
         unsettled,
     }))
+}
+
+/// The start and end of `period` of `installation`, as the job's
+/// `STRATUM_PERIOD_START` and `STRATUM_PERIOD_END`.
+///
+/// An interval installation: the period's bounds from its anchor. A
+/// calendar installation (Step 4f): the period is a minute since the
+/// epoch, its end is that minute (the occurrence, for a scheduled job) and
+/// its start is the occurrence before it under the schedule now in force.
+/// `None` for a manual installation, or when the arithmetic does not fit.
+fn period_bounds(
+    installation: &stratum_store::Installation,
+    period: u64,
+) -> Result<Option<(UnixTime, UnixTime)>, stratum_store::DatabaseError> {
+    if let Some(calendar) = installation.calendar_schedule()? {
+        let bounds = CalendarSchedule::period_time(period).and_then(|end| {
+            let before = UnixTime::from_secs(end.as_secs().checked_sub(1)?);
+            Some((calendar.latest_at_or_before(before)?, end))
+        });
+        return Ok(bounds);
+    }
+    Ok(installation
+        .activated_at()
+        .and_then(|at| Schedule::new(installation.schedule_secs(), at).ok())
+        .and_then(|schedule| schedule.period_bounds(period)))
 }
 
 /// The workspace a job of `installation` gets: none for an installation
@@ -359,10 +437,10 @@ async fn claims(app: &App, launches: &mut JoinSet<launch::Ended>) {
     };
     let work = work_runner::state(app);
     let shared = std::sync::Arc::clone(&work);
-    let max_current = u64::from(app.max_concurrent_jobs());
+    let limits = app.job_concurrency();
     let ceilings = app.job_ceilings();
     let Some(found) = with_store(app, move |store, now| {
-        candidates(store, now, max_current, &ceilings, &shared)
+        candidates(store, now, limits, &ceilings, &shared)
     })
     .await
     else {
@@ -378,7 +456,7 @@ async fn claims(app: &App, launches: &mut JoinSet<launch::Ended>) {
         if !candidate.unsettled.is_empty() && !settle(app, &runner, &candidate).await {
             continue;
         }
-        match claim(app, &work, candidate, max_current).await {
+        match claim(app, &work, candidate, limits).await {
             Claimed::Launch(launch) => {
                 launches.spawn(launch::run(app.clone(), *launch));
             }
@@ -393,8 +471,8 @@ async fn claims(app: &App, launches: &mut JoinSet<launch::Ended>) {
 enum Claimed {
     /// Claimed; launch it.
     Launch(Box<Launch>),
-    /// Not claimed (the job changed, or the store refused); look at the
-    /// next.
+    /// Not claimed (the job changed, its installation or its owner
+    /// already holds what it may, or the store refused); look at the next.
     Skipped,
     /// At `runner.max_concurrent_jobs`: claim nothing more this pass.
     Full,
@@ -406,7 +484,7 @@ async fn claim(
     app: &App,
     work: &work_runner::WorkState,
     candidate: Candidate,
-    max_current: u64,
+    limits: Concurrency,
 ) -> Claimed {
     let (Ok(hex), Ok(secret)) = (crate::fsutil::random_hex(16), LeaseSecret::generate()) else {
         tracing::error!("no random source: nothing is claimed");
@@ -429,7 +507,8 @@ async fn claim(
                     secret_sha256,
                     deadline,
                     now,
-                    max_current,
+                    max_current: limits.node,
+                    max_current_per_member: limits.per_member,
                 },
             )
             .map(|lease| lease.deadline())
