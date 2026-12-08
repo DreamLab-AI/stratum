@@ -23,7 +23,7 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::did::DidNostr;
-use crate::federation::MAX_FEDERATION_CONTENT_BYTES;
+use crate::federation::{federation_content_fits, MAX_FEDERATION_CONTENT_BYTES};
 use crate::id::{EventId, OperationId, UnixTime};
 
 /// Rumor kind of a federated memory request.
@@ -680,7 +680,7 @@ impl MemoryRequestEnvelope {
 
     /// Checks the size caps: each member against its own, and the encoded
     /// envelope against the rumor content limit, measured as it sits in
-    /// the rumor ([`memory_content_encoded_len`]).
+    /// the rumor ([`federation_content_encoded_len`](crate::federation_content_encoded_len)).
     ///
     /// The last check matters because the body is escaped when it is
     /// written as a JSON string, and the envelope is escaped again in the
@@ -699,7 +699,7 @@ impl MemoryRequestEnvelope {
         if self.body.len() > MAX_MEMORY_REQUEST_BODY_BYTES {
             return Err(MemoryRequestError::BodyTooLong);
         }
-        if memory_content_encoded_len(&self.to_content()) > MAX_FEDERATION_CONTENT_BYTES {
+        if !federation_content_fits(&self.to_content()) {
             return Err(MemoryRequestError::ContentTooLong);
         }
         Ok(())
@@ -941,36 +941,15 @@ impl<'de> Deserialize<'de> for MemoryAnswer {
     }
 }
 
-/// The length of `content` as it sits in a rumor's JSON: the content
-/// string escaped, without its two quotes. Never less than the raw length.
-///
-/// This is the measure memory content is held to. A raw 4,096 bytes of
-/// characters JSON escapes (quotes, backslashes, control characters)
-/// grows past the signer's 16 KiB request bound once the rumor is sealed
-/// and wrapped, so neither node's signer would take it.
-///
-/// # Examples
-///
-/// ```
-/// use stratum_node_core::memory_content_encoded_len;
-///
-/// assert_eq!(memory_content_encoded_len("plain"), 5);
-/// assert_eq!(memory_content_encoded_len("a\nb"), 4);
-/// assert_eq!(memory_content_encoded_len("\"q\""), 5);
-/// ```
-pub fn memory_content_encoded_len(content: &str) -> usize {
-    serde_json::to_string(content).map_or(usize::MAX, |quoted| quoted.len().saturating_sub(2))
-}
-
 /// Whether an answer's content fits one rumor, measured as
-/// [`memory_content_encoded_len`].
+/// [`federation_content_fits`].
 fn answer_fits(answer: &MemoryAnswer) -> bool {
-    memory_content_encoded_len(&answer.to_content()) <= MAX_FEDERATION_CONTENT_BYTES
+    federation_content_fits(&answer.to_content())
 }
 
 /// Fits an answer to one rumor: at most [`MAX_FEDERATION_CONTENT_BYTES`]
 /// of content, measured as it sits in the rumor
-/// ([`memory_content_encoded_len`]), which is never less than its raw
+/// ([`federation_content_encoded_len`](crate::federation_content_encoded_len)), which is never less than its raw
 /// length.
 ///
 /// An answer that already fits is returned unchanged. Otherwise
@@ -986,7 +965,7 @@ fn answer_fits(answer: &MemoryAnswer) -> bool {
 ///
 /// ```
 /// use stratum_node_core::{
-///     fit_memory_answer, memory_content_encoded_len, MemoryAnswer, MemoryResult,
+///     fit_memory_answer, federation_content_encoded_len, MemoryAnswer, MemoryResult,
 ///     MAX_FEDERATION_CONTENT_BYTES,
 /// };
 ///
@@ -1002,7 +981,7 @@ fn answer_fits(answer: &MemoryAnswer) -> bool {
 /// assert!(fitted.truncated);
 /// assert_eq!(fitted.results.len(), 4);
 /// assert_eq!(fitted.results[3].key, "key-3");
-/// assert!(memory_content_encoded_len(&fitted.to_content()) <= MAX_FEDERATION_CONTENT_BYTES);
+/// assert!(federation_content_encoded_len(&fitted.to_content()) <= MAX_FEDERATION_CONTENT_BYTES);
 ///
 /// // A lone value of newlines is cut, not dropped.
 /// let value = MemoryResult {

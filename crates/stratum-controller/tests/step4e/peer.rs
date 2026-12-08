@@ -87,11 +87,19 @@ impl PeerSigner {
     /// Opens a wrap sent to this peer; returns the verified sender and
     /// rumor.
     pub(crate) fn unwrap(&self, wrap: &SignedEvent) -> (DidNostr, FederationRumor) {
+        self.try_unwrap(wrap).expect("unwrap")
+    }
+
+    /// Opens a wrap sent to this peer, or reports why the peer's signer
+    /// would not.
+    pub(crate) fn try_unwrap(
+        &self,
+        wrap: &SignedEvent,
+    ) -> Result<(DidNostr, FederationRumor), stratum_signer::client::ClientError> {
         let opened = self
             .client()
-            .unwrap_federation(&FederationUnwrapRequest { wrap: wrap.clone() })
-            .expect("unwrap");
-        (opened.sender, opened.rumor)
+            .unwrap_federation(&FederationUnwrapRequest { wrap: wrap.clone() })?;
+        Ok((opened.sender, opened.rumor))
     }
 }
 

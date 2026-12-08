@@ -3,7 +3,9 @@
 //! - `POST /api/v1/federation/peers`
 //! - `GET /api/v1/federation/peers`
 //! - `POST /api/v1/federation/peers/{peer}/withdraw`
-//! - `POST /api/v1/federation/messages`
+//! - `POST /api/v1/federation/messages`: content of at most 4,096 bytes as
+//!   it sits in the rumor, escaped (`federation_content_fits`), so the
+//!   receiving signer can open the wrap
 //! - `GET /api/v1/federation/messages`: the newest messages each way, at most
 //!   [`LIST_ROWS`] rows and [`LIST_BYTES_PER_DIRECTION`] serialized bytes per
 //!   direction, so the whole answer stays well under a client's 4 MiB
@@ -18,9 +20,9 @@ use axum::response::Response;
 use axum::routing::post;
 use axum::{Extension, Router};
 use stratum_node_core::{
-    AddPeerRequest, DidNostr, FederationMessageList, FederationPeerView, InboxMessageView,
-    OutboxMessageView, PeerList, PeerState, SendFederationMessageRequest, UnixTime,
-    WithdrawPeerRequest, DEFAULT_FEDERATION_KIND, MAX_FEDERATION_CONTENT_BYTES,
+    federation_content_fits, AddPeerRequest, DidNostr, FederationMessageList, FederationPeerView,
+    InboxMessageView, OutboxMessageView, PeerList, PeerState, SendFederationMessageRequest,
+    UnixTime, WithdrawPeerRequest, DEFAULT_FEDERATION_KIND,
 };
 use stratum_signer::wire::FederationWrapRequest;
 use stratum_store::{
@@ -238,9 +240,10 @@ fn handle_send_message(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Res
         };
         let req: SendFederationMessageRequest = parse_body(ctx)?;
         check_node(app, &req.node)?;
-        if req.content.len() > MAX_FEDERATION_CONTENT_BYTES {
+        if !federation_content_fits(&req.content) {
             return Err(ApiError::bad_request(
-                "federation message content exceeds 4096 bytes",
+                "federation message content exceeds 4096 bytes as escaped in the rumor \
+                 (quotes, backslashes and control characters count twice or more)",
             ));
         }
         let egress =

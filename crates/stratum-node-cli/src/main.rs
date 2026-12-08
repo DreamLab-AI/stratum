@@ -247,7 +247,9 @@ enum FederationCommand {
     Send {
         /// Recipient peer node DID (`did:nostr:<hex>`).
         peer: DidNostr,
-        /// Plaintext message content (at most 4096 bytes).
+        /// Plaintext message content: at most 4096 bytes as escaped in the
+        /// rumor, where a quote, backslash or control character counts two
+        /// bytes or more.
         #[arg(long, short = 'm', value_name = "TEXT")]
         message: String,
         /// Inner rumor kind.

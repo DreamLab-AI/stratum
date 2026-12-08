@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use stratum_node_core::{
-    fit_memory_answer, is_memory_kind, is_valid_memory_namespace, memory_content_encoded_len,
+    federation_content_encoded_len, fit_memory_answer, is_memory_kind, is_valid_memory_namespace,
     DidNostr, MemoryAccess, MemoryAnswer, MemoryAnswerStatus, MemoryGrantError, MemoryGrantList,
     MemoryGrantRequest, MemoryGrantRevocation, MemoryGrantRevokeRequest, MemoryGrantState,
     MemoryGrantView, MemoryOp, MemoryOperation, MemoryRequestBody, MemoryRequestEnvelope,
@@ -660,11 +660,12 @@ fn fitting_holds_at_every_size_around_the_cap() {
         let mut rows: Vec<MemoryResult> = (0..4).map(|index| snippet_row(index, 850)).collect();
         rows.push(snippet_row(4, last));
         let answer = MemoryAnswer::ok(rows);
-        let over = memory_content_encoded_len(&answer.to_content()) > MAX_FEDERATION_CONTENT_BYTES;
+        let over =
+            federation_content_encoded_len(&answer.to_content()) > MAX_FEDERATION_CONTENT_BYTES;
         seen_over |= over;
         seen_under |= !over;
         let fitted = fit_memory_answer(answer);
-        let size = memory_content_encoded_len(&fitted.to_content());
+        let size = federation_content_encoded_len(&fitted.to_content());
         assert!(
             size <= MAX_FEDERATION_CONTENT_BYTES,
             "last row {last}: {size} bytes"
@@ -709,7 +710,7 @@ fn fitting_a_single_oversized_value_cuts_it() {
         Some(3000),
         "the stored length"
     );
-    assert!(memory_content_encoded_len(&fitted.to_content()) <= MAX_FEDERATION_CONTENT_BYTES);
+    assert!(federation_content_encoded_len(&fitted.to_content()) <= MAX_FEDERATION_CONTENT_BYTES);
 }
 
 #[test]
@@ -823,14 +824,14 @@ fn a_value_of_newlines_at_the_bound_is_cut_not_dropped() {
         value: Some(value),
         value_bytes: None,
     }]);
-    assert!(memory_content_encoded_len(&answer.to_content()) > MAX_FEDERATION_CONTENT_BYTES);
+    assert!(federation_content_encoded_len(&answer.to_content()) > MAX_FEDERATION_CONTENT_BYTES);
     let fitted = fit_memory_answer(answer);
     assert!(fitted.truncated);
     assert_eq!(fitted.results.len(), 1, "kept");
     let kept = fitted.results[0].value.as_deref().expect("value");
     assert!(!kept.is_empty() && kept.len() < 3000);
     assert_eq!(fitted.results[0].value_bytes, Some(3000));
-    assert!(memory_content_encoded_len(&fitted.to_content()) <= MAX_FEDERATION_CONTENT_BYTES);
+    assert!(federation_content_encoded_len(&fitted.to_content()) <= MAX_FEDERATION_CONTENT_BYTES);
 
     // A multi-byte value is cut between characters.
     let wide = MemoryAnswer::ok(vec![MemoryResult {

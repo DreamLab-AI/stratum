@@ -150,11 +150,11 @@ pub use directory::DirectoryAppKey;
 pub use error_code::ErrorCode;
 pub use event::{ParseEventError, SignedEvent, UnsignedEvent};
 pub use federation::{
-    is_valid_relay_url, AddPeerRequest, FederationDirection, FederationMessageList,
-    FederationPeerView, FederationRumor, InboxMessageView, OutboxMessageView, OutboxState,
-    ParseDirectionError, PeerList, PeerState, SendFederationMessageRequest, WithdrawPeerRequest,
-    DEFAULT_FEDERATION_KIND, MAX_FEDERATION_CONTENT_BYTES, MAX_PEER_ALLOWED_KINDS,
-    NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
+    federation_content_encoded_len, federation_content_fits, is_valid_relay_url, AddPeerRequest,
+    FederationDirection, FederationMessageList, FederationPeerView, FederationRumor,
+    InboxMessageView, OutboxMessageView, OutboxState, ParseDirectionError, PeerList, PeerState,
+    SendFederationMessageRequest, WithdrawPeerRequest, DEFAULT_FEDERATION_KIND,
+    MAX_FEDERATION_CONTENT_BYTES, MAX_PEER_ALLOWED_KINDS, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
 };
 pub use grant::{render_container, render_offered, OfferedContainer, OfferedGrant};
 pub use id::{
@@ -182,18 +182,17 @@ pub use members::{
     RemovalArchive, RemoveRequest, RemoveResponse, ResumeResponse, SuspendResponse,
 };
 pub use memory::{
-    fit_memory_answer, is_memory_kind, is_valid_memory_namespace, memory_content_encoded_len,
-    MemoryAccess, MemoryAnswer, MemoryAnswerStatus, MemoryGrantError, MemoryGrantList,
-    MemoryGrantRequest, MemoryGrantRevocation, MemoryGrantRevokeRequest, MemoryGrantState,
-    MemoryGrantView, MemoryOp, MemoryOperation, MemoryRequestBody, MemoryRequestEnvelope,
-    MemoryRequestError, MemoryResult, RemoteMemoryQueued, RemoteMemoryRequest, RemoteMemoryState,
-    RemoteMemoryView, DEFAULT_MEMORY_SEARCH_LIMIT, MAX_MEMORY_AUTHORIZATION_BYTES,
-    MAX_MEMORY_GRANTS_PER_MEMBER, MAX_MEMORY_GRANT_LIST, MAX_MEMORY_GRANT_NAMESPACES,
-    MAX_MEMORY_GRANT_SECS, MAX_MEMORY_KEY_BYTES, MAX_MEMORY_NAMESPACE_BYTES,
-    MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_REQUEST_BODY_BYTES, MAX_MEMORY_SEARCH_LIMIT,
-    MAX_MEMORY_SNIPPET_CHARS, MAX_MEMORY_VALUE_BYTES, MEMORY_ANSWER_KIND, MEMORY_FEDERATED_PATH,
-    MEMORY_REMOTE_ANSWERED_SECS, MEMORY_REMOTE_PENDING_SECS, MEMORY_REQUEST_KIND,
-    MEMORY_WIRE_VERSION,
+    fit_memory_answer, is_memory_kind, is_valid_memory_namespace, MemoryAccess, MemoryAnswer,
+    MemoryAnswerStatus, MemoryGrantError, MemoryGrantList, MemoryGrantRequest,
+    MemoryGrantRevocation, MemoryGrantRevokeRequest, MemoryGrantState, MemoryGrantView, MemoryOp,
+    MemoryOperation, MemoryRequestBody, MemoryRequestEnvelope, MemoryRequestError, MemoryResult,
+    RemoteMemoryQueued, RemoteMemoryRequest, RemoteMemoryState, RemoteMemoryView,
+    DEFAULT_MEMORY_SEARCH_LIMIT, MAX_MEMORY_AUTHORIZATION_BYTES, MAX_MEMORY_GRANTS_PER_MEMBER,
+    MAX_MEMORY_GRANT_LIST, MAX_MEMORY_GRANT_NAMESPACES, MAX_MEMORY_GRANT_SECS,
+    MAX_MEMORY_KEY_BYTES, MAX_MEMORY_NAMESPACE_BYTES, MAX_MEMORY_QUERY_BYTES,
+    MAX_MEMORY_REQUEST_BODY_BYTES, MAX_MEMORY_SEARCH_LIMIT, MAX_MEMORY_SNIPPET_CHARS,
+    MAX_MEMORY_VALUE_BYTES, MEMORY_ANSWER_KIND, MEMORY_FEDERATED_PATH, MEMORY_REMOTE_ANSWERED_SECS,
+    MEMORY_REMOTE_PENDING_SECS, MEMORY_REQUEST_KIND, MEMORY_WIRE_VERSION,
 };
 pub use pod_path::{is_acl_path, is_valid_pod_query, ParsePodPathError, PodPath};
 pub use profile::{
