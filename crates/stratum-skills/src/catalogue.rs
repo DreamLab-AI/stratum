@@ -70,8 +70,8 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Entry>> {
         if !names.insert(e.name.as_str()) {
             bail!("{}: named twice", e.name);
         }
-        if e.name.is_empty() || e.name.contains('/') || e.name.starts_with('.') {
-            bail!("{}: not a valid skill name", e.name);
+        if let Err(why) = check_name(&e.name) {
+            bail!("{}: not a valid skill name ({why})", e.name);
         }
     }
     for e in &file.skill {
@@ -92,14 +92,80 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Entry>> {
     Ok(file.skill)
 }
 
+/// Names a store keeps for its own files, which no skill may take.
+const RESERVED_NAMES: [&str; 3] = ["sha256", "index.json", "egress-allowlist.txt"];
+/// Longest skill name, in bytes.
+const MAX_NAME_BYTES: usize = 64;
+
+/// Whether `name` can be a skill's name: it becomes a link in the store's
+/// top directory, so it is one plain path component that starts with an
+/// ASCII letter or digit, continues with those or `.`, `_`, `-`, is at most
+/// 64 bytes, and is not one of the store's own files.
+///
+/// # Errors
+///
+/// With the rule that `name` breaks.
+pub(crate) fn check_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("it is empty");
+    }
+    if name.len() > MAX_NAME_BYTES {
+        return Err("it is longer than 64 bytes");
+    }
+    if !name.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return Err("it must start with an ASCII letter or digit");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("only ASCII letters, digits, '.', '_' and '-' are allowed");
+    }
+    if RESERVED_NAMES.contains(&name) {
+        return Err("the store uses that name itself");
+    }
+    Ok(())
+}
+
+/// Who vouches for a skill. Readers decide this from the store an entry was
+/// read from; the value written in a store's own index is a record, not an
+/// authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Origin {
+    /// Carried from the administrator's reviewed catalogue. An index written
+    /// before this field existed reads as this.
+    #[default]
+    Reviewed,
+    /// Added on a running node by `stratum-skills add`; nobody reviewed it.
+    Member,
+}
+
+impl Origin {
+    /// The word used in indexes and tool results.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Reviewed => "reviewed",
+            Self::Member => "member",
+        }
+    }
+}
+
 /// One skill in the store's `index.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IndexEntry {
     pub(crate) name: String,
     /// `sha256:<hex>` of the skill's tree as stored.
     pub(crate) digest: String,
-    /// `node:<name>`: approved by the node administrator.
+    /// `node:<name>`: approved by the node administrator. `member:<name>`:
+    /// added on a running node.
     pub(crate) provenance: String,
+    /// Reviewed or member-made.
+    #[serde(default)]
+    pub(crate) origin: Origin,
+    /// When a member-made skill was added (RFC 3339, UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) added: Option<String>,
     pub(crate) class: String,
     pub(crate) tier0: bool,
     pub(crate) description: String,

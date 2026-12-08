@@ -315,6 +315,8 @@ $B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/D
   --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml --etc deploy/workspace/tmux.conf --etc deploy/workspace/stratum-workspace-attach.sh
 ```
 
+`stratum-skills build` leaves out a catalogued skill it cannot carry (no `SKILL.md`, an unreadable file), prints `skipped <name>: <why>` on standard error and still exits 0; add `--strict` to make the first such skill fail the build.
+
 `<ctx>/bundle-report.txt` lists each layer's size and any tool that was not found. Build the image in the tenant daemon from a copy of `<ctx>` it can read, and set `STRATUM_WORKSPACE_IMAGE` to its ID.
 
 ### Host side
@@ -340,6 +342,20 @@ $B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/D
 7. Optional: write the node's floor instruction file, for instance from `deploy/examples/floor.example.md`, as a root-owned regular file that is not a symlink, 1 byte to 64 KiB, mode 0644 (the runner refuses group- or world-writable files). Set `STRATUM_WORKSPACE_FLOOR_FILE` to its path in the tenant env file (step 4) and recreate the runner with the floor override named below. The runner mounts it read-only into every workspace container (never a job) at `/etc/claude-code/CLAUDE.md`, Claude Code's managed-policy path, which every session and subagent loads and a member cannot exclude, and at `/etc/stratum/floor.md` for other harnesses' instructions to point at. A member cannot alter or unmount it: the mount is read-only, the workspace user is 65532 without capabilities (so it cannot remount or unmount), the root filesystem is read-only and `no-new-privileges` is set. The runner checks the file when it starts and never logs its content. Under Compose the runner is itself a container, so add `-f deploy/tenant-compose.floor.yml` to the tenant files and set `STRATUM_WORKSPACE_FLOOR_CHECK_PATH=/run/floor/floor.md`: that override binds the file read-only at that path and the runner examines it there (`--workspace-floor-check-path`), while the tenant daemon is given the host path. Through that bind the runner sees a symlink's target, so the symlink refusal holds only when the runner examines the host path directly (a runner outside a container); under Compose the root-owned mode 0644 file is what guards it. Size, emptiness, regular-file and mode checks hold through the bind. Without a floor, leave the override and both variables out. The mount follows the file's inode, so to change the floor, replace the file and recreate the workspace containers. The floor only carries the text: Stratum does not yet record declines, because the decline recorder in the tenant's store is not built.
 
 A running worker keeps its old image and mounts until it is recreated: stopping it ends its tmux sessions and empties its `/tmp` and home, while `/workspace` and `/cache` stay.
+
+### Adding a skill on a running node
+
+A skill made on the node can be added without a catalogue entry, a store build or a new image. It goes into a second, writable **member store** beside the reviewed one, marked as member-made and unreviewed:
+
+```sh
+export STRATUM_SKILLS_MEMBER_STORE=<member store>       # a directory the caller can write; created if absent
+stratum-skills add <skill dir> --store <reviewed store>   # --store defaults to /run/skills
+stratum-skills remove <name>
+```
+
+`add` refuses a directory with no `SKILL.md`, a name the reviewed store already has, a link that leaves the directory and a file over 64 MiB. Requirements come from `requires_tools: ["…"]` and its sibling keys in the `SKILL.md` front matter, or from what the audit finds where a key is absent. A `stratum-skills serve` that was started with the same variable (or `--member-store`) lists the skill within 30 seconds, with `"origin": "member"`, and loads it under a one-line notice that nobody reviewed it. A member skill never replaces a reviewed one, is never pinned into a harness and adds nothing to the egress allowlist.
+
+Not built yet: the runner does not mount a member store into a workspace or set the variable there, so today this needs the operator to provide both a writable directory and the variable where `serve` runs. It has not had a host run. Details, the threat model and the known limits are in [`stratum-skills`](../docs/crates/stratum-skills.md#skills-added-at-run-time).
 
 ### Growing a slot
 

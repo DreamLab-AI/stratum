@@ -1,0 +1,206 @@
+use std::fs;
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use super::*;
+use crate::build::{self, Broken};
+use crate::catalogue::{Action, Entry};
+use crate::member::{self, Stores};
+
+const ADDED: &str = "2026-12-08T10:00:00Z";
+const NOTES: &str = "---\nname: notes\ndescription: take meeting notes\nrequires_tools: []\nrequires_credentials: []\n---\n# Notes\n";
+
+struct Node {
+    _tmp: tempfile::TempDir,
+    reviewed: PathBuf,
+    member: PathBuf,
+    sidecars: PathBuf,
+    work: PathBuf,
+}
+
+impl Node {
+    fn add(&self, name: &str, skill_md: &str) {
+        let dir = self.work.join(name);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("SKILL.md"), skill_md).expect("write");
+        member::add(
+            &Stores {
+                reviewed: &self.reviewed,
+                member: &self.member,
+            },
+            &dir,
+            None,
+            ADDED,
+        )
+        .expect("add");
+    }
+
+    fn server(&self, member: Option<&Path>) -> Server {
+        Server::open(&self.reviewed, member, &self.sidecars).expect("open")
+    }
+}
+
+/// A reviewed store carrying `alpha`; no member store yet.
+fn node() -> Node {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("alpha")).expect("mkdir");
+    fs::write(
+        src.join("alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: draw wardley maps\n---\n# Alpha\n",
+    )
+    .expect("write");
+    let reviewed = tmp.path().join("reviewed");
+    let entry = Entry {
+        name: "alpha".into(),
+        action: Action::Keep,
+        merge_into: String::new(),
+        class: "prompt".into(),
+        tier0: true,
+        commands: vec![],
+        sidecars: vec![],
+        mcp: vec![],
+        credentials: vec![],
+        egress_hosts: vec![],
+        rewrites: vec![],
+    };
+    build::build(&src, &[entry], &reviewed, Broken::Stop).expect("build");
+    Node {
+        reviewed,
+        member: tmp.path().join("member"),
+        sidecars: tmp.path().join("sidecars"),
+        work: tmp.path().join("work"),
+        _tmp: tmp,
+    }
+}
+
+#[test]
+fn without_a_member_store_reviewed_skills_are_served_as_before() {
+    let n = node();
+    let mut s = n.server(None);
+    let stored = fs::read_to_string(n.reviewed.join("alpha/SKILL.md")).expect("read");
+    let digest = s.corpus.docs[0].entry.digest.clone();
+    assert_eq!(
+        s.load("alpha", None).expect("load"),
+        format!(
+            "<!-- skill alpha · {digest} · node:alpha · /run/skills/alpha/SKILL.md -->\n{stored}"
+        ),
+        "the stamp and text are unchanged, with no notice"
+    );
+    let found = s.search("wardley", 8, Listing::AvailableOnly);
+    let score = found["results"][0]["score"].clone();
+    assert_eq!(
+        found,
+        json!({"query": "wardley", "results": [{
+            "name": "alpha", "score": score, "available": true, "missing": [],
+            "description": "draw wardley maps", "load": "skills_load(name=\"alpha\")",
+            "origin": "reviewed",
+        }]})
+    );
+    assert_eq!(
+        s.list(Listing::All),
+        json!({"skills": [{
+            "name": "alpha", "tier0": true, "available": true, "missing": [], "origin": "reviewed",
+        }]})
+    );
+}
+
+#[test]
+fn an_empty_member_store_serves_the_same_as_none() {
+    let n = node();
+    let mut with = n.server(Some(&n.member));
+    let mut without = n.server(None);
+    assert_eq!(with.list(Listing::All), without.list(Listing::All));
+    assert_eq!(
+        with.search("wardley", 8, Listing::All),
+        without.search("wardley", 8, Listing::All)
+    );
+    assert_eq!(with.load("alpha", None), without.load("alpha", None));
+}
+
+#[test]
+fn member_skills_are_found_marked_and_loaded_with_a_notice() {
+    let n = node();
+    n.add("notes", NOTES);
+    let mut s = n.server(Some(&n.member));
+    let found = s.search("meeting notes", 8, Listing::AvailableOnly);
+    assert_eq!(found["results"][0]["name"], "notes");
+    assert_eq!(found["results"][0]["origin"], "member");
+    assert_eq!(found["results"][0]["added"], ADDED);
+    let listed = s.list(Listing::All);
+    assert_eq!(
+        listed["skills"],
+        json!([
+            {"name": "alpha", "tier0": true, "available": true, "missing": [], "origin": "reviewed"},
+            {"name": "notes", "tier0": false, "available": true, "missing": [], "origin": "member", "added": ADDED},
+        ])
+    );
+    let text = s.load("notes", None).expect("load");
+    let mut lines = text.lines();
+    let notice = lines.next().expect("a first line");
+    assert!(
+        notice.contains("member-made") && notice.contains("not reviewed"),
+        "notice: {notice}"
+    );
+    let stamp = lines.next().expect("a second line");
+    assert!(
+        stamp.starts_with("<!-- skill notes · sha256:"),
+        "stamp: {stamp}"
+    );
+    assert!(stamp.contains("member:notes"), "stamp: {stamp}");
+    assert!(
+        stamp.contains(&n.member.join("notes/SKILL.md").display().to_string()),
+        "the stamp names where the file really is: {stamp}"
+    );
+    assert!(text.ends_with("# Notes\n"));
+}
+
+#[test]
+fn a_running_server_picks_up_added_and_removed_skills_on_its_next_recompute() {
+    let n = node();
+    let mut s = n.server(Some(&n.member));
+    assert_eq!(s.search("meeting", 8, Listing::All)["results"], json!([]));
+    n.add("notes", NOTES);
+    assert_eq!(
+        s.search("meeting", 8, Listing::All)["results"],
+        json!([]),
+        "not before the recompute is due"
+    );
+    s.cache = None; // the 30 seconds have passed
+    assert_eq!(
+        s.search("meeting", 8, Listing::All)["results"][0]["name"],
+        "notes"
+    );
+    s.load("notes", None).expect("loadable without a restart");
+    member::remove(&n.member, "notes").expect("remove");
+    s.cache = None;
+    assert_eq!(s.search("meeting", 8, Listing::All)["results"], json!([]));
+    assert!(s.load("notes", None).is_err());
+}
+
+#[test]
+fn a_member_skill_named_like_a_reviewed_one_is_hidden_and_the_clash_is_shown() {
+    let n = node();
+    n.add("notes", NOTES);
+    // `add` refuses the name, so write the clash into the index by hand, as
+    // a member with write access to the store could.
+    let path = n.member.join("index.json");
+    let text = fs::read_to_string(&path)
+        .expect("read")
+        .replace("\"notes\"", "\"alpha\"");
+    fs::write(&path, text).expect("write");
+    let mut s = n.server(Some(&n.member));
+    let listed = s.list(Listing::All);
+    assert_eq!(listed["skills"].as_array().expect("array").len(), 1);
+    assert_eq!(listed["skills"][0]["origin"], "reviewed");
+    let clashes = listed["clashes"].as_array().expect("clashes are listed");
+    assert_eq!(clashes.len(), 1);
+    assert!(clashes[0].as_str().expect("text").contains("alpha"));
+    assert!(s.search("wardley", 8, Listing::All)["clashes"].is_array());
+    let loaded = s.load("alpha", None).expect("load");
+    assert!(
+        loaded.starts_with("<!-- skill alpha"),
+        "the reviewed text: {loaded}"
+    );
+}

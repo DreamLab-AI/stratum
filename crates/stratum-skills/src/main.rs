@@ -8,6 +8,7 @@
 //! - `build` makes the content-addressed store from the reviewed catalogue.
 //! - `check` decides, inside a workspace, which skills can work there.
 //! - `serve` is the Tier 1 discovery MCP server (`skills_search`, `skills_load`).
+//! - `add` and `remove` change the member store on a running node.
 //! - `project` writes the node's MCP servers and Tier 0 skills into every harness.
 //! - `bundle` stages the workhorse workspace image from Nix store closures.
 
@@ -19,7 +20,10 @@ mod catalogue;
 mod check;
 mod closure;
 mod edit;
+mod layer;
 mod ledger;
+mod lock;
+mod member;
 mod profile;
 mod project;
 mod reach;
@@ -75,6 +79,10 @@ enum Cmd {
         /// The store directory to write (created if absent).
         #[arg(long)]
         out: PathBuf,
+        /// Fail at the first skill that cannot be carried, instead of
+        /// leaving it out and reporting it.
+        #[arg(long)]
+        strict: bool,
     },
     /// Check every skill in the store against this environment.
     Check {
@@ -161,7 +169,56 @@ enum Cmd {
         /// The sidecar relay socket directory.
         #[arg(long, default_value = "/run/sidecars")]
         sidecars: PathBuf,
+        /// The member store layered over the skill store; without it (and
+        /// without `STRATUM_SKILLS_MEMBER_STORE`) only the skill store is
+        /// served.
+        #[arg(long)]
+        member_store: Option<PathBuf>,
     },
+    /// Add the skill in DIR to the member store, unreviewed, for a running
+    /// `serve` to pick up within 30 seconds.
+    Add {
+        /// A directory holding a `SKILL.md`.
+        dir: PathBuf,
+        /// The skill's name; by default the directory's name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The reviewed skill store, read to refuse a name it already has.
+        #[arg(long, default_value = "/run/skills")]
+        store: PathBuf,
+        /// The member store to write (created if absent); by default
+        /// `STRATUM_SKILLS_MEMBER_STORE`.
+        #[arg(long)]
+        member_store: Option<PathBuf>,
+    },
+    /// Remove the skill NAME from the member store.
+    Remove {
+        /// The skill's name.
+        name: String,
+        /// The member store; by default `STRATUM_SKILLS_MEMBER_STORE`.
+        #[arg(long)]
+        member_store: Option<PathBuf>,
+    },
+}
+
+/// The environment variable naming the member store, for `serve`, `add` and
+/// `remove` when `--member-store` is not given.
+const MEMBER_STORE_ENV: &str = "STRATUM_SKILLS_MEMBER_STORE";
+
+/// The member store: the flag, else the environment variable when it is set
+/// and not empty.
+fn member_store(flag: Option<PathBuf>) -> Option<PathBuf> {
+    flag.or_else(|| {
+        std::env::var_os(MEMBER_STORE_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+/// The member store, for a command that cannot run without one.
+fn required_member_store(flag: Option<PathBuf>) -> Result<PathBuf> {
+    member_store(flag)
+        .with_context(|| format!("no member store: give --member-store or set {MEMBER_STORE_ENV}"))
 }
 
 /// What `stratum-skills profile` can do.
@@ -194,7 +251,17 @@ fn main() -> Result<()> {
             source,
             catalogue,
             out,
-        } => run_build(&source, &catalogue, &out),
+            strict,
+        } => run_build(
+            &source,
+            &catalogue,
+            &out,
+            if strict {
+                build::Broken::Stop
+            } else {
+                build::Broken::Skip
+            },
+        ),
         Cmd::Check {
             store,
             sidecars,
@@ -202,7 +269,28 @@ fn main() -> Result<()> {
             json,
             markdown,
         } => run_check(&store, &sidecars, &mcp, json, markdown),
-        Cmd::Serve { store, sidecars } => serve::serve(&store, &sidecars),
+        Cmd::Serve {
+            store,
+            sidecars,
+            member_store: flag,
+        } => serve::serve(&store, member_store(flag).as_deref(), &sidecars),
+        Cmd::Add {
+            dir,
+            name,
+            store,
+            member_store: flag,
+        } => run_add(
+            &member::Stores {
+                reviewed: &store,
+                member: &required_member_store(flag)?,
+            },
+            &dir,
+            name.as_deref(),
+        ),
+        Cmd::Remove {
+            name,
+            member_store: flag,
+        } => run_remove(&required_member_store(flag)?, &name),
         Cmd::Profile {
             cmd: ProfileCmd::Check { profile, mcp },
         } => run_profile_check(&profile, mcp.as_deref()),
@@ -232,24 +320,36 @@ fn main() -> Result<()> {
             binaries,
             etc,
             tar,
-        } => {
-            let report = bundle::bundle(&bundle::Inputs {
-                tools: &tools,
-                out: &out,
-                binaries: &binaries,
-                etc: &etc,
-                template: &template,
-                tar_stdout: tar,
-            })?;
-            // With --tar, standard output carries the tar.
-            if tar {
-                std::io::Write::write_all(&mut std::io::stderr().lock(), report.as_bytes())?;
-            } else {
-                std::io::Write::write_all(&mut std::io::stdout().lock(), report.as_bytes())?;
-            }
-            Ok(())
-        }
+        } => run_bundle(&bundle::Inputs {
+            tools: &tools,
+            out: &out,
+            binaries: &binaries,
+            etc: &etc,
+            template: &template,
+            tar_stdout: tar,
+        }),
     }
+}
+
+fn run_bundle(inputs: &bundle::Inputs<'_>) -> Result<()> {
+    let report = bundle::bundle(inputs)?;
+    // With --tar, standard output carries the tar.
+    if inputs.tar_stdout {
+        io::stderr().lock().write_all(report.as_bytes())?;
+    } else {
+        io::stdout().lock().write_all(report.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn run_remove(member: &Path, name: &str) -> Result<()> {
+    member::remove(member, name)?;
+    writeln!(
+        io::stdout().lock(),
+        "removed {name} from {}",
+        member.display()
+    )?;
+    Ok(())
 }
 
 fn run_audit(root: &Path, out: Option<PathBuf>) -> Result<()> {
@@ -290,9 +390,18 @@ fn run_closure(roots: &[PathBuf], view: ClosureView) -> Result<()> {
     Ok(())
 }
 
-fn run_build(source: &Path, catalogue: &Path, out: &Path) -> Result<()> {
+/// Exits 0 when the store was written, whether or not skills were left out:
+/// each one is named on standard error and counted in the summary line.
+/// `--strict` turns the first of them into a failure.
+fn run_build(source: &Path, catalogue: &Path, out: &Path, broken: build::Broken) -> Result<()> {
     let entries = catalogue::load(catalogue)?;
-    let report = build::build(source, &entries, out)?;
+    let report = build::build(source, &entries, out, broken)?;
+    {
+        let mut stderr = io::stderr().lock();
+        for (name, why) in &report.failed {
+            writeln!(stderr, "skipped {name}: {why}")?;
+        }
+    }
     let rewrites: usize = report.carried.iter().map(|c| c.2).sum();
     let mut stdout = io::stdout().lock();
     for (name, digest, n) in &report.carried {
@@ -304,10 +413,36 @@ fn run_build(source: &Path, catalogue: &Path, out: &Path) -> Result<()> {
     }
     writeln!(
         stdout,
-        "{} carried, {} not carried, {rewrites} references rewritten; index at {}",
+        "{} carried, {} not carried, {} skipped as broken, {rewrites} references rewritten; index at {}",
         report.carried.len(),
         report.skipped.len(),
+        report.failed.len(),
         out.join("index.json").display()
+    )?;
+    Ok(())
+}
+
+fn run_add(stores: &member::Stores<'_>, dir: &Path, name: Option<&str>) -> Result<()> {
+    use time::format_description::well_known::Rfc3339;
+    let now = time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .context("truncate the time to seconds")?
+        .format(&Rfc3339)
+        .context("format the time")?;
+    let added = member::add(stores, dir, name, &now)?;
+    let line = match &added {
+        member::Added::New { digest } => format!("added sha256:{}", &digest[..12]),
+        member::Added::Unchanged { digest } => {
+            format!("unchanged sha256:{} (already in the store)", &digest[..12])
+        }
+        member::Added::Replaced { digest, previous } => {
+            format!("replaced {previous} with sha256:{}", &digest[..12])
+        }
+    };
+    writeln!(
+        io::stdout().lock(),
+        "{line} in {} as a member-made, unreviewed skill",
+        stores.member.display()
     )?;
     Ok(())
 }

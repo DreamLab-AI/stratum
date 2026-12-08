@@ -30,27 +30,84 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::catalogue::{Action, Entry, Index, IndexEntry};
+use crate::catalogue::{Action, Entry, Index, IndexEntry, Origin};
 
 /// Where the store is mounted inside a workspace.
 pub(crate) const STORE_MOUNT: &str = "/run/skills";
 /// Largest file copied; anything bigger is a data blob a skill should fetch.
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What a build does with a catalogue entry it cannot carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Broken {
+    /// Leave it out, report it, and build the rest.
+    Skip,
+    /// Fail at the first one, writing no index (`--strict`).
+    Stop,
+}
+
+/// Whose skill directory is being read, which decides how far it is trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Intake {
+    /// The administrator's reviewed source: links are followed and a file
+    /// over [`MAX_FILE_BYTES`] is left out.
+    Reviewed,
+    /// A directory a member hands to `add`: a link that leaves the
+    /// directory or a file over [`MAX_FILE_BYTES`] refuses the whole skill,
+    /// and the provenance and requirement keys it wrote itself are replaced.
+    Member,
+}
+
+impl Intake {
+    fn origin(self) -> Origin {
+        match self {
+            Self::Reviewed => Origin::Reviewed,
+            Self::Member => Origin::Member,
+        }
+    }
+
+    /// The `provenance` qualifier of a skill taken in this way.
+    fn qualifier(self) -> &'static str {
+        match self {
+            Self::Reviewed => "node",
+            Self::Member => "member",
+        }
+    }
+}
 
 /// What one build did.
 #[derive(Debug, Default)]
 pub(crate) struct Report {
     pub(crate) carried: Vec<(String, String, usize)>,
+    /// Entries the catalogue says are merged or dropped.
     pub(crate) skipped: Vec<(String, &'static str)>,
+    /// Entries that should have been carried and could not be, with why.
+    pub(crate) failed: Vec<(String, String)>,
+}
+
+/// One skill read, rewritten and addressed, not yet written anywhere.
+#[derive(Debug)]
+pub(crate) struct Staged {
+    files: Files,
+    /// Lowercase hex SHA-256 of the tree.
+    pub(crate) digest: String,
+    /// Agentbox references rewritten.
+    pub(crate) rewrites: usize,
 }
 
 /// Builds the store at `out` from `source` and `entries`.
 ///
 /// # Errors
 ///
-/// When a carried skill is missing from `source`, a file cannot be read, or
-/// the store cannot be written.
-pub(crate) fn build(source: &Path, entries: &[Entry], out: &Path) -> Result<Report> {
+/// When the store cannot be written; and, under [`Broken::Stop`], when a
+/// carried skill is missing from `source` or cannot be read. Under
+/// [`Broken::Skip`] such a skill is listed in [`Report::failed`] instead.
+pub(crate) fn build(
+    source: &Path,
+    entries: &[Entry],
+    out: &Path,
+    broken: Broken,
+) -> Result<Report> {
     fs::create_dir_all(out.join("sha256")).with_context(|| format!("create {}", out.display()))?;
     let carried_names: Vec<&str> = entries
         .iter()
@@ -71,38 +128,28 @@ pub(crate) fn build(source: &Path, entries: &[Entry], out: &Path) -> Result<Repo
             ));
             continue;
         }
-        let dir = source.join(&entry.name);
-        if !dir.join("SKILL.md").is_file() {
-            bail!("{}: no SKILL.md under {}", entry.name, dir.display());
-        }
-        let (files, rewrites) = read_skill(&dir, entry, &carried_names)?;
-        let digest = tree_digest(&files);
-        let target = out.join("sha256").join(&digest);
-        if !target.exists() {
-            write_tree(&target, &files)?;
-        }
-        let link = out.join(&entry.name);
-        if link.symlink_metadata().is_ok() {
-            fs::remove_file(&link).with_context(|| format!("replace {}", link.display()))?;
-        }
-        symlink(Path::new("sha256").join(&digest), &link)
-            .with_context(|| format!("link {}", link.display()))?;
-        let skill_md = &files["SKILL.md"].0;
-        index.push(IndexEntry {
-            name: entry.name.clone(),
-            digest: format!("sha256:{digest}"),
-            provenance: format!("node:{}", entry.name),
-            class: entry.class.clone(),
-            tier0: entry.tier0,
-            description: description(&String::from_utf8_lossy(skill_md)),
-            commands: entry.commands.clone(),
-            sidecars: entry.sidecars.clone(),
-            mcp: entry.mcp.clone(),
-            credentials: entry.credentials.clone(),
-            egress_hosts: entry.egress_hosts.clone(),
-            skill_md_bytes: u64::try_from(skill_md.len()).unwrap_or(u64::MAX),
-        });
-        report.carried.push((entry.name.clone(), digest, rewrites));
+        let staged = match stage(
+            &source.join(&entry.name),
+            entry,
+            &carried_names,
+            Intake::Reviewed,
+        ) {
+            Ok(staged) => staged,
+            Err(e) if broken == Broken::Skip => {
+                let why = format!("{e:#}");
+                let why = why
+                    .strip_prefix(&format!("{}: ", entry.name))
+                    .map_or(why.clone(), str::to_owned);
+                report.failed.push((entry.name.clone(), why));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        place(out, &entry.name, &staged)?;
+        index.push(index_entry(entry, &staged, Intake::Reviewed));
+        report
+            .carried
+            .push((entry.name.clone(), staged.digest, staged.rewrites));
     }
     let hosts: std::collections::BTreeSet<&str> = index
         .iter()
@@ -117,20 +164,117 @@ pub(crate) fn build(source: &Path, entries: &[Entry], out: &Path) -> Result<Repo
         allow.push('\n');
     }
     fs::write(out.join("egress-allowlist.txt"), allow)?;
-    let json = serde_json::to_string_pretty(&Index {
-        version: 1,
-        skills: index,
-    })?;
-    let tmp = out.join(".index.json.tmp");
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, out.join("index.json"))?;
+    write_index(out, index)?;
     Ok(report)
+}
+
+/// Reads the skill in `dir` as `entry` describes it and addresses the result.
+///
+/// # Errors
+///
+/// When `dir` has no `SKILL.md`, cannot be walked or read, or (for
+/// [`Intake::Member`]) holds a link that leaves it or a file over
+/// [`MAX_FILE_BYTES`]. The message starts with the skill's name.
+pub(crate) fn stage(dir: &Path, entry: &Entry, carried: &[&str], intake: Intake) -> Result<Staged> {
+    if !dir.join("SKILL.md").is_file() {
+        bail!("{}: no SKILL.md under {}", entry.name, dir.display());
+    }
+    let (files, rewrites) =
+        read_skill(dir, entry, carried, intake).with_context(|| entry.name.clone())?;
+    Ok(Staged {
+        digest: tree_digest(&files),
+        files,
+        rewrites,
+    })
+}
+
+/// Writes `staged` under `store/sha256/` (unless that tree is already there)
+/// and points `store/<name>` at it. The link is swapped by a rename, so a
+/// reader sees the old tree or the new one.
+///
+/// # Errors
+///
+/// When the store cannot be written.
+pub(crate) fn place(store: &Path, name: &str, staged: &Staged) -> Result<()> {
+    let target = store.join("sha256").join(&staged.digest);
+    if !target.exists() {
+        write_tree(&target, &staged.files)?;
+    }
+    let link = store.join(name);
+    let tmp = store.join(format!(".{name}.link"));
+    if tmp.symlink_metadata().is_ok() {
+        fs::remove_file(&tmp).with_context(|| format!("clear {}", tmp.display()))?;
+    }
+    symlink(Path::new("sha256").join(&staged.digest), &tmp)
+        .with_context(|| format!("link {}", tmp.display()))?;
+    fs::rename(&tmp, &link).with_context(|| format!("replace {}", link.display()))?;
+    Ok(())
+}
+
+/// The index entry for `staged`, with `entry`'s requirements.
+pub(crate) fn index_entry(entry: &Entry, staged: &Staged, intake: Intake) -> IndexEntry {
+    let skill_md = &staged.files["SKILL.md"].0;
+    IndexEntry {
+        name: entry.name.clone(),
+        digest: format!("sha256:{}", staged.digest),
+        provenance: format!("{}:{}", intake.qualifier(), entry.name),
+        origin: intake.origin(),
+        added: None,
+        class: entry.class.clone(),
+        tier0: entry.tier0,
+        description: description(&String::from_utf8_lossy(skill_md)),
+        commands: entry.commands.clone(),
+        sidecars: entry.sidecars.clone(),
+        mcp: entry.mcp.clone(),
+        credentials: entry.credentials.clone(),
+        egress_hosts: entry.egress_hosts.clone(),
+        skill_md_bytes: u64::try_from(skill_md.len()).unwrap_or(u64::MAX),
+    }
+}
+
+/// Replaces `store/index.json` by a rename.
+///
+/// # Errors
+///
+/// When the file cannot be written.
+pub(crate) fn write_index(store: &Path, skills: Vec<IndexEntry>) -> Result<()> {
+    let json = serde_json::to_string_pretty(&Index { version: 1, skills })?;
+    let tmp = store.join(".index.json.tmp");
+    fs::write(&tmp, json).with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, store.join("index.json"))
+        .with_context(|| format!("replace {}", store.join("index.json").display()))?;
+    Ok(())
+}
+
+/// Removes the tree `store/sha256/<digest>` (its files are read-only).
+///
+/// # Errors
+///
+/// When it cannot be removed.
+pub(crate) fn remove_tree(store: &Path, digest: &str) -> Result<()> {
+    let target = store.join("sha256").join(digest);
+    if target.exists() {
+        make_writable(&target)?;
+        fs::remove_dir_all(&target).with_context(|| format!("remove {}", target.display()))?;
+    }
+    Ok(())
 }
 
 type Files = BTreeMap<String, (Vec<u8>, u32)>;
 
 /// The skill's files after rewriting, keyed by relative path, with modes.
-fn read_skill(dir: &Path, entry: &Entry, carried: &[&str]) -> Result<(Files, usize)> {
+fn read_skill(
+    dir: &Path,
+    entry: &Entry,
+    carried: &[&str],
+    intake: Intake,
+) -> Result<(Files, usize)> {
+    let root = match intake {
+        Intake::Reviewed => None,
+        Intake::Member => {
+            Some(fs::canonicalize(dir).with_context(|| format!("resolve {}", dir.display()))?)
+        }
+    };
     let mut files = Files::new();
     let mut rewrites = 0usize;
     for item in WalkDir::new(dir).follow_links(true).sort_by_file_name() {
@@ -140,6 +284,15 @@ fn read_skill(dir: &Path, entry: &Entry, carried: &[&str]) -> Result<(Files, usi
             continue;
         }
         let rel_s = rel.to_string_lossy().into_owned();
+        if let Some(root) = &root {
+            if item.path_is_symlink() {
+                let to = fs::canonicalize(item.path())
+                    .with_context(|| format!("resolve the link {rel_s}"))?;
+                if !to.starts_with(root) {
+                    bail!("the link {rel_s} points outside the skill directory");
+                }
+            }
+        }
         if rel.components().any(|c| {
             let c = c.as_os_str().to_string_lossy();
             c.starts_with('.') || c == "__pycache__"
@@ -149,6 +302,12 @@ fn read_skill(dir: &Path, entry: &Entry, carried: &[&str]) -> Result<(Files, usi
         }
         let meta = item.metadata()?;
         if meta.len() > MAX_FILE_BYTES {
+            if intake == Intake::Member {
+                bail!(
+                    "{rel_s} is {} bytes; the largest file a skill may carry is {MAX_FILE_BYTES}",
+                    meta.len()
+                );
+            }
             continue;
         }
         let mut bytes =
@@ -165,8 +324,49 @@ fn read_skill(dir: &Path, entry: &Entry, carried: &[&str]) -> Result<(Files, usi
     }
     let skill = files.get_mut("SKILL.md").context("SKILL.md vanished")?;
     let text = String::from_utf8_lossy(&skill.0).into_owned();
-    skill.0 = annotate(&text, entry).into_bytes();
+    let text = match intake {
+        Intake::Reviewed => text,
+        Intake::Member => without_store_keys(&text),
+    };
+    skill.0 = annotate(&text, entry, intake).into_bytes();
     Ok((files, rewrites))
+}
+
+/// The front-matter keys the store writes itself.
+pub(crate) const STORE_KEYS: [&str; 5] = [
+    "provenance",
+    "requires_tools",
+    "requires_sidecars",
+    "requires_mcp",
+    "requires_credentials",
+];
+
+/// `text` without the [`STORE_KEYS`] in its front matter (each with its
+/// indented continuation lines), so that the copy [`annotate`] adds is the
+/// only one. A member's `SKILL.md` cannot keep a `provenance` of its own.
+fn without_store_keys(text: &str) -> String {
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return text.to_owned();
+    };
+    let Some(end) = rest.find("\n---") else {
+        return text.to_owned();
+    };
+    let mut out = String::from("---\n");
+    let mut dropping = false;
+    for line in rest[..end].lines() {
+        let top = !line.starts_with(' ') && !line.starts_with('\t');
+        if top {
+            dropping = line
+                .split_once(':')
+                .is_some_and(|(k, _)| STORE_KEYS.contains(&k.trim()));
+        }
+        if !dropping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&rest[end + 1..]);
+    out
 }
 
 fn is_text(rel: &str) -> bool {
@@ -206,7 +406,7 @@ fn rewrite(text: &str, carried: &[&str]) -> (String, usize) {
 
 /// Adds the requirement keys to the front matter and, for an adapted skill,
 /// the "Running in Stratum" section.
-fn annotate(text: &str, entry: &Entry) -> String {
+fn annotate(text: &str, entry: &Entry, intake: Intake) -> String {
     let list = |v: &[String]| -> String {
         if v.is_empty() {
             "[]".to_owned()
@@ -221,7 +421,8 @@ fn annotate(text: &str, entry: &Entry) -> String {
         }
     };
     let keys = format!(
-        "provenance: node:{}\nrequires_tools: {}\nrequires_sidecars: {}\nrequires_mcp: {}\nrequires_credentials: {}\n",
+        "provenance: {}:{}\nrequires_tools: {}\nrequires_sidecars: {}\nrequires_mcp: {}\nrequires_credentials: {}\n",
+        intake.qualifier(),
         entry.name,
         list(&entry.commands),
         list(&entry.sidecars),
@@ -278,7 +479,7 @@ fn stratum_section(entry: &Entry) -> String {
 }
 
 /// The front matter's `description`, folded onto one line.
-fn description(text: &str) -> String {
+pub(crate) fn description(text: &str) -> String {
     let mut lines = text.lines();
     if lines.next() != Some("---") {
         return String::new();
@@ -396,11 +597,11 @@ mod tests {
     #[test]
     fn annotate_extends_front_matter_and_notes_adapted_skills() {
         let src = "---\nname: demo\ndescription: d\n---\n# Body\n";
-        let kept = annotate(src, &entry(Action::Keep));
+        let kept = annotate(src, &entry(Action::Keep), Intake::Reviewed);
         assert!(kept.starts_with("---\nname: demo\ndescription: d\nprovenance: node:demo\nrequires_tools: [\"ffmpeg\"]\n"));
         assert!(kept.contains("\n---\n# Body"));
         assert!(!kept.contains("Running in Stratum"));
-        let adapted = annotate(src, &entry(Action::Adapt));
+        let adapted = annotate(src, &entry(Action::Adapt), Intake::Reviewed);
         assert!(adapted.contains("## Running in Stratum"));
         assert!(adapted.contains("- drop the docker section"));
         assert!(adapted.contains("`comfyui`"));
@@ -422,5 +623,82 @@ mod tests {
             description("---\nname: n\ndescription: >\n  one\n  two\nother: 1\n---\n"),
             "one two"
         );
+    }
+
+    fn carried(name: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            action: Action::Keep,
+            merge_into: String::new(),
+            class: "prompt".into(),
+            tier0: false,
+            commands: vec![],
+            sidecars: vec![],
+            mcp: vec![],
+            credentials: vec![],
+            egress_hosts: vec![],
+            rewrites: vec![],
+        }
+    }
+
+    /// A source with one good skill and three broken ones.
+    fn mixed_source() -> (tempfile::TempDir, Vec<Entry>) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("good")).expect("mkdir");
+        fs::write(
+            src.join("good/SKILL.md"),
+            "---\nname: good\ndescription: d\n---\n",
+        )
+        .expect("write");
+        fs::create_dir_all(src.join("no-md")).expect("mkdir");
+        fs::write(src.join("no-md/README.md"), "x").expect("write");
+        fs::create_dir_all(src.join("dangling")).expect("mkdir");
+        fs::write(src.join("dangling/SKILL.md"), "x").expect("write");
+        symlink("/nonexistent/stratum-test", src.join("dangling/link")).expect("symlink");
+        let entries = vec![
+            carried("absent"),
+            carried("no-md"),
+            carried("good"),
+            carried("dangling"),
+        ];
+        (tmp, entries)
+    }
+
+    #[test]
+    fn a_broken_entry_is_skipped_and_reported_and_the_rest_is_built() {
+        let (tmp, entries) = mixed_source();
+        let out = tmp.path().join("store");
+        let report = build(&tmp.path().join("src"), &entries, &out, Broken::Skip)
+            .expect("a tolerant build succeeds");
+        let carried: Vec<&str> = report.carried.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(carried, ["good"]);
+        let failed: Vec<&str> = report.failed.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(failed, ["absent", "no-md", "dangling"]);
+        assert!(
+            report.failed[0].1.starts_with("no SKILL.md"),
+            "reason: {}",
+            report.failed[0].1
+        );
+        assert!(
+            report.failed[2].1.starts_with("walk "),
+            "reason: {}",
+            report.failed[2].1
+        );
+        let index = Index::read(&out).expect("index");
+        let names: Vec<&str> = index.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["good"], "only the good skill is indexed");
+        assert!(out.join("good/SKILL.md").is_file());
+        assert!(out.join("absent").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn a_strict_build_stops_at_the_first_broken_entry() {
+        let (tmp, entries) = mixed_source();
+        let out = tmp.path().join("store");
+        let err = build(&tmp.path().join("src"), &entries, &out, Broken::Stop)
+            .expect_err("a strict build fails");
+        assert!(format!("{err:#}").contains("absent"), "error: {err:#}");
+        assert!(!out.join("index.json").exists(), "no index is written");
     }
 }

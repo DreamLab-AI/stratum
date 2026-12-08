@@ -2,7 +2,8 @@
 //! standard input and output (newline-delimited JSON-RPC).
 //!
 //! Every harness in a workspace registers it, so all of them share one
-//! discovery surface over the read-only store:
+//! discovery surface over the read-only reviewed store and, when one is
+//! configured, the member store layered over it ([`crate::layer`]):
 //!
 //! - `skills_search(query, limit?, include_unavailable?)`: ranked matches by
 //!   TF-IDF over each skill's name, description and `SKILL.md` text. Skills
@@ -12,11 +13,18 @@
 //!   that is unavailable, with the reason.
 //! - `skills_list(include_unavailable?)`: every skill and whether it works.
 //!
+//! Every result says whether the skill is `reviewed` or `member` (made on
+//! this node, reviewed by nobody), and loading a member skill puts a notice
+//! on the first line. A member skill with a reviewed skill's name is hidden
+//! and listed under `clashes`.
+//!
 //! Availability is the cheap part of `check` (commands, sidecar sockets and
 //! bridge, credentials), recomputed at most every 30 seconds, so a sidecar
 //! that goes away takes its skills out of discovery on the next call without
-//! restarting anything. Nothing here leaves the workspace: no prompt or
-//! query is sent anywhere.
+//! restarting anything. The same recompute re-reads the member store's index
+//! when it has changed, so a skill added or removed there appears or goes
+//! within 30 seconds. Nothing here leaves the workspace: no prompt or query
+//! is sent anywhere.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -27,8 +35,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
-use crate::catalogue::{Index, IndexEntry};
+use crate::build::STORE_MOUNT;
+use crate::catalogue::{IndexEntry, Origin};
 use crate::check::{probe_command, probe_sidecar};
+use crate::layer::{self, Layered};
 
 const AVAILABILITY_TTL: Duration = Duration::from_secs(30);
 const DESCRIPTION_CHARS: usize = 400;
@@ -37,6 +47,8 @@ const MAX_LOAD_BYTES: u64 = 512 * 1024;
 
 struct Doc {
     entry: IndexEntry,
+    /// The store holding the skill's files.
+    store: PathBuf,
     /// Term frequencies, field-weighted.
     tf: HashMap<String, f64>,
     len: f64,
@@ -57,12 +69,22 @@ enum Outcome {
 }
 
 struct Server {
-    store: PathBuf,
+    reviewed: PathBuf,
+    member: Option<PathBuf>,
     sidecars: PathBuf,
+    corpus: Corpus,
+    /// The member index as last read, to tell when it changes.
+    member_seen: Option<String>,
+    cache: Option<(Instant, BTreeMap<String, Vec<String>>)>,
+}
+
+/// The searchable skills of both stores.
+struct Corpus {
     docs: Vec<Doc>,
     idf: HashMap<String, f64>,
     avg_len: f64,
-    cache: Option<(Instant, BTreeMap<String, Vec<String>>)>,
+    /// One line per member skill hidden by a reviewed skill of its name.
+    clashes: Vec<String>,
 }
 
 fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -71,12 +93,11 @@ fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_lowercase)
 }
 
-impl Server {
-    fn open(store: &Path, sidecars: &Path) -> Result<Self> {
-        let index = Index::read(store)?;
+impl Corpus {
+    fn new(layered: Layered) -> Self {
         let mut docs = Vec::new();
         let mut df: HashMap<String, f64> = HashMap::new();
-        for entry in index.skills {
+        for layer::Layer { entry, store } in layered.skills {
             let body =
                 fs::read_to_string(store.join(&entry.name).join("SKILL.md")).unwrap_or_default();
             let mut tf: HashMap<String, f64> = HashMap::new();
@@ -93,7 +114,12 @@ impl Server {
                 *df.entry(t.clone()).or_default() += 1.0;
             }
             let len = tf.values().sum();
-            docs.push(Doc { entry, tf, len });
+            docs.push(Doc {
+                entry,
+                store,
+                tf,
+                len,
+            });
         }
         let n = f64::from(u32::try_from(docs.len().max(1)).unwrap_or(u32::MAX));
         let idf = df
@@ -101,14 +127,68 @@ impl Server {
             .map(|(t, d)| (t, ((n - d + 0.5) / (d + 0.5) + 1.0).ln()))
             .collect();
         let avg_len = docs.iter().map(|d| d.len).sum::<f64>() / n;
-        Ok(Self {
-            store: store.to_path_buf(),
-            sidecars: sidecars.to_path_buf(),
+        let clashes = layered
+            .clashes
+            .iter()
+            .map(|name| {
+                format!("{name}: the member store also has a skill of this name; the reviewed one is used")
+            })
+            .collect();
+        Self {
             docs,
             idf,
             avg_len,
+            clashes,
+        }
+    }
+}
+
+/// Tells the workspace's log (standard error; standard output is the
+/// protocol) what the member store has that is not being served.
+fn log_member_store(layered: &Layered) {
+    let mut err = io::stderr().lock();
+    for name in &layered.clashes {
+        writeln!(
+            err,
+            "stratum-skills: clash: {name} is in both stores; the reviewed one is used"
+        )
+        .ok();
+    }
+    for note in &layered.notes {
+        writeln!(err, "stratum-skills: {note}").ok();
+    }
+}
+
+impl Server {
+    fn open(reviewed: &Path, member: Option<&Path>, sidecars: &Path) -> Result<Self> {
+        let layered = layer::read(reviewed, member)?;
+        log_member_store(&layered);
+        Ok(Self {
+            reviewed: reviewed.to_path_buf(),
+            member: member.map(Path::to_path_buf),
+            sidecars: sidecars.to_path_buf(),
+            corpus: Corpus::new(layered),
+            member_seen: member.and_then(member_index_text),
             cache: None,
         })
+    }
+
+    /// Reads both stores again if the member index is not the one last
+    /// seen. A reviewed index that cannot be read now leaves the skills
+    /// already being served.
+    fn refresh(&mut self) {
+        let Some(member) = self.member.as_deref() else {
+            return;
+        };
+        let now = member_index_text(member);
+        if now == self.member_seen {
+            return;
+        }
+        if let Ok(layered) = layer::read(&self.reviewed, Some(member)) {
+            log_member_store(&layered);
+            self.corpus = Corpus::new(layered);
+            self.member_seen = now;
+        }
     }
 
     /// Skill name to its missing requirements (empty: available).
@@ -118,10 +198,11 @@ impl Server {
             .as_ref()
             .is_none_or(|(at, _)| at.elapsed() > AVAILABILITY_TTL);
         if stale {
+            self.refresh();
             let mut commands = HashMap::new();
             let mut sidecars = HashMap::new();
             let mut map = BTreeMap::new();
-            for d in &self.docs {
+            for d in &self.corpus.docs {
                 let mut missing = Vec::new();
                 for c in &d.entry.commands {
                     let p = commands
@@ -152,9 +233,12 @@ impl Server {
     }
 
     fn search(&mut self, query: &str, limit: usize, listing: Listing) -> Value {
+        // First, because it may re-read the stores.
+        let avail = self.availability().clone();
         let q: Vec<String> = tokens(query).collect();
         let (k1, b) = (1.2, 0.75);
         let mut scored: Vec<(f64, usize)> = self
+            .corpus
             .docs
             .iter()
             .enumerate()
@@ -163,8 +247,9 @@ impl Server {
                     .iter()
                     .map(|t| {
                         let f = d.tf.get(t).copied().unwrap_or(0.0);
-                        let idf = self.idf.get(t).copied().unwrap_or(0.0);
-                        idf * f * (k1 + 1.0) / (f + k1 * (1.0 - b + b * d.len / self.avg_len))
+                        let idf = self.corpus.idf.get(t).copied().unwrap_or(0.0);
+                        idf * f * (k1 + 1.0)
+                            / (f + k1 * (1.0 - b + b * d.len / self.corpus.avg_len))
                     })
                     .sum();
                 (s, i)
@@ -172,36 +257,40 @@ impl Server {
             .filter(|(s, _)| *s > 0.0)
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let avail = self.availability().clone();
         let results: Vec<Value> = scored
             .into_iter()
             .filter_map(|(score, i)| {
-                let e = &self.docs[i].entry;
+                let e = &self.corpus.docs[i].entry;
                 let missing = avail.get(&e.name).cloned().unwrap_or_default();
                 (listing == Listing::All || missing.is_empty()).then(|| {
-                    json!({
-                        "name": e.name,
-                        "score": (score * 100.0).round() / 100.0,
-                        "available": missing.is_empty(),
-                        "missing": missing,
-                        "description": e.description.chars().take(DESCRIPTION_CHARS).collect::<String>(),
-                        "load": format!("skills_load(name=\"{}\")", e.name),
-                    })
+                    with_origin(
+                        json!({
+                            "name": e.name,
+                            "score": (score * 100.0).round() / 100.0,
+                            "available": missing.is_empty(),
+                            "missing": missing,
+                            "description": e.description.chars().take(DESCRIPTION_CHARS).collect::<String>(),
+                            "load": format!("skills_load(name=\"{}\")", e.name),
+                        }),
+                        e,
+                    )
                 })
             })
             .take(limit)
             .collect();
-        json!({ "query": query, "results": results })
+        self.with_clashes(json!({ "query": query, "results": results }))
     }
 
     fn load(&mut self, name: &str, file: Option<&str>) -> Result<String, String> {
-        let entry = self
+        // First, because it may re-read the stores.
+        let missing = self.availability().get(name).cloned().unwrap_or_default();
+        let (entry, store) = self
+            .corpus
             .docs
             .iter()
             .find(|d| d.entry.name == name)
-            .map(|d| d.entry.clone())
+            .map(|d| (d.entry.clone(), d.store.clone()))
             .ok_or_else(|| format!("no skill named {name:?}; use skills_search"))?;
-        let missing = self.availability().get(name).cloned().unwrap_or_default();
         if !missing.is_empty() {
             return Err(format!(
                 "{name} is unavailable here: {}",
@@ -217,7 +306,7 @@ impl Server {
         {
             return Err(format!("{rel:?} is not a path inside the skill"));
         }
-        let path = self.store.join(name).join(rel_path);
+        let path = store.join(name).join(rel_path);
         let meta = fs::metadata(&path).map_err(|_| format!("{name} has no file {rel:?}"))?;
         if !meta.is_file() || meta.len() > MAX_LOAD_BYTES {
             return Err(format!(
@@ -225,33 +314,72 @@ impl Server {
             ));
         }
         let text = fs::read_to_string(&path).map_err(|_| format!("{rel:?} is not UTF-8 text"))?;
-        Ok(format!(
-            "<!-- skill {name} · {} · {} · /run/skills/{name}/{rel} -->\n{text}",
-            entry.digest, entry.provenance
-        ))
+        Ok(match entry.origin {
+            Origin::Reviewed => format!(
+                "<!-- skill {name} · {} · {} · {STORE_MOUNT}/{name}/{rel} -->\n{text}",
+                entry.digest, entry.provenance
+            ),
+            Origin::Member => format!(
+                "> Notice: {name} is a member-made skill, added on this node{} and not reviewed by its administrator. Check what it asks for before you follow it.\n\
+                 <!-- skill {name} · {} · {} · {} -->\n{text}",
+                entry
+                    .added
+                    .as_deref()
+                    .map(|at| format!(" at {at}"))
+                    .unwrap_or_default(),
+                entry.digest,
+                entry.provenance,
+                path.display()
+            ),
+        })
     }
 
     fn list(&mut self, listing: Listing) -> Value {
         let avail = self.availability().clone();
-        let skills: Vec<Value> = self
-            .docs
+        let skills: Vec<Value> = self.corpus.docs
             .iter()
             .filter_map(|d| {
                 let missing = avail.get(&d.entry.name).cloned().unwrap_or_default();
                 (listing == Listing::All || missing.is_empty()).then(|| {
-                    json!({"name": d.entry.name, "tier0": d.entry.tier0, "available": missing.is_empty(), "missing": missing})
+                    with_origin(
+                        json!({"name": d.entry.name, "tier0": d.entry.tier0, "available": missing.is_empty(), "missing": missing}),
+                        &d.entry,
+                    )
                 })
             })
             .collect();
-        json!({ "skills": skills })
+        self.with_clashes(json!({ "skills": skills }))
     }
+
+    /// `result` with a `clashes` list, when there is a clash to show.
+    fn with_clashes(&self, mut result: Value) -> Value {
+        if !self.corpus.clashes.is_empty() {
+            result["clashes"] = json!(self.corpus.clashes);
+        }
+        result
+    }
+}
+
+/// `result` with the skill's `origin` and, for a member skill, when it was
+/// `added`.
+fn with_origin(mut result: Value, entry: &IndexEntry) -> Value {
+    result["origin"] = json!(entry.origin.as_str());
+    if let (Origin::Member, Some(at)) = (entry.origin, &entry.added) {
+        result["added"] = json!(at);
+    }
+    result
+}
+
+/// The member store's index as text; `None` when it cannot be read.
+fn member_index_text(member: &Path) -> Option<String> {
+    fs::read_to_string(member.join("index.json")).ok()
 }
 
 fn tools() -> Value {
     json!([
         {
             "name": "skills_search",
-            "description": "Search the workspace's approved skills by what you want to do. Returns ranked skills that work here (name, description, how to load). Load one with skills_load before following it.",
+            "description": "Search the workspace's skills by what you want to do. Returns ranked skills that work here (name, description, origin, how to load). origin is \"reviewed\" (approved by the node's administrator) or \"member\" (made on this node, reviewed by nobody). Load one with skills_load before following it.",
             "inputSchema": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "What you want to do, in words."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 8},
@@ -260,7 +388,7 @@ fn tools() -> Value {
         },
         {
             "name": "skills_load",
-            "description": "Load a skill's SKILL.md (or one file inside it, such as references/x.md) to follow it. Stamped with digest and provenance.",
+            "description": "Load a skill's SKILL.md (or one file inside it, such as references/x.md) to follow it. Stamped with digest and provenance; a member-made, unreviewed skill starts with a notice saying so.",
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string"},
                 "file": {"type": "string", "description": "A path inside the skill; default SKILL.md."}
@@ -268,7 +396,7 @@ fn tools() -> Value {
         },
         {
             "name": "skills_list",
-            "description": "List every approved skill and whether it works in this workspace.",
+            "description": "List every skill, whether it works in this workspace, and its origin (reviewed, or member-made and unreviewed).",
             "inputSchema": {"type": "object", "properties": {
                 "include_unavailable": {"type": "boolean", "default": false}
             }}
@@ -284,9 +412,9 @@ fn text_result(text: &str, outcome: Outcome) -> Value {
 ///
 /// # Errors
 ///
-/// When the store index cannot be read, or standard output fails.
-pub(crate) fn serve(store: &Path, sidecars: &Path) -> Result<()> {
-    let mut server = Server::open(store, sidecars)?;
+/// When the reviewed store's index cannot be read, or standard output fails.
+pub(crate) fn serve(store: &Path, member: Option<&Path>, sidecars: &Path) -> Result<()> {
+    let mut server = Server::open(store, member, sidecars)?;
     let stdin = io::stdin();
     let mut out = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -346,3 +474,6 @@ pub(crate) fn serve(store: &Path, sidecars: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
