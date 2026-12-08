@@ -679,11 +679,13 @@ impl MemoryRequestEnvelope {
     }
 
     /// Checks the size caps: each member against its own, and the encoded
-    /// envelope against the rumor content limit.
+    /// envelope against the rumor content limit, measured as it sits in
+    /// the rumor ([`memory_content_encoded_len`]).
     ///
     /// The last check matters because the body is escaped when it is
-    /// written as a JSON string, so members inside their caps can still
-    /// encode to more than one rumor holds.
+    /// written as a JSON string, and the envelope is escaped again in the
+    /// rumor, so members inside their caps can still encode to more than
+    /// one rumor holds.
     ///
     /// # Errors
     ///
@@ -697,7 +699,7 @@ impl MemoryRequestEnvelope {
         if self.body.len() > MAX_MEMORY_REQUEST_BODY_BYTES {
             return Err(MemoryRequestError::BodyTooLong);
         }
-        if self.to_content().len() > MAX_FEDERATION_CONTENT_BYTES {
+        if memory_content_encoded_len(&self.to_content()) > MAX_FEDERATION_CONTENT_BYTES {
             return Err(MemoryRequestError::ContentTooLong);
         }
         Ok(())
@@ -937,20 +939,53 @@ impl<'de> Deserialize<'de> for MemoryAnswer {
     }
 }
 
-/// Fits an answer to one rumor: at most [`MAX_FEDERATION_CONTENT_BYTES`]
-/// of content.
+/// The length of `content` as it sits in a rumor's JSON: the content
+/// string escaped, without its two quotes. Never less than the raw length.
 ///
-/// An answer that already fits is returned unchanged. Otherwise results
-/// are dropped from the end until it fits and `truncated` is set; the
-/// results kept are the longest prefix that fits, which may be none.
-/// Nothing is split across messages and no result is cut. The function is
+/// This is the measure memory content is held to. A raw 4,096 bytes of
+/// characters JSON escapes (quotes, backslashes, control characters)
+/// grows past the signer's 16 KiB request bound once the rumor is sealed
+/// and wrapped, so neither node's signer would take it.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::memory_content_encoded_len;
+///
+/// assert_eq!(memory_content_encoded_len("plain"), 5);
+/// assert_eq!(memory_content_encoded_len("a\nb"), 4);
+/// assert_eq!(memory_content_encoded_len("\"q\""), 5);
+/// ```
+pub fn memory_content_encoded_len(content: &str) -> usize {
+    serde_json::to_string(content).map_or(usize::MAX, |quoted| quoted.len().saturating_sub(2))
+}
+
+/// Whether an answer's content fits one rumor, measured as
+/// [`memory_content_encoded_len`].
+fn answer_fits(answer: &MemoryAnswer) -> bool {
+    memory_content_encoded_len(&answer.to_content()) <= MAX_FEDERATION_CONTENT_BYTES
+}
+
+/// Fits an answer to one rumor: at most [`MAX_FEDERATION_CONTENT_BYTES`]
+/// of content, measured as it sits in the rumor
+/// ([`memory_content_encoded_len`]), which is never less than its raw
+/// length.
+///
+/// An answer that already fits is returned unchanged. Otherwise
+/// `truncated` is set and something is always removed, so the flag is
+/// never untrue: results are dropped from the end while more than one
+/// remains, and a lone result whose `value` is still too long is cut to
+/// the longest prefix that fits, on a character boundary, with
+/// `value_bytes` keeping the stored length. A lone result that cannot fit
+/// at all is dropped. Nothing is split across messages. The function is
 /// pure: the same answer always gives the same bytes.
 ///
 /// # Examples
 ///
 /// ```
 /// use stratum_node_core::{
-///     fit_memory_answer, MemoryAnswer, MemoryResult, MAX_FEDERATION_CONTENT_BYTES,
+///     fit_memory_answer, memory_content_encoded_len, MemoryAnswer, MemoryResult,
+///     MAX_FEDERATION_CONTENT_BYTES,
 /// };
 ///
 /// let row = |index: usize| MemoryResult {
@@ -965,41 +1000,68 @@ impl<'de> Deserialize<'de> for MemoryAnswer {
 /// assert!(fitted.truncated);
 /// assert_eq!(fitted.results.len(), 4);
 /// assert_eq!(fitted.results[3].key, "key-3");
-/// assert!(fitted.to_content().len() <= MAX_FEDERATION_CONTENT_BYTES);
+/// assert!(memory_content_encoded_len(&fitted.to_content()) <= MAX_FEDERATION_CONTENT_BYTES);
+///
+/// // A lone value of newlines is cut, not dropped.
+/// let value = MemoryResult {
+///     namespace: "notes".to_owned(),
+///     key: "plan".to_owned(),
+///     score: None,
+///     snippet: None,
+///     value: Some("\n".repeat(3000)),
+///     value_bytes: None,
+/// };
+/// let fitted = fit_memory_answer(MemoryAnswer::ok(vec![value]));
+/// assert!(fitted.truncated);
+/// assert_eq!(fitted.results[0].value_bytes, Some(3000));
+/// assert!(!fitted.results[0].value.as_deref().unwrap_or_default().is_empty());
 /// ```
 ///
 /// # Panics
 ///
 /// Does not panic: see [`MemoryAnswer::to_content`].
 pub fn fit_memory_answer(mut answer: MemoryAnswer) -> MemoryAnswer {
-    if answer.status != MemoryAnswerStatus::Ok
-        || answer.to_content().len() <= MAX_FEDERATION_CONTENT_BYTES
-    {
+    if answer.status != MemoryAnswerStatus::Ok || answer_fits(&answer) {
         return answer;
     }
     answer.truncated = true;
-    let droppable = std::mem::take(&mut answer.results);
-    // `answer` now has no results and `truncated` set: the frame every
-    // kept result is added to.
-    let mut used = answer.to_content().len();
-    let mut keep = 0;
-    // At least one result goes, or `truncated` would be untrue: an answer
-    // one byte over would otherwise fit whole once `false` became `true`.
-    let most = droppable.len().saturating_sub(1);
-    for (index, result) in droppable.iter().enumerate().take(most) {
-        let separator = usize::from(index > 0);
-        let size = separator
-            + serde_json::to_string(result)
-                .expect("serde_json cannot fail on a memory result")
-                .len();
-        if used + size > MAX_FEDERATION_CONTENT_BYTES {
-            break;
+    if answer.results.len() > 1 {
+        answer.results.pop();
+        while answer.results.len() > 1 && !answer_fits(&answer) {
+            answer.results.pop();
         }
-        used += size;
-        keep = index + 1;
+        if answer_fits(&answer) {
+            return answer;
+        }
     }
-    answer.results = droppable;
-    answer.results.truncate(keep);
+    let Some(mut lone) = answer.results.pop() else {
+        return answer;
+    };
+    let Some(value) = lone.value.take() else {
+        return answer;
+    };
+    lone.value_bytes = lone.value_bytes.or_else(|| u64::try_from(value.len()).ok());
+    answer.results.push(lone);
+    // The longest prefix shorter than the whole whose answer fits; the
+    // encoding grows with the prefix, so a binary search finds it.
+    let ends: Vec<usize> = value.char_indices().map(|(start, _)| start).collect();
+    let try_end = |answer: &mut MemoryAnswer, end: usize| {
+        answer.results[0].value = Some(value[..end].to_owned());
+        answer_fits(answer)
+    };
+    let (mut low, mut high) = (0usize, ends.len().saturating_sub(1));
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if try_end(&mut answer, ends[mid]) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let end = ends.get(low).copied().unwrap_or(0);
+    if end == 0 || !try_end(&mut answer, end) {
+        answer.results.clear();
+    }
     answer
 }
 

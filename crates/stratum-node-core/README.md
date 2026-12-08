@@ -56,7 +56,7 @@ nodes, shared by the node controller and the `stratum` command-line client:
   memory namespaces for one principal on a trusted peer; the grantee signs
   each request, which crosses in a rumor of kind `MEMORY_REQUEST_KIND`, and
   the answer comes back in one rumor of kind `MEMORY_ANSWER_KIND`, fitted to
-  the 4,096-byte content limit. The two kind numbers are provisional.
+  the 4,096-byte content limit measured as the content sits in the rumor. The two kind numbers are provisional.
   `MemoryGrantList`, `MemoryGrantRevokeRequest`, `RemoteMemoryRequest`,
   `RemoteMemoryQueued` and `RemoteMemoryView` are the bodies of the member
   routes that list and revoke grants and that carry a request to a peer

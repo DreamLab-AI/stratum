@@ -4,17 +4,18 @@
 use std::time::Duration;
 
 use stratum_node_core::{
-    fit_memory_answer, is_memory_kind, is_valid_memory_namespace, DidNostr, MemoryAccess,
-    MemoryAnswer, MemoryAnswerStatus, MemoryGrantError, MemoryGrantList, MemoryGrantRequest,
-    MemoryGrantRevocation, MemoryGrantRevokeRequest, MemoryGrantState, MemoryGrantView, MemoryOp,
-    MemoryOperation, MemoryRequestBody, MemoryRequestEnvelope, MemoryRequestError, MemoryResult,
-    RemoteMemoryQueued, RemoteMemoryRequest, RemoteMemoryState, RemoteMemoryView, UnixTime,
-    DEFAULT_FEDERATION_KIND, DEFAULT_MEMORY_SEARCH_LIMIT, HTTP_AUTH_KIND,
-    MAX_FEDERATION_CONTENT_BYTES, MAX_MEMORY_AUTHORIZATION_BYTES, MAX_MEMORY_GRANT_LIST,
-    MAX_MEMORY_GRANT_NAMESPACES, MAX_MEMORY_GRANT_SECS, MAX_MEMORY_KEY_BYTES,
-    MAX_MEMORY_NAMESPACE_BYTES, MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_REQUEST_BODY_BYTES,
-    MAX_MEMORY_SEARCH_LIMIT, MEMORY_ANSWER_KIND, MEMORY_REMOTE_ANSWERED_SECS,
-    MEMORY_REMOTE_PENDING_SECS, MEMORY_REQUEST_KIND, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
+    fit_memory_answer, is_memory_kind, is_valid_memory_namespace, memory_content_encoded_len,
+    DidNostr, MemoryAccess, MemoryAnswer, MemoryAnswerStatus, MemoryGrantError, MemoryGrantList,
+    MemoryGrantRequest, MemoryGrantRevocation, MemoryGrantRevokeRequest, MemoryGrantState,
+    MemoryGrantView, MemoryOp, MemoryOperation, MemoryRequestBody, MemoryRequestEnvelope,
+    MemoryRequestError, MemoryResult, RemoteMemoryQueued, RemoteMemoryRequest, RemoteMemoryState,
+    RemoteMemoryView, UnixTime, DEFAULT_FEDERATION_KIND, DEFAULT_MEMORY_SEARCH_LIMIT,
+    HTTP_AUTH_KIND, MAX_FEDERATION_CONTENT_BYTES, MAX_MEMORY_AUTHORIZATION_BYTES,
+    MAX_MEMORY_GRANT_LIST, MAX_MEMORY_GRANT_NAMESPACES, MAX_MEMORY_GRANT_SECS,
+    MAX_MEMORY_KEY_BYTES, MAX_MEMORY_NAMESPACE_BYTES, MAX_MEMORY_QUERY_BYTES,
+    MAX_MEMORY_REQUEST_BODY_BYTES, MAX_MEMORY_SEARCH_LIMIT, MEMORY_ANSWER_KIND,
+    MEMORY_REMOTE_ANSWERED_SECS, MEMORY_REMOTE_PENDING_SECS, MEMORY_REQUEST_KIND,
+    NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
 };
 
 const NODE: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
@@ -652,17 +653,21 @@ fn fitting_drops_results_from_the_end_and_sets_truncated() {
 #[test]
 fn fitting_holds_at_every_size_around_the_cap() {
     // Sweep the last row's size across the boundary: the result is always
-    // inside the cap and is cut exactly when the input was over it.
-    for last in 0..120 {
-        let mut rows: Vec<MemoryResult> = (0..4).map(|index| snippet_row(index, 900)).collect();
-        rows.push(snippet_row(4, 60 + last));
+    // inside the cap, measured as the content sits in the rumor, and is
+    // cut exactly when the input was over it.
+    let (mut seen_over, mut seen_under) = (false, false);
+    for last in 0..400 {
+        let mut rows: Vec<MemoryResult> = (0..4).map(|index| snippet_row(index, 850)).collect();
+        rows.push(snippet_row(4, last));
         let answer = MemoryAnswer::ok(rows);
-        let over = answer.to_content().len() > MAX_FEDERATION_CONTENT_BYTES;
+        let over = memory_content_encoded_len(&answer.to_content()) > MAX_FEDERATION_CONTENT_BYTES;
+        seen_over |= over;
+        seen_under |= !over;
         let fitted = fit_memory_answer(answer);
+        let size = memory_content_encoded_len(&fitted.to_content());
         assert!(
-            fitted.to_content().len() <= MAX_FEDERATION_CONTENT_BYTES,
-            "last row {last}: {} bytes",
-            fitted.to_content().len()
+            size <= MAX_FEDERATION_CONTENT_BYTES,
+            "last row {last}: {size} bytes"
         );
         assert_eq!(fitted.truncated, over, "last row {last}: truncated");
         assert_eq!(
@@ -671,12 +676,13 @@ fn fitting_holds_at_every_size_around_the_cap() {
             "last row {last}: kept"
         );
     }
+    assert!(seen_over && seen_under, "the sweep crosses the boundary");
 }
 
 #[test]
-fn fitting_a_single_oversized_result_leaves_none() {
+fn fitting_a_single_oversized_value_cuts_it() {
     // Escaping can grow a value past the cap: every control byte is six
-    // bytes of JSON.
+    // bytes of JSON, and twelve once the content is a string in the rumor.
     let answer = MemoryAnswer::ok(vec![MemoryResult {
         namespace: "notes".to_owned(),
         key: "binaryish".to_owned(),
@@ -686,12 +692,35 @@ fn fitting_a_single_oversized_result_leaves_none() {
         value_bytes: None,
     }]);
     let fitted = fit_memory_answer(answer);
-    assert!(fitted.results.is_empty(), "the one result is dropped");
-    assert!(fitted.truncated, "and the answer says so");
+    assert!(fitted.truncated, "the answer says so");
+    assert_eq!(fitted.results.len(), 1, "the one result is kept");
+    let kept = fitted.results[0].value.as_deref().expect("value");
+    assert!(
+        !kept.is_empty() && kept.len() < 3000,
+        "cut: {} bytes",
+        kept.len()
+    );
+    assert!(
+        kept.chars().all(|c| c == '\u{1}'),
+        "on a character boundary"
+    );
+    assert_eq!(
+        fitted.results[0].value_bytes,
+        Some(3000),
+        "the stored length"
+    );
+    assert!(memory_content_encoded_len(&fitted.to_content()) <= MAX_FEDERATION_CONTENT_BYTES);
+}
+
+#[test]
+fn fitting_drops_a_lone_result_that_cannot_fit_at_all() {
+    let answer = MemoryAnswer::ok(vec![snippet_row(0, 5000)]);
+    let fitted = fit_memory_answer(answer);
+    assert!(fitted.truncated);
+    assert_eq!(fitted.results.len(), 0, "a snippet is never cut");
     assert_eq!(
         fitted.to_content(),
-        r#"{"v":1,"status":"ok","truncated":true,"results":[]}"#,
-        "content"
+        r#"{"v":1,"status":"ok","truncated":true,"results":[]}"#
     );
 }
 
@@ -779,26 +808,54 @@ fn the_asking_windows_are_two_minutes_and_ten() {
     assert_eq!(MAX_MEMORY_GRANT_LIST, 64);
 }
 
-/// A retrieve value at the sidecar's 3,000-byte bound, made of characters
-/// JSON escapes, is over the content limit once escaped: fitting it drops
-/// the only result. The controller cuts such a value further itself.
+/// L1: a retrieve value at the sidecar's 3,000-byte bound made of
+/// newlines is over the limit once escaped. It comes back cut, on a
+/// character boundary, marked truncated with its stored length, not
+/// dropped.
 #[test]
-fn an_escape_heavy_value_at_the_bound_does_not_fit_whole() {
-    let value = "\u{1}".repeat(3000);
-    let answer = MemoryAnswer {
-        status: MemoryAnswerStatus::Ok,
-        truncated: false,
-        results: vec![MemoryResult {
-            namespace: "notes".to_owned(),
-            key: "plan".to_owned(),
-            score: None,
-            snippet: None,
-            value: Some(value),
-            value_bytes: None,
-        }],
-    };
-    assert!(answer.to_content().len() > MAX_FEDERATION_CONTENT_BYTES);
+fn a_value_of_newlines_at_the_bound_is_cut_not_dropped() {
+    let value = "\n".repeat(3000);
+    let answer = MemoryAnswer::ok(vec![MemoryResult {
+        namespace: "notes".to_owned(),
+        key: "plan".to_owned(),
+        score: None,
+        snippet: None,
+        value: Some(value),
+        value_bytes: None,
+    }]);
+    assert!(memory_content_encoded_len(&answer.to_content()) > MAX_FEDERATION_CONTENT_BYTES);
     let fitted = fit_memory_answer(answer);
     assert!(fitted.truncated);
-    assert!(fitted.results.is_empty(), "the one result is dropped");
+    assert_eq!(fitted.results.len(), 1, "kept");
+    let kept = fitted.results[0].value.as_deref().expect("value");
+    assert!(!kept.is_empty() && kept.len() < 3000);
+    assert_eq!(fitted.results[0].value_bytes, Some(3000));
+    assert!(memory_content_encoded_len(&fitted.to_content()) <= MAX_FEDERATION_CONTENT_BYTES);
+
+    // A multi-byte value is cut between characters.
+    let wide = MemoryAnswer::ok(vec![MemoryResult {
+        value: Some("é\n".repeat(1000)),
+        value_bytes: Some(9000),
+        ..fitted.results[0].clone()
+    }]);
+    let fitted = fit_memory_answer(wide);
+    let kept = fitted.results[0].value.as_deref().expect("value");
+    assert!(kept.starts_with('é'));
+    assert_eq!(
+        fitted.results[0].value_bytes,
+        Some(9000),
+        "the sidecar's length"
+    );
+}
+
+#[test]
+fn an_envelope_is_measured_as_it_sits_in_the_rumor() {
+    let backslashes = MemoryRequestEnvelope::new("Nostr e30=".to_owned(), "\\".repeat(1024));
+    assert!(
+        backslashes.to_content().len() <= MAX_FEDERATION_CONTENT_BYTES,
+        "raw fits"
+    );
+    assert_eq!(backslashes.check(), Err(MemoryRequestError::ContentTooLong));
+    let plain = MemoryRequestEnvelope::new("Nostr e30=".to_owned(), "x".repeat(1024));
+    assert_eq!(plain.check(), Ok(()), "positive control");
 }
