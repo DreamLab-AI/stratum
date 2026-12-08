@@ -1,0 +1,90 @@
+# The workspace's default tabs (/etc/stratum/sessions.toml), applied by
+# `stratum-sessions apply` when `stratum attach` finds no tmux session yet.
+# The same text is built into the binary and used when this file is absent.
+#
+# A member changes the layout in their own file, never here:
+# /workspace/.stratum-auth/sessions.toml, same schema. There a member may
+# reorder (`order`) or disable (`enabled = false`) one of these tabs by its
+# slug, add tabs under new slugs, and choose `focus`. A member's file cannot
+# change what one of these tabs runs. See docs/crates/stratum-sessions.md.
+#
+# Per tab: `slug` (stable, lower case), `name` (the window name), `command`
+# (an argument vector; absent means the default shell, fish when installed,
+# else bash), `cwd` (default /workspace), `env` (names only, never values),
+# `on_exit` ("leave", the default, or "restart"), `order` (default 10 times
+# the tab's position in this file) and `enabled`.
+#
+# Every tab is started with STRATUM_TMUX_SOCKET, STRATUM_SESSION and
+# STRATUM_TAB set, so a command can address its own tmux server.
+#
+# Check it:  stratum-sessions --node deploy/workspace/sessions.toml check
+schema = "stratum-sessions/1"
+
+[sessions]
+focus = "alpha"
+
+# Monitoring tabs.
+
+[[sessions.tabs]]
+slug = "system"
+name = "System"
+command = ["/bin/bash", "-lc", "if [ -x /usr/local/bin/systemscape ]; then exec /usr/local/bin/systemscape; else exec top; fi"]
+
+[[sessions.tabs]]
+slug = "sessions"
+name = "Sessions"
+command = ["/bin/bash", "-lc", '''
+while :; do
+  clear
+  echo '=== Stratum Workspace Sessions ==='
+  tmux -S "$STRATUM_TMUX_SOCKET" list-windows -t "=$STRATUM_SESSION" -F '  #I: #W  (#{window_panes} panes)  cmd=#{pane_current_command}  #{?window_active,[active],}'
+  echo
+  echo 'Harnesses: claude | codex | agy | opencode --standalone --auto'
+  echo "Memory MCP: $([ -S /run/memory/memory.sock ] && echo connected || echo unavailable)  |  Egress Proxy: $([ -S /run/egress/egress.sock ] && echo allowlist-active || echo offline)"
+  sleep 3
+done
+''']
+
+[[sessions.tabs]]
+slug = "activity"
+name = "Activity"
+command = ["/bin/bash", "-lc", '''
+if [ -x /usr/local/bin/systemscape ]; then exec /usr/local/bin/systemscape --activity; fi
+while :; do
+  clear
+  echo '=== Stratum Workspace Activity ==='
+  ps -eo pid,pcpu,pmem,etime,comm --sort=-pcpu | head -20
+  sleep 3
+done
+''']
+
+[[sessions.tabs]]
+slug = "federation"
+name = "Federation"
+command = ["/bin/bash", "-lc", '''
+if [ -x /usr/local/bin/systemscape ] && [ -d /run/telemetry ]; then exec /usr/local/bin/systemscape --federation /run/telemetry; fi
+while :; do
+  clear
+  echo '=== Stratum Federation Hardware Monitor ==='
+  ls -la /run/telemetry 2>/dev/null || echo 'no /run/telemetry mount'
+  sleep 3
+done
+''']
+
+# Work tabs: the default shell in /workspace.
+
+[[sessions.tabs]]
+slug = "alpha"
+name = "alpha"
+
+[[sessions.tabs]]
+slug = "beta"
+name = "beta"
+
+[[sessions.tabs]]
+slug = "gamma"
+name = "gamma"
+
+[[sessions.tabs]]
+slug = "delta"
+name = "delta"

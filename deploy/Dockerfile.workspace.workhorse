@@ -14,9 +14,9 @@
 #   stratum-skills bundle --tools deploy/workhorse/tools.toml \
 #     --template deploy/Dockerfile.workspace.workhorse --out <ctx> \
 #     --binary <stratum-ws-bridge> --binary <stratum-skills> \
-#     --binary <stratum-floor> \
+#     --binary <stratum-floor> --binary <stratum-sessions> \
 #     --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml \
-#     --etc deploy/workspace/tmux.conf \
+#     --etc deploy/workspace/tmux.conf --etc deploy/workspace/sessions.toml \
 #     --etc deploy/workspace/stratum-workspace-attach.sh
 #   docker build -t stratum-workspace-workhorse:<version> <ctx>
 #
@@ -64,8 +64,8 @@ COPY usr/local/bin/ /usr/local/bin/
 COPY etc/stratum/ /etc/stratum/
 RUN mv /etc/stratum/stratum-workspace-attach.sh /usr/local/bin/stratum-workspace-attach \
  && chmod 0755 /usr/local/bin/stratum-workspace-attach /usr/local/bin/stratum-ws-bridge /usr/local/bin/stratum-skills \
-      /usr/local/bin/stratum-floor \
- && chmod 0644 /etc/stratum/tmux.conf /etc/stratum/mcp.json /etc/stratum/toolchain.env
+      /usr/local/bin/stratum-floor /usr/local/bin/stratum-sessions \
+ && chmod 0644 /etc/stratum/tmux.conf /etc/stratum/sessions.toml /etc/stratum/mcp.json /etc/stratum/toolchain.env
 
 ENV PATH=/opt/stratum/bin:/usr/local/bin:/usr/bin:/bin \
     LANG=C.UTF-8 \

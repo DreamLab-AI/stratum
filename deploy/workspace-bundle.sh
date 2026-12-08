@@ -4,15 +4,25 @@
 # `deploy/Dockerfile.workspace.harnesses`.
 #
 # Usage:
-#   deploy/workspace-bundle.sh <out_context_dir> <path_to_stratum_ws_bridge>
+#   deploy/workspace-bundle.sh <out_context_dir> <path_to_stratum_ws_bridge> [path_to_stratum_sessions]
+#
+# With the third argument the image carries `stratum-sessions`, and the
+# attach script opens the declared tabs (etc/sessions.toml) with it. Without
+# it the image is as before: the attach script seeds the same eight tabs
+# imperatively.
 set -euo pipefail
 
-OUT_DIR="${1:?usage: $0 <out_context_dir> <path_to_stratum_ws_bridge>}"
+OUT_DIR="${1:?usage: $0 <out_context_dir> <path_to_stratum_ws_bridge> [path_to_stratum_sessions]}"
 BRIDGE_BIN="${2:?missing path to compiled stratum-ws-bridge binary}"
+SESSIONS_BIN="${3:-}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if [ ! -x "$BRIDGE_BIN" ]; then
   echo "error: stratum-ws-bridge not executable at $BRIDGE_BIN" >&2
+  exit 1
+fi
+if [ -n "$SESSIONS_BIN" ] && [ ! -x "$SESSIONS_BIN" ]; then
+  echo "error: stratum-sessions not executable at $SESSIONS_BIN" >&2
   exit 1
 fi
 
@@ -21,7 +31,13 @@ mkdir -p "$OUT_DIR/nix-store" "$OUT_DIR/bin" "$OUT_DIR/etc"
 
 cp "$SCRIPT_DIR/workspace/tmux.conf" "$OUT_DIR/etc/tmux.conf"
 cp "$SCRIPT_DIR/workspace/stratum-workspace-attach.sh" "$OUT_DIR/etc/stratum-workspace-attach.sh"
+cp "$SCRIPT_DIR/workspace/sessions.toml" "$OUT_DIR/etc/sessions.toml"
 cp "$BRIDGE_BIN" "$OUT_DIR/bin/stratum-ws-bridge"
+if [ -n "$SESSIONS_BIN" ]; then
+  cp "$SESSIONS_BIN" "$OUT_DIR/bin/stratum-sessions"
+else
+  echo "note: no stratum-sessions binary given; the image will seed its tabs imperatively" >&2
+fi
 
 # Copy pinned harness & TUI binaries and record any Nix runtime lib dirs they reference
 copy_nix_dir() {

@@ -2931,6 +2931,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-sessions"
+version = "0.1.0-alpha.9"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "stratum-signer"
 version = "0.1.0-alpha.9"
 dependencies = [

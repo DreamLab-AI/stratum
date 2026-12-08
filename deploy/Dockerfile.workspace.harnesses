@@ -2,11 +2,12 @@
 #
 # Full default Stratum interactive workspace image with pinned coding harnesses
 # (claude, codex, agy, opencode), monitoring TUIs (systemscape,
-# agentbox-sessions), and the in-container Unix-socket bridge
-# (stratum-ws-bridge).
+# agentbox-sessions), the in-container Unix-socket bridge
+# (stratum-ws-bridge) and, when the bundle was given it, `stratum-sessions`
+# with the declared tabs it applies (/etc/stratum/sessions.toml).
 #
 # Build context is staged by `deploy/workspace-bundle.sh`:
-#   deploy/workspace-bundle.sh /tmp/ws-ctx /path/to/stratum-ws-bridge
+#   deploy/workspace-bundle.sh /tmp/ws-ctx /path/to/stratum-ws-bridge /path/to/stratum-sessions
 #   docker build -f deploy/Dockerfile.workspace.harnesses -t stratum-workspace:0.1.0-alpha.9 /tmp/ws-ctx
 #
 # Preserves all workspace/1 invariants: digest-pinned base, UID/GID 65532,
@@ -36,9 +37,11 @@ RUN apt-get update \
 COPY nix-store/ /nix/store/
 COPY bin/ /usr/local/bin/
 COPY etc/tmux.conf /etc/stratum/tmux.conf
+COPY etc/sessions.toml /etc/stratum/sessions.toml
 COPY etc/stratum-workspace-attach.sh /usr/local/bin/stratum-workspace-attach
-RUN chmod 0644 /etc/stratum/tmux.conf \
- && chmod 0755 /usr/local/bin/stratum-workspace-attach /usr/local/bin/stratum-ws-bridge
+RUN chmod 0644 /etc/stratum/tmux.conf /etc/stratum/sessions.toml \
+ && chmod 0755 /usr/local/bin/stratum-workspace-attach /usr/local/bin/stratum-ws-bridge \
+ && if [ -f /usr/local/bin/stratum-sessions ]; then chmod 0755 /usr/local/bin/stratum-sessions; fi
 
 USER 65532:65532
 WORKDIR /workspace
