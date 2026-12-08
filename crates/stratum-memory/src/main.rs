@@ -97,7 +97,7 @@ struct Args {
     mode: String,
     /// Second Unix socket for the node's controller, offering `memory_search`
     /// and `memory_retrieve` only, within a named namespace and with bounded
-    /// output (e.g. `/var/lib/stratum-memory-grant/<owner>/memory-grant.sock`).
+    /// output (e.g. `/srv/stratum-mg/<owner>/memory-grant.sock`).
     /// Never mount it into a workspace. Refused in the directory of --socket
     /// or below it, which the runner mounts into the workspace, and when the
     /// schema is `agentbox` and `--own-database` is not set.

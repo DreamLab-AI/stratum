@@ -101,17 +101,17 @@ These rows are not in the design's draft; they describe `stratum memory` and are
 
 ## Two real nodes
 
-None of these has been run. The steps are in [memory grants](../memory-grants.md#a-run-on-two-nodes).
+Run on two nodes at `0.1.0-alpha.12`, all but MG35 ([two-host run](../evidence/step-4/step-4e-two-host-run.md)). The steps are in [memory grants](../memory-grants.md#a-run-on-two-nodes).
 
 | # | Expectation | Checked by |
 |---|---|---|
-| MG31 | On two nodes with each other as peers and both kinds allowed, member A on one grants a principal on the other; `stratum memory remote search` there prints A's snippets from the granted namespace and nothing from another. | host: not yet run |
-| MG32 | After A revokes, the same command exits 53 (`refused`); after a new grant it works again. | host: not yet run |
-| MG33 | The administrator suspends A: exit 53. Resumes: works. Withdraws the peer: no answer (exit 57 or 8), and trusting the peer again does not restore access. | host: not yet run |
-| MG34 | Stop the asking node once its request is published; start it after two minutes and before ten: the answer is delivered to its relay subscription and dropped, and `memory remote show` reports `expired` (57). (After ten minutes the memory prune, at start and every minute, deletes the row and `show` is 404.) | host: not yet run |
+| MG31 | On two nodes with each other as peers and both kinds allowed, member A on one grants a principal on the other; `stratum memory remote search` there prints A's snippets from the granted namespace and nothing from another. | host: passed, [two-host run](../evidence/step-4/step-4e-two-host-run.md) |
+| MG32 | After A revokes, the same command exits 53 (`refused`); after a new grant it works again. | host: passed, [two-host run](../evidence/step-4/step-4e-two-host-run.md) |
+| MG33 | The administrator suspends A: exit 53. Resumes: works. Withdraws the peer: no answer (exit 57 or 8), and trusting the peer again does not restore access. | host: passed, [two-host run](../evidence/step-4/step-4e-two-host-run.md) |
+| MG34 | Stop the asking node once its request is published; start it after two minutes and before ten: the answer is delivered to its relay subscription and dropped, and `memory remote show` reports `expired` (57). (After ten minutes the memory prune, at start and every minute, deletes the row and `show` is 404.) | host: passed, [two-host run](../evidence/step-4/step-4e-two-host-run.md) |
 | MG35 | With one node's clock set 90 seconds off, requests answer `stale` (54); corrected, they work. | host: not yet run |
-| MG36 | The time from command to printed answer on the LAN, measured over 20 requests, is recorded. No figure is assumed here. | host: not yet run |
-| MG37 | A third key on the asking node, not named in the grant, is refused (53); the granting node's audit shows the refusal, counted under `grant` in the asking node's aggregated record, and no read. | host: not yet run |
+| MG36 | The time from command to printed answer on the LAN, measured over 20 requests, is recorded. No figure is assumed here. | host: recorded, [two-host run](../evidence/step-4/step-4e-two-host-run.md) |
+| MG37 | A third key on the asking node, not named in the grant, is refused (53); the granting node's audit shows the refusal, counted under `grant` in the asking node's aggregated record, and no read. | host: passed, [two-host run](../evidence/step-4/step-4e-two-host-run.md) |
 
 ## Where this differs from the design
 

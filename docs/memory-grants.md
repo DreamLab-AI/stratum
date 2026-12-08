@@ -38,13 +38,13 @@ Each node needs four things.
 
      ```sh
      stratum-memory --socket /var/lib/stratum-memory/<member hex>/memory.sock \
-         --grant-socket /var/lib/stratum-memory-grant/<member hex>/memory-grant.sock \
+         --grant-socket /srv/stratum-mg/<member hex>/memory-grant.sock \
          --pg-db <database> --pg-user <user> --pg-password-file <file>
      ```
 
-     The grant socket must not be in the directory of `--socket` or below it: the runner mounts that directory into the member's workspace, and the server refuses to start otherwise. It refuses too on a shared `agentbox` corpus unless `--own-database` states that the database is the member's own. `--grant-socket-mode` defaults to `600`; the controller (user `65532` in `deploy/compose.yml`) must be able to connect, so run the server as that user or give the socket a group both share.
+     The whole grant socket path must fit a Unix socket address (107 bytes): the member's key takes 64 of them and the file name 18, so keep the directory to 24 bytes, as for the controller below. The grant socket must not be in the directory of `--socket` or below it: the runner mounts that directory into the member's workspace, and the server refuses to start otherwise. It refuses too on a shared `agentbox` corpus unless `--own-database` states that the database is the member's own. `--grant-socket-mode` defaults to `600`; the controller (user `65532` in `deploy/compose.yml`) must be able to connect, so run the server as that user or give the socket a group both share.
 
-   - Start the controller with `--memory-grant-dir <dir>`, where `<dir>/<member hex>/memory-grant.sock` is each member's grant socket. The directory path must be at most 24 bytes long (a Unix socket address holds 107 bytes), such as `/run/stratum-mg`. `deploy/compose.yml` mounts no grant directory: add a read-only bind of `/var/lib/stratum-memory-grant` to `/run/stratum-mg` on the `node` service, beside the federation override's `--federation-ca-file`. Never mount it into a workspace.
+   - Start the controller with `--memory-grant-dir <dir>`, where `<dir>/<member hex>/memory-grant.sock` is each member's grant socket. The directory path must be at most 24 bytes long (a Unix socket address holds 107 bytes), such as `/run/stratum-mg`. `deploy/compose.yml` mounts no grant directory: add a read-only bind of `/srv/stratum-mg` to `/run/stratum-mg` on the `node` service, beside the federation override's `--federation-ca-file`. Never mount it into a workspace.
 
    Without `--memory-grant-dir`, members cannot grant (403 "memory grants are not enabled on this node"); a grant made before a restart without the flag answers `unavailable` and nothing is read.
 
@@ -79,14 +79,14 @@ It waits up to `--wait-secs` (default 30, at most 120) and prints the answer. Wi
 
 ## A run on two nodes
 
-Contract cases MG31 to MG37 need two real nodes and a relay. None has been run. Node A grants, node B asks.
+Contract cases MG31 to MG37 need two real nodes and a relay. All but MG35 have been run ([record](evidence/step-4/step-4e-two-host-run.md)). Node A grants, node B asks.
 
 **Setup.** On both: the federation override (`deploy/compose.federation.yml`, `STRATUM_FEDERATION_CA_FILE`), distinct canonical origins (`https://node-a.stratum.example`, `https://node-b.stratum.example`), synchronised clocks, peers added both ways with kinds 14, 24510 and 24511, and `federation.egress_enabled = true`. On A: member **A** active, their memory server running with `--grant-socket` as above with entries in `project-notes` and in `private`, and the controller started with `--memory-grant-dir /run/stratum-mg` and that directory mounted. On B: member **G** active (the grantee) and a second active member **T**. Record each node's DID (`stratum status`).
 
 1. **MG31.** A: `stratum memory grant create --peer <B> --grantee <G> --namespace project-notes --expires-in 1d --yes`. G on B: `stratum memory remote search <word in project-notes> --peer <A node> --grantor <A> --grantor-origin https://node-a.stratum.example --namespace project-notes` prints A's snippets, exit 0. The same with `--namespace private` exits 53.
 2. **MG32.** A: `stratum memory grant revoke <grant id> --yes`. G: the search exits 53. A grants again; G's search exits 0.
 3. **MG33.** Administrator of A: `stratum member suspend <A> --yes`; G's search exits 53. `stratum member resume <A> --yes`; it exits 0. `stratum federation peer withdraw <B> --yes`; G's search gets no answer (57 or 8). Add B again with the same kinds; G's search still exits 53 until A grants again.
-4. **MG34.** G: search with `--wait-secs 0` and note the identifier. Stop B's controller as soon as B's administrator sees the request `published` in `stratum federation messages` (stopped earlier, the request leaves after the restart and is answered `stale` instead). Start it after two minutes and before ten: after ten, the prune that runs at start-up deletes the pending row and `show` answers 404 (exit 13). `stratum memory remote show <id>` reports `expired` (57); B's log shows the answer arrived and was dropped, and A's `stratum federation messages` shows it published late.
+4. **MG34.** G: search with `--wait-secs 0` and note the identifier. Stop B's controller as soon as B's administrator sees the request `published` in `stratum federation messages` (stopped earlier, the request leaves after the restart and is answered `stale` instead). An answer usually returns within a second, so to make room pause A's controller (`docker pause`) before G asks and release it once B is stopped, within the minute. Start it after two minutes and before ten: after ten, the prune that runs at start-up deletes the pending row and `show` answers 404 (exit 13). `stratum memory remote show <id>` reports `expired` (57); B's log shows the answer arrived and was dropped, and A's `stratum federation messages` shows it published late.
 5. **MG35.** Set B's clock 90 seconds ahead (time synchronisation off); G's search exits 54. Correct it; exit 0.
 6. **MG36.** Time 20 searches by G with the default wait and record the distribution. No figure is assumed.
 7. **MG37.** T on B runs G's search with T's own key: exit 53. On A, the `audit` table of the state directory's `stratum.db`, opened read-only (the client has no command that lists audit records), holds a `memory_grant.refused` record whose `reason` includes `grant` for it (an aggregated record for B: it names no grantor or grantee, and counts within a minute share one record) and no `memory_grant.read`.
