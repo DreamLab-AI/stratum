@@ -4,7 +4,7 @@
 //! |---|---|
 //! | 0 | Success; for `status`, the node is `ready` |
 //! | 1 | Local failure: a key, token or resume file, the clock, or writing output |
-//! | 2 | The node could not be reached |
+//! | 2 | The node could not be reached, or `attach`'s terminal stream was cut |
 //! | 3 | `status`: the node is `unconfigured` |
 //! | 4 | `status`: the node is `degraded` |
 //! | 5 | The node sent a response that does not follow the API contract |
@@ -71,7 +71,8 @@ pub const PLAN_STALE: u8 = 52;
 pub const OK: u8 = 0;
 /// A local failure: a key, token or resume file, the clock, or output.
 pub const FAILURE: u8 = 1;
-/// The node could not be reached.
+/// The node could not be reached, or `attach`'s terminal stream was cut:
+/// it ended without a WebSocket Close frame or a clean TLS close.
 pub const UNREACHABLE: u8 = 2;
 /// `status`: the node is `unconfigured`.
 pub const UNCONFIGURED: u8 = 3;

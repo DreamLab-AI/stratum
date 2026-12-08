@@ -46,7 +46,7 @@ Tenant commands (`join`, `pod …`, `export`, `profile …`, `app …`, `attach`
 |---|---|---|
 | `--origin <ORIGIN>` | `STRATUM_ORIGIN` | The node's canonical origin, such as `https://stratum.visionclaw.pro`: `https://` or `http://`, a lowercase host, no default port, no path. Every request names its authority in `Host` and is signed over `<origin><path>`. |
 | `--connect <HOST:PORT>` | `STRATUM_CONNECT` | The gate's loopback address, such as `127.0.0.1:7461`: an address in `127.0.0.0/8`, `[::1]` or `localhost`, with a port. Requests go there over plain HTTP; for use on the node's own host. Without it, an `https://` origin is reached over TLS 1.3 at its own host and port, and an `http://` origin is reached at its own host and port, which must then be a loopback address. |
-| `--ca-file <FILE>` | `STRATUM_CA_FILE` | Over TLS only. Trust the certificates in this PEM file *instead of* the built-in public roots: for a private deployment whose origin is signed by its own authority. Refused if its group or others may write it. |
+| `--ca-file <FILE>` | `STRATUM_CA_FILE` | Over TLS only. Trust the certificates in this PEM file *instead of* the built-in public roots: for a private deployment whose origin is signed by its own authority. It must be a regular file (not a symbolic link) that belongs to you or to root and that its group and others cannot write. |
 | `--require-hybrid` | `STRATUM_REQUIRE_HYBRID` | Over TLS only. Refuse a session that does not use the hybrid post-quantum key exchange `X25519MLKEM768`. |
 
 Plain HTTP is only ever sent to a loopback address. Over TLS the client
@@ -501,7 +501,7 @@ shown again after you are resumed.
 |---|---|
 | 0 | Success; for `status`, the node is `ready` |
 | 1 | Local failure: a key, token or resume file, the clock, or writing output |
-| 2 | The node could not be reached |
+| 2 | The node could not be reached, or `attach`'s terminal stream was cut |
 | 3 | `status`: the node is `unconfigured` |
 | 4 | `status`: the node is `degraded` |
 | 5 | The node's response does not follow the API contract (including an oversized body) |
@@ -634,6 +634,9 @@ stratum attach
   checks against its configured `node.canonical_origin`. The gate trusts no
   forwarded header.
 - A handshake failure exits 2, names the reason, and sends no request.
+- **`attach` says when its stream was cut.** It exits 0 only after the
+  node's WebSocket Close frame or a clean TLS close; a dropped connection or
+  a truncated stream exits 2. Opening the stream has one 30-second deadline.
 
 Administrator commands (`--url`) stay on loopback plain HTTP: the
 administrative API is not served through the public origin.

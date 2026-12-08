@@ -18,7 +18,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The operator key: one `nsec1…` line in a regular file owned by the current user with no group or other access. |
 | `--origin <ORIGIN>` | `STRATUM_ORIGIN` | none | Tenant commands only. The node's canonical origin: `https://` or `http://`, a lowercase host, no default port, no path. Every request names its authority in `Host` and is signed over `<origin><path>`. |
 | `--connect <HOST:PORT>` | `STRATUM_CONNECT` | none | Tenant commands only. The gate's loopback address, a host in `127.0.0.0/8`, `[::1]` or `localhost` with a port; requests go there over plain HTTP. For use on the node's own host. Without it an `https://` origin is reached over TLS at its own name, and an `http://` origin must itself be a loopback address. |
-| `--ca-file <FILE>` | `STRATUM_CA_FILE` | none | Tenant commands over TLS only. Trust the certificates in this PEM file instead of the built-in public roots, for a private deployment whose origin is signed by its own authority. The file must not be writable by its group or by others. |
+| `--ca-file <FILE>` | `STRATUM_CA_FILE` | none | Tenant commands over TLS only. Trust the certificates in this PEM file instead of the built-in public roots, for a private deployment whose origin is signed by its own authority. It must be a regular file, not a symbolic link, that belongs to you or to root and is not writable by its group or by others. |
 | `--require-hybrid` | `STRATUM_REQUIRE_HYBRID` | off | Tenant commands over TLS only. Refuse a session that does not use the hybrid key exchange `X25519MLKEM768`. |
 | `--json` | | off | Results as one JSON value on standard output; run-time errors as one JSON object on standard error. Command-line usage errors stay plain text. |
 
@@ -62,7 +62,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 |---|---|
 | 0 | Success; for `status`, the node is ready |
 | 1 | Local failure: key, token or resume file, clock, output |
-| 2 | The node could not be reached |
+| 2 | The node could not be reached, or `attach`'s terminal stream was cut |
 | 3 | `status`: unconfigured |
 | 4 | `status`: degraded |
 | 5 | The node's response does not follow the API contract |
@@ -115,6 +115,7 @@ stratum pod ls
 - **Certificates are always verified**, against the Mozilla root set compiled into the binary (`webpki-roots`) and the origin's host name. `--ca-file` replaces that root set with the certificates in a PEM file; it is for a private deployment and for tests. Nothing turns verification off.
 - **The hybrid key exchange is preferred, not required.** The client offers `X25519MLKEM768` first, as ADR D14 words it. If the server does not offer it, the session uses a classical group the server does offer. TLS 1.3 authenticates that negotiation, so nobody on the network path can cause the fallback; it happens only when the server holding the certificate lacks the group. `--require-hybrid` (or `STRATUM_REQUIRE_HYBRID=true`) makes the client offer the hybrid group alone, so a server without it is refused before any request is sent. A command that succeeds with `--require-hybrid` ran under the hybrid group.
 - **A handshake failure** exits 2 with one line naming the origin and the reason, and no request, so no signature, has been sent.
+- **`attach` reports a cut stream.** Opening the stream has one 30-second deadline covering the connection, the TLS handshake and the upgrade answer. The session then exits 0 only after the node's WebSocket Close frame or a clean TLS close; a connection dropped without one, or a stream that ends part-way through a frame, exits 2. The ticket the node issues is used only if it is exactly 64 lowercase hex digits; anything else exits 5 and the stream is not opened.
 
 **What the node checks.** Nothing new. The gate builds the URL a signature must cover from `node.canonical_origin` and the request target, and refuses a `Host` that is not the canonical authority. It reads no `Forwarded`, `X-Forwarded-*` or `CF-*` header and passes none to the pod server. That is safe behind a tunnel for the same reason it is safe on loopback: the gate believes only its own configuration and the signature, and a request signed for any other origin is refused whoever delivers it.
 

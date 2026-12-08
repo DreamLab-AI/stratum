@@ -6,11 +6,14 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpStream, ToSocketAddrs as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
+use rustix::process::geteuid;
 use rustls::crypto::aws_lc_rs;
 use rustls::crypto::CryptoProvider;
 use rustls::{
@@ -158,19 +161,46 @@ fn provider(key_exchange: KeyExchange) -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
+/// Whether a root file owned by `owner` may be believed by a client
+/// running as `effective`: it must belong to that user or to root. Anyone
+/// who owns the file can rewrite it whatever its mode says today.
+fn owner_is_trusted(owner: u32, effective: u32) -> bool {
+    owner == effective || owner == 0
+}
+
 /// Reads the roots in the PEM file `path`.
+///
+/// The file is opened once, with `O_NOFOLLOW` (a symbolic link in the last
+/// component is refused) and `O_NONBLOCK` (a FIFO or device returns at once
+/// instead of waiting for a writer). Its type, owner and mode are then
+/// checked on the open descriptor, so nothing can be swapped in between a
+/// check and the open.
 fn roots_from_file(path: &Path) -> Result<RootCertStore, CliError> {
     let shown = sanitize(&path.display().to_string());
     let refuse = |reason: String| CliError::Usage(format!("--ca-file {shown}: {reason}"));
-    // A system bundle is often a symbolic link, so the target is checked.
-    let mut file = File::open(path).map_err(|err| refuse(err.kind().to_string()))?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let descriptor = rustix::fs::open(path, flags, Mode::empty()).map_err(|errno| {
+        if errno == Errno::LOOP {
+            refuse("is a symbolic link; name the file it points to".to_owned())
+        } else {
+            refuse(io::Error::from(errno).kind().to_string())
+        }
+    })?;
+    let mut file = File::from(descriptor);
     let metadata = file
         .metadata()
         .map_err(|err| refuse(err.kind().to_string()))?;
     if !metadata.is_file() {
         return Err(refuse("is not a regular file".to_owned()));
     }
-    if metadata.permissions().mode() & CA_FILE_FORBIDDEN_MODE != 0 {
+    if !owner_is_trusted(metadata.uid(), geteuid().as_raw()) {
+        return Err(refuse(format!(
+            "is owned by another user (uid {}); it must belong to you or to root, because its \
+             owner chooses which servers are trusted",
+            metadata.uid()
+        )));
+    }
+    if metadata.mode() & CA_FILE_FORBIDDEN_MODE != 0 {
         return Err(refuse(
             "its group or others may write it; whoever can write it chooses which servers are \
              trusted (chmod go-w)"
@@ -278,23 +308,121 @@ fn describe(err: &rustls::Error) -> String {
     format!("tls: {}", sanitize(&reason))
 }
 
+/// The error a [`TimedSocket`] returns once its deadline has passed.
+fn deadline_passed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the connection was not set up within the time allowed",
+    )
+}
+
+/// A TCP socket the client owns, with an optional wall-clock deadline.
+///
+/// While a deadline is set, every read and write is given only the time
+/// left until it, and fails with [`io::ErrorKind::TimedOut`] after it. A
+/// per-read timeout alone would let a peer that sends one byte at a time
+/// hold the client for as long as it likes; the deadline is here, under
+/// TLS, because `rustls` makes many socket reads for one of its own.
+#[derive(Debug)]
+pub(crate) struct TimedSocket {
+    tcp: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl TimedSocket {
+    /// Wraps a blocking socket whose every read and write must finish by
+    /// `deadline`.
+    pub(crate) fn new(tcp: TcpStream, deadline: Instant) -> Self {
+        Self {
+            tcp,
+            deadline: Some(deadline),
+        }
+    }
+
+    /// Returns the socket, for `poll` and for socket options.
+    pub(crate) fn tcp(&self) -> &TcpStream {
+        &self.tcp
+    }
+
+    /// Removes the deadline and the socket's timeouts: the connection is
+    /// set up and lives as long as the session does.
+    pub(crate) fn clear_deadline(&mut self) {
+        self.deadline = None;
+        let _ = self.tcp.set_read_timeout(None);
+        let _ = self.tcp.set_write_timeout(None);
+    }
+
+    /// Gives the next read or write the time left until the deadline.
+    fn arm(&self) -> io::Result<()> {
+        let Some(deadline) = self.deadline else {
+            return Ok(());
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(deadline_passed());
+        }
+        self.tcp.set_read_timeout(Some(left))?;
+        self.tcp.set_write_timeout(Some(left))
+    }
+
+    /// Names a socket timeout as the deadline it stands for. Under a
+    /// deadline the socket is blocking, so "would block" is the timeout.
+    fn timed<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        match result {
+            Err(err)
+                if self.deadline.is_some()
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                Err(deadline_passed())
+            }
+            other => other,
+        }
+    }
+}
+
+impl io::Read for TimedSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        let result = self.tcp.read(buf);
+        self.timed(result)
+    }
+}
+
+impl io::Write for TimedSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.arm()?;
+        let result = self.tcp.write(buf);
+        self.timed(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 /// A TLS session over a TCP socket the client owns, for the terminal
 /// stream.
-pub(crate) type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+pub(crate) type TlsStream = StreamOwned<ClientConnection, TimedSocket>;
 
 /// Connects to `origin`'s host and port and completes a TLS handshake under
-/// `options`, allowing `connect_timeout` per address and `io_timeout` for
-/// each read and write of the handshake. The socket keeps `io_timeout`.
+/// `options`, all of it by `deadline`, allowing at most `connect_timeout`
+/// per address. The returned stream keeps the deadline until
+/// [`TimedSocket::clear_deadline`]. Looking the host up is the system
+/// resolver's and is not bounded here.
 ///
 /// # Errors
 ///
-/// [`CliError::Unreachable`] naming the origin when no address answers or
-/// the handshake fails; the errors of [`TlsOptions::client_config`].
+/// [`CliError::Unreachable`] naming the origin when no address answers,
+/// the handshake fails or the deadline passes; the errors of
+/// [`TlsOptions::client_config`].
 pub(crate) fn connect(
     origin: &CanonicalOrigin,
     options: &TlsOptions,
     connect_timeout: Duration,
-    io_timeout: Duration,
+    deadline: Instant,
 ) -> Result<TlsStream, CliError> {
     let unreachable = |message: String| CliError::Unreachable {
         url: origin.as_str(),
@@ -309,7 +437,12 @@ pub(crate) fn connect(
     let mut last = "host not found".to_owned();
     let mut socket = None;
     for address in addresses {
-        match TcpStream::connect_timeout(&address, connect_timeout) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            last = io::ErrorKind::TimedOut.to_string();
+            break;
+        }
+        match TcpStream::connect_timeout(&address, connect_timeout.min(left)) {
             Ok(stream) => {
                 socket = Some(stream);
                 break;
@@ -317,12 +450,9 @@ pub(crate) fn connect(
             Err(err) => last = err.kind().to_string(),
         }
     }
-    let mut socket = socket.ok_or_else(|| unreachable(last))?;
+    let socket = socket.ok_or_else(|| unreachable(last))?;
     let _ = socket.set_nodelay(true);
-    socket
-        .set_read_timeout(Some(io_timeout))
-        .and_then(|()| socket.set_write_timeout(Some(io_timeout)))
-        .map_err(|err| unreachable(err.kind().to_string()))?;
+    let mut socket = TimedSocket::new(socket, deadline);
     let mut connection =
         ClientConnection::new(config, name).map_err(|err| unreachable(describe(&err)))?;
     while connection.is_handshaking() {
@@ -530,10 +660,122 @@ mod tests {
 
         let writable = dir.path().join("writable.pem");
         std::fs::write(&writable, "").expect("write");
-        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o664)).expect("chmod");
+        std::fs::set_permissions(
+            &writable,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o664),
+        )
+        .expect("chmod");
         assert!(refusal(&writable).contains("may write it"));
 
         assert!(refusal(dir.path()).contains("--ca-file"));
+    }
+
+    #[test]
+    fn a_ca_file_belongs_to_the_user_or_to_root() {
+        assert!(owner_is_trusted(1000, 1000));
+        assert!(owner_is_trusted(0, 1000), "root's bundle is believed");
+        assert!(owner_is_trusted(0, 0));
+        assert!(!owner_is_trusted(1001, 1000), "another user's file");
+        assert!(!owner_is_trusted(1000, 0), "as root, only root's file");
+    }
+
+    #[test]
+    fn a_ca_file_that_is_a_fifo_or_a_symbolic_link_is_refused_without_waiting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let refusal = |path: &Path| {
+            TlsOptions::new()
+                .with_ca_file(path.to_owned())
+                .client_config()
+                .expect_err("refused")
+                .to_string()
+        };
+
+        // Nothing ever writes to this FIFO: a blocking open would not return.
+        let fifo = dir.path().join("roots.fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .expect("mkfifo");
+        let started = Instant::now();
+        assert!(
+            refusal(&fifo).contains("is not a regular file"),
+            "{}",
+            refusal(&fifo)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the open waited"
+        );
+
+        let real = dir.path().join("real.pem");
+        std::fs::write(&real, "").expect("write");
+        let link = dir.path().join("link.pem");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(
+            refusal(&link).contains("symbolic link"),
+            "{}",
+            refusal(&link)
+        );
+    }
+
+    /// A listener that accepts one connection and hands it to `serve`.
+    fn one_connection(serve: impl FnOnce(TcpStream) + Send + 'static) -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((socket, _)) = listener.accept() {
+                serve(socket);
+            }
+        });
+        port
+    }
+
+    fn handshake_refusal(port: u16, allowed: Duration) -> (String, Duration) {
+        let origin: CanonicalOrigin = format!("https://127.0.0.1:{port}").parse().expect("origin");
+        let started = Instant::now();
+        let err = connect(
+            &origin,
+            &TlsOptions::new(),
+            Duration::from_secs(5),
+            started + allowed,
+        )
+        .expect_err("no handshake");
+        assert_eq!(err.code(), "unreachable", "{err}");
+        (err.to_string(), started.elapsed())
+    }
+
+    #[test]
+    fn the_handshake_has_one_deadline_however_slowly_the_peer_answers() {
+        let allowed = Duration::from_millis(400);
+
+        // A peer that says nothing.
+        let silent = one_connection(|socket| {
+            std::thread::sleep(Duration::from_secs(5));
+            drop(socket);
+        });
+        let (message, took) = handshake_refusal(silent, allowed);
+        assert!(message.contains("timed out"), "{message}");
+        assert!(took < Duration::from_secs(3), "took {took:?}");
+
+        // A peer that keeps every single read alive: the head of a 16 KiB
+        // handshake record, then one byte every 50 ms. Each read succeeds
+        // well inside any per-read timeout; only the deadline ends it.
+        let dripping = one_connection(|mut socket| {
+            let _ = socket.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+            for _ in 0..100 {
+                if socket.write_all(&[0]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (message, took) = handshake_refusal(dripping, allowed);
+        assert!(message.contains("timed out"), "{message}");
+        assert!(took < Duration::from_secs(3), "took {took:?}");
     }
 
     #[test]

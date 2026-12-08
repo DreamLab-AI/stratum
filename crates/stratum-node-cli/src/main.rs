@@ -27,7 +27,7 @@ const EXIT_CODES: &str = "\
 Exit codes:
    0  success; for `status`, the node is ready
    1  local failure (key, token or resume file, clock, output)
-   2  the node could not be reached
+   2  the node could not be reached, or attach's terminal stream was cut
    3  status: the node is unconfigured
    4  status: the node is degraded
    5  the node's response does not follow the API contract

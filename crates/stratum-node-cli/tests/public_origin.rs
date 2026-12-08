@@ -169,6 +169,16 @@ fn certs() -> Option<&'static Certs> {
 
 // ----- the origin: a TLS listener in front of a plain upstream ----------
 
+/// How the origin ends a TLS session once its upstream has closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TlsClose {
+    /// With `close_notify`: the peer ended the session itself.
+    Sent,
+    /// The TCP connection is dropped without it: what a client sees when
+    /// the stream is cut.
+    Withheld,
+}
+
 /// Which key exchange groups the origin offers.
 #[derive(Clone, Copy)]
 enum Offers {
@@ -205,6 +215,7 @@ struct Origin {
     listener: Option<TcpListener>,
     /// The key exchange group of every handshake that completed.
     groups: Arc<Mutex<Vec<String>>>,
+    close: TlsClose,
 }
 
 impl Origin {
@@ -217,6 +228,7 @@ impl Origin {
             port,
             listener: Some(listener),
             groups: Arc::default(),
+            close: TlsClose::Sent,
         }
     }
 
@@ -228,12 +240,13 @@ impl Origin {
     fn serve(&mut self, config: Arc<ServerConfig>, upstream: u16) {
         let listener = self.listener.take().expect("served once");
         let groups = Arc::clone(&self.groups);
+        let close = self.close;
         thread::spawn(move || {
             for socket in listener.incoming() {
                 let Ok(socket) = socket else { continue };
                 let config = Arc::clone(&config);
                 let groups = Arc::clone(&groups);
-                thread::spawn(move || forward(socket, config, upstream, &groups));
+                thread::spawn(move || forward(socket, config, upstream, &groups, close));
             }
         });
     }
@@ -257,6 +270,7 @@ fn forward(
     config: Arc<ServerConfig>,
     upstream: u16,
     groups: &Mutex<Vec<String>>,
+    close: TlsClose,
 ) {
     let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
     let Ok(connection) = ServerConnection::new(config) else {
@@ -312,6 +326,9 @@ fn forward(
             Err(err) if would_block(&err) => {}
             Err(_) => break,
         }
+    }
+    if close == TlsClose::Withheld {
+        return;
     }
     tls.conn.send_close_notify();
     let _ = tls.flush();
@@ -872,9 +889,41 @@ fn plain_http_is_only_sent_to_loopback_and_tls_options_need_a_tls_transport() {
     }
 }
 
-// ----- PO18: attach ------------------------------------------------------
+// ----- PO18, PO28 to PO32: attach ----------------------------------------
 
 const TICKET: &str = "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d";
+
+/// How the stand-in session server ends the stream once the client's line
+/// has arrived.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// A WebSocket Close frame, as the node sends.
+    Close,
+    /// The connection closes with no Close frame.
+    Silent,
+    /// The first bytes of a frame, then the connection closes.
+    Partial,
+}
+
+/// What the stand-in session server does.
+#[derive(Clone)]
+struct Script {
+    /// The ticket it issues.
+    ticket: String,
+    /// Terminal output sent in the same write as the upgrade answer.
+    greeting: Vec<u8>,
+    end: End,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            ticket: TICKET.to_owned(),
+            greeting: b"worker ready\r\n".to_vec(),
+            end: End::Close,
+        }
+    }
+}
 
 /// What the stand-in session server saw.
 #[derive(Default)]
@@ -886,6 +935,8 @@ struct SessionLog {
     problems: Vec<String>,
     /// The bytes the client sent as terminal input.
     input: Vec<u8>,
+    /// How many connections arrived, whatever they carried.
+    connections: usize,
 }
 
 /// A request as the stand-in session server read it.
@@ -935,26 +986,34 @@ fn read_plain_request(socket: &mut TcpStream) -> Option<PlainRequest> {
     })
 }
 
-/// The stream side of the stand-in session server: completes the WebSocket
-/// upgrade, greets, echoes terminal input until a line arrives, and closes.
-fn serve_stream(socket: &mut TcpStream, request: &PlainRequest, log: &Mutex<SessionLog>) {
-    if request.header(&ATTACH_TICKET_HEADER.to_ascii_lowercase()) != Some(TICKET) {
+/// The stream side of the stand-in session server: answers the upgrade and
+/// greets in one write, echoes terminal input until a line arrives, and
+/// ends as the script says.
+fn serve_stream(
+    socket: &mut TcpStream,
+    request: &PlainRequest,
+    log: &Mutex<SessionLog>,
+    script: &Script,
+) {
+    if request.header(&ATTACH_TICKET_HEADER.to_ascii_lowercase()) != Some(script.ticket.as_str()) {
         log.lock()
             .expect("lock")
             .problems
             .push("the stream request did not carry the ticket".to_owned());
     }
     let accept = ws::accept_key(request.header("sec-websocket-key").unwrap_or_default());
-    let _ = write!(
-        socket,
+    // One write, so the greeting travels with the upgrade answer.
+    let mut opening = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
          Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-    );
-    let _ = socket.write_all(&ws::encode_frame(
+    )
+    .into_bytes();
+    opening.extend_from_slice(&ws::encode_frame(
         ws::Opcode::Binary,
-        b"worker ready\r\n",
+        &script.greeting,
         None,
     ));
+    let _ = socket.write_all(&opening);
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     'stream: while let Ok(read) = socket.read(&mut chunk) {
@@ -977,13 +1036,28 @@ fn serve_stream(socket: &mut TcpStream, request: &PlainRequest, log: &Mutex<Sess
             }
         }
     }
-    let _ = socket.write_all(&ws::encode_frame(ws::Opcode::Close, &[], None));
+    match script.end {
+        End::Close => {
+            let _ = socket.write_all(&ws::encode_frame(ws::Opcode::Close, &[], None));
+        }
+        End::Silent => {}
+        End::Partial => {
+            let whole = ws::encode_frame(ws::Opcode::Binary, b"never finished", None);
+            let _ = socket.write_all(&whole[..5]);
+        }
+    }
 }
 
 /// Serves one connection of the session routes: the ticket request, or the
 /// stream upgrade followed by a short terminal exchange.
-fn session_connection(mut socket: TcpStream, origin: &str, log: &Mutex<SessionLog>) {
+fn session_connection(
+    mut socket: TcpStream,
+    origin: &str,
+    log: &Mutex<SessionLog>,
+    script: &Script,
+) {
     let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+    log.lock().expect("lock").connections += 1;
     let Some(request) = read_plain_request(&mut socket) else {
         return;
     };
@@ -1031,7 +1105,7 @@ fn session_connection(mut socket: TcpStream, origin: &str, log: &Mutex<SessionLo
     match (method, target) {
         ("POST", "/api/v1/sessions/attach") => {
             let reply = serde_json::json!({
-                "ticket": TICKET,
+                "ticket": script.ticket,
                 "expires_at": now.as_secs() + 60,
                 "slot": "default",
                 "session": "main",
@@ -1044,48 +1118,51 @@ fn session_connection(mut socket: TcpStream, origin: &str, log: &Mutex<SessionLo
                 reply.len()
             );
         }
-        ("GET", "/api/v1/sessions/stream") => serve_stream(&mut socket, &request, log),
+        ("GET", "/api/v1/sessions/stream") => serve_stream(&mut socket, &request, log, script),
         _ => {
             let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         }
     }
 }
 
-#[test]
-fn attach_streams_a_terminal_over_tls() {
-    let Some(certs) = certs() else { return };
-    let fx = Fixture::new();
-    let mut origin = Origin::bind();
-    let url = origin.url();
+/// Starts the stand-in session server for the canonical origin `origin`
+/// and returns its loopback port and its log.
+fn sessions(origin: &str, script: Script) -> (u16, Arc<Mutex<SessionLog>>) {
     let log = Arc::new(Mutex::new(SessionLog::default()));
-    let sessions = TcpListener::bind(("127.0.0.1", 0)).expect("bind sessions");
-    let sessions_port = sessions.local_addr().expect("addr").port();
-    {
-        let log = Arc::clone(&log);
-        let url = url.clone();
-        thread::spawn(move || {
-            for socket in sessions.incoming() {
-                let Ok(socket) = socket else { continue };
-                let log = Arc::clone(&log);
-                let url = url.clone();
-                thread::spawn(move || session_connection(socket, &url, &log));
-            }
-        });
-    }
-    origin.serve(
-        server_config(certs, "srv", Offers::Everything),
-        sessions_port,
-    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind sessions");
+    let port = listener.local_addr().expect("addr").port();
+    let origin = origin.to_owned();
+    let shared = Arc::clone(&log);
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(socket) = socket else { continue };
+            let log = Arc::clone(&shared);
+            let origin = origin.clone();
+            let script = script.clone();
+            thread::spawn(move || session_connection(socket, &origin, &log, &script));
+        }
+    });
+    (port, log)
+}
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_stratum"))
-        .args([
-            "attach",
-            "--origin",
-            &url,
-            "--ca-file",
-            &certs.text("ca.pem"),
-            "--require-hybrid",
-        ])
+/// A session server behind a TLS origin.
+struct TlsSessions {
+    origin: Origin,
+    log: Arc<Mutex<SessionLog>>,
+}
+
+fn tls_sessions(certs: &Certs, script: Script, close: TlsClose) -> TlsSessions {
+    let mut origin = Origin::bind();
+    origin.close = close;
+    let (port, log) = sessions(&origin.url(), script);
+    origin.serve(server_config(certs, "srv", Offers::Everything), port);
+    TlsSessions { origin, log }
+}
+
+fn spawn_attach(fx: &Fixture, args: &[&str]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_stratum"))
+        .arg("attach")
+        .args(args)
         .env_clear()
         .env("STRATUM_URL", "http://127.0.0.1:9")
         .env("STRATUM_KEY_FILE", &fx.key_file)
@@ -1093,20 +1170,59 @@ fn attach_streams_a_terminal_over_tls() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("run stratum attach");
-    // Standard input stays open until the stream ends, as a terminal would.
+        .expect("run stratum attach")
+}
+
+/// What one `stratum attach` did.
+struct Attached {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs `stratum attach` with `args`, types one line, and waits. Standard
+/// input stays open until the stream ends, as a terminal's would.
+fn attach(fx: &Fixture, args: &[&str]) -> Attached {
+    let mut child = spawn_attach(fx, args);
     let mut stdin = child.stdin.take().expect("stdin");
-    stdin.write_all(b"uname\n").expect("terminal input");
-    stdin.flush().expect("flush");
+    let _ = stdin.write_all(b"uname\n");
+    let _ = stdin.flush();
     let output = child.wait_with_output().expect("stratum attach");
     drop(stdin);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
-    assert!(stdout.contains("worker ready"), "stdout: {stdout}");
-    assert!(stdout.contains("echo: uname"), "stdout: {stdout}");
+    Attached {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
 
-    let log = log.lock().expect("lock");
+fn tls_args<'a>(url: &'a str, ca: &'a str) -> [&'a str; 4] {
+    ["--origin", url, "--ca-file", ca]
+}
+
+const LOOPBACK_ORIGIN: &str = "https://stratum.example";
+
+#[test]
+fn attach_streams_a_terminal_over_tls() {
+    let Some(certs) = certs() else { return };
+    let fx = Fixture::new();
+    let s = tls_sessions(certs, Script::default(), TlsClose::Sent);
+    let url = s.origin.url();
+    let ca = certs.text("ca.pem");
+
+    let run = attach(
+        &fx,
+        &["--origin", &url, "--ca-file", &ca, "--require-hybrid"],
+    );
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert!(
+        run.stdout.contains("worker ready"),
+        "stdout: {}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("echo: uname"), "stdout: {}", run.stdout);
+
+    let log = s.log.lock().expect("lock");
     assert_eq!(log.problems, Vec::<String>::new());
     assert_eq!(
         log.verified,
@@ -1118,8 +1234,200 @@ fn attach_streams_a_terminal_over_tls() {
     );
     assert_eq!(log.input, b"uname\n");
     assert_eq!(
-        origin.groups(),
+        s.origin.groups(),
         [HYBRID, HYBRID],
         "the ticket request and the stream each used the hybrid group"
     );
+}
+
+// ----- PO28: the ticket ---------------------------------------------------
+
+#[test]
+fn a_ticket_that_is_not_64_lowercase_hex_digits_is_never_sent() {
+    let Some(certs) = certs() else { return };
+    let fx = Fixture::new();
+    let ca = certs.text("ca.pem");
+    for ticket in [
+        // A line break and a header of the server's choosing.
+        format!("{TICKET}\r\nX-Injected: 1"),
+        // A whole second request.
+        format!("{TICKET}\r\n\r\nGET /pods/ HTTP/1.1\r\nHost: other.example"),
+        TICKET.to_uppercase(),
+        TICKET[..63].to_owned(),
+        format!("{TICKET}0"),
+        String::new(),
+    ] {
+        let script = Script {
+            ticket: ticket.clone(),
+            ..Script::default()
+        };
+
+        // Over TLS, and on the loopback transport.
+        let over_tls = tls_sessions(certs, script.clone(), TlsClose::Sent);
+        let url = over_tls.origin.url();
+        let (port, loopback_log) = sessions(LOOPBACK_ORIGIN, script);
+        let connect = format!("127.0.0.1:{port}");
+        for (run, log) in [
+            (attach(&fx, &tls_args(&url, &ca)), &over_tls.log),
+            (
+                attach(&fx, &["--origin", LOOPBACK_ORIGIN, "--connect", &connect]),
+                &loopback_log,
+            ),
+        ] {
+            assert_eq!(
+                run.code,
+                Some(i32::from(exit::PROTOCOL)),
+                "{ticket:?}\nstderr: {}",
+                run.stderr
+            );
+            assert!(
+                run.stderr.contains("64 lowercase hex digits"),
+                "{}",
+                run.stderr
+            );
+            assert!(!run.stderr.contains("X-Injected"), "{}", run.stderr);
+            let log = log.lock().expect("lock");
+            assert_eq!(
+                log.verified,
+                ["POST /api/v1/sessions/attach"],
+                "{ticket:?}: the stream was not requested"
+            );
+            assert_eq!(log.connections, 1, "{ticket:?}: no second connection");
+        }
+    }
+}
+
+// ----- PO31: how the stream ends -----------------------------------------
+
+#[test]
+fn only_a_close_frame_or_a_clean_tls_close_ends_a_session_well() {
+    let Some(certs) = certs() else { return };
+    let fx = Fixture::new();
+    let ca = certs.text("ca.pem");
+    let script = |end| Script {
+        end,
+        ..Script::default()
+    };
+    let cut = i32::from(exit::UNREACHABLE);
+
+    // Over TLS: (how the server ends, whether the tls close is sent).
+    for (end, close, code, reason) in [
+        (End::Close, TlsClose::Sent, 0, ""),
+        // The peer closed the TLS session itself: a clean end.
+        (End::Silent, TlsClose::Sent, 0, ""),
+        // The connection dropped with no tls close: anyone on the path can
+        // do this, so it is not reported as a normal end.
+        (
+            End::Silent,
+            TlsClose::Withheld,
+            cut,
+            "the session stream was cut",
+        ),
+        (
+            End::Partial,
+            TlsClose::Sent,
+            cut,
+            "in the middle of a frame",
+        ),
+        (End::Partial, TlsClose::Withheld, cut, "the session stream"),
+    ] {
+        let abrupt = close == TlsClose::Withheld;
+        let s = tls_sessions(certs, script(end), close);
+        let url = s.origin.url();
+        let run = attach(&fx, &tls_args(&url, &ca));
+        assert_eq!(
+            run.code,
+            Some(code),
+            "abrupt={abrupt}\nstdout: {}\nstderr: {}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains(reason),
+            "abrupt={abrupt}: {}",
+            run.stderr
+        );
+        assert_eq!(s.log.lock().expect("lock").input, b"uname\n");
+    }
+
+    // On loopback there is no tls close to tell a clean end from a cut, so
+    // only the close frame counts.
+    for (end, code, reason) in [
+        (End::Close, 0, ""),
+        (End::Silent, cut, "closed without a close frame"),
+        (End::Partial, cut, "in the middle of a frame"),
+    ] {
+        let (port, log) = sessions(LOOPBACK_ORIGIN, script(end));
+        let connect = format!("127.0.0.1:{port}");
+        let run = attach(&fx, &["--origin", LOOPBACK_ORIGIN, "--connect", &connect]);
+        assert_eq!(run.code, Some(code), "stderr: {}", run.stderr);
+        assert!(run.stderr.contains(reason), "{}", run.stderr);
+        assert_eq!(log.lock().expect("lock").problems, Vec::<String>::new());
+    }
+}
+
+// ----- PO32: output that arrived with the upgrade answer -----------------
+
+#[test]
+fn output_that_arrived_with_the_upgrade_answer_is_shown_without_waiting() {
+    const MARKER: &str = "END-OF-GREETING";
+    let Some(certs) = certs() else { return };
+    let fx = Fixture::new();
+    let ca = certs.text("ca.pem");
+    // Several times the size of the client's read of the upgrade answer,
+    // in the same TLS record as that answer: most of it is decrypted and
+    // held by the TLS layer when the socket itself has nothing left.
+    let mut greeting = vec![b'x'; 6000];
+    greeting.extend_from_slice(MARKER.as_bytes());
+    let s = tls_sessions(
+        certs,
+        Script {
+            greeting,
+            ..Script::default()
+        },
+        TlsClose::Sent,
+    );
+    let url = s.origin.url();
+
+    let mut child = spawn_attach(&fx, &tls_args(&url, &ca));
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = child.stdout.take().expect("stdout");
+    let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+    let reader = thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(read) = stdout.read(&mut chunk) {
+            if read == 0 || sender.send(chunk[..read].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    // The whole greeting must appear while the server is silent and the
+    // client has typed nothing.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut shown = Vec::new();
+    while !String::from_utf8_lossy(&shown).contains(MARKER) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(bytes) = receiver.recv_timeout(left) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the greeting stalled after {} of 6015 bytes with nothing more sent",
+                shown.len()
+            );
+        };
+        shown.extend_from_slice(&bytes);
+    }
+    assert_eq!(
+        s.log.lock().expect("lock").input,
+        b"",
+        "the greeting was shown before any input was sent"
+    );
+
+    stdin.write_all(b"uname\n").expect("terminal input");
+    stdin.flush().expect("flush");
+    let status = child.wait().expect("stratum attach");
+    drop(stdin);
+    reader.join().expect("reader");
+    assert_eq!(status.code(), Some(0));
 }
