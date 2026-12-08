@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.11 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.12 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -127,6 +127,17 @@ curl -s http://127.0.0.1:7460/readyz
 ```
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
+
+## Upgrading from `0.1.0-alpha.11`
+
+`0.1.0-alpha.12` adds the web front page and memory grants between federated nodes, and changes the store.
+
+- **The store moves to schema 6, one way.** The controller migrates `stratum.db` at its first start. An older controller refuses a schema 6 store, so take a backup (`stratum backup`) before the upgrade: going back means restoring it.
+- **Deleted rows are overwritten.** The store now opens with SQLite's `secure_delete` on.
+- **Message size is measured as sent.** A federation message's content is limited to 4,096 bytes as it sits escaped inside the message, not as raw bytes. Content made largely of quotes, backslashes or control characters that used to be accepted and then refused by the peer's signer is now refused at once with status 400. `stratum-telemetry` sizes its messages the same way; upgrade it with the node.
+- **The web front page.** The gate serves a page at `/` on the member listener. Nothing needs configuring. See [the guide](../docs/web-surface.md).
+- **Memory grants are off until configured.** They need the controller's `--memory-grant-dir`, a `stratum-memory` started with `--grant-socket` in a directory tree apart from the member's own socket, and peers that allow kinds 24510 and 24511 in both directions. The two kind numbers are provisional. See [the guide](../docs/memory-grants.md). `deploy/compose.yml` mounts no grant directory.
+- **The gate confines what a pod answers.** Every answer relayed from a pod carries `Content-Security-Policy: sandbox`, `nosniff` and `no-store`, and only a listed set of response fields is passed on.
 
 ## Upgrading from `0.1.0-alpha.10`
 
