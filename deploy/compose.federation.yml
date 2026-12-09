@@ -9,6 +9,10 @@
 #   STRATUM_FEDERATION_CA_FILE=/path/to/ca.pem \
 #     docker compose --env-file node.env \
 #       -f deploy/compose.yml -f deploy/compose.federation.yml up -d node
+#
+# Keep the CA file out of /etc and /run (for instance under /var/lib): a
+# rootless daemon has a private copy of both, made when it started, and
+# answers "bind source path does not exist" for a file written there later.
 
 services:
   node:

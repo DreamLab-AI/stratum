@@ -1210,6 +1210,36 @@ impl Store {
         cause: ExpiryCause,
         now: UnixTime,
     ) -> Result<Job, JobError> {
+        self.expire_lease_with_exit_code(lease, cause, None, now)
+    }
+
+    /// [`expire_lease`](Self::expire_lease), also storing the exit code the
+    /// runner read for the lease's container, when it showed the container
+    /// exited.
+    ///
+    /// A container can exit before the controller records the lease
+    /// `started`: a job that finishes within milliseconds is already
+    /// exited when the runner answers the create, and the lease is expired
+    /// as [`ExpiryCause::ClaimLost`] with `container_started: true`. The
+    /// code is written in the same transaction as the job's return to
+    /// `pending` (or `failed`), as
+    /// [`end_lease_without_result`](Self::end_lease_without_result) writes
+    /// it, so no reader sees the attempt ended without it. `None` leaves
+    /// the job's earlier exit code as it is. The `lease.expired` record
+    /// names the code when there is one. For
+    /// [`ExpiryCause::WorkspaceRefused`] no container ran and the code is
+    /// ignored.
+    ///
+    /// # Errors
+    ///
+    /// As [`expire_lease`](Self::expire_lease).
+    pub fn expire_lease_with_exit_code(
+        &mut self,
+        lease: &str,
+        cause: ExpiryCause,
+        exit_code: Option<i64>,
+        now: UnixTime,
+    ) -> Result<Job, JobError> {
         let tx = self.write()?;
         let from: &[LeaseState] = match cause {
             ExpiryCause::Deadline => &[LeaseState::Claimed, LeaseState::Started],
@@ -1250,6 +1280,10 @@ impl Store {
         detail.insert("from".to_owned(), found.state.as_str().to_owned());
         detail.insert("cause".to_owned(), cause.as_str().to_owned());
         detail.insert("counted".to_owned(), counts.to_string());
+        let exit_code = exit_code.filter(|_| cause != ExpiryCause::WorkspaceRefused);
+        if let Some(code) = exit_code {
+            detail.insert("exit_code".to_owned(), code.to_string());
+        }
         audit::append(&tx, now, Actor::System, action::LEASE_EXPIRED, &detail)?;
         let updated = if cause == ExpiryCause::WorkspaceRefused {
             fail_for_workspace(&tx, &job, found.owner, now)?
@@ -1259,7 +1293,7 @@ impl Store {
                 &job,
                 &AfterLease {
                     attempts,
-                    exit_code: None,
+                    exit_code,
                     outcome,
                     actor: Actor::System,
                     owner: found.owner,

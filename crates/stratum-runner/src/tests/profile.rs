@@ -802,3 +802,102 @@ fn pm19_the_default_propagation_reads_as_none_and_project_options_are_compared()
         "{text}"
     );
 }
+
+/// A project bind as the daemon reports it in `HostConfig.Mounts`; `mode`
+/// is `ro` or `rw`.
+fn reported_project_bind(source: &str, target: &str, mode: &str) -> serde_json::Value {
+    let read_only = mode == "ro";
+    json!({
+        "Type": "bind", "Source": source, "Target": target, "ReadOnly": read_only,
+        "BindOptions": {"Propagation": "private", "NonRecursive": true}
+    })
+}
+
+/// A project bind as the file grants it; `mode` is `ro` or `rw`.
+fn granted_project_bind(source: &str, target: &str, mode: &str) -> crate::backend::BindMount {
+    crate::backend::BindMount {
+        source: source.to_owned(),
+        target: target.to_owned(),
+        read_only: mode == "ro",
+        options: crate::backend::BindOptions::PrivateNonRecursive,
+    }
+}
+
+/// A running worker holding `binds`, beside a fixed mount the comparison
+/// ignores.
+fn worker_holding(binds: &[serde_json::Value]) -> crate::profile::NormalisedProfile {
+    let mut mounts = vec![json!({
+        "Type": "bind", "Source": "/srv/slots/slot0", "Target": "/workspace", "ReadOnly": false
+    })];
+    mounts.extend_from_slice(binds);
+    normalise(&json!({"HostConfig": {"Mounts": mounts}})).expect("normalises")
+}
+
+/// PM25: a worker whose binds the file still grants, or grants more of,
+/// holds nothing revoked; the start log names what it lacks as added, not
+/// as taken away.
+#[test]
+fn pm25_binds_the_file_now_grants_are_added_not_revoked() {
+    use crate::profile::project_bind_changes;
+
+    let example = "/srv/projects/example";
+    let tools = "/srv/projects/tools";
+    let held = worker_holding(&[reported_project_bind(example, example, "ro")]);
+
+    let unchanged = project_bind_changes(&held, &[granted_project_bind(example, example, "ro")]);
+    assert!(unchanged.is_empty(), "{unchanged:?}");
+
+    // Another entry added to the file: the running worker predates it.
+    let added = project_bind_changes(
+        &held,
+        &[
+            granted_project_bind(example, example, "ro"),
+            granted_project_bind(tools, tools, "rw"),
+        ],
+    );
+    assert_eq!(added.revoked, Vec::<String>::new(), "{added:?}");
+    assert_eq!(added.added, [tools], "{added:?}");
+
+    // A worker started before the member had any entry.
+    let none_held = worker_holding(&[]);
+    let first = project_bind_changes(&none_held, &[granted_project_bind(tools, tools, "ro")]);
+    assert_eq!(first.revoked, Vec::<String>::new(), "{first:?}");
+    assert_eq!(first.added, [tools], "{first:?}");
+
+    // The entry made writable widens it: nothing held is taken away.
+    let widened = project_bind_changes(&held, &[granted_project_bind(example, example, "rw")]);
+    assert_eq!(widened.revoked, Vec::<String>::new(), "{widened:?}");
+    assert_eq!(widened.added, [example], "{widened:?}");
+}
+
+/// PM25: a worker holding a bind the file no longer grants, or grants
+/// read-only where the worker's is writable, or from another source, holds
+/// something revoked; an entry added beside it is reported apart.
+#[test]
+fn pm25_binds_the_file_no_longer_grants_are_revoked() {
+    use crate::profile::project_bind_changes;
+
+    let example = "/srv/projects/example";
+    let tools = "/srv/projects/tools";
+    let writable = worker_holding(&[reported_project_bind(example, example, "rw")]);
+
+    let removed = project_bind_changes(&writable, &[]);
+    assert_eq!(removed.revoked, [example], "{removed:?}");
+    assert_eq!(removed.added, Vec::<String>::new(), "{removed:?}");
+
+    let narrowed = project_bind_changes(&writable, &[granted_project_bind(example, example, "ro")]);
+    assert_eq!(narrowed.revoked, [example], "{narrowed:?}");
+    assert_eq!(narrowed.added, Vec::<String>::new(), "{narrowed:?}");
+
+    let moved = project_bind_changes(
+        &writable,
+        &[granted_project_bind("/srv/projects/other", example, "rw")],
+    );
+    assert_eq!(moved.revoked, [example], "{moved:?}");
+    assert_eq!(moved.added, Vec::<String>::new(), "{moved:?}");
+
+    let both = project_bind_changes(&writable, &[granted_project_bind(tools, tools, "ro")]);
+    assert_eq!(both.revoked, [example], "{both:?}");
+    assert_eq!(both.added, [tools], "{both:?}");
+    assert!(!both.is_empty());
+}

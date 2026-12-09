@@ -172,7 +172,10 @@ fn assert_install_finds_no_slot(stack: &WorkStack, tenant: &Tenant, application:
 }
 
 /// A job that ran its probe once and left it for a retry: `pending`, one
-/// attempt, exit 0.
+/// attempt, exit 0. The store writes the state, the counted attempt and
+/// the exit code in one statement, also when the probe exits before its
+/// lease is recorded `started`, so the wait needs no condition on the code:
+/// a null one here is the node's fault, not the wait's.
 fn wait_probe_ran(stack: &WorkStack, tenant: &Tenant, installation: &str, period: u64) -> Value {
     stack.run_period(tenant, installation, period);
     let job = stack.wait_job(tenant, installation, period, JOB, |job| {

@@ -829,35 +829,74 @@ fn profile_mount(mount: &BindMount) -> ProfileMount {
     }
 }
 
-/// The targets of the project binds that differ between a running
-/// worker's profile (`found`) and the binds the current file grants its
-/// owner (`granted`), each target once; empty when they match.
+/// How a running worker's project binds differ from the binds the current
+/// file grants its owner, by destination ([`project_bind_changes`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectBindChanges {
+    /// Destinations where the worker holds a bind the file no longer
+    /// grants it: the entry is gone, names another source or other options,
+    /// or is read-only where the worker's bind is writable.
+    pub revoked: Vec<String>,
+    /// Destinations the file grants that the worker does not hold yet: a
+    /// new entry, or one made writable where the worker's bind is
+    /// read-only. The worker predates them; it has them once it is started
+    /// again.
+    pub added: Vec<String>,
+}
+
+impl ProjectBindChanges {
+    /// Whether the worker's project binds match the file.
+    pub fn is_empty(&self) -> bool {
+        self.revoked.is_empty() && self.added.is_empty()
+    }
+}
+
+/// Compares a running worker's project binds (`found`) with the binds the
+/// current file grants its owner (`granted`), and sorts each destination
+/// that differs into [`ProjectBindChanges::revoked`] or
+/// [`ProjectBindChanges::added`], each once; both are empty when they
+/// match.
 ///
 /// A project bind is any mount with bind options: only project mounts
 /// carry them (PM13). Unlike [`bind_mount_differences`], this needs no
 /// slot or fixed mount, so the runner can apply it at start to every
 /// worker, whatever its slot's state (PM25).
-pub fn project_bind_differences(found: &NormalisedProfile, granted: &[BindMount]) -> Vec<String> {
+pub fn project_bind_changes(
+    found: &NormalisedProfile,
+    granted: &[BindMount],
+) -> ProjectBindChanges {
     let wanted: Vec<ProfileMount> = granted.iter().map(profile_mount).collect();
     let carried: Vec<&ProfileMount> = found
         .mounts
         .iter()
         .filter(|mount| mount.non_recursive || !mount.propagation.is_empty())
         .collect();
-    let mut targets: Vec<String> = carried
-        .iter()
-        .filter(|mount| !wanted.contains(mount))
-        .map(|mount| mount.target.clone())
-        .chain(
-            wanted
-                .iter()
-                .filter(|mount| !carried.contains(mount))
-                .map(|mount| mount.target.clone()),
-        )
-        .collect();
-    targets.sort();
-    targets.dedup();
-    targets
+    let mut changes = ProjectBindChanges::default();
+    for mount in carried.iter().filter(|mount| !wanted.contains(mount)) {
+        // The same bind made writable widens the grant: nothing the worker
+        // holds is taken away.
+        let widened = mount.read_only
+            && wanted.contains(&ProfileMount {
+                read_only: false,
+                ..(*mount).clone()
+            });
+        if widened {
+            changes.added.push(mount.target.clone());
+        } else {
+            changes.revoked.push(mount.target.clone());
+        }
+    }
+    for mount in wanted.iter().filter(|mount| !carried.contains(mount)) {
+        // A destination the worker already binds was judged above.
+        if !carried.iter().any(|held| held.target == mount.target) {
+            changes.added.push(mount.target.clone());
+        }
+    }
+    for targets in [&mut changes.revoked, &mut changes.added] {
+        targets.sort();
+        targets.dedup();
+    }
+    changes
 }
 
 /// The profile a correct daemon reports for a container created from

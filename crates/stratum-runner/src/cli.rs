@@ -733,8 +733,8 @@ async fn open_slots(
 }
 
 /// Gives the runner the project mounts at start, once the tenant daemon
-/// has named its data root (PM30), and removes each workspace worker that
-/// holds project mounts the file no longer grants (PM25). A stale worker
+/// has named its data root (PM30), and removes each workspace worker whose
+/// project mounts differ from what the file grants (PM25). A stale worker
 /// the daemon will not remove holds only its owner (PM32).
 ///
 /// # Errors
@@ -765,7 +765,8 @@ async fn settle_project_mounts<B: RuntimeBackend, C: CgroupReader>(
     if swept.removed > 0 {
         tracing::warn!(
             removed = swept.removed,
-            "removed workspace workers holding project mounts the file no longer grants"
+            "removed workspace workers whose project mounts differed from the file; each is \
+             logged above with what it lacked or held"
         );
     }
     if !swept.held.is_empty() {

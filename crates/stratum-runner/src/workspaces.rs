@@ -26,8 +26,8 @@ use crate::backend::{
 };
 use crate::cgroup::CgroupReader;
 use crate::profile::{
-    bind_mount_differences, project_bind_differences, workspace_container_name, workspace_spec,
-    WorkspaceSockets, JOB_USER,
+    bind_mount_differences, project_bind_changes, workspace_container_name, workspace_spec,
+    ProjectBindChanges, WorkspaceSockets, JOB_USER,
 };
 use crate::refusal::Refusal;
 use crate::service::{HeldWorker, Runner, StartError};
@@ -66,8 +66,8 @@ fn workspace_unavailable(field: &'static str, message: &'static str) -> Refusal 
 fn held_refusal() -> Refusal {
     workspace_unavailable(
         "container",
-        "a workspace worker holding project mounts the operator revoked could not be removed; \
-         the operator must remove it",
+        "a workspace worker whose mounts no longer match what the node grants could not be \
+         removed; the operator must remove it",
     )
 }
 
@@ -89,6 +89,30 @@ fn labels_match(
         && labels.get(LABEL_SLOT).map(String::as_str) == Some(slot)
         && labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE)
         && labels.get(LABEL_PROFILE).map(String::as_str) == Some(WORKSPACE_PROFILE_VERSION)
+}
+
+/// Logs why the start sweep removes `name` (PM25). A worker that holds a
+/// bind the file no longer grants loses access the operator took away; one
+/// that only lacks binds the file now grants predates them, and is
+/// removed so its member's next ensure starts it with them. The second is
+/// not a revocation, and its log does not read as one.
+fn log_stale_worker(name: &str, changes: &ProjectBindChanges) {
+    if changes.revoked.is_empty() {
+        tracing::info!(
+            container = %name,
+            added = ?changes.added,
+            "workspace worker predates project mounts the file now grants; removing it so the \
+             member's next ensure starts it with them"
+        );
+    } else {
+        tracing::warn!(
+            container = %name,
+            revoked = ?changes.revoked,
+            added = ?changes.added,
+            "workspace worker holds project mounts the file no longer grants, or grants \
+             read-only; removing it"
+        );
+    }
 }
 
 /// What [`Runner::remove_stale_workspaces`] did at start.
@@ -159,15 +183,11 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                     let granted = owner_of(&worker.labels)
                         .map(|owner| self.project_mounts.bind_mounts(&owner))
                         .unwrap_or_default();
-                    let differing = project_bind_differences(&worker.profile, &granted);
-                    if differing.is_empty() {
+                    let changes = project_bind_changes(&worker.profile, &granted);
+                    if changes.is_empty() {
                         continue;
                     }
-                    tracing::warn!(
-                        container = %worker.name,
-                        ?differing,
-                        "workspace worker holds project mounts the file no longer grants; removing it"
-                    );
+                    log_stale_worker(&worker.name, &changes);
                     (worker.id, worker.name, worker.labels)
                 }
                 ListedWorker::Unreadable { id, name, labels } => {
@@ -190,9 +210,8 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 tracing::error!(
                     container = %name,
                     owner = %owner.to_hex(),
-                    "workspace worker holding project mounts the file no longer grants could \
-                     not be removed; refusing this member's workspace until it is gone \
-                     (docker rm -f it)"
+                    "workspace worker whose project mounts differ from the file could not be \
+                     removed; refusing this member's workspace until it is gone (docker rm -f it)"
                 );
                 self.hold(
                     owner,
@@ -290,8 +309,8 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             tracing::error!(
                 container = %worker.name,
                 owner = %owner.to_hex(),
-                "workspace worker holding project mounts the file no longer grants still \
-                 cannot be removed; refusing this member's workspace (docker rm -f it)"
+                "workspace worker whose project mounts differ from the file still cannot be \
+                 removed; refusing this member's workspace (docker rm -f it)"
             );
         }
         held.insert(*owner, staying);
