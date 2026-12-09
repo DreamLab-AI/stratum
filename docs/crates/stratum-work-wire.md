@@ -35,4 +35,4 @@ The runner links `bollard`; the controller must not. The proxy and the job libra
 
 ## Step 4f additions (slice 1)
 
-Test support only: the scripted runner's `RecordedCreate` also keeps `period_start` and `period_end`, so a test can check what a container is told about its period. The wire types are unchanged in this slice.
+Test support only: the scripted runner's `RecordedCreate` also keeps `period_start` and `period_end`, so a test can check what a container is told about its period; and `ScriptedRunner::fail_stops` / `allow_stops` make a stop of one container fail and leave it running, so a test can hold a container past the end of its lease. The wire types are unchanged in this slice.

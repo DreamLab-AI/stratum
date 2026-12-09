@@ -2,7 +2,7 @@
 
 A member can install an application to run at stated times: every day at 06:30, every five minutes, on the first of the month. The node makes one job for each time, runs at most the latest one it missed, never runs two jobs of one installation at once, and shares its job slots between members.
 
-**Status: built, not run on a host.** This is the first slice of [Step 4f](design/roadmap.md). Everything here is checked by automated tests against one controller with a settable clock; nothing has been run on a real node, and no figure for delay or load is claimed. The [contract](expectations/step-4f.md) says which cases are tested (SJ1 to SJ34) and which need a host (SJ35 to SJ39, none run). Secrets and network egress for jobs are later slices and are not built.
+**Status: built, not run on a host.** This is the first slice of [Step 4f](design/roadmap.md). Everything here is checked by automated tests against one controller with a settable clock; nothing has been run on a real node, and no figure for delay or load is claimed. The [contract](expectations/step-4f.md) says which cases are tested (SJ1 to SJ34 and SJ40 to SJ44) and which need a host (SJ35 to SJ39, none run). Secrets and network egress for jobs are later slices and are not built.
 
 ## What a schedule is, and what it is not
 
@@ -10,7 +10,7 @@ A member can install an application to run at stated times: every day at 06:30, 
 - **UTC only.** A schedule does not follow local or summer time. Where clocks change, a job set for 06:30 UTC runs an hour off local time for half the year. Time zones are a later slice.
 - **Narrower than cron, on purpose.** Refused: month and weekday names, `@daily` and the other macros, a sixth field, `L`, `W`, `#`, `?`, and 7 for Sunday. Also refused: a schedule that restricts both day-of-month and day-of-week. Cron runs such a line when *either* matches, which surprises people; here one of the two must be `*`. A schedule with no possible date, such as 30 February, is refused too. The client tells you which rule a line broke, before anything is sent.
 - **At most the latest missed run.** If the node was down, or you were suspended, across several scheduled times, one run is made up: the latest. The others are counted in one audit record and never run. With `--missed skip`, even that one is dropped if it is more than 300 seconds old.
-- **Never two runs at once.** While a job of an installation is waiting or running, the next scheduled time does not start another. When the job ends, the rule above applies to whatever was missed meanwhile.
+- **Never two runs at once.** While a job of an installation is waiting or running, the next scheduled time does not start another, and makes no job to wait behind it. When the job ends, the rule above applies to whatever was missed meanwhile. The next job also waits until the node has seen the previous job's container stopped. This holds for an installation on an interval (`--schedule <secs>`) as for one on a calendar: a run that takes longer than its interval runs back to back and misses periods; it does not build a queue.
 - **A floor.** Two runs of one schedule must be at least 300 seconds apart, counted at their closest: `59,0 * * * *` is 60 seconds apart across the hour, and is refused. The node's administrator and the application's author can each ask for more.
 - **One kind for life.** An installation is manual, on an interval (`--schedule <secs>`), or on a calendar (`--calendar`). It cannot be moved from one to another; install the application again.
 
@@ -51,6 +51,8 @@ stratum app schedule <installation> resume
 
 Every change starts the schedule again from the node's time: nothing that fell earlier runs, and nothing is run to make up for a pause. A job already made is left alone. Each change is recorded in the node's audit log with the old and the new text.
 
+An installation's schedule takes ten changes in an hour, counted from the first. One more is refused (exit 27, `rate_limited`); the message says when the next is accepted.
+
 `pause` stops scheduled runs until `resume`. A manual run still works while paused.
 
 Changing the schedule of an installation that has none (one made manual or on an interval) is exit 58, `schedule_fixed`.
@@ -62,7 +64,7 @@ stratum app run <installation>            # a calendar installation: the current
 stratum app run <installation> --period 7 # any installation: the period you name
 ```
 
-A calendar installation's periods are minutes since the Unix epoch, so it needs no `--period`. A run in the very minute of a scheduled run answers with that run's job rather than making a second. A run while another job of the installation is waiting or running is refused (exit 14, `conflict`): never two at once. A manual or interval installation must name its period, as before.
+A calendar installation's periods are minutes since the Unix epoch, so it needs no `--period`. A run in the very minute of a scheduled run answers with that run's job rather than making a second. A run while another job of the installation is waiting or running is refused (exit 14, `conflict`), whatever the installation's schedule: never two at once, and nothing queued behind the one in progress. Naming a period that already has a job answers with that job. A job that failed an attempt and waits for its next one (30 seconds, then 120) still counts as waiting. A manual or interval installation must name its period, as before.
 
 ### What a job is told
 
@@ -78,7 +80,7 @@ For a run made up after downtime, these are the bounds of the one occurrence tha
 
 ### After a suspension or a restore
 
-- **Suspended, then resumed.** No job is made while you are suspended. At resume, the latest scheduled time that passed is run once (or not at all under `skip`, if it is more than 300 seconds old), and the rest are counted in one audit record.
+- **Suspended, then resumed.** No job is made while you are suspended. At resume, the latest scheduled time that passed is run once (or not at all under `skip`, if it is more than 300 seconds old), and the rest are counted in one audit record. The job is made by the resume itself.
 - **After the node is restored from a backup.** Each installation's key is disabled until you run `stratum app resume <installation>`, as before. A calendar schedule makes no job meanwhile, and at the resume it starts from that moment: nothing earlier runs, whatever the policy.
 
 ### On the web page
@@ -127,14 +129,22 @@ When a slot is free, the node claims for the member with the fewest running jobs
 ### What changes for installations already there
 
 - Two jobs of one installation no longer run together, and a member holds at most two running jobs by default. Before this step one member could hold every slot. This applies to interval and manual installations too.
-- Every installation keeps its interval and behaves otherwise as before.
+- An interval installation makes no job while one of its jobs is waiting or running. Before, it made one for every period and they ran side by side. If its runs take longer than its interval, it now runs back to back and misses the periods in between; look for `schedule.missed` with the reason `overlap`.
+- Periods an interval installation misses are counted in one `schedule.missed` record. Before, each became a `skipped` job. The `skipped` jobs already in the store stay.
+- A manual run is refused while a job of the installation is waiting or running.
+- Every installation keeps its interval and its periods.
+
+### If the node's clock is stepped
+
+A clock set back by up to 300 seconds leaves a schedule idle until the clock catches up; nothing runs twice. A clock that was ahead by more than that and is then corrected would have left each calendar schedule waiting for the time it had reached: the node sets such a schedule to the current time, writes `schedule.cursor_reset` and a warning in the controller's log, and the schedule runs from its next time. A run made while the clock was ahead is not made again when that time really comes. An interval installation is treated the same way, with a warning in the log and no record.
 
 ### What the audit log holds
 
 | Record | When |
 |---|---|
 | `installation.schedule_changed` | A member set, paused or resumed a schedule: the old and new text, the policy, paused or not |
-| `schedule.missed` | Scheduled times passed without a job: the first, the last, the count (to 1,000, then `more`) and the reason: `downtime`, `overlap`, `suspended` or `key_disabled`. One record however many passed |
+| `schedule.missed` | Scheduled times passed without a job: the first, the last, the count (to 1,000, then `more`) and the reason: `downtime`, `overlap`, `suspended` or `key_disabled`. One record however many passed. For an interval installation it also names `first_period` and `last_period`, and a suspension reads as `downtime` |
+| `schedule.cursor_reset` | A calendar schedule had reached a time more than 300 seconds ahead of the clock, which was stepped: `from` and `to` |
 | `job.created` | Now carries `scheduled_for` for a scheduled calendar job |
 | `job.skipped` with `outcome: late` | A `skip` job waited more than 300 seconds for a slot |
 
