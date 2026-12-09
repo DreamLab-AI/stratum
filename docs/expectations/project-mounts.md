@@ -62,7 +62,7 @@ A host operator names, in a file only they write, host directories to bind into 
 
 | # | Expectation | Checked by |
 |---|---|---|
-| PM20 | `stratum-runner check-project-mounts --file <path>` applies PM3 to PM10 and also refuses a source that does not exist, is not a directory, has a symbolic link in any component, or is not its own canonical path. It names the entry and exits non-zero; on success it prints each entry (member prefix, source, destination, mode) and exits 0. | tests |
+| PM20 | `stratum-runner check-project-mounts --file <host path>`, run as root on the host, applies PM3 to PM6 and PM8 to PM10 (PM7 needs the runner's own flags, so only the runner applies it). It also refuses a file not owned by root, and a source that does not exist, is not a directory, has a symbolic link in any component or is not its own canonical path. It names the entry and exits non-zero. On success it prints each entry (member prefix, source, destination, mode) and exits 0. | tests |
 
 ## Deployment
 

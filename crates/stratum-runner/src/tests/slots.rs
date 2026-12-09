@@ -33,9 +33,10 @@ use stratum_work_wire::runner::{
 use tokio::sync::oneshot;
 
 use super::{blocking, capture_logs, daemon, did, image, lease, logs, node, raw, request, BRIDGE};
-use crate::backend::ContainerSpec;
+use crate::backend::{BindMount, BindOptions, ContainerSpec};
 use crate::fake::{FakeBackend, FakeCgroup};
 use crate::profile::{build_spec, expected, mount_workspace, oneoff_spec, OneOffSources, JOB_USER};
+use crate::projects::ProjectMounts;
 use crate::refusal::Refusal;
 use crate::server::{bind_socket, serve};
 use crate::service::{Runner, RunnerConfig, StartError, WorkspaceExtras};
@@ -289,6 +290,16 @@ impl Site {
     /// A runner that also starts workspace workers, from `image(1)`, with
     /// `extras`.
     async fn workspace_runner(&self, extras: WorkspaceExtras) -> TestRunner {
+        self.workspace_runner_with(extras, ProjectMounts::default())
+            .await
+    }
+
+    /// [`Site::workspace_runner`] with the operator's project mounts.
+    async fn workspace_runner_with(
+        &self,
+        extras: WorkspaceExtras,
+        projects: ProjectMounts,
+    ) -> TestRunner {
         let store = SlotStore::open(
             self.config(),
             Box::new(FakeSlotProbe::new(self.facts_dir())),
@@ -307,7 +318,8 @@ impl Site {
                 .await
                 .expect("the runner starts")
                 .with_workspace_image(Some(image(1)))
-                .with_workspace_extras(extras),
+                .with_workspace_extras(extras)
+                .with_project_mounts(projects),
         )
     }
 
@@ -4299,4 +4311,401 @@ async fn a_slot_handed_to_another_member_carries_nothing_of_the_previous_members
         }),
         "theirs"
     );
+}
+
+// ---------------------------------------------------------------------
+// D17: project mounts (docs/expectations/project-mounts.md)
+// ---------------------------------------------------------------------
+
+/// A project mounts file for these tests: `entries` are
+/// `(member, source, destination or "", mode or "")`.
+fn project_file(entries: &[(DidNostr, &str, &str, &str)]) -> ProjectMounts {
+    let mut text = String::from("version = 1\n");
+    for (member, source, destination, mode) in entries {
+        text.push_str(&format!(
+            "[[mount]]\nmember = \"{member}\"\nsource = \"{source}\"\n"
+        ));
+        if !destination.is_empty() {
+            text.push_str(&format!("destination = \"{destination}\"\n"));
+        }
+        if !mode.is_empty() {
+            text.push_str(&format!("mode = \"{mode}\"\n"));
+        }
+    }
+    ProjectMounts::parse(&text, "test.toml", &[]).expect("a valid project mounts file")
+}
+
+fn ensure_for(owner: DidNostr, slot: &str) -> WorkspaceEnsureRequest {
+    WorkspaceEnsureRequest {
+        owner,
+        generation: 1,
+        slot: slot.to_owned(),
+    }
+}
+
+/// The workspace specs created so far for `owner`, oldest first.
+fn workspace_specs_of(site: &Site, owner: DidNostr) -> Vec<ContainerSpec> {
+    site.backend
+        .created_specs()
+        .into_iter()
+        .filter(|spec| {
+            spec.labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE)
+                && spec.labels.get(LABEL_OWNER) == Some(&owner.to_hex())
+        })
+        .collect()
+}
+
+/// The project binds of a spec: those with the project bind options.
+fn project_binds(spec: &ContainerSpec) -> Vec<BindMount> {
+    spec.mounts
+        .iter()
+        .filter(|mount| mount.options == BindOptions::PrivateNonRecursive)
+        .cloned()
+        .collect()
+}
+
+fn project_bind(source: &str, target: &str, read_only: bool) -> BindMount {
+    BindMount {
+        source: source.to_owned(),
+        target: target.to_owned(),
+        read_only,
+        options: BindOptions::PrivateNonRecursive,
+    }
+}
+
+/// PM1: without a project mounts file, a workspace and a job are created
+/// as before: no mount carries bind options and the workspace has the slot
+/// alone.
+#[tokio::test]
+async fn pm1_without_a_file_every_container_is_created_as_before() {
+    let site = Site::new();
+    let runner = site.workspace_runner(WorkspaceExtras::default()).await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("the workspace starts");
+    runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect("a job");
+    let specs = site.backend.created_specs();
+    // The workspace, the job, and the check that confirmed the job's slot.
+    assert_eq!(specs.len(), 3, "{specs:?}");
+    for spec in &specs {
+        assert!(
+            spec.mounts
+                .iter()
+                .all(|m| m.options == BindOptions::Default),
+            "{}: {:?}",
+            spec.name,
+            spec.mounts
+        );
+    }
+    let workspace = workspace_specs_of(&site, did(2));
+    let targets: Vec<&str> = workspace[0]
+        .mounts
+        .iter()
+        .map(|m| m.target.as_str())
+        .collect();
+    assert_eq!(targets, ["/workspace"], "the slot alone");
+}
+
+/// PM12: a member's workspace gets each of that member's entries after the
+/// fixed mounts, at its destination, read-only unless it says rw.
+#[tokio::test]
+async fn pm12_a_members_workspace_gets_its_entries_after_the_fixed_mounts() {
+    let site = Site::new();
+    let extras = WorkspaceExtras {
+        cache_root: Some("/srv/stratum/cache".to_owned()),
+        ..WorkspaceExtras::default()
+    };
+    let projects = project_file(&[
+        (did(2), "/srv/projects/example", "", ""),
+        (did(2), "/srv/projects/tools", "/mnt/tools", "rw"),
+        (did(2), "/home/alice/notes", "", "ro"),
+    ]);
+    let runner = site.workspace_runner_with(extras, projects).await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("the workspace starts");
+    let spec = &workspace_specs_of(&site, did(2))[0];
+    let targets: Vec<&str> = spec.mounts.iter().map(|m| m.target.as_str()).collect();
+    assert_eq!(
+        targets,
+        [
+            "/workspace",
+            "/cache",
+            "/srv/projects/example",
+            "/mnt/tools",
+            "/home/alice/notes"
+        ],
+        "the fixed mounts, then the entries in file order"
+    );
+    assert_eq!(
+        project_binds(spec),
+        [
+            project_bind("/srv/projects/example", "/srv/projects/example", true),
+            project_bind("/srv/projects/tools", "/mnt/tools", false),
+            project_bind("/home/alice/notes", "/home/alice/notes", true),
+        ]
+    );
+}
+
+/// PM14: another member's workspace gets none of a member's entries, and a
+/// slot handed to a new member brings that member's entries only.
+#[tokio::test]
+async fn pm14_entries_follow_the_member_not_the_slot() {
+    let site = Site::new();
+    let projects = project_file(&[
+        (did(2), "/srv/projects/example", "", "rw"),
+        (did(3), "/srv/projects/other", "", ""),
+    ]);
+    let runner = site
+        .workspace_runner_with(WorkspaceExtras::default(), projects)
+        .await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    site.plant_marker(&marker_for("slot1", did(4), 1));
+    runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("the first member's workspace");
+    runner
+        .ensure_workspace(&ensure_for(did(4), "slot1"))
+        .await
+        .expect("a member with no entry");
+    assert_eq!(
+        project_binds(&workspace_specs_of(&site, did(2))[0]),
+        [project_bind(
+            "/srv/projects/example",
+            "/srv/projects/example",
+            false
+        )]
+    );
+    assert!(
+        project_binds(&workspace_specs_of(&site, did(4))[0]).is_empty(),
+        "a member with no entry gets none"
+    );
+
+    // slot0 is handed to the third member (the marker names them now).
+    site.plant_marker(&marker_for("slot0", did(3), 1));
+    runner
+        .ensure_workspace(&ensure_for(did(3), "slot0"))
+        .await
+        .expect("the new member's workspace on the same slot");
+    assert_eq!(
+        project_binds(&workspace_specs_of(&site, did(3))[0]),
+        [project_bind(
+            "/srv/projects/other",
+            "/srv/projects/other",
+            true
+        )],
+        "the new member's own entry, and not the slot's previous member's"
+    );
+}
+
+/// PM15: no job (of the same member, on the same slot) and no wipe or check
+/// container carries an entry's source or destination.
+#[tokio::test]
+async fn pm15_no_job_wipe_or_check_container_gets_a_project_mount() {
+    let site = Site::new();
+    let projects = project_file(&[
+        (did(2), "/srv/projects/example", "", "rw"),
+        (did(2), "/srv/projects/tools", "/mnt/tools", ""),
+    ]);
+    let runner = site
+        .workspace_runner_with(WorkspaceExtras::default(), projects)
+        .await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("the workspace starts");
+    for mode in [WorkspaceMode::Write, WorkspaceMode::Read] {
+        let job_lease = if mode == WorkspaceMode::Write {
+            lease(1)
+        } else {
+            lease(2)
+        };
+        runner
+            .create(create_with(did(2), job_lease, "slot0", mode))
+            .await
+            .expect("a job of the same member on the same slot");
+    }
+    runner
+        .create(request(did(2), lease(3)))
+        .await
+        .expect("a job without a slot");
+    // A wipe of the unmarked slot1, then a check (a reserve of it).
+    runner
+        .wipe("slot1", &QUARANTINED)
+        .await
+        .expect("slot1 is wiped");
+    runner
+        .reserve("slot1", &reserve_for(did(3), 1))
+        .await
+        .expect("slot1 is reserved");
+
+    let specs = site.backend.created_specs();
+    let roles: Vec<String> = specs
+        .iter()
+        .map(|spec| spec.labels.get(LABEL_ROLE).cloned().unwrap_or_default())
+        .collect();
+    assert!(roles.iter().any(|r| r == "check"), "a check ran: {roles:?}");
+    assert!(roles.iter().any(|r| r == "wipe"), "a wipe ran: {roles:?}");
+    assert_eq!(
+        roles.iter().filter(|r| r.is_empty()).count(),
+        3,
+        "three jobs: {roles:?}"
+    );
+    for spec in &specs {
+        if spec.labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE) {
+            continue;
+        }
+        for mount in &spec.mounts {
+            assert!(
+                mount.options == BindOptions::Default
+                    && !mount.source.starts_with("/srv/projects")
+                    && mount.target != "/srv/projects/example"
+                    && mount.target != "/mnt/tools",
+                "{} carries a project mount: {mount:?}",
+                spec.name
+            );
+        }
+    }
+}
+
+/// PM16: ensure reuses a running workspace whose mounts are the fixed and
+/// configured list.
+#[tokio::test]
+async fn pm16_an_unchanged_configuration_reuses_the_running_workspace() {
+    let site = Site::new();
+    let projects = project_file(&[(did(2), "/srv/projects/example", "", "rw")]);
+    let runner = site
+        .workspace_runner_with(WorkspaceExtras::default(), projects)
+        .await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let first = runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    assert!(!first.reused);
+    let again = runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("reused");
+    assert!(again.reused, "{again:?}");
+    assert_eq!(again.container_id, first.container_id);
+    assert_eq!(workspace_specs_of(&site, did(2)).len(), 1, "one create");
+}
+
+/// PM17: a configuration changed since the workspace was made (an entry
+/// added, removed, its mode or its destination changed) recreates it on
+/// the next ensure, with the current list. It is never reused.
+#[tokio::test]
+async fn pm17_a_changed_configuration_recreates_the_workspace() {
+    let before = [(did(2), "/srv/projects/example", "", "ro")];
+    let cases: [(&str, Vec<(DidNostr, &str, &str, &str)>); 5] = [
+        (
+            "an entry added",
+            vec![before[0], (did(2), "/srv/projects/tools", "", "")],
+        ),
+        ("the entry removed", vec![]),
+        (
+            "its mode changed",
+            vec![(did(2), "/srv/projects/example", "", "rw")],
+        ),
+        (
+            "its destination changed",
+            vec![(did(2), "/srv/projects/example", "/mnt/example", "ro")],
+        ),
+        (
+            "its source changed",
+            vec![(
+                did(2),
+                "/srv/projects/example2",
+                "/srv/projects/example",
+                "ro",
+            )],
+        ),
+    ];
+    for (what, after) in cases {
+        let site = Site::new();
+        site.plant_marker(&marker_for("slot0", did(2), 1));
+        let old = site
+            .workspace_runner_with(WorkspaceExtras::default(), project_file(&before))
+            .await;
+        let first = old
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect("starts");
+        // The runner restarted with the changed file, on the same daemon.
+        let new = site
+            .workspace_runner_with(WorkspaceExtras::default(), project_file(&after))
+            .await;
+        let again = new
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect("recreated");
+        assert!(!again.reused, "{what}: never reused");
+        assert_ne!(again.container_id, first.container_id, "{what}: a new one");
+        let specs = workspace_specs_of(&site, did(2));
+        assert_eq!(specs.len(), 2, "{what}: created again");
+        let want: Vec<BindMount> = project_file(&after).bind_mounts(&did(2));
+        assert_eq!(project_binds(&specs[1]), want, "{what}: the current list");
+        let removed = site.backend.calls().iter().any(|call| {
+            matches!(call, crate::fake::FakeCall::Remove(id) if id.as_str() == first.container_id)
+        });
+        assert!(removed, "{what}: the old worker was removed");
+        assert_eq!(site.backend.container_count(), 1, "{what}: one worker left");
+        // And the new one is now reused.
+        let third = new
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect("reused");
+        assert!(third.reused, "{what}: reused once current");
+    }
+}
+
+/// PM18: attaching to a workspace whose mounts differ from the current list
+/// is refused, 409 `workspace_unavailable`, field `mounts`, and no exec is
+/// made.
+#[tokio::test]
+async fn pm18_attach_refuses_a_workspace_whose_mounts_differ() {
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let old = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "ro")]),
+        )
+        .await;
+    old.ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let new = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "rw")]),
+        )
+        .await;
+    let args = crate::workspaces::WorkspaceAttachArgs {
+        owner: did(2),
+        generation: 1,
+        slot: "slot0".to_owned(),
+        session: "main".to_owned(),
+        cols: 80,
+        rows: 24,
+    };
+    let Err(refusal) = new.open_workspace_pty(&args).await else {
+        panic!("attach to a workspace with other mounts must be refused");
+    };
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("mounts"));
+    // The same attach through the runner that made it is not refused for
+    // its mounts (the fake daemon then opens the exec).
+    if let Err(refusal) = old.open_workspace_pty(&args).await {
+        assert_ne!(refusal.field, Some("mounts"), "{refusal:?}");
+    }
 }

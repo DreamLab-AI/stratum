@@ -722,7 +722,7 @@ fn check_against(entry: &ProjectMount, earlier: &[ProjectMount]) -> Result<(), P
 }
 
 /// The host check of one source.
-fn check_source_on_disk(source: &str) -> Result<(), Problem> {
+pub(crate) fn check_source_on_disk(source: &str) -> Result<(), Problem> {
     let mut prefix = String::new();
     for component in source[1..].split('/') {
         prefix.push('/');

@@ -649,6 +649,39 @@ mod tests {
         );
     }
 
+    /// PM13: a project bind is sent with `BindOptions` private and
+    /// non-recursive and `ReadOnly` from its mode; every other mount is sent
+    /// without `BindOptions`, as before.
+    #[test]
+    fn pm13_a_project_bind_carries_private_non_recursive_bind_options() {
+        let mut spec = spec();
+        for (source, target, read_only) in [
+            ("/srv/projects/example", "/srv/projects/example", true),
+            ("/srv/projects/tools", "/mnt/tools", false),
+        ] {
+            spec.mounts.push(BindMount {
+                source: source.to_owned(),
+                target: target.to_owned(),
+                read_only,
+                options: BindOptions::PrivateNonRecursive,
+            });
+        }
+        let body = serde_json::to_value(create_body(&spec)).expect("serialises");
+        assert_eq!(
+            body["HostConfig"]["Mounts"],
+            serde_json::json!([
+                {"Target": "/run/stratum", "Source": "/bridge/lease", "Type": "bind",
+                 "ReadOnly": true},
+                {"Target": "/srv/projects/example", "Source": "/srv/projects/example",
+                 "Type": "bind", "ReadOnly": true,
+                 "BindOptions": {"Propagation": "private", "NonRecursive": true}},
+                {"Target": "/mnt/tools", "Source": "/srv/projects/tools", "Type": "bind",
+                 "ReadOnly": false,
+                 "BindOptions": {"Propagation": "private", "NonRecursive": true}},
+            ])
+        );
+    }
+
     #[test]
     fn e3b_29_the_create_body_names_a_command_only_for_a_one_off_container() {
         let job = serde_json::to_value(create_body(&spec())).expect("serialises");

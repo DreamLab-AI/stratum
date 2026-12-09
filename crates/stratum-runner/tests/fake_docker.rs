@@ -519,3 +519,95 @@ async fn e3b_35a_the_controller_client_drives_the_runner_over_runner_sock_on_the
         "the fake's own record redacts the secret"
     );
 }
+
+/// PM16 through the real client: a workspace spec with project binds goes
+/// through bollard to the fake engine, whose inspect echo normalises back
+/// to the same bind mounts, so an unchanged configuration reads as
+/// unchanged; a flipped mode reads as changed. The create body carries the
+/// project binds' `BindOptions` and no other mount's.
+#[tokio::test(flavor = "multi_thread")]
+async fn pm16_project_binds_round_trip_through_bollard_and_the_fake_engine() {
+    use stratum_runner::backend::{BindMount, BindOptions, RuntimeBackend};
+    use stratum_runner::profile::{
+        bind_mount_differences, workspace_spec, WorkspaceSizing, WorkspaceSockets,
+    };
+
+    let fake = Fake::start();
+    let backend = DockerBackend::connect(&fake.socket).expect("the socket exists");
+    let slot = fake.dir.path().join("slot0");
+    let example = fake.dir.path().join("example");
+    let tools = fake.dir.path().join("tools");
+    for dir in [&slot, &example, &tools] {
+        std::fs::create_dir_all(dir).expect("a source directory");
+    }
+    let text = |path: &Path| path.display().to_string();
+    let sockets = WorkspaceSockets {
+        project_mounts: vec![
+            BindMount {
+                source: text(&example),
+                target: "/srv/projects/example".to_owned(),
+                read_only: true,
+                options: BindOptions::PrivateNonRecursive,
+            },
+            BindMount {
+                source: text(&tools),
+                target: "/mnt/tools".to_owned(),
+                read_only: false,
+                options: BindOptions::PrivateNonRecursive,
+            },
+        ],
+        ..WorkspaceSockets::default()
+    };
+    let spec = workspace_spec(
+        &did(1),
+        &did(2),
+        1,
+        "slot0",
+        &text(&slot),
+        &image(1),
+        &Ceilings::DEFAULT,
+        &sockets,
+        &WorkspaceSizing::default(),
+    );
+    backend.create(&spec).await.expect("created");
+
+    let bodies = create_bodies(&fake);
+    assert_eq!(bodies.len(), 1, "one create");
+    let mounts = bodies[0]["HostConfig"]["Mounts"]
+        .as_array()
+        .expect("mounts")
+        .clone();
+    assert_eq!(mounts.len(), 3, "{mounts:?}");
+    assert!(
+        mounts[0].get("BindOptions").is_none(),
+        "the slot: {mounts:?}"
+    );
+    for mount in &mounts[1..] {
+        assert_eq!(
+            mount["BindOptions"],
+            json!({"Propagation": "private", "NonRecursive": true}),
+            "{mount}"
+        );
+    }
+    assert_eq!(mounts[1]["ReadOnly"], true);
+    assert_eq!(mounts[2]["ReadOnly"], false);
+
+    let facts = backend
+        .inspect(&spec.name)
+        .await
+        .expect("inspected")
+        .expect("present");
+    assert_eq!(
+        bind_mount_differences(&facts.profile, &spec),
+        Vec::<String>::new(),
+        "the echo reads back as the spec: {:?}",
+        facts.profile.mounts
+    );
+    let mut flipped = spec.clone();
+    flipped.mounts[1].read_only = false;
+    assert_eq!(
+        bind_mount_differences(&facts.profile, &flipped),
+        ["/srv/projects/example"],
+        "a changed mode reads as changed"
+    );
+}
