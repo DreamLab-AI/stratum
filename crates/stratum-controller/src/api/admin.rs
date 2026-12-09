@@ -117,25 +117,28 @@ pub(super) fn apply(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
         Outcome::Fresh { value, response } => {
             runtime.restored = false;
             project(app, runtime, doc.text());
+            // Held first, whatever follows: a removal from the browser
+            // origins or the stewards counts at once, even when the revision
+            // waits for a restart or its activation fails (review FT-1, M2).
+            runtime.held = Some(doc.clone());
             if activates {
                 match store.set_active_revision(
                     value.revision(),
                     now,
                     Actor::Principal(verified.signer()),
                 ) {
-                    Ok(()) => {
-                        runtime.running = doc;
-                        // A live setting the gate reads from the directory
-                        // (limits, browser origins) reaches it now, not at
-                        // the end of its current long poll.
-                        app.directory_changed();
-                    }
+                    Ok(()) => runtime.run(doc),
                     Err(err) => {
                         tracing::error!(error = %err, "applied revision could not be activated");
                         runtime.degraded.insert("activation");
                     }
                 }
             }
+            // A live setting the gate reads from the directory (limits,
+            // browser origins), or a removal held beside a restart-class
+            // change, reaches it now, not at the end of its current long
+            // poll.
+            app.directory_changed();
             Ok(from_stored(response))
         }
         Outcome::Replayed(response) => Ok(from_stored(response)),

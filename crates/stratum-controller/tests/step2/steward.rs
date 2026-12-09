@@ -26,12 +26,18 @@ fn second_steward() -> stratum_node_core::NostrSecretKey {
 
 /// Applies configuration changes as the administrator.
 fn apply(node: &Node, changes: &Value) {
+    apply_as(node, "apply", changes);
+}
+
+/// Applies configuration changes as the administrator under the operation
+/// ID `operation`, and returns the answer.
+fn apply_as(node: &Node, operation: &str, changes: &Value) -> Value {
     let resp = node.admin_post(
         &admin(),
         "/api/v1/config/apply",
         json!({
             "node": node.did.to_string(),
-            "operation_id": op("apply"),
+            "operation_id": op(operation),
             "base_revision": node.store().head_revision().expect("head").get(),
             "changes": changes,
         })
@@ -39,6 +45,7 @@ fn apply(node: &Node, changes: &Value) {
         .as_bytes(),
     );
     assert_eq!(resp.status, 200, "apply: {}", resp.text());
+    resp.json()
 }
 
 /// A bound node whose steward is [`steward`].
@@ -582,4 +589,60 @@ fn ft44_a_stewards_invitation_is_redeemed_as_any_other() {
         "capacity_exhausted",
         "the redemption's own check"
     );
+}
+
+/// FT74 (stewards): removing a key from `membership.stewards` refuses its
+/// next request at once even when the same apply carries a restart-class
+/// change, so the revision is not activated until the restart. A key added
+/// in such an apply is not a steward before the restart: until then the
+/// stewards are those listed both in the running configuration and in the
+/// latest applied revision.
+#[test]
+fn ft74_a_steward_removed_beside_a_restart_change_is_refused_at_once() {
+    let (_volume, _pod, node) = with_steward(&[]);
+    let mixed = apply_as(
+        &node,
+        "mixed-remove",
+        &json!([
+            {"path": "membership.stewards", "value": [second_steward().public().to_hex()]},
+            {"path": "listen.address", "value": "127.0.0.1:7999"},
+        ]),
+    );
+    assert_eq!(mixed["restart_required"], true, "not live: {mixed}");
+    let refused = node.tenant(&request(
+        &node,
+        &steward(),
+        &body(&node, &tenant_a().public(), None),
+    ));
+    assert_eq!(refused.status, 403, "removed at once: {}", refused.text());
+    assert_eq!(refused.code(), "forbidden", "code");
+    let added = node.tenant(&request(
+        &node,
+        &second_steward(),
+        &body(&node, &tenant_a().public(), None),
+    ));
+    assert_eq!(
+        added.status,
+        403,
+        "added only at the restart: {}",
+        added.text()
+    );
+
+    // The latest applied revision decides, not every revision held so far:
+    // listing the first steward again, still beside the restart-class
+    // change, restores it at once, since the running configuration lists
+    // it too; the second steward is dropped from the applied list and stays
+    // refused.
+    let again = apply_as(
+        &node,
+        "mixed-restore",
+        &json!([{"path": "membership.stewards", "value": [steward().public().to_hex()]}]),
+    );
+    assert_eq!(again["restart_required"], true, "still not live: {again}");
+    let restored = node.tenant(&request(
+        &node,
+        &steward(),
+        &body(&node, &tenant_b().public(), None),
+    ));
+    assert_eq!(restored.status, 201, "listed in both: {}", restored.text());
 }

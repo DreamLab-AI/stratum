@@ -181,7 +181,7 @@ pub(super) fn claim(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
             if let Some(doc) = initial {
                 project(app, runtime, doc.text());
                 if activated {
-                    runtime.running = doc;
+                    runtime.run(doc);
                 }
             }
             Ok(from_stored(response))

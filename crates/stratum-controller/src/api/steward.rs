@@ -108,7 +108,7 @@ fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErro
     // 2, ahead of 3: a stored response is never shown to a signer the
     // running configuration does not list, and a refusal writes nothing.
     // A request that does not verify is left to step 1's 401.
-    let is_steward = |signer: DidNostr| core.runtime.running.config().is_steward(&signer.to_hex());
+    let is_steward = |signer: DidNostr| core.runtime.is_steward(&signer.to_hex());
     if let Some(signer) = ctx.verified_signer(now) {
         if !is_steward(signer) {
             return Err(not_a_steward());

@@ -527,3 +527,70 @@ fn ft6_a_live_browser_origins_apply_wakes_the_gate_with_the_new_list() {
         rev = changed["rev"].as_u64().expect("rev");
     }
 }
+
+/// Applies `changes` as the administrator under `operation`, and returns
+/// the answer.
+fn apply_as(node: &crate::common::Node, operation: &str, changes: &Value) -> Value {
+    let resp = node.admin_post(
+        &admin(),
+        "/api/v1/config/apply",
+        json!({
+            "node": node.did.to_string(),
+            "operation_id": crate::common::op(operation),
+            "base_revision": node.store().head_revision().expect("head").get(),
+            "changes": changes,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(resp.status, 200, "applied: {}", resp.text());
+    resp.json()
+}
+
+/// FT74 (origins): removing an entry from `node.browser_origins` reaches
+/// the gate at once even when the same apply carries a restart-class
+/// change, so the revision is not activated until the restart: the
+/// directory revision rises and its list drops the entry. An entry added
+/// in such an apply is not published before the restart: until then the
+/// list is the entries in both the running configuration and the applied
+/// one.
+#[test]
+fn ft74_an_origin_removed_beside_a_restart_change_leaves_the_directory_at_once() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(
+        &node,
+        &volume,
+        &[json!({
+            "path": "node.browser_origins",
+            "value": ["https://forum.example", "https://other.example"],
+        })],
+    );
+    let before = first(&node.gate);
+    assert_eq!(
+        before["browser_origins"],
+        json!(["https://forum.example", "https://other.example"]),
+        "listed"
+    );
+    let mixed = apply_as(
+        &node,
+        "mixed-remove",
+        &json!([
+            {"path": "node.browser_origins", "value": ["https://forum.example", "https://new.example"]},
+            {"path": "listen.address", "value": "127.0.0.1:7999"},
+        ]),
+    );
+    assert_eq!(mixed["restart_required"], true, "not live: {mixed}");
+    let after = first(&node.gate);
+    assert_eq!(
+        after["browser_origins"],
+        json!(["https://forum.example"]),
+        "removed at once, the addition waits for the restart"
+    );
+    assert!(
+        after["rev"].as_u64().expect("rev") > before["rev"].as_u64().expect("rev")
+            || after["epoch"] != before["epoch"],
+        "a newer directory: {after}"
+    );
+}

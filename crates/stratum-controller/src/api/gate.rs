@@ -192,7 +192,7 @@ fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, Api
             rev: state.rev,
             lease_secs: DIRECTORY_LEASE_SECS,
             canonical_origin: config.canonical_origin().unwrap_or_default().to_owned(),
-            browser_origins: config.browser_origins().to_vec(),
+            browser_origins: core.runtime.browser_origins(),
             pod_writes: state.pod_writes(),
             members,
             app_keys,

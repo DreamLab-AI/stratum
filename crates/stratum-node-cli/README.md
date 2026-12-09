@@ -565,7 +565,7 @@ ended, removed or cancelled (`subject_removed`, exit 62: only the
 administrator can invite it again), and not a member (`subject_is_member`,
 exit 63). The steward cannot revoke, list or suspend; the
 administrator does that. Removing a key from `membership.stewards` stops its
-next request; invitations it issued stay redeemable until they expire or the
+next request, even when the same apply needs a restart; invitations it issued stay redeemable until they expire or the
 administrator revokes them.
 
 ## Exit codes

@@ -119,6 +119,46 @@ pub(crate) struct Runtime {
     /// Whether the store was restored and no configuration has been applied
     /// since (ADR D08): federation egress is reported disabled.
     pub(crate) restored: bool,
+    /// The latest applied revision while it is not running: an apply whose
+    /// differences are not all live is held until the restart. A removal
+    /// it makes from `node.browser_origins` or `membership.stewards` still
+    /// counts at once (review FT-1, M2): see [`Runtime::browser_origins`]
+    /// and [`Runtime::is_steward`]. `None` while the head revision runs.
+    pub(crate) held: Option<ConfigDocument>,
+}
+
+impl Runtime {
+    /// Makes `doc` the running configuration; nothing is held any more.
+    pub(crate) fn run(&mut self, doc: ConfigDocument) {
+        self.running = doc;
+        self.held = None;
+    }
+
+    /// `node.browser_origins` as the gate is to apply it now: the running
+    /// entries less any that a held revision no longer lists. A removal
+    /// takes effect at once; an addition waits until its revision runs.
+    pub(crate) fn browser_origins(&self) -> Vec<String> {
+        let held = self.held.as_ref().map(|doc| doc.config().browser_origins());
+        self.running
+            .config()
+            .browser_origins()
+            .iter()
+            .filter(|origin| held.is_none_or(|list| list.contains(origin)))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `key`, 64 lower-case hexadecimal digits, is a steward now:
+    /// listed in the running configuration and, while a revision is held,
+    /// in that revision too. A removal takes effect at once; an addition
+    /// waits until its revision runs.
+    pub(crate) fn is_steward(&self, key: &str) -> bool {
+        self.running.config().is_steward(key)
+            && self
+                .held
+                .as_ref()
+                .is_none_or(|doc| doc.config().is_steward(key))
+    }
 }
 
 /// Everything the boot sequence produced.
@@ -263,6 +303,7 @@ pub(crate) fn boot(
             running,
             degraded,
             restored,
+            held: None,
         },
         listen,
     })
