@@ -60,6 +60,15 @@ fn workspace_unavailable(field: &'static str, message: &'static str) -> Refusal 
     }
 }
 
+/// The refusal while an owner has a held worker (PM32).
+fn held_refusal() -> Refusal {
+    workspace_unavailable(
+        "container",
+        "a workspace worker holding project mounts the operator revoked could not be removed; \
+         the operator must remove it",
+    )
+}
+
 /// The owner a worker's labels name, if the label reads as a key.
 fn owner_of(labels: &std::collections::BTreeMap<String, String>) -> Option<DidNostr> {
     labels
@@ -261,11 +270,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             );
         }
         held.insert(*owner, staying);
-        Err(workspace_unavailable(
-            "container",
-            "a workspace worker holding project mounts the operator revoked could not be \
-             removed; the operator must remove it",
-        ))
+        Err(held_refusal())
     }
 
     /// `POST /v1/workspaces/ensure`: verifies the slot marker and daemon view,
@@ -350,10 +355,24 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                     "workspace worker mounts differ from the configuration; recreating it"
                 );
             }
-            if existing.state.may_run() {
-                let _ = self.backend.kill(&existing.id).await;
+            // Forced, so a failed kill cannot leave it; one the daemon will
+            // not remove holds its owner (PM32, PM36).
+            if self.backend.force_remove(&existing.id).await.is_err() {
+                tracing::error!(
+                    owner = %request.owner.to_hex(),
+                    container = %name,
+                    "workspace worker to be replaced could not be removed; refusing this \
+                     member's workspace until it is gone (docker rm -f it)"
+                );
+                self.hold(
+                    request.owner,
+                    HeldWorker {
+                        id: existing.id.clone(),
+                        name: name.clone(),
+                    },
+                );
+                return Err(held_refusal());
             }
-            let _ = self.backend.remove(&existing.id).await;
         }
 
         let handle = self.backend.create(&spec).await?;

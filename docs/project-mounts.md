@@ -72,9 +72,11 @@ When the runner starts with a changed file (an entry added, removed, its mode or
 
 - **At start, before it serves,** it force-removes every workspace worker of this node whose project binds differ from what the current file grants that worker's owner. A removed entry, or one narrowed from `rw` to `ro`, therefore ends when the runner is recreated, whether or not anyone attaches. Jobs and other nodes' containers are never touched. A worker that will not inspect is removed too, because its mounts cannot be shown to be granted.
 - **If the daemon will not remove a stale worker,** even by force, the runner still starts and serves everyone else. It logs an error naming the worker. That worker may still be running with the access you revoked, so remove it yourself (`docker rm -f <name>` on the tenant daemon). Until it is gone, its member's ensure and attach are refused (409 `workspace_unavailable`, field `container`), and each one retries the removal.
-- **The runner refuses to start through this step only** when the daemon will not list the workspace workers at all, file or no file: it cannot then tell whether any holds access you revoked.
+- **This step refuses the start in two cases, file or no file:**
+  - the daemon will not report its data root, which the runner needs to keep sources clear of it;
+  - the daemon will not list the workspace workers at all, so the runner cannot tell whether any holds access you revoked. One listed container whose ID does not parse also fails the list (a known follow-up, FU3 in the contract).
 - **At the next ensure** (the next attach from the web terminal or `stratum attach`), a worker whose bind mounts differ in any other way is replaced, never reused. This covers every mount, so changing any of the runner's workspace mount flags now recreates each workspace at its next attach. The start compares only project binds, because the fixed mounts depend on the slot, which a start does not check.
-- **An attach** that reaches a running workspace with other mounts, without an ensure first, is refused (409 `workspace_unavailable`, field `mounts`), and the worker is force-removed (held as above if that fails).
+- **An attach** that reaches a running workspace with other mounts, without an ensure first, is refused (409 `workspace_unavailable`, field `mounts`), and the worker is force-removed (held as above if that fails). An ensure that replaces a worker removes it the same way, and holds its member if that fails.
 
 Removing a worker ends its tmux sessions and its processes and empties `/tmp` and the home directory. `/workspace`, `/cache` and the project directories keep their contents.
 

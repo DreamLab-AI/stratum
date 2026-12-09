@@ -4678,10 +4678,10 @@ async fn pm17_a_changed_configuration_recreates_the_workspace() {
         assert_eq!(specs.len(), 2, "{what}: created again");
         let want: Vec<BindMount> = project_file(&after).bind_mounts(&did(2));
         assert_eq!(project_binds(&specs[1]), want, "{what}: the current list");
-        let removed = site.backend.calls().iter().any(|call| {
-            matches!(call, crate::fake::FakeCall::Remove(id) if id.as_str() == first.container_id)
-        });
-        assert!(removed, "{what}: the old worker was removed");
+        assert!(
+            force_removed(&site, &first.container_id),
+            "{what}: the old worker was removed, by force"
+        );
         assert_eq!(site.backend.container_count(), 1, "{what}: one worker left");
         // And the new one is now reused.
         let third = new
@@ -5026,6 +5026,159 @@ async fn pm32_a_worker_that_will_not_be_removed_holds_only_its_owner() {
         Some(Vec::new()),
         "with no project mount"
     );
+}
+
+/// A stale worker of `did(2)` on slot0, made by a runner whose file gave
+/// it an `rw` entry, and a runner with no file over the same site, with
+/// removals refused. The new runner has not swept.
+async fn stuck_stale_worker(
+    site: &Site,
+) -> (
+    stratum_work_wire::runner::WorkspaceEnsured,
+    String,
+    TestRunner,
+) {
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let old = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "rw")]),
+        )
+        .await;
+    let stale = old
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let name = workspace_specs_of(&site, did(2))[0].name.clone();
+    site.backend.refuse_removals();
+    let new = site
+        .workspace_runner_with(WorkspaceExtras::default(), ProjectMounts::default())
+        .await;
+    (stale, name, new)
+}
+
+/// PM36: the ensure replace path removes a worker of another configuration
+/// by force; one the daemon will not remove holds its owner as PM32 does
+/// (409 `workspace_unavailable`, field `container`, nothing created), and
+/// the next ensure retries.
+#[tokio::test]
+async fn pm36_the_ensure_replace_path_forces_the_removal_and_holds_on_failure() {
+    let site = Site::new();
+    let (stale, _name, new) = stuck_stale_worker(&site).await;
+    let workers = workspace_specs_of(&site, did(2)).len();
+    let refusal = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect_err("the worker stays, so the ensure is refused");
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
+    assert!(
+        force_removed(&site, &stale.container_id),
+        "removed by force"
+    );
+    assert_eq!(
+        workspace_specs_of(&site, did(2)).len(),
+        workers,
+        "no worker created (the daemon view probe is not one)"
+    );
+    let again = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect_err("still held");
+    assert_refused(&again, 409, "workspace_unavailable", Some("container"));
+
+    site.backend.allow_removals();
+    let served = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("served once the worker is gone");
+    assert!(!served.reused);
+}
+
+/// PM26 with PM32: an attach refused for its mounts whose removal fails
+/// holds the owner; the next attach and ensure are refused for the held
+/// worker until it is gone.
+#[tokio::test]
+async fn pm32_the_attach_path_holds_when_the_removal_fails() {
+    let site = Site::new();
+    let (stale, _name, new) = stuck_stale_worker(&site).await;
+    let Err(first) = new.open_workspace_pty(&attach_args(did(2), "slot0")).await else {
+        panic!("the attach is refused for its mounts");
+    };
+    assert_refused(&first, 409, "workspace_unavailable", Some("mounts"));
+    assert!(force_removed(&site, &stale.container_id));
+    let Err(next) = new.open_workspace_pty(&attach_args(did(2), "slot0")).await else {
+        panic!("the next attach is refused for the held worker");
+    };
+    assert_refused(&next, 409, "workspace_unavailable", Some("container"));
+    let refusal = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect_err("held");
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
+    assert_eq!(exec_calls(&site), 0, "no exec");
+}
+
+/// PM32: a held worker of generation 1 blocks an ensure for generation 2,
+/// whose worker would have another name; once it is gone, generation 2 is
+/// served.
+#[tokio::test]
+async fn pm32_a_held_worker_blocks_a_new_generation() {
+    let site = Site::new();
+    let (_stale, name, new) = stuck_stale_worker(&site).await;
+    let swept = new.remove_stale_workspaces().await.expect("sweeps");
+    assert_eq!(swept.held, std::slice::from_ref(&name));
+    site.plant_marker(&marker_for("slot0", did(2), 2));
+    let next = WorkspaceEnsureRequest {
+        owner: did(2),
+        generation: 2,
+        slot: "slot0".to_owned(),
+    };
+    let creates = site.backend.created_specs().len();
+    let refusal = new
+        .ensure_workspace(&next)
+        .await
+        .expect_err("generation 2 is held by generation 1's worker");
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
+    assert_eq!(
+        site.backend.created_specs().len(),
+        creates,
+        "nothing created"
+    );
+
+    site.backend.allow_removals();
+    let served = new.ensure_workspace(&next).await.expect("served");
+    assert!(!served.reused);
+    assert!(
+        site.backend.state_of(&name).is_none(),
+        "generation 1 is gone"
+    );
+}
+
+/// PM32 across a restart: the hold is not stored, so a fresh runner's
+/// sweep finds the worker again and holds its owner again.
+#[tokio::test]
+async fn pm32_a_restarted_runner_holds_the_owner_again() {
+    let site = Site::new();
+    let (_stale, name, first) = stuck_stale_worker(&site).await;
+    let swept = first.remove_stale_workspaces().await.expect("sweeps");
+    assert_eq!(swept.held, std::slice::from_ref(&name));
+    drop(first);
+
+    let restarted = site
+        .workspace_runner_with(WorkspaceExtras::default(), ProjectMounts::default())
+        .await;
+    let swept = restarted.remove_stale_workspaces().await.expect("sweeps");
+    assert_eq!(swept.held, std::slice::from_ref(&name), "held again");
+    // An attach, not an ensure: an unheld attach would be refused for its
+    // mounts (PM18), and an unheld ensure would hold at its replace path
+    // (PM36), so only the attach shows the sweep itself held the owner.
+    let Err(refusal) = restarted
+        .open_workspace_pty(&attach_args(did(2), "slot0"))
+        .await
+    else {
+        panic!("held");
+    };
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
 }
 
 /// PM33: the sweep acts only on this node's workspace workers. Even when

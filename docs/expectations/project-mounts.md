@@ -4,7 +4,7 @@ Source decision: D17 in [ADR](../design/ADR.md), extending D05 and D15. Operator
 
 ## Status of this contract
 
-Revision 3 (9 December 2026): after the second independent review, PM25 and PM26 remove a stale worker by force and no longer refuse the start when one stays; PM31 gains a restart with an unchanged file; PM32 to PM35 are added. Revision 2 (9 December 2026): after the first independent review, PM10 no longer lets two members share a read-write source, PM20 names the protected paths the host check applies, and PM25 to PM31 are added. Revision 1 was written before the build. Cases marked **tests** are checked by `cargo test -p stratum-runner` (and, for PM21, `-p stratum-e2e`), each by a test whose name begins with the case number in lower case (`pm3_…`). Cases marked **host** need a run on a node with a real tenant daemon and are not yet run. D17 is accepted only after the host cases pass.
+Revision 4 (9 December 2026): after the third independent review, the host check resolves `--tenant-home` (PM30), PM36 is added, and two follow-ups are recorded under PM36. Revision 3 (9 December 2026): after the second independent review, PM25 and PM26 remove a stale worker by force and no longer refuse the start when one stays; PM31 gains a restart with an unchanged file; PM32 to PM35 are added. Revision 2 (9 December 2026): after the first independent review, PM10 no longer lets two members share a read-write source, PM20 names the protected paths the host check applies, and PM25 to PM31 are added. Revision 1 was written before the build. Cases marked **tests** are checked by `cargo test -p stratum-runner` (and, for PM21, `-p stratum-e2e`), each by a test whose name begins with the case number in lower case (`pm3_…`). Cases marked **host** need a run on a node with a real tenant daemon and are not yet run. D17 is accepted only after the host cases pass.
 
 ## What this delivers, and what it leaves out
 
@@ -89,6 +89,12 @@ A host operator names, in a file only they write, host directories to bind into 
 | PM33 | The start sweep asks the daemon only for containers labelled with this node and the workspace role, and checks both labels again itself, so a job, a one-off or another node's container is never inspected or touched, even by a daemon that ignores the filter. | tests |
 | PM34 | A container that will not inspect never refuses the start. A job that will not inspect is never asked about (PM33). A workspace worker that will not inspect cannot be shown to hold only what the file grants, so it is force-removed, and PM32 applies if that fails. | tests |
 | PM35 | The start sweep refuses the start in one case only: the daemon will not answer the filtered list itself. The runner then cannot tell whether any worker holds a revoked grant. This holds with or without a file, because deleting the file is itself a revocation and the runner keeps no record of an earlier file. The refusal says that the workspace workers could not be listed, not that the daemon's info call failed. A deployment that has never had a file can therefore fail its start through the sweep only when its daemon answers the info call but not a container list. | tests |
+| PM36 | An ensure that finds a worker it may not reuse (another identity, or other mounts) force-removes it before creating the new one. If the daemon will not remove it, the owner is held as in PM32: the ensure is refused 409 `workspace_unavailable` with `field` `container`, no worker is created, and the owner's next ensure or attach retries (revision 4). | tests |
+
+Known follow-ups, not fixed (third review):
+
+- **FU1.** The sweep treats every failed inspect of a listed worker as unreadable (PM34), transient failures such as a timeout included. A flaky daemon at start can therefore force-remove a worker that is current; the member loses its sessions and processes, not its files. Treating only a malformed answer as unreadable, and any other failure as a failed list (PM35), would avoid that.
+- **FU3.** One list summary whose container ID does not parse fails the whole list, and so refuses the start under PM35. Such a container cannot be acted on anyway; skipping it with a warning would avoid that.
 
 ## On a host
 
