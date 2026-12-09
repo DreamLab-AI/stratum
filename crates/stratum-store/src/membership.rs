@@ -496,6 +496,62 @@ impl Store {
     where
         F: FnOnce(&Invitation) -> StoredResponse,
     {
+        self.issue(mutation, new, Issuer::Administrator, respond)
+    }
+
+    /// Issues an invitation for a steward (forum tier, FT31 to FT39): as
+    /// [`issue_invitation`](Self::issue_invitation), in one immediate
+    /// transaction, except that
+    ///
+    /// - the issuer is the mutation's actor, recorded as the invitation's
+    ///   issuer and the audit record's actor, and the audit detail carries
+    ///   `via: steward`. Whether the actor is a steward is the caller's
+    ///   check, against the running configuration; the store keeps no list;
+    /// - after the replay check, the expiry and the identifier, and before
+    ///   the pod data and workspace checks, the free capacity: the members
+    ///   holding a slot (the states `membership.max_tenants` counts) plus
+    ///   the invitations still `issued` and unexpired at [`Mutation::now`],
+    ///   from any issuer, must be fewer than `max_tenants`, or the issue is
+    ///   [`InvitationError::NoCapacity`] and nothing is written. Counting
+    ///   and inserting in the one transaction means two stewards racing
+    ///   for the last free slot cannot both have it. Two invitations for
+    ///   one subject count twice.
+    ///
+    /// A resend of a committed issue gets its stored response even when the
+    /// node is full by then: the replay check comes first.
+    ///
+    /// # Errors
+    ///
+    /// [`InvitationError::AlreadyExpired`],
+    /// [`InvitationError::DuplicateInvitation`],
+    /// [`InvitationError::NoCapacity`], [`InvitationError::PodDataPresent`],
+    /// [`InvitationError::WorkspacePresent`],
+    /// [`InvitationError::OperationConflict`] and
+    /// [`InvitationError::Database`].
+    pub fn issue_steward_invitation<F>(
+        &mut self,
+        mutation: &Mutation,
+        new: &NewInvitation,
+        max_tenants: u32,
+        respond: F,
+    ) -> Result<Outcome<Invitation>, InvitationError>
+    where
+        F: FnOnce(&Invitation) -> StoredResponse,
+    {
+        self.issue(mutation, new, Issuer::Steward { max_tenants }, respond)
+    }
+
+    /// The one issue path behind both public issue methods.
+    fn issue<F>(
+        &mut self,
+        mutation: &Mutation,
+        new: &NewInvitation,
+        by: Issuer,
+        respond: F,
+    ) -> Result<Outcome<Invitation>, InvitationError>
+    where
+        F: FnOnce(&Invitation) -> StoredResponse,
+    {
         let tx = self.write()?;
         // The generation this invitation would admit is read first, so the
         // operation ID is bound to it (E3a.20): reusing it once the key
@@ -519,13 +575,24 @@ impl Store {
             tx.commit()?;
             return Ok(Outcome::Replayed(stored));
         }
-        let admin =
-            require_administrator(&tx, mutation).map_err(AdminRefusal::into_invitation_error)?;
+        let admin = match by {
+            Issuer::Administrator => {
+                require_administrator(&tx, mutation).map_err(AdminRefusal::into_invitation_error)?
+            }
+            Issuer::Steward { .. } => mutation.actor(),
+        };
         if new.expires_at <= mutation.now() {
             return Err(InvitationError::AlreadyExpired);
         }
         if invitation(&tx, new.id)?.is_some() {
             return Err(InvitationError::DuplicateInvitation);
+        }
+        if let Issuer::Steward { max_tenants } = by {
+            let held =
+                slots_used(&tx)?.saturating_add(outstanding_invitations(&tx, mutation.now())?);
+            if held >= u64::from(max_tenants) {
+                return Err(InvitationError::NoCapacity { max: max_tenants });
+            }
         }
         if departed && new.pod_data != PodData::Absent {
             return Err(InvitationError::PodDataPresent);
@@ -555,6 +622,9 @@ impl Store {
             new.expires_at.as_secs().to_string(),
         );
         detail.insert("outcome".to_owned(), "issued".to_owned());
+        if let Issuer::Steward { .. } = by {
+            detail.insert("via".to_owned(), "steward".to_owned());
+        }
         audit::append(
             &tx,
             mutation.now(),
@@ -1394,6 +1464,26 @@ fn set_provisioned(conn: &Connection, did: DidNostr, now: UnixTime) -> Result<()
         params![did.to_string(), time_to_sql(now)?],
     )?;
     Ok(())
+}
+
+/// Who issues an invitation, and the rule that comes with it.
+#[derive(Debug, Clone, Copy)]
+enum Issuer {
+    /// The bound administrator: no capacity rule at issue.
+    Administrator,
+    /// A steward: never beyond the free capacity.
+    Steward { max_tenants: u32 },
+}
+
+/// Invitations still `issued` and unexpired at `now`: expired at or after
+/// their `expires_at`, as [`Invitation::state`] reads them.
+fn outstanding_invitations(conn: &Connection, now: UnixTime) -> Result<u64, DatabaseError> {
+    let count: i64 = conn
+        .prepare_cached(
+            "SELECT count(*) FROM invitation WHERE state = 'issued' AND expires_at > ?1",
+        )?
+        .query_row(params![time_to_sql(now)?], |row| row.get(0))?;
+    u64::try_from(count).map_err(|_| DatabaseError::corrupt("invitation count"))
 }
 
 fn slots_used(conn: &Connection) -> Result<u64, DatabaseError> {

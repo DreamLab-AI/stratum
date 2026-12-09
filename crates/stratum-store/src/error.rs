@@ -334,8 +334,9 @@ pub enum SnapshotError {
 }
 
 /// The reasons
-/// [`Store::issue_invitation`](crate::Store::issue_invitation) and
-/// [`Store::revoke_invitation`](crate::Store::revoke_invitation) can
+/// [`Store::issue_invitation`](crate::Store::issue_invitation),
+/// [`Store::issue_steward_invitation`](crate::Store::issue_steward_invitation)
+/// and [`Store::revoke_invitation`](crate::Store::revoke_invitation) can
 /// refuse. Every refusal leaves the store unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -369,6 +370,14 @@ pub enum InvitationError {
     NotIssued {
         /// The state it is in.
         state: InvitationState,
+    },
+    /// A steward's invitation would leave no free capacity: the members
+    /// holding a slot plus the issued, unexpired invitations already number
+    /// `max` (`no_capacity`, 409). Never returned to the administrator.
+    #[error("no free capacity: {max} slots are held or promised")]
+    NoCapacity {
+        /// `membership.max_tenants`.
+        max: u32,
     },
     /// The operation ID was already used by a different request.
     #[error(transparent)]
