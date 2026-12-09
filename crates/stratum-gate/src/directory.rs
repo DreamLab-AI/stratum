@@ -53,6 +53,9 @@ struct Answer {
     members: Vec<AnswerMember>,
     #[serde(default)]
     app_keys: Vec<AnswerAppKey>,
+    /// `node.browser_origins`; absent (an alpha.13 controller) means none.
+    #[serde(default)]
+    browser_origins: Vec<String>,
     limits: AnswerLimits,
 }
 
@@ -101,6 +104,23 @@ pub(crate) enum AnswerError {
     AppKey,
     #[error("application key listed twice")]
     DuplicateAppKey,
+    #[error("browser origin is not a lowercase https origin, or more than 8 are listed")]
+    BrowserOrigin,
+}
+
+/// Most browser origins a directory may list: 8, as `node.browser_origins`
+/// allows. An answer listing more is refused whole.
+const MAX_BROWSER_ORIGINS: usize = 8;
+
+/// Whether `text` may be a listed browser origin: what [`Origin::parse`]
+/// accepts, `https://` only (never plain http, `null` or `*`), with no
+/// upper-case letter, since a browser serialises an origin in lower case
+/// and the gate compares `Origin` byte for byte.
+fn is_browser_origin(text: &str) -> bool {
+    text.starts_with("https://")
+        && text.len() <= 255
+        && !text.bytes().any(|b| b.is_ascii_uppercase())
+        && Origin::parse(text).is_some()
 }
 
 /// The canonical origin, split for the `Host` and `Origin` checks.
@@ -194,6 +214,9 @@ pub(crate) struct Directory {
     pub(crate) conflicted: HashSet<DidNostr>,
     pub(crate) max_pod_body_bytes: u64,
     pub(crate) admission_requests_per_minute: u32,
+    /// The listed browser origins (forum tier); empty when the feature is
+    /// off, and then the gate answers as alpha.13.
+    pub(crate) browser_origins: Vec<String>,
     lease_secs: u64,
 }
 
@@ -211,6 +234,11 @@ impl Directory {
             return Err(AnswerError::Epoch);
         }
         let origin = Origin::parse(&answer.canonical_origin).ok_or(AnswerError::Origin)?;
+        if answer.browser_origins.len() > MAX_BROWSER_ORIGINS
+            || !answer.browser_origins.iter().all(|o| is_browser_origin(o))
+        {
+            return Err(AnswerError::BrowserOrigin);
+        }
         let mut members = HashMap::with_capacity(answer.members.len());
         for member in answer.members {
             let pk = DidNostr::from_hex(&member.pk).map_err(|_| AnswerError::MemberKey)?;
@@ -270,6 +298,7 @@ impl Directory {
             conflicted,
             max_pod_body_bytes: answer.limits.max_pod_body_bytes,
             admission_requests_per_minute: answer.limits.admission_requests_per_minute,
+            browser_origins: answer.browser_origins,
             lease_secs: answer.lease_secs.min(MAX_LEASE_SECS),
         })
     }
@@ -301,6 +330,12 @@ impl Directory {
     /// Returns `true` when `pk` was listed in both `members` and `app_keys`.
     pub(crate) fn is_conflicted(&self, pk: &DidNostr) -> bool {
         self.conflicted.contains(pk)
+    }
+
+    /// Whether `origin` is, byte for byte, one of the listed browser
+    /// origins. Never true while none is listed.
+    pub(crate) fn lists_browser_origin(&self, origin: &str) -> bool {
+        self.browser_origins.iter().any(|o| o == origin)
     }
 
     /// The state of `pk`, if it is in the directory.
@@ -725,6 +760,53 @@ mod tests {
             Err(AnswerError::MemberState),
             "reserved is never sent"
         );
+    }
+
+    /// FT7: `browser_origins` absent is an empty list; each entry must be
+    /// a lower-case `https://` origin, at most eight, or the whole answer
+    /// is refused.
+    #[test]
+    fn ft7_browser_origins_are_read_tolerantly_and_refused_whole_when_malformed() {
+        let with = |origins: &str| {
+            format!(
+                r#"{{"epoch":"ab","rev":1,"lease_secs":300,"canonical_origin":"https://stratum.test","pod_writes":"open","members":[],"browser_origins":{origins},"limits":{{"max_pod_body_bytes":1,"admission_requests_per_minute":1}}}}"#
+            )
+        };
+        let absent = answer("ab", 1, "open");
+        assert!(absent.browser_origins.is_empty(), "absent means none");
+        assert!(!absent.lists_browser_origin(""), "nothing listed");
+        let listed = Directory::parse(
+            with(r#"["https://forum.example","https://forum.example:8443"]"#).as_bytes(),
+        )
+        .expect("valid");
+        assert!(listed.lists_browser_origin("https://forum.example"));
+        assert!(listed.lists_browser_origin("https://forum.example:8443"));
+        assert!(!listed.lists_browser_origin("https://forum.example/"));
+        assert!(!listed.lists_browser_origin("https://FORUM.example"));
+        let nine: Vec<String> = (0..9)
+            .map(|i| format!(r#""https://f{i}.example""#))
+            .collect();
+        for bad in [
+            r#"["http://forum.example"]"#.to_owned(),
+            r#"["null"]"#.to_owned(),
+            r#"["*"]"#.to_owned(),
+            r#"[""]"#.to_owned(),
+            r#"["https://Forum.example"]"#.to_owned(),
+            r#"["https://forum.example/"]"#.to_owned(),
+            r#"["https://forum.example","https://*.forum.example"]"#.to_owned(),
+            r#""https://forum.example""#.to_owned(),
+            format!("[{}]", nine.join(",")),
+        ] {
+            assert_eq!(
+                Directory::parse(with(&bad).as_bytes()).map(|_| ()),
+                Err(if bad.starts_with('[') {
+                    AnswerError::BrowserOrigin
+                } else {
+                    AnswerError::Shape
+                }),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,12 @@
 //! gate verifies no signature on them. It never holds an `Authorization` value, a path beyond the owner
 //! key, a query string or a body: the [`Entry`] type has no field that could
 //! carry one.
+//!
+//! A request whose `Origin` is one of the directory's listed browser
+//! origins (forum tier) also records that `Origin`: one of at most eight
+//! values the administrator configured, never text the caller chose
+//! freely. Without such an `Origin` the line has no `origin` key, so it is
+//! the line alpha.13 wrote.
 
 use std::io::Write;
 use std::sync::{Mutex, PoisonError};
@@ -53,6 +59,9 @@ pub(crate) struct Entry {
     pub(crate) status: Option<u16>,
     pub(crate) bytes_in: u64,
     pub(crate) bytes_out: u64,
+    /// The request's `Origin`, only when it is a listed browser origin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<String>,
 }
 
 impl Entry {
@@ -67,6 +76,7 @@ impl Entry {
             status: None,
             bytes_in: 0,
             bytes_out: 0,
+            origin: None,
         }
     }
 }
