@@ -661,6 +661,15 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     })
     .with_workspace_extras(workspace_extras)
     .with_project_mounts(project_mounts);
+    for entry in runner.project_mounts.entries() {
+        tracing::info!(
+            member = %entry.member().to_hex(),
+            source = entry.source(),
+            destination = entry.destination(),
+            mode = %entry.mode(),
+            "project mount loaded"
+        );
+    }
     if !runner.project_mounts.is_empty() {
         tracing::info!(
             entries = runner.project_mounts.len(),

@@ -277,3 +277,16 @@ Details, limits and what is still unconfirmed:
 - **Remotes:** no new egress. `meta` runs `git`, which goes through the same
   allowlist proxy as before; repository URLs must be `https` on an
   allowlisted host.
+
+## 8. Host Project Directories (Operator Opt-In, Off by Default)
+
+**Built, not run on a host.** The host operator may bind existing checkouts
+on the host into a named member's workspace, at their host path, read-only
+unless an entry says `rw`, from a root-written file the runner reads at start
+(`--project-mounts-file`, `deploy/tenant-compose.projects.yml`). Nothing a
+member or the admin API sends can add one. Jobs never get them, nor does any
+other member's workspace; `/workspace` stays the slot, and a slot's wipe does
+not touch them. Changing the file recreates the member's workspace at its next
+attach. Inside the workspace `findmnt` lists them with their mode. Details,
+refusals and the operator's steps: [project mounts](project-mounts.md) ·
+[contract](expectations/project-mounts.md).
