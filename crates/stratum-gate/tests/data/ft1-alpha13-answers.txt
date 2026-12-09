@@ -1,0 +1,198 @@
+=== signed GET, no Origin
+HTTP/1.1 201 Created
+Content-Type: text/plain
+ETag: "abc"
+X-Content-Type-Options: nosniff
+Content-Security-Policy: sandbox
+Cache-Control: no-store
+Content-Length: 2
+Connection: close
+
+ok
+=== end
+=== signed GET, canonical Origin
+HTTP/1.1 201 Created
+Content-Type: text/plain
+ETag: "abc"
+X-Content-Type-Options: nosniff
+Content-Security-Policy: sandbox
+Cache-Control: no-store
+Content-Length: 2
+Connection: close
+
+ok
+=== end
+=== signed GET, foreign Origin
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+Content-Length: 85
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"forbidden","message":"origin is not this node's canonical origin"}}
+=== end
+=== unsigned GET of a file
+HTTP/1.1 401 Unauthorized
+Content-Type: application/json
+Content-Length: 74
+X-Content-Type-Options: nosniff
+WWW-Authenticate: Nostr
+Connection: close
+
+{"error":{"code":"unauthorized","message":"a signed request is required"}}
+=== end
+=== signed HEAD
+HTTP/1.1 201 Created
+Content-Type: text/plain
+ETag: "abc"
+X-Content-Type-Options: nosniff
+Content-Security-Policy: sandbox
+Cache-Control: no-store
+Content-Length: 2
+Connection: close
+
+
+=== end
+=== signed PUT
+HTTP/1.1 201 Created
+Content-Type: text/plain
+ETag: "abc"
+X-Content-Type-Options: nosniff
+Content-Security-Policy: sandbox
+Cache-Control: no-store
+Content-Length: 2
+Connection: close
+
+ok
+=== end
+=== non-member GET
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+Content-Length: 76
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"forbidden","message":"requester is not an active member"}}
+=== end
+=== profile read
+HTTP/1.1 404 Not Found
+Content-Type: application/json
+Content-Length: 56
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"not_found","message":"no such route"}}
+=== end
+=== path shape
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+Content-Length: 105
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"bad_request","message":"path holds a character, segment or form that is not accepted"}}
+=== end
+=== outside the allow-list
+HTTP/1.1 404 Not Found
+Content-Type: application/json
+Content-Length: 56
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"not_found","message":"no such route"}}
+=== end
+=== OPTIONS, foreign Origin, preflight shape
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+Content-Length: 85
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"forbidden","message":"origin is not this node's canonical origin"}}
+=== end
+=== OPTIONS, no Origin, request method
+HTTP/1.1 405 Method Not Allowed
+Content-Type: application/json
+Content-Length: 84
+X-Content-Type-Options: nosniff
+Allow: GET, HEAD, PUT, DELETE
+Connection: close
+
+{"error":{"code":"method_not_allowed","message":"method not allowed on this route"}}
+=== end
+=== OPTIONS, canonical Origin
+HTTP/1.1 405 Method Not Allowed
+Content-Type: application/json
+Content-Length: 84
+X-Content-Type-Options: nosniff
+Allow: GET, HEAD, PUT, DELETE
+Connection: close
+
+{"error":{"code":"method_not_allowed","message":"method not allowed on this route"}}
+=== end
+=== OPTIONS, foreign Origin, no request method
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+Content-Length: 85
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"forbidden","message":"origin is not this node's canonical origin"}}
+=== end
+=== admission notice
+HTTP/1.1 200 OK
+content-type: application/json
+date: Wed, 09 Dec 2026 11:08:46 GMT
+Content-Length: 11
+Connection: close
+
+{"ok":true}
+=== end
+=== admission notice, foreign Origin
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+Content-Length: 85
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"forbidden","message":"origin is not this node's canonical origin"}}
+=== end
+=== OPTIONS admission
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+Content-Length: 85
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"forbidden","message":"origin is not this node's canonical origin"}}
+=== end
+=== catalogue, foreign Origin
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+Content-Length: 85
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"forbidden","message":"origin is not this node's canonical origin"}}
+=== end
+=== unknown _stratum path
+HTTP/1.1 404 Not Found
+Content-Type: application/json
+Content-Length: 56
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"error":{"code":"not_found","message":"no such route"}}
+=== end
+=== signed GET, upstream Vary
+HTTP/1.1 200 OK
+Content-Type: text/plain
+Vary: Accept
+X-Content-Type-Options: nosniff
+Content-Security-Policy: sandbox
+Cache-Control: no-store
+Content-Length: 2
+Connection: close
+
+ok
+=== end

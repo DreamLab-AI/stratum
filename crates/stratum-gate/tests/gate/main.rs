@@ -5,6 +5,7 @@
 
 mod admission;
 mod app_keys;
+mod browser_origins;
 mod budget;
 mod common;
 mod decisions;
