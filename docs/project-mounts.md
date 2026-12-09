@@ -50,6 +50,11 @@ The runner reads the file once at start. Any fault stops it, with a message nami
 
 `mode` is `ro` or `rw`, nothing else.
 
+Two limits of these rules:
+
+- **One directory under two paths.** The rules compare sources as paths. A host bind mount (`/srv/a` bound again at `/srv/b`), or a second mount of the same filesystem, lets one directory be named by two sources that look unrelated. Neither the runner nor the host check can see this; resolving links does not resolve bind mounts. Two members could then share a writable directory despite the shared-source rule. Keep each source reachable under one path only (`findmnt` lists the bind mounts on the host).
+- **What a source already holds.** Moving an entry from one member to another moves the directory, not a fresh copy. A source that was `rw` for member A and is later granted to member B, even `ro`, still holds whatever A left there: git hooks, `.git/config`, build scripts. Before re-granting it, review it as in [what `rw` gives the workspace](#what-rw-gives-the-workspace), or give B a fresh clone.
+
 ## How each entry is mounted
 
 - One bind mount, `source` at `destination`, sent to the tenant daemon as `HostConfig.Mounts` with `ReadOnly` from the mode and `BindOptions` `{"Propagation": "private", "NonRecursive": true}`.
