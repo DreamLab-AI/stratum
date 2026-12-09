@@ -237,6 +237,15 @@ fn installation_error(err: InstallationError) -> Refusal {
                  this node needs at least {floor_secs} s"
             ),
         ),
+        InstallationError::ScheduleChangedTooOften { retry_at } => ApiError::coded(
+            ErrorCode::RATE_LIMITED,
+            format!(
+                "this installation's schedule has been changed {} times within an hour; the \
+                 next change is accepted at {} (seconds since the Unix epoch)",
+                stratum_store::SCHEDULE_CHANGES_PER_HOUR,
+                retry_at.as_secs()
+            ),
+        ),
         InstallationError::ScheduleFixed => ApiError::coded(
             ErrorCode::SCHEDULE_FIXED,
             "the schedule cannot be what was asked: the installation has no calendar schedule \

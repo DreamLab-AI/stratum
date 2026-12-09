@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::json;
 use stratum_controller::restore_with_pods;
 use stratum_node_core::{MissedPolicy, Sha256Digest, UnixTime};
-use stratum_store::{JobState, LeaseState, Store};
+use stratum_store::{LeaseState, Store};
 use stratum_work_wire::lease::LeaseId;
 use stratum_work_wire::proxy::{Outcome, ResultReport};
 
@@ -423,9 +423,15 @@ fn sj18_sj19_sj20_claims_are_one_per_installation_capped_per_member_and_fewest_l
         node.clock.advance(1);
         r.json()["job"].as_str().expect("job").to_owned()
     };
-    // Member A's four jobs are all older than member B's one.
+    // Member A's three jobs are all older than member B's one. A second
+    // `run` on the first installation is refused while its first job
+    // waits (SJ41): nothing queues behind a job in progress.
     let a1_first = job(&a, &a1, 1);
-    let a1_second = job(&a, &a1, 2);
+    let before = node.audit_len();
+    let refused = run(node, &a, &a1, &json!({"period": 2}));
+    assert_eq!(refused.status, 409, "a second run: {}", refused.text());
+    assert_eq!(refused.code(), "conflict", "code");
+    assert_eq!(node.audit_len(), before, "nothing written");
     let a2_job = job(&a, &a2, 1);
     let a3_job = job(&a, &a3, 1);
     let b1_job = job(&b, &b1, 1);
@@ -439,7 +445,6 @@ fn sj18_sj19_sj20_claims_are_one_per_installation_capped_per_member_and_fewest_l
     let held = || -> Vec<&str> {
         [
             ("a1 first", &a1_first),
-            ("a1 second", &a1_second),
             ("a2", &a2_job),
             ("a3", &a3_job),
             ("b1", &b1_job),
@@ -503,16 +508,13 @@ fn sj18_sj19_sj20_claims_are_one_per_installation_capped_per_member_and_fewest_l
     wait_for("the fourth claim", ACT, || current_leases(node).len() == 4);
     std::thread::sleep(QUIET);
 
-    // SJ18. With room on the node and for the member, the second job of
-    // the first installation still waits: an installation holds one
-    // current lease.
+    // SJ18. With room on the node and for the member, each installation
+    // holds one current lease.
     assert_eq!(
         held(),
         ["a1 first", "a2", "a3", "b1"],
         "never two current leases of one installation"
     );
-    let waiting = node.store().job(&a1_second).expect("read").expect("job");
-    assert_eq!(waiting.state(), JobState::Pending, "the second job waits");
     let mut by_installation: Vec<String> = current_leases(node)
         .iter()
         .map(|l| l.installation_id().to_owned())
@@ -929,4 +931,249 @@ fn sj30_a_backup_and_restore_keeps_each_schedule_policy_and_pause_flag() {
             .is_empty(),
         "nothing is scheduled from a restored store until each installation is resumed"
     );
+}
+
+// ------------------------------------------------ review fixes (slice 1)
+
+/// A `created` result for `lease`, naming a resource in `owner`'s pod.
+fn created_result(
+    lease: &stratum_store::Lease,
+    owner: &stratum_node_core::NostrSecretKey,
+) -> ResultReport {
+    ResultReport {
+        length: Some(12),
+        lease: lease.id().parse().expect("lease id"),
+        outcome: Outcome::Created,
+        resource: Some(format!(
+            "/pods/{}/reports/x-{}.json",
+            owner.public().to_hex(),
+            lease.id()
+        )),
+        sha256: Some(Sha256Digest::of(b"listing body")),
+    }
+}
+
+/// `POST …/run` for `period`, which must make a job; returns its id.
+fn run_job(node: &Node, key: &stratum_node_core::NostrSecretKey, id: &str, period: u64) -> String {
+    let r = run(node, key, id, &json!({"period": period}));
+    assert_eq!(r.status, 200, "run: {}", r.text());
+    r.json()["job"].as_str().expect("job").to_owned()
+}
+
+/// Whether the scripted runner lists a container of `lease` that may run.
+fn container_runs(work: &crate::support::WorkNode, lease: &stratum_store::Lease) -> bool {
+    let id: LeaseId = lease.id().parse().expect("lease id");
+    work.runner
+        .containers()
+        .iter()
+        .any(|entry| entry.lease == id && entry.state.may_run())
+}
+
+/// SJ18, review B0a: the next job of an installation is not claimed while
+/// the container of its previous lease is still running, though that
+/// lease is no longer current. Here the first job reports its result and
+/// its container lingers because the stop does not take effect; the
+/// second job, a different job with no lease of its own, waits until the
+/// container is shown stopped.
+#[test]
+fn sj18_the_next_job_of_an_installation_waits_until_the_last_container_has_stopped() {
+    let work = work_node();
+    let node = &work.node;
+    let a = tenant_a();
+    let application = approved(&work, 0xa1, None);
+    let id = plain_installation(node, &a, &application, 0);
+    let mut proxy = work.scripted_proxy(1);
+    proxy.poll(0).expect("the proxy polls");
+
+    let first = run_job(node, &a, &id, 1);
+    let lease = until_started(node, &mut proxy, &first);
+    work.runner.fail_stops();
+    proxy
+        .report(&created_result(&lease, &a))
+        .expect("the result is recorded");
+    assert_eq!(
+        node.store()
+            .lease(lease.id())
+            .expect("read")
+            .expect("lease")
+            .state(),
+        LeaseState::Ended,
+        "the first lease is no longer current"
+    );
+    assert!(container_runs(&work, &lease), "its container still runs");
+
+    // The second job is eligible at once and the claim's own guards would
+    // let it through: no lease of the installation is current.
+    let second = run_job(node, &a, &id, 2);
+    std::thread::sleep(QUIET * 2);
+    assert!(
+        container_runs(&work, &lease),
+        "the first container still runs"
+    );
+    assert!(
+        node.store()
+            .leases_of_job(&second)
+            .expect("leases")
+            .is_empty(),
+        "no lease for the second job while the first container runs"
+    );
+    assert_eq!(creates(&work.runner).len(), 1, "and no second container");
+
+    // The stop takes effect: the second job is claimed and started. (A
+    // list proves a container stopped only from 30 s after the controller
+    // started, so the wait allows for that.)
+    work.runner.allow_stops();
+    wait_for("the second claim", Duration::from_secs(60), || {
+        let _ = proxy.poll(0);
+        !node
+            .store()
+            .leases_of_job(&second)
+            .expect("leases")
+            .is_empty()
+    });
+    assert!(
+        !container_runs(&work, &lease),
+        "claimed only once the first container had stopped"
+    );
+    until_started(node, &mut proxy, &second);
+    assert_eq!(
+        creates(&work.runner).len(),
+        2,
+        "one container after the other"
+    );
+}
+
+/// Review B5: jobs that cannot be claimed yet do not keep the members
+/// after them out of a pass. With one free slot the pass used to read two
+/// jobs; here the two oldest wait on containers that will not stop, and
+/// the third member's job is claimed all the same.
+#[test]
+fn sj20_jobs_that_cannot_be_claimed_yet_do_not_keep_other_members_out_of_the_pass() {
+    let work = work_node();
+    let node = &work.node;
+    let (a, b, c) = (tenant_a(), tenant_b(), crate::common::key(0x44));
+    active(node, &b);
+    active(node, &c);
+    let application = approved(&work, 0xa1, None);
+    let mut proxy = work.scripted_proxy(1);
+    proxy.poll(0).expect("the proxy polls");
+
+    // Members A and C each have a finished job whose container lingers.
+    work.runner.fail_stops();
+    let mut stuck = Vec::new();
+    for key in [&a, &c] {
+        let id = plain_installation(node, key, &application, 0);
+        let job = run_job(node, key, &id, 1);
+        let lease = until_started(node, &mut proxy, &job);
+        proxy
+            .report(&created_result(&lease, key))
+            .expect("the result is recorded");
+        stuck.push((id, lease));
+    }
+    let b_installation = plain_installation(node, &b, &application, 0);
+    apply_config(
+        node,
+        &json!([{"path": "runner.max_concurrent_jobs", "value": 1}]),
+    );
+
+    // Their next jobs are older than member B's first.
+    let mut waiting = Vec::new();
+    for (key, (id, _)) in [&a, &c].into_iter().zip(&stuck) {
+        waiting.push(run_job(node, key, id, 2));
+        node.clock.advance(1);
+    }
+    let b_job = run_job(node, &b, &b_installation, 1);
+    wait_for("member B's claim", ACT, || {
+        !node
+            .store()
+            .leases_of_job(&b_job)
+            .expect("leases")
+            .is_empty()
+    });
+    for job in &waiting {
+        assert!(
+            node.store().leases_of_job(job).expect("leases").is_empty(),
+            "the jobs behind a running container still wait"
+        );
+    }
+    for (_, lease) in &stuck {
+        assert!(
+            container_runs(&work, lease),
+            "and those containers still run"
+        );
+    }
+}
+
+/// SJ42, review B0b: a clock stepped six hours forward and back does not
+/// stall a schedule. The calendar cursor left six hours ahead is set back
+/// with one `schedule.cursor_reset` record and the next occurrence runs;
+/// the interval installation's job for a period six hours ahead is not
+/// taken as where its schedule has got to, and its next ended period
+/// runs. (Six hours, not more: the signer reads the real time and opens
+/// no window that ends more than a day ahead of it.)
+#[test]
+fn sj42_a_clock_stepped_forward_and_back_does_not_stall_a_schedule() {
+    let work = work_node();
+    let node = &work.node;
+    let a = tenant_a();
+    let m0 = mark0(node);
+    let application = approved(&work, 0xa1, None);
+    let calendar = calendar_installation(node, &a, &application, FIVE, None);
+    let interval = plain_installation(node, &a, &application, 300);
+    let mut proxy = work.scripted_proxy(1);
+    proxy.poll(0).expect("the proxy polls");
+
+    // The clock jumps six hours ahead: each schedule runs its latest there.
+    let ahead = mark(m0, 1) + 21_600;
+    node.clock.set(ahead);
+    for id in [&calendar, &interval] {
+        wait_for("the job under the stepped clock", ACT, || {
+            stored_jobs(node, id).len() == 1
+        });
+        let job = stored_jobs(node, id)[0].id().to_owned();
+        let lease = until_started(node, &mut proxy, &job);
+        proxy
+            .report(&created_result(&lease, &a))
+            .expect("the result is recorded");
+    }
+    assert_eq!(cursor(node, &calendar), Some(ahead), "the cursor is ahead");
+    assert_eq!(
+        stored_jobs(node, &interval)[0].period(),
+        72,
+        "and the interval ran a period six hours ahead"
+    );
+
+    // The clock is corrected.
+    node.clock.set(mark(m0, 2));
+    wait_for("the cursor reset", ACT, || {
+        !audit(node, "schedule.cursor_reset").is_empty()
+    });
+    let reset = audit(node, "schedule.cursor_reset");
+    assert_eq!(reset.len(), 1, "one record");
+    assert_eq!(reset[0]["target"], calendar, "the calendar installation");
+    assert_eq!(reset[0]["from"], secs(ahead), "from");
+    assert_eq!(reset[0]["to"], secs(mark(m0, 2)), "to");
+    assert_eq!(
+        cursor(node, &calendar),
+        Some(mark(m0, 2)),
+        "the cursor is now"
+    );
+    wait_for("the interval's next period", ACT, || {
+        stored_jobs(node, &interval).len() == 2
+    });
+    assert_eq!(
+        stored_jobs(node, &interval)[0].period(),
+        1,
+        "the period that really ended runs"
+    );
+
+    // And the calendar's next occurrence runs when it comes.
+    node.clock.set(mark(m0, 3));
+    wait_for("the next occurrence", ACT, || {
+        stored_jobs(node, &calendar).len() == 2
+    });
+    let next = jobs(node, &a, &calendar)
+        .into_iter()
+        .find(|job| job["scheduled_for"] == mark(m0, 3));
+    assert!(next.is_some(), "a job for the occurrence after the reset");
 }

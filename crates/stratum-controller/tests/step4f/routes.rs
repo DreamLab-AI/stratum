@@ -612,3 +612,75 @@ fn sj25_run_without_a_period_is_the_current_minute_of_a_calendar_installation() 
     std::thread::sleep(QUIET);
     assert_eq!(jobs(node, &a, &idle).len(), 1, "still one job");
 }
+
+/// SJ41, review A1: `run` on a manual or an interval installation is 409
+/// `conflict` while a job of it is pending or running, and writes
+/// nothing; the period that has a job still answers with it.
+#[test]
+fn sj41_run_on_a_manual_or_interval_installation_is_409_while_a_job_is_in_progress() {
+    let work = work_node();
+    let node = &work.node;
+    let a = tenant_a();
+    let application = approved(&work, 0xa1, None);
+    // Nothing is claimed: the runner answers for another node.
+    work.runner.set_node(tenant_b().public());
+    for schedule_secs in [0, 300] {
+        let id = plain_installation(node, &a, &application, schedule_secs);
+        let first = run(node, &a, &id, &json!({"period": 7}));
+        assert_eq!(first.status, 200, "the first run: {}", first.text());
+        let job = first.json()["job"].as_str().expect("job").to_owned();
+
+        let before = node.audit_len();
+        let second = run(node, &a, &id, &json!({"period": 8}));
+        assert_eq!(
+            second.status,
+            409,
+            "schedule_secs {schedule_secs}: a second run while the first waits: {}",
+            second.text()
+        );
+        assert_eq!(second.code(), "conflict", "code");
+        assert_eq!(node.audit_len(), before, "nothing written");
+        assert_eq!(jobs(node, &a, &id).len(), 1, "one job");
+
+        let same = run(node, &a, &id, &json!({"period": 7}));
+        assert_eq!(
+            same.status,
+            200,
+            "the period that has a job: {}",
+            same.text()
+        );
+        assert_eq!(same.json()["job"], job.as_str(), "answers with that job");
+    }
+}
+
+/// SJ44, review B2: an installation's schedule takes ten changes within
+/// an hour; the next is 429 `rate_limited` and writes nothing.
+#[test]
+fn sj44_the_eleventh_schedule_change_within_an_hour_is_429_rate_limited() {
+    let work = work_node();
+    let node = &work.node;
+    let a = tenant_a();
+    let application = approved(&work, 0xa1, None);
+    let id = calendar_installation(node, &a, &application, FIVE, None);
+    for n in 0..10 {
+        let action = if n % 2 == 0 { "pause" } else { "resume" };
+        let r = schedule_action(node, &a, &id, action, &json!({}));
+        assert_eq!(r.status, 200, "change {n}: {}", r.text());
+        node.clock.advance(1);
+    }
+    let before = node.audit_len();
+    let refused = schedule_action(node, &a, &id, "pause", &json!({}));
+    assert_eq!(refused.status, 429, "the eleventh: {}", refused.text());
+    assert_eq!(refused.code(), "rate_limited", "code");
+    assert_eq!(node.audit_len(), before, "nothing written");
+    assert_eq!(
+        view(node, &a, &id)["schedule"]["rev"],
+        11,
+        "ten changes took effect"
+    );
+
+    // The hour after the first change, a change is accepted again.
+    node.clock.advance(3_600);
+    let r = schedule_action(node, &a, &id, "pause", &json!({}));
+    assert_eq!(r.status, 200, "the next hour: {}", r.text());
+}
