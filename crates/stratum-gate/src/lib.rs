@@ -5,7 +5,7 @@
 //! durable (no key, no database, no state volume): an in-memory copy of the
 //! member directory, a replay cache and a random boot identifier. It is
 //! trusted for three things only: the membership check, confining callers
-//! to pod and admission routes, and filtering headers. The pod server
+//! to pod, admission, steward and tenant routes, and filtering headers. The pod server
 //! verifies every signature and access rule again.
 //!
 //! # What a request goes through
@@ -152,24 +152,38 @@
 //! cannot revoke a memory grant through the gate, although the controller
 //! would allow it; a suspended grantor's grants answer nothing meanwhile.
 //!
+//! `/api/v1/steward/invitations` (forum tier) is the steward route, matched
+//! as the whole target (a query, a trailing `/` or any other path under
+//! `/api/v1/steward` is 404). It goes through the grammar, `Host` and
+//! `Origin` (with a listed origin's preflight), then: on the proxy listener,
+//! 403 `app_forbidden`; a method other than `POST`, 405 with `Allow: POST`;
+//! a lease that has run out, 503; a claimed author that is a listed
+//! application key, 403 `app_forbidden`; its own gate-wide window at
+//! `limits.admission_requests_per_minute`, apart from `redeem`'s, 429 with
+//! `Retry-After`; a body over 64 KiB, 413; then to `tenant.sock` with
+//! `Authorization`, `Content-Type` and `Content-Length` only. The
+//! controller authenticates it and decides who is a steward; the gate holds
+//! no steward list and logs no requester.
+//!
 //! # Browser origins
 //!
 //! The directory carries `browser_origins` (`node.browser_origins`, at
 //! most eight lower-case `https://` origins; an answer with a malformed
 //! entry is refused whole and the gate keeps what it held; an answer
 //! without the field lists none). While it lists none, the gate answers
-//! every request byte for byte as alpha.13 did.
+//! every request byte for byte as alpha.13 did, except on the steward
+//! route, which alpha.13 did not serve (404 there).
 //!
 //! While it lists some, the CORS routes are the pod paths (the unsigned
-//! profile read included) and the four admission routes, on the member
-//! listener only. On those routes:
+//! profile read included), the four admission routes and the steward
+//! route, on the member listener only. On those routes:
 //!
 //! - an `Origin` byte-equal to a listed entry passes decision 2; on every
 //!   other route, and on the proxy listener, it is a foreign origin (403);
 //! - a preflight from a listed origin is answered at decision 2a: 204 with
 //!   `Access-Control-Allow-Origin` naming that origin,
 //!   `Access-Control-Allow-Methods` (`GET, HEAD, PUT, DELETE` on a pod path,
-//!   `GET, HEAD, POST` on an admission route),
+//!   `GET, HEAD, POST` on an admission route, `POST` on the steward route),
 //!   `Access-Control-Allow-Headers: Accept, Authorization, Content-Type,
 //!   If-Match, If-None-Match, Range`, `Access-Control-Max-Age` of
 //!   [`PREFLIGHT_MAX_AGE_SECS`], `Vary: Origin`, `nosniff` and `no-store`,
@@ -275,7 +289,7 @@
 //!
 //! One JSON line per request goes to standard output (or the writer given to
 //! [`GateOptions::with_log_writer`]): time, method, route class (`pod`,
-//! `admission`, `tenant`, `web` for the front page and everything under
+//! `admission`, `steward`, `tenant`, `web` for the front page and everything under
 //! `/_stratum`, `other`, or `unparsed`), owner key, requester key, decision,
 //! status and byte counts, and, for a request whose `Origin` is a listed
 //! browser origin, that `origin` (a preflight's decision is `preflight` or

@@ -5,8 +5,8 @@
 //! counts. The requester is set only once the gate has verified the
 //! request's signature, on a pod route and on a tenant route alike: a
 //! request refused before that, or one whose signature fails, logs none,
-//! whatever key its `Authorization` names. Admission routes log none: the
-//! gate verifies no signature on them. It never holds an `Authorization` value, a path beyond the owner
+//! whatever key its `Authorization` names. Admission routes and the
+//! steward route log none: the gate verifies no signature on them. It never holds an `Authorization` value, a path beyond the owner
 //! key, a query string or a body: the [`Entry`] type has no field that could
 //! carry one.
 //!
@@ -31,6 +31,9 @@ pub(crate) enum RouteClass {
     Pod,
     /// `/api/v1/admission/…`.
     Admission,
+    /// `/api/v1/steward/invitations` (forum tier): forwarded to
+    /// `tenant.sock`, which authenticates it; the gate logs no requester.
+    Steward,
     /// A tenant route path (`/api/v1/catalogue`, `/api/v1/installations…`),
     /// forwarded to `tenant.sock` for active members whose signature the
     /// gate verified (Step 3b-2). Application keys are refused 403

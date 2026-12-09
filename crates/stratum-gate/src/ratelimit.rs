@@ -404,6 +404,9 @@ pub(crate) struct AdmissionLimiter {
     notice: RateLimiter,
     redeem: RateLimiter,
     signed: Mutex<Option<TokenBucket>>,
+    /// The steward route's own window (forum tier), apart from `redeem`'s
+    /// so that a flood on one cannot starve the other.
+    steward: RateLimiter,
 }
 
 impl AdmissionLimiter {
@@ -431,6 +434,12 @@ impl AdmissionLimiter {
                 .try_take(monotonic),
         }
     }
+
+    /// Counts one request on the steward route against `per_minute` in its
+    /// own window at `now`. `Err` carries the `Retry-After` in seconds.
+    pub(crate) fn check_steward(&self, now: UnixTime, per_minute: u32) -> Result<(), u64> {
+        self.steward.check(now, per_minute)
+    }
 }
 
 #[cfg(test)]
@@ -440,6 +449,31 @@ mod tests {
 
     /// Each admission route is limited; `notice` and `redeem` have their
     /// own windows, and `operation` and `confirm` share one bucket.
+    /// FT42: the steward route's window is its own: exhausting it leaves
+    /// `redeem` unaffected, and the reverse.
+    #[test]
+    fn ft42_the_steward_window_is_apart_from_redeems() {
+        let limiter = AdmissionLimiter::default();
+        let (now, mono) = (UnixTime::from_secs(1000), Duration::from_secs(7));
+        assert_eq!(limiter.check_steward(now, 1), Ok(()), "steward 1");
+        assert_eq!(limiter.check_steward(now, 1), Err(60), "steward 2");
+        assert_eq!(
+            limiter.check(AdmissionRoute::Redeem, now, mono, 1),
+            Ok(()),
+            "redeem unaffected"
+        );
+        assert_eq!(
+            limiter.check(AdmissionRoute::Redeem, now, mono, 1),
+            Err(60),
+            "redeem now empty"
+        );
+        let later = UnixTime::from_secs(1060);
+        assert_eq!(limiter.check_steward(later, 1), Ok(()), "a new window");
+        for name in ["steward", "invitations", "steward/invitations"] {
+            assert!(AdmissionRoute::from_name(name).is_none(), "{name}");
+        }
+    }
+
     #[test]
     fn e2_15_every_admission_route_has_a_limit() {
         let limiter = AdmissionLimiter::default();

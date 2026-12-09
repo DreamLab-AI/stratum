@@ -44,6 +44,10 @@ const CLOSE_LINGER: std::time::Duration = std::time::Duration::from_millis(500);
 
 const ADMISSION_PREFIX: &str = "/api/v1/admission/";
 
+/// The steward route (forum tier), matched as the whole target: a query,
+/// a trailing `/` or any other path under `/api/v1/steward` is 404.
+const STEWARD_TARGET: &str = "/api/v1/steward/invitations";
+
 /// The decision `classify` logs for a malformed pod path: already a pod
 /// route, so its 400 carries the CORS fields.
 const PATH_SHAPE: &str = "path_shape";
@@ -85,6 +89,8 @@ enum CorsRoute {
     Pod,
     /// One of the four admission routes.
     Admission,
+    /// The steward route.
+    Steward,
 }
 
 impl CorsRoute {
@@ -94,6 +100,7 @@ impl CorsRoute {
         match self {
             Self::Pod => (&["GET", "HEAD", "PUT", "DELETE"], "GET, HEAD, PUT, DELETE"),
             Self::Admission => (&["GET", "HEAD", "POST"], "GET, HEAD, POST"),
+            Self::Steward => (&["POST"], "POST"),
         }
     }
 }
@@ -693,6 +700,8 @@ enum Route {
     Admission(AdmissionRoute),
     /// A tenant route path, forwarded to `tenant.sock` (Step 3b-2).
     Tenant,
+    /// The steward route, forwarded to `tenant.sock` (forum tier).
+    Steward,
     /// The front page or one of its assets, answered from memory.
     Web(WebTarget),
 }
@@ -716,6 +725,10 @@ fn classify(
     if is_tenant_route(target) {
         entry.route = RouteClass::Tenant;
         return Ok(Route::Tenant);
+    }
+    if target == STEWARD_TARGET {
+        entry.route = RouteClass::Steward;
+        return Ok(Route::Steward);
     }
     if let Some(name) = path.strip_prefix(ADMISSION_PREFIX) {
         entry.route = RouteClass::Admission;
@@ -750,6 +763,7 @@ fn cors_route(route: &Route) -> Option<CorsRoute> {
     match route {
         Route::Pod(_) => Some(CorsRoute::Pod),
         Route::Admission(_) => Some(CorsRoute::Admission),
+        Route::Steward => Some(CorsRoute::Steward),
         Route::Tenant | Route::Web(_) => None,
     }
 }
@@ -838,6 +852,7 @@ async fn handle(
             }
             admission(shared, conn, head, entry, &directory, route, &cors).await
         }
+        Route::Steward => steward(shared, conn, head, entry, &directory, listener, &cors).await,
         Route::Tenant => tenant(shared, conn, head, entry, &directory, listener).await,
         Route::Web(target) => {
             web_surface(shared, conn, head, entry, &directory, target, listener).await
@@ -1622,6 +1637,65 @@ async fn admission(
             shared.clock.monotonic(),
             directory.admission_requests_per_minute,
         )
+        .map_err(Refusal::admission_rate_limited)?;
+    let length = controller_body_length(head)?;
+    let body = read_admission_body(shared, conn, length, entry).await?;
+    send_to_controller(shared, conn, head, entry, directory, body, cors).await
+}
+
+/// The steward route (forum tier): forwarded to `tenant.sock`, which
+/// authenticates it, after these refusals in order (the grammar, the
+/// directory, `Host` and `Origin`, and a listed origin's preflight have been
+/// decided):
+///
+/// 1. the proxy listener: 403 `app_forbidden`;
+/// 2. a method other than `POST`: 405 with `Allow: POST`;
+/// 3. the directory lease has run out: 503;
+/// 4. a claimed author that is a listed application key, or a key listed in
+///    both roles: 403 `app_forbidden`;
+/// 5. the route's own gate-wide window at the directory's
+///    `admission_requests_per_minute`, apart from `redeem`'s: 429 with
+///    `Retry-After`;
+/// 6. a declared body over 64 KiB: 413.
+///
+/// Then `Authorization`, `Content-Type` and `Content-Length` go to the
+/// controller with the body, as on an admission route. The gate verifies no
+/// signature here and holds no steward list.
+async fn steward(
+    shared: &Arc<Shared>,
+    conn: &mut Conn<TcpStream>,
+    head: &RequestHead,
+    entry: &mut Entry,
+    directory: &Directory,
+    listener: ListenerKind,
+    cors: &Cors,
+) -> Result<ConnectionEnd, Stop> {
+    if listener == ListenerKind::Proxy {
+        return Err(Stop::Refuse(Refusal::app_forbidden(
+            "the steward route is not served on the proxy listener",
+            "proxy_steward_forbidden",
+        )));
+    }
+    if head.method != "POST" {
+        return Err(Stop::Refuse(Refusal::method_not_allowed("POST")));
+    }
+    if !shared.state.lease_current(&*shared.clock) {
+        return Err(Stop::Refuse(Refusal::lease_expired()));
+    }
+    if let Some(auth) = head.get("authorization") {
+        if let Ok(unverified) = UnverifiedRequest::parse(auth, &shared.policy) {
+            let author = unverified.claimed_author();
+            if directory.is_app_key(&author) || directory.is_conflicted(&author) {
+                return Err(Stop::Refuse(Refusal::app_forbidden(
+                    "application keys are not admitted on the steward route",
+                    "app_on_steward",
+                )));
+            }
+        }
+    }
+    shared
+        .admission_limiter
+        .check_steward(shared.clock.now(), directory.admission_requests_per_minute)
         .map_err(Refusal::admission_rate_limited)?;
     let length = controller_body_length(head)?;
     let body = read_admission_body(shared, conn, length, entry).await?;
