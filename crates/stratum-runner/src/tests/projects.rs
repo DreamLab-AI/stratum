@@ -891,6 +891,37 @@ fn pm30_the_daemon_data_root_is_protected() {
     }
 }
 
+/// PM8's image assumption, the cheap part: no workspace Dockerfile makes a
+/// symbolic link (`ln -s`), so none adds a top-level link a destination
+/// could resolve through into a reserved tree. Not sound: `COPY extra/ /`
+/// in the workhorse file copies a build context this test cannot see, and
+/// a base image may bring links. PM31 checks the built image on a host.
+#[test]
+fn pm8_no_workspace_dockerfile_makes_a_symbolic_link() {
+    let deploy = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+    let mut seen = 0;
+    for found in fs::read_dir(&deploy).expect("the deploy directory") {
+        let path = found.expect("an entry").path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !name.starts_with("Dockerfile.workspace") {
+            continue;
+        }
+        seen += 1;
+        let text = fs::read_to_string(&path).expect("readable");
+        for (number, line) in text.lines().enumerate() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let links = words
+                .windows(2)
+                .any(|pair| pair[0] == "ln" && pair[1].starts_with('-') && pair[1].contains('s'));
+            assert!(!links, "{name}:{}: {line}", number + 1);
+        }
+    }
+    assert!(seen >= 3, "the workspace Dockerfiles are found: {seen}");
+}
+
 /// PM30, the tenant user's home: a source in, at or over it is refused.
 /// The host check takes it as `--tenant-home`; the runner, which is not
 /// told it, infers it from a rootless data root at its default place
