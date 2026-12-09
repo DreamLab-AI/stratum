@@ -102,8 +102,9 @@ use bollard::errors::Error as BollardError;
 use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, HostConfig,
-    HostConfigCgroupnsModeEnum, HostConfigLogConfig, Mount, MountType, ResourcesUlimits,
-    RestartPolicy, RestartPolicyNameEnum,
+    HostConfigCgroupnsModeEnum, HostConfigLogConfig, Mount, MountBindOptions,
+    MountBindOptionsPropagationEnum, MountType, ResourcesUlimits, RestartPolicy,
+    RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
     CreateContainerOptions, InspectContainerOptions, InspectImageOptions, KillContainerOptions,
@@ -116,8 +117,8 @@ use stratum_node_core::{DidNostr, ImageId};
 use stratum_work_wire::runner::{ContainerState, DaemonInfo, ImageFacts, LABEL_NODE};
 
 use crate::backend::{
-    BackendError, ContainerFacts, ContainerHandle, ContainerId, ContainerSpec, ExecSpec,
-    PtySession, RuntimeBackend,
+    BackendError, BindOptions, ContainerFacts, ContainerHandle, ContainerId, ContainerSpec,
+    ExecSpec, PtySession, RuntimeBackend,
 };
 use crate::profile::normalise;
 use crate::time::parse_rfc3339;
@@ -189,6 +190,21 @@ fn refused_with(err: &BollardError, statuses: &[u16]) -> bool {
     matches!(err, BollardError::DockerResponseServerError { status_code, .. } if statuses.contains(status_code))
 }
 
+/// A bind's `BindOptions`: none for the daemon's default, so every mount
+/// but a project mount is sent exactly as before; private and
+/// non-recursive for a project mount. `ReadOnlyForceRecursive` is never
+/// set: the daemon refuses it beside `NonRecursive`.
+fn bind_options(options: BindOptions) -> Option<MountBindOptions> {
+    match options {
+        BindOptions::Default => None,
+        BindOptions::PrivateNonRecursive => Some(MountBindOptions {
+            propagation: Some(MountBindOptionsPropagationEnum::PRIVATE),
+            non_recursive: Some(true),
+            ..MountBindOptions::default()
+        }),
+    }
+}
+
 /// Translates a spec into the Engine API's create body. Every member comes
 /// from the spec; nothing else is set.
 fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
@@ -200,6 +216,7 @@ fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
             source: Some(mount.source.clone()),
             typ: Some(MountType::BIND),
             read_only: Some(mount.read_only),
+            bind_options: bind_options(mount.options),
             ..Mount::default()
         })
         .collect();
@@ -570,7 +587,7 @@ impl RuntimeBackend for DockerBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{BindMount, SpecEnv};
+    use crate::backend::{BindMount, BindOptions, SpecEnv};
 
     fn spec() -> ContainerSpec {
         ContainerSpec {
@@ -593,6 +610,7 @@ mod tests {
                 source: "/bridge/lease".to_owned(),
                 target: "/run/stratum".to_owned(),
                 read_only: true,
+                options: BindOptions::Default,
             }],
             tmpfs: BTreeMap::from([("/tmp".to_owned(), "size=1,noexec,nosuid,nodev".to_owned())]),
             memory: 1024,

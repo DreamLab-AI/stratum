@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use futures_util::StreamExt as _;
-use stratum_node_core::{clamp_term_size, is_valid_session_name, DidNostr, ErrorCode};
+use stratum_node_core::{clamp_term_size, is_valid_session_name, DidNostr, ErrorCode, ImageId};
 use stratum_work_wire::runner::{
     pty_frame, ContainerState, WorkspaceEnsureRequest, WorkspaceEnsured, LABEL_GENERATION,
     LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE, LABEL_SLOT, ROLE_WORKSPACE, WORKSPACE_PROFILE_VERSION,
@@ -21,9 +21,11 @@ use stratum_work_wire::runner::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use crate::backend::{ExecSpec, PtySession, RuntimeBackend};
+use crate::backend::{ContainerSpec, ExecSpec, PtySession, RuntimeBackend};
 use crate::cgroup::CgroupReader;
-use crate::profile::{workspace_container_name, workspace_spec, WorkspaceSockets, JOB_USER};
+use crate::profile::{
+    bind_mount_differences, workspace_container_name, workspace_spec, WorkspaceSockets, JOB_USER,
+};
 use crate::refusal::Refusal;
 use crate::service::Runner;
 use crate::wipe::MemberDir;
@@ -117,21 +119,40 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         }
 
         let name = workspace_container_name(&self.node, &request.owner, request.generation);
+        let spec = self.member_workspace_spec(
+            &request.owner,
+            request.generation,
+            &request.slot,
+            &slot_source,
+            &image_id,
+        );
         if let Some(existing) = self.backend.inspect(&name).await? {
-            if self.ours(&existing)
+            let identity = self.ours(&existing)
                 && labels_match(
                     &existing.labels,
                     &request.owner,
                     request.generation,
                     &request.slot,
                 )
-                && existing.state == ContainerState::Running
-            {
+                && existing.state == ContainerState::Running;
+            // A worker made under another configuration (a project mount
+            // added, removed or changed, or another fixed mount) is never
+            // reused: it is replaced below, as a worker of another identity.
+            let differing = bind_mount_differences(&existing.profile, &spec);
+            if identity && differing.is_empty() {
                 return Ok(WorkspaceEnsured {
                     container_id: existing.id.as_str().to_owned(),
                     slot: request.slot.clone(),
                     reused: true,
                 });
+            }
+            if identity {
+                tracing::warn!(
+                    owner = %request.owner.to_hex(),
+                    container = %name,
+                    ?differing,
+                    "workspace worker mounts differ from the configuration; recreating it"
+                );
             }
             if existing.state.may_run() {
                 let _ = self.backend.kill(&existing.id).await;
@@ -139,28 +160,24 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             let _ = self.backend.remove(&existing.id).await;
         }
 
-        let sockets = self.workspace_sockets(&request.owner, &request.slot);
-        let spec = workspace_spec(
-            &self.node,
-            &request.owner,
-            request.generation,
-            &request.slot,
-            &slot_source,
-            &image_id,
-            self.ceilings(),
-            &sockets,
-            &self.workspace_extras.sizing,
-        );
         let handle = self.backend.create(&spec).await?;
         if let Err(err) = self.backend.start(&handle.id).await {
             let _ = self.backend.remove(&handle.id).await;
             return Err(err.into());
         }
+        let projects: Vec<String> = self
+            .project_mounts
+            .entries()
+            .iter()
+            .filter(|entry| *entry.member() == request.owner)
+            .map(|entry| format!("{} ({})", entry.destination(), entry.mode()))
+            .collect();
         tracing::info!(
             owner = %request.owner.to_hex(),
             generation = request.generation,
             slot = %request.slot,
             container = %name,
+            ?projects,
             "workspace worker started"
         );
         Ok(WorkspaceEnsured {
@@ -170,9 +187,35 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         })
     }
 
+    /// The spec of `owner`'s workspace worker under the runner's current
+    /// configuration: what ensure creates, and what reuse and attach
+    /// compare a running worker's mounts with.
+    fn member_workspace_spec(
+        &self,
+        owner: &DidNostr,
+        generation: u64,
+        slot: &str,
+        slot_source: &str,
+        image_id: &ImageId,
+    ) -> ContainerSpec {
+        let sockets = self.workspace_sockets(owner, slot);
+        workspace_spec(
+            &self.node,
+            owner,
+            generation,
+            slot,
+            slot_source,
+            image_id,
+            self.ceilings(),
+            &sockets,
+            &self.workspace_extras.sizing,
+        )
+    }
+
     /// The host-prepared mounts and `/etc/hosts` entries for one owner's
-    /// worker: the shared sockets and store, and this owner's memory
-    /// socket, model gateway socket and slot cache.
+    /// worker: the shared sockets and store, this owner's memory socket,
+    /// model gateway socket and slot cache, and this owner's project
+    /// mounts.
     fn workspace_sockets(&self, owner: &DidNostr, slot: &str) -> WorkspaceSockets {
         let memory_socket = self
             .workspace_memory_dir
@@ -206,6 +249,9 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             auth_source: per_slot(MemberDir::Auth),
             member_skills_source: per_slot(MemberDir::MemberSkills),
             extra_hosts: extras.extra_hosts.clone(),
+            // Keyed by the owner the ensure names, never by the slot: a slot
+            // handed to another member brings that member's entries only.
+            project_mounts: self.project_mounts.bind_mounts(owner),
         }
     }
 
@@ -224,8 +270,14 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         if !is_valid_session_name(&args.session) {
             return Err(Refusal::bad_request("session", "session name is malformed"));
         }
+        let Some(image_id) = self.workspace_image.clone() else {
+            return Err(workspace_unavailable(
+                "workspace_image",
+                "the runner has no interactive workspace image configured",
+            ));
+        };
         let _turn = self.owner_turn(args.owner).await;
-        let (_slot_source, _facts) =
+        let (slot_source, _facts) =
             self.check_owned_slot(&args.slot, args.owner, args.generation)?;
         let name = workspace_container_name(&self.node, &args.owner, args.generation);
         let Some(existing) = self.backend.inspect(&name).await? else {
@@ -241,6 +293,26 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             return Err(workspace_unavailable(
                 "container",
                 "the workspace worker is not running for this owner and slot",
+            ));
+        }
+        let spec = self.member_workspace_spec(
+            &args.owner,
+            args.generation,
+            &args.slot,
+            &slot_source,
+            &image_id,
+        );
+        let differing = bind_mount_differences(&existing.profile, &spec);
+        if !differing.is_empty() {
+            tracing::warn!(
+                owner = %args.owner.to_hex(),
+                container = %name,
+                ?differing,
+                "attach refused: workspace worker mounts differ from the configuration"
+            );
+            return Err(workspace_unavailable(
+                "mounts",
+                "the workspace worker's mounts differ from the runner's configuration; ensure it again",
             ));
         }
         let spec = ExecSpec {

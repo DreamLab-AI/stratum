@@ -106,6 +106,23 @@ pub struct BindMount {
     pub target: String,
     /// Whether the mount is read-only.
     pub read_only: bool,
+    /// How the bind treats mounts beneath its source and later mount
+    /// events.
+    pub options: BindOptions,
+}
+
+/// A bind mount's propagation and recursion, as `HostConfig.Mounts[].BindOptions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BindOptions {
+    /// The daemon's default (recursive, `rprivate`), sent with no
+    /// `BindOptions` at all, so the create body is the one the runner has
+    /// always sent.
+    #[default]
+    Default,
+    /// `Propagation: private` and `NonRecursive: true`: the source's own
+    /// mount only, never a filesystem mounted beneath it, and no mount event
+    /// crosses in either direction. A project mount ([`crate::projects`]).
+    PrivateNonRecursive,
 }
 
 /// Everything a backend needs to create one container. Built only by

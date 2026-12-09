@@ -18,6 +18,7 @@ use crate::cgroup::FsCgroupReader;
 use crate::docker::DockerBackend;
 use crate::profile::normalise;
 use crate::profile::WorkspaceSizing;
+use crate::projects::{self, ProjectMounts, ProtectedPath};
 use crate::server::{bind_socket, serve, unlink_if_ours, SocketIdentity};
 use crate::service::{Runner, RunnerConfig, WorkspaceExtras};
 use crate::slots::ops::own_image;
@@ -171,6 +172,13 @@ pub struct ServeArgs {
     /// Workspace worker open-file limit; 0 keeps the daemon's.
     #[arg(long, default_value_t = 0)]
     pub workspace_nofile: u64,
+    /// Optional project mounts file, as the runner sees it (under Compose,
+    /// `deploy/tenant-compose.projects.yml` binds it read-only at
+    /// `/run/project-mounts/project-mounts.toml`): host directories bound
+    /// into one member's workspace worker each (D17). Read once at start;
+    /// any fault refuses the start. Empty for none.
+    #[arg(long, default_value = "")]
+    pub project_mounts_file: String,
 }
 
 impl ServeArgs {
@@ -288,6 +296,71 @@ impl ServeArgs {
         })
     }
 
+    /// The host paths this runner is configured with, which no project
+    /// mount's source may equal, lie under or contain: the lease bridge and
+    /// the project bridge directory that holds it (and the runner bridge),
+    /// the slot root, every workspace socket and directory, the floor file
+    /// and each member directory root. Empty flags name nothing.
+    pub fn protected_host_paths(&self) -> Vec<ProtectedPath> {
+        let mut paths = vec![ProtectedPath::new("--lease-bridge", &self.lease_bridge)];
+        if let Some(parent) = Path::new(self.lease_bridge.trim_end_matches('/')).parent() {
+            let parent = parent.to_string_lossy();
+            if parent.len() > 1 {
+                paths.push(ProtectedPath::new(
+                    "the bridge directory holding --lease-bridge",
+                    &parent,
+                ));
+            }
+        }
+        let flags: [(&'static str, Option<&str>); 11] = [
+            ("--workspace-source", self.workspace_source.as_deref()),
+            (
+                "--workspace-egress-socket",
+                Some(&self.workspace_egress_socket),
+            ),
+            ("--workspace-memory-dir", Some(&self.workspace_memory_dir)),
+            ("--workspace-gateway-dir", Some(&self.workspace_gateway_dir)),
+            (
+                "--workspace-telemetry-dir",
+                Some(&self.workspace_telemetry_dir),
+            ),
+            ("--workspace-sidecar-dir", Some(&self.workspace_sidecar_dir)),
+            ("--workspace-skills-dir", Some(&self.workspace_skills_dir)),
+            ("--workspace-floor-file", Some(&self.workspace_floor_file)),
+            ("--workspace-cache-root", Some(&self.workspace_cache_root)),
+            ("--workspace-auth-root", Some(&self.workspace_auth_root)),
+            (
+                "--workspace-member-skills-root",
+                Some(&self.workspace_member_skills_root),
+            ),
+        ];
+        paths.extend(
+            flags
+                .into_iter()
+                .filter_map(|(flag, value)| value.filter(|v| v.starts_with('/')).map(|v| (flag, v)))
+                .map(|(flag, value)| ProtectedPath::new(flag, value)),
+        );
+        paths
+    }
+
+    /// Reads the project mounts file named by `--project-mounts-file`; none
+    /// when it is empty.
+    ///
+    /// # Errors
+    ///
+    /// When the file is refused ([`ProjectMounts::load`]): the message names
+    /// the file and the entry.
+    pub fn project_mounts(&self) -> anyhow::Result<ProjectMounts> {
+        if self.project_mounts_file.is_empty() {
+            return Ok(ProjectMounts::default());
+        }
+        let mounts = ProjectMounts::load(
+            Path::new(&self.project_mounts_file),
+            &self.protected_host_paths(),
+        )?;
+        Ok(mounts)
+    }
+
     /// Reads the slot flags.
     ///
     /// # Errors
@@ -375,6 +448,53 @@ pub fn exit_code(result: anyhow::Result<()>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The flags of `check-project-mounts`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct CheckProjectMountsArgs {
+    /// The project mounts file, by its host path.
+    #[arg(long)]
+    pub file: PathBuf,
+}
+
+/// `check-project-mounts`: run as root on the host, checks a project
+/// mounts file as the runner will at start (all but the relation of each
+/// source to the runner's own paths, which only the runner knows), and
+/// more: the file is owned by root, and each source exists, is a
+/// directory, has no symbolic link in any component and is its own
+/// canonical path. Prints each entry on success.
+///
+/// # Errors
+///
+/// The first fault, naming the file and the entry; or standard output
+/// cannot be written.
+pub fn check_project_mounts(args: &CheckProjectMountsArgs) -> anyhow::Result<()> {
+    let mounts = ProjectMounts::load(&args.file, &[])?;
+    projects::check_root_owned(&args.file)?;
+    mounts.check_sources()?;
+    let mut out = io::stdout().lock();
+    for entry in mounts.entries() {
+        writeln!(
+            out,
+            "did:nostr:{}… {} -> {} {}",
+            &entry.member().to_hex()[..16],
+            entry.source(),
+            entry.destination(),
+            entry.mode()
+        )
+        .context("write standard output")?;
+    }
+    writeln!(
+        out,
+        "{}: {} entries for {} members; the runner also refuses a source that is, lies under \
+         or contains one of its own paths",
+        args.file.display(),
+        mounts.len(),
+        mounts.member_count()
+    )
+    .context("write standard output")?;
+    Ok(())
 }
 
 /// `normalise-profile`: reads `docker inspect` JSON on standard input and
@@ -484,6 +604,9 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     let ceilings = args.ceilings()?;
     let slots = args.slots_config()?;
     let workspace_extras = args.workspace_extras()?;
+    let project_mounts = args
+        .project_mounts()
+        .context("the project mounts are refused")?;
     check_probe(&probe)?;
     if !args.cgroup_root.is_dir() {
         bail!(
@@ -536,7 +659,17 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     } else {
         Some(args.workspace_telemetry_dir)
     })
-    .with_workspace_extras(workspace_extras);
+    .with_workspace_extras(workspace_extras)
+    .with_project_mounts(project_mounts);
+    if !runner.project_mounts.is_empty() {
+        tracing::info!(
+            entries = runner.project_mounts.len(),
+            members = runner.project_mounts.member_count(),
+            "project mounts loaded; the runner cannot see host paths, so whether each source \
+             exists, is a directory and has no symlink was checked only if check-project-mounts \
+             was run on the host"
+        );
+    }
     let runner = Arc::new(runner);
     let listener =
         bind_socket(&args.socket).with_context(|| format!("bind {}", args.socket.display()))?;

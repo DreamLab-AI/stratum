@@ -55,6 +55,7 @@ use tokio::task::JoinSet;
 use crate::backend::{ContainerFacts, ContainerId, RuntimeBackend};
 use crate::cgroup::{CgroupLimits, CgroupReader};
 use crate::profile::{build_spec, expected, mount_workspace, STOP_GRACE};
+use crate::projects::ProjectMounts;
 use crate::refusal::Refusal;
 use crate::slots::{SlotStore, SlotsConfig, SlotsStartError};
 use crate::validate::{validate, Ceilings};
@@ -255,6 +256,9 @@ pub struct Runner<B, C> {
     pub(crate) workspace_telemetry_dir: Option<String>,
     /// Sidecars, skill store, cache root and sizes for workspace workers.
     pub(crate) workspace_extras: WorkspaceExtras,
+    /// The operator's project mounts (D17), applied to each member's own
+    /// workspace worker only.
+    pub(crate) project_mounts: ProjectMounts,
 }
 
 /// The optional workspace-worker additions a workstation node turns on and
@@ -358,6 +362,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             workspace_gateway_dir: None,
             workspace_telemetry_dir: None,
             workspace_extras: WorkspaceExtras::default(),
+            project_mounts: ProjectMounts::default(),
         })
     }
 
@@ -432,6 +437,16 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     #[must_use]
     pub fn with_workspace_extras(mut self, extras: WorkspaceExtras) -> Self {
         self.workspace_extras = extras;
+        self
+    }
+
+    /// Configures the operator's project mounts (D17): each member's
+    /// entries are bound into that member's workspace worker when it is
+    /// created, and a running worker whose mounts no longer match is
+    /// recreated by the next ensure. The default has none.
+    #[must_use]
+    pub fn with_project_mounts(mut self, mounts: ProjectMounts) -> Self {
+        self.project_mounts = mounts;
         self
     }
 
