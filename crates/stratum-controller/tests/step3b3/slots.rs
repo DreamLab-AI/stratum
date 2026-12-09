@@ -1407,7 +1407,18 @@ fn e3b_28_a_reservation_that_keeps_failing_is_retried_and_logged_as_an_error_fro
     work.runner.set_reserve(ReserveBehaviour::Down);
     let first = consent_as(node, &member, &created, &operation);
     assert_eq!(first.status, 503, "{}", first.text());
-    for _ in 0..3 {
+    // A resend that arrives while a slot pass has the same reserve out
+    // answers at once and leaves the count to that pass, so a fixed number
+    // of resends does not make a fixed number of counted failures. Resend
+    // until the error is logged: every answer on the way is the same
+    // refusal, and three resends are the least that can reach it.
+    let deadline = Instant::now() + ACT;
+    let mut resends = 0;
+    while resends < 3 || !logged() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for failures in a row to be logged as an error"
+        );
         let r = consent_as(node, &member, &created, &operation);
         assert_eq!(
             (r.status, r.code().as_str()),
@@ -1415,11 +1426,11 @@ fn e3b_28_a_reservation_that_keeps_failing_is_retried_and_logged_as_an_error_fro
             "{}",
             r.text()
         );
+        resends += 1;
+        if resends >= 3 && !logged() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
-    // A resend that arrives while the slot pass the first consent woke has
-    // the same reserve out answers at once and leaves the count to that
-    // pass, which may record its failure a moment after the answer.
-    wait_for("four failures in a row to be logged as an error", logged);
     assert_eq!(facts(node, "slot0"), reserved, "still reserved");
 
     // The slot pass the first consent woke has run by now, so the next
