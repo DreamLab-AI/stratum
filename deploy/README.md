@@ -128,6 +128,26 @@ curl -s http://127.0.0.1:7460/readyz
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
 
+## Upgrading from `0.1.0-alpha.13`
+
+The next release adds browser origins: pages on other sites, such as a forum, may call members' pods and the admission routes from the browser ([contract](../docs/expectations/forum-tier.md)). **Nothing needs doing at the upgrade**: the feature is off until you configure it, and with it off the gate answers every request byte for byte as `0.1.0-alpha.13` does.
+
+- **The store does not change** (schema 7). No migration.
+- **One new setting**, applying without a restart: `node.browser_origins` (empty). It is public, so **the node's public configuration hash changes** at the upgrade, the default included.
+- **Upgrade order.** Gate and controller come from the same release, gate first as usual. A new gate beside an old controller reads no origins (feature off); an old gate beside a new controller ignores them (feature off).
+- **A configuration apply now wakes the gate at once.** A live setting the gate reads (the pod body limit, the admission rate, the browser origins) used to reach it at the end of its current long poll, up to 30 seconds later; it now reaches it as soon as the apply is made.
+- **Rolling back.** `0.1.0-alpha.13` refuses a configuration that carries a key it does not know, so it will not start on a store whose configuration names `node.browser_origins`, and an older `stratum` client refuses such a document wherever it validates one locally. A node that never applied the key rolls back as before. Once applied, the key stays in the configuration text even when set back to empty (an apply writes `browser_origins = []`), and no command deletes a key; rolling back then means restoring a backup taken before the key was first applied. Take one (`stratum backup`) before you first set it.
+
+### Letting a forum's pages in
+
+```sh
+stratum --key-file ./operator.nsec config apply --set node.browser_origins=https://forum.example
+```
+
+Several origins are separated by commas; `--set node.browser_origins=` (nothing after `=`) empties the list.
+
+From then on a page on `https://forum.example` may send signed requests to `https://stratum.example/pods/…` and `/api/v1/admission/…`. It signs the node's URL, not its own; the gate checks the signature and membership exactly as for any client. List only sites whose pages you trust with your members' keys: a script on a listed site that holds a member's key can do in the browser whatever the key can do anywhere. Removing the entry takes effect at once. The tunnel or proxy in front must pass `OPTIONS` requests and the `Access-Control-*` and `Vary` fields unchanged.
+
 ## Upgrading from `0.1.0-alpha.12`
 
 `0.1.0-alpha.13` adds calendar schedules and fair limits for jobs, the first slice of Step 4f, and changes the store. It has not been run on a host: the upgrade itself (a running node with a scheduled installation, migrated in place) is a case of its [contract](../docs/expectations/step-4f.md) that is still open. Guide: [scheduled jobs](../docs/scheduled-jobs.md).

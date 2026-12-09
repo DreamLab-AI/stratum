@@ -24,6 +24,7 @@ Diagrams and the register of known limits: [PUB-02](../diagrams/published/02-nod
 |---|---|---|
 | `node.name` | `stratum` | live |
 | `node.canonical_origin` | empty | redeploy |
+| `node.browser_origins` | empty (feature off) | live |
 | `listen.address` | loopback, port 7460 | restart |
 | `storage.state_dir` | `/var/lib/stratum/state` | restart |
 | `storage.backup_dir` | `/var/lib/stratum/backups` | restart |
@@ -90,3 +91,14 @@ Three settings, all `live` and all public, so they change the public configurati
 Accessors: `Config::installations_per_tenant`, `job_min_interval_secs`, `max_concurrent_jobs_per_tenant`.
 
 Known limits: nothing ties `runner.max_concurrent_jobs_per_tenant` to `runner.max_concurrent_jobs`; a per-member value at or above the node's lets one member fill the node, and the field's description says so. A guided-setup plan may set all three, as it may the other limits.
+
+## Forum tier additions (S1: browser origins)
+
+One setting, `live` and public, so it changes the public configuration hash (the pinned default hash in `tests/public_hash.rs` was recomputed out of band, as before). Contract: [forum tier](../expectations/forum-tier.md), FT1 to FT3 and FT8.
+
+| Setting | Rule | Default | What it allows |
+|---|---|---|---|
+| `node.browser_origins` | at most `MAX_BROWSER_ORIGINS` (8) entries; each passes the `node.canonical_origin` rule (`https://` only, lower-case host, optional non-default port, no path, query, fragment or trailing slash), none twice, none equal to `node.canonical_origin` | empty | Pages on these origins may call the node's pod and admission routes; the gate answers their preflights |
+
+Accessor: `Config::browser_origins`. The rule refuses `null`, `*`, wildcards, the empty string and plain `http://`, each naming the entry's position. Cross-field rules are now judged one by one, so the storage-directory conflict and the browser-origin conflict are both reported when both occur; before, only the storage rule existed.
+
