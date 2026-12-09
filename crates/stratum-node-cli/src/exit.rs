@@ -61,6 +61,7 @@
 //! | 57 | `memory remote`: no answer arrived within 120 seconds of sending; a later one is dropped |
 //! | 58 | Server error `schedule_too_frequent` or `schedule_fixed`: the schedule runs more often than the node or the application allows, the installation has no calendar schedule to change, or the application allows only the `skip` policy; nothing was stored |
 //! | 59 | Server error `member_limit`: the member already holds the most installations the node allows (`limits.installations_per_tenant`); nothing was stored |
+//! | 60 | Server error `no_capacity`: `steward invite` found no free capacity (every slot is held by a member or promised to an outstanding invitation); nothing was stored |
 //! | 64 | Invalid command line, a calendar schedule the parser refuses included: nothing was sent |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
@@ -327,6 +328,21 @@ pub const SCHEDULE_REFUSED: u8 = 58;
 /// assert_eq!(exit::MEMBER_LIMIT, 59);
 /// ```
 pub const MEMBER_LIMIT: u8 = 59;
+
+/// Server error `no_capacity` (HTTP 409, forum tier): a steward's
+/// invitation would leave no free capacity, the members holding a slot and
+/// the outstanding invitations already filling `membership.max_tenants`;
+/// nothing was stored.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("no_capacity"), exit::NO_CAPACITY);
+/// assert_eq!(exit::NO_CAPACITY, 60);
+/// ```
+pub const NO_CAPACITY: u8 = 60;
 /// The command line could not be parsed, or names a calendar schedule the
 /// parser refuses; nothing was sent.
 pub const USAGE: u8 = 64;
@@ -434,6 +450,7 @@ pub fn for_server_code(code: &str) -> u8 {
         "workspace_mismatch" => WORKSPACE_MISMATCH,
         "schedule_too_frequent" | "schedule_fixed" => SCHEDULE_REFUSED,
         "member_limit" => MEMBER_LIMIT,
+        "no_capacity" => NO_CAPACITY,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

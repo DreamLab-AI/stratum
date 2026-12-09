@@ -144,6 +144,7 @@ Nothing waits for the clock.
 | `stratum memory grant list`, `stratum memory grant revoke <grant> [--yes]` | Your grants, live and revoked, newest first; revokes one (asks first). |
 | `stratum memory remote search <query> [--limit n]`, `stratum memory remote retrieve <key>`, with `--peer <did> --grantor <did> --grantor-origin <origin> --namespace <name> [--wait-secs n]` | Asks a granting node, through your node, under a grant to your key. The request is signed for `<grantor origin>/api/v1/memory/federated` and carried over federation (kinds 24510 and 24511, provisional). Waits up to `--wait-secs` (default 30, at most 120) and prints the answer, escaped. Exit 53 to 57 for the outcomes other than an answer. |
 | `stratum memory remote show <id>` | A request you sent: pending, answered (shown once) or expired. |
+| `stratum steward invite <did> --origin … [--expires-in <d>] [--operation-id id] [--expect-node <did>]` | For a steward, a key the node lists in `membership.stewards`: issues an invitation for `<did>` within the node's free capacity and prints it with the join link `<origin>/#/join/<invitation>`. Reads the node's DID from the unsigned admission notice, then sends one signed `POST /api/v1/steward/invitations`. The lifetime is at most the node's `membership.steward_invitation_ttl_secs` (one day by default, never over seven days). Exit 12 when the key is not a steward, 60 (`no_capacity`) when every slot is held or promised, 25 when invitations are off. See [Steward invitations](#steward-invitations). |
 
 A `<path>` is relative to your own pod root (`private/x.txt`), or absolute
 (`/pods/<64 lowercase hex>/…` or `/pods/<64 lowercase hex>.acl`) to address
@@ -542,6 +543,27 @@ stratum app run <installation>
 The full account, for members, authors and administrators, is in the
 repository's `docs/scheduled-jobs.md`.
 
+## Steward invitations
+
+A node's administrator may list other keys in `membership.stewards`, such as
+a forum administrator's. A steward may issue invitations, nothing else, and
+never more than the free capacity: `membership.max_tenants` less the members
+holding a slot and the invitations still outstanding.
+
+```sh
+stratum --key-file steward.nsec steward invite did:nostr:<64 hex> \
+  --origin https://stratum.example --expires-in 12h
+```
+
+It prints the invitation, the subject, the expiry, the node and the link
+`https://stratum.example/#/join/<invitation>`, which the invitee opens with
+a signing extension holding their key (or they run `stratum join` with the
+invitation and node). A resend with the printed `--operation-id` returns the
+same invitation. The steward cannot revoke, list or suspend; the
+administrator does that. Removing a key from `membership.stewards` stops its
+next request; invitations it issued stay redeemable until they expire or the
+administrator revokes them.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -605,12 +627,13 @@ repository's `docs/scheduled-jobs.md`.
 | 57 | `memory remote`: no answer within 120 seconds of sending |
 | 58 | `schedule_too_frequent` or `schedule_fixed` (the schedule runs more often than the node or the application allows; or the installation has no calendar schedule to change; or the application allows only `--missed skip`. Nothing was stored) |
 | 59 | `member_limit` (you already hold the most installations the node allows a member, counting those waiting for consent. Nothing was stored) |
+| 60 | `no_capacity` (`steward invite`: every slot is held by a member or promised to an outstanding invitation. Nothing was stored) |
 | 64 | Invalid command line, a calendar schedule the parser refuses included; nothing was sent |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
 in Step 2, 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
-38 was given to it), 39 to 50 in Step 3b, 51 and 52 with guided setup, 53 to 57 in Step 4e, and 58 and 59 with
-calendar schedules (Step 4f, slice 1). Code 37 is unassigned: an
+38 was given to it), 39 to 50 in Step 3b, 51 and 52 with guided setup, 53 to 57 in Step 4e, 58 and 59 with
+calendar schedules (Step 4f, slice 1), and 60 with steward invitations (forum tier). Code 37 is unassigned: an
 earlier pre-release gave it to `lease_expired` when that was only the gate's
 log name for a decision. `lease_expired` is now the pod proxy's answer to a
 job; it and the other codes only a job or the controller meets

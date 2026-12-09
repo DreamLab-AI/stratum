@@ -164,6 +164,10 @@ pub struct GateState {
     pub apps: Apps,
     /// The scripted controller behind the Step 4e memory routes.
     pub memory: MemoryRoutes,
+    /// Keys the stand-in's steward route accepts (forum tier).
+    pub stewards: BTreeSet<DidNostr>,
+    /// Invitations the steward route has issued.
+    pub steward_issued: u8,
 }
 
 /// The scripted controller behind the Step 4e member routes: grants on this
@@ -310,6 +314,8 @@ impl StandInGate {
             tamper_next_put: HashMap::new(),
             apps: Apps::default(),
             memory: MemoryRoutes::default(),
+            stewards: BTreeSet::new(),
+            steward_issued: 0,
         }));
         let st = Arc::clone(&state);
         thread::spawn(move || {
@@ -693,6 +699,41 @@ fn ok_json(value: &Json) -> Reply {
     }
 }
 
+/// The steward route (forum tier): a listed signer's `{node, operation_id,
+/// subject, expires_in?}` is answered 201 with an invitation and its join
+/// link; any other signer 403, no signature 401, another node 400.
+fn steward_issue(req: &GateRequest, st: &mut GateState) -> Reply {
+    let Some(signer) = req.signer else {
+        return envelope(401, "unauthorized", "signature required");
+    };
+    if !st.stewards.contains(&signer) {
+        return envelope(403, "forbidden", "signer is not a steward of this node");
+    }
+    let Ok(body) = serde_json::from_slice::<Json>(&req.body) else {
+        return envelope(400, "bad_request", "not json");
+    };
+    if body["node"] != json!(st.node) {
+        return envelope(400, "bad_request", "request names another node");
+    }
+    st.steward_issued += 1;
+    let invitation = format!("{:032x}", 0xabc0 + u32::from(st.steward_issued));
+    let expires_in = body["expires_in"].as_u64().unwrap_or(86_400);
+    Reply {
+        status: 201,
+        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+        body: json!({
+            "invitation": invitation,
+            "subject": body["subject"],
+            "expires_at": now().as_secs() + expires_in,
+            "origin": st.origin,
+            "node": st.node,
+            "join_url": format!("{}/#/join/{invitation}", st.origin),
+        })
+        .to_string()
+        .into_bytes(),
+    }
+}
+
 /// Routes one request.
 #[allow(
     clippy::too_many_lines,
@@ -790,6 +831,7 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
             })))
         }
         ("POST", "/api/v1/admission/redeem") => redeem(req, st),
+        ("POST", "/api/v1/steward/invitations") => Some(steward_issue(req, st)),
         ("GET", "/api/v1/admission/operation") => {
             let Some(signer) = req.signer else {
                 return Some(envelope(401, "unauthorized", "signature required"));
