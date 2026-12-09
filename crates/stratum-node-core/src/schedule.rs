@@ -5,8 +5,9 @@
 //! `i`, in seconds since the Unix epoch. Period `n` covers
 //! `[anchor + n·i, anchor + (n+1)·i)`, and its job becomes eligible when it
 //! ends. When several ended periods have no job, only the latest runs and
-//! the others are recorded `skipped`, so a controller that was down does not
-//! cause a burst.
+//! the others are passed over, so a controller that was down does not
+//! cause a burst. (The node counts the ones passed over in one audit
+//! record; until Step 4f it recorded each as a `skipped` job.)
 //!
 //! Nothing here reads a clock: the controller owns it and passes `now`.
 
@@ -110,8 +111,8 @@ impl Schedule {
 
     /// Returns what the scheduler does at `now`, given the latest period
     /// that already has a job (`last_seen`, `None` if none has): the period
-    /// to run and the earlier ended periods to record `skipped`. `None` when
-    /// no period after `last_seen` has ended.
+    /// to run and the earlier ended periods to pass over. `None` when no
+    /// period after `last_seen` has ended.
     pub fn ended_periods(&self, last_seen: Option<u64>, now: UnixTime) -> Option<EndedPeriods> {
         let latest = self.latest_ended(now)?;
         let first = match last_seen {
@@ -125,12 +126,13 @@ impl Schedule {
     }
 }
 
-/// The scheduler's work at one tick: one period to run, the others skipped.
+/// The scheduler's work at one tick: one period to run, the others passed
+/// over.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EndedPeriods {
     /// The latest ended period: create its job.
     pub run: u64,
-    /// The ended periods before it without a job: record them `skipped`.
+    /// The ended periods before it without a job: they do not run.
     pub skip: Range<u64>,
 }
 

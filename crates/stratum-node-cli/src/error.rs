@@ -345,7 +345,9 @@ fn server_hint(code: &str) -> Option<&'static str> {
             }
             "rate_limited" => {
                 "the gate refused the signed pod request because the principal, application-key \
-                 or node rate limit is exhausted; wait for Retry-After seconds and try again"
+                 or node rate limit is exhausted (wait for Retry-After seconds and try again); \
+                 or an installation's schedule was changed more than ten times within an hour \
+                 (the message says when the next change is accepted)"
             }
             "workspace_unavailable" => {
                 "this node has no workspace slot for the installation: it has no slots, or none \

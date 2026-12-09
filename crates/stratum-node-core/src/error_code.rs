@@ -85,7 +85,9 @@ impl ErrorCode {
     };
 
     /// `rate_limited`, 429: a principal, all application keys together, or
-    /// the whole node exceeded its signed-pod-request rate limit.
+    /// the whole node exceeded its signed-pod-request rate limit; or an
+    /// installation's schedule was changed more often than the node
+    /// accepts (Step 4f).
     pub const RATE_LIMITED: Self = Self {
         code: "rate_limited",
         status: 429,
