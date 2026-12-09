@@ -4971,9 +4971,14 @@ async fn pm32_a_worker_that_will_not_be_removed_holds_only_its_owner() {
     assert_eq!(swept.removed, 0);
     assert_eq!(swept.held, std::slice::from_ref(&stale_name));
     assert!(force_removed(&site, &stale.container_id), "forced first");
+    // One line: at error level, naming this worker, saying why. The log
+    // is shared by every test in the binary, so the three must meet on
+    // one line.
     let logged = logs();
     assert!(
-        logged.contains("ERROR") && logged.contains(&stale_name),
+        logged.lines().any(|line| line.contains("ERROR")
+            && line.contains(&stale_name)
+            && line.contains("could not be removed")),
         "an error naming the worker: {logged}"
     );
 
