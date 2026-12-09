@@ -91,6 +91,7 @@ pub const RESERVED_DESTINATIONS: [&str; 20] = [
 
 /// Whether a project mount is read-only or read-write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[non_exhaustive]
 pub enum ProjectMode {
     /// `ro`, the default: the bind is mounted read-only.
     #[default]
@@ -295,7 +296,11 @@ pub enum Problem {
 /// One refusal of a project mounts file: the file, the entry if the fault
 /// is in one, and the [`Problem`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectMountsError {
+pub struct ProjectMountsError(Box<ErrorDetail>);
+
+/// What a [`ProjectMountsError`] holds, boxed so the error stays small.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ErrorDetail {
     file: String,
     entry: Option<EntryRef>,
     problem: Problem,
@@ -313,28 +318,32 @@ struct EntryRef {
 }
 
 impl ProjectMountsError {
+    fn new(detail: ErrorDetail) -> Self {
+        Self(Box::new(detail))
+    }
+
     /// What is wrong.
     pub fn problem(&self) -> &Problem {
-        &self.problem
+        &self.0.problem
     }
 
     /// The entry's number, from 1, if the fault is in one entry.
     pub fn entry(&self) -> Option<usize> {
-        self.entry.as_ref().map(|entry| entry.number)
+        self.0.entry.as_ref().map(|entry| entry.number)
     }
 }
 
 impl fmt::Display for ProjectMountsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "project mounts file {}: ", self.file)?;
-        if let Some(entry) = &self.entry {
+        write!(f, "project mounts file {}: ", self.0.file)?;
+        if let Some(entry) = &self.0.entry {
             write!(
                 f,
                 "entry {} (member {}, source {:?}): ",
                 entry.number, entry.member, entry.source
             )?;
         }
-        write!(f, "{}", self.problem)
+        write!(f, "{}", self.0.problem)
     }
 }
 
@@ -382,10 +391,12 @@ impl ProjectMounts {
     /// entry.
     pub fn load(path: &Path, protected: &[ProtectedPath]) -> Result<Self, ProjectMountsError> {
         let file = path.display().to_string();
-        let text = read_file(path).map_err(|problem| ProjectMountsError {
-            file: file.clone(),
-            entry: None,
-            problem,
+        let text = read_file(path).map_err(|problem| {
+            ProjectMountsError::new(ErrorDetail {
+                file: file.clone(),
+                entry: None,
+                problem,
+            })
         })?;
         Self::parse(&text, &file, protected)
     }
@@ -424,10 +435,12 @@ impl ProjectMounts {
         file: &str,
         protected: &[ProtectedPath],
     ) -> Result<Self, ProjectMountsError> {
-        let whole = |problem| ProjectMountsError {
-            file: file.to_owned(),
-            entry: None,
-            problem,
+        let whole = |problem| {
+            ProjectMountsError::new(ErrorDetail {
+                file: file.to_owned(),
+                entry: None,
+                problem,
+            })
         };
         let raw: RawFile =
             toml::from_str(text).map_err(|err| whole(Problem::Syntax(err.message().to_owned())))?;
@@ -437,14 +450,16 @@ impl ProjectMounts {
         let mut entries: Vec<ProjectMount> = Vec::with_capacity(raw.mounts.len());
         let mut counts: BTreeMap<DidNostr, usize> = BTreeMap::new();
         for (index, entry) in raw.mounts.iter().enumerate() {
-            let at = |problem| ProjectMountsError {
-                file: file.to_owned(),
-                entry: Some(EntryRef {
-                    number: index + 1,
-                    member: shown_member(&entry.member),
-                    source: entry.source.clone(),
-                }),
-                problem,
+            let at = |problem| {
+                ProjectMountsError::new(ErrorDetail {
+                    file: file.to_owned(),
+                    entry: Some(EntryRef {
+                        number: index + 1,
+                        member: shown_member(&entry.member),
+                        source: entry.source.clone(),
+                    }),
+                    problem,
+                })
             };
             let checked = check_entry(entry, protected).map_err(at)?;
             let count = counts.entry(checked.member).or_default();
@@ -503,14 +518,16 @@ impl ProjectMounts {
     /// The first fault, naming the entry.
     pub fn check_sources(&self) -> Result<(), ProjectMountsError> {
         for (index, entry) in self.entries.iter().enumerate() {
-            check_source_on_disk(&entry.source).map_err(|problem| ProjectMountsError {
-                file: self.file.clone(),
-                entry: Some(EntryRef {
-                    number: index + 1,
-                    member: shown_member_did(&entry.member),
-                    source: entry.source.clone(),
-                }),
-                problem,
+            check_source_on_disk(&entry.source).map_err(|problem| {
+                ProjectMountsError::new(ErrorDetail {
+                    file: self.file.clone(),
+                    entry: Some(EntryRef {
+                        number: index + 1,
+                        member: shown_member_did(&entry.member),
+                        source: entry.source.clone(),
+                    }),
+                    problem,
+                })
             })?;
         }
         Ok(())
@@ -549,10 +566,12 @@ fn read_file(path: &Path) -> Result<String, Problem> {
 ///
 /// [`Problem::NotRootOwned`], or the file cannot be examined.
 pub fn check_root_owned(path: &Path) -> Result<(), ProjectMountsError> {
-    let refuse = |problem| ProjectMountsError {
-        file: path.display().to_string(),
-        entry: None,
-        problem,
+    let refuse = |problem| {
+        ProjectMountsError::new(ErrorDetail {
+            file: path.display().to_string(),
+            entry: None,
+            problem,
+        })
     };
     let meta = std::fs::symlink_metadata(path).map_err(|err| refuse(io_problem(&err)))?;
     if meta.uid() != 0 {
@@ -568,12 +587,11 @@ fn io_problem(err: &io::Error) -> Problem {
 /// A member as a message shows it: `did:nostr:` and the first 16 hex digits
 /// when well formed, else what was written, escaped and cut to 80 bytes.
 fn shown_member(text: &str) -> String {
-    match text.parse::<DidNostr>() {
-        Ok(did) => shown_member_did(&did),
-        Err(_) => {
-            let cut: String = text.chars().take(80).collect();
-            format!("{cut:?}")
-        }
+    if let Ok(did) = text.parse::<DidNostr>() {
+        shown_member_did(&did)
+    } else {
+        let cut: String = text.chars().take(80).collect();
+        format!("{cut:?}")
     }
 }
 

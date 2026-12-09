@@ -36,7 +36,7 @@ use super::{blocking, capture_logs, daemon, did, image, lease, logs, node, raw, 
 use crate::backend::{BindMount, BindOptions, ContainerSpec};
 use crate::fake::{FakeBackend, FakeCgroup};
 use crate::profile::{build_spec, expected, mount_workspace, oneoff_spec, OneOffSources, JOB_USER};
-use crate::projects::ProjectMounts;
+use crate::projects::{ProjectMode, ProjectMounts};
 use crate::refusal::Refusal;
 use crate::server::{bind_socket, serve};
 use crate::service::{Runner, RunnerConfig, StartError, WorkspaceExtras};
@@ -4319,17 +4319,22 @@ async fn a_slot_handed_to_another_member_carries_nothing_of_the_previous_members
 
 /// A project mounts file for these tests: `entries` are
 /// `(member, source, destination or "", mode or "")`.
-fn project_file(entries: &[(DidNostr, &str, &str, &str)]) -> ProjectMounts {
+/// One entry of a test file: `(member, source, destination or "", mode or "")`.
+type TestEntry<'a> = (DidNostr, &'a str, &'a str, &'a str);
+
+fn project_file(entries: &[TestEntry<'_>]) -> ProjectMounts {
+    use std::fmt::Write as _;
     let mut text = String::from("version = 1\n");
     for (member, source, destination, mode) in entries {
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             "[[mount]]\nmember = \"{member}\"\nsource = \"{source}\"\n"
-        ));
+        );
         if !destination.is_empty() {
-            text.push_str(&format!("destination = \"{destination}\"\n"));
+            let _ = writeln!(text, "destination = \"{destination}\"");
         }
         if !mode.is_empty() {
-            text.push_str(&format!("mode = \"{mode}\"\n"));
+            let _ = writeln!(text, "mode = \"{mode}\"");
         }
     }
     ProjectMounts::parse(&text, "test.toml", &[]).expect("a valid project mounts file")
@@ -4364,11 +4369,11 @@ fn project_binds(spec: &ContainerSpec) -> Vec<BindMount> {
         .collect()
 }
 
-fn project_bind(source: &str, target: &str, read_only: bool) -> BindMount {
+fn project_bind(source: &str, target: &str, mode: ProjectMode) -> BindMount {
     BindMount {
         source: source.to_owned(),
         target: target.to_owned(),
-        read_only,
+        read_only: mode == ProjectMode::ReadOnly,
         options: BindOptions::PrivateNonRecursive,
     }
 }
@@ -4447,9 +4452,17 @@ async fn pm12_a_members_workspace_gets_its_entries_after_the_fixed_mounts() {
     assert_eq!(
         project_binds(spec),
         [
-            project_bind("/srv/projects/example", "/srv/projects/example", true),
-            project_bind("/srv/projects/tools", "/mnt/tools", false),
-            project_bind("/home/alice/notes", "/home/alice/notes", true),
+            project_bind(
+                "/srv/projects/example",
+                "/srv/projects/example",
+                ProjectMode::ReadOnly
+            ),
+            project_bind("/srv/projects/tools", "/mnt/tools", ProjectMode::ReadWrite),
+            project_bind(
+                "/home/alice/notes",
+                "/home/alice/notes",
+                ProjectMode::ReadOnly
+            ),
         ]
     );
 }
@@ -4481,7 +4494,7 @@ async fn pm14_entries_follow_the_member_not_the_slot() {
         [project_bind(
             "/srv/projects/example",
             "/srv/projects/example",
-            false
+            ProjectMode::ReadWrite
         )]
     );
     assert!(
@@ -4500,7 +4513,7 @@ async fn pm14_entries_follow_the_member_not_the_slot() {
         [project_bind(
             "/srv/projects/other",
             "/srv/projects/other",
-            true
+            ProjectMode::ReadOnly
         )],
         "the new member's own entry, and not the slot's previous member's"
     );
@@ -4607,7 +4620,7 @@ async fn pm16_an_unchanged_configuration_reuses_the_running_workspace() {
 #[tokio::test]
 async fn pm17_a_changed_configuration_recreates_the_workspace() {
     let before = [(did(2), "/srv/projects/example", "", "ro")];
-    let cases: [(&str, Vec<(DidNostr, &str, &str, &str)>); 5] = [
+    let cases: [(&str, Vec<TestEntry<'_>>); 5] = [
         (
             "an entry added",
             vec![before[0], (did(2), "/srv/projects/tools", "", "")],

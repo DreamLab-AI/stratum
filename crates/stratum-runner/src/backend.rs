@@ -113,6 +113,7 @@ pub struct BindMount {
 
 /// A bind mount's propagation and recursion, as `HostConfig.Mounts[].BindOptions`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum BindOptions {
     /// The daemon's default (recursive, `rprivate`), sent with no
     /// `BindOptions` at all, so the create body is the one the runner has

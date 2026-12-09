@@ -661,24 +661,7 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     })
     .with_workspace_extras(workspace_extras)
     .with_project_mounts(project_mounts);
-    for entry in runner.project_mounts.entries() {
-        tracing::info!(
-            member = %entry.member().to_hex(),
-            source = entry.source(),
-            destination = entry.destination(),
-            mode = %entry.mode(),
-            "project mount loaded"
-        );
-    }
-    if !runner.project_mounts.is_empty() {
-        tracing::info!(
-            entries = runner.project_mounts.len(),
-            members = runner.project_mounts.member_count(),
-            "project mounts loaded; the runner cannot see host paths, so whether each source \
-             exists, is a directory and has no symlink was checked only if check-project-mounts \
-             was run on the host"
-        );
-    }
+    log_project_mounts(&runner.project_mounts);
     let runner = Arc::new(runner);
     let listener =
         bind_socket(&args.socket).with_context(|| format!("bind {}", args.socket.display()))?;
@@ -702,6 +685,28 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     served?;
     tracing::info!("runner stopped");
     Ok(())
+}
+
+/// Logs each project mount the runner loaded, and what was not checked.
+fn log_project_mounts(mounts: &ProjectMounts) {
+    for entry in mounts.entries() {
+        tracing::info!(
+            member = %entry.member().to_hex(),
+            source = entry.source(),
+            destination = entry.destination(),
+            mode = %entry.mode(),
+            "project mount loaded"
+        );
+    }
+    if !mounts.is_empty() {
+        tracing::info!(
+            entries = mounts.len(),
+            members = mounts.member_count(),
+            "project mounts loaded; the runner cannot see host paths, so whether each source \
+             exists, is a directory and has no symlink was checked only if check-project-mounts \
+             was run on the host"
+        );
+    }
 }
 
 async fn shutdown() {
