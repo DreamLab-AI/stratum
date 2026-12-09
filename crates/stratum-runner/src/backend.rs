@@ -274,6 +274,10 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// The daemon's facts, for the start checks and `GET /v1/info`.
     fn info(&self) -> impl Future<Output = Result<DaemonInfo, BackendError>> + Send;
 
+    /// The daemon's data root (`DockerRootDir`) as a host path, if it
+    /// reports one: no project mount source may lie in or over it (D17).
+    fn data_root(&self) -> impl Future<Output = Result<Option<String>, BackendError>> + Send;
+
     /// One image's facts, or `None` if the daemon has no image with exactly
     /// this ID.
     fn image(

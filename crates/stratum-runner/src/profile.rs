@@ -813,28 +813,57 @@ impl NormalisedProfile {
     }
 }
 
+/// How a correct daemon echoes `mount` in `HostConfig.Mounts`.
+fn profile_mount(mount: &BindMount) -> ProfileMount {
+    let (propagation, non_recursive) = match mount.options {
+        BindOptions::Default => (String::new(), false),
+        BindOptions::PrivateNonRecursive => ("private".to_owned(), true),
+    };
+    ProfileMount {
+        kind: "bind".to_owned(),
+        source: mount.source.clone(),
+        target: mount.target.clone(),
+        read_only: mount.read_only,
+        propagation,
+        non_recursive,
+    }
+}
+
+/// The targets of the project binds that differ between a running
+/// worker's profile (`found`) and the binds the current file grants its
+/// owner (`granted`), each target once; empty when they match.
+///
+/// A project bind is any mount with bind options: only project mounts
+/// carry them (PM13). Unlike [`bind_mount_differences`], this needs no
+/// slot or fixed mount, so the runner can apply it at start to every
+/// worker, whatever its slot's state (PM25).
+pub fn project_bind_differences(found: &NormalisedProfile, granted: &[BindMount]) -> Vec<String> {
+    let wanted: Vec<ProfileMount> = granted.iter().map(profile_mount).collect();
+    let carried: Vec<&ProfileMount> = found
+        .mounts
+        .iter()
+        .filter(|mount| mount.non_recursive || !mount.propagation.is_empty())
+        .collect();
+    let mut targets: Vec<String> = carried
+        .iter()
+        .filter(|mount| !wanted.contains(mount))
+        .map(|mount| mount.target.clone())
+        .chain(
+            wanted
+                .iter()
+                .filter(|mount| !carried.contains(mount))
+                .map(|mount| mount.target.clone()),
+        )
+        .collect();
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
 /// The profile a correct daemon reports for a container created from
 /// `spec`. The version is the label the spec carries.
 pub fn expected(spec: &ContainerSpec) -> NormalisedProfile {
-    let mounts: Vec<ProfileMount> = sorted(
-        spec.mounts
-            .iter()
-            .map(|mount| {
-                let (propagation, non_recursive) = match mount.options {
-                    BindOptions::Default => (String::new(), false),
-                    BindOptions::PrivateNonRecursive => ("private".to_owned(), true),
-                };
-                ProfileMount {
-                    kind: "bind".to_owned(),
-                    source: mount.source.clone(),
-                    target: mount.target.clone(),
-                    read_only: mount.read_only,
-                    propagation,
-                    non_recursive,
-                }
-            })
-            .collect(),
-    );
+    let mounts: Vec<ProfileMount> = sorted(spec.mounts.iter().map(profile_mount).collect());
     // What the daemon made carries no bind options (see `made_mounts`).
     let effective_mounts = mounts
         .iter()

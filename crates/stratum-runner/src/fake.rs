@@ -55,6 +55,10 @@ pub enum FakeCall {
     Kill(ContainerId),
     /// `remove`.
     Remove(ContainerId),
+    /// `data_root`.
+    DataRoot,
+    /// `exec_pty`.
+    Exec(ContainerId),
 }
 
 /// One container held by the fake.
@@ -101,6 +105,8 @@ struct FakeState {
     create_delay: Duration,
     ignore_label_filter: bool,
     unreachable: bool,
+    data_root: Option<String>,
+    refuse_removals: bool,
 }
 
 impl std::fmt::Debug for FakeState {
@@ -141,8 +147,23 @@ impl FakeBackend {
                 create_delay: Duration::ZERO,
                 ignore_label_filter: false,
                 unreachable: false,
+                data_root: Some(Self::DATA_ROOT.to_owned()),
+                refuse_removals: false,
             })),
         }
+    }
+
+    /// The data root a new fake reports: a rootless tenant daemon's.
+    pub const DATA_ROOT: &'static str = "/home/tenant/.local/share/docker";
+
+    /// Replaces the data root the daemon reports.
+    pub fn set_data_root(&self, root: Option<String>) {
+        self.lock().data_root = root;
+    }
+
+    /// Makes every later `remove` fail, as a daemon refusing it would.
+    pub fn refuse_removals(&self) {
+        self.lock().refuse_removals = true;
     }
 
     /// The daemon facts of the target host (host spike).
@@ -357,6 +378,11 @@ impl RuntimeBackend for FakeBackend {
         guard.info.clone().ok_or(BackendError::Unreachable)
     }
 
+    async fn data_root(&self) -> Result<Option<String>, BackendError> {
+        let guard = self.enter(FakeCall::DataRoot).await?;
+        Ok(guard.data_root.clone())
+    }
+
     async fn image(&self, id: &ImageId) -> Result<Option<ImageFacts>, BackendError> {
         let guard = self.enter(FakeCall::Image(id.clone())).await?;
         Ok(guard.images.get(id.as_str()).map(|volumes| ImageFacts {
@@ -479,6 +505,9 @@ impl RuntimeBackend for FakeBackend {
 
     async fn remove(&self, id: &ContainerId) -> Result<(), BackendError> {
         let mut guard = self.enter(FakeCall::Remove(id.clone())).await?;
+        if guard.refuse_removals {
+            return Err(BackendError::Refused { status: 500 });
+        }
         if let Some(at) = guard
             .containers
             .iter()
@@ -498,7 +527,8 @@ impl RuntimeBackend for FakeBackend {
         spec: &crate::backend::ExecSpec,
     ) -> impl std::future::Future<Output = Result<crate::backend::PtySession, BackendError>> + Send
     {
-        let guard = self.lock();
+        let mut guard = self.lock();
+        guard.calls.push(FakeCall::Exec(id.clone()));
         let Some(found) = guard.containers.iter().find(|c| c.id == *id) else {
             return std::future::ready(Err(BackendError::Refused { status: 404 }));
         };

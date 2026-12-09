@@ -99,6 +99,17 @@ pub enum StartError {
     /// requires.
     #[error("the workspace slots are refused")]
     Slots(#[source] SlotsStartError),
+    /// A workspace worker holds project mounts the current file no longer
+    /// grants, and the daemon would not remove it (D17, PM25). Serving
+    /// while it runs would leave the access the operator revoked.
+    #[error(
+        "the workspace worker {container} holds project mounts the file no longer grants, \
+         and could not be removed; remove it (docker rm -f) and start again"
+    )]
+    StaleWorkspace {
+        /// The worker's container name.
+        container: String,
+    },
 }
 
 /// Checks the daemon's facts against what the runner requires.

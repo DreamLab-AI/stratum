@@ -383,6 +383,11 @@ impl RuntimeBackend for DockerBackend {
         })
     }
 
+    async fn data_root(&self) -> Result<Option<String>, BackendError> {
+        let info = self.docker.info().await.map_err(|e| category(&e))?;
+        Ok(info.docker_root_dir.filter(|root| !root.is_empty()))
+    }
+
     async fn image(&self, id: &ImageId) -> Result<Option<ImageFacts>, BackendError> {
         match self
             .docker

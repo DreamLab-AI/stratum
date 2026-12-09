@@ -24,10 +24,11 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use crate::backend::{ContainerSpec, ExecSpec, PtySession, RuntimeBackend};
 use crate::cgroup::CgroupReader;
 use crate::profile::{
-    bind_mount_differences, workspace_container_name, workspace_spec, WorkspaceSockets, JOB_USER,
+    bind_mount_differences, project_bind_differences, workspace_container_name, workspace_spec,
+    WorkspaceSockets, JOB_USER,
 };
 use crate::refusal::Refusal;
-use crate::service::Runner;
+use crate::service::{Runner, StartError};
 use crate::wipe::MemberDir;
 
 /// Path of the private tmux socket inside a member's workspace worker.
@@ -73,6 +74,75 @@ fn labels_match(
 }
 
 impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
+    /// The tenant daemon's data root, as it reports it: the start keeps
+    /// every project mount source clear of it (PM30).
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::DaemonUnavailable`] when the daemon does not answer.
+    pub async fn daemon_data_root(&self) -> Result<Option<String>, StartError> {
+        self.backend
+            .data_root()
+            .await
+            .map_err(|_| StartError::DaemonUnavailable)
+    }
+
+    /// Kills and removes each of this node's workspace workers whose
+    /// project binds differ from what the current file grants the owner
+    /// its labels name (PM25), and answers how many it removed. Call it at
+    /// start, after [`Runner::with_project_mounts`] and before serving: a
+    /// revoked or narrowed entry then ends with the runner's restart, not
+    /// at the member's next attach.
+    ///
+    /// Only project binds are compared. A worker whose fixed mounts differ
+    /// is left to the next ensure, which compares every mount; comparing
+    /// those here would need the slot, which a start does not check. A
+    /// worker whose owner label is unreadable is granted nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::DaemonUnavailable`] when the workers cannot be listed;
+    /// [`StartError::StaleWorkspace`] when one cannot be removed.
+    pub async fn remove_stale_workspaces(&self) -> Result<usize, StartError> {
+        let found = self
+            .backend
+            .list(&self.node)
+            .await
+            .map_err(|_| StartError::DaemonUnavailable)?;
+        let mut removed = 0;
+        for worker in found.iter().filter(|facts| {
+            self.ours(facts)
+                && facts.labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE)
+        }) {
+            let granted = worker
+                .labels
+                .get(LABEL_OWNER)
+                .and_then(|hex| DidNostr::from_hex(hex).ok())
+                .map(|owner| self.project_mounts.bind_mounts(&owner))
+                .unwrap_or_default();
+            let differing = project_bind_differences(&worker.profile, &granted);
+            if differing.is_empty() {
+                continue;
+            }
+            tracing::warn!(
+                container = %worker.name,
+                ?differing,
+                "workspace worker holds project mounts the file no longer grants; removing it"
+            );
+            if worker.state.may_run() {
+                let _ = self.backend.kill(&worker.id).await;
+            }
+            self.backend
+                .remove(&worker.id)
+                .await
+                .map_err(|_| StartError::StaleWorkspace {
+                    container: worker.name.clone(),
+                })?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
     /// `POST /v1/workspaces/ensure`: verifies the slot marker and daemon view,
     /// then reuses a running workspace worker for `(owner, generation)` or
     /// starts a fresh hardened `workspace/1` container.
@@ -308,8 +378,12 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 owner = %args.owner.to_hex(),
                 container = %name,
                 ?differing,
-                "attach refused: workspace worker mounts differ from the configuration"
+                "attach refused: workspace worker mounts differ from the configuration; removing it"
             );
+            // A stale worker never outlives the first attach that finds it
+            // (PM26): its mounts may be ones the operator has revoked.
+            let _ = self.backend.kill(&existing.id).await;
+            let _ = self.backend.remove(&existing.id).await;
             return Err(workspace_unavailable(
                 "mounts",
                 "the workspace worker's mounts differ from the runner's configuration; ensure it again",
