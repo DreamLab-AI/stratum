@@ -286,7 +286,11 @@ unless an entry says `rw`, from a root-written file the runner reads at start
 (`--project-mounts-file`, `deploy/tenant-compose.projects.yml`). Nothing a
 member or the admin API sends can add one. Jobs never get them, nor does any
 other member's workspace; `/workspace` stays the slot, and a slot's wipe does
-not touch them. Changing the file recreates the member's workspace at its next
-attach. Inside the workspace `findmnt` lists them with their mode. Details,
+not touch them. A worker holding an entry the file no longer grants is removed
+when the runner restarts; any other change recreates the member's workspace at
+its next attach. An `rw` entry lets workspace code run on the host as whoever
+next uses that checkout there (git hooks and config, build scripts): see the
+guide before granting one. Inside the workspace `findmnt` lists them with
+their mode. Details,
 refusals and the operator's steps: [project mounts](project-mounts.md) ·
 [contract](expectations/project-mounts.md).
