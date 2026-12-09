@@ -1434,3 +1434,125 @@ async fn ft71_admission_answers_to_a_listed_origin_carry_cors_fields() {
         assert_cors(&r, FORUM);
     }
 }
+
+/// FT76 (review FT-1, L4): a preflight allows only the request fields the
+/// route class takes. A pod path allows `Accept, Authorization,
+/// Content-Type, If-Match, If-None-Match, Range`; an admission route and
+/// the steward route, which forward only `Authorization`, `Content-Type`
+/// and `Content-Length`, allow `Accept, Authorization, Content-Type`
+/// (`Accept` because a browser asks for it, D2), and refuse a preflight
+/// that asks for `If-Match`, `If-None-Match` or `Range`.
+#[tokio::test]
+async fn ft76_a_preflight_allows_only_the_fields_its_route_takes() {
+    let h = listed().await;
+    let pod = format!("/pods/{}/x", pk(&h.a));
+    let r = send(
+        h.addr,
+        &preflight_req(&pod, FORUM, "PUT", Some("if-match, range, accept")),
+    )
+    .await;
+    assert_eq!(r.status, 204, "pod");
+    assert_eq!(
+        r.header("access-control-allow-headers"),
+        Some("Accept, Authorization, Content-Type, If-Match, If-None-Match, Range"),
+        "pod"
+    );
+    for target in ["/api/v1/admission/redeem", "/api/v1/steward/invitations"] {
+        let r = send(
+            h.addr,
+            &preflight_req(
+                target,
+                FORUM,
+                "POST",
+                Some("accept, authorization, content-type"),
+            ),
+        )
+        .await;
+        assert_eq!(r.status, 204, "{target}");
+        assert_eq!(
+            r.header("access-control-allow-headers"),
+            Some("Accept, Authorization, Content-Type"),
+            "{target}"
+        );
+        for field in ["if-match", "if-none-match", "range"] {
+            let r = send(
+                h.addr,
+                &preflight_req(
+                    target,
+                    FORUM,
+                    "POST",
+                    Some(&format!("authorization, {field}")),
+                ),
+            )
+            .await;
+            assert_eq!(r.status, 403, "{target} {field}");
+            assert_eq!(r.error_code(), "preflight_refused", "{target} {field}");
+            assert_no_access_control(&r);
+        }
+    }
+    assert!(
+        h.controller.tenant_requests().is_empty(),
+        "nothing forwarded"
+    );
+}
+
+/// FT77 (review FT-1, L5): a browser may hold a preflight answer for
+/// `Access-Control-Max-Age` (600 s) and skip the next preflight, but the
+/// request it then sends is still judged by the directory the gate holds:
+/// once the origin is removed, a member's signed request from it, with no
+/// preflight before it, is 403 with no `Access-Control-Allow-Origin`, and
+/// nothing is forwarded. Removal is effective at the gate at once.
+#[tokio::test]
+async fn ft77_a_cached_preflight_does_not_outlive_removal_at_the_gate() {
+    let h = listed().await;
+    let target = format!("/pods/{}/", pk(&h.a));
+    let r = send(
+        h.addr,
+        &preflight_req(&target, FORUM, "GET", Some("authorization")),
+    )
+    .await;
+    assert_eq!(r.status, 204, "listed");
+    assert_eq!(r.header("access-control-max-age"), Some("600"), "max age");
+    let r = send(h.addr, &with_origin(&h.signed_get(&h.a, &target), FORUM)).await;
+    assert!(
+        (200..300).contains(&r.status),
+        "served while listed: {}",
+        r.status
+    );
+    assert_cors(&r, FORUM);
+    let forwarded = h.upstream.count();
+    apply(&h, |d| d.browser_origins = Some(vec![OTHER.to_owned()])).await;
+    let r = send(h.addr, &with_origin(&h.signed_get(&h.a, &target), FORUM)).await;
+    assert_eq!(r.status, 403, "refused at once after removal");
+    assert_eq!(r.error_code(), "forbidden", "alpha.13's code");
+    assert!(
+        r.header("access-control-allow-origin").is_none(),
+        "the browser shows the page nothing"
+    );
+    assert_eq!(h.upstream.count(), forwarded, "nothing forwarded");
+}
+
+/// FT78 (review FT-1, L6): the WebSocket upgrade route
+/// `/api/v1/sessions/stream` is no CORS route. A member's signed upgrade
+/// with a listed `Origin` is 403 `forbidden` with no CORS field at all, as
+/// is one with a foreign `Origin`; nothing reaches the controller.
+#[tokio::test]
+async fn ft78_the_websocket_route_gets_no_cors_and_refuses_a_listed_origin() {
+    let h = listed().await;
+    let target = "/api/v1/sessions/stream";
+    for origin in [FORUM, STRANGER] {
+        let auth = sign(&h.a, "GET", target, None, h.now());
+        let raw = format!(
+            "GET {target} HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: {origin}\r\nAuthorization: {auth}\r\n\r\n"
+        );
+        let r = send(h.addr, raw.as_bytes()).await;
+        assert_eq!(r.status, 403, "{origin}");
+        assert_eq!(r.error_code(), "forbidden", "{origin}");
+        assert_eq!(last_line(&h)["decision"], "origin_refused", "{origin}");
+        assert_no_cors(&r);
+    }
+    assert!(
+        h.controller.tenant_requests().is_empty(),
+        "nothing reached the controller"
+    );
+}

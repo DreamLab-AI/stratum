@@ -194,13 +194,16 @@
 //!   `Access-Control-Allow-Origin` naming that origin,
 //!   `Access-Control-Allow-Methods` (`GET, HEAD, PUT, DELETE` on a pod path,
 //!   `GET, HEAD, POST` on an admission route, `POST` on the steward route),
-//!   `Access-Control-Allow-Headers: Accept, Authorization, Content-Type,
-//!   If-Match, If-None-Match, Range`, `Access-Control-Max-Age` of
+//!   `Access-Control-Allow-Headers` (`Accept, Authorization, Content-Type,
+//!   If-Match, If-None-Match, Range` on a pod path; `Accept, Authorization,
+//!   Content-Type` on an admission or the steward route, which forward no
+//!   other field), `Access-Control-Max-Age` of
 //!   [`PREFLIGHT_MAX_AGE_SECS`], `Vary: Origin`, `nosniff` and `no-store`,
 //!   no `Content-Length` and no body. It is the same for every path of the
 //!   route and is decided before the lease, the method and membership, so
 //!   it reveals nothing; it takes no rate token. A preflight asking for
-//!   another method, a field outside that list, or naming two methods, is
+//!   another method, a field outside the route's list, or naming two
+//!   methods, is
 //!   403 `preflight_refused` with `Vary: Origin` and no
 //!   `Access-Control-Allow-Origin`;
 //! - every other answer, relayed or refused by the gate, carries `Vary`

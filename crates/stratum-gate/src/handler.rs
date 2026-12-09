@@ -2,6 +2,7 @@
 //! the contract's order, build the upstream request from the parsed form,
 //! relay the answer, log one line.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -53,6 +54,11 @@ const STEWARD_TARGET: &str = "/api/v1/steward/invitations";
 const PATH_SHAPE: &str = "path_shape";
 
 /// `Access-Control-Max-Age` on a preflight answer, in seconds: 600.
+///
+/// A browser may skip the preflight for this long after an origin is
+/// removed, but the request it then sends is judged by the directory the
+/// gate holds: 403 with no `Access-Control-Allow-Origin`, so the page reads
+/// nothing (FT77). The age only saves round trips; it grants nothing.
 pub const PREFLIGHT_MAX_AGE_SECS: u64 = 600;
 
 /// The response fields a listed origin's page may read
@@ -63,11 +69,12 @@ const CORS_EXPOSED: &str = "ETag, Last-Modified, Location, Link, WAC-Allow, Allo
 Accept-Post, Accept-Put, Content-Range, Accept-Ranges, Retry-After, WWW-Authenticate, \
 MS-Author-Via, Updates-Via";
 
-/// The request fields a preflight may ask for, in lower case: the fields
-/// the gate forwards to the pod server besides `Content-Length`, which a
-/// browser never asks for. `Accept` is CORS-safelisted, but a browser asks
-/// for it when its value is not, so it is allowed too.
-const CORS_REQUEST_FIELDS: [&str; 6] = [
+/// The request fields a preflight to a pod path may ask for, in lower
+/// case: the fields the gate forwards to the pod server besides
+/// `Content-Length`, which a browser never asks for. `Accept` is
+/// CORS-safelisted, but a browser asks for it when its value is not, so it
+/// is allowed too.
+const POD_REQUEST_FIELDS: [&str; 6] = [
     "accept",
     "authorization",
     "content-type",
@@ -76,10 +83,19 @@ const CORS_REQUEST_FIELDS: [&str; 6] = [
     "range",
 ];
 
-/// [`CORS_REQUEST_FIELDS`] as a preflight answer names them
+/// [`POD_REQUEST_FIELDS`] as a preflight answer names them
 /// (`Access-Control-Allow-Headers`).
-const CORS_ALLOWED_HEADERS: &str =
+const POD_ALLOWED_HEADERS: &str =
     "Accept, Authorization, Content-Type, If-Match, If-None-Match, Range";
+
+/// The request fields a preflight to an admission route or the steward
+/// route may ask for (review FT-1, L4): the gate forwards only
+/// `Authorization`, `Content-Type` and `Content-Length` there, and
+/// `Accept` is allowed for the reason given at [`POD_REQUEST_FIELDS`].
+const CONTROLLER_REQUEST_FIELDS: [&str; 3] = ["accept", "authorization", "content-type"];
+
+/// [`CONTROLLER_REQUEST_FIELDS`] as a preflight answer names them.
+const CONTROLLER_ALLOWED_HEADERS: &str = "Accept, Authorization, Content-Type";
 
 /// A route a listed browser origin may call (forum tier): the routes the
 /// gate answers preflights for and adds CORS fields to.
@@ -101,6 +117,17 @@ impl CorsRoute {
             Self::Pod => (&["GET", "HEAD", "PUT", "DELETE"], "GET, HEAD, PUT, DELETE"),
             Self::Admission => (&["GET", "HEAD", "POST"], "GET, HEAD, POST"),
             Self::Steward => (&["POST"], "POST"),
+        }
+    }
+
+    /// The request fields a preflight to the route may ask for, in lower
+    /// case, and as a preflight answer names them.
+    fn request_fields(self) -> (&'static [&'static str], &'static str) {
+        match self {
+            Self::Pod => (&POD_REQUEST_FIELDS, POD_ALLOWED_HEADERS),
+            Self::Admission | Self::Steward => {
+                (&CONTROLLER_REQUEST_FIELDS, CONTROLLER_ALLOWED_HEADERS)
+            }
         }
     }
 }
@@ -150,6 +177,28 @@ impl Cors {
                 ("Access-Control-Expose-Headers", CORS_EXPOSED.to_owned()),
             ]
         })
+    }
+
+    /// The CORS fields of the 204 answer to a listed origin's preflight on
+    /// `route`, in the order the answer writes them: the request's
+    /// `Origin`, the route's methods and request fields, the cache age and
+    /// `Vary: Origin`. Empty for an origin that is not listed, which is
+    /// never answered 204. With [`Cors::allow_fields`] the only writer of
+    /// `Access-Control-*` fields (review FT-1, L2).
+    fn preflight_fields(&self, route: CorsRoute) -> Vec<(&'static str, String)> {
+        let Some(origin) = &self.allowed else {
+            return Vec::new();
+        };
+        vec![
+            ("Access-Control-Allow-Origin", origin.clone()),
+            ("Access-Control-Allow-Methods", route.methods().1.to_owned()),
+            (
+                "Access-Control-Allow-Headers",
+                route.request_fields().1.to_owned(),
+            ),
+            ("Access-Control-Max-Age", PREFLIGHT_MAX_AGE_SECS.to_string()),
+            ("Vary", "Origin".to_owned()),
+        ]
     }
 
     /// The fields of an answer the gate makes itself.
@@ -836,9 +885,9 @@ async fn handle(
     check_host_origin(head, &directory, &cors).map_err(|refusal| refusal.with_cors(&cors))?;
     // 2a. A listed origin's preflight, answered here: before the lease,
     // the method and any membership decision, so it reveals nothing.
-    if let (Some(route), Some(origin)) = (cors_route, cors.allowed.as_deref()) {
+    if let (Some(route), true) = (cors_route, cors.allowed.is_some()) {
         if head.method == "OPTIONS" && head.get("access-control-request-method").is_some() {
-            return preflight(shared, conn, head, entry, route, origin).await;
+            return preflight(shared, conn, head, entry, route, &cors).await;
         }
     }
     let result = match route {
@@ -868,10 +917,12 @@ async fn handle(
 ///
 /// It is answered 204 when `Access-Control-Request-Method` appears once and
 /// names a method the route takes, and every field
-/// `Access-Control-Request-Headers` names is one of
-/// [`CORS_REQUEST_FIELDS`]; the answer names the request's `Origin`, the
-/// route's methods, [`CORS_ALLOWED_HEADERS`] and
-/// [`PREFLIGHT_MAX_AGE_SECS`], and never allows credentials. Anything else
+/// `Access-Control-Request-Headers` names is one the route takes
+/// ([`CorsRoute::request_fields`]: [`POD_REQUEST_FIELDS`] on a pod path,
+/// [`CONTROLLER_REQUEST_FIELDS`] on an admission or the steward route);
+/// the answer carries [`Cors::preflight_fields`], the request's `Origin`,
+/// the route's methods and request fields and [`PREFLIGHT_MAX_AGE_SECS`],
+/// and never allows credentials. Anything else
 /// is 403 `preflight_refused` without `Access-Control-Allow-Origin`, so the
 /// browser sends nothing further. The answer is the same for every path of
 /// the route, so it tells nothing about members or pods.
@@ -881,9 +932,10 @@ async fn preflight(
     head: &RequestHead,
     entry: &mut Entry,
     route: CorsRoute,
-    origin: &str,
+    cors: &Cors,
 ) -> Result<ConnectionEnd, Stop> {
-    let (methods, allow) = route.methods();
+    let (methods, _) = route.methods();
+    let (fields, _) = route.request_fields();
     let mut asked = head.all("access-control-request-method");
     let method_ok = match (asked.next(), asked.next()) {
         (Some(method), None) => methods.contains(&method),
@@ -895,7 +947,7 @@ async fn preflight(
         .map(|name| name.trim_matches([' ', '\t']))
         .filter(|name| !name.is_empty())
         .all(|name| {
-            CORS_REQUEST_FIELDS
+            fields
                 .iter()
                 .any(|allowed| name.eq_ignore_ascii_case(allowed))
         });
@@ -919,9 +971,12 @@ async fn preflight(
     };
     // 204 carries no `Content-Length` (RFC 9110, section 8.6): it has no
     // body by definition.
-    let mut answer = format!(
-        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: {allow}\r\nAccess-Control-Allow-Headers: {CORS_ALLOWED_HEADERS}\r\nAccess-Control-Max-Age: {PREFLIGHT_MAX_AGE_SECS}\r\nVary: Origin\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
-    );
+    let mut answer = String::from("HTTP/1.1 204 No Content\r\n");
+    for (name, value) in cors.preflight_fields(route) {
+        // Infallible: writing to a `String`.
+        let _ = write!(answer, "{name}: {value}\r\n");
+    }
+    answer.push_str("X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n");
     if end == ConnectionEnd::Close {
         answer.push_str("Connection: close\r\n");
     }
