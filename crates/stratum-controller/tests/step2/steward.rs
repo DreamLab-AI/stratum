@@ -1,6 +1,6 @@
 //! Forum tier, slice S2: the steward route on `tenant.sock`
-//! (`docs/expectations/forum-tier.md`, FT30 to FT41, and FT44 at the
-//! controller). A steward, listed in `membership.stewards`, issues
+//! (`docs/expectations/forum-tier.md`, FT30 to FT41, FT72 and FT73, and
+//! FT44 at the controller). A steward, listed in `membership.stewards`, issues
 //! invitations within the free capacity; anyone else is refused with one
 //! body and nothing is written.
 
@@ -425,22 +425,63 @@ fn ft38_no_free_capacity_is_409_and_the_administrator_is_not_held_to_it() {
     );
 }
 
-/// FT40: a steward's invitation for a removed key whose pod data is still
-/// present is refused as the administrator's is: 409 `pod_data_present`.
+/// FT40, FT72: a steward's invitation for a removed key is refused 409
+/// `subject_removed`, decided before the pod data: a removed key whose pod
+/// data is still present gets `subject_removed`, not `pod_data_present`.
+/// Only the administrator admits the key again. Nothing is written. (The
+/// store's `forum_tier::ft72_…` covers a removed key with no pod data and a
+/// cancelled key.)
 #[test]
-fn ft40_a_removed_key_with_pod_data_is_409_pod_data_present() {
+fn ft72_a_removed_key_is_409_subject_removed() {
     let (_volume, _pod, node) = crate::e3a_purge::removed(0);
     apply(
         &node,
         &json!([{"path": "membership.stewards", "value": [steward().public().to_hex()]}]),
     );
+    let before = written(&node);
     let resp = node.tenant(&request(
         &node,
         &steward(),
         &body(&node, &tenant_a().public(), None),
     ));
     assert_eq!(resp.status, 409, "{}", resp.text());
-    assert_eq!(resp.code(), "pod_data_present", "code");
+    assert_eq!(resp.code(), "subject_removed", "code");
+    assert_eq!(written(&node), before, "nothing written");
+}
+
+/// FT73: a steward's invitation for its own key is 403 `self_invitation`,
+/// whether or not the steward is a member; one for a key that is a member
+/// already is 409 `subject_is_member`. Nothing is written.
+#[test]
+fn ft73_a_steward_cannot_invite_itself_or_a_member() {
+    let (_volume, _pod, node) = with_steward(&[]);
+    active(&node, &tenant_a());
+    let before = written(&node);
+    let own = node.tenant(&request(
+        &node,
+        &steward(),
+        &body(&node, &steward().public(), None),
+    ));
+    assert_eq!(own.status, 403, "{}", own.text());
+    assert_eq!(own.code(), "self_invitation", "code");
+    let member = node.tenant(&request(
+        &node,
+        &steward(),
+        &body(&node, &tenant_a().public(), None),
+    ));
+    assert_eq!(member.status, 409, "{}", member.text());
+    assert_eq!(member.code(), "subject_is_member", "code");
+    assert_eq!(written(&node), before, "nothing written");
+
+    // A steward that is a member gets the same answer for its own key.
+    active(&node, &steward());
+    let own = node.tenant(&request(
+        &node,
+        &steward(),
+        &body(&node, &steward().public(), None),
+    ));
+    assert_eq!(own.status, 403, "{}", own.text());
+    assert_eq!(own.code(), "self_invitation", "code");
 }
 
 /// FT41: removing a key from `membership.stewards` refuses its next

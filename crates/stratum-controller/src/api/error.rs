@@ -178,6 +178,37 @@ impl ApiError {
         )
     }
 
+    /// 403 `self_invitation` (forum tier, FT73): a steward asked for an
+    /// invitation for its own key.
+    pub(crate) fn self_invitation() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "self_invitation",
+            "a steward cannot invite its own key",
+        )
+    }
+
+    /// 409 `subject_removed` (forum tier, FT72): a steward asked for an
+    /// invitation for a key whose membership the administrator ended
+    /// (removed or cancelled); only the administrator admits it again.
+    pub(crate) fn subject_removed() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "subject_removed",
+            "the administrator ended this key's membership; only the administrator can invite it again",
+        )
+    }
+
+    /// 409 `subject_is_member` (forum tier, FT73): a steward asked for an
+    /// invitation for a key that is a member already, in any state.
+    pub(crate) fn subject_is_member() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "subject_is_member",
+            "the key is a member of this node already",
+        )
+    }
+
     /// 409 `no_capacity` (forum tier): a steward's invitation would leave
     /// no free capacity, the members holding a slot and the outstanding
     /// invitations already filling `membership.max_tenants`. Distinct from

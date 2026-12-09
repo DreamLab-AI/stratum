@@ -80,8 +80,11 @@ impl Session {
     /// second, [`CliError::Refused`] when the node or the answer names
     /// another node, origin or subject, and key, transport, protocol and
     /// server errors: `forbidden` (the key is not a steward), `no_capacity`
-    /// (exit [`exit::NO_CAPACITY`]), `invitations_disabled`,
-    /// `pod_data_present`, `workspace_present`, `bad_request` (a lifetime
+    /// (exit [`exit::NO_CAPACITY`]), `self_invitation` (exit
+    /// [`exit::SELF_INVITATION`]), `subject_removed` (exit
+    /// [`exit::SUBJECT_REMOVED`]), `subject_is_member` (exit
+    /// [`exit::SUBJECT_IS_MEMBER`]), `invitations_disabled`,
+    /// `workspace_present`, `bad_request` (a lifetime
     /// over the node's setting), `too_many_requests`, `unauthorized`.
     pub fn steward_invite(
         &self,

@@ -1,14 +1,16 @@
 //! Forum tier, slice S2 (`docs/expectations/forum-tier.md`): a steward's
 //! invitation is issued only within the free capacity, counted and inserted
 //! in one immediate transaction (FT38, FT39), recorded with the steward as
-//! issuer and actor.
+//! issuer and actor. A steward never invites itself, a key the
+//! administrator ended (FT72), or a key that is a member already (FT73).
 
 use std::sync::{Arc, Barrier};
 
 use stratum_node_core::{DidNostr, EventId, InvitationId, Sha256Digest};
 use stratum_store::{
-    Admission, Intake, InvitationError, InvitationState, Mutation, NewInvitation, Outcome, PodData,
-    Redemption, Store, StoredResponse, WorkspaceEvidence,
+    Admission, ArchivePolicy, Intake, InvitationError, InvitationState, Mutation, NewInvitation,
+    Outcome, PodData, Redemption, Removal, Store, StoredResponse, WorkspaceEvidence,
+    DEFAULT_REMOVAL_GRACE,
 };
 
 use crate::common::{admin, at, audit_len, bound, did, fixture, op, raw};
@@ -257,4 +259,153 @@ fn ft39_two_stewards_racing_for_the_last_slot_get_one_invitation() {
         let store = Store::open(&fx.path).expect("reopen");
         assert_eq!(invitation_rows(&store), 1, "round {round}: one invitation");
     }
+}
+
+fn ok() -> StoredResponse {
+    StoredResponse::new(200, b"{}".to_vec())
+}
+
+/// Admits `subject` through administrator invitation `n` and leaves it
+/// `reserved`. Uses events `n + 100` and `n + 150`.
+fn reserved(store: &mut Store, n: u8, subject: DidNostr) {
+    store
+        .issue_invitation(
+            &mutation(n, admin(), 10),
+            &new_invitation(n, subject, 10 + 3600),
+            |_| ok(),
+        )
+        .expect("administrator issue");
+    let admission = Admission {
+        invitation: InvitationId::from_bytes([n; 16]),
+        pod_url: format!("https://stratum.example/pods/{}/", subject.to_hex()),
+        operation_id: op(&format!("admission-{n}")),
+        max_tenants: 8,
+        intake: Intake::Open,
+        pod_data: PodData::Absent,
+        workspace: WorkspaceEvidence::Absent,
+    };
+    let redeemed = store
+        .redeem(
+            &Mutation::new(EventId::from_bytes([n + 150; 32]), subject, at(11))
+                .with_request_sha256(Sha256Digest::of(&[n])),
+            &admission,
+            |_| ok(),
+        )
+        .expect("redeemed");
+    assert!(matches!(redeemed, Redemption::Admitted { .. }), "a member");
+}
+
+/// Admits `subject`, provisions, suspends and removes it with the archive
+/// waived: an administrator's decision. Uses events `n` to `n + 2` (each
+/// offset as [`mutation`] does) and `n + 150`.
+fn removed(store: &mut Store, n: u8, subject: DidNostr) {
+    reserved(store, n, subject);
+    let member = store.member(subject).expect("read").expect("a member");
+    store
+        .mark_provisioned(subject, member.operation_id(), at(12))
+        .expect("provisioned");
+    store
+        .suspend_member(&mutation(n + 1, admin(), 13), subject, |_| ok())
+        .expect("suspended");
+    store
+        .remove_member(
+            &mutation(n + 2, admin(), 14),
+            subject,
+            &Removal {
+                archive: ArchivePolicy::Waived,
+                grace: DEFAULT_REMOVAL_GRACE,
+            },
+            |_| ok(),
+        )
+        .expect("removed");
+}
+
+fn written(store: &Store) -> (i64, u64, i64) {
+    (invitation_rows(store), audit_len(store), replay_rows(store))
+}
+
+/// FT72: a steward cannot invite a key whose membership the administrator
+/// ended, removed or cancelled, even with no pod data and no workspace
+/// left: `SubjectRemoved`, and nothing is written. Only the administrator
+/// re-admits such a key. The refusal comes before the capacity and pod
+/// data checks.
+#[test]
+fn ft72_a_steward_cannot_invite_a_key_the_administrator_ended() {
+    let fx = fixture();
+    let (mut store, _) = bound(&fx.path);
+    removed(&mut store, 40, did(40));
+    reserved(&mut store, 45, did(45));
+    store
+        .cancel_member(
+            &mutation(46, admin(), 15),
+            did(45),
+            DEFAULT_REMOVAL_GRACE,
+            |_| ok(),
+        )
+        .expect("cancelled");
+
+    for (event, subject) in [(1, did(40)), (2, did(45))] {
+        let before = written(&store);
+        let refused = steward_issue(&mut store, event, event, subject, 8).expect_err("refused");
+        assert_eq!(refused, InvitationError::SubjectRemoved, "{subject}");
+        assert_eq!(written(&store), before, "nothing written for {subject}");
+        // With no free capacity the answer is the same: the key is decided
+        // first.
+        let full = steward_issue(&mut store, event, event, subject, 0).expect_err("refused");
+        assert_eq!(full, InvitationError::SubjectRemoved, "full: {subject}");
+    }
+
+    // The administrator may still invite the removed key again.
+    let again = store
+        .issue_invitation(
+            &mutation(47, admin(), 20),
+            &new_invitation(47, did(40), 20 + 3600),
+            |_| ok(),
+        )
+        .expect("the administrator re-invites");
+    assert!(matches!(again, Outcome::Fresh { .. }), "fresh: {again:?}");
+}
+
+/// FT73: a steward cannot invite its own key, whether or not it is a
+/// member (`SelfInvitation`), nor a key that is a member already, in any
+/// state that is not ended (`SubjectIsMember`: one refusal for reserved,
+/// provisioned, active and suspended alike). Nothing is written, and no
+/// capacity is spent.
+#[test]
+fn ft73_a_steward_cannot_invite_itself_or_a_member() {
+    let fx = fixture();
+    let (mut store, _) = bound(&fx.path);
+    let before = written(&store);
+    assert_eq!(
+        steward_issue(&mut store, 1, 1, steward(), 8).expect_err("refused"),
+        InvitationError::SelfInvitation,
+        "a steward that is no member"
+    );
+    assert_eq!(written(&store), before, "nothing written");
+
+    reserved(&mut store, 50, did(50));
+    reserved(&mut store, 51, did(51));
+    let member = store.member(did(51)).expect("read").expect("a member");
+    store
+        .mark_provisioned(did(51), member.operation_id(), at(12))
+        .expect("provisioned");
+    store
+        .suspend_member(&mutation(52, admin(), 13), did(51), |_| ok())
+        .expect("suspended");
+    reserved(&mut store, 55, steward());
+
+    let before = written(&store);
+    assert_eq!(
+        steward_issue(&mut store, 2, 2, steward(), 8).expect_err("refused"),
+        InvitationError::SelfInvitation,
+        "a steward that is a member"
+    );
+    for (event, subject) in [(3, did(50)), (4, did(51))] {
+        assert_eq!(
+            steward_issue(&mut store, event, event, subject, 8).expect_err("refused"),
+            InvitationError::SubjectIsMember,
+            "{subject}"
+        );
+    }
+    assert_eq!(written(&store), before, "nothing written");
 }

@@ -159,6 +159,9 @@ fn ft45_each_refusal_exits_with_the_nodes_code() {
     assert_no_secrets(&refused, OPERATOR_SECRET_HEX);
     for (status, code, want) in [
         (409, "no_capacity", exit::NO_CAPACITY),
+        (403, "self_invitation", exit::SELF_INVITATION),
+        (409, "subject_removed", exit::SUBJECT_REMOVED),
+        (409, "subject_is_member", exit::SUBJECT_IS_MEMBER),
         (403, "invitations_disabled", exit::INVITATIONS_DISABLED),
         (409, "pod_data_present", exit::POD_DATA_PRESENT),
         (409, "workspace_present", exit::WORKSPACE_PRESENT),
@@ -180,6 +183,15 @@ fn ft45_each_refusal_exits_with_the_nodes_code() {
         assert_no_secrets(&run, OPERATOR_SECRET_HEX);
     }
     assert_eq!(exit::NO_CAPACITY, 60, "a stable code");
+    assert_eq!(
+        (
+            exit::SELF_INVITATION,
+            exit::SUBJECT_REMOVED,
+            exit::SUBJECT_IS_MEMBER
+        ),
+        (61, 62, 63),
+        "stable codes"
+    );
 }
 
 /// FT45: a lifetime over seven days is refused before anything is sent;

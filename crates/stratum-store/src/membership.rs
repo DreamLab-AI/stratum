@@ -507,8 +507,14 @@ impl Store {
     ///   issuer and the audit record's actor, and the audit detail carries
     ///   `via: steward`. Whether the actor is a steward is the caller's
     ///   check, against the running configuration; the store keeps no list;
-    /// - after the replay check, the expiry and the identifier, and before
-    ///   the pod data and workspace checks, the free capacity: the members
+    /// - right after the replay check, the subject (FT72, FT73): the
+    ///   actor's own key is [`InvitationError::SelfInvitation`]; a key the
+    ///   administrator ended, `removed` or `cancelled`, is
+    ///   [`InvitationError::SubjectRemoved`], whatever pod data or workspace
+    ///   is left, since only the administrator admits it again; any other
+    ///   key with a member row is [`InvitationError::SubjectIsMember`];
+    /// - after the expiry and the identifier, and before the workspace
+    ///   check, the free capacity: the members
     ///   holding a slot (the states `membership.max_tenants` counts) plus
     ///   the invitations still `issued` and unexpired at [`Mutation::now`],
     ///   from any issuer, must be fewer than `max_tenants`, or the issue is
@@ -517,14 +523,20 @@ impl Store {
     ///   for the last free slot cannot both have it. Two invitations for
     ///   one subject count twice.
     ///
+    /// The pod data check never refuses a steward: it concerns only a key
+    /// that has left, which is [`InvitationError::SubjectRemoved`] first.
+    ///
     /// A resend of a committed issue gets its stored response even when the
     /// node is full by then: the replay check comes first.
     ///
     /// # Errors
     ///
+    /// [`InvitationError::SelfInvitation`],
+    /// [`InvitationError::SubjectRemoved`],
+    /// [`InvitationError::SubjectIsMember`],
     /// [`InvitationError::AlreadyExpired`],
     /// [`InvitationError::DuplicateInvitation`],
-    /// [`InvitationError::NoCapacity`], [`InvitationError::PodDataPresent`],
+    /// [`InvitationError::NoCapacity`],
     /// [`InvitationError::WorkspacePresent`],
     /// [`InvitationError::OperationConflict`] and
     /// [`InvitationError::Database`].
@@ -579,7 +591,22 @@ impl Store {
             Issuer::Administrator => {
                 require_administrator(&tx, mutation).map_err(AdminRefusal::into_invitation_error)?
             }
-            Issuer::Steward { .. } => mutation.actor(),
+            Issuer::Steward { .. } => {
+                // A steward's power is to fill free slots with new keys
+                // (FT72, FT73): never its own key, never a key whose
+                // membership the administrator ended (only the
+                // administrator admits it again), never a member. Decided
+                // before the capacity, so the answer names the key's case.
+                if new.subject == mutation.actor() {
+                    return Err(InvitationError::SelfInvitation);
+                }
+                match &existing {
+                    Some(_) if departed => return Err(InvitationError::SubjectRemoved),
+                    Some(_) => return Err(InvitationError::SubjectIsMember),
+                    None => {}
+                }
+                mutation.actor()
+            }
         };
         if new.expires_at <= mutation.now() {
             return Err(InvitationError::AlreadyExpired);

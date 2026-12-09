@@ -77,6 +77,7 @@ Exit codes:
   58  schedule_too_frequent or schedule_fixed (the schedule runs too often, or cannot be changed to what was asked; nothing stored)
   59  member_limit (the member holds the most installations the node allows; nothing stored)
   60  no_capacity (steward invite: no free capacity; nothing stored)
+  61  self_invitation        62  subject_removed       63  subject_is_member
   64  invalid command line
 
 Server errors are printed as `code: message`.";

@@ -19,12 +19,16 @@
 //! 5. `membership.invitations_enabled` false: 403 `invitations_disabled`;
 //! 6. `expires_in` outside 60 to `membership.steward_invitation_ttl_secs`:
 //!    400. Omitted, the invitation lives that long;
-//! 7. in one store transaction, the free capacity (409 `no_capacity`, with
-//!    nothing written), then the pod data and workspace checks of the
-//!    administrator's issue (409 `pod_data_present`, 409
-//!    `workspace_present`), then the invitation, with the steward as its
-//!    issuer, and an `invitation.issued` audit record naming the steward as
-//!    actor with `via: steward`.
+//! 7. in one store transaction, with nothing written on any refusal: the
+//!    subject, which must not be the steward's own key (403
+//!    `self_invitation`), a key whose membership the administrator ended,
+//!    removed or cancelled, whatever pod data is left (409
+//!    `subject_removed`: only the administrator admits it again), or a key
+//!    that is a member in any other state (409 `subject_is_member`); the
+//!    free capacity (409 `no_capacity`); the workspace check of the
+//!    administrator's issue (409 `workspace_present`); then the invitation,
+//!    with the steward as its issuer, and an `invitation.issued` audit
+//!    record naming the steward as actor with `via: steward`.
 //!
 //! The answer is 201 `{invitation, subject, expires_at, origin, node,
 //! join_url}`, where `join_url` is `<origin>/#/join/<invitation>`, and is
@@ -77,8 +81,10 @@ fn not_a_steward() -> ApiError {
 
 fn refusal(err: InvitationError) -> ApiError {
     match err {
+        InvitationError::SelfInvitation => ApiError::self_invitation(),
+        InvitationError::SubjectRemoved => ApiError::subject_removed(),
+        InvitationError::SubjectIsMember => ApiError::subject_is_member(),
         InvitationError::NoCapacity { .. } => ApiError::no_capacity(),
-        InvitationError::PodDataPresent => ApiError::pod_data_present(),
         InvitationError::WorkspacePresent => workspace_present(),
         InvitationError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")
