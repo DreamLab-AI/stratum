@@ -57,6 +57,7 @@ impl fmt::Debug for SecretRef {
 pub struct Config {
     node_name: String,
     canonical_origin: Option<String>,
+    browser_origins: Vec<String>,
     listen_address: SocketAddr,
     state_dir: PathBuf,
     backup_dir: PathBuf,
@@ -101,6 +102,7 @@ impl Config {
         Ok(Self {
             node_name: v.str("node.name")?.to_owned(),
             canonical_origin: non_empty(v.str("node.canonical_origin")?),
+            browser_origins: v.list("node.browser_origins")?.to_vec(),
             listen_address: rules::parse_loopback(listen).map_err(|msg| {
                 ValidationError::at(ValidationErrorKind::InvalidValue, "listen.address", msg)
             })?,
@@ -140,6 +142,13 @@ impl Config {
     /// Returns `node.canonical_origin`, or `None` while it is empty.
     pub fn canonical_origin(&self) -> Option<&str> {
         self.canonical_origin.as_deref()
+    }
+
+    /// Returns `node.browser_origins`: the browser origins, besides the
+    /// canonical one, whose pages may call pod, admission and steward
+    /// routes. Empty when the feature is off.
+    pub fn browser_origins(&self) -> &[String] {
+        &self.browser_origins
     }
 
     /// Returns `listen.address`, which is always a loopback address.

@@ -215,9 +215,8 @@ pub(crate) fn analyse(doc: &DocumentMut) -> Analysis {
         values.push(value);
     }
 
-    if let Some(e) = check_cross_field(&values, &errors) {
-        errors.push(e);
-    }
+    let cross = check_cross_field(&values, &errors);
+    errors.extend(cross);
     Analysis { values, errors }
 }
 
@@ -288,12 +287,10 @@ fn check_unknown_in_table(section: &str, table: &dyn TableLike, errors: &mut Vec
 }
 
 /// Applies cross-field rules to fields that are individually valid. A field
-/// that already has an error is skipped so it is reported once.
-fn check_cross_field(
-    values: &[Option<Value>],
-    errors: &[ValidationError],
-) -> Option<ValidationError> {
-    let clean = |path: &str| -> Option<&str> {
+/// that already has an error is skipped so it is reported once. Each rule is
+/// judged on its own, so one conflict does not hide another.
+fn check_cross_field(values: &[Option<Value>], errors: &[ValidationError]) -> Vec<ValidationError> {
+    let clean = |path: &str| -> Option<&Value> {
         if errors.iter().any(|e| e.path() == Some(path)) {
             return None;
         }
@@ -301,13 +298,31 @@ fn check_cross_field(
             .index_of(path)
             .and_then(|i| values.get(i))
             .and_then(Option::as_ref)
-            .and_then(Value::as_str)
     };
-    let state = clean("storage.state_dir")?;
-    let backup = clean("storage.backup_dir")?;
-    rules::distinct_dirs(state, backup)
-        .err()
-        .map(|msg| ValidationError::at(ValidationErrorKind::Conflict, "storage.backup_dir", msg))
+    let text = |path: &str| clean(path).and_then(Value::as_str);
+    let mut found = Vec::new();
+    if let (Some(state), Some(backup)) = (text("storage.state_dir"), text("storage.backup_dir")) {
+        if let Err(msg) = rules::distinct_dirs(state, backup) {
+            found.push(ValidationError::at(
+                ValidationErrorKind::Conflict,
+                "storage.backup_dir",
+                msg,
+            ));
+        }
+    }
+    if let (Some(canonical), Some(origins)) = (
+        text("node.canonical_origin"),
+        clean("node.browser_origins").and_then(Value::as_string_list),
+    ) {
+        if let Err(msg) = rules::browser_origins_beside(canonical, origins) {
+            found.push(ValidationError::at(
+                ValidationErrorKind::Conflict,
+                "node.browser_origins",
+                msg,
+            ));
+        }
+    }
+    found
 }
 
 #[cfg(test)]

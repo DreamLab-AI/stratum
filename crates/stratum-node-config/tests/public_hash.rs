@@ -42,6 +42,7 @@ membership.invitation_ttl_secs = 604800
 membership.invitations_enabled = true
 membership.max_tenants = 8
 membership.removal_grace_days = 30
+node.browser_origins = []
 node.canonical_origin = \"\"
 node.name = \"stratum\"
 runner.max_concurrent_jobs = 4
@@ -93,7 +94,7 @@ fn public_hash_of_the_defaults_is_pinned() {
 }
 
 const PINNED_DEFAULT_HASH: &str =
-    "a886e584e39cc93c69068c14cfca842569a6d576b6ec9b052db24c163dab60f9";
+    "9f18914fd4692847f38bfaa27c9706165b34381032e2ed483bf869e00d19490f";
 
 #[test]
 fn secret_reference_is_excluded_from_view_and_hash() {
@@ -152,6 +153,10 @@ fn changing_any_public_field_changes_the_hash() {
         Change::new("limits.installations_per_tenant", 4),
         Change::new("limits.job_min_interval_secs", 3600),
         Change::new("runner.max_concurrent_jobs_per_tenant", 1),
+        Change::new(
+            "node.browser_origins",
+            Value::from(vec!["https://forum.example".to_owned()]),
+        ),
     ];
     let public_fields = schema().fields().filter(|f| !f.is_secret_ref()).count();
     assert_eq!(changes.len(), public_fields, "one change per public field");

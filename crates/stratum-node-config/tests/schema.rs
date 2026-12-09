@@ -49,6 +49,7 @@ fn step_one_field_set_and_classes() {
         [
             ("node.name", ApplyClass::Live),
             ("node.canonical_origin", ApplyClass::Redeploy),
+            ("node.browser_origins", ApplyClass::Live),
             ("listen.address", ApplyClass::Restart),
             ("storage.state_dir", ApplyClass::Restart),
             ("storage.backup_dir", ApplyClass::Restart),

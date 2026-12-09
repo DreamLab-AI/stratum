@@ -35,6 +35,26 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// ```
 pub const MAX_BACKUP_RECIPIENTS: usize = 32;
 
+/// The largest number of entries `node.browser_origins` may hold: 8.
+///
+/// Each entry is a browser origin whose pages may call the node's pod,
+/// admission and steward routes. The list is short on purpose: every entry
+/// is a site trusted to run script with a member's key in the page.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_config::{schema, Value, MAX_BROWSER_ORIGINS};
+///
+/// let field = schema().field("node.browser_origins").expect("field exists");
+/// let many: Vec<String> = (0..=MAX_BROWSER_ORIGINS)
+///     .map(|i| format!("https://forum{i}.example"))
+///     .collect();
+/// let err = field.validate(&Value::from(many)).unwrap_err();
+/// assert_eq!(err.message(), "must hold at most 8 origins, found 9");
+/// ```
+pub const MAX_BROWSER_ORIGINS: usize = 8;
+
 /// When a changed field takes effect.
 ///
 /// The variants are ordered from least to most disruptive, so the strictest
@@ -443,6 +463,22 @@ static FIELDS: &[FieldDescriptor] = &[
             is written in brackets in its canonical RFC 5952 form, such as [2001:db8::1].",
         apply_class: ApplyClass::Redeploy,
         rule: Some(rules::canonical_origin),
+    },
+    FieldDescriptor {
+        path: "node.browser_origins",
+        value_type: ValueType::StringList,
+        default: StaticDefault::List(&[]),
+        description: "Browser origins, other than the node's own, whose pages may call the \
+            node's pod, admission and steward routes, such as https://forum.example. The \
+            gate answers their preflight requests itself and names the calling origin in \
+            Access-Control-Allow-Origin; it never allows credentials and never answers \
+            with *. Every request is still authenticated by its signature. Each entry must \
+            pass the node.canonical_origin rule (https:// only, a lowercase host, an \
+            optional non-default port, no path, query, fragment or trailing slash) and \
+            differ from node.canonical_origin; null, * and wildcards are refused. At most 8 \
+            entries, none twice. Empty, the default, turns the feature off.",
+        apply_class: ApplyClass::Live,
+        rule: Some(rules::browser_origins),
     },
     FieldDescriptor {
         path: "listen.address",

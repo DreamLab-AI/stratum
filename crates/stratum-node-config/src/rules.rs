@@ -4,7 +4,7 @@
 use std::net::{Ipv6Addr, SocketAddr};
 
 use crate::recipient;
-use crate::schema::MAX_BACKUP_RECIPIENTS;
+use crate::schema::{MAX_BACKUP_RECIPIENTS, MAX_BROWSER_ORIGINS};
 use crate::value::Value;
 
 /// Longest accepted `node.name`, in characters.
@@ -91,6 +91,44 @@ pub(crate) fn canonical_origin(value: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `node.browser_origins`: at most [`MAX_BROWSER_ORIGINS`] entries, each a
+/// non-empty origin that passes the `node.canonical_origin` rule (so
+/// `https://` only, a lowercase host, no path, and never `null`, `*` or a
+/// wildcard), and no entry twice. The count is checked first.
+pub(crate) fn browser_origins(value: &Value) -> Result<(), String> {
+    let list = value.as_string_list().unwrap_or_default();
+    if list.len() > MAX_BROWSER_ORIGINS {
+        return Err(format!(
+            "must hold at most {MAX_BROWSER_ORIGINS} origins, found {}",
+            list.len()
+        ));
+    }
+    for (i, origin) in list.iter().enumerate() {
+        if origin.is_empty() {
+            return Err(format!("entry {} must not be empty", i + 1));
+        }
+        canonical_origin(&Value::from(origin.as_str()))
+            .map_err(|msg| format!("entry {} {msg}", i + 1))?;
+        if list[..i].contains(origin) {
+            return Err(format!("entry {} repeats an earlier entry", i + 1));
+        }
+    }
+    Ok(())
+}
+
+/// The cross-field rule between `node.browser_origins` and
+/// `node.canonical_origin`: the node's own origin is never listed, since a
+/// request from it is same-origin already.
+pub(crate) fn browser_origins_beside(canonical: &str, origins: &[String]) -> Result<(), String> {
+    match origins.iter().position(|o| o == canonical) {
+        Some(i) => Err(format!(
+            "entry {} must differ from node.canonical_origin",
+            i + 1
+        )),
+        None => Ok(()),
+    }
 }
 
 /// A lowercase DNS name or IPv4 literal: dot-separated labels of 1 to 63
