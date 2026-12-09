@@ -502,14 +502,86 @@ build_compose() { # KIND -> compose_cmd
     compose_cmd+=(--env-file "${FILES[$SEL]}")
 }
 
-# The first word of the Compose arguments that is not an option.
-compose_subcommand() {
-    local a
-    for a in "$@"; do [[ $a == -* ]] || { printf '%s' "$a"; return 0; }; done
+# Compose options that choose the files, project or profile: the instance
+# file sets them, so the caller may not, before the subcommand or after it
+# (Compose accepts its global options after the subcommand too).
+COMPOSE_RESERVED_LONG=" --file --project-name --env-file --profile --project-directory "
+# Options of `exec` and `run` the wrapper knows, so that it can find the
+# service name, after which the arguments are the container's command and
+# not read. Any other option to exec or run is refused.
+EXEC_RUN_BOOL=" -d --detach -T --no-TTY --privileged -i --interactive -t --tty --rm --no-deps --service-ports
+    --use-aliases --quiet-pull --remove-orphans --build --no-build --dry-run "
+EXEC_RUN_VALUE=" -e --env -u --user -w --workdir --index -l --label --name -v --volume --entrypoint --cap-add
+    --cap-drop --env-from-file --pull -p --publish "
+
+SUB=''
+# Checks the Compose arguments and sets SUB to the subcommand. The subcommand
+# must come first, so it is always the word the loopback check sees; an
+# option before it (--profile x up) would otherwise hide `up` from that check.
+check_compose_args() { # ARGS...
+    local a name val short expect_val=0 prev=''
+    SUB=${1:-}
+    [[ -n $SUB && $SUB != -* ]] ||
+        die "the Compose subcommand must come first (got '$SUB'); -f, -p, --env-file and --profile come from ${FILES[$SEL]}"
+    shift
+    for a in "$@"; do
+        if ((expect_val)); then
+            expect_val=0
+            # run --publish adds a port outside the resolved configuration.
+            if [[ $prev == -p || $prev == --publish ]] && [[ $a != 127.0.0.1:* ]]; then
+                die "$SUB $prev $a: a published port must be 127.0.0.1:<host port>:<container port>"
+            fi
+            continue
+        fi
+        [[ $a == -- ]] && return 0
+        if [[ $a != -* ]]; then
+            # exec and run: the first word is the service; the rest is its command.
+            [[ $SUB == exec || $SUB == run ]] && return 0
+            continue
+        fi
+        name=${a%%=*}
+        val=''
+        [[ $a == *=* ]] && val=${a#*=}
+        if [[ $name == --* ]]; then
+            [[ $COMPOSE_RESERVED_LONG != *" $name "* ]] ||
+                die "$SUB $name: this comes from ${FILES[$SEL]}; change it there"
+        else
+            # Short options, alone or clustered (-dT). -p is --project-name
+            # everywhere but run (--publish); -f is --file everywhere but
+            # logs (--follow) and rm (--force).
+            short=${name#-}
+            if [[ $short == *p* && $SUB != run ]] || [[ $short == *p?* && $SUB == run ]]; then
+                die "$SUB $a: -p is --project-name here, which comes from ${FILES[$SEL]}"
+            fi
+            if [[ $short == *f* && $SUB != logs && $SUB != rm ]]; then
+                die "$SUB $a: -f is --file here, which comes from ${FILES[$SEL]}"
+            fi
+        fi
+        if [[ $SUB == exec || $SUB == run ]]; then
+            if [[ $EXEC_RUN_VALUE == *" $name "* ]]; then
+                if [[ -n $val || $a == *=* ]]; then
+                    if [[ $name == -p || $name == --publish ]] && [[ $val != 127.0.0.1:* ]]; then
+                        die "$SUB $a: a published port must be 127.0.0.1:<host port>:<container port>"
+                    fi
+                else expect_val=1; prev=$name; fi
+            elif [[ $name != --* && ${#name} -gt 2 ]]; then
+                # A cluster of known boolean short options (-it, -dT).
+                local c
+                for ((c = 1; c < ${#name}; c++)); do
+                    [[ $EXEC_RUN_BOOL == *" -${name:c:1} "* ]] ||
+                        die "$SUB $a: option -${name:c:1} is not one the wrapper knows for $SUB; give options separately"
+                done
+            elif [[ $EXEC_RUN_BOOL != *" $name "* ]]; then
+                die "$SUB $a: not an option the wrapper knows for $SUB (it must find the service name to check the rest)"
+            fi
+        fi
+    done
+    ((expect_val == 0)) || die "$SUB $prev: missing its value"
+    return 0
 }
 
 do_compose() { # KIND ARGS...
-    local kind=$1 u sock sub out bad
+    local kind=$1 u sock out bad
     shift
     [[ $# -ge 1 ]] || die "$kind needs docker compose arguments, such as 'up -d' or 'ps'"
     if [[ $kind == node ]]; then
@@ -517,10 +589,10 @@ do_compose() { # KIND ARGS...
     else
         u=$(get "$SEL" STRATUM_TENANT_USER); sock=$(get "$SEL" STRATUM_TENANT_DOCKER_SOCKET)
     fi
+    check_compose_args "$@"
     build_compose "$kind"
     cd -- "$compose_dir"
-    sub=$(compose_subcommand "$@")
-    if [[ $STARTING_SUBCOMMANDS == *" $sub "* ]]; then
+    if [[ $STARTING_SUBCOMMANDS == *" $SUB "* ]]; then
         out=$(as_user run "$u" "$sock" "${compose_cmd[@]}" config) ||
             { printf '%s: docker compose config failed for %s; nothing was started\n' "$PROG" "${FILES[$SEL]}" >&2; exit 1; }
         bad=$(loopback_only <<<"$out")

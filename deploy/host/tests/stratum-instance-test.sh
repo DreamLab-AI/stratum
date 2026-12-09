@@ -401,6 +401,51 @@ if expect_rc "undo --host with a shared tenant daemon" 1 && expect_err_has "undo
     pass "host undo --host is refused while another instance shares the tenant user"
 fi
 
+# FT54: the loopback check cannot be skipped. The subcommand must come
+# first, and the caller can supply no -f, -p, --env-file or --profile, which
+# would change the files or project; run --publish only on 127.0.0.1.
+
+guard_refuses() { # WRAPPER_ARGS...
+    local name="guard refuses: ${*:3}"
+    reset
+    run_wrapper "$@"
+    if expect_rc "$name" 2 && [[ ! -s $LOG ]]; then pass "$name"
+    elif [[ $RC == 2 ]]; then fail "$name" "ran: $(cat "$LOG")"; fi
+}
+guard_refuses forum node --profile x up -d
+guard_refuses forum node -f "$T/open.yml" up -d
+guard_refuses forum node --dry-run up -d
+guard_refuses forum node up -d --file "$T/open.yml"
+guard_refuses forum node up -d --file="$T/open.yml"
+guard_refuses forum node up -d -f "$T/open.yml"
+guard_refuses forum node up -d -p other
+guard_refuses forum node up -dp other
+guard_refuses forum node up -d --project-name=other
+guard_refuses forum node up -d --env-file "$T/other.env"
+guard_refuses forum node up -d --profile x
+guard_refuses forum node ps --project-directory /tmp
+guard_refuses forum tenant up -d --profile x
+guard_refuses forum node run -p 0.0.0.0:7999:7460 node
+guard_refuses forum node run --publish=7999:7460 node
+guard_refuses forum node run -dp 7999:7460 node
+guard_refuses forum node run --some-new-option x node
+guard_refuses forum node exec -Tx node stratum status
+
+guard_allows() { # WRAPPER_ARGS... (the last compose call ends with these arguments)
+    local name="guard allows: ${*:3}"
+    reset
+    run_wrapper "$@"
+    if expect_rc "$name" 0 && [[ $(tail -n1 "$LOG") == *" --env-file $INST/forum.env ${*:3}" ]]; then pass "$name"
+    elif [[ $RC == 0 ]]; then fail "$name" "log: $(cat "$LOG")"; fi
+}
+guard_allows forum node logs -f node
+guard_allows forum node rm -f -s node
+guard_allows forum node exec -T node stratum status --file x -p y
+guard_allows forum node exec -it -e A=1 --user 0 node sh
+guard_allows forum node run --rm -p 127.0.0.1:7999:7460 node stratum --profile z
+guard_allows forum node cp node:/var/lib/stratum/state/bootstrap-token -
+guard_allows forum node up -d --wait
+
 # ---------------------------------------------------------------------------
 # A passed-through command's exit status comes back unchanged, with no
 # "unexpected failure" message (that is for the wrapper's own faults).

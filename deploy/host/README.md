@@ -351,6 +351,19 @@ How the wrapper runs Compose:
   configuration with `docker compose … config`. It starts nothing if any
   service publishes a port on an address other than `127.0.0.1`, or uses
   `network_mode: host`, whatever an override file says.
+- So that this check cannot be skipped or pointed at other files, the wrapper
+  refuses (exit 2, nothing run):
+  - any option before the subcommand (`node --profile x up -d`, which would
+    hide `up` from the check);
+  - `--file`, `--project-name`, `--env-file`, `--profile` and
+    `--project-directory` anywhere, since Compose also reads them after the
+    subcommand;
+  - `-p` anywhere but `run`, and `-f` anywhere but `logs` (follow) and `rm`
+    (force), alone or in a cluster such as `-dp`;
+  - for `run`, a `-p`/`--publish` not of the form `127.0.0.1:…`;
+  - for `exec` and `run`, an option the wrapper does not know, because it must
+    find the service name. The words after the service name are the
+    container's command and are not read.
 
 Options passed to `stratum-host.sh` by `host`:
 
@@ -371,6 +384,17 @@ The host-wide inputs are passed through, as options or environment variables,
 exactly as for this script alone: `--rootless-extras`, `--slirp4netns` and
 their SHA-256, `--image`, `--rootful-socket`, `--tenant-shell`, `--dry-run`,
 `--host` and `--delete-slots-with-tenant-data`.
+
+> **Warning: undo an instance only through the wrapper.** In this release,
+> the image records in the state file (`image host <id>`) name no tenant user.
+> `stratum-host.sh undo --host` removes those image IDs from the daemon of
+> whatever `--tenant-user` it is given. Image IDs are content hashes, so both
+> tenant daemons hold the same ones. Run by hand with one node's
+> `--state-dir` and the other node's `--tenant-user`, it deletes the other
+> node's unused job and workspace images. `stratum-instance <instance> host
+> undo` always takes both from the same instance file and refuses them on its
+> command line. Never call `stratum-host.sh undo` directly on a host with
+> more than one instance file.
 
 `host undo --host` is refused while another instance file names the same
 tenant user. With a shared tenant daemon, the images and daemon items that one
