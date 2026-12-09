@@ -31,8 +31,9 @@ The scope document says the guide "proposes field values" and "never sees the bo
 | `runner.max_concurrent_jobs`, `runner.max_concurrent_jobs_per_tenant` | `backup.age_recipients`: who can decrypt a backup |
 | | `secrets.pod_admin_key_ref`: a secret reference |
 | | `federation.egress_enabled`: whether the node connects to other nodes |
+| | `node.browser_origins` (forum tier): which other sites' pages may act in the browser with members' keys |
 
-The list is by path, not by section, so a field added to the schema later is reserved until someone decides otherwise. The three fields the first slice of [Step 4f](step-4f.md) adds were placed among the guided ones when they were added: they are limits on capacity, as their neighbours are.
+The list is by path, not by section, so a field added to the schema later is reserved until someone decides otherwise. The three fields the first slice of [Step 4f](step-4f.md) adds were placed among the guided ones when they were added: they are limits on capacity, as their neighbours are. `node.browser_origins`, added by the [forum tier](forum-tier.md), was placed among the reserved ones: it decides which sites are trusted with members' keys.
 
 ## The description
 

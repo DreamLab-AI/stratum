@@ -83,6 +83,10 @@ const RESERVED: &[(&str, &str)] = &[
         "it is the origin every pod URL and signed request is bound to",
     ),
     (
+        "node.browser_origins",
+        "it decides which other sites' pages may act in the browser with members' keys",
+    ),
+    (
         "listen.address",
         "it decides where the administrative API listens",
     ),
