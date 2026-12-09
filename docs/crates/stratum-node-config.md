@@ -102,7 +102,7 @@ One setting, `live` and public, so it changes the public configuration hash (the
 |---|---|---|---|
 | `node.browser_origins` | at most `MAX_BROWSER_ORIGINS` (8) entries; each passes the `node.canonical_origin` rule (`https://` only, lower-case host, optional non-default port, no path, query, fragment or trailing slash), none twice, none equal to `node.canonical_origin` | empty | Pages on these origins may call the node's pod and admission routes; the gate answers their preflights |
 
-Accessor: `Config::browser_origins`. The rule refuses `null`, `*`, wildcards, the empty string and plain `http://`, each naming the entry's position. Cross-field rules are now judged one by one, so the storage-directory conflict and the browser-origin conflict are both reported when both occur; before, only the storage rule existed.
+Accessor: `Config::browser_origins`. The rule refuses `null`, `*`, wildcards, the empty string and plain `http://`, each naming the entry's position. Since review FT-1 (L3) the origin and list rules are `stratum_node_core::check_https_origin` and `check_browser_origins`, the functions the gate decides a directory's list by; the crate now depends on `stratum-node-core` for them, and its messages are unchanged. Cross-field rules are now judged one by one, so the storage-directory conflict and the browser-origin conflict are both reported when both occur; before, only the storage rule existed.
 
 ## Forum tier additions (S2: steward invitations)
 

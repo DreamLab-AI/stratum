@@ -254,13 +254,14 @@ async fn ft10_a_steward_preflight_lists_post_and_answers_carry_cors_fields() {
     );
 }
 
-/// FT46: a steward who is not a member gains nothing at the gate: its
-/// signed requests to a pod are 403 at decision 6, to a tenant route 403,
-/// and the administrator's routes are no route at all (404).
+/// FT46: a steward who is not a member gains nothing at the gate, though
+/// the directory lists it as a steward: its signed requests to a pod are
+/// 403 at decision 6, to a tenant route 403, and the administrator's
+/// routes are no route at all (404).
 #[tokio::test]
 async fn ft46_a_steward_who_is_no_member_gains_nothing_else() {
-    let h = Harness::start().await;
-    let steward = key(0x44);
+    let h = Harness::start_with(|o| o, |d| d.stewards = Some(vec![pk(&steward())])).await;
+    let steward = steward();
     let pod = format!("/pods/{}/", pk(&h.a));
     let r = send(h.addr, &h.signed_get(&steward, &pod)).await;
     assert_eq!(r.status, 403, "pod: decision 6");
@@ -290,8 +291,7 @@ async fn ft46_a_steward_who_is_no_member_gains_nothing_else() {
         h.controller.tenant_requests().is_empty(),
         "nothing reached the controller"
     );
-    // A directory change does not make a steward of anyone: the gate holds
-    // no steward list.
+    // A later directory, still listing the steward, makes no member of it.
     apply(&h, |d| d.admission_per_minute = 31).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let r = send(h.addr, &h.signed_get(&steward, &pod)).await;
@@ -325,6 +325,13 @@ async fn ft75_strangers_cannot_spend_a_stewards_window() {
         let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
         assert_eq!(r.status, 403, "no steward");
         assert_eq!(r.error_code(), "forbidden", "code");
+        // The controller's body for a signer it does not list (FT33), byte
+        // for byte, so a key is answered alike wherever it is refused.
+        assert_eq!(
+            r.body,
+            br#"{"error":{"code":"forbidden","message":"signer is not a steward of this node"}}"#,
+            "one body"
+        );
         // The steward's key, signed over another body: does not verify.
         let forged = sign(&first, "POST", STEWARD, Some(b"{}"), h.now());
         let r = send(h.addr, &post(STEWARD, Some(&forged), body, "")).await;
@@ -354,4 +361,27 @@ async fn ft75_strangers_cannot_spend_a_stewards_window() {
     let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
     assert_eq!(r.status, 200, "another steward has its own window");
     assert_eq!(h.controller.tenant_requests().len(), 2, "two forwarded");
+}
+
+/// FT75: the gate checks a steward's signature freshness aside. A request
+/// signed by a listed steward and sent after the signing window is
+/// forwarded, so the controller can answer a resend of a committed event
+/// with its stored response (FT32) or refuse it as stale (FT34); a stale
+/// request whose signature does not verify is still 401 at the gate.
+#[tokio::test]
+async fn ft75_a_stale_steward_request_that_verifies_reaches_the_controller() {
+    let h = Harness::start_with(|o| o, |d| d.stewards = Some(vec![pk(&steward())])).await;
+    let body = br#"{"node":"x"}"#;
+    let stale = signed(body, "", h.now());
+    let forged = {
+        let auth = sign(&steward(), "POST", STEWARD, Some(b"{}"), h.now());
+        post(STEWARD, Some(&auth), body, "")
+    };
+    h.clock.advance(120);
+    let r = send(h.addr, &stale).await;
+    assert_eq!(r.status, 200, "forwarded for the controller to decide");
+    assert_eq!(h.controller.tenant_requests().len(), 1, "one forwarded");
+    let r = send(h.addr, &forged).await;
+    assert_eq!(r.status, 401, "stale and not matching its body");
+    assert_eq!(h.controller.tenant_requests().len(), 1, "still one");
 }

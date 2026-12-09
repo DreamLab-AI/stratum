@@ -35,7 +35,9 @@ environment or secret resolution.
 - **Browser origins.** `node.browser_origins` (default empty, applied
   live): at most `MAX_BROWSER_ORIGINS` (8) `https://` origins, each under the
   `node.canonical_origin` rule and none equal to it, whose pages a node lets
-  call its pod and admission routes. `Config::browser_origins`.
+  call its pod, admission and steward routes. `Config::browser_origins`.
+  The rule is `stratum_node_core::check_browser_origins`, which the gate
+  applies to its directory too.
 - **Stewards.** `membership.stewards` (default empty, live): at most
   `MAX_STEWARDS` (4) x-only keys, 64 lower-case hex digits each, checked to
   be points on secp256k1 with `k256`, that may issue invitations within the

@@ -245,6 +245,13 @@ fn ft33_anyone_not_listed_gets_one_403_body() {
         bodies.windows(2).all(|w| w[0] == w[1]),
         "one body: {bodies:?}"
     );
+    // The gate's own refusal of a key it does not list carries the same
+    // bytes (FT75, `steward::ft75_strangers_cannot_spend_a_stewards_window`).
+    assert_eq!(
+        bodies[0],
+        r#"{"error":{"code":"forbidden","message":"signer is not a steward of this node"}}"#,
+        "the body the gate gives too"
+    );
     assert_eq!(written(&node), before, "nothing written");
 }
 
