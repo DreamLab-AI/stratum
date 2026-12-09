@@ -74,7 +74,9 @@ Removing a worker ends its tmux sessions and its processes and empties `/tmp` an
 
 ## What the operator must do
 
-1. **Write the file outside `/etc` and `/run`**, for instance `/srv/stratum/project-mounts.toml`. The rootless tenant daemon keeps private copies of both, made when it started, and cannot bind a file written there afterwards. Make it owned by root, mode 0644 or 0600 (`chown root:root`, `chmod 0644`), in a directory that only root can write, as must be every directory above it.
+1. **Write the file outside `/etc` and `/run`**, for instance `/srv/stratum/project-mounts.toml`. The rootless tenant daemon keeps private copies of both, made when it started, and cannot bind a file written there afterwards. Make it owned by root, mode `0644` (`chown root:root`, `chmod 0644`), in a directory that only root can write, as must be every directory above it.
+   - **Not `0600`.** Under a rootless daemon the runner reads the file as the tenant user, which is not host root, so a `0600` file is unreadable to it and the runner refuses to start.
+   - **What `0644` exposes.** The file holds no secret: member keys (`did:nostr:`, public keys), host paths, destinations and modes. Every account on the host can read it, so every local user can learn which member is granted which host directory, read-only or read-write. If that mapping is itself sensitive, `chown root:<the tenant user's primary group>` with `chmod 0640` should also be readable to the runner, which runs as uid and gid 0 in the tenant daemon's namespace, that is, as the tenant user and its group. The runner's own checks accept that mode. This has not been run on a host.
 2. **Check it on the host, as root,** giving it the runner's own path flags with the same values as the tenant env file: `--lease-bridge` and each `--workspace-*` path flag the runner gets (`--workspace-source`, `--workspace-egress-socket`, `--workspace-memory-dir`, `--workspace-gateway-dir`, `--workspace-telemetry-dir`, `--workspace-sidecar-dir`, `--workspace-skills-dir`, `--workspace-floor-file`, `--workspace-cache-root`, `--workspace-auth-root`, `--workspace-member-skills-root`):
 
    ```

@@ -2,8 +2,10 @@
 # bound into one member's interactive workspace each. The runner reads this
 # file once at start and refuses to start on any fault, naming the entry.
 #
-# Keep it outside /etc and /run, owned by root, mode 0644 or 0600, and check
-# it on the host before recreating the runner:
+# Keep it outside /etc and /run, owned by root, mode 0644 (not 0600: under a
+# rootless daemon the runner reads it as the tenant user, not as host root;
+# it holds member keys and paths, no secret), and check it on the host before
+# recreating the runner:
 #   stratum-runner check-project-mounts --file /srv/stratum/project-mounts.toml \
 #     [the runner's --lease-bridge and --workspace-* path flags]
 #

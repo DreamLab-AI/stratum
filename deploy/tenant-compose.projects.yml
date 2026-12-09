@@ -18,8 +18,10 @@
 #                                       /run (the rootless daemon keeps its own
 #                                       copy of both and cannot bind a file
 #                                       written there later), root-owned, mode
-#                                       0644 or 0600, in a directory only root
-#                                       writes. The defaults file also passes
+#                                       0644 (0600 is unreadable to the runner
+#                                       under a rootless daemon), in a
+#                                       directory only root writes. The
+#                                       defaults file also passes
 #                                       it to the runner as
 #                                       --project-mounts-host-file
 #   STRATUM_PROJECT_MOUNTS_RUNNER_PATH  /run/project-mounts/project-mounts.toml,

@@ -727,10 +727,10 @@ pub fn check_root_owned(path: &Path) -> Result<(), ProjectMountsError> {
 /// - **No user namespace** (exactly the identity map): only uid 0, which
 ///   is root.
 /// - **In a user namespace**, as under a rootless daemon, or when the map
-///   is empty because it could not be read: only the overflow uid. Host root is never mapped there, so its files show as
-///   the overflow uid. Uid 0 there is the tenant user, and any other uid a
-///   subordinate uid a container (a member's workspace among them) may run
-///   as.
+///   is empty because it could not be read: only the overflow uid. Host
+///   root is never mapped there, so its files show as the overflow uid.
+///   Uid 0 there is the tenant user, and any other uid a subordinate uid a
+///   container (a member's workspace among them) may run as.
 ///
 /// This cannot tell host root from another unmapped host user, and the
 /// overflow uid from a subordinate uid mapped at the same number: the host
