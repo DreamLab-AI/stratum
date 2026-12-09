@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use stratum_node_core::{
-    profile_owner, DidNostr, ErrorCode, PodPath, RequestTarget, Sha256Digest, UnverifiedRequest,
-    VerifyRequestError, ATTACH_TICKET_HEADER, PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
+    profile_owner, DidNostr, ErrorCode, PodPath, RequestTarget, Sha256Digest, UnixTime,
+    UnverifiedRequest, VerifyRequestError, ATTACH_TICKET_HEADER, PROFILE_CONTENT_TYPE,
+    PROFILE_MAX_BYTES,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UnixStream};
@@ -22,7 +23,7 @@ use crate::http::{
     MAX_HEAD_BYTES, SESSION_STREAM_TARGET,
 };
 use crate::log::{Entry, RouteClass};
-use crate::ratelimit::AdmissionRoute;
+use crate::ratelimit::{AdmissionRoute, StewardEvent};
 use crate::replay::{ReserveError, REPLAY_RETENTION_SECS};
 use crate::upstream::{exchange, read_limited, relay_with, Outgoing, Target, UpstreamError};
 use crate::web::{self, WebSurface, WebTarget};
@@ -1709,21 +1710,31 @@ async fn admission(
 /// 4. no `Authorization` field, or one that is not a NIP-98 event: 401;
 /// 5. a claimed author that is a listed application key, or a key listed in
 ///    both roles: 403 `app_forbidden`;
-/// 6. a claimed author that is not a steward in force: 403 `forbidden`,
-///    one body for every such key, with no signature checked. Only a
-///    steward's key costs the gate a signature check, as only a member's
-///    does on a pod route;
+/// 6. a claimed author that is not a steward in force, once the gate-wide
+///    budget for such signature checks (`admission_requests_per_minute`)
+///    is spent: the same 401 as step 7, with no signature checked. Only
+///    this budget bounds the Schnorr verifications a stranger can force; a
+///    claimed steward's key always costs one, as a claimed member's does
+///    on a pod route (review FT-2, N3);
 /// 7. the signature over `<canonical origin>/api/v1/steward/invitations`
-///    and `POST`: 401. Freshness aside: a stale event that verifies goes on,
-///    so the controller can answer a resend with its stored response;
-/// 8. a declared body over 64 KiB: 413; then, with the body read (at most
+///    and `POST`: 401, one answer whatever key the request claims, so the
+///    route does not tell anyone whether a key is a steward. For a steward
+///    in force, freshness aside: a stale event that verifies goes on, so
+///    the controller can answer a resend with its stored response; any
+///    other key's stale event is 401, as the controller answers it;
+/// 8. a validly signed request by a key that is not a steward in force:
+///    403 `forbidden`, the controller's body for it, byte for byte;
+/// 9. a declared body over 64 KiB: 413; then, with the body read (at most
 ///    64 KiB, and only for a steward's verified signature), a `payload` tag
 ///    that is not its SHA-256: 401;
-/// 9. the steward's own window at the directory's
-///    `admission_requests_per_minute`, apart from `redeem`'s and every
-///    other steward's: 429 with `Retry-After`. Nothing before this point
-///    takes from it, so no one but the steward can spend it (review FT-1,
-///    L1).
+/// 10. the steward's own window at the directory's
+///     `admission_requests_per_minute`, apart from `redeem`'s and every
+///     other steward's, for a fresh event it has not counted: 429 with
+///     `Retry-After`. The same event again, or a stale one, is a resend,
+///     counted only in the gate-wide resend window at the same rate (429
+///     too). Nothing before this point takes from the steward's window and
+///     a resend never does, so no one but the steward, signing new events,
+///     can spend it (review FT-1, L1; FT-2, N2).
 ///
 /// Then `Authorization`, `Content-Type` and `Content-Length` go to the
 /// controller with the body, as on an admission route, and the steward is
@@ -1765,7 +1776,31 @@ async fn steward(
             "app_on_steward",
         )));
     }
-    if !directory.is_steward(&author) {
+    let bad_signature = || Refusal::unauthorized("signed request is not valid", "bad_signature");
+    let now = shared.clock.now();
+    let listed = directory.is_steward(&author);
+    if !listed {
+        shared
+            .admission_limiter
+            .check_steward_stranger(now, directory.admission_requests_per_minute)
+            .map_err(|_| bad_signature())?;
+    }
+    let url = format!("{}{}", directory.origin.origin, head.target);
+    let target = RequestTarget::new(&head.method, &url);
+    let (checked, fresh) = match unverified.clone().verify_without_body(&target, now) {
+        Ok(checked) => (checked, true),
+        Err(
+            VerifyRequestError::CreatedTooLongAgo { created_at, .. }
+            | VerifyRequestError::CreatedTooFarInFuture { created_at, .. },
+        ) if listed => (
+            unverified
+                .verify_without_body(&target, created_at)
+                .map_err(|_| bad_signature())?,
+            false,
+        ),
+        Err(_) => return Err(Stop::Refuse(bad_signature())),
+    };
+    if !listed {
         return Err(Stop::Refuse(Refusal::new(
             403,
             "forbidden",
@@ -1773,17 +1808,6 @@ async fn steward(
             "not_steward",
         )));
     }
-    let url = format!("{}{}", directory.origin.origin, head.target);
-    let target = RequestTarget::new(&head.method, &url);
-    let now = shared.clock.now();
-    let checked = match unverified.clone().verify_without_body(&target, now) {
-        Err(
-            VerifyRequestError::CreatedTooLongAgo { created_at, .. }
-            | VerifyRequestError::CreatedTooFarInFuture { created_at, .. },
-        ) => unverified.verify_without_body(&target, created_at),
-        other => other,
-    }
-    .map_err(|_| Refusal::unauthorized("signed request is not valid", "bad_signature"))?;
     let signer: DidNostr = checked.signer();
     entry.requester = Some(signer.to_hex());
     let length = controller_body_length(head)?;
@@ -1797,10 +1821,22 @@ async fn steward(
             "payload_mismatch",
         )));
     }
+    let event = StewardEvent {
+        steward: signer,
+        id: checked.event_id(),
+        fresh_until: fresh.then(|| {
+            UnixTime::from_secs(
+                checked
+                    .created_at()
+                    .as_secs()
+                    .saturating_add(shared.policy.max_clock_skew().as_secs()),
+            )
+        }),
+    };
     shared
         .admission_limiter
         .check_steward(
-            signer,
+            event,
             &directory.stewards,
             now,
             directory.admission_requests_per_minute,

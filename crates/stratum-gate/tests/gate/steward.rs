@@ -6,7 +6,9 @@
 
 use std::time::Duration;
 
-use crate::common::{get_req, key, pk, send, sign, Harness, HOST};
+use base64::Engine as _;
+
+use crate::common::{get_req, key, pk, send, sign, sign_nonce, Harness, HOST};
 use crate::suspension::apply;
 
 const STEWARD: &str = "/api/v1/steward/invitations";
@@ -17,9 +19,10 @@ fn steward() -> stratum_node_core::NostrSecretKey {
     key(0x44)
 }
 
-/// A request to the steward route signed by [`steward`].
+/// A request to the steward route signed by [`steward`], a new event each
+/// time.
 fn signed(body: &[u8], extra: &str, at: u64) -> Vec<u8> {
-    let auth = sign(&steward(), "POST", STEWARD, Some(body), at);
+    let auth = sign_nonce(&steward(), "POST", STEWARD, Some(body), at);
     post(STEWARD, Some(&auth), body, extra)
 }
 
@@ -149,9 +152,10 @@ async fn ft42_the_steward_window_is_apart_from_redeems() {
     )
     .await;
     let redeem = post("/api/v1/admission/redeem", None, b"{}", "");
-    let steward = signed(b"{}", "", h.now());
-    assert_eq!(send(h.addr, &steward).await.status, 200, "steward 1");
-    let r = send(h.addr, &steward).await;
+    let first = signed(b"{}", "", h.now());
+    assert_eq!(send(h.addr, &first).await.status, 200, "steward 1");
+    // A new event: the same one again would be a resend (FT75).
+    let r = send(h.addr, &signed(b"{}", "", h.now())).await;
     assert_eq!(r.status, 429, "steward 2");
     assert_eq!(r.error_code(), "too_many_requests", "code");
     assert!(r.header("retry-after").is_some(), "Retry-After");
@@ -300,10 +304,11 @@ async fn ft46_a_steward_who_is_no_member_gains_nothing_else() {
 
 /// FT75: the steward window is spent only by a listed steward whose
 /// signature verifies, each steward in its own window. Unsigned garbage
-/// (401), a signed request by a key that is no steward (403 `forbidden`)
-/// and a request that claims a steward's key but does not verify (401)
-/// take nothing from it and reach nothing; then the steward's own request
-/// is forwarded, its next is 429, and another steward's is forwarded.
+/// (401), a signed request by a key that is no steward (403 `forbidden`,
+/// then 401 once the strangers' budget is spent) and a request that
+/// claims a steward's key but does not verify (401) take nothing from it
+/// and reach nothing; then the steward's own request is forwarded, its
+/// next is 429, and another steward's is forwarded.
 #[tokio::test]
 async fn ft75_strangers_cannot_spend_a_stewards_window() {
     let (first, second, stranger) = (key(0x44), key(0x55), key(0x66));
@@ -316,22 +321,28 @@ async fn ft75_strangers_cannot_spend_a_stewards_window() {
     )
     .await;
     let body = br#"{"node":"x"}"#;
+    // A validly signed key that is no steward: 403, the controller's body
+    // for a signer it does not list (FT33), byte for byte, so a key is
+    // answered alike wherever it is refused.
+    let auth = sign(&stranger, "POST", STEWARD, Some(body), h.now());
+    let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
+    assert_eq!(r.status, 403, "no steward");
+    assert_eq!(r.error_code(), "forbidden", "code");
+    assert_eq!(
+        r.body,
+        br#"{"error":{"code":"forbidden","message":"signer is not a steward of this node"}}"#,
+        "one body"
+    );
     for _ in 0..3 {
         let r = send(h.addr, &post(STEWARD, None, body, "")).await;
         assert_eq!(r.status, 401, "unsigned");
         let r = send(h.addr, &post(STEWARD, Some("Nostr abc"), body, "")).await;
         assert_eq!(r.status, 401, "garbage");
+        // Once the gate-wide budget for strangers' signature checks is
+        // spent, a stranger gets the 401 of a request that does not verify.
         let auth = sign(&stranger, "POST", STEWARD, Some(body), h.now());
         let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
-        assert_eq!(r.status, 403, "no steward");
-        assert_eq!(r.error_code(), "forbidden", "code");
-        // The controller's body for a signer it does not list (FT33), byte
-        // for byte, so a key is answered alike wherever it is refused.
-        assert_eq!(
-            r.body,
-            br#"{"error":{"code":"forbidden","message":"signer is not a steward of this node"}}"#,
-            "one body"
-        );
+        assert_eq!(r.status, 401, "no steward, budget spent");
         // The steward's key, signed over another body: does not verify.
         let forged = sign(&first, "POST", STEWARD, Some(b"{}"), h.now());
         let r = send(h.addr, &post(STEWARD, Some(&forged), body, "")).await;
@@ -350,14 +361,14 @@ async fn ft75_strangers_cannot_spend_a_stewards_window() {
         h.controller.tenant_requests().is_empty(),
         "nothing reached the controller"
     );
-    let auth = sign(&first, "POST", STEWARD, Some(body), h.now());
+    let auth = sign_nonce(&first, "POST", STEWARD, Some(body), h.now());
     let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
     assert_eq!(r.status, 200, "the steward is forwarded");
-    let auth = sign(&first, "POST", STEWARD, Some(body), h.now());
+    let auth = sign_nonce(&first, "POST", STEWARD, Some(body), h.now());
     let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
     assert_eq!(r.status, 429, "its own window is spent");
     assert!(r.header("retry-after").is_some(), "Retry-After");
-    let auth = sign(&second, "POST", STEWARD, Some(body), h.now());
+    let auth = sign_nonce(&second, "POST", STEWARD, Some(body), h.now());
     let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
     assert_eq!(r.status, 200, "another steward has its own window");
     assert_eq!(h.controller.tenant_requests().len(), 2, "two forwarded");
@@ -384,4 +395,112 @@ async fn ft75_a_stale_steward_request_that_verifies_reaches_the_controller() {
     let r = send(h.addr, &forged).await;
     assert_eq!(r.status, 401, "stale and not matching its body");
     assert_eq!(h.controller.tenant_requests().len(), 1, "still one");
+}
+
+/// Re-encodes `authorization` with the event's signature changed.
+fn with_broken_signature(authorization: &str) -> String {
+    let b64 = authorization.strip_prefix("Nostr ").expect("scheme");
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut event: serde_json::Value =
+        serde_json::from_slice(&engine.decode(b64).expect("base64")).expect("json");
+    let sig = event["sig"].as_str().expect("sig").to_owned();
+    let flipped = if sig.starts_with('0') { "1" } else { "0" };
+    event["sig"] = serde_json::json!(format!("{flipped}{}", &sig[1..]));
+    format!("Nostr {}", engine.encode(event.to_string()))
+}
+
+/// A reply's status, its fields less `Date`, and its body.
+fn whole(r: &crate::common::Reply) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let fields = r
+        .headers
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("date"))
+        .cloned()
+        .collect();
+    (r.status, fields, r.body.clone())
+}
+
+/// FT75 (review FT-2, N3): the gate does not tell anyone whether a key is
+/// a steward. A request that does not carry a valid signature gets one
+/// 401, status, fields and body alike, whatever key it claims: a steward's
+/// or a stranger's, with a broken signature, signed for another target, or
+/// stale. Only a validly signed, fresh request by a key that is no steward
+/// gets 403 `forbidden`. Nothing reaches the controller.
+#[tokio::test]
+async fn ft75_without_a_valid_signature_a_steward_key_is_answered_as_any_other() {
+    let stranger = key(0x66);
+    let h = Harness::start_with(|o| o, |d| d.stewards = Some(vec![pk(&steward())])).await;
+    let body = br#"{"node":"x"}"#;
+    let unverified = |signer: &stratum_node_core::NostrSecretKey, at: u64| {
+        [
+            with_broken_signature(&sign(signer, "POST", STEWARD, Some(body), at)),
+            sign(signer, "POST", "/api/v1/admission/redeem", Some(body), at),
+            sign(signer, "GET", STEWARD, None, at),
+        ]
+    };
+    let now = h.now();
+    for (steward_auth, stranger_auth) in unverified(&steward(), now)
+        .into_iter()
+        .zip(unverified(&stranger, now))
+    {
+        let a = send(h.addr, &post(STEWARD, Some(&steward_auth), body, "")).await;
+        let b = send(h.addr, &post(STEWARD, Some(&stranger_auth), body, "")).await;
+        assert_eq!(a.status, 401, "{}", String::from_utf8_lossy(&a.body));
+        assert_eq!(whole(&a), whole(&b), "one answer for both keys");
+    }
+    // A stranger's stale request that verifies is 401 too, as the
+    // controller answers it: the freshness aside is a steward's only.
+    let stale = sign(&stranger, "POST", STEWARD, Some(body), now);
+    h.clock.advance(120);
+    let r = send(h.addr, &post(STEWARD, Some(&stale), body, "")).await;
+    assert_eq!(r.status, 401, "a stranger's stale request");
+    assert!(
+        h.controller.tenant_requests().is_empty(),
+        "nothing reached the controller"
+    );
+    // Validly signed and fresh: 403.
+    let auth = sign(&stranger, "POST", STEWARD, Some(body), h.now());
+    let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
+    assert_eq!(r.status, 403, "validly signed, no steward");
+    assert_eq!(r.error_code(), "forbidden", "code");
+}
+
+/// FT75 (review FT-2, N2): a resend never spends a steward's window. The
+/// window is charged once per event ID; the same event again, while it is
+/// fresh or after it is stale, is counted in the gate-wide resend window
+/// instead, at the same rate, so a party holding one captured request can
+/// hold up resends (429) but never the steward's new requests, which are
+/// new events.
+#[tokio::test]
+async fn ft75_a_resend_never_spends_the_stewards_window() {
+    let h = Harness::start_with(
+        |o| o,
+        |d| {
+            d.admission_per_minute = 2;
+            d.stewards = Some(vec![pk(&steward())]);
+        },
+    )
+    .await;
+    let body = br#"{"node":"x"}"#;
+    let captured = signed(body, "", h.now());
+    assert_eq!(send(h.addr, &captured).await.status, 200, "the request");
+    for expected in [200, 200, 429] {
+        let r = send(h.addr, &captured).await;
+        assert_eq!(r.status, expected, "a fresh resend");
+    }
+    let r = send(h.addr, &signed(body, "", h.now())).await;
+    assert_eq!(r.status, 200, "the steward's next request, its own window");
+    assert_eq!(h.controller.tenant_requests().len(), 4, "four forwarded");
+
+    // A minute on, the captured request is stale: it still goes to the
+    // resend window only.
+    h.clock.advance(120);
+    for expected in [200, 200, 429] {
+        let r = send(h.addr, &captured).await;
+        assert_eq!(r.status, expected, "a stale resend");
+    }
+    for expected in [200, 200, 429] {
+        let r = send(h.addr, &signed(body, "", h.now())).await;
+        assert_eq!(r.status, expected, "the steward's own window, untouched");
+    }
 }
