@@ -59,6 +59,8 @@ fn step_one_field_set_and_classes() {
             ("membership.max_tenants", ApplyClass::Live),
             ("membership.invitations_enabled", ApplyClass::Live),
             ("membership.invitation_ttl_secs", ApplyClass::Live),
+            ("membership.stewards", ApplyClass::Live),
+            ("membership.steward_invitation_ttl_secs", ApplyClass::Live),
             ("membership.removal_grace_days", ApplyClass::Live),
             ("limits.max_body_bytes", ApplyClass::Restart),
             ("limits.max_outstanding_challenges", ApplyClass::Live),

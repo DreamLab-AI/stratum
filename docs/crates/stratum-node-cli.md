@@ -137,7 +137,7 @@ The checks to run once the tunnel is up are the host cases PO21 to PO27 in the [
 
 ## Guided setup
 
-`guide` lets a model in the operator's own harness propose configuration while the client keeps the checking and the applying: [guide for operators](../guided-setup.md), [contract](../expectations/guided-setup.md). The client starts no model and reaches nothing but the node. A plan may change only `node.name`, `membership.*`, `limits.*` and `runner.max_concurrent_jobs`, and no string value may hold a control, format or separator character; the origin, listen address, directories, backup recipients, secret references and federation egress are reserved for `config apply --set`. Built and tested against the fake node; not yet run on a host.
+`guide` lets a model in the operator's own harness propose configuration while the client keeps the checking and the applying: [guide for operators](../guided-setup.md), [contract](../expectations/guided-setup.md). The client starts no model and reaches nothing but the node. A plan may change only `node.name`, `membership.*` but `membership.stewards`, `limits.*`, `runner.max_concurrent_jobs` and `runner.max_concurrent_jobs_per_tenant`, and no string value may hold a control, format or separator character; the origin, listen address, directories, backup recipients, secret references and federation egress are reserved for `config apply --set`. Built and tested against the fake node; not yet run on a host.
 
 ## What it deliberately does not do
 

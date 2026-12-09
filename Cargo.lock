@@ -2851,6 +2851,7 @@ name = "stratum-node-config"
 version = "0.1.0-alpha.13"
 dependencies = [
  "bech32",
+ "k256",
  "proptest",
  "serde",
  "serde_json",

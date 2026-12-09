@@ -42,6 +42,8 @@ membership.invitation_ttl_secs = 604800
 membership.invitations_enabled = true
 membership.max_tenants = 8
 membership.removal_grace_days = 30
+membership.steward_invitation_ttl_secs = 86400
+membership.stewards = []
 node.browser_origins = []
 node.canonical_origin = \"\"
 node.name = \"stratum\"
@@ -94,7 +96,7 @@ fn public_hash_of_the_defaults_is_pinned() {
 }
 
 const PINNED_DEFAULT_HASH: &str =
-    "9f18914fd4692847f38bfaa27c9706165b34381032e2ed483bf869e00d19490f";
+    "099032ce72bc9a75d4239e31eb277ce5d7d50b12bd13cfca7d5aafb4204907ea";
 
 #[test]
 fn secret_reference_is_excluded_from_view_and_hash() {
@@ -153,6 +155,13 @@ fn changing_any_public_field_changes_the_hash() {
         Change::new("limits.installations_per_tenant", 4),
         Change::new("limits.job_min_interval_secs", 3600),
         Change::new("runner.max_concurrent_jobs_per_tenant", 1),
+        Change::new("membership.steward_invitation_ttl_secs", 3600),
+        Change::new(
+            "membership.stewards",
+            Value::from(vec![
+                "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
+            ]),
+        ),
         Change::new(
             "node.browser_origins",
             Value::from(vec!["https://forum.example".to_owned()]),

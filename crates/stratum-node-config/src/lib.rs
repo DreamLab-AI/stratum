@@ -48,6 +48,8 @@
 //! `node.browser_origins` holds at most [`MAX_BROWSER_ORIGINS`] (8)
 //! `https://` origins, each under the `node.canonical_origin` rule and none
 //! equal to it; empty, the default, turns cross-origin browser access off.
+//! `membership.stewards` holds at most [`MAX_STEWARDS`] (4) x-only keys,
+//! each checked to be a point on secp256k1.
 //!
 //! # Examples
 //!
@@ -87,7 +89,7 @@ pub use error::{PreviewError, ValidationError, ValidationErrorKind, ValidationEr
 pub use public::{PublicConfig, PublicHash, PublicIter, PUBLIC_HASH_VERSION};
 pub use schema::{
     schema, ApplyClass, FieldDescriptor, Fields, Schema, ValueType, MAX_BACKUP_RECIPIENTS,
-    MAX_BROWSER_ORIGINS, SCHEMA_VERSION,
+    MAX_BROWSER_ORIGINS, MAX_STEWARDS, SCHEMA_VERSION,
 };
 pub use value::Value;
 

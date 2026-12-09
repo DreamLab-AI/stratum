@@ -4,7 +4,7 @@
 use std::net::{Ipv6Addr, SocketAddr};
 
 use crate::recipient;
-use crate::schema::{MAX_BACKUP_RECIPIENTS, MAX_BROWSER_ORIGINS};
+use crate::schema::{MAX_BACKUP_RECIPIENTS, MAX_BROWSER_ORIGINS, MAX_STEWARDS};
 use crate::value::Value;
 
 /// Longest accepted `node.name`, in characters.
@@ -129,6 +129,56 @@ pub(crate) fn browser_origins_beside(canonical: &str, origins: &[String]) -> Res
         )),
         None => Ok(()),
     }
+}
+
+/// `membership.stewards`: at most [`MAX_STEWARDS`] entries, each an x-only
+/// public key written as 64 lower-case hexadecimal digits with no prefix
+/// (no `npub`, no `did:nostr:`) that names a point on secp256k1, and no
+/// key twice. The count is checked first.
+pub(crate) fn stewards(value: &Value) -> Result<(), String> {
+    let list = value.as_string_list().unwrap_or_default();
+    if list.len() > MAX_STEWARDS {
+        return Err(format!(
+            "must hold at most {MAX_STEWARDS} keys, found {}",
+            list.len()
+        ));
+    }
+    for (i, key) in list.iter().enumerate() {
+        let n = i + 1;
+        let hex = key.len() == 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hex {
+            return Err(format!(
+                "entry {n} must be an x-only public key in 64 lower-case hexadecimal digits, \
+                 with no npub or did:nostr: prefix"
+            ));
+        }
+        if !is_xonly_key(key) {
+            return Err(format!("entry {n} is not a valid x-only public key"));
+        }
+        if list[..i].contains(key) {
+            return Err(format!("entry {n} repeats an earlier entry"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether 64 lower-case hexadecimal digits are the x-coordinate of a
+/// point on secp256k1, by `k256`.
+fn is_xonly_key(hex: &str) -> bool {
+    let mut bytes = [0u8; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let Some(pair) = hex.get(2 * i..2 * i + 2) else {
+            return false;
+        };
+        let Ok(value) = u8::from_str_radix(pair, 16) else {
+            return false;
+        };
+        *byte = value;
+    }
+    k256::schnorr::VerifyingKey::from_bytes(&bytes.into()).is_ok()
 }
 
 /// A lowercase DNS name or IPv4 literal: dot-separated labels of 1 to 63

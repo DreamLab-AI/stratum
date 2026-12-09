@@ -199,6 +199,8 @@ fn describe_reads_only_readyz_and_the_signed_configuration() {
         "backup.age_recipients",
         "secrets.pod_admin_key_ref",
         "federation.egress_enabled",
+        "node.browser_origins",
+        "membership.stewards",
     ] {
         let entry = field(reserved);
         assert_eq!(entry["guided"], false, "{reserved}");
@@ -216,7 +218,7 @@ fn describe_reads_only_readyz_and_the_signed_configuration() {
     }
     assert_eq!(
         fields.iter().filter(|f| f["guided"] == true).count(),
-        21,
+        22,
         "the guided fields"
     );
 }

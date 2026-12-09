@@ -46,7 +46,7 @@ A proposal is untrusted. It may set only these fields:
 - every `limits.*` field
 - `runner.max_concurrent_jobs` and `runner.max_concurrent_jobs_per_tenant`
 
-It may not set `node.canonical_origin`, `node.browser_origins`, `listen.address`, `storage.state_dir`, `storage.backup_dir`, `backup.age_recipients`, `secrets.pod_admin_key_ref` or `federation.egress_enabled`. Those decide who the node is, which other sites' pages may act with members' keys, where it listens and stores, who can read its backups and whether it talks to other nodes. The model can still advise you on them; you set them with `stratum config apply --set`.
+It may not set `node.canonical_origin`, `node.browser_origins`, `membership.stewards`, `listen.address`, `storage.state_dir`, `storage.backup_dir`, `backup.age_recipients`, `secrets.pod_admin_key_ref` or `federation.egress_enabled`. Those decide who the node is, which other sites' pages may act with members' keys, who besides you may admit members, where it listens and stores, who can read its backups and whether it talks to other nodes. The model can still advise you on them; you set them with `stratum config apply --set`.
 
 A proposal with any other member, an unknown or reserved field, a field twice, a value of the wrong type, a string that looks like a key, token or PEM block, or a string with a character that does not print as itself (a control character, a text-direction or zero-width character, a line or paragraph separator) is refused whole, with every problem listed (exit 51), before anything is sent to the node. The node then validates the result exactly as it would on apply, and every error is listed with its field (exit 17).
 
