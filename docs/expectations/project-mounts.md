@@ -4,7 +4,7 @@ Source decision: D17 in [ADR](../design/ADR.md), extending D05 and D15. Operator
 
 ## Status of this contract
 
-Revision 1 (9 December 2026), written before the build. Cases marked **tests** are checked by `cargo test -p stratum-runner` (and, for PM21, `-p stratum-e2e`), each by a test whose name begins with the case number in lower case (`pm3_…`). Cases marked **host** need a run on a node with a real tenant daemon and are not yet run. D17 is accepted only after the host cases pass.
+Revision 2 (9 December 2026): after the first independent review, PM10 no longer lets two members share a read-write source, PM20 names the protected paths the host check applies, and PM25 to PM31 are added. Revision 1 was written before the build. Cases marked **tests** are checked by `cargo test -p stratum-runner` (and, for PM21, `-p stratum-e2e`), each by a test whose name begins with the case number in lower case (`pm3_…`). Cases marked **host** need a run on a node with a real tenant daemon and are not yet run. D17 is accepted only after the host cases pass.
 
 ## What this delivers, and what it leaves out
 
@@ -14,7 +14,7 @@ A host operator names, in a file only they write, host directories to bind into 
 |---|---|
 | Setting project mounts from node policy, the admin API or a member request | Which host paths a workspace sees is a host decision. No store, controller or wire change. |
 | A status field listing a workspace's project mounts | No existing surface reports a workspace's mounts (`POST /v1/workspaces/ensure` answers the container ID, the slot and `reused`). The member reads them in the workspace from `/proc/self/mountinfo` (`findmnt`). |
-| `nosuid`, `nodev` on the bind | The Engine API takes neither for a bind. The workspace's `no-new-privileges`, dropped capabilities and uid 65532 cover what they would. |
+| `nosuid`, `nodev` on the bind | The Engine API takes neither for a bind. `no-new-privileges` and dropped capabilities cover what `nosuid` would. Nothing covers `nodev`: a device node already in a source can be opened from the workspace if its permissions allow. The operator keeps device nodes out of sources ([guide](../project-mounts.md)). |
 | Checking a source's filesystem facts at runner start under Compose | The runner, in its container, cannot see host paths. `stratum-runner check-project-mounts`, run on the host, checks them (PM20). |
 | Mounts in jobs, scheduled jobs or application jobs | Never: a job is not the member at a terminal. |
 
@@ -35,9 +35,9 @@ A host operator names, in a file only they write, host directories to bind into 
 | PM5 | A `member` without the `did:nostr:` prefix, with upper-case hex, or of the wrong length is refused. | tests |
 | PM6 | A `source` is refused unless it is absolute and normalised (no `.`, `..`, empty component or trailing `/`), has at least two components and is not a home directory itself (`/home/<name>`). It is refused if it lies under `/proc`, `/sys`, `/dev`, `/run`, `/etc`, `/boot`, `/root`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/var`, `/opt` or `/tmp`, or has a component that begins with `.`. | tests |
 | PM7 | A `source` is refused if it equals, lies under or contains any host path the runner is configured with: the lease bridge and its parent (the project's bridge directory, which holds the runner bridge), the slot root, the egress socket, the memory, gateway, telemetry, sidecar and skill directories, the floor file and the cache, credential and member skill roots. | tests |
-| PM8 | A `destination` follows the same path form and is refused if it equals, lies under or contains `/workspace`, `/tmp`, `/home/stratum`, `/cache`, `/run`, `/etc`, `/proc`, `/sys`, `/dev`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/var`, `/opt`, `/boot` or `/root`. Every fixed mount target the runner has lies under one of these (pinned by test). | tests |
+| PM8 | A `destination` follows the same path form and is refused if it equals, lies under or contains `/workspace`, `/tmp`, `/home/stratum`, `/cache`, `/run`, `/etc`, `/proc`, `/sys`, `/dev`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/var`, `/opt`, `/boot` or `/root`. Every fixed mount target the runner has lies under one of these (pinned by test). The comparison is textual: the daemon resolves a destination inside the image, so this holds only while the image has no symbolic link outside these trees on a destination's path (PM31). | tests |
 | PM9 | More than 16 entries for one member, two entries of one member with the same or nested destinations, or the same source twice for one member, is refused. | tests |
-| PM10 | A source that lies strictly inside another entry's source, for any member, is refused. Two members may name the same source. | tests |
+| PM10 | A source that lies strictly inside another entry's source, for any member, is refused. Two members may name the same source only when both entries are `ro` (PM27). | tests |
 | PM11 | Any refusal stops the runner before it binds `runner.sock`, with a message naming the file, the entry's number, its member prefix and its source. The runner never runs with part of the file. | tests |
 
 ## What a workspace gets
@@ -62,13 +62,24 @@ A host operator names, in a file only they write, host directories to bind into 
 
 | # | Expectation | Checked by |
 |---|---|---|
-| PM20 | `stratum-runner check-project-mounts --file <host path>`, run as root on the host, applies PM3 to PM6 and PM8 to PM10 (PM7 needs the runner's own flags, so only the runner applies it). It also refuses a file not owned by root, and a source that does not exist, is not a directory, has a symbolic link in any component or is not its own canonical path. It names the entry and exits non-zero. On success it prints each entry (member prefix, source, destination, mode) and exits 0. | tests |
+| PM20 | `stratum-runner check-project-mounts --file <host path>`, run as root on the host, applies PM3 to PM10 and PM27. For PM7 it takes the runner's own path flags (the same flags, by the same names, read by the same code) and, whether or not they are given, protects the file and its directory (PM29) and the host daemon's data root (PM30). It also refuses a file not owned by root, a file with an ancestor directory not owned by root or writable by group or others, and a source that does not exist, is not a directory, has a symbolic link in any component or is not its own canonical path. It names the entry and exits non-zero. On success it prints each entry (member prefix, source, destination, mode) and exits 0. | tests |
 
 ## Deployment
 
 | # | Expectation | Checked by |
 |---|---|---|
-| PM21 | `deploy/tenant-compose.defaults.yml` passes `--project-mounts-file` from a variable that is empty (off) when unset. `deploy/tenant-compose.projects.yml` adds one read-only bind of the file to the runner, from a variable with no default, and restates no command. | tests (`stratum-e2e`) |
+| PM21 | `deploy/tenant-compose.defaults.yml` passes `--project-mounts-file` from a variable that is empty (off) when unset, and `--project-mounts-host-file` (PM29) from the file's host path variable, also empty when unset. `deploy/tenant-compose.projects.yml` adds one read-only bind of the file to the runner, from a variable with no default, and restates no command. | tests (`stratum-e2e`) |
+
+## Revocation and trust of the file (revision 2)
+
+| # | Expectation | Checked by |
+|---|---|---|
+| PM25 | At start, after reading the file and before it binds `runner.sock`, the runner lists this node's workspace workers and kills and removes each one whose project binds (those with the project bind options, `ReadOnly` included) differ from what the current file gives the owner its labels name. A worker whose project binds match is left running, and a later ensure reuses it. A worker with no readable owner, or of a runner with no file, keeps no project bind. If a stale worker cannot be removed, the runner refuses to start. | tests |
+| PM26 | An attach refused for its mounts (PM18) also kills and removes the worker, so a stale worker never outlives the first attach that finds it. | tests |
+| PM27 | Two entries of different members with the same source are refused when either is `rw`. | tests |
+| PM28 | The runner refuses a file whose owner, as it sees it, may not be root. Without a user namespace (the identity uid map) only uid 0 is accepted. In a user namespace only the overflow uid is accepted (an unmapped owner, which host root is); uid 0 there is the tenant user, and any other uid is a subordinate uid a container may run as. This cannot tell host root from another unmapped host user: the host check (PM20) is the authority on ownership. | tests |
+| PM29 | `--project-mounts-host-file` names the file's host path. It is required with `--project-mounts-file`, and no source may equal, lie under or contain the file or its directory. | tests |
+| PM30 | No source may equal, lie under or contain the tenant daemon's data root as the daemon reports it (`DockerRootDir`); an empty or `/` answer is ignored. The host check also protects `/var/lib/docker`, `/var/lib/containerd` and any `data-root` in `/etc/docker/daemon.json`. | tests |
 
 ## On a host
 
@@ -77,3 +88,4 @@ A host operator names, in a file only they write, host directories to bind into 
 | PM22 | With a repository at `/srv/projects/example` (rw) and one of its linked worktrees at `/srv/projects/example-feature` (rw), both bound at their own paths: in the member's workspace, `git -C /srv/projects/example-feature status` works, an edit there shows on the host, and a build in the worktree writes its output. | host |
 | PM23 | After the workspace is recreated (runner restarted with an entry added, then attached again), the files written in PM22 are present at the same paths, and `/workspace` holds what it held. | host |
 | PM24 | In the workspace, writing under a `ro` entry fails with a read-only file system error; a filesystem mounted on the host under a source is not visible under its destination (non-recursive); `findmnt` lists each entry with its mode; and a job of the same member started after the workspace sees none of the entries. | host |
+| PM31 | Under the real tenant daemon: the runner accepts the file owned by root and refuses it owned by the tenant user and by the member's subordinate uid (PM28); no top-level entry of the workspace image is a symbolic link except those under a reserved destination (`/bin`, `/sbin`, `/lib*`), so no destination resolves through a link in the image into a reserved tree; and, after an entry is removed and the runner recreated, the member's worker is gone before anyone attaches (PM25). | host |
