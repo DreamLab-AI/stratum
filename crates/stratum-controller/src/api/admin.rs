@@ -123,7 +123,13 @@ pub(super) fn apply(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
                     now,
                     Actor::Principal(verified.signer()),
                 ) {
-                    Ok(()) => runtime.running = doc,
+                    Ok(()) => {
+                        runtime.running = doc;
+                        // A live setting the gate reads from the directory
+                        // (limits, browser origins) reaches it now, not at
+                        // the end of its current long poll.
+                        app.directory_changed();
+                    }
                     Err(err) => {
                         tracing::error!(error = %err, "applied revision could not be activated");
                         runtime.degraded.insert("activation");

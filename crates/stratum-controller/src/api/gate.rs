@@ -147,6 +147,11 @@ struct DirectoryResponse {
     rev: u64,
     lease_secs: u64,
     canonical_origin: String,
+    /// `node.browser_origins` (forum tier): the browser origins whose pages
+    /// the gate lets call pod, admission and steward routes. Always sent,
+    /// empty when the feature is off; a gate that predates the field
+    /// ignores it.
+    browser_origins: Vec<String>,
     pod_writes: &'static str,
     members: Vec<DirectoryMember>,
     app_keys: Vec<DirectoryAppKey>,
@@ -187,6 +192,7 @@ fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, Api
             rev: state.rev,
             lease_secs: DIRECTORY_LEASE_SECS,
             canonical_origin: config.canonical_origin().unwrap_or_default().to_owned(),
+            browser_origins: config.browser_origins().to_vec(),
             pod_writes: state.pod_writes(),
             members,
             app_keys,

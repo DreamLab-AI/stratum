@@ -435,3 +435,95 @@ fn k17_head_on_the_directory_is_refused_and_not_recorded() {
         backup.text()
     );
 }
+
+/// Forum tier FT6 (controller half) and FT7's wire: the directory always
+/// carries `browser_origins`, empty by default; a live apply of
+/// `node.browser_origins` moves the revision, so a gate's waiting poll is
+/// answered at once with the new list rather than at the end of its wait,
+/// and removing the entry is published the same way.
+#[test]
+fn ft6_a_live_browser_origins_apply_wakes_the_gate_with_the_new_list() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(&node, &volume, &[]);
+    let answer = first(&node.gate);
+    assert_eq!(answer["browser_origins"], json!([]), "empty by default");
+    let mut epoch = answer["epoch"].as_str().expect("epoch").to_owned();
+    let mut rev = answer["rev"].as_u64().expect("rev");
+    for list in [json!(["https://forum.example"]), json!([])] {
+        let socket = node.gate.clone();
+        let epoch_for_poll = epoch.clone();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let resp = poll(
+                &socket,
+                &Poll {
+                    gate: &gate_id(1),
+                    applied: Some((&epoch_for_poll, rev)),
+                    drained: false,
+                    tainted: false,
+                    wait: 30,
+                },
+            );
+            (started.elapsed(), resp)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let resp = node.admin_post(
+            &admin(),
+            "/api/v1/config/apply",
+            json!({
+                "node": node.did.to_string(),
+                "operation_id": crate::common::op("origins"),
+                "base_revision": node.store().head_revision().expect("head").get(),
+                "changes": [{"path": "node.browser_origins", "value": list}],
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(resp.status, 200, "applied: {}", resp.text());
+        assert_eq!(
+            resp.json()["restart_required"],
+            false,
+            "live: {}",
+            resp.text()
+        );
+        let (elapsed, resp) = waiter.join().expect("waiter");
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "woken by the apply, not the wait"
+        );
+        // Another revision (a reconcile after the apply) may wake the poll
+        // first; each later poll is answered at once until the list lands.
+        let mut changed = resp.json();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while changed["browser_origins"] != list {
+            assert!(Instant::now() < deadline, "the list never arrived");
+            assert!(
+                changed["rev"].as_u64().expect("rev") > rev,
+                "newer revision: {changed}"
+            );
+            let held = (
+                changed["epoch"].as_str().expect("epoch").to_owned(),
+                changed["rev"].as_u64().expect("rev"),
+            );
+            changed = poll(
+                &node.gate,
+                &Poll {
+                    gate: &gate_id(1),
+                    applied: Some((&held.0, held.1)),
+                    drained: false,
+                    tainted: false,
+                    wait: 1,
+                },
+            )
+            .json();
+        }
+        assert!(
+            changed["rev"].as_u64().expect("rev") > rev,
+            "newer revision: {changed}"
+        );
+        epoch = changed["epoch"].as_str().expect("epoch").to_owned();
+        rev = changed["rev"].as_u64().expect("rev");
+    }
+}
