@@ -220,6 +220,10 @@ pub(crate) struct Dir {
     /// `browser_origins` (forum tier, FT7): `None` leaves the field out, as
     /// an alpha.13 controller does; `Some` sends it, even when empty.
     pub(crate) browser_origins: Option<Vec<String>>,
+    /// `stewards` (forum tier, review FT-1 L1): `None` leaves the field
+    /// out, as an alpha.13 controller does; `Some` sends it, even when
+    /// empty.
+    pub(crate) stewards: Option<Vec<String>>,
 }
 
 impl Dir {
@@ -234,6 +238,7 @@ impl Dir {
             max_pod_body_bytes: 1024,
             admission_per_minute: 30,
             browser_origins: None,
+            stewards: None,
         }
     }
 
@@ -269,14 +274,22 @@ impl Dir {
                     .collect();
                 format!(r#","browser_origins":[{}]"#, entries.join(","))
             });
+        let stewards_field = self.stewards.as_ref().map_or_else(String::new, |list| {
+            let entries: Vec<String> = list
+                .iter()
+                .map(|k| serde_json::Value::from(k.as_str()).to_string())
+                .collect();
+            format!(r#","stewards":[{}]"#, entries.join(","))
+        });
         format!(
-            r#"{{"epoch":"{}","rev":{},"lease_secs":300,"canonical_origin":"{ORIGIN}","pod_writes":"{}","members":[{}]{}{},"limits":{{"max_pod_body_bytes":{},"admission_requests_per_minute":{}}}}}"#,
+            r#"{{"epoch":"{}","rev":{},"lease_secs":300,"canonical_origin":"{ORIGIN}","pod_writes":"{}","members":[{}]{}{}{},"limits":{{"max_pod_body_bytes":{},"admission_requests_per_minute":{}}}}}"#,
             self.epoch,
             self.rev,
             self.pod_writes,
             members.join(","),
             app_keys_field,
             origins_field,
+            stewards_field,
             self.max_pod_body_bytes,
             self.admission_per_minute
         )

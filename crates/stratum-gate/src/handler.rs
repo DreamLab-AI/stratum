@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use stratum_node_core::{
     profile_owner, DidNostr, ErrorCode, PodPath, RequestTarget, Sha256Digest, UnverifiedRequest,
-    ATTACH_TICKET_HEADER, PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
+    VerifyRequestError, ATTACH_TICKET_HEADER, PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UnixStream};
@@ -1644,23 +1644,35 @@ async fn admission(
 }
 
 /// The steward route (forum tier): forwarded to `tenant.sock`, which
-/// authenticates it, after these refusals in order (the grammar, the
+/// authenticates it again, after these refusals in order (the grammar, the
 /// directory, `Host` and `Origin`, and a listed origin's preflight have been
 /// decided):
 ///
 /// 1. the proxy listener: 403 `app_forbidden`;
 /// 2. a method other than `POST`: 405 with `Allow: POST`;
 /// 3. the directory lease has run out: 503;
-/// 4. a claimed author that is a listed application key, or a key listed in
+/// 4. no `Authorization` field, or one that is not a NIP-98 event: 401;
+/// 5. a claimed author that is a listed application key, or a key listed in
 ///    both roles: 403 `app_forbidden`;
-/// 5. the route's own gate-wide window at the directory's
-///    `admission_requests_per_minute`, apart from `redeem`'s: 429 with
-///    `Retry-After`;
-/// 6. a declared body over 64 KiB: 413.
+/// 6. a claimed author that is not a steward in force: 403 `forbidden`,
+///    one body for every such key, with no signature checked. Only a
+///    steward's key costs the gate a signature check, as only a member's
+///    does on a pod route;
+/// 7. the signature over `<canonical origin>/api/v1/steward/invitations`
+///    and `POST`: 401. Freshness aside: a stale event that verifies goes on,
+///    so the controller can answer a resend with its stored response;
+/// 8. a declared body over 64 KiB: 413; then, with the body read (at most
+///    64 KiB, and only for a steward's verified signature), a `payload` tag
+///    that is not its SHA-256: 401;
+/// 9. the steward's own window at the directory's
+///    `admission_requests_per_minute`, apart from `redeem`'s and every
+///    other steward's: 429 with `Retry-After`. Nothing before this point
+///    takes from it, so no one but the steward can spend it (review FT-1,
+///    L1).
 ///
 /// Then `Authorization`, `Content-Type` and `Content-Length` go to the
-/// controller with the body, as on an admission route. The gate verifies no
-/// signature here and holds no steward list.
+/// controller with the body, as on an admission route, and the steward is
+/// logged as the requester.
 async fn steward(
     shared: &Arc<Shared>,
     conn: &mut Conn<TcpStream>,
@@ -1682,23 +1694,63 @@ async fn steward(
     if !shared.state.lease_current(&*shared.clock) {
         return Err(Stop::Refuse(Refusal::lease_expired()));
     }
-    if let Some(auth) = head.get("authorization") {
-        if let Ok(unverified) = UnverifiedRequest::parse(auth, &shared.policy) {
-            let author = unverified.claimed_author();
-            if directory.is_app_key(&author) || directory.is_conflicted(&author) {
-                return Err(Stop::Refuse(Refusal::app_forbidden(
-                    "application keys are not admitted on the steward route",
-                    "app_on_steward",
-                )));
-            }
-        }
+    let unverified = head
+        .get("authorization")
+        .and_then(|auth| UnverifiedRequest::parse(auth, &shared.policy).ok())
+        .ok_or_else(|| {
+            Stop::Refuse(Refusal::unauthorized(
+                "a signed request is required",
+                "steward_unsigned",
+            ))
+        })?;
+    let author = unverified.claimed_author();
+    if directory.is_app_key(&author) || directory.is_conflicted(&author) {
+        return Err(Stop::Refuse(Refusal::app_forbidden(
+            "application keys are not admitted on the steward route",
+            "app_on_steward",
+        )));
+    }
+    if !directory.is_steward(&author) {
+        return Err(Stop::Refuse(Refusal::new(
+            403,
+            "forbidden",
+            "signer is not a steward of this node",
+            "not_steward",
+        )));
+    }
+    let url = format!("{}{}", directory.origin.origin, head.target);
+    let target = RequestTarget::new(&head.method, &url);
+    let now = shared.clock.now();
+    let checked = match unverified.clone().verify_without_body(&target, now) {
+        Err(
+            VerifyRequestError::CreatedTooLongAgo { created_at, .. }
+            | VerifyRequestError::CreatedTooFarInFuture { created_at, .. },
+        ) => unverified.verify_without_body(&target, created_at),
+        other => other,
+    }
+    .map_err(|_| Refusal::unauthorized("signed request is not valid", "bad_signature"))?;
+    let signer: DidNostr = checked.signer();
+    entry.requester = Some(signer.to_hex());
+    let length = controller_body_length(head)?;
+    let body = read_admission_body(shared, conn, length, entry).await?;
+    if checked
+        .claimed_payload()
+        .is_some_and(|claimed| claimed != Sha256Digest::of(&body))
+    {
+        return Err(Stop::Refuse(Refusal::unauthorized(
+            "signed request does not match its body",
+            "payload_mismatch",
+        )));
     }
     shared
         .admission_limiter
-        .check_steward(shared.clock.now(), directory.admission_requests_per_minute)
+        .check_steward(
+            signer,
+            &directory.stewards,
+            now,
+            directory.admission_requests_per_minute,
+        )
         .map_err(Refusal::admission_rate_limited)?;
-    let length = controller_body_length(head)?;
-    let body = read_admission_body(shared, conn, length, entry).await?;
     send_to_controller(shared, conn, head, entry, directory, body, cors).await
 }
 

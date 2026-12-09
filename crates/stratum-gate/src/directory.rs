@@ -56,6 +56,10 @@ struct Answer {
     /// `node.browser_origins`; absent (an alpha.13 controller) means none.
     #[serde(default)]
     browser_origins: Vec<String>,
+    /// `membership.stewards` in force; absent (an alpha.13 controller)
+    /// means none.
+    #[serde(default)]
+    stewards: Vec<String>,
     limits: AnswerLimits,
 }
 
@@ -106,7 +110,13 @@ pub(crate) enum AnswerError {
     DuplicateAppKey,
     #[error("browser origin is not a lowercase https origin, or more than 8 are listed")]
     BrowserOrigin,
+    #[error("steward is not a valid public key in lowercase hex, is listed twice, or more than 4 are listed")]
+    Steward,
 }
+
+/// Most stewards a directory may list: 4, as `membership.stewards` allows.
+/// An answer listing more is refused whole.
+const MAX_STEWARDS: usize = 4;
 
 /// Most browser origins a directory may list: 8, as `node.browser_origins`
 /// allows. An answer listing more is refused whole.
@@ -217,6 +227,10 @@ pub(crate) struct Directory {
     /// The listed browser origins (forum tier); empty when the feature is
     /// off, and then the gate answers as alpha.13.
     pub(crate) browser_origins: Vec<String>,
+    /// The stewards in force (forum tier): the only keys whose verified
+    /// requests the steward route forwards and counts. Empty while none
+    /// is listed.
+    pub(crate) stewards: HashSet<DidNostr>,
     lease_secs: u64,
 }
 
@@ -238,6 +252,16 @@ impl Directory {
             || !answer.browser_origins.iter().all(|o| is_browser_origin(o))
         {
             return Err(AnswerError::BrowserOrigin);
+        }
+        if answer.stewards.len() > MAX_STEWARDS {
+            return Err(AnswerError::Steward);
+        }
+        let mut stewards = HashSet::with_capacity(answer.stewards.len());
+        for hex in &answer.stewards {
+            let pk = DidNostr::from_hex(hex).map_err(|_| AnswerError::Steward)?;
+            if pk.to_hex() != *hex || !stewards.insert(pk) {
+                return Err(AnswerError::Steward);
+            }
         }
         let mut members = HashMap::with_capacity(answer.members.len());
         for member in answer.members {
@@ -299,6 +323,7 @@ impl Directory {
             max_pod_body_bytes: answer.limits.max_pod_body_bytes,
             admission_requests_per_minute: answer.limits.admission_requests_per_minute,
             browser_origins: answer.browser_origins,
+            stewards,
             lease_secs: answer.lease_secs.min(MAX_LEASE_SECS),
         })
     }
@@ -336,6 +361,11 @@ impl Directory {
     /// origins. Never true while none is listed.
     pub(crate) fn lists_browser_origin(&self, origin: &str) -> bool {
         self.browser_origins.iter().any(|o| o == origin)
+    }
+
+    /// Whether `pk` is a steward in force.
+    pub(crate) fn is_steward(&self, pk: &DidNostr) -> bool {
+        self.stewards.contains(pk)
     }
 
     /// The state of `pk`, if it is in the directory.
@@ -804,6 +834,48 @@ mod tests {
                 } else {
                     AnswerError::Shape
                 }),
+                "{bad}"
+            );
+        }
+    }
+
+    /// FT75: `stewards` absent is an empty list; each entry must be a
+    /// valid public key in lowercase hex, listed once, at most four, or
+    /// the answer is refused whole.
+    #[test]
+    fn ft75_stewards_are_read_tolerantly_and_refused_whole_when_malformed() {
+        let with = |stewards: &str| {
+            format!(
+                r#"{{"epoch":"ab","rev":1,"lease_secs":300,"canonical_origin":"https://stratum.test","pod_writes":"open","members":[],"stewards":{stewards},"limits":{{"max_pod_body_bytes":1,"admission_requests_per_minute":1}}}}"#
+            )
+        };
+        let pk = |n: u8| {
+            stratum_node_core::NostrSecretKey::from_hex(&format!("{n:02x}").repeat(32))
+                .expect("key")
+                .public()
+        };
+        let absent = answer("ab", 1, "open");
+        assert!(absent.stewards.is_empty(), "absent means none");
+        let listed = Directory::parse(
+            with(&format!(r#"["{}","{}"]"#, pk(1).to_hex(), pk(2).to_hex())).as_bytes(),
+        )
+        .expect("valid");
+        assert!(listed.is_steward(&pk(1)) && listed.is_steward(&pk(2)));
+        assert!(!listed.is_steward(&pk(3)), "only the listed");
+        let five: Vec<String> = (1..=5)
+            .map(|n| format!(r#""{}""#, pk(n).to_hex()))
+            .collect();
+        for bad in [
+            format!(r#"["{}"]"#, pk(1).to_hex().to_uppercase()),
+            format!(r#"["did:nostr:{}"]"#, pk(1).to_hex()),
+            format!(r#"["{}","{}"]"#, pk(1).to_hex(), pk(1).to_hex()),
+            r#"["abc"]"#.to_owned(),
+            format!(r#"["{}"]"#, "f".repeat(64)),
+            format!("[{}]", five.join(",")),
+        ] {
+            assert_eq!(
+                Directory::parse(with(&bad).as_bytes()).map(|_| ()),
+                Err(AnswerError::Steward),
                 "{bad}"
             );
         }

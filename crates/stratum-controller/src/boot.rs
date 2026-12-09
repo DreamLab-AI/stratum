@@ -148,6 +148,19 @@ impl Runtime {
             .collect()
     }
 
+    /// `membership.stewards` in force now, as the directory publishes them
+    /// to the gate: the running keys less any that a held revision no
+    /// longer lists, as [`Runtime::is_steward`] decides.
+    pub(crate) fn stewards(&self) -> Vec<String> {
+        self.running
+            .config()
+            .stewards()
+            .iter()
+            .filter(|key| self.is_steward(key))
+            .cloned()
+            .collect()
+    }
+
     /// Whether `key`, 64 lower-case hexadecimal digits, is a steward now:
     /// listed in the running configuration and, while a revision is held,
     /// in that revision too. A removal takes effect at once; an addition

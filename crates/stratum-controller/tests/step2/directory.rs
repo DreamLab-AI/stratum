@@ -594,3 +594,45 @@ fn ft74_an_origin_removed_beside_a_restart_change_leaves_the_directory_at_once()
         "a newer directory: {after}"
     );
 }
+
+/// FT75 (controller half): the directory lists the stewards in force, an
+/// empty list while none is, and a steward removed beside a restart-class
+/// change is left out at once, as FT74 leaves out an origin.
+#[test]
+fn ft75_the_directory_lists_the_stewards_in_force() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(&node, &volume, &[]);
+    assert_eq!(first(&node.gate)["stewards"], json!([]), "none listed");
+    let (one, two) = ("44".repeat(32), "55".repeat(32));
+    let keys: Vec<String> = [&one, &two]
+        .iter()
+        .map(|hex| {
+            stratum_node_core::NostrSecretKey::from_hex(hex)
+                .expect("key")
+                .public()
+                .to_hex()
+        })
+        .collect();
+    apply_as(
+        &node,
+        "stewards",
+        &json!([{"path": "membership.stewards", "value": keys}]),
+    );
+    assert_eq!(first(&node.gate)["stewards"], json!(keys), "listed");
+    let mixed = apply_as(
+        &node,
+        "mixed",
+        &json!([
+            {"path": "membership.stewards", "value": [keys[1]]},
+            {"path": "listen.address", "value": "127.0.0.1:7999"},
+        ]),
+    );
+    assert_eq!(mixed["restart_required"], true, "not live: {mixed}");
+    assert_eq!(
+        first(&node.gate)["stewards"],
+        json!([keys[1]]),
+        "the removal is published at once"
+    );
+}

@@ -157,13 +157,19 @@
 //! `/api/v1/steward` is 404). It goes through the grammar, `Host` and
 //! `Origin` (with a listed origin's preflight), then: on the proxy listener,
 //! 403 `app_forbidden`; a method other than `POST`, 405 with `Allow: POST`;
-//! a lease that has run out, 503; a claimed author that is a listed
-//! application key, 403 `app_forbidden`; its own gate-wide window at
-//! `limits.admission_requests_per_minute`, apart from `redeem`'s, 429 with
-//! `Retry-After`; a body over 64 KiB, 413; then to `tenant.sock` with
-//! `Authorization`, `Content-Type` and `Content-Length` only. The
-//! controller authenticates it and decides who is a steward; the gate holds
-//! no steward list and logs no requester.
+//! a lease that has run out, 503; no NIP-98 `Authorization`, 401; a
+//! claimed author that is a listed application key, 403 `app_forbidden`;
+//! a claimed author that is not one of the directory's `stewards`, 403
+//! `forbidden`, with no signature checked; a signature that does not
+//! verify over the canonical URL (freshness aside, so the controller can
+//! answer a resend), 401; a body over 64 KiB, 413; a `payload` tag that is
+//! not the body's SHA-256, 401; then the steward's own window at
+//! `limits.admission_requests_per_minute`, apart from `redeem`'s and every
+//! other steward's, 429 with `Retry-After`. Only then does it go to
+//! `tenant.sock` with `Authorization`, `Content-Type` and `Content-Length`
+//! only, and the steward is logged as the requester. Nothing but a
+//! steward's verified request takes from its window. The controller
+//! authenticates the request again and decides it.
 //!
 //! # Browser origins
 //!
@@ -173,6 +179,10 @@
 //! without the field lists none). While it lists none, the gate answers
 //! every request byte for byte as alpha.13 did, except on the steward
 //! route, which alpha.13 did not serve (404 there).
+//!
+//! The directory also carries `stewards` (`membership.stewards` in force,
+//! at most four keys in lower-case hex; malformed, repeated or too many
+//! refuses the answer whole; absent lists none).
 //!
 //! While it lists some, the CORS routes are the pod paths (the unsigned
 //! profile read included), the four admission routes and the steward

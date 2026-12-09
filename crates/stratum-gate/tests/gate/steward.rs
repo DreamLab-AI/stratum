@@ -1,7 +1,8 @@
 //! Forum tier, slice S2: the steward route at the gate
 //! (`docs/expectations/forum-tier.md`, FT10's steward half, FT42, FT43,
-//! FT46). The gate verifies no signature here; it confines the route and
-//! forwards it to `tenant.sock`, which authenticates it.
+//! FT46, FT75). The gate confines the route, forwards only a listed
+//! steward's verified request to `tenant.sock`, which authenticates it
+//! again, and counts each steward in its own window.
 
 use std::time::Duration;
 
@@ -10,6 +11,17 @@ use crate::suspension::apply;
 
 const STEWARD: &str = "/api/v1/steward/invitations";
 const FORUM: &str = "https://forum.example";
+
+/// The steward every harness here lists.
+fn steward() -> stratum_node_core::NostrSecretKey {
+    key(0x44)
+}
+
+/// A request to the steward route signed by [`steward`].
+fn signed(body: &[u8], extra: &str, at: u64) -> Vec<u8> {
+    let auth = sign(&steward(), "POST", STEWARD, Some(body), at);
+    post(STEWARD, Some(&auth), body, extra)
+}
 
 fn post(target: &str, auth: Option<&str>, body: &[u8], extra: &str) -> Vec<u8> {
     let mut r = format!(
@@ -35,15 +47,17 @@ async fn ft42_the_steward_route_is_confined_and_forwarded_with_three_fields() {
     let app = key(7);
     let h = Harness::start_with(
         |o| o.with_proxy_listen("127.0.0.1:0".parse().expect("addr")),
-        |d| d.app_keys.push((pk(&app), pk(&key(1)))),
+        |d| {
+            d.app_keys.push((pk(&app), pk(&key(1))));
+            d.stewards = Some(vec![pk(&steward())]);
+        },
     )
     .await;
     let body = br#"{"node":"x"}"#;
-    let raw = post(
-        STEWARD,
-        Some("Nostr abc"),
+    let raw = signed(
         body,
         "Cookie: c=1\r\nX-Forwarded-For: 1.2.3.4\r\nAccept: */*\r\nx-pod-admin-key: k\r\n",
+        h.now(),
     );
     let r = send(h.addr, &raw).await;
     assert_eq!(r.status, 200, "forwarded");
@@ -67,9 +81,10 @@ async fn ft42_the_steward_route_is_confined_and_forwarded_with_three_fields() {
     let line: serde_json::Value =
         serde_json::from_str(h.log.text().lines().last().expect("a line")).expect("json");
     assert_eq!(line["route"], "steward", "route class");
-    assert!(
-        line["requester"].is_null(),
-        "no requester: nothing verified"
+    assert_eq!(
+        line["requester"],
+        pk(&steward()),
+        "the verified steward is the requester"
     );
 
     // The proxy listener.
@@ -96,14 +111,15 @@ async fn ft42_the_steward_route_is_confined_and_forwarded_with_three_fields() {
     // 64 KiB, and one byte more.
     let at_limit = vec![b' '; 64 * 1024];
     assert_eq!(
-        send(h.addr, &post(STEWARD, None, &at_limit, ""))
-            .await
-            .status,
+        send(h.addr, &signed(&at_limit, "", h.now())).await.status,
         200,
         "at the limit"
     );
+    // Decided from `Content-Length`, after the signature and before any
+    // byte of the body is read.
     let over = format!(
-        "POST {STEWARD} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "POST {STEWARD} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n",
+        sign(&steward(), "POST", STEWARD, None, h.now()),
         64 * 1024 + 1
     );
     assert_eq!(
@@ -124,9 +140,16 @@ async fn ft42_the_steward_route_is_confined_and_forwarded_with_three_fields() {
 /// reverse.
 #[tokio::test]
 async fn ft42_the_steward_window_is_apart_from_redeems() {
-    let h = Harness::start_with(|o| o, |d| d.admission_per_minute = 1).await;
+    let h = Harness::start_with(
+        |o| o,
+        |d| {
+            d.admission_per_minute = 1;
+            d.stewards = Some(vec![pk(&steward())]);
+        },
+    )
+    .await;
     let redeem = post("/api/v1/admission/redeem", None, b"{}", "");
-    let steward = post(STEWARD, None, b"{}", "");
+    let steward = signed(b"{}", "", h.now());
     assert_eq!(send(h.addr, &steward).await.status, 200, "steward 1");
     let r = send(h.addr, &steward).await;
     assert_eq!(r.status, 429, "steward 2");
@@ -179,7 +202,14 @@ async fn ft43_only_the_exact_target_is_the_steward_route() {
 /// its refusals carry the CORS fields.
 #[tokio::test]
 async fn ft10_a_steward_preflight_lists_post_and_answers_carry_cors_fields() {
-    let h = Harness::start_with(|o| o, |d| d.browser_origins = Some(vec![FORUM.to_owned()])).await;
+    let h = Harness::start_with(
+        |o| o,
+        |d| {
+            d.browser_origins = Some(vec![FORUM.to_owned()]);
+            d.stewards = Some(vec![pk(&steward())]);
+        },
+    )
+    .await;
     let preflight = format!(
         "OPTIONS {STEWARD} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nOrigin: {FORUM}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type\r\n\r\n"
     );
@@ -205,7 +235,7 @@ async fn ft10_a_steward_preflight_lists_post_and_answers_carry_cors_fields() {
     );
 
     let origin = format!("Origin: {FORUM}\r\n");
-    let r = send(h.addr, &post(STEWARD, None, b"{}", &origin)).await;
+    let r = send(h.addr, &signed(b"{}", &origin, h.now())).await;
     assert_eq!(r.status, 200, "forwarded");
     assert_eq!(
         r.header("access-control-allow-origin"),
@@ -266,4 +296,62 @@ async fn ft46_a_steward_who_is_no_member_gains_nothing_else() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let r = send(h.addr, &h.signed_get(&steward, &pod)).await;
     assert_eq!(r.status, 403, "still not a member");
+}
+
+/// FT75: the steward window is spent only by a listed steward whose
+/// signature verifies, each steward in its own window. Unsigned garbage
+/// (401), a signed request by a key that is no steward (403 `forbidden`)
+/// and a request that claims a steward's key but does not verify (401)
+/// take nothing from it and reach nothing; then the steward's own request
+/// is forwarded, its next is 429, and another steward's is forwarded.
+#[tokio::test]
+async fn ft75_strangers_cannot_spend_a_stewards_window() {
+    let (first, second, stranger) = (key(0x44), key(0x55), key(0x66));
+    let h = Harness::start_with(
+        |o| o,
+        |d| {
+            d.admission_per_minute = 1;
+            d.stewards = Some(vec![pk(&first), pk(&second)]);
+        },
+    )
+    .await;
+    let body = br#"{"node":"x"}"#;
+    for _ in 0..3 {
+        let r = send(h.addr, &post(STEWARD, None, body, "")).await;
+        assert_eq!(r.status, 401, "unsigned");
+        let r = send(h.addr, &post(STEWARD, Some("Nostr abc"), body, "")).await;
+        assert_eq!(r.status, 401, "garbage");
+        let auth = sign(&stranger, "POST", STEWARD, Some(body), h.now());
+        let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
+        assert_eq!(r.status, 403, "no steward");
+        assert_eq!(r.error_code(), "forbidden", "code");
+        // The steward's key, signed over another body: does not verify.
+        let forged = sign(&first, "POST", STEWARD, Some(b"{}"), h.now());
+        let r = send(h.addr, &post(STEWARD, Some(&forged), body, "")).await;
+        assert_eq!(r.status, 401, "does not verify");
+        let other_url = sign(
+            &first,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some(body),
+            h.now(),
+        );
+        let r = send(h.addr, &post(STEWARD, Some(&other_url), body, "")).await;
+        assert_eq!(r.status, 401, "signed for another target");
+    }
+    assert!(
+        h.controller.tenant_requests().is_empty(),
+        "nothing reached the controller"
+    );
+    let auth = sign(&first, "POST", STEWARD, Some(body), h.now());
+    let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
+    assert_eq!(r.status, 200, "the steward is forwarded");
+    let auth = sign(&first, "POST", STEWARD, Some(body), h.now());
+    let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
+    assert_eq!(r.status, 429, "its own window is spent");
+    assert!(r.header("retry-after").is_some(), "Retry-After");
+    let auth = sign(&second, "POST", STEWARD, Some(body), h.now());
+    let r = send(h.addr, &post(STEWARD, Some(&auth), body, "")).await;
+    assert_eq!(r.status, 200, "another steward has its own window");
+    assert_eq!(h.controller.tenant_requests().len(), 2, "two forwarded");
 }

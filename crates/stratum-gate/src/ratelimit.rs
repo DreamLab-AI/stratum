@@ -13,7 +13,7 @@
 //!    member and for the whole node, taken once the signature has been
 //!    verified and before anything is forwarded to the controller.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -350,7 +350,18 @@ impl RateLimiter {
     /// Counts one request at `now` against `limit` per minute. `Err` carries
     /// the seconds until the window ends, for `Retry-After` (at least 1).
     pub(crate) fn check(&self, now: UnixTime, limit: u32) -> Result<(), u64> {
-        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        self.window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .count(now, limit)
+    }
+}
+
+impl Window {
+    /// Counts one request at `now` against `limit` per minute, as
+    /// [`RateLimiter::check`] does.
+    fn count(&mut self, now: UnixTime, limit: u32) -> Result<(), u64> {
+        let window = self;
         let now = now.as_secs();
         if now >= window.start.saturating_add(WINDOW_SECS) || now < window.start {
             window.start = now;
@@ -398,15 +409,18 @@ impl AdmissionRoute {
 
 /// The admission routes' limits, each counted for the whole gate: the gate
 /// verifies no signature on these routes, so there is no principal to
-/// count by.
+/// count by. The steward route is the exception: it is counted per
+/// steward, after the signature verifies.
 #[derive(Debug, Default)]
 pub(crate) struct AdmissionLimiter {
     notice: RateLimiter,
     redeem: RateLimiter,
     signed: Mutex<Option<TokenBucket>>,
-    /// The steward route's own window (forum tier), apart from `redeem`'s
-    /// so that a flood on one cannot starve the other.
-    steward: RateLimiter,
+    /// The steward route's windows (forum tier), one per steward, apart
+    /// from `redeem`'s so that a flood on one cannot starve the other. Only
+    /// a listed steward whose signature verified is counted, so no one
+    /// else can spend a steward's window (review FT-1, L1).
+    stewards: Mutex<HashMap<DidNostr, Window>>,
 }
 
 impl AdmissionLimiter {
@@ -435,10 +449,21 @@ impl AdmissionLimiter {
         }
     }
 
-    /// Counts one request on the steward route against `per_minute` in its
-    /// own window at `now`. `Err` carries the `Retry-After` in seconds.
-    pub(crate) fn check_steward(&self, now: UnixTime, per_minute: u32) -> Result<(), u64> {
-        self.steward.check(now, per_minute)
+    /// Counts one request by `steward`, whose signature has verified and
+    /// who is one of the `listed` stewards, against `per_minute` in its own
+    /// window at `now`. The windows of keys no longer listed are dropped,
+    /// so there are never more windows than the directory lists stewards.
+    /// `Err` carries the `Retry-After` in seconds.
+    pub(crate) fn check_steward(
+        &self,
+        steward: DidNostr,
+        listed: &HashSet<DidNostr>,
+        now: UnixTime,
+        per_minute: u32,
+    ) -> Result<(), u64> {
+        let mut windows = self.stewards.lock().unwrap_or_else(PoisonError::into_inner);
+        windows.retain(|key, _| listed.contains(key));
+        windows.entry(steward).or_default().count(now, per_minute)
     }
 }
 
@@ -455,8 +480,13 @@ mod tests {
     fn ft42_the_steward_window_is_apart_from_redeems() {
         let limiter = AdmissionLimiter::default();
         let (now, mono) = (UnixTime::from_secs(1000), Duration::from_secs(7));
-        assert_eq!(limiter.check_steward(now, 1), Ok(()), "steward 1");
-        assert_eq!(limiter.check_steward(now, 1), Err(60), "steward 2");
+        let (one, two) = (key(1), key(2));
+        let listed: HashSet<DidNostr> = [one, two].into_iter().collect();
+        let steward = |who, at| limiter.check_steward(who, &listed, at, 1);
+        assert_eq!(steward(one, now), Ok(()), "steward 1");
+        assert_eq!(steward(one, now), Err(60), "steward 2");
+        // FT75: each steward has its own window.
+        assert_eq!(steward(two, now), Ok(()), "another steward");
         assert_eq!(
             limiter.check(AdmissionRoute::Redeem, now, mono, 1),
             Ok(()),
@@ -468,7 +498,19 @@ mod tests {
             "redeem now empty"
         );
         let later = UnixTime::from_secs(1060);
-        assert_eq!(limiter.check_steward(later, 1), Ok(()), "a new window");
+        assert_eq!(steward(one, later), Ok(()), "a new window");
+        // A key no longer listed loses its window.
+        let only_two: HashSet<DidNostr> = [two].into_iter().collect();
+        assert_eq!(limiter.check_steward(two, &only_two, later, 1), Ok(()));
+        assert_eq!(
+            limiter
+                .stewards
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1,
+            "the unlisted window is dropped"
+        );
         for name in ["steward", "invitations", "steward/invitations"] {
             assert!(AdmissionRoute::from_name(name).is_none(), "{name}");
         }

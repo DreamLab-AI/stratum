@@ -3,8 +3,10 @@
 //! within the node's free capacity.
 //!
 //! The gate forwards the route after its grammar, `Host`, `Origin`, lease,
-//! application-key, rate and size checks; this socket authenticates it, as
-//! it does the admission routes. The order:
+//! application-key, steward-list, signature, size and per-steward rate
+//! checks (it reads the stewards in force from the directory); this socket
+//! authenticates it again, as it does the admission routes, and decides
+//! it. The order:
 //!
 //! 1. the signature over `<canonical origin>/api/v1/steward/invitations`,
 //!    method `POST`, with a `payload` tag that is the body's SHA-256 (401);

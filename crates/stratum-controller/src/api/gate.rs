@@ -152,6 +152,12 @@ struct DirectoryResponse {
     /// empty when the feature is off; a gate that predates the field
     /// ignores it.
     browser_origins: Vec<String>,
+    /// `membership.stewards` in force (forum tier): the keys the gate lets
+    /// spend the steward route's window once their signature verifies.
+    /// Always sent, empty when no steward is listed. Like
+    /// `browser_origins`, a removal held beside a restart-class change is
+    /// already left out (FT74).
+    stewards: Vec<String>,
     pod_writes: &'static str,
     members: Vec<DirectoryMember>,
     app_keys: Vec<DirectoryAppKey>,
@@ -193,6 +199,7 @@ fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, Api
             lease_secs: DIRECTORY_LEASE_SECS,
             canonical_origin: config.canonical_origin().unwrap_or_default().to_owned(),
             browser_origins: core.runtime.browser_origins(),
+            stewards: core.runtime.stewards(),
             pod_writes: state.pod_writes(),
             members,
             app_keys,
