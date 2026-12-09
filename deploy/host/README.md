@@ -423,7 +423,7 @@ STRATUM_PROJECT=stratum-unified
 STRATUM_HOST_PROJECT=stratum
 STRATUM_TENANT_PROJECT=stratum-tenant
 # The node project's files, and this script.
-STRATUM_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.13
+STRATUM_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.14
 # The tenant project's files.
 STRATUM_TENANT_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.12
 # Under STRATUM_HOST_PROJECT.

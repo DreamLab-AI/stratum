@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.13 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.14 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -130,7 +130,7 @@ The apply writes `canonical-origin` into the control directory, and the pod serv
 
 ## Upgrading from `0.1.0-alpha.13`
 
-The next release adds browser origins, so that pages on other sites, such as a forum, may call members' pods and the admission routes from the browser, and stewards, keys other than the administrator's that may issue invitations within the free capacity ([contract](../docs/expectations/forum-tier.md)). **Nothing needs doing at the upgrade**: both are off until you configure them. With them off the gate answers every request byte for byte as `0.1.0-alpha.13` does, with one exception: `POST /api/v1/steward/invitations`, which `0.1.0-alpha.13` answered 404, is now refused by the gate while no steward is listed: 401 unless the request carries a valid signature, 403 `forbidden` if it does.
+`0.1.0-alpha.14` adds browser origins, so that pages on other sites, such as a forum, may call members' pods and the admission routes from the browser, and stewards, keys other than the administrator's that may issue invitations within the free capacity ([contract](../docs/expectations/forum-tier.md)). **Nothing needs doing at the upgrade**: both are off until you configure them. With them off the gate answers every request byte for byte as `0.1.0-alpha.13` does, with one exception: `POST /api/v1/steward/invitations`, which `0.1.0-alpha.13` answered 404, is now refused by the gate while no steward is listed: 401 unless the request carries a valid signature, 403 `forbidden` if it does.
 
 - **Three new settings**, applying without a restart: `node.browser_origins` (empty), `membership.stewards` (empty) and `membership.steward_invitation_ttl_secs` (86400). They are public, so **the node's public configuration hash changes** at the upgrade, the defaults included. Guided setup may set only the last.
 - **Upgrade order.** Gate and controller come from the same release, gate first as usual. A new gate beside an old controller reads no origins (feature off); an old gate beside a new controller ignores them (feature off). A new gate beside an old controller forwards the steward route, which the old controller answers 404; an old gate answers it 404 itself.
@@ -138,6 +138,8 @@ The next release adds browser origins, so that pages on other sites, such as a f
 - **A configuration apply now wakes the gate at once.** A live setting the gate reads (the pod body limit, the admission rate, the browser origins) used to reach it at the end of its current long poll, up to 30 seconds later; it now reaches it as soon as the apply is made.
 - **Rolling back.** `0.1.0-alpha.13` refuses a configuration that carries a key it does not know, so it will not start on a store whose configuration names `node.browser_origins`, `membership.stewards` or `membership.steward_invitation_ttl_secs`, and an older `stratum` client refuses such a document wherever it validates one locally. A node that never applied any of them rolls back as before. Once applied, a key stays in the configuration text even when set back to its default (an apply writes `browser_origins = []`), and no command deletes a key; rolling back then means restoring a backup taken before the first such key was applied. Take one (`stratum backup`) before you first set one. Invitations a steward issued are ordinary invitations to an older node.
 - **The store does not change** (schema 7, no migration), and a steward's invitation is an ordinary row: the `invitation.issuer` column, which always held the administrator, holds the steward's key.
+- **Project mounts, and a stricter rule for reusing a workspace.** The runner can bind chosen host directories into one named member's interactive workspace ([guide](../docs/project-mounts.md)); it is off until you add the override file and a mounts file. Separately, a running workspace is now reused only if all its mounts match what the runner would give it today. With unchanged runner flags an upgrade reuses existing workspaces. If you change any workspace mount flag, each member's workspace is recreated at their next attach: their `tmux` sessions end; `/workspace`, `/cache` and mounted projects keep their contents.
+- **A job limit lowered while a claim pass is running is honoured by that pass.** `runner.max_concurrent_jobs` and `runner.max_concurrent_jobs_per_tenant` were read once per pass; each claim now reads them.
 
 ### Letting a forum's pages in
 
