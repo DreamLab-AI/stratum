@@ -114,11 +114,13 @@ use bollard::query_parameters::{
 use bollard::{ClientVersion, Docker};
 use futures_util::StreamExt as _;
 use stratum_node_core::{DidNostr, ImageId};
-use stratum_work_wire::runner::{ContainerState, DaemonInfo, ImageFacts, LABEL_NODE};
+use stratum_work_wire::runner::{
+    ContainerState, DaemonInfo, ImageFacts, LABEL_NODE, LABEL_ROLE, ROLE_WORKSPACE,
+};
 
 use crate::backend::{
     BackendError, BindOptions, ContainerFacts, ContainerHandle, ContainerId, ContainerSpec,
-    ExecSpec, PtySession, RuntimeBackend,
+    ExecSpec, ListedWorker, PtySession, RuntimeBackend,
 };
 use crate::profile::normalise;
 use crate::time::parse_rfc3339;
@@ -487,6 +489,51 @@ impl RuntimeBackend for DockerBackend {
         Ok(out)
     }
 
+    async fn list_workspaces(&self, node: &DidNostr) -> Result<Vec<ListedWorker>, BackendError> {
+        // Two `label` values: the daemon answers only containers carrying
+        // both, so a job, a one-off or another node's container is never
+        // inspected here.
+        let filters = HashMap::from([(
+            "label".to_owned(),
+            vec![
+                format!("{LABEL_NODE}={node}"),
+                format!("{LABEL_ROLE}={ROLE_WORKSPACE}"),
+            ],
+        )]);
+        let options = ListContainersOptions {
+            all: true,
+            limit: None,
+            size: false,
+            filters: Some(filters),
+        };
+        let summaries = self
+            .docker
+            .list_containers(Some(options))
+            .await
+            .map_err(|e| category(&e))?;
+        let mut out = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            let Some(id) = summary.id.as_deref().and_then(ContainerId::parse) else {
+                return Err(BackendError::Malformed);
+            };
+            match self.inspect(id.as_str()).await {
+                Ok(Some(found)) => out.push(ListedWorker::Read(Box::new(found))),
+                Ok(None) => {}
+                Err(_) => out.push(ListedWorker::Unreadable {
+                    name: summary
+                        .names
+                        .as_ref()
+                        .and_then(|names| names.first())
+                        .map(|name| name.trim_start_matches('/').to_owned())
+                        .unwrap_or_default(),
+                    labels: summary.labels.unwrap_or_default().into_iter().collect(),
+                    id,
+                }),
+            }
+        }
+        Ok(out)
+    }
+
     async fn stop(&self, id: &ContainerId, grace: Duration) -> Result<(), BackendError> {
         let options = StopContainerOptions {
             signal: Some("SIGTERM".to_owned()),
@@ -515,6 +562,22 @@ impl RuntimeBackend for DockerBackend {
         match self
             .docker
             .remove_container(id.as_str(), None::<RemoveContainerOptions>)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if refused_with(&err, &[404]) => Ok(()),
+            Err(err) => Err(category(&err)),
+        }
+    }
+
+    async fn force_remove(&self, id: &ContainerId) -> Result<(), BackendError> {
+        let options = RemoveContainerOptions {
+            force: true,
+            ..RemoveContainerOptions::default()
+        };
+        match self
+            .docker
+            .remove_container(id.as_str(), Some(options))
             .await
         {
             Ok(()) => Ok(()),

@@ -611,3 +611,84 @@ async fn pm16_project_binds_round_trip_through_bollard_and_the_fake_engine() {
         "a changed mode reads as changed"
     );
 }
+
+/// PM33 and PM32 through bollard: `list_workspaces` asks the daemon with
+/// both the node and the workspace role labels, so a job and another
+/// node's worker are not answered; `force_remove` removes a running worker
+/// (`force=true`), and removing it again succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn pm33_list_workspaces_filters_at_the_daemon_and_force_remove_removes_a_running_worker() {
+    use stratum_runner::backend::{ListedWorker, RuntimeBackend};
+    use stratum_runner::profile::{workspace_spec, WorkspaceSizing, WorkspaceSockets};
+    use stratum_work_wire::runner::{LABEL_NODE, LABEL_ROLE};
+
+    let fake = Fake::start();
+    let backend = DockerBackend::connect(&fake.socket).expect("the socket exists");
+    let slot = fake.dir.path().join("slot0");
+    std::fs::create_dir_all(&slot).expect("a slot directory");
+    let spec = workspace_spec(
+        &did(1),
+        &did(2),
+        1,
+        "slot0",
+        &slot.display().to_string(),
+        &image(1),
+        &Ceilings::DEFAULT,
+        &WorkspaceSockets::default(),
+        &WorkspaceSizing::default(),
+    );
+    let worker = backend.create(&spec).await.expect("created");
+    backend.start(&worker.id).await.expect("started");
+    let mut job = spec.clone();
+    job.name.push_str("-job");
+    job.labels.insert(LABEL_ROLE.to_owned(), "job".to_owned());
+    backend.create(&job).await.expect("created");
+    let mut theirs = spec.clone();
+    theirs.name.push_str("-theirs");
+    theirs
+        .labels
+        .insert(LABEL_NODE.to_owned(), did(3).to_string());
+    backend.create(&theirs).await.expect("created");
+
+    let listed = backend.list_workspaces(&did(1)).await.expect("listed");
+    let names: Vec<String> = listed
+        .iter()
+        .map(|found| match found {
+            ListedWorker::Read(facts) => facts.name.clone(),
+            other => panic!("every worker inspects: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        names,
+        std::slice::from_ref(&spec.name),
+        "only this node's worker"
+    );
+    let inspected: Vec<String> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r["method"] == "GET"
+                && r["route"].as_str().is_some_and(|route| {
+                    route.ends_with("/json")
+                        && route.starts_with("/containers/")
+                        && route != "/containers/json"
+                })
+        })
+        .map(|r| r["route"].to_string())
+        .collect();
+    assert_eq!(
+        inspected.len(),
+        1,
+        "only the worker is inspected: {inspected:?}"
+    );
+
+    backend
+        .force_remove(&worker.id)
+        .await
+        .expect("a running worker is removed by force");
+    assert!(backend.inspect(&spec.name).await.expect("asked").is_none());
+    backend
+        .force_remove(&worker.id)
+        .await
+        .expect("removing it again succeeds");
+}

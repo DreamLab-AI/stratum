@@ -698,12 +698,13 @@ async fn open_slots(
 
 /// Gives the runner the project mounts at start, once the tenant daemon
 /// has named its data root (PM30), and removes each workspace worker that
-/// holds project mounts the file no longer grants (PM25).
+/// holds project mounts the file no longer grants (PM25). A stale worker
+/// the daemon will not remove holds only its owner (PM32).
 ///
 /// # Errors
 ///
-/// A source in or over the daemon's data root; the daemon does not answer;
-/// a stale worker cannot be removed.
+/// A source in or over the daemon's data root; the daemon does not answer
+/// its info call, or will not list this node's workspace workers (PM35).
 async fn settle_project_mounts<B: RuntimeBackend, C: CgroupReader>(
     runner: Runner<B, C>,
     project_mounts: ProjectMounts,
@@ -721,14 +722,21 @@ async fn settle_project_mounts<B: RuntimeBackend, C: CgroupReader>(
     log_project_mounts(&runner.project_mounts);
     // A revoked or narrowed entry ends now, not at the member's next
     // attach (PM25).
-    let removed = runner
+    let swept = runner
         .remove_stale_workspaces()
         .await
         .context("the runner refuses to start")?;
-    if removed > 0 {
+    if swept.removed > 0 {
         tracing::warn!(
-            removed,
+            removed = swept.removed,
             "removed workspace workers holding project mounts the file no longer grants"
+        );
+    }
+    if !swept.held.is_empty() {
+        tracing::error!(
+            held = ?swept.held,
+            "serving, but each held worker's member is refused its workspace until the worker \
+             is removed (docker rm -f it)"
         );
     }
     Ok(runner)
