@@ -21,7 +21,9 @@ use stratum_work_wire::runner::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use crate::backend::{ContainerSpec, ExecSpec, ListedWorker, PtySession, RuntimeBackend};
+use crate::backend::{
+    ContainerId, ContainerSpec, ExecSpec, ListedWorker, PtySession, RuntimeBackend,
+};
 use crate::cgroup::CgroupReader;
 use crate::profile::{
     bind_mount_differences, project_bind_differences, workspace_container_name, workspace_spec,
@@ -218,6 +220,29 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             && labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE)
     }
 
+    /// Force-removes `owner`'s worker `id`, named `name`. If the daemon will
+    /// not remove it, logs an error naming it, holds `owner` (PM32) and
+    /// answers false.
+    async fn remove_or_hold(&self, owner: &DidNostr, id: &ContainerId, name: &str) -> bool {
+        if self.backend.force_remove(id).await.is_ok() {
+            return true;
+        }
+        tracing::error!(
+            owner = %owner.to_hex(),
+            container = %name,
+            "workspace worker could not be removed; refusing this member's workspace until it \
+             is gone (docker rm -f it)"
+        );
+        self.hold(
+            *owner,
+            HeldWorker {
+                id: id.clone(),
+                name: name.to_owned(),
+            },
+        );
+        false
+    }
+
     /// Records `worker`, which the daemon would not remove, against
     /// `owner` (PM32).
     fn hold(&self, owner: DidNostr, worker: HeldWorker) {
@@ -355,22 +380,11 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                     "workspace worker mounts differ from the configuration; recreating it"
                 );
             }
-            // Forced, so a failed kill cannot leave it; one the daemon will
-            // not remove holds its owner (PM32, PM36).
-            if self.backend.force_remove(&existing.id).await.is_err() {
-                tracing::error!(
-                    owner = %request.owner.to_hex(),
-                    container = %name,
-                    "workspace worker to be replaced could not be removed; refusing this \
-                     member's workspace until it is gone (docker rm -f it)"
-                );
-                self.hold(
-                    request.owner,
-                    HeldWorker {
-                        id: existing.id.clone(),
-                        name: name.clone(),
-                    },
-                );
+            // Forced, so a failed kill cannot leave it (PM36).
+            if !self
+                .remove_or_hold(&request.owner, &existing.id, &name)
+                .await
+            {
                 return Err(held_refusal());
             }
         }
@@ -529,21 +543,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             // A stale worker never outlives the first attach that finds it
             // (PM26): its mounts may be ones the operator has revoked. One
             // the daemon will not remove holds its owner (PM32).
-            if self.backend.force_remove(&existing.id).await.is_err() {
-                tracing::error!(
-                    owner = %args.owner.to_hex(),
-                    container = %name,
-                    "workspace worker whose mounts differ could not be removed; refusing this \
-                     member's workspace until it is gone (docker rm -f it)"
-                );
-                self.hold(
-                    args.owner,
-                    HeldWorker {
-                        id: existing.id.clone(),
-                        name: name.clone(),
-                    },
-                );
-            }
+            self.remove_or_hold(&args.owner, &existing.id, &name).await;
             return Err(workspace_unavailable(
                 "mounts",
                 "the workspace worker's mounts differ from the runner's configuration; ensure it again",

@@ -5049,7 +5049,7 @@ async fn stuck_stale_worker(
         .ensure_workspace(&ensure_for(did(2), "slot0"))
         .await
         .expect("starts");
-    let name = workspace_specs_of(&site, did(2))[0].name.clone();
+    let name = workspace_specs_of(site, did(2))[0].name.clone();
     site.backend.refuse_removals();
     let new = site
         .workspace_runner_with(WorkspaceExtras::default(), ProjectMounts::default())
