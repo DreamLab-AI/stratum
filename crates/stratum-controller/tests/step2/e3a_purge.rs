@@ -23,7 +23,7 @@ const PURGE_AT: u64 = T0 + 120;
 /// with B active; A has nested data and metadata siblings, and two
 /// entries whose names start with A's key belong to nobody. Grace is
 /// `grace_days`; the node is still running.
-fn removed(grace_days: u64) -> (Volume, PodStandIn, Node) {
+pub(crate) fn removed(grace_days: u64) -> (Volume, PodStandIn, Node) {
     let volume = Volume::new();
     let pod = PodStandIn::start(volume.pods.clone());
     let node = Start::new(&volume, &pod).run();

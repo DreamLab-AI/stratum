@@ -1,5 +1,6 @@
-//! `tenant.sock`: the four admission routes, and nothing else (E2.2 to
-//! E2.8).
+//! `tenant.sock`: the four admission routes (E2.2 to E2.8), the tenant
+//! routes merged from their own modules, and the steward route of the
+//! forum tier (`steward.rs`).
 //!
 //! The gate forwards `/api/v1/admission/…` here after its grammar, `Host`,
 //! `Origin`, rate and size checks; this socket authenticates every request
@@ -335,6 +336,7 @@ pub(crate) fn router(app: App) -> Router {
         .merge(super::installations::router())
         .merge(super::sessions::router())
         .merge(super::memory::router())
+        .merge(super::steward::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(app.clone(), enforce))

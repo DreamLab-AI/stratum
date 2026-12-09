@@ -178,6 +178,18 @@ impl ApiError {
         )
     }
 
+    /// 409 `no_capacity` (forum tier): a steward's invitation would leave
+    /// no free capacity, the members holding a slot and the outstanding
+    /// invitations already filling `membership.max_tenants`. Distinct from
+    /// `capacity_exhausted`, which is a redemption finding no slot.
+    pub(crate) fn no_capacity() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "no_capacity",
+            "no free capacity: every slot is held by a member or promised to an outstanding invitation",
+        )
+    }
+
     /// 503 `gate_unavailable`: a backup could not quiesce the gate (E2.23).
     pub(crate) fn gate_unavailable(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "gate_unavailable", message)
