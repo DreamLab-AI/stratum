@@ -534,6 +534,50 @@ async fn ft13_unlisted_preflight_and_options_without_a_request_method() {
     assert_eq!(h.upstream.count(), 0, "nothing forwarded");
 }
 
+/// FT13 (review FT-1, L6): an `Origin` is matched byte for byte against
+/// the listed entries, which the shared rule keeps in the one form a
+/// browser sends (FT2): a request `Origin` that differs from a listed one
+/// in case, a trailing slash or dot, a port (even the default 443), the
+/// scheme, or that is `null` or empty, is an unlisted origin. Its
+/// preflight and its signed request are each 403 (`origin_refused`) with
+/// no `Access-Control-*` field, and nothing is forwarded. The listed
+/// origin itself, sent exactly, is matched.
+#[tokio::test]
+async fn ft13_an_origin_unlike_a_listed_one_in_any_byte_is_refused() {
+    let h = listed().await;
+    let target = format!("/pods/{}/", pk(&h.a));
+    for origin in [
+        "https://Forum.example",
+        "HTTPS://forum.example",
+        "https://FORUM.EXAMPLE",
+        "https://forum.example/",
+        "https://forum.example.",
+        "https://forum.example:443",
+        "https://forum.example:8443",
+        "http://forum.example",
+        "null",
+        "",
+    ] {
+        let r = send(h.addr, &preflight_req(&target, origin, "GET", None)).await;
+        assert_eq!(r.status, 403, "preflight from {origin:?}");
+        assert_eq!(last_line(&h)["decision"], "origin_refused", "{origin:?}");
+        assert_no_access_control(&r);
+        let r = send(h.addr, &with_origin(&h.signed_get(&h.a, &target), origin)).await;
+        assert_eq!(r.status, 403, "request from {origin:?}");
+        assert_eq!(r.error_code(), "forbidden", "{origin:?}");
+        assert_eq!(last_line(&h)["decision"], "origin_refused", "{origin:?}");
+        assert_no_access_control(&r);
+    }
+    assert_eq!(h.upstream.count(), 0, "nothing forwarded");
+    // The positive control: the listed origin, exactly.
+    let r = send(h.addr, &preflight_req(&target, FORUM, "GET", None)).await;
+    assert_eq!(r.status, 204, "the listed origin's preflight");
+    let r = send(h.addr, &with_origin(&h.signed_get(&h.a, &target), FORUM)).await;
+    assert_eq!(r.status, 201, "the listed origin's request is relayed");
+    assert_cors(&r, FORUM);
+    assert_eq!(h.upstream.count(), 1, "one forwarded");
+}
+
 /// FT14: a listed origin's preflight to the front page, under
 /// `/_stratum`, to a tenant route or outside the allow-list gets the answer
 /// alpha.13 gives that path, byte for byte, with no CORS field.

@@ -352,13 +352,14 @@ fn ft35_a_malformed_body_is_400() {
 }
 
 /// FT36: `expires_in` above `membership.steward_invitation_ttl_secs` (or
-/// below a minute) is 400; at or below it, honoured.
+/// below a minute) is 400 and writes nothing; at or below it, honoured.
 #[test]
 fn ft36_the_lifetime_is_bounded_by_the_steward_ttl() {
     let (_volume, _pod, node) = with_steward(&[json!({
         "path": "membership.steward_invitation_ttl_secs",
         "value": 3600,
     })]);
+    let before = written(&node);
     for secs in [3601, 59, 2_592_000] {
         let resp = node.tenant(&request(
             &node,
@@ -367,6 +368,7 @@ fn ft36_the_lifetime_is_bounded_by_the_steward_ttl() {
         ));
         assert_eq!(resp.status, 400, "{secs}: {}", resp.text());
     }
+    assert_eq!(written(&node), before, "nothing written");
     for (subject, secs) in [(tenant_a(), 3600), (tenant_b(), 60)] {
         let resp = node.tenant(&request(
             &node,
@@ -499,7 +501,8 @@ fn ft73_a_steward_cannot_invite_itself_or_a_member() {
 }
 
 /// FT41: removing a key from `membership.stewards` refuses its next
-/// request at once; the invitations it issued stay issued.
+/// request at once, writing nothing; the invitations it issued stay
+/// issued.
 #[test]
 fn ft41_a_removed_steward_is_refused_and_its_invitations_stay() {
     let (_volume, _pod, node) = with_steward(&[]);
@@ -518,12 +521,14 @@ fn ft41_a_removed_steward_is_refused_and_its_invitations_stay() {
         &node,
         &json!([{"path": "membership.stewards", "value": []}]),
     );
+    let before = written(&node);
     let refused = node.tenant(&request(
         &node,
         &steward(),
         &body(&node, &tenant_b().public(), None),
     ));
     assert_eq!(refused.status, 403, "{}", refused.text());
+    assert_eq!(written(&node), before, "nothing written");
     let invitation = node
         .store()
         .invitations()
