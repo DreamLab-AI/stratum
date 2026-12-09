@@ -981,6 +981,37 @@ fn pm30_the_tenant_home_is_protected() {
     assert_eq!(err.entry(), Some(2), "{err}");
 }
 
+/// PM30 through links: the host check protects the tenant home as given
+/// and as its canonical path, so with `/home/alice` a link to
+/// `/data/alice`, a source under `/data/alice` is refused.
+#[test]
+fn pm30_the_host_check_protects_the_tenant_home_behind_a_link() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let real = dir.path().join("data-alice");
+    fs::create_dir(&real).expect("a directory");
+    let link = dir.path().join("home-alice");
+    std::os::unix::fs::symlink(&real, &link).expect("a link");
+    let check = <CheckProjectMountsArgs as clap::Args>::augment_args(clap::Command::new("t"))
+        .try_get_matches_from([
+            "t",
+            "--file",
+            "/srv/stratum/project-mounts.toml",
+            "--tenant-home",
+            link.to_str().expect("utf-8"),
+        ])
+        .and_then(|m| <CheckProjectMountsArgs as clap::FromArgMatches>::from_arg_matches(&m))
+        .expect("parses");
+    let guarded: Vec<String> = check
+        .protected()
+        .iter()
+        .map(|p| p.path().to_owned())
+        .collect();
+    let canonical = fs::canonicalize(&real).expect("canonical");
+    for path in [link.display().to_string(), canonical.display().to_string()] {
+        assert!(guarded.contains(&path), "{path} in {guarded:?}");
+    }
+}
+
 /// PM11: a refusal names the file, the entry's number, its member and its
 /// source, and `ServeArgs` refuses the whole file.
 #[test]

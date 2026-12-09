@@ -557,7 +557,8 @@ impl CheckProjectMountsArgs {
     /// the same flags; the file and its directory, both as given and, when
     /// it resolves, as the canonical path behind any link; the host
     /// daemons' data roots ([`projects::host_daemon_protected`]); and the
-    /// tenant user's home, if given ([`projects::tenant_home_protected`]).
+    /// tenant user's home, if given, as given and as its canonical path
+    /// ([`projects::tenant_home_protected`]).
     pub fn protected(&self) -> Vec<ProtectedPath> {
         let mut paths = self.host_paths.protected(self.lease_bridge.as_deref());
         paths.extend(projects::file_protected(&self.file.to_string_lossy()));
@@ -572,6 +573,14 @@ impl CheckProjectMountsArgs {
         paths.extend(projects::host_daemon_protected());
         if let Some(home) = &self.tenant_home {
             paths.extend(projects::tenant_home_protected(home));
+            // As the file above: the home behind a link is protected too.
+            if let Ok(canonical) = std::fs::canonicalize(home) {
+                if canonical != std::path::Path::new(home) {
+                    paths.extend(projects::tenant_home_protected(
+                        &canonical.to_string_lossy(),
+                    ));
+                }
+            }
         }
         paths
     }
