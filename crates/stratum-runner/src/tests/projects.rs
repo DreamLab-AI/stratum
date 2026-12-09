@@ -818,6 +818,38 @@ fn pm29_the_file_and_its_directory_are_protected() {
     }
 }
 
+/// PM29 through links: the host check, which sees host paths, also
+/// protects the file and its directory as their canonical paths, so a
+/// source naming the directory behind a link to it is refused. The runner
+/// in its container compares the text it is given.
+#[test]
+fn pm29_the_host_check_protects_the_file_behind_a_link() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let real = dir.path().join("real");
+    fs::create_dir(&real).expect("a directory");
+    fs::write(real.join("project-mounts.toml"), b"version = 1\n").expect("writes");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("a link");
+    let named = link.join("project-mounts.toml");
+    let check = <CheckProjectMountsArgs as clap::Args>::augment_args(clap::Command::new("t"))
+        .try_get_matches_from(["t", "--file", named.to_str().expect("utf-8")])
+        .and_then(|m| <CheckProjectMountsArgs as clap::FromArgMatches>::from_arg_matches(&m))
+        .expect("parses");
+    let host: Vec<String> = check
+        .protected()
+        .iter()
+        .map(|p| p.path().to_owned())
+        .collect();
+    let canonical = fs::canonicalize(&real).expect("canonical");
+    for path in [
+        canonical.display().to_string(),
+        canonical.join("project-mounts.toml").display().to_string(),
+        link.display().to_string(),
+    ] {
+        assert!(host.contains(&path), "{path} in {host:?}");
+    }
+}
+
 /// PM30: the tenant daemon's data root is protected; an empty or `/`
 /// answer is ignored. The host check reads `data-root` from the host
 /// daemon's configuration.

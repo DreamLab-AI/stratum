@@ -549,11 +549,20 @@ pub struct CheckProjectMountsArgs {
 impl CheckProjectMountsArgs {
     /// The paths no source may equal, lie under or contain:
     /// [`WorkspaceHostPaths::protected`], as the runner computes it from
-    /// the same flags; the file and its directory; and the host daemons'
-    /// data roots ([`projects::host_daemon_protected`]).
+    /// the same flags; the file and its directory, both as given and, when
+    /// it resolves, as the canonical path behind any link; and the host
+    /// daemons' data roots ([`projects::host_daemon_protected`]).
     pub fn protected(&self) -> Vec<ProtectedPath> {
         let mut paths = self.host_paths.protected(self.lease_bridge.as_deref());
         paths.extend(projects::file_protected(&self.file.to_string_lossy()));
+        // The host sees host paths, so it can resolve links the runner in
+        // its container cannot: a source naming the directory behind a
+        // link to the file's directory is refused too.
+        if let Ok(canonical) = std::fs::canonicalize(&self.file) {
+            if canonical != self.file {
+                paths.extend(projects::file_protected(&canonical.to_string_lossy()));
+            }
+        }
         paths.extend(projects::host_daemon_protected());
         paths
     }
