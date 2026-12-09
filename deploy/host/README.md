@@ -391,16 +391,23 @@ Describe it as it is, so that `check` compares the new node with what is
 really on the host:
 
 ```sh
+# Comments go on their own lines: a value may not hold spaces or '#'.
 STRATUM_INSTANCE=unified
-STRATUM_PROJECT=stratum-unified               # the node project's -p, as `docker compose ls` shows it
-STRATUM_HOST_PROJECT=stratum                  # this script's --project: the name in the bridge paths
+# The node project's -p, as `docker compose ls` shows it.
+STRATUM_PROJECT=stratum-unified
+# This script's --project: the name in the bridge paths.
+STRATUM_HOST_PROJECT=stratum
 STRATUM_TENANT_PROJECT=stratum-tenant
-STRATUM_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.13          # the node project's files, and this script
-STRATUM_TENANT_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.12   # the tenant project's files
-STRATUM_RUNNER_BRIDGE=/var/lib/stratum-bridges/stratum/runner      # under STRATUM_HOST_PROJECT
+# The node project's files, and this script.
+STRATUM_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.13
+# The tenant project's files.
+STRATUM_TENANT_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.12
+# Under STRATUM_HOST_PROJECT.
+STRATUM_RUNNER_BRIDGE=/var/lib/stratum-bridges/stratum/runner
 STRATUM_LEASE_BRIDGE=/var/lib/stratum-bridges/stratum/lease
-STRATUM_STATE_DIR=<the --state-dir it was prepared with>
-…
+# The --state-dir it was prepared with.
+STRATUM_STATE_DIR=/var/lib/stratum-host-state/unified
+# ... and the rest, as in deploy/examples/instance.env.example.
 ```
 
 Read each value from the host, not from memory:
