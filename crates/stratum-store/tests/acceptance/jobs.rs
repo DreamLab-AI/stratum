@@ -140,10 +140,12 @@ fn launch(world: &mut World, job: u32, lease: u32, now: UnixTime) -> String {
 }
 
 /// E3b.20: one job per (installation, period); a second create or `run`
-/// for the period returns the existing job and writes nothing; the
-/// scheduler skips earlier periods and never a job that had a lease.
+/// for the period returns the existing job and writes nothing. (What the
+/// scheduler does with earlier ended periods is Step 4f's, in
+/// `schedules::sj40_…`: they are counted in one record, not skipped one
+/// row each.)
 #[test]
-fn e3b_20_one_job_per_period_and_skips() {
+fn e3b_20_one_job_per_period() {
     let mut world = world();
     created(&mut world, 10, 5, at(200));
     let before = snapshot(world.store.path());
@@ -188,53 +190,6 @@ fn e3b_20_one_job_per_period_and_skips() {
         Err(JobError::GenerationMismatch)
     );
     assert_unchanged(&world, &before, "a refused run or create");
-
-    // Skips: period 6 has no job, period 7 is pending with no lease, period
-    // 5 has had a lease and is left.
-    created(&mut world, 16, 7, at(204));
-    launch(&mut world, 10, 50, at(205));
-    let generation = generation(&world.store);
-    let skipped = world
-        .store
-        .skip_periods(
-            &[new_job(17, 6), new_job(18, 7), new_job(19, 5)],
-            generation,
-            at(206),
-        )
-        .expect("skip");
-    assert_eq!(
-        skipped
-            .iter()
-            .map(stratum_store::Job::period)
-            .collect::<Vec<_>>(),
-        [6, 7]
-    );
-    assert!(skipped.iter().all(|job| job.state() == JobState::Skipped));
-    assert_eq!(
-        world
-            .store
-            .job(&hex_id(10))
-            .expect("read")
-            .expect("job")
-            .state(),
-        JobState::Running
-    );
-    assert_eq!(records(&world.store, action::JOB_SKIPPED).len(), 2);
-    assert_eq!(
-        world
-            .store
-            .last_period(&hex_id(INSTALLATION))
-            .expect("last"),
-        Some(7)
-    );
-    assert_eq!(
-        world
-            .store
-            .jobs_of(&hex_id(INSTALLATION))
-            .expect("jobs")
-            .len(),
-        3
-    );
 }
 
 /// E3b.19 and E3b.30: each claim guard refuses with nothing written; the
@@ -1206,36 +1161,12 @@ fn e3b_30_audit_holds_no_secret_or_body() {
     }
 }
 
-/// E3b.20 and E3b.30: `skip_periods` is all or nothing, and `run` on an
-/// installation that is no longer `active` is refused; both write nothing.
+/// E3b.20 and E3b.30: `run` on an installation that is no longer `active`
+/// is refused, and so is a create; both write nothing.
 #[test]
-fn e3b_20_skip_is_all_or_nothing_and_run_needs_an_active_installation() {
+fn e3b_20_run_needs_an_active_installation() {
     let mut world = world();
     let generation = generation(&world.store);
-    let before = snapshot(world.store.path());
-    assert_eq!(
-        world
-            .store
-            .skip_periods(&[new_job(10, 1), new_job(11, 2)], generation + 1, at(200)),
-        Err(JobError::GenerationMismatch)
-    );
-    let unknown = NewJob {
-        id: hex_id(12),
-        installation: hex_id(99),
-        period: 3,
-    };
-    assert_eq!(
-        world
-            .store
-            .skip_periods(&[new_job(10, 1), unknown], generation, at(200)),
-        Err(JobError::UnknownInstallation)
-    );
-    assert_unchanged(&world, &before, "a refused skip");
-    assert!(
-        world.store.job(&hex_id(10)).expect("read").is_none(),
-        "the valid entry of a refused skip is not written"
-    );
-
     let withdraw = world.mutation(did(OWNER), "withdraw-1", "w", at(210));
     world
         .store

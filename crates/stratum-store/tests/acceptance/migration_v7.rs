@@ -7,34 +7,56 @@
 //! installation on a 300 s interval with one `succeeded` job and one
 //! `pending` job, and a second installation still `pending_consent`. Its
 //! write-ahead log was folded in, so the one file is the whole store.
+//!
+//! `tests/fixtures/step6-populated.db` is a second alpha.12 store, shaped
+//! like a node that has been in use: three members (one suspended), four
+//! installations (two `active`, one `withdrawn`, one `pending_consent`),
+//! six jobs in five states, four leases (one of them current), two
+//! federation peers (one withdrawn), two queued and two received
+//! messages, three memory grants (one live) and a pending memory request.
+//! Every row was written by the alpha.12 store's own transitions; the
+//! program that wrote it is beside it, `step6-populated.gen.rs`.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use sha2::Digest;
 use stratum_node_core::MissedPolicy;
+use stratum_node_core::{MemberState, UnixTime};
 use stratum_store::{
-    action, Actor, Checkpoint, InstallationState, JobState, OpenError, Store, DB_SCHEMA_VERSION,
+    action, Actor, Checkpoint, InstallationState, IntervalPass, JobState, LeaseState, OpenError,
+    Store, DB_SCHEMA_VERSION,
 };
 
 use crate::catalogue::hex_id;
-use crate::common::{fixture, raw, Fixture};
+use crate::common::{did, fixture, raw, Fixture, T0};
 
 /// SHA-256 of the committed fixture, so a changed fixture is noticed.
 const STEP6_FIXTURE_SHA256: &str =
     "1fb33b1abe4e33740446b58ddc7b64fc512dfa200172ff08522794b0a5de386f";
 
-fn fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/step6.db")
+/// SHA-256 of the populated fixture (`tests/fixtures/step6-populated.db`).
+const POPULATED_FIXTURE_SHA256: &str =
+    "6fbad7604d098da286ea8d4233e41e135e979a002c4796012ed4e4ccc2a1de0d";
+
+fn fixture_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
-/// Copies the fixture into a fresh private directory as a `0600` file.
+/// Copies the small fixture into a fresh private directory.
 fn step6_copy() -> Fixture {
-    let bytes = std::fs::read(fixture_path()).expect("read fixture");
+    fixture_copy("step6.db", STEP6_FIXTURE_SHA256)
+}
+
+/// Copies fixture `name` into a fresh private directory as a `0600` file.
+fn fixture_copy(name: &str, sha256: &str) -> Fixture {
+    let bytes = std::fs::read(fixture_path(name)).expect("read fixture");
     let digest = hex::encode(sha2::Sha256::digest(&bytes));
     assert_eq!(
-        digest, STEP6_FIXTURE_SHA256,
-        "fixture is the one written by 0.1.0-alpha.12"
+        digest, sha256,
+        "{name} is the one written by 0.1.0-alpha.12"
     );
     let fx = fixture();
     std::fs::write(&fx.path, &bytes).expect("copy fixture");
@@ -71,12 +93,25 @@ fn audit_rows(path: &Path) -> Vec<AuditRow> {
         .expect("rows")
 }
 
-fn count(path: &Path, table: &str) -> i64 {
+/// The indexes schema 7 adds.
+const SCHEMA_7_INDEXES: [&str; 6] = [
+    "lease_current_installation",
+    "lease_current_owner",
+    "lease_job",
+    "lease_installation",
+    "job_pending",
+    "job_in_progress",
+];
+
+/// Whether the file has a schema object of `kind` called `name`.
+fn has_object(path: &Path, kind: &str, name: &str) -> bool {
     raw(path)
-        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })
-        .expect("count")
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = ?1 AND name = ?2)",
+            [kind, name],
+            |row| row.get(0),
+        )
+        .expect("schema object")
 }
 
 /// The columns of `table`, in order.
@@ -95,7 +130,8 @@ fn columns(path: &Path, table: &str) -> Vec<String> {
 /// SJ29: the alpha.12 file is read as schema 6 until it is opened for
 /// writing; then it migrates in one transaction with one `store.migrated`
 /// record, every installation keeps its interval with no calendar schedule
-/// and `run_latest`, and the Step 4f tables exist and are empty.
+/// and `run_latest`, slice 1's columns and indexes exist, and nothing of the
+/// later slices does.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -210,7 +246,7 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
         "and its pending job is still eligible"
     );
 
-    // The Step 4f columns and tables exist; the tables are empty.
+    // Slice 1's columns exist, with their defaults.
     for column in [
         "schedule_cron",
         "schedule_tz",
@@ -218,8 +254,8 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
         "schedule_paused",
         "schedule_cursor",
         "schedule_rev",
-        "terms_sha256",
-        "egress_json",
+        "schedule_changes_from",
+        "schedule_changes",
     ] {
         assert!(
             columns(&fx.path, "installation").contains(&column.to_owned()),
@@ -230,18 +266,9 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
         columns(&fx.path, "job").contains(&"scheduled_for".to_owned()),
         "job.scheduled_for"
     );
-    for column in ["egress_external", "egress_lan"] {
-        assert!(
-            columns(&fx.path, "application").contains(&column.to_owned()),
-            "application.{column}"
-        );
-    }
-    for table in ["installation_secret", "egress_usage", "egress_day"] {
-        assert_eq!(count(&fx.path, table), 0, "{table} exists and is empty");
-    }
-    let defaults: (String, i64, i64) = raw(&fx.path)
+    let defaults: (String, i64, Option<i64>) = raw(&fx.path)
         .query_row(
-            "SELECT schedule_tz, egress_external, egress_lan FROM installation, application \
+            "SELECT schedule_tz, schedule_changes, schedule_changes_from FROM installation \
              LIMIT 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -249,9 +276,31 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
         .expect("defaults");
     assert_eq!(
         defaults,
-        ("UTC".to_owned(), 0, 0),
-        "UTC and no egress approved"
+        ("UTC".to_owned(), 0, None),
+        "UTC and no schedule change counted"
     );
+
+    // Nothing of the later slices: schema 7 is slice 1's alone (review A5).
+    for column in ["terms_sha256", "egress_json"] {
+        assert!(
+            !columns(&fx.path, "installation").contains(&column.to_owned()),
+            "no installation.{column}"
+        );
+    }
+    for column in ["egress_external", "egress_lan"] {
+        assert!(
+            !columns(&fx.path, "application").contains(&column.to_owned()),
+            "no application.{column}"
+        );
+    }
+    for table in ["installation_secret", "egress_usage", "egress_day"] {
+        assert!(!has_object(&fx.path, "table", table), "no table {table}");
+    }
+
+    // The scheduler's indexes exist (review A4).
+    for index in SCHEMA_7_INDEXES {
+        assert!(has_object(&fx.path, "index", index), "index {index}");
+    }
     drop(store);
 
     // A second open changes nothing.
@@ -265,11 +314,11 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
 #[test]
 fn sj29_a_migration_that_fails_leaves_the_schema_6_file_as_it_was() {
     let fx = step6_copy();
-    // A table the migration creates already exists: its last statements
-    // fail after the columns were added.
+    // An index the migration creates already exists: its last statement
+    // fails after the columns were added and five indexes created.
     raw(&fx.path)
-        .execute_batch("CREATE TABLE egress_day (owner TEXT) STRICT;")
-        .expect("plant a conflicting table");
+        .execute_batch("CREATE INDEX job_in_progress ON job (state);")
+        .expect("plant a conflicting index");
     let audit_before = audit_rows(&fx.path);
     assert!(
         matches!(Store::open(&fx.path), Err(OpenError::Database(_))),
@@ -280,6 +329,10 @@ fn sj29_a_migration_that_fails_leaves_the_schema_6_file_as_it_was() {
     assert!(
         !columns(&fx.path, "installation").contains(&"schedule_cron".to_owned()),
         "the columns added before the failure were rolled back"
+    );
+    assert!(
+        !has_object(&fx.path, "index", "lease_job"),
+        "and so were the indexes created before it"
     );
 }
 
@@ -315,4 +368,279 @@ fn sj29_a_file_one_schema_newer_is_refused_unchanged() {
     }
     assert_eq!(schema_version(&fx.path), newer, "and left as it was");
     assert_eq!(audit_rows(&fx.path), rows, "with no audit record");
+}
+
+/// Every table of the file with its columns, in schema order.
+fn tables(path: &Path) -> Vec<(String, Vec<String>)> {
+    let conn = raw(path);
+    let mut statement = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+        .expect("prepare");
+    let names: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("tables");
+    names
+        .into_iter()
+        .map(|name| {
+            let columns = columns(path, &name);
+            (name, columns)
+        })
+        .collect()
+}
+
+/// Every row of `table`, each of `columns` rendered as an SQL literal, in
+/// a fixed order.
+fn rows(path: &Path, table: &str, columns: &[String]) -> Vec<String> {
+    let conn = raw(path);
+    let quoted = columns
+        .iter()
+        .map(|column| format!("quote(\"{column}\")"))
+        .collect::<Vec<_>>()
+        .join(" || ',' || ");
+    let mut statement = conn
+        .prepare(&format!("SELECT {quoted} FROM \"{table}\" ORDER BY 1"))
+        .expect("prepare");
+    statement
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// SJ29, review item 7: a schema 6 store shaped like a node in use (a
+/// current lease, federation peers and messages, memory grants, a
+/// withdrawn installation, a suspended member) migrates with every row of
+/// every table as it was, column for column, and reads through the store
+/// as it did; the scheduler then treats what it finds by the new rules.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one migration checked table by table, then through the store"
+)]
+fn sj29_a_populated_alpha_12_store_keeps_every_row_of_every_table() {
+    let fx = fixture_copy("step6-populated.db", POPULATED_FIXTURE_SHA256);
+    assert_eq!(schema_version(&fx.path), 6, "an alpha.12 file");
+    let before_tables = tables(&fx.path);
+    let before: Vec<(String, Vec<String>, Vec<String>)> = before_tables
+        .into_iter()
+        .map(|(name, columns)| {
+            let rows = rows(&fx.path, &name, &columns);
+            (name, columns, rows)
+        })
+        .collect();
+    let counts: Vec<(&str, usize)> = before
+        .iter()
+        .map(|(name, _, rows)| (name.as_str(), rows.len()))
+        .collect();
+    // What the fixture holds, so that a thinner one is noticed.
+    for (table, expected) in [
+        ("member", 3),
+        ("installation", 4),
+        ("app_key", 4),
+        ("grant_record", 8),
+        ("job", 6),
+        ("lease", 4),
+        ("federation_peer", 2),
+        ("federation_outbox", 2),
+        ("federation_inbox", 2),
+        ("memory_grant", 3),
+        ("memory_remote_request", 1),
+        ("audit", 64),
+        ("request", 27),
+    ] {
+        assert!(
+            counts.contains(&(table, expected)),
+            "the fixture holds {expected} rows of {table}: {counts:?}"
+        );
+    }
+
+    let audit_before = audit_rows(&fx.path);
+
+    let mut store = Store::open(&fx.path).expect("migrate the populated file");
+    assert_eq!(store.schema_version(), DB_SCHEMA_VERSION, "current schema");
+    store
+        .verify_audit()
+        .expect("chain valid after the migration");
+
+    // Table by table: the same rows in every column the file had. Only
+    // `meta` (the version) and `audit` (one record more) differ.
+    assert_eq!(
+        tables(&fx.path)
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>(),
+        before
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect::<Vec<_>>(),
+        "the migration adds and drops no table"
+    );
+    for (table, columns, rows_before) in &before {
+        let rows_after = rows(&fx.path, table, columns);
+        match table.as_str() {
+            "meta" => {
+                assert_eq!(rows_after.len(), rows_before.len(), "meta rows");
+            }
+            "audit" => {
+                let after = audit_rows(&fx.path);
+                assert_eq!(after.len(), audit_before.len() + 1, "one record more");
+                assert!(
+                    after[..audit_before.len()] == audit_before[..],
+                    "every earlier audit row unchanged"
+                );
+            }
+            _ => assert_eq!(
+                &rows_after, rows_before,
+                "{table}: every row as it was, in every column it had"
+            ),
+        }
+    }
+
+    // Through the store: the current lease is still current.
+    let (alice, bob) = (did(20), did(21));
+    let current = store.current_leases().expect("current leases");
+    assert_eq!(current.len(), 1, "one current lease");
+    assert_eq!(current[0].id(), hex_id(51), "the started one");
+    assert_eq!(current[0].state(), LeaseState::Started, "started");
+    assert_eq!(current[0].job_id(), hex_id(12), "of the running job");
+    assert_eq!(store.current_lease_count().expect("count"), 1, "counted");
+    let states = |store: &Store, job: u32| {
+        store
+            .leases_of_job(&hex_id(job))
+            .expect("leases")
+            .iter()
+            .map(stratum_store::Lease::state)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(states(&store, 11), [LeaseState::Ended], "ended");
+    assert_eq!(states(&store, 14), [LeaseState::Expired], "expired");
+    assert_eq!(states(&store, 15), [LeaseState::Revoked], "revoked");
+
+    // Installations and members.
+    let installations = store.installations().expect("installations");
+    assert_eq!(
+        installations
+            .iter()
+            .map(|i| (i.id().to_owned(), i.state(), i.schedule_secs()))
+            .collect::<Vec<_>>(),
+        [
+            (hex_id(2), InstallationState::Active, 300),
+            (hex_id(3), InstallationState::Withdrawn, 300),
+            (hex_id(4), InstallationState::PendingConsent, 300),
+            (hex_id(5), InstallationState::Active, 300),
+        ],
+        "each installation in its state, on its interval"
+    );
+    assert!(
+        installations
+            .iter()
+            .all(|i| i.calendar().is_none() && i.schedule_cursor().is_none()),
+        "none has a calendar schedule"
+    );
+    let member_state =
+        |store: &Store, who| store.member(who).expect("read").expect("member").state();
+    assert_eq!(member_state(&store, alice), MemberState::Active, "alice");
+    assert_eq!(member_state(&store, bob), MemberState::Suspended, "bob");
+    assert_eq!(
+        store
+            .jobs_of(&hex_id(2))
+            .expect("jobs")
+            .iter()
+            .map(|job| (job.period(), job.state()))
+            .collect::<Vec<_>>(),
+        [
+            (3, JobState::Pending),
+            (2, JobState::Running),
+            (1, JobState::Succeeded),
+            (0, JobState::Skipped),
+        ],
+        "installation 2's jobs, a pre-4f skipped period among them"
+    );
+
+    // Federation and memory grants, by their key fields.
+    let conn = raw(&fx.path);
+    let pairs = |sql: &str| -> Vec<(String, String)> {
+        let mut statement = conn.prepare(sql).expect("prepare");
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    assert_eq!(
+        pairs("SELECT peer, state FROM federation_peer ORDER BY updated_at, peer"),
+        [
+            (did(0x30).to_string(), "trusted".to_owned()),
+            (did(0x31).to_string(), "withdrawn".to_owned()),
+        ],
+        "peers"
+    );
+    assert_eq!(
+        pairs("SELECT rumor_id, state FROM federation_outbox ORDER BY rumor_id"),
+        [
+            ("a1".repeat(32), "queued".to_owned()),
+            ("f1".repeat(32), "queued".to_owned()),
+        ],
+        "queued messages"
+    );
+    assert_eq!(
+        pairs("SELECT rumor_id, content FROM federation_inbox ORDER BY rumor_id"),
+        [
+            ("b1".repeat(32), "hello".to_owned()),
+            ("b2".repeat(32), String::new()),
+        ],
+        "received messages"
+    );
+    assert_eq!(
+        pairs(
+            "SELECT state, coalesce(revoked_reason, '') FROM memory_grant \
+             ORDER BY state, revoked_reason"
+        ),
+        [
+            ("active".to_owned(), String::new()),
+            ("revoked".to_owned(), "peer_withdrawn".to_owned()),
+            ("revoked".to_owned(), "replaced".to_owned()),
+        ],
+        "memory grants"
+    );
+    assert_eq!(
+        pairs("SELECT member, state FROM memory_remote_request"),
+        [(alice.to_string(), "pending".to_owned())],
+        "the pending memory request"
+    );
+    drop(conn);
+
+    // The scheduler, by the new rules, on what the old store left: only
+    // the active member's interval installation is listed; it has a job
+    // running and one waiting, so no further job is made; and the waiting
+    // one is not offered while the installation holds its lease.
+    let now = UnixTime::from_secs(T0 + 3_000);
+    assert_eq!(
+        store
+            .scheduled_installations()
+            .expect("interval")
+            .iter()
+            .map(stratum_store::Installation::id)
+            .collect::<Vec<_>>(),
+        [hex_id(2)],
+        "the suspended member's installation is not scheduled"
+    );
+    let audit_len = audit_rows(&fx.path).len();
+    assert_eq!(
+        store
+            .consider_interval(&hex_id(2), &hex_id(99), now)
+            .expect("consider"),
+        IntervalPass::Waiting,
+        "no new job behind the ones in progress"
+    );
+    assert!(
+        store
+            .eligible_jobs(now, 16, 2)
+            .expect("eligible")
+            .is_empty(),
+        "the waiting job is not offered while the lease is current"
+    );
+    assert_eq!(audit_rows(&fx.path).len(), audit_len, "nothing written");
 }

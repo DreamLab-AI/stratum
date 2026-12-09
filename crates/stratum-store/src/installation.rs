@@ -210,6 +210,19 @@ pub struct NewCalendar {
     pub missed: MissedPolicy,
 }
 
+/// The most changes (set, pause, resume) one installation's schedule
+/// takes in one window of [`SCHEDULE_CHANGE_WINDOW_SECS`].
+///
+/// Every change writes an audit record, and the only other limit on the
+/// route is the gate's request rate per member, which allows millions a
+/// day. Ten an hour is more than a person correcting a schedule needs.
+pub const SCHEDULE_CHANGES_PER_HOUR: u64 = 10;
+
+/// The length of the window [`SCHEDULE_CHANGES_PER_HOUR`] counts in, in
+/// seconds. A window begins with the first change after the last one
+/// ended.
+pub const SCHEDULE_CHANGE_WINDOW_SECS: u64 = 3_600;
+
 /// The bounds a schedule is checked against, from the node's configuration
 /// and the application's manifest. The store holds the manifest as opaque
 /// text, so the caller reads both.
@@ -1570,7 +1583,10 @@ impl Store {
     /// must have a calendar schedule: one made manual or on an interval is
     /// [`InstallationError::ScheduleFixed`], for it stays on that for life.
     /// A [`ScheduleChange::Set`] is checked against `bounds` as an install
-    /// is. Then, whatever the change: `schedule_rev` rises by one and the
+    /// is. An installation takes at most [`SCHEDULE_CHANGES_PER_HOUR`]
+    /// changes in the hour that begins with the first of them; one more is
+    /// [`InstallationError::ScheduleChangedTooOften`], so a member cannot
+    /// fill the audit log through this route. Then, whatever the change: `schedule_rev` rises by one and the
     /// cursor is set to the request's time (left unset before consent), so
     /// nothing that fell earlier runs and nothing is backfilled; a pause
     /// stops the scheduler making jobs and a resume starts it again from
@@ -1585,6 +1601,7 @@ impl Store {
     /// [`InstallationError::InvalidTransition`],
     /// [`InstallationError::ScheduleFixed`],
     /// [`InstallationError::ScheduleTooFrequent`],
+    /// [`InstallationError::ScheduleChangedTooOften`],
     /// [`InstallationError::OperationConflict`] and
     /// [`InstallationError::Database`]; each writes nothing.
     pub fn change_installation_schedule<F>(
@@ -1626,13 +1643,23 @@ impl Store {
             ScheduleChange::Pause => (old_text, found.missed, true),
             ScheduleChange::Resume => (old_text, found.missed, false),
         };
+        let (window_from, window_changes) = change_window(&tx, id, bound.now())?;
         let changed = tx.execute(
             "UPDATE installation SET schedule_cron = ?2, schedule_missed = ?3, \
              schedule_paused = ?4, schedule_rev = schedule_rev + 1, \
-             schedule_cursor = CASE WHEN state = 'active' THEN ?5 ELSE NULL END \
+             schedule_cursor = CASE WHEN state = 'active' THEN ?5 ELSE NULL END, \
+             schedule_changes_from = ?6, schedule_changes = ?7 \
              WHERE id = ?1 AND state IN ('pending_consent', 'active') \
                AND schedule_cron IS NOT NULL",
-            params![id, text, missed.as_str(), paused, time_to_sql(bound.now())?],
+            params![
+                id,
+                text,
+                missed.as_str(),
+                paused,
+                time_to_sql(bound.now())?,
+                time_to_sql(window_from)?,
+                to_sql_int(window_changes)?
+            ],
         )?;
         if changed != 1 {
             return Err(InstallationError::InvalidTransition { from: found.state });
@@ -1903,6 +1930,49 @@ impl Store {
             grants,
             jobs,
         })
+    }
+}
+
+/// The window a schedule change at `now` falls in, and the changes counted
+/// in it with this one: the installation's current window while it is
+/// less than [`SCHEDULE_CHANGE_WINDOW_SECS`] old, a new one from `now`
+/// otherwise (also when the clock has gone back past the window's start).
+///
+/// # Errors
+///
+/// [`InstallationError::ScheduleChangedTooOften`] when the current window
+/// already holds [`SCHEDULE_CHANGES_PER_HOUR`] changes.
+fn change_window(
+    conn: &Connection,
+    id: &str,
+    now: UnixTime,
+) -> Result<(UnixTime, u64), InstallationError> {
+    let (from, changes): (Option<i64>, i64) = conn
+        .query_row(
+            "SELECT schedule_changes_from, schedule_changes FROM installation WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(DatabaseError::from)?;
+    let changes = from_sql_int(changes, "schedule_changes")?;
+    let current = from
+        .map(time_from_sql)
+        .transpose()?
+        .and_then(|from| {
+            Some((
+                from,
+                from.as_secs().checked_add(SCHEDULE_CHANGE_WINDOW_SECS)?,
+            ))
+        })
+        .filter(|(from, end)| *from <= now && now.as_secs() < *end);
+    match current {
+        Some((_, end)) if changes >= SCHEDULE_CHANGES_PER_HOUR => {
+            Err(InstallationError::ScheduleChangedTooOften {
+                retry_at: UnixTime::from_secs(end),
+            })
+        }
+        Some((from, _)) => Ok((from, changes.saturating_add(1))),
+        None => Ok((now, 1)),
     }
 }
 

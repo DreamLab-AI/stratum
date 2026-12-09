@@ -38,7 +38,7 @@ use crate::job::{
 };
 use crate::membership::member;
 use crate::schedule;
-use crate::schema::STEP4_SCHEMA_VERSION;
+use crate::schema::{DB_SCHEMA_VERSION, STEP4_SCHEMA_VERSION};
 use crate::store::Store;
 
 /// The state of a lease, as the schema's `CHECK` names it.
@@ -536,13 +536,45 @@ fn lease_detail(base: &AuditDetail, lease: &Lease) -> AuditDetail {
     detail
 }
 
+/// The statement behind the claim's count of a member's current leases.
+pub(crate) const OWNER_CURRENT_LEASES_SQL: &str =
+    "SELECT count(*) FROM lease INDEXED BY lease_current_owner \
+     WHERE owner = ?1 AND state IN ('claimed', 'started')";
+
+/// The statement behind the claim's "does this installation hold a
+/// current lease".
+pub(crate) const INSTALLATION_CURRENT_LEASE_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM lease INDEXED BY lease_current_installation \
+     WHERE installation_id = ?1 AND state IN ('claimed', 'started'))";
+
+/// The statement behind the node's count of current leases. It names no
+/// index, because a read-only handle on a file older than schema 7 has
+/// none; on a current file the planner reads a partial index of the
+/// current leases.
+pub(crate) const CURRENT_LEASES_SQL: &str =
+    "SELECT count(*) FROM lease WHERE state IN ('claimed', 'started')";
+
+/// The statement behind [`Store::leases_before_claim`]'s most recently
+/// claimed lease of an installation: rows are inserted at the claim and
+/// never deleted, so the highest row number is the latest claim, whatever
+/// the clock said.
+pub(crate) fn latest_lease_sql() -> String {
+    format!(
+        "SELECT {LEASE_COLUMNS} FROM lease l INDEXED BY lease_installation \
+         WHERE l.installation_id = ?1 ORDER BY l.rowid DESC LIMIT 1"
+    )
+}
+
+/// The statement behind [`Store::leases_of_job`].
+pub(crate) fn job_leases_sql() -> String {
+    format!("SELECT {LEASE_COLUMNS} FROM lease l WHERE l.job_id = ?1 ORDER BY l.claimed_at, l.id")
+}
+
 /// How many current leases `owner` holds.
 fn current_lease_count_of(conn: &Connection, owner: DidNostr) -> Result<u64, DatabaseError> {
-    let count: i64 = conn.query_row(
-        "SELECT count(*) FROM lease WHERE owner = ?1 AND state IN ('claimed', 'started')",
-        [owner.to_string()],
-        |row| row.get(0),
-    )?;
+    let count: i64 = conn.query_row(OWNER_CURRENT_LEASES_SQL, [owner.to_string()], |row| {
+        row.get(0)
+    })?;
     from_sql_int(count, "lease count")
 }
 
@@ -551,20 +583,15 @@ fn installation_has_current_lease(
     conn: &Connection,
     installation: &str,
 ) -> Result<bool, DatabaseError> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM lease \
-         WHERE installation_id = ?1 AND state IN ('claimed', 'started'))",
-        [installation],
-        |row| row.get(0),
-    )?)
+    Ok(
+        conn.query_row(INSTALLATION_CURRENT_LEASE_SQL, [installation], |row| {
+            row.get(0)
+        })?,
+    )
 }
 
 fn current_lease_count(conn: &Connection) -> Result<u64, DatabaseError> {
-    let count: i64 = conn.query_row(
-        "SELECT count(*) FROM lease WHERE state IN ('claimed', 'started')",
-        [],
-        |row| row.get(0),
-    )?;
+    let count: i64 = conn.query_row(CURRENT_LEASES_SQL, [], |row| row.get(0))?;
     from_sql_int(count, "lease count")
 }
 
@@ -1333,10 +1360,44 @@ impl Store {
         if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
-        let sql = format!(
-            "SELECT {LEASE_COLUMNS} FROM lease l WHERE l.job_id = ?1 ORDER BY l.claimed_at, l.id"
-        );
-        query_leases(&self.conn, &sql, [job])
+        query_leases(&self.conn, &job_leases_sql(), [job])
+    }
+
+    /// Lists the earlier leases a claim for `job` waits on (scheduler;
+    /// Step 4f): every lease of the job, oldest first, then the most
+    /// recently claimed lease of the job's installation when it belongs to
+    /// another job.
+    ///
+    /// Before the controller claims for `job` it must see each of these
+    /// settled: its container shown stopped and its signing window closed.
+    /// A lease that has expired or been revoked is no longer current, so
+    /// the claim's own guards would let the installation's next job start
+    /// while that container is still being stopped; this list is what
+    /// makes the next job wait for it.
+    ///
+    /// Only the latest lease of the installation is needed beyond the
+    /// job's own. An installation holds one current lease at a time, so
+    /// its leases are claimed one after another, and each claim waited for
+    /// the lease before it: once the latest is settled, so is every
+    /// earlier one. That holds for leases claimed under this rule. Leases
+    /// that a store written before Step 4f holds for one installation at
+    /// the same time are not all listed here; the controller's container
+    /// reconcile stops their containers.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`].
+    pub fn leases_before_claim(&self, job: &str) -> Result<Vec<Lease>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut leases = query_leases(&self.conn, &job_leases_sql(), [job])?;
+        let Some(found) = fetch_job(&self.conn, job)? else {
+            return Ok(leases);
+        };
+        let latest = query_leases(&self.conn, &latest_lease_sql(), [found.installation_id()])?;
+        leases.extend(latest.into_iter().filter(|lease| lease.job_id != job));
+        Ok(leases)
     }
 
     /// Lists every current (`claimed` or `started`) lease, by lease ID.

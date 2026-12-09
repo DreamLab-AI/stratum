@@ -622,6 +622,15 @@ pub enum InstallationError {
     /// a policy or an interval that runs late.
     #[error("the schedule cannot be changed to what was asked")]
     ScheduleFixed,
+    /// The installation's schedule has been changed
+    /// [`SCHEDULE_CHANGES_PER_HOUR`](crate::SCHEDULE_CHANGES_PER_HOUR)
+    /// times in the hour that began with the first of them
+    /// (`rate_limited`, 429).
+    #[error("the schedule was changed too often; the next change is accepted at {retry_at}")]
+    ScheduleChangedTooOften {
+        /// When a change is accepted again.
+        retry_at: UnixTime,
+    },
     /// The offered grant has no container, more than eight, or one path
     /// twice.
     #[error("offered grant must name one to eight distinct containers")]

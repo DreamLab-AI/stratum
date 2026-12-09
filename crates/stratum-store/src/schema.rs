@@ -25,10 +25,8 @@ use crate::error::OpenError;
 /// `lease` and `workspace_slot`; version 5 (Step 4a) adds `federation_peer`,
 /// `federation_outbox` and `federation_inbox`; version 6 (Step 4e) adds
 /// `memory_grant`, `memory_request_seen` and `memory_remote_request`;
-/// version 7 (Step 4f) adds the calendar schedule columns of `installation`,
-/// `job.scheduled_for`, and the columns and tables the later slices of
-/// Step 4f use (`installation_secret`, `egress_usage`, `egress_day`), which
-/// nothing reads or writes yet.
+/// version 7 (Step 4f, slice 1) adds the calendar schedule columns of
+/// `installation`, `job.scheduled_for`, and indexes on `lease` and `job`.
 ///
 /// [`Store::open`](crate::Store::open) migrates a version 1 to 6 file to
 /// this version in one immediate transaction, which also appends one
@@ -496,24 +494,39 @@ CREATE TABLE memory_remote_request (
 CREATE INDEX memory_remote_request_updated ON memory_remote_request (updated_at);
 ";
 
-/// The version 7 (Step 4f) migration, the only one of Step 4f: calendar
-/// schedules now, and the columns and tables its later slices fill.
+/// The version 7 (Step 4f, slice 1) migration: calendar schedules, and the
+/// indexes the scheduler's per-second queries need.
 ///
 /// Slice 1 (calendar schedules and fair limits) reads and writes
 /// `installation.schedule_cron`, `schedule_missed`, `schedule_paused`,
-/// `schedule_cursor` and `schedule_rev`, and `job.scheduled_for`.
-/// `schedule_tz` is written by its default alone: only `UTC` is accepted
-/// until time zones arrive. `terms_sha256`, `egress_json`, the two
-/// `application.egress_*` flags and the three tables belong to the secrets
-/// and egress slices; they are created here, empty, so that Step 4f has one
-/// point of no rollback, and no code touches them.
+/// `schedule_cursor`, `schedule_rev`, `schedule_changes_from` and
+/// `schedule_changes`, and `job.scheduled_for`. `schedule_tz` is written by
+/// its default alone: only `UTC` is accepted until time zones arrive. The
+/// migration carries nothing for the later slices of Step 4f (secrets,
+/// egress): each brings its own migration with the code that proves it.
 ///
 /// An existing installation keeps its interval: `schedule_cron` is `NULL`,
 /// the policy `run_latest`, not paused, revision 1. "Calendar and interval
 /// are exclusive" is enforced by the store's code, not by a table
 /// constraint, which would mean rebuilding `installation`.
 ///
-/// No secret value, ciphertext or lease secret is ever stored in these.
+/// The indexes exist because `lease` and `job` rows are never deleted,
+/// while the scheduler asks every second which jobs wait and which leases
+/// are current:
+///
+/// | Index | Serves |
+/// |---|---|
+/// | `lease_current_installation` (partial: current leases) | "does this installation hold a current lease" in the claim and in the list of jobs to claim; the node's count of current leases |
+/// | `lease_current_owner` (partial: current leases) | a member's count of current leases, in the claim and in the list |
+/// | `lease_job` | "has this job ever had a lease" (late jobs), and a job's leases |
+/// | `lease_installation` | the installation's most recently claimed lease, which a claim waits to see settled |
+/// | `job_pending` (partial: `pending` jobs) | the list of jobs to claim and the late jobs |
+/// | `job_in_progress` (partial: `pending` or `running` jobs) | "is a job of this installation in progress" |
+///
+/// A partial index is used only by a query whose `WHERE` repeats the
+/// index's own condition, so the statements that rely on one name it with
+/// `INDEXED BY`: a statement edited out of step with its index then fails
+/// instead of going back to a scan of the whole table.
 const MIGRATION_V7: &str = "
 ALTER TABLE installation ADD COLUMN schedule_cron   TEXT;
 ALTER TABLE installation ADD COLUMN schedule_tz     TEXT NOT NULL DEFAULT 'UTC';
@@ -523,42 +536,21 @@ ALTER TABLE installation ADD COLUMN schedule_paused INTEGER NOT NULL DEFAULT 0
     CHECK (schedule_paused IN (0, 1));
 ALTER TABLE installation ADD COLUMN schedule_cursor INTEGER;
 ALTER TABLE installation ADD COLUMN schedule_rev    INTEGER NOT NULL DEFAULT 1;
-ALTER TABLE installation ADD COLUMN terms_sha256    BLOB;
-ALTER TABLE installation ADD COLUMN egress_json     TEXT;
+ALTER TABLE installation ADD COLUMN schedule_changes_from INTEGER;
+ALTER TABLE installation ADD COLUMN schedule_changes INTEGER NOT NULL DEFAULT 0
+    CHECK (schedule_changes >= 0);
 ALTER TABLE job ADD COLUMN scheduled_for INTEGER;
-ALTER TABLE application ADD COLUMN egress_external INTEGER NOT NULL DEFAULT 0
-    CHECK (egress_external IN (0, 1));
-ALTER TABLE application ADD COLUMN egress_lan      INTEGER NOT NULL DEFAULT 0
-    CHECK (egress_lan IN (0, 1));
 
-CREATE TABLE installation_secret (
-    installation_id TEXT NOT NULL REFERENCES installation (id),
-    name            TEXT NOT NULL,
-    state           TEXT NOT NULL CHECK (state IN ('set', 'missing', 'deleted')),
-    event_id        TEXT CHECK (event_id IS NULL OR length(event_id) = 64),
-    body_sha256     BLOB CHECK (body_sha256 IS NULL OR length(body_sha256) = 32),
-    set_at          INTEGER,
-    updated_at      INTEGER NOT NULL,
-    PRIMARY KEY (installation_id, name)
-) STRICT;
-
-CREATE TABLE egress_usage (
-    lease_id   TEXT NOT NULL REFERENCES lease (id),
-    class      TEXT NOT NULL CHECK (class IN ('external', 'lan')),
-    host       TEXT NOT NULL,
-    port       INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
-    tunnels    INTEGER NOT NULL,
-    bytes_up   INTEGER NOT NULL,
-    bytes_down INTEGER NOT NULL,
-    PRIMARY KEY (lease_id, class, host, port)
-) STRICT;
-
-CREATE TABLE egress_day (
-    owner TEXT NOT NULL REFERENCES member (did),
-    day   INTEGER NOT NULL,
-    bytes INTEGER NOT NULL,
-    PRIMARY KEY (owner, day)
-) STRICT;
+CREATE INDEX lease_current_installation ON lease (installation_id)
+    WHERE state IN ('claimed', 'started');
+CREATE INDEX lease_current_owner ON lease (owner)
+    WHERE state IN ('claimed', 'started');
+CREATE INDEX lease_job ON lease (job_id);
+CREATE INDEX lease_installation ON lease (installation_id);
+CREATE INDEX job_pending ON job (installation_id, created_at, id)
+    WHERE state = 'pending';
+CREATE INDEX job_in_progress ON job (installation_id)
+    WHERE state IN ('pending', 'running');
 ";
 
 /// What an existing file holds.

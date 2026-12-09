@@ -8,17 +8,18 @@
 
 use stratum_node_core::{CalendarSchedule, DidNostr, MissedPolicy, UnixTime};
 use stratum_store::{
-    action, Actor, CalendarPass, ClaimArgs, InstallBounds, Installation, InstallationError,
-    InstallationKey, InstallationState, Job, JobCreate, JobError, JobResult, JobState,
-    MissedReason, NewCalendar, NewInstallation, NewJob, Outcome, Removal, ResultKind,
-    ScheduleBounds, ScheduleChange, Store, WorkspaceMode,
+    action, Actor, CalendarPass, ClaimArgs, ExpiryCause, InstallBounds, Installation,
+    InstallationError, InstallationKey, InstallationState, IntervalPass, Job, JobCreate, JobError,
+    JobResult, JobState, Lease, MissedReason, NewCalendar, NewInstallation, NewJob, Outcome,
+    Removal, ResultKind, ScheduleBounds, ScheduleChange, Store, WorkspaceMode,
+    CLOCK_STEP_SLACK_SECS, SCHEDULE_CHANGES_PER_HOUR, SCHEDULE_CHANGE_WINDOW_SECS,
 };
 
 use crate::app_keys::admit_active_member;
 use crate::catalogue::{
     assert_unchanged, claim, hex_id, offered, ok, records, resume, snapshot, suspend, World, ORIGIN,
 };
-use crate::common::{admin, at, did};
+use crate::common::{admin, at, did, raw};
 
 const FIVE: &str = "*/5 * * * *";
 const APP: u32 = 1;
@@ -1367,10 +1368,13 @@ fn sj18_an_installation_never_has_two_current_leases() {
     install(&mut world, owner, 4, did(42), 0, None);
     let generation = installation(&world, 3).generation();
 
-    // Two jobs each, from the scheduler and from `run`.
+    // Two jobs each. The scheduler and `run` no longer make a second job
+    // of an installation while one is in progress, but a store written
+    // before this step may hold one, so the second of each is made by the
+    // bare transition.
     let scheduled = made(consider(&mut world, 2, 10, mark(1)));
     for (job, inst, per) in [(11, 3, 1), (12, 3, 2), (13, 4, 1), (14, 4, 2)] {
-        if inst == 3 {
+        if inst == 3 || per == 2 {
             world
                 .store
                 .create_job(
@@ -1435,6 +1439,23 @@ fn sj18_an_installation_never_has_two_current_leases() {
         Err(JobError::InstallationBusy),
         "run while a calendar job is in progress"
     );
+    // And so is one on the interval and on the manual installation.
+    for inst in [3, 4] {
+        let run = world.mutation(owner, &format!("run-busy-{inst}"), "r", mark(1));
+        assert_eq!(
+            world.store.run_installation(
+                &run,
+                &NewJob {
+                    id: hex_id(15),
+                    installation: hex_id(inst),
+                    period: 7,
+                },
+                ok,
+            ),
+            Err(JobError::InstallationBusy),
+            "run while a job of installation {inst} is in progress"
+        );
+    }
     assert_unchanged(&world, &before, "a refused claim or run");
     assert_eq!(
         world.store.current_lease_count().expect("count"),
@@ -1668,7 +1689,9 @@ fn sj20_the_member_with_fewer_current_leases_is_claimed_for_first() {
 }
 
 /// SJ21 (store): while the owner is suspended no occurrence is considered;
-/// after resume the missed-run rule applies once, reason `suspended`.
+/// the resume applies the missed-run rule once, in its own transaction,
+/// reason `suspended`: the record, and the job for the latest when the
+/// policy lets it run.
 #[test]
 fn sj21_a_suspension_is_caught_up_once_with_the_reason_suspended() {
     for policy in [MissedPolicy::RunLatest, MissedPolicy::Skip] {
@@ -1702,38 +1725,84 @@ fn sj21_a_suspension_is_caught_up_once_with_the_reason_suspended() {
             quarter(1).as_secs().to_string(),
             "first"
         );
+        assert_eq!(
+            installation(&world, INST).schedule_cursor(),
+            Some(quarter(3)),
+            "{policy}: the cursor is on the latest occurrence"
+        );
 
-        let pass = consider(&mut world, INST, 10, resumed);
         if policy == MissedPolicy::RunLatest {
             assert_eq!(written[0]["count"], "2", "the two before the latest");
             assert_eq!(written[0]["last"], quarter(2).as_secs().to_string(), "last");
-            let CalendarPass::Moved {
-                job: Some(job),
-                missed: None,
-            } = pass
-            else {
-                panic!("one catch-up job and no second record, got {pass:?}");
-            };
-            assert_eq!(job.scheduled_for(), Some(quarter(3)), "the latest");
-            assert_eq!(
-                consider(&mut world, INST, 11, resumed),
-                CalendarPass::Idle,
-                "a further pass does nothing"
-            );
-            assert_eq!(jobs(&world, INST).len(), 1, "one job");
+            let made = jobs(&world, INST);
+            assert_eq!(made.len(), 1, "the resume made the one catch-up job");
+            assert_eq!(made[0].scheduled_for(), Some(quarter(3)), "the latest");
+            assert_eq!(made[0].state(), JobState::Pending, "pending");
+            assert_eq!(made[0].period(), period(quarter(3)), "its minute");
+            let created = records(&world.store, action::JOB_CREATED);
+            assert_eq!(created.len(), 1, "one job.created");
+            assert_eq!(created[0].actor(), Actor::System, "by the node");
         } else {
             assert_eq!(written[0]["count"], "3", "all three: the latest is stale");
             assert_eq!(written[0]["last"], quarter(3).as_secs().to_string(), "last");
-            assert_eq!(
-                pass,
-                CalendarPass::Idle,
-                "nothing runs and nothing more is written"
-            );
             assert!(jobs(&world, INST).is_empty(), "no job");
         }
-        assert_eq!(missed_records(&world).len(), 1, "{policy}: applied once");
+        // The scheduler's next pass finds nothing left to decide.
+        let before = snapshot(world.store.path());
+        assert_eq!(
+            consider(&mut world, INST, 11, resumed),
+            CalendarPass::Idle,
+            "{policy}: nothing since the cursor"
+        );
+        assert_unchanged(&world, &before, "the pass after a resume");
+        assert_eq!(
+            missed_records(&world)
+                .iter()
+                .filter(|record| record["reason"] == "suspended")
+                .count(),
+            1,
+            "{policy}: applied once"
+        );
         world.store.verify_audit().expect("audit chain valid");
     }
+}
+
+/// SJ21 (store), review B3: under `skip` a latest occurrence that is
+/// still fresh at the resume gets its job there and then. A scheduler
+/// pass that comes more than 300 s later finds nothing left to decide
+/// and writes no second `schedule.missed` for that occurrence.
+#[test]
+fn sj21_a_pass_that_comes_late_after_a_resume_writes_no_second_record() {
+    let mut world = world_on(QUARTER, MissedPolicy::Skip);
+    let owner = did(OWNER);
+    suspend(&mut world, owner, "suspend-1", at(390));
+    // Resumed 100 s after the second occurrence: it is fresh.
+    let resumed = after(quarter(2), 100);
+    resume(&mut world, owner, "resume-1", resumed);
+    let written = missed_records(&world);
+    assert_eq!(written.len(), 1, "one record at the resume");
+    assert_eq!(written[0]["count"], "1", "the first occurrence alone");
+    assert_eq!(written[0]["last"], quarter(1).as_secs().to_string(), "last");
+    let made = jobs(&world, INST);
+    assert_eq!(made.len(), 1, "the fresh occurrence's job");
+    assert_eq!(made[0].scheduled_for(), Some(quarter(2)), "the latest");
+
+    // The scheduler's first pass comes 500 s after that occurrence.
+    let before = snapshot(world.store.path());
+    assert_eq!(
+        consider(&mut world, INST, 10, after(quarter(2), 500)),
+        CalendarPass::Idle,
+        "nothing since the cursor"
+    );
+    assert_unchanged(&world, &before, "a late pass after a resume");
+    assert_eq!(missed_records(&world).len(), 1, "no second record");
+
+    // A second resume in the same minute draws the same identifier and
+    // makes no second job: the occurrence already has one.
+    suspend(&mut world, owner, "suspend-2", after(quarter(2), 510));
+    resume(&mut world, owner, "resume-2", after(quarter(2), 520));
+    assert_eq!(jobs(&world, INST).len(), 1, "still one job");
+    world.store.verify_audit().expect("audit chain valid");
 }
 
 /// SJ21 (store): a suspension that no occurrence fell in writes no record.
@@ -2058,4 +2127,706 @@ fn sj25_run_returns_the_occurrences_job_and_is_refused_while_a_job_is_in_progres
         ),
         "a new job once the installation is free"
     );
+}
+
+// ------------------------------------------------ review fixes (slice 1)
+
+const INTERVAL: u32 = 3;
+const MANUAL: u32 = 4;
+
+/// One member with an `active` interval installation on 300 s. Consent is
+/// at `at(120)`, so the anchor is `at(100)` and period `n` ends at
+/// `mark(n + 1)`.
+fn interval_world() -> World {
+    let mut world = World::new();
+    prepare(&mut world, did(OWNER), OWNER);
+    install(&mut world, did(OWNER), INTERVAL, did(41), 300, None);
+    world
+}
+
+fn consider_interval(world: &mut World, job: u32, now: UnixTime) -> IntervalPass {
+    world
+        .store
+        .consider_interval(&hex_id(INTERVAL), &hex_id(job), now)
+        .expect("consider interval")
+}
+
+/// The job an interval pass made, with what else it reports.
+fn made_interval(pass: IntervalPass) -> (Job, Option<stratum_store::MissedRun>, bool) {
+    match pass {
+        IntervalPass::Made {
+            job,
+            missed,
+            clock_stepped,
+        } => (*job, missed, clock_stepped),
+        other => panic!("a job must be made, got {other:?}"),
+    }
+}
+
+fn run_manual(
+    world: &mut World,
+    installation: u32,
+    operation: &str,
+    job: u32,
+    period: u64,
+    now: UnixTime,
+) -> Result<Outcome<JobCreate>, JobError> {
+    let mutation = world.mutation(did(OWNER), operation, &period.to_string(), now);
+    world.store.run_installation(
+        &mutation,
+        &NewJob {
+            id: hex_id(job),
+            installation: hex_id(installation),
+            period,
+        },
+        ok,
+    )
+}
+
+/// SJ40 (store), review A1: while a job of an interval installation is
+/// `pending` or `running` no further job is made, however many periods
+/// end; when it ends the latest ended period runs and the others are
+/// counted in one `schedule.missed`, with no row each.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one installation followed through a long run, an overlap and a downtime"
+)]
+fn sj40_an_interval_makes_no_job_behind_one_in_progress_and_counts_what_it_passed_over() {
+    let mut world = interval_world();
+    let owner = did(OWNER);
+    let before = snapshot(world.store.path());
+    assert_eq!(
+        consider_interval(&mut world, 10, at(399)),
+        IntervalPass::Idle,
+        "no period has ended"
+    );
+    assert_unchanged(&world, &before, "a pass with nothing due");
+
+    let (first, missed, stepped) = made_interval(consider_interval(&mut world, 10, mark(1)));
+    assert_eq!(first.period(), 0, "period 0 ended at the first mark");
+    assert_eq!(
+        first.scheduled_for(),
+        None,
+        "an interval job has no occurrence"
+    );
+    assert_eq!((missed, stepped), (None, false), "nothing passed over");
+
+    // The job waits, then runs, across three more periods: no job is made
+    // and nothing is written.
+    let before = snapshot(world.store.path());
+    for now in [mark(2), mark(3)] {
+        assert_eq!(
+            consider_interval(&mut world, 11, now),
+            IntervalPass::Waiting,
+            "behind a pending job"
+        );
+    }
+    assert_unchanged(&world, &before, "passes behind a pending job");
+    let lease = world
+        .store
+        .claim_lease(first.id(), &claim(hex_id(50), mark(3)))
+        .expect("claim");
+    world
+        .store
+        .start_lease(lease.id(), "stratum-job", mark(3))
+        .expect("start");
+    let before = snapshot(world.store.path());
+    assert_eq!(
+        consider_interval(&mut world, 11, mark(4)),
+        IntervalPass::Waiting,
+        "behind a running job"
+    );
+    assert_unchanged(&world, &before, "a pass behind a running job");
+    assert_eq!(jobs(&world, INTERVAL).len(), 1, "one job, not a queue");
+
+    // It ends after the fourth mark: period 3 runs, periods 1 and 2 are
+    // counted once.
+    let ended = after(mark(4), 10);
+    world
+        .store
+        .record_result(
+            lease.id(),
+            &JobResult {
+                outcome: ResultKind::Created,
+                resource: Some(format!("/pods/{}/reports/r.json", owner.to_hex())),
+                sha256: Some([3; 32]),
+                length: Some(42),
+            },
+            [9; 32],
+            ended,
+            &["reports/"],
+            |_| b"{}".to_vec(),
+        )
+        .expect("result");
+    let (next, missed, stepped) = made_interval(consider_interval(&mut world, 11, after(ended, 1)));
+    assert_eq!(next.period(), 3, "the latest ended period");
+    assert!(!stepped, "no clock step");
+    let missed = missed.expect("periods were passed over");
+    assert_eq!(
+        (missed.first, missed.last, missed.count, missed.more),
+        (mark(2), mark(3), 2, false),
+        "periods 1 and 2, by the time each ended"
+    );
+    assert_eq!(
+        missed.reason,
+        MissedReason::Overlap,
+        "a job was in progress"
+    );
+    let written = missed_records(&world);
+    assert_eq!(written.len(), 1, "one record");
+    assert_eq!(written[0]["first_period"], "1", "first period");
+    assert_eq!(written[0]["last_period"], "2", "last period");
+    assert_eq!(written[0]["count"], "2", "count");
+    assert_eq!(written[0]["reason"], "overlap", "reason");
+    assert_eq!(written[0]["target"], hex_id(INTERVAL), "the installation");
+    let all = jobs(&world, INTERVAL);
+    assert_eq!(
+        all.iter().map(Job::period).collect::<Vec<_>>(),
+        [0, 3],
+        "no row for a passed-over period"
+    );
+    assert!(
+        records(&world.store, action::JOB_SKIPPED).is_empty(),
+        "and no job.skipped"
+    );
+    assert_eq!(
+        consider_interval(&mut world, 12, after(ended, 2)),
+        IntervalPass::Idle,
+        "nothing further has ended"
+    );
+
+    // After downtime with no job in progress the reason is `downtime`.
+    run_to_success(&mut world, owner, next.id(), 51, after(ended, 20));
+    let (late, missed, _) = made_interval(consider_interval(&mut world, 12, mark(8)));
+    assert_eq!(late.period(), 7, "the latest ended period");
+    let missed = missed.expect("periods 4 to 6");
+    assert_eq!(
+        (missed.first, missed.last, missed.count, missed.reason),
+        (mark(5), mark(7), 3, MissedReason::Downtime),
+        "three periods, nothing was running"
+    );
+    // A passed-over period has no row, so its owner may still run it.
+    run_to_success(&mut world, owner, late.id(), 52, after(mark(8), 5));
+    let by_hand = run_manual(&mut world, INTERVAL, "run-5", 13, 5, after(mark(8), 6)).expect("run");
+    assert!(
+        matches!(
+            by_hand,
+            Outcome::Fresh {
+                value: JobCreate::Created(_),
+                ..
+            }
+        ),
+        "a passed-over period can be run by hand"
+    );
+    world.store.verify_audit().expect("audit chain valid");
+}
+
+/// SJ41 (store), review A1: a member's `run` is refused while a job of
+/// the installation is `pending` or `running`, on a manual and on an
+/// interval installation as on a calendar one; the job of the period
+/// named is still returned.
+#[test]
+fn sj41_run_is_refused_while_a_job_is_in_progress_on_every_kind_of_installation() {
+    let mut world = interval_world();
+    let owner = did(OWNER);
+    install(&mut world, owner, MANUAL, did(42), 0, None);
+    for installation in [INTERVAL, MANUAL] {
+        let tag = format!("{installation}");
+        let first = run_manual(
+            &mut world,
+            installation,
+            &format!("run-a-{tag}"),
+            20 + installation,
+            1,
+            at(200),
+        )
+        .expect("the first run");
+        let Outcome::Fresh {
+            value: JobCreate::Created(job),
+            ..
+        } = first
+        else {
+            panic!("a new job");
+        };
+        let before = snapshot(world.store.path());
+        assert_eq!(
+            run_manual(
+                &mut world,
+                installation,
+                &format!("run-b-{tag}"),
+                30 + installation,
+                2,
+                at(201)
+            )
+            .map(|_| ()),
+            Err(JobError::InstallationBusy),
+            "installation {installation}: a second run while the first is pending"
+        );
+        assert_unchanged(&world, &before, "a refused run");
+        let same = run_manual(
+            &mut world,
+            installation,
+            &format!("run-c-{tag}"),
+            40 + installation,
+            1,
+            at(202),
+        )
+        .expect("the period that has a job");
+        assert!(
+            matches!(same, Outcome::Fresh { value: JobCreate::Existing(ref found), .. }
+                if found.id() == job.id()),
+            "the existing job is returned"
+        );
+        run_to_success(&mut world, owner, job.id(), 50 + installation, at(210));
+        let next = run_manual(
+            &mut world,
+            installation,
+            &format!("run-d-{tag}"),
+            60 + installation,
+            2,
+            at(211),
+        )
+        .expect("a run once the installation is free");
+        assert!(
+            matches!(
+                next,
+                Outcome::Fresh {
+                    value: JobCreate::Created(_),
+                    ..
+                }
+            ),
+            "a new job once the first has ended"
+        );
+    }
+    assert_eq!(jobs(&world, MANUAL).len(), 2, "two jobs, one at a time");
+}
+
+/// SJ42 (store), review B0b: a cursor more than 300 s after the node's
+/// time, as a clock stepped forward and back leaves it, is set to the
+/// node's time with one record, and the schedule runs on; a smaller
+/// difference is left alone.
+#[test]
+fn sj42_a_cursor_left_ahead_by_a_stepped_clock_is_set_back_and_recorded() {
+    let mut world = world_with(MissedPolicy::RunLatest);
+    let owner = did(OWNER);
+    // The clock jumps a day ahead: the latest occurrence there runs.
+    let ahead = after(mark(1), 86_400);
+    let early = made(consider(&mut world, INST, 10, ahead));
+    assert_eq!(
+        early.scheduled_for(),
+        Some(ahead),
+        "the latest under that clock"
+    );
+    run_to_success(&mut world, owner, early.id(), 50, ahead);
+    assert_eq!(
+        installation(&world, INST).schedule_cursor(),
+        Some(ahead),
+        "the cursor is a day ahead"
+    );
+
+    // The clock is corrected. Without the reset the schedule would be idle
+    // for a day.
+    let reset = consider(&mut world, INST, 11, mark(2));
+    assert_eq!(
+        reset,
+        CalendarPass::Reset {
+            from: ahead,
+            to: mark(2)
+        },
+        "the cursor is set back"
+    );
+    assert_eq!(
+        installation(&world, INST).schedule_cursor(),
+        Some(mark(2)),
+        "to the node's time"
+    );
+    let resets = records(&world.store, action::SCHEDULE_CURSOR_RESET);
+    assert_eq!(resets.len(), 1, "one record");
+    assert_eq!(resets[0].actor(), Actor::System, "by the node");
+    assert_eq!(
+        resets[0].detail()["from"],
+        ahead.as_secs().to_string(),
+        "from"
+    );
+    assert_eq!(
+        resets[0].detail()["to"],
+        mark(2).as_secs().to_string(),
+        "to"
+    );
+    assert_eq!(
+        resets[0].detail()["target"],
+        hex_id(INST),
+        "the installation"
+    );
+    assert_eq!(jobs(&world, INST).len(), 1, "the reset makes no job");
+
+    // The schedule runs on from its next occurrence.
+    let before = snapshot(world.store.path());
+    assert_eq!(
+        consider(&mut world, INST, 11, after(mark(2), 60)),
+        CalendarPass::Idle,
+        "nothing until the next occurrence"
+    );
+    assert_unchanged(&world, &before, "a pass after the reset");
+    let next = made(consider(&mut world, INST, 11, mark(3)));
+    assert_eq!(
+        next.scheduled_for(),
+        Some(mark(3)),
+        "the next occurrence runs"
+    );
+    run_to_success(&mut world, owner, next.id(), 51, mark(3));
+
+    // When the day ahead comes round, its occurrence has its job already.
+    let again = consider(&mut world, INST, 12, ahead);
+    let CalendarPass::Moved { job: None, .. } = again else {
+        panic!("the occurrence that already ran gets no second job, got {again:?}");
+    };
+
+    // A clock set back by no more than the slack leaves the cursor: the
+    // schedule is idle until the clock catches up.
+    let before = snapshot(world.store.path());
+    let back = UnixTime::from_secs(ahead.as_secs() - CLOCK_STEP_SLACK_SECS);
+    assert_eq!(
+        consider(&mut world, INST, 13, back),
+        CalendarPass::Idle,
+        "within the slack"
+    );
+    assert_unchanged(&world, &before, "a small step back");
+    world.store.verify_audit().expect("audit chain valid");
+}
+
+/// SJ42 (store), review B0b: an interval job whose period has not ended,
+/// made while the clock was ahead, does not stall the schedule until its
+/// time arrives; when it does arrive that job is the period's job.
+#[test]
+fn sj42_an_interval_job_for_a_period_to_come_does_not_stall_the_schedule() {
+    let mut world = interval_world();
+    let owner = did(OWNER);
+    // A day ahead, period 288 has ended: 288 periods and the one before.
+    let ahead = after(mark(1), 86_400);
+    let (early, _, _) = made_interval(consider_interval(&mut world, 10, ahead));
+    assert_eq!(
+        early.period(),
+        288,
+        "the latest ended period under that clock"
+    );
+    run_to_success(&mut world, owner, early.id(), 50, ahead);
+
+    // The clock is corrected to the second mark: period 1 has ended and
+    // has no job, and the job for period 288 is not where the schedule
+    // has got to.
+    let (next, missed, stepped) = made_interval(consider_interval(&mut world, 11, mark(2)));
+    assert_eq!(next.period(), 1, "the latest period that really ended");
+    assert!(stepped, "the pass says a job lies ahead of the clock");
+    assert_eq!(
+        missed.map(|missed| (missed.first, missed.count)),
+        Some((mark(1), 1)),
+        "period 0 is counted"
+    );
+    run_to_success(&mut world, owner, next.id(), 51, mark(2));
+    let (third, _, _) = made_interval(consider_interval(&mut world, 12, mark(3)));
+    assert_eq!(third.period(), 2, "and the schedule carries on");
+    run_to_success(&mut world, owner, third.id(), 52, mark(3));
+
+    // When period 288 really ends it already has its job.
+    let before = snapshot(world.store.path());
+    assert_eq!(
+        consider_interval(&mut world, 13, ahead),
+        IntervalPass::Idle,
+        "no second job for the period made early"
+    );
+    assert_unchanged(&world, &before, "the period made early comes round");
+
+    // A member's `run` for a period to come does not stall it either.
+    let far = run_manual(&mut world, INTERVAL, "run-far", 14, 5_000, after(ahead, 1)).expect("run");
+    let Outcome::Fresh {
+        value: JobCreate::Created(far),
+        ..
+    } = far
+    else {
+        panic!("a new job");
+    };
+    run_to_success(&mut world, owner, far.id(), 53, after(ahead, 2));
+    let (after_far, _, stepped) =
+        made_interval(consider_interval(&mut world, 15, after(ahead, 300)));
+    assert_eq!(after_far.period(), 289, "the next period still runs");
+    assert!(stepped, "and the pass says a job lies ahead");
+}
+
+/// SJ43 (store), review A4 and B1: a pass with nothing due takes no write
+/// lock. Another connection holds the write lock throughout; a pass that
+/// asked for it would wait ten seconds and fail.
+#[test]
+fn sj43_a_pass_with_nothing_due_takes_no_write_lock() {
+    let mut world = world_with(MissedPolicy::Skip);
+    let owner = did(OWNER);
+    install(&mut world, owner, INTERVAL, did(41), 300, None);
+    // One job in progress on each, so the passes below answer `Waiting`.
+    let calendar_job = made(consider(&mut world, INST, 10, mark(1)));
+    made_interval(consider_interval(&mut world, 11, mark(1)));
+    for (job, lease) in [(calendar_job.id().to_owned(), 50), (hex_id(11), 51)] {
+        world
+            .store
+            .claim_lease(&job, &args(lease, mark(1), 8, 8))
+            .expect("claim");
+    }
+
+    let writer = raw(world.store.path());
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("another connection takes the write lock");
+    let started = std::time::Instant::now();
+    // Nothing since the cursor, nothing ended since the last period.
+    assert_eq!(
+        consider(&mut world, INST, 12, after(mark(1), 30)),
+        CalendarPass::Idle,
+        "calendar, nothing due"
+    );
+    assert_eq!(
+        consider_interval(&mut world, 13, after(mark(1), 30)),
+        IntervalPass::Idle,
+        "interval, nothing due"
+    );
+    // Something due, behind a job in progress.
+    assert_eq!(
+        consider(&mut world, INST, 12, mark(2)),
+        CalendarPass::Waiting,
+        "calendar, waiting"
+    );
+    assert_eq!(
+        consider_interval(&mut world, 13, mark(2)),
+        IntervalPass::Waiting,
+        "interval, waiting"
+    );
+    // No late job: the calendar job was claimed in time.
+    assert!(
+        world
+            .store
+            .skip_late_jobs(after(mark(1), 2_000))
+            .expect("late jobs")
+            .is_empty(),
+        "no late job"
+    );
+    // The scheduler's reads.
+    world.store.calendar_installations().expect("calendar list");
+    world
+        .store
+        .scheduled_installations()
+        .expect("interval list");
+    world.store.eligible_jobs(mark(2), 16, 2).expect("eligible");
+    world.store.current_lease_count().expect("count");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "none of them waited for the lock"
+    );
+    writer.execute_batch("ROLLBACK").expect("release");
+}
+
+/// SJ44 (store), review B2: an installation's schedule takes ten changes
+/// in the hour that begins with the first; the next is refused and writes
+/// nothing, and the hour after takes ten more.
+#[test]
+fn sj44_an_installations_schedule_takes_ten_changes_an_hour() {
+    let mut world = world_with(MissedPolicy::RunLatest);
+    let owner = did(OWNER);
+    install(
+        &mut world,
+        owner,
+        5,
+        did(43),
+        0,
+        Some(calendar(FIVE, MissedPolicy::RunLatest)),
+    );
+    let change = |world: &mut World, n: u64, id: u32, time: UnixTime| {
+        let action = if n.is_multiple_of(2) {
+            ScheduleChange::Pause
+        } else {
+            ScheduleChange::Resume
+        };
+        let mutation = world.mutation(owner, &format!("change-{id}-{n}"), "c", time);
+        world
+            .store
+            .change_installation_schedule(
+                &mutation,
+                &hex_id(id),
+                &action,
+                &ScheduleBounds::NONE,
+                ok,
+            )
+            .map(|_| ())
+    };
+    let first = at(1_000);
+    for n in 0..SCHEDULE_CHANGES_PER_HOUR {
+        change(&mut world, n, INST, after(first, n * 60)).expect("within the limit");
+    }
+    let before = snapshot(world.store.path());
+    let window_end = after(first, SCHEDULE_CHANGE_WINDOW_SECS);
+    assert_eq!(
+        change(&mut world, 100, INST, after(first, 3_599)),
+        Err(InstallationError::ScheduleChangedTooOften {
+            retry_at: window_end
+        }),
+        "the eleventh within the hour"
+    );
+    assert_unchanged(&world, &before, "a refused change");
+    assert_eq!(
+        installation(&world, INST).schedule_rev(),
+        1 + SCHEDULE_CHANGES_PER_HOUR,
+        "ten changes took effect"
+    );
+    // The limit is per installation.
+    change(&mut world, 0, 5, after(first, 3_599)).expect("another installation's own count");
+    // A new hour begins with the next change.
+    for n in 0..SCHEDULE_CHANGES_PER_HOUR {
+        change(&mut world, 200 + n, INST, after(window_end, n)).expect("the next hour");
+    }
+    assert_eq!(
+        change(&mut world, 300, INST, after(window_end, 60))
+            .map_err(|err| matches!(err, InstallationError::ScheduleChangedTooOften { .. })),
+        Err(true),
+        "and it has its own limit"
+    );
+    assert_eq!(
+        records(&world.store, action::INSTALLATION_SCHEDULE_CHANGED).len(),
+        21,
+        "one record for each change that took effect"
+    );
+    world.store.verify_audit().expect("audit chain valid");
+}
+
+/// SJ18 (store), review B0a: the leases a claim waits on are the job's
+/// own and the latest lease of its installation, whichever job that was
+/// for; a current lease among them means nothing is claimed.
+#[test]
+fn sj18_a_claim_waits_on_the_latest_lease_of_its_installation() {
+    let mut world = interval_world();
+    let generation = installation(&world, INTERVAL).generation();
+    let ids = |leases: Vec<Lease>| {
+        leases
+            .iter()
+            .map(|lease| lease.id().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // Two pending jobs of one installation, as a store written before this
+    // step may hold.
+    for (job, period) in [(10, 1), (11, 2)] {
+        world
+            .store
+            .create_job(
+                &NewJob {
+                    id: hex_id(job),
+                    installation: hex_id(INTERVAL),
+                    period,
+                },
+                generation,
+                Actor::System,
+                at(200),
+            )
+            .expect("job");
+    }
+    assert!(
+        world
+            .store
+            .leases_before_claim(&hex_id(11))
+            .expect("leases")
+            .is_empty(),
+        "no lease yet"
+    );
+    world
+        .store
+        .claim_lease(&hex_id(10), &args(50, at(200), 8, 8))
+        .expect("claim the first job");
+    assert_eq!(
+        ids(world
+            .store
+            .leases_before_claim(&hex_id(11))
+            .expect("leases")),
+        [hex_id(50)],
+        "the other job's lease, current"
+    );
+    // It expires; the first job goes back to `pending` with a delay, so
+    // the second job is the one eligible. Its claim must wait for lease 50
+    // to be settled, though it has no lease of its own.
+    world
+        .store
+        .expire_lease(&hex_id(50), ExpiryCause::Deadline, at(900))
+        .expect("expire");
+    assert_eq!(
+        world
+            .store
+            .eligible_jobs(at(900), 8, 8)
+            .expect("eligible")
+            .iter()
+            .map(Job::id)
+            .collect::<Vec<_>>(),
+        [hex_id(11)],
+        "the second job is next"
+    );
+    let waited = world
+        .store
+        .leases_before_claim(&hex_id(11))
+        .expect("leases");
+    assert_eq!(
+        ids(waited.clone()),
+        [hex_id(50)],
+        "the expired lease of job 10"
+    );
+    assert_eq!(
+        waited[0].state(),
+        stratum_store::LeaseState::Expired,
+        "no longer current, so the claim's own guards let it through"
+    );
+    // Once the second job has had its lease, the first job's next attempt
+    // waits on its own lease and on that one.
+    world
+        .store
+        .claim_lease(&hex_id(11), &args(51, at(901), 8, 8))
+        .expect("claim the second job");
+    world
+        .store
+        .expire_lease(&hex_id(51), ExpiryCause::Deadline, at(1_600))
+        .expect("expire");
+    assert_eq!(
+        ids(world
+            .store
+            .leases_before_claim(&hex_id(10))
+            .expect("leases")),
+        [hex_id(50), hex_id(51)],
+        "its own lease, then the installation's latest"
+    );
+    assert_eq!(
+        ids(world
+            .store
+            .leases_before_claim(&hex_id(11))
+            .expect("leases")),
+        [hex_id(51)],
+        "the latest is its own: listed once"
+    );
+}
+
+/// SJ27: the three audit names of schedules are reserved. A record of a
+/// missed run, a schedule change or a cursor reset is written only by the
+/// transition it records, never through `append_audit`.
+#[test]
+fn sj27_the_schedule_records_cannot_be_written_through_append_audit() {
+    let mut world = World::new();
+    for name in [
+        action::INSTALLATION_SCHEDULE_CHANGED,
+        action::SCHEDULE_MISSED,
+        action::SCHEDULE_CURSOR_RESET,
+    ] {
+        assert_eq!(
+            world.store.append_audit(
+                at(0),
+                Actor::Operator,
+                name,
+                &stratum_store::AuditDetail::new()
+            ),
+            Err(stratum_store::AppendAuditError::InvalidAction(
+                stratum_store::InvalidActionError
+            )),
+            "{name} is reserved"
+        );
+    }
 }

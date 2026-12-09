@@ -199,18 +199,18 @@ pub(crate) fn state(store: &Store) -> State {
 /// Only for a file that holds no Step 4f data.
 pub(crate) fn back_to_schema_6(conn: &rusqlite::Connection) {
     conn.execute_batch(
-        "DROP TABLE installation_secret; DROP TABLE egress_usage; DROP TABLE egress_day;
+        "DROP INDEX lease_current_installation; DROP INDEX lease_current_owner;
+         DROP INDEX lease_job; DROP INDEX lease_installation;
+         DROP INDEX job_pending; DROP INDEX job_in_progress;
          ALTER TABLE installation DROP COLUMN schedule_cron;
          ALTER TABLE installation DROP COLUMN schedule_tz;
          ALTER TABLE installation DROP COLUMN schedule_missed;
          ALTER TABLE installation DROP COLUMN schedule_paused;
          ALTER TABLE installation DROP COLUMN schedule_cursor;
          ALTER TABLE installation DROP COLUMN schedule_rev;
-         ALTER TABLE installation DROP COLUMN terms_sha256;
-         ALTER TABLE installation DROP COLUMN egress_json;
+         ALTER TABLE installation DROP COLUMN schedule_changes_from;
+         ALTER TABLE installation DROP COLUMN schedule_changes;
          ALTER TABLE job DROP COLUMN scheduled_for;
-         ALTER TABLE application DROP COLUMN egress_external;
-         ALTER TABLE application DROP COLUMN egress_lan;
          UPDATE meta SET value = 6 WHERE key = 'schema_version';",
     )
     .expect("back to schema 6");
