@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.12 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.13 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -130,7 +130,7 @@ The apply writes `canonical-origin` into the control directory, and the pod serv
 
 ## Upgrading from `0.1.0-alpha.12`
 
-The release after `0.1.0-alpha.12` adds calendar schedules and fair limits for jobs, the first slice of Step 4f, and changes the store. It has not been run on a host: the upgrade itself (a running node with a scheduled installation, migrated in place) is a case of its [contract](../docs/expectations/step-4f.md) that is still open. Guide: [scheduled jobs](../docs/scheduled-jobs.md).
+`0.1.0-alpha.13` adds calendar schedules and fair limits for jobs, the first slice of Step 4f, and changes the store. It has not been run on a host: the upgrade itself (a running node with a scheduled installation, migrated in place) is a case of its [contract](../docs/expectations/step-4f.md) that is still open. Guide: [scheduled jobs](../docs/scheduled-jobs.md).
 
 - **The store moves to schema 7, one way.** The controller migrates `stratum.db` at its first start, in one transaction. An older controller refuses a schema 7 store, so take a backup (`stratum backup`) before the upgrade: going back means restoring it. The migration adds the schedule columns and six indexes on the job and lease tables, and nothing for the later slices of Step 4f (secrets, egress), which will each bring a migration of their own. Building the indexes reads every job and lease row once; how long that takes on a store of your size has not been measured.
 - **Try it on a copy first.** The migration is tested on two stores written by `0.1.0-alpha.12`, one of them holding a current lease, federation peers and messages, memory grants, a withdrawn installation and a suspended member; every row came through in every column it had. It has not been run on a copy of a live node's store. Where the data matters, restore a backup into a scratch state directory, start the new controller on it there, and compare its members, installations and jobs with the live node's before upgrading the node itself. That rehearsal is advice; it has not been run either.
