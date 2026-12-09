@@ -261,8 +261,7 @@ pub(super) fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
     if request.node != app.node_did {
         return Err(ApiError::forbidden("request names another node"));
     }
-    let config = core.runtime.running.config();
-    if !config.invitations_enabled() {
+    if !core.runtime.invitations_enabled() {
         let mutation =
             Mutation::from_verified(&verified, now).with_operation_id(request.operation_id);
         let mut detail = AuditDetail::new();
@@ -279,13 +278,19 @@ pub(super) fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
     }
     let ttl = request
         .expires_in
-        .unwrap_or_else(|| u64::from(config.invitation_ttl_secs()));
+        .unwrap_or_else(|| u64::from(core.runtime.invitation_ttl_secs()));
     if !(MIN_INVITATION_TTL_SECS..=MAX_INVITATION_TTL_SECS).contains(&ttl) {
         return Err(ApiError::bad_request(
             "expires_in must be between 60 and 2592000 seconds",
         ));
     }
-    let origin = config.canonical_origin().unwrap_or_default().to_owned();
+    let origin = core
+        .runtime
+        .running
+        .config()
+        .canonical_origin()
+        .unwrap_or_default()
+        .to_owned();
     let workspace = workspace_evidence(app, &core.store, request.subject)?;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|_| ApiError::internal(&"random source failed"))?;
@@ -403,7 +408,7 @@ pub(super) fn list_members(
     Ok(json(
         StatusCode::OK,
         &MemberList {
-            capacity: core.runtime.running.config().max_tenants(),
+            capacity: core.runtime.max_tenants(),
             used,
             members: entries,
         },

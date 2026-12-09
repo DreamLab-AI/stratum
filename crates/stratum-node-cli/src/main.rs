@@ -16,8 +16,8 @@ use stratum_node_cli::{
     GuideDescribeOptions, InstallOptions, InviteOptions, JoinOptions, KeyExchange, LoopbackUrl,
     MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output, OutputFormat, ProfileInitOptions,
     PutOptions, RemoveOptions, ScheduleCommand, ScheduleOptions, Scheme, Session, SetupOptions,
-    SuspendOptions, TlsOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT,
-    DEFAULT_URL,
+    StewardInviteOptions, SuspendOptions, TlsOptions, WipeWorkspaceOptions, WriteCondition,
+    DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{
     ApplicationId, CalendarSchedule, DidNostr, EventId, FederationDirection, InstallationId,
@@ -76,6 +76,8 @@ Exit codes:
   57  memory remote: no answer within 120 s of sending (expired)
   58  schedule_too_frequent or schedule_fixed (the schedule runs too often, or cannot be changed to what was asked; nothing stored)
   59  member_limit (the member holds the most installations the node allows; nothing stored)
+  60  no_capacity (steward invite: no free capacity; nothing stored)
+  61  self_invitation        62  subject_removed       63  subject_is_member
   64  invalid command line
 
 Server errors are printed as `code: message`.";
@@ -84,7 +86,7 @@ Server errors are printed as `code: message`.";
 ///
 /// Administrator commands talk to the node's loopback API (--url) over plain
 /// HTTP and sign requests with the operator's Nostr key. Tenant commands
-/// (join, pod, export, profile, app, attach, memory) reach the node's gate and sign
+/// (join, pod, export, profile, app, attach, memory, steward) reach the node's gate and sign
 /// with the tenant's own key: over TLS 1.3 at an https:// --origin, or over
 /// plain HTTP at a loopback --connect on the node's own host. `profile show`
 /// needs no key at all.
@@ -201,6 +203,12 @@ enum Command {
     /// for confirmation, redeems, waits for the pod, writes and reads a
     /// probe, and confirms. Safe to rerun after a partial run.
     Join(JoinArgs),
+    /// Steward commands: issue an invitation within the node's free
+    /// capacity, through the gate, signed with the steward's own key.
+    Steward {
+        #[command(subcommand)]
+        command: StewardCommand,
+    },
     /// Read and write resources in a pod (tenant).
     ///
     /// PATH is relative to your own pod root, or absolute `/pods/<pk>/…` for
@@ -856,6 +864,33 @@ enum ProfileCommand {
 
         #[command(flatten)]
         gate: GateArgs,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StewardCommand {
+    /// Issue an invitation for one identity, as a steward listed in the
+    /// node's `membership.stewards`, and print the join link.
+    Invite {
+        /// The did:nostr of the person invited.
+        subject: DidNostr,
+
+        #[command(flatten)]
+        gate: GateArgs,
+
+        /// Lifetime: seconds, or a number with s, m, h or d (at most 7d,
+        /// and the node's `membership.steward_invitation_ttl_secs`); that
+        /// setting when omitted.
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        expires_in: Option<Duration>,
+
+        /// Operation ID to reuse when retrying; random when omitted.
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+
+        /// Refuse unless the node's admission notice names this node DID.
+        #[arg(long, value_name = "DID")]
+        expect_node: Option<DidNostr>,
     },
 }
 
@@ -1559,6 +1594,7 @@ fn main() -> ExitCode {
             expect_node,
         } => session.backup(operation_id.as_deref(), expect_node.as_ref()),
         Command::Invite { command } => run_invite(&session, command),
+        Command::Steward { command } => run_steward(&session, command),
         Command::Member { command } => run_member(&session, command),
         Command::Workspace { command } => run_workspace(&session, command),
         Command::Join(args) => {
@@ -1818,6 +1854,29 @@ fn run_invite(session: &Session, command: InviteCommand) -> Result<u8, CliError>
             invitation,
             operation_id,
         } => session.invite_revoke(&invitation, operation_id.as_deref()),
+    }
+}
+
+/// Runs a `steward` command.
+fn run_steward(session: &Session, command: StewardCommand) -> Result<u8, CliError> {
+    match command {
+        StewardCommand::Invite {
+            subject,
+            gate,
+            expires_in,
+            operation_id,
+            expect_node,
+        } => gate.target().and_then(|target| {
+            session.steward_invite(
+                &target,
+                &StewardInviteOptions {
+                    subject,
+                    expires_in,
+                    operation_id,
+                    expect_node,
+                },
+            )
+        }),
     }
 }
 

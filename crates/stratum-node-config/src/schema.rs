@@ -35,6 +35,32 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// ```
 pub const MAX_BACKUP_RECIPIENTS: usize = 32;
 
+/// The largest number of entries `node.browser_origins` may hold: 8.
+///
+/// Each entry is a browser origin whose pages may call the node's pod,
+/// admission and steward routes. The list is short on purpose: every entry
+/// is a site trusted to run script with a member's key in the page.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_config::{schema, Value, MAX_BROWSER_ORIGINS};
+///
+/// let field = schema().field("node.browser_origins").expect("field exists");
+/// let many: Vec<String> = (0..=MAX_BROWSER_ORIGINS)
+///     .map(|i| format!("https://forum{i}.example"))
+///     .collect();
+/// let err = field.validate(&Value::from(many)).unwrap_err();
+/// assert_eq!(err.message(), "must hold at most 8 origins, found 9");
+/// ```
+pub const MAX_BROWSER_ORIGINS: usize = stratum_node_core::MAX_BROWSER_ORIGINS;
+
+/// The largest number of entries `membership.stewards` may hold: 4.
+///
+/// A steward may issue invitations within the node's free capacity, so
+/// every entry is a key that can fill the node's free slots.
+pub const MAX_STEWARDS: usize = 4;
+
 /// When a changed field takes effect.
 ///
 /// The variants are ordered from least to most disruptive, so the strictest
@@ -445,6 +471,22 @@ static FIELDS: &[FieldDescriptor] = &[
         rule: Some(rules::canonical_origin),
     },
     FieldDescriptor {
+        path: "node.browser_origins",
+        value_type: ValueType::StringList,
+        default: StaticDefault::List(&[]),
+        description: "Browser origins, other than the node's own, whose pages may call the \
+            node's pod, admission and steward routes, such as https://forum.example. The \
+            gate answers their preflight requests itself and names the calling origin in \
+            Access-Control-Allow-Origin; it never allows credentials and never answers \
+            with *. Every request is still authenticated by its signature. Each entry must \
+            pass the node.canonical_origin rule (https:// only, a lowercase host, an \
+            optional non-default port, no path, query, fragment or trailing slash) and \
+            differ from node.canonical_origin; null, * and wildcards are refused. At most 8 \
+            entries, none twice. Empty, the default, turns the feature off.",
+        apply_class: ApplyClass::Live,
+        rule: Some(rules::browser_origins),
+    },
+    FieldDescriptor {
         path: "listen.address",
         value_type: ValueType::String,
         default: StaticDefault::Str("127.0.0.1:7460"),
@@ -541,6 +583,35 @@ static FIELDS: &[FieldDescriptor] = &[
         default: StaticDefault::Int(604_800),
         description: "Lifetime, in seconds, of an invitation issued without an explicit \
             expiry: 604800 is seven days. At least 60 and at most 2592000 (30 days).",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "membership.stewards",
+        value_type: ValueType::StringList,
+        default: StaticDefault::List(&[]),
+        description: "Keys, besides the administrator's, that may issue invitations through \
+            the node's public steward route, never more than the free capacity: \
+            membership.max_tenants less the members holding a slot and the invitations \
+            still outstanding. A steward can do nothing else: it cannot suspend, remove, \
+            revoke, list members or change configuration. Each entry is an x-only public \
+            key in 64 lower-case hexadecimal digits, with no npub or did:nostr: prefix. At \
+            most 4, none twice. Empty, the default, turns the steward route off. Removing \
+            a key refuses its next request; invitations it issued stay redeemable until \
+            they expire or the administrator revokes them.",
+        apply_class: ApplyClass::Live,
+        rule: Some(rules::stewards),
+    },
+    FieldDescriptor {
+        path: "membership.steward_invitation_ttl_secs",
+        value_type: ValueType::Integer {
+            min: 60,
+            max: 604_800,
+        },
+        default: StaticDefault::Int(86_400),
+        description: "Longest lifetime, in seconds, a steward may give an invitation, and \
+            the lifetime of one issued without an explicit expiry: 86400 is one day. At \
+            least 60 and at most 604800 (seven days).",
         apply_class: ApplyClass::Live,
         rule: None,
     },

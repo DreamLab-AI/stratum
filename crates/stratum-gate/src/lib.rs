@@ -5,7 +5,7 @@
 //! durable (no key, no database, no state volume): an in-memory copy of the
 //! member directory, a replay cache and a random boot identifier. It is
 //! trusted for three things only: the membership check, confining callers
-//! to pod and admission routes, and filtering headers. The pod server
+//! to pod, admission, steward and tenant routes, and filtering headers. The pod server
 //! verifies every signature and access rule again.
 //!
 //! # What a request goes through
@@ -16,7 +16,12 @@
 //!
 //! 1. grammar (400), path outside the allow-list (404), path shape (400);
 //! 2. `Host` other than the canonical authority (421), `Origin` other than
-//!    the canonical origin (403);
+//!    the canonical origin (403) unless it is a listed browser origin on the
+//!    member listener (see "Browser origins");
+//!
+//!    2a. a listed browser origin's preflight (`OPTIONS` with
+//!    `Access-Control-Request-Method`): answered by the gate, 204 or 403
+//!    `preflight_refused`, and never forwarded;
 //! 3. no directory, or its lease has run out (503 `gate_unavailable`, logged
 //!    as `lease_expired` when the lease has run out; this
 //!    also covers the unsigned profile read, so a gate whose lease has run
@@ -84,7 +89,8 @@
 //! nosniff` and `Cache-Control: no-store`. A controller's answer loses only
 //! `Set-Cookie`, every `Access-Control-*` field, `Service-Worker-Allowed`
 //! and the hop-by-hop fields. The gate's own refusals are JSON with
-//! `X-Content-Type-Options: nosniff`.
+//! `X-Content-Type-Options: nosniff`. The only `Access-Control-*` fields a
+//! caller ever sees are the gate's own (see "Browser origins").
 //!
 //! # The profile read
 //!
@@ -114,7 +120,8 @@
 //!
 //! `/api/v1/admission/<name>` is served for the four names the controller
 //! serves (`notice`, `redeem`, `operation`, `confirm`; any other is 404).
-//! It goes through the grammar, `Host` and `Origin`, its rate limit (429
+//! It goes through the grammar, `Host` and `Origin` (a listed browser
+//! origin's preflight is answered there, as on a pod path), its rate limit (429
 //! with `Retry-After`: `limits.admission_requests_per_minute` on `notice`
 //! and on `redeem`, a token bucket shared by `operation` and `confirm`)
 //! and a 64 KiB body limit, then to the controller's `tenant.sock` with
@@ -144,6 +151,77 @@
 //! them. Because only an `active` member is forwarded, a suspended member
 //! cannot revoke a memory grant through the gate, although the controller
 //! would allow it; a suspended grantor's grants answer nothing meanwhile.
+//!
+//! `/api/v1/steward/invitations` (forum tier) is the steward route, matched
+//! as the whole target (a query, a trailing `/` or any other path under
+//! `/api/v1/steward` is 404). It goes through the grammar, `Host` and
+//! `Origin` (with a listed origin's preflight), then: on the proxy listener,
+//! 403 `app_forbidden`; a method other than `POST`, 405 with `Allow: POST`;
+//! a lease that has run out, 503; no NIP-98 `Authorization`, 401; a
+//! claimed author that is a listed application key, 403 `app_forbidden`;
+//! a claimed author that is not one of the directory's `stewards`, 403
+//! `forbidden`, with no signature checked; a signature that does not
+//! verify over the canonical URL (freshness aside, so the controller can
+//! answer a resend), 401; a body over 64 KiB, 413; a `payload` tag that is
+//! not the body's SHA-256, 401; then the steward's own window at
+//! `limits.admission_requests_per_minute`, apart from `redeem`'s and every
+//! other steward's, 429 with `Retry-After`. Only then does it go to
+//! `tenant.sock` with `Authorization`, `Content-Type` and `Content-Length`
+//! only, and the steward is logged as the requester. Nothing but a
+//! steward's verified request takes from its window. The controller
+//! authenticates the request again and decides it.
+//!
+//! # Browser origins
+//!
+//! The directory carries `browser_origins` (`node.browser_origins`, at
+//! most eight lower-case `https://` origins; an answer with a malformed
+//! entry is refused whole and the gate keeps what it held; an answer
+//! without the field lists none). While it lists none, the gate answers
+//! every request byte for byte as alpha.13 did, except on the steward
+//! route, which alpha.13 did not serve (404 there).
+//!
+//! The directory also carries `stewards` (`membership.stewards` in force,
+//! at most four keys in lower-case hex; malformed, repeated or too many
+//! refuses the answer whole; absent lists none).
+//!
+//! While it lists some, the CORS routes are the pod paths (the unsigned
+//! profile read included), the four admission routes and the steward
+//! route, on the member listener only. On those routes:
+//!
+//! - an `Origin` byte-equal to a listed entry passes decision 2; on every
+//!   other route, and on the proxy listener, it is a foreign origin (403);
+//! - a preflight from a listed origin is answered at decision 2a: 204 with
+//!   `Access-Control-Allow-Origin` naming that origin,
+//!   `Access-Control-Allow-Methods` (`GET, HEAD, PUT, DELETE` on a pod path,
+//!   `GET, HEAD, POST` on an admission route, `POST` on the steward route),
+//!   `Access-Control-Allow-Headers` (`Accept, Authorization, Content-Type,
+//!   If-Match, If-None-Match, Range` on a pod path; `Accept, Authorization,
+//!   Content-Type` on an admission or the steward route, which forward no
+//!   other field), `Access-Control-Max-Age` of
+//!   [`PREFLIGHT_MAX_AGE_SECS`], `Vary: Origin`, `nosniff` and `no-store`,
+//!   no `Content-Length` and no body. It is the same for every path of the
+//!   route and is decided before the lease, the method and membership, so
+//!   it reveals nothing; it takes no rate token. A preflight asking for
+//!   another method, a field outside the route's list, or naming two
+//!   methods, is
+//!   403 `preflight_refused` with `Vary: Origin` and no
+//!   `Access-Control-Allow-Origin`;
+//! - every other answer, relayed or refused by the gate, carries `Vary`
+//!   naming `Origin` once (merged into a relayed `Vary`), whatever the
+//!   request's `Origin`; to a listed origin it also carries
+//!   `Access-Control-Allow-Origin` naming it and
+//!   `Access-Control-Expose-Headers: ETag, Last-Modified, Location, Link,
+//!   WAC-Allow, Allow, Accept-Patch, Accept-Post, Accept-Put, Content-Range,
+//!   Accept-Ranges, Retry-After, WWW-Authenticate, MS-Author-Via,
+//!   Updates-Via`. A malformed pod path's 400 is a pod route's answer and
+//!   carries them; a refusal made before a route class exists (grammar,
+//!   a path outside the allow-list) or without a directory does not.
+//!
+//! `Access-Control-Allow-Credentials` is never sent, and
+//! `Access-Control-Allow-Origin` is never `*` nor any value but the
+//! request's own listed `Origin`. `Origin` is not forwarded upstream. The
+//! signature is still verified against `<canonical origin><target>`, so a
+//! page on a listed origin signs the node's URL, as any client does.
 //!
 //! # The front page
 //!
@@ -224,9 +302,11 @@
 //!
 //! One JSON line per request goes to standard output (or the writer given to
 //! [`GateOptions::with_log_writer`]): time, method, route class (`pod`,
-//! `admission`, `tenant`, `web` for the front page and everything under
+//! `admission`, `steward`, `tenant`, `web` for the front page and everything under
 //! `/_stratum`, `other`, or `unparsed`), owner key, requester key, decision,
-//! status and byte counts. Never an `Authorization`
+//! status and byte counts, and, for a request whose `Origin` is a listed
+//! browser origin, that `origin` (a preflight's decision is `preflight` or
+//! `preflight_refused`). Never an `Authorization`
 //! value, a query string or a body.
 //!
 //! # Examples
@@ -270,7 +350,10 @@ use tokio::task::JoinHandle;
 pub use budget::DEFAULT_BODY_BUDGET_BYTES;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use directory::{MAX_LEASE_SECS, TAINT_SECS};
-pub use handler::{BUDGET_RETRY_AFTER_SECS, MAX_ADMISSION_BODY_BYTES, PAUSED_RETRY_AFTER_SECS};
+pub use handler::{
+    BUDGET_RETRY_AFTER_SECS, MAX_ADMISSION_BODY_BYTES, PAUSED_RETRY_AFTER_SECS,
+    PREFLIGHT_MAX_AGE_SECS,
+};
 pub use http::MAX_HEAD_BYTES;
 pub use poller::POLL_WAIT_SECS;
 pub use ratelimit::{

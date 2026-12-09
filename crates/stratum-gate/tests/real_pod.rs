@@ -1260,3 +1260,44 @@ async fn ws68_a_members_file_on_the_pages_origin_through_the_real_pod_server() {
         "the web routes were decided by the gate"
     );
 }
+
+/// Forum tier FT29: the pod image's server is built without the `git`
+/// feature. Through the gate, the owner's signed `GET` of
+/// `/pods/<pk>/_git/status` is an ordinary read of a resource that does not
+/// exist (404), and `GET /pods/<pk>/x/info/refs` is the server's 501 for a
+/// git protocol path it was not built with.
+#[tokio::test(flavor = "multi_thread")]
+async fn ft29_the_pod_server_is_built_without_git() {
+    let fx = Fixture::start().await;
+    let a = fx.a.public().to_hex();
+    let status = fx
+        .call(
+            "GET",
+            &format!("/pods/{a}/_git/status"),
+            Some(&fx.a),
+            None,
+            "",
+        )
+        .await;
+    assert_eq!(
+        status.status,
+        404,
+        "an ordinary missing resource: {}",
+        String::from_utf8_lossy(&status.body)
+    );
+    let refs = fx
+        .call(
+            "GET",
+            &format!("/pods/{a}/x/info/refs"),
+            Some(&fx.a),
+            None,
+            "",
+        )
+        .await;
+    assert_eq!(
+        refs.status,
+        501,
+        "git is not compiled in: {}",
+        String::from_utf8_lossy(&refs.body)
+    );
+}

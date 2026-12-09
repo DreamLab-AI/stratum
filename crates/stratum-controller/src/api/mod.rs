@@ -29,6 +29,7 @@ mod proxy;
 mod public;
 pub(crate) mod sessions;
 mod setup;
+mod steward;
 mod tenant;
 mod wire;
 mod workspace;

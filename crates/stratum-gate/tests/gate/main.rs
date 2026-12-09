@@ -5,6 +5,7 @@
 
 mod admission;
 mod app_keys;
+mod browser_origins;
 mod budget;
 mod common;
 mod decisions;
@@ -16,6 +17,7 @@ mod log;
 mod member_listener;
 mod profile;
 mod proxy_listener;
+mod steward;
 mod suspension;
 mod tenant;
 mod web;

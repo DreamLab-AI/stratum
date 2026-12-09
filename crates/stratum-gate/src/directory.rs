@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
-use stratum_node_core::{DidNostr, DirectoryMemberState, MemberState, UnixTime};
+use stratum_node_core::{
+    check_browser_origins, DidNostr, DirectoryMemberState, MemberState, UnixTime,
+};
 
 use crate::clock::Clock;
 use crate::ratelimit::PodRateLimiter;
@@ -53,6 +55,13 @@ struct Answer {
     members: Vec<AnswerMember>,
     #[serde(default)]
     app_keys: Vec<AnswerAppKey>,
+    /// `node.browser_origins`; absent (an alpha.13 controller) means none.
+    #[serde(default)]
+    browser_origins: Vec<String>,
+    /// `membership.stewards` in force; absent (an alpha.13 controller)
+    /// means none.
+    #[serde(default)]
+    stewards: Vec<String>,
     limits: AnswerLimits,
 }
 
@@ -101,7 +110,15 @@ pub(crate) enum AnswerError {
     AppKey,
     #[error("application key listed twice")]
     DuplicateAppKey,
+    #[error("browser origins are not a valid node.browser_origins list for the canonical origin")]
+    BrowserOrigin,
+    #[error("steward is not a valid public key in lowercase hex, is listed twice, or more than 4 are listed")]
+    Steward,
 }
+
+/// Most stewards a directory may list: 4, as `membership.stewards` allows.
+/// An answer listing more is refused whole.
+const MAX_STEWARDS: usize = 4;
 
 /// The canonical origin, split for the `Host` and `Origin` checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +211,13 @@ pub(crate) struct Directory {
     pub(crate) conflicted: HashSet<DidNostr>,
     pub(crate) max_pod_body_bytes: u64,
     pub(crate) admission_requests_per_minute: u32,
+    /// The listed browser origins (forum tier); empty when the feature is
+    /// off, and then the gate answers as alpha.13.
+    pub(crate) browser_origins: Vec<String>,
+    /// The stewards in force (forum tier): the only keys whose verified
+    /// requests the steward route forwards and counts. Empty while none
+    /// is listed.
+    pub(crate) stewards: HashSet<DidNostr>,
     lease_secs: u64,
 }
 
@@ -211,6 +235,20 @@ impl Directory {
             return Err(AnswerError::Epoch);
         }
         let origin = Origin::parse(&answer.canonical_origin).ok_or(AnswerError::Origin)?;
+        // The configuration validator's own rule (review FT-1, L3): an
+        // entry the controller would refuse refuses the answer whole.
+        check_browser_origins(Some(&answer.canonical_origin), &answer.browser_origins)
+            .map_err(|_| AnswerError::BrowserOrigin)?;
+        if answer.stewards.len() > MAX_STEWARDS {
+            return Err(AnswerError::Steward);
+        }
+        let mut stewards = HashSet::with_capacity(answer.stewards.len());
+        for hex in &answer.stewards {
+            let pk = DidNostr::from_hex(hex).map_err(|_| AnswerError::Steward)?;
+            if pk.to_hex() != *hex || !stewards.insert(pk) {
+                return Err(AnswerError::Steward);
+            }
+        }
         let mut members = HashMap::with_capacity(answer.members.len());
         for member in answer.members {
             let pk = DidNostr::from_hex(&member.pk).map_err(|_| AnswerError::MemberKey)?;
@@ -270,6 +308,8 @@ impl Directory {
             conflicted,
             max_pod_body_bytes: answer.limits.max_pod_body_bytes,
             admission_requests_per_minute: answer.limits.admission_requests_per_minute,
+            browser_origins: answer.browser_origins,
+            stewards,
             lease_secs: answer.lease_secs.min(MAX_LEASE_SECS),
         })
     }
@@ -301,6 +341,17 @@ impl Directory {
     /// Returns `true` when `pk` was listed in both `members` and `app_keys`.
     pub(crate) fn is_conflicted(&self, pk: &DidNostr) -> bool {
         self.conflicted.contains(pk)
+    }
+
+    /// Whether `origin` is, byte for byte, one of the listed browser
+    /// origins. Never true while none is listed.
+    pub(crate) fn lists_browser_origin(&self, origin: &str) -> bool {
+        self.browser_origins.iter().any(|o| o == origin)
+    }
+
+    /// Whether `pk` is a steward in force.
+    pub(crate) fn is_steward(&self, pk: &DidNostr) -> bool {
+        self.stewards.contains(pk)
     }
 
     /// The state of `pk`, if it is in the directory.
@@ -725,6 +776,146 @@ mod tests {
             Err(AnswerError::MemberState),
             "reserved is never sent"
         );
+    }
+
+    /// FT7: `browser_origins` absent is an empty list; each entry must be
+    /// a lower-case `https://` origin, at most eight, or the whole answer
+    /// is refused.
+    #[test]
+    fn ft7_browser_origins_are_read_tolerantly_and_refused_whole_when_malformed() {
+        let with = |origins: &str| {
+            format!(
+                r#"{{"epoch":"ab","rev":1,"lease_secs":300,"canonical_origin":"https://stratum.test","pod_writes":"open","members":[],"browser_origins":{origins},"limits":{{"max_pod_body_bytes":1,"admission_requests_per_minute":1}}}}"#
+            )
+        };
+        let absent = answer("ab", 1, "open");
+        assert!(absent.browser_origins.is_empty(), "absent means none");
+        assert!(!absent.lists_browser_origin(""), "nothing listed");
+        let listed = Directory::parse(
+            with(r#"["https://forum.example","https://forum.example:8443"]"#).as_bytes(),
+        )
+        .expect("valid");
+        assert!(listed.lists_browser_origin("https://forum.example"));
+        assert!(listed.lists_browser_origin("https://forum.example:8443"));
+        assert!(!listed.lists_browser_origin("https://forum.example/"));
+        assert!(!listed.lists_browser_origin("https://FORUM.example"));
+        let nine: Vec<String> = (0..9)
+            .map(|i| format!(r#""https://f{i}.example""#))
+            .collect();
+        for bad in [
+            r#"["http://forum.example"]"#.to_owned(),
+            r#"["null"]"#.to_owned(),
+            r#"["*"]"#.to_owned(),
+            r#"[""]"#.to_owned(),
+            r#"["https://Forum.example"]"#.to_owned(),
+            r#"["https://forum.example/"]"#.to_owned(),
+            r#"["https://forum.example","https://*.forum.example"]"#.to_owned(),
+            r#""https://forum.example""#.to_owned(),
+            format!("[{}]", nine.join(",")),
+        ] {
+            assert_eq!(
+                Directory::parse(with(&bad).as_bytes()).map(|_| ()),
+                Err(if bad.starts_with('[') {
+                    AnswerError::BrowserOrigin
+                } else {
+                    AnswerError::Shape
+                }),
+                "{bad}"
+            );
+        }
+    }
+
+    /// FT7, review FT-1 L3: the gate refuses exactly what the controller's
+    /// configuration rule refuses, by the same function: an empty port,
+    /// the default port, a trailing dot, a bracket out of place, a host
+    /// that is not a DNS name, a repeated entry, or the canonical origin
+    /// itself each refuse the answer whole.
+    #[test]
+    fn ft7_the_gate_refuses_what_the_configuration_rule_refuses() {
+        let with = |origins: &str| {
+            format!(
+                r#"{{"epoch":"ab","rev":1,"lease_secs":300,"canonical_origin":"https://stratum.test","pod_writes":"open","members":[],"browser_origins":{origins},"limits":{{"max_pod_body_bytes":1,"admission_requests_per_minute":1}}}}"#
+            )
+        };
+        for bad in [
+            "https://forum.example:",
+            "https://forum.example:443",
+            "https://forum.example.",
+            "https://forum.example:08443",
+            "https://forum.example:65536",
+            "https://fo[rum].example",
+            "https://[::1",
+            "https://[0:0:0:0:0:0:0:1]",
+            "https://-forum.example",
+            "https://forum..example",
+            "https://stratum.test",
+        ] {
+            assert_eq!(
+                Directory::parse(with(&format!(r#"["{bad}"]"#)).as_bytes()).map(|_| ()),
+                Err(AnswerError::BrowserOrigin),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            Directory::parse(
+                with(r#"["https://forum.example","https://forum.example"]"#).as_bytes()
+            )
+            .map(|_| ()),
+            Err(AnswerError::BrowserOrigin),
+            "repeated"
+        );
+        for good in [
+            "https://[::1]:8443",
+            "https://192.0.2.7",
+            "https://xn--frum-1qa.example",
+        ] {
+            assert!(
+                Directory::parse(with(&format!(r#"["{good}"]"#)).as_bytes()).is_ok(),
+                "{good}"
+            );
+        }
+    }
+
+    /// FT75: `stewards` absent is an empty list; each entry must be a
+    /// valid public key in lowercase hex, listed once, at most four, or
+    /// the answer is refused whole.
+    #[test]
+    fn ft75_stewards_are_read_tolerantly_and_refused_whole_when_malformed() {
+        let with = |stewards: &str| {
+            format!(
+                r#"{{"epoch":"ab","rev":1,"lease_secs":300,"canonical_origin":"https://stratum.test","pod_writes":"open","members":[],"stewards":{stewards},"limits":{{"max_pod_body_bytes":1,"admission_requests_per_minute":1}}}}"#
+            )
+        };
+        let pk = |n: u8| {
+            stratum_node_core::NostrSecretKey::from_hex(&format!("{n:02x}").repeat(32))
+                .expect("key")
+                .public()
+        };
+        let absent = answer("ab", 1, "open");
+        assert!(absent.stewards.is_empty(), "absent means none");
+        let listed = Directory::parse(
+            with(&format!(r#"["{}","{}"]"#, pk(1).to_hex(), pk(2).to_hex())).as_bytes(),
+        )
+        .expect("valid");
+        assert!(listed.is_steward(&pk(1)) && listed.is_steward(&pk(2)));
+        assert!(!listed.is_steward(&pk(3)), "only the listed");
+        let five: Vec<String> = (1..=5)
+            .map(|n| format!(r#""{}""#, pk(n).to_hex()))
+            .collect();
+        for bad in [
+            format!(r#"["{}"]"#, pk(1).to_hex().to_uppercase()),
+            format!(r#"["did:nostr:{}"]"#, pk(1).to_hex()),
+            format!(r#"["{}","{}"]"#, pk(1).to_hex(), pk(1).to_hex()),
+            r#"["abc"]"#.to_owned(),
+            format!(r#"["{}"]"#, "f".repeat(64)),
+            format!("[{}]", five.join(",")),
+        ] {
+            assert_eq!(
+                Directory::parse(with(&bad).as_bytes()).map(|_| ()),
+                Err(AnswerError::Steward),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

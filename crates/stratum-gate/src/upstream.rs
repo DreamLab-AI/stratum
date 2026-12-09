@@ -197,8 +197,9 @@ pub enum RelayError {
 }
 
 /// The caller-side head for `answer`: status, the end-to-end fields that
-/// are not dropped, then the gate's own framing.
-fn caller_head(answer: &Answer, end: ConnectionEnd) -> Vec<u8> {
+/// are not dropped, then `extra` (fields the gate sets itself, which no
+/// filter removes), then the gate's own framing.
+fn caller_head(answer: &Answer, end: ConnectionEnd, extra: &[(&str, String)]) -> Vec<u8> {
     let status = answer.head.status;
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status)).into_bytes();
     let mut original_length = None;
@@ -212,6 +213,12 @@ fn caller_head(answer: &Answer, end: ConnectionEnd) -> Vec<u8> {
         head.extend_from_slice(name.as_bytes());
         head.extend_from_slice(b": ");
         head.extend_from_slice(value);
+        head.extend_from_slice(b"\r\n");
+    }
+    for (name, value) in extra {
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
         head.extend_from_slice(b"\r\n");
     }
     match answer.framing {
@@ -267,13 +274,28 @@ async fn next_piece(answer: &mut Answer, stall: Duration) -> io::Result<Option<V
 /// [`RelayError`] with the bytes written so far, when upstream or the
 /// caller fails or stalls; the caller's connection must then be closed.
 pub async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
-    mut answer: Answer,
+    answer: Answer,
     caller: &mut Conn<S>,
     end: ConnectionEnd,
     stall: Duration,
     caller_stall: Duration,
 ) -> Result<u64, (RelayError, u64)> {
-    let head = caller_head(&answer, end);
+    relay_with(answer, caller, end, stall, caller_stall, &[]).await
+}
+
+/// [`relay`], with `extra` fields written after the relayed ones and before
+/// the framing. The gate's CORS fields travel this way: [`relay`] drops
+/// every `Access-Control-*` field an upstream sends, and these are the
+/// gate's own.
+pub(crate) async fn relay_with<S: AsyncRead + AsyncWrite + Unpin>(
+    mut answer: Answer,
+    caller: &mut Conn<S>,
+    end: ConnectionEnd,
+    stall: Duration,
+    caller_stall: Duration,
+    extra: &[(&str, String)],
+) -> Result<u64, (RelayError, u64)> {
+    let head = caller_head(&answer, end, extra);
     let mut written: u64 = 0;
     caller
         .write_all_within(&head, caller_stall)

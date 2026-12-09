@@ -26,13 +26,15 @@ The scope document says the guide "proposes field values" and "never sees the bo
 | Guided | Reserved, and why |
 |---|---|
 | `node.name` | `node.canonical_origin`: the origin every pod URL and signed request is bound to |
-| `membership.*` (four fields) | `listen.address`: where the administrative API listens |
+| `membership.*` (five fields: all but `membership.stewards`) | `listen.address`: where the administrative API listens |
 | `limits.*` (fourteen fields) | `storage.state_dir`, `storage.backup_dir`: where the keystore and the backups live |
 | `runner.max_concurrent_jobs`, `runner.max_concurrent_jobs_per_tenant` | `backup.age_recipients`: who can decrypt a backup |
 | | `secrets.pod_admin_key_ref`: a secret reference |
 | | `federation.egress_enabled`: whether the node connects to other nodes |
+| | `node.browser_origins` (forum tier): which other sites' pages may act in the browser with members' keys |
+| | `membership.stewards` (forum tier): who besides the administrator may admit members |
 
-The list is by path, not by section, so a field added to the schema later is reserved until someone decides otherwise. The three fields the first slice of [Step 4f](step-4f.md) adds were placed among the guided ones when they were added: they are limits on capacity, as their neighbours are.
+The list is by path, not by section, so a field added to the schema later is reserved until someone decides otherwise. The three fields the first slice of [Step 4f](step-4f.md) adds were placed among the guided ones when they were added: they are limits on capacity, as their neighbours are. `node.browser_origins` and `membership.stewards`, added by the [forum tier](forum-tier.md), were placed among the reserved ones: they decide which sites are trusted with members' keys and who may admit members. `membership.steward_invitation_ttl_secs` was placed among the guided ones, beside `membership.invitation_ttl_secs`.
 
 ## The description
 

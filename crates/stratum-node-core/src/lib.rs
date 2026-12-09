@@ -141,6 +141,7 @@ mod installations;
 mod manifest;
 mod members;
 mod memory;
+mod origin;
 mod pod_path;
 mod profile;
 mod request;
@@ -211,6 +212,10 @@ pub use memory::{
     MAX_MEMORY_REQUEST_BODY_BYTES, MAX_MEMORY_SEARCH_LIMIT, MAX_MEMORY_SNIPPET_CHARS,
     MAX_MEMORY_VALUE_BYTES, MEMORY_ANSWER_KIND, MEMORY_FEDERATED_PATH, MEMORY_REMOTE_ANSWERED_SECS,
     MEMORY_REMOTE_PENDING_SECS, MEMORY_REQUEST_KIND, MEMORY_WIRE_VERSION,
+};
+pub use origin::{
+    check_browser_origins, check_https_origin, BrowserOriginsError, HttpsOriginError,
+    MAX_BROWSER_ORIGINS,
 };
 pub use pod_path::{is_acl_path, is_valid_pod_query, ParsePodPathError, PodPath};
 pub use profile::{

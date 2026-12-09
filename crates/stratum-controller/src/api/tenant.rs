@@ -1,5 +1,6 @@
-//! `tenant.sock`: the four admission routes, and nothing else (E2.2 to
-//! E2.8).
+//! `tenant.sock`: the four admission routes (E2.2 to E2.8), the tenant
+//! routes merged from their own modules, and the steward route of the
+//! forum tier (`steward.rs`).
 //!
 //! The gate forwards `/api/v1/admission/…` here after its grammar, `Host`,
 //! `Origin`, rate and size checks; this socket authenticates every request
@@ -186,15 +187,14 @@ fn redeem(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
         )
         .map_err(claim_refusal)?;
     let workspace = super::members::workspace_evidence(app, &core.store, verified.signer())?;
-    let config = core.runtime.running.config();
     let admission = Admission {
         invitation: claim.invitation(),
         pod_url: pod_url(&ctx.origin, &verified.signer()),
         operation_id: format!("{ADMISSION_OPERATION_PREFIX}{}", claim.invitation())
             .parse()
             .map_err(|e| ApiError::internal(&e))?,
-        max_tenants: config.max_tenants(),
-        intake: if config.invitations_enabled() {
+        max_tenants: core.runtime.max_tenants(),
+        intake: if core.runtime.invitations_enabled() {
             Intake::Open
         } else {
             Intake::Closed
@@ -335,6 +335,7 @@ pub(crate) fn router(app: App) -> Router {
         .merge(super::installations::router())
         .merge(super::sessions::router())
         .merge(super::memory::router())
+        .merge(super::steward::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(app.clone(), enforce))

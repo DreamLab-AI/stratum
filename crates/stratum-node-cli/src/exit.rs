@@ -61,6 +61,10 @@
 //! | 57 | `memory remote`: no answer arrived within 120 seconds of sending; a later one is dropped |
 //! | 58 | Server error `schedule_too_frequent` or `schedule_fixed`: the schedule runs more often than the node or the application allows, the installation has no calendar schedule to change, or the application allows only the `skip` policy; nothing was stored |
 //! | 59 | Server error `member_limit`: the member already holds the most installations the node allows (`limits.installations_per_tenant`); nothing was stored |
+//! | 60 | Server error `no_capacity`: `steward invite` found no free capacity (every slot is held by a member or promised to an outstanding invitation); nothing was stored |
+//! | 61 | Server error `self_invitation`: `steward invite` named the steward's own key; nothing was stored |
+//! | 62 | Server error `subject_removed`: `steward invite` named a key whose membership the administrator ended (removed or cancelled); only the administrator can invite it again; nothing was stored |
+//! | 63 | Server error `subject_is_member`: `steward invite` named a key that is a member already; nothing was stored |
 //! | 64 | Invalid command line, a calendar schedule the parser refuses included: nothing was sent |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
@@ -327,6 +331,63 @@ pub const SCHEDULE_REFUSED: u8 = 58;
 /// assert_eq!(exit::MEMBER_LIMIT, 59);
 /// ```
 pub const MEMBER_LIMIT: u8 = 59;
+
+/// Server error `no_capacity` (HTTP 409, forum tier): a steward's
+/// invitation would leave no free capacity, the members holding a slot and
+/// the outstanding invitations already filling `membership.max_tenants`;
+/// nothing was stored.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("no_capacity"), exit::NO_CAPACITY);
+/// assert_eq!(exit::NO_CAPACITY, 60);
+/// ```
+pub const NO_CAPACITY: u8 = 60;
+
+/// Server error `self_invitation` (HTTP 403, forum tier): `steward invite`
+/// named the steward's own key; nothing was stored.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("self_invitation"), exit::SELF_INVITATION);
+/// assert_eq!(exit::SELF_INVITATION, 61);
+/// ```
+pub const SELF_INVITATION: u8 = 61;
+
+/// Server error `subject_removed` (HTTP 409, forum tier): `steward invite`
+/// named a key whose membership the administrator ended (removed or
+/// cancelled); only the administrator can invite it again. Nothing was
+/// stored.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("subject_removed"), exit::SUBJECT_REMOVED);
+/// assert_eq!(exit::SUBJECT_REMOVED, 62);
+/// ```
+pub const SUBJECT_REMOVED: u8 = 62;
+
+/// Server error `subject_is_member` (HTTP 409, forum tier): `steward
+/// invite` named a key that is a member of the node already; nothing was
+/// stored.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("subject_is_member"), exit::SUBJECT_IS_MEMBER);
+/// assert_eq!(exit::SUBJECT_IS_MEMBER, 63);
+/// ```
+pub const SUBJECT_IS_MEMBER: u8 = 63;
 /// The command line could not be parsed, or names a calendar schedule the
 /// parser refuses; nothing was sent.
 pub const USAGE: u8 = 64;
@@ -434,6 +495,10 @@ pub fn for_server_code(code: &str) -> u8 {
         "workspace_mismatch" => WORKSPACE_MISMATCH,
         "schedule_too_frequent" | "schedule_fixed" => SCHEDULE_REFUSED,
         "member_limit" => MEMBER_LIMIT,
+        "no_capacity" => NO_CAPACITY,
+        "self_invitation" => SELF_INVITATION,
+        "subject_removed" => SUBJECT_REMOVED,
+        "subject_is_member" => SUBJECT_IS_MEMBER,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

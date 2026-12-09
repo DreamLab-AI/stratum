@@ -435,3 +435,211 @@ fn k17_head_on_the_directory_is_refused_and_not_recorded() {
         backup.text()
     );
 }
+
+/// Forum tier FT6 (controller half) and FT7's wire: the directory always
+/// carries `browser_origins`, empty by default; a live apply of
+/// `node.browser_origins` moves the revision, so a gate's waiting poll is
+/// answered at once with the new list rather than at the end of its wait,
+/// and removing the entry is published the same way.
+#[test]
+fn ft6_a_live_browser_origins_apply_wakes_the_gate_with_the_new_list() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(&node, &volume, &[]);
+    let answer = first(&node.gate);
+    assert_eq!(answer["browser_origins"], json!([]), "empty by default");
+    let mut epoch = answer["epoch"].as_str().expect("epoch").to_owned();
+    let mut rev = answer["rev"].as_u64().expect("rev");
+    for list in [json!(["https://forum.example"]), json!([])] {
+        let socket = node.gate.clone();
+        let epoch_for_poll = epoch.clone();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let resp = poll(
+                &socket,
+                &Poll {
+                    gate: &gate_id(1),
+                    applied: Some((&epoch_for_poll, rev)),
+                    drained: false,
+                    tainted: false,
+                    wait: 30,
+                },
+            );
+            (started.elapsed(), resp)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let resp = node.admin_post(
+            &admin(),
+            "/api/v1/config/apply",
+            json!({
+                "node": node.did.to_string(),
+                "operation_id": crate::common::op("origins"),
+                "base_revision": node.store().head_revision().expect("head").get(),
+                "changes": [{"path": "node.browser_origins", "value": list}],
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(resp.status, 200, "applied: {}", resp.text());
+        assert_eq!(
+            resp.json()["restart_required"],
+            false,
+            "live: {}",
+            resp.text()
+        );
+        let (elapsed, resp) = waiter.join().expect("waiter");
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "woken by the apply, not the wait"
+        );
+        // Another revision (a reconcile after the apply) may wake the poll
+        // first; each later poll is answered at once until the list lands.
+        let mut changed = resp.json();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while changed["browser_origins"] != list {
+            assert!(Instant::now() < deadline, "the list never arrived");
+            assert!(
+                changed["rev"].as_u64().expect("rev") > rev,
+                "newer revision: {changed}"
+            );
+            let held = (
+                changed["epoch"].as_str().expect("epoch").to_owned(),
+                changed["rev"].as_u64().expect("rev"),
+            );
+            changed = poll(
+                &node.gate,
+                &Poll {
+                    gate: &gate_id(1),
+                    applied: Some((&held.0, held.1)),
+                    drained: false,
+                    tainted: false,
+                    wait: 1,
+                },
+            )
+            .json();
+        }
+        assert!(
+            changed["rev"].as_u64().expect("rev") > rev,
+            "newer revision: {changed}"
+        );
+        epoch = changed["epoch"].as_str().expect("epoch").to_owned();
+        rev = changed["rev"].as_u64().expect("rev");
+    }
+}
+
+/// Applies `changes` as the administrator under `operation`, and returns
+/// the answer.
+fn apply_as(node: &crate::common::Node, operation: &str, changes: &Value) -> Value {
+    let resp = node.admin_post(
+        &admin(),
+        "/api/v1/config/apply",
+        json!({
+            "node": node.did.to_string(),
+            "operation_id": crate::common::op(operation),
+            "base_revision": node.store().head_revision().expect("head").get(),
+            "changes": changes,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(resp.status, 200, "applied: {}", resp.text());
+    resp.json()
+}
+
+/// FT74 (origins): removing an entry from `node.browser_origins` reaches
+/// the gate at once even when the same apply carries a restart-class
+/// change, so the revision is not activated until the restart: the
+/// directory revision rises and its list drops the entry. An entry added
+/// in such an apply is not published before the restart: until then the
+/// list is the entries in both the running configuration and the applied
+/// one. A lower `limits.admission_requests_per_minute` in the same apply
+/// is published at once too: the smaller of the two values (review FT-2,
+/// N1).
+#[test]
+fn ft74_an_origin_removed_beside_a_restart_change_leaves_the_directory_at_once() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(
+        &node,
+        &volume,
+        &[json!({
+            "path": "node.browser_origins",
+            "value": ["https://forum.example", "https://other.example"],
+        })],
+    );
+    let before = first(&node.gate);
+    assert_eq!(
+        before["browser_origins"],
+        json!(["https://forum.example", "https://other.example"]),
+        "listed"
+    );
+    let mixed = apply_as(
+        &node,
+        "mixed-remove",
+        &json!([
+            {"path": "node.browser_origins", "value": ["https://forum.example", "https://new.example"]},
+            {"path": "limits.admission_requests_per_minute", "value": 3},
+            {"path": "listen.address", "value": "127.0.0.1:7999"},
+        ]),
+    );
+    assert_eq!(mixed["restart_required"], true, "not live: {mixed}");
+    let after = first(&node.gate);
+    assert_eq!(
+        after["browser_origins"],
+        json!(["https://forum.example"]),
+        "removed at once, the addition waits for the restart"
+    );
+    assert_eq!(
+        after["limits"]["admission_requests_per_minute"], 3,
+        "a lower admission rate counts at once (review FT-2, N1): {after}"
+    );
+    assert!(
+        after["rev"].as_u64().expect("rev") > before["rev"].as_u64().expect("rev")
+            || after["epoch"] != before["epoch"],
+        "a newer directory: {after}"
+    );
+}
+
+/// FT75 (controller half): the directory lists the stewards in force, an
+/// empty list while none is, and a steward removed beside a restart-class
+/// change is left out at once, as FT74 leaves out an origin.
+#[test]
+fn ft75_the_directory_lists_the_stewards_in_force() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(&node, &volume, &[]);
+    assert_eq!(first(&node.gate)["stewards"], json!([]), "none listed");
+    let (one, two) = ("44".repeat(32), "55".repeat(32));
+    let keys: Vec<String> = [&one, &two]
+        .iter()
+        .map(|hex| {
+            stratum_node_core::NostrSecretKey::from_hex(hex)
+                .expect("key")
+                .public()
+                .to_hex()
+        })
+        .collect();
+    apply_as(
+        &node,
+        "stewards",
+        &json!([{"path": "membership.stewards", "value": keys}]),
+    );
+    assert_eq!(first(&node.gate)["stewards"], json!(keys), "listed");
+    let mixed = apply_as(
+        &node,
+        "mixed",
+        &json!([
+            {"path": "membership.stewards", "value": [keys[1]]},
+            {"path": "listen.address", "value": "127.0.0.1:7999"},
+        ]),
+    );
+    assert_eq!(mixed["restart_required"], true, "not live: {mixed}");
+    assert_eq!(
+        first(&node.gate)["stewards"],
+        json!([keys[1]]),
+        "the removal is published at once"
+    );
+}

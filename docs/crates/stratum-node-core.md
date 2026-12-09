@@ -96,3 +96,11 @@ Contract: [Step 4f, slice 1](../expectations/step-4f.md). Guide: [scheduled jobs
 **Source-breaking for struct literals.** `Manifest`, `CreateInstallationRequest`, `RunRequest`, `InstallationView` and `JobView` are plain public structs, so code that builds them by name must name the new fields. The workspace pins exact pre-release versions.
 
 Known limits: UTC only. The schedule's text is kept as written (whitespace collapsed), so `*/5 * * * *` and `0,5,10,…` are different schedules that run at the same times. A year of search covers every schedule the grammar accepts (the longest wait is 29 February 2096 to 2104); a schedule restricting both day fields, which would need a longer one, is refused.
+
+## Forum tier additions: one origin rule
+
+Contract: [forum tier](../expectations/forum-tier.md), FT2, FT3 and FT7 (review FT-1, L3).
+
+- **`check_https_origin`** is the rule of `node.canonical_origin` and of each `node.browser_origins` entry: `https://`, a lower-case DNS name (no empty label, so no trailing dot) or an IPv6 literal written as RFC 5952 writes it, an optional port from 1 to 65535 without a leading zero and not 443, and nothing after the authority. `HttpsOriginError` names the finding; its messages are the configuration validator's.
+- **`check_browser_origins`** decides a whole list: at most `MAX_BROWSER_ORIGINS` (8), none equal to the canonical origin when one is given, each non-empty, valid and listed once (`BrowserOriginsError`, entries numbered from 1).
+- `stratum-node-config` validates by these functions, and the gate decides a directory's `browser_origins` by `check_browser_origins` with the directory's canonical origin, so the two cannot drift apart. Before, the gate had its own looser check, which accepted an empty port, `:443`, a trailing dot and the canonical origin itself; any such entry could never match a browser's `Origin`, so it failed safe, but the two rules differed.

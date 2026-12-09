@@ -2,12 +2,14 @@
 //! the contract's order, build the upstream request from the parsed form,
 //! relay the answer, log one line.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use serde::Serialize;
 use stratum_node_core::{
-    profile_owner, DidNostr, ErrorCode, PodPath, RequestTarget, Sha256Digest, UnverifiedRequest,
-    ATTACH_TICKET_HEADER, PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
+    profile_owner, DidNostr, ErrorCode, PodPath, RequestTarget, Sha256Digest, UnixTime,
+    UnverifiedRequest, VerifyRequestError, ATTACH_TICKET_HEADER, PROFILE_CONTENT_TYPE,
+    PROFILE_MAX_BYTES,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UnixStream};
@@ -21,9 +23,9 @@ use crate::http::{
     MAX_HEAD_BYTES, SESSION_STREAM_TARGET,
 };
 use crate::log::{Entry, RouteClass};
-use crate::ratelimit::AdmissionRoute;
+use crate::ratelimit::{AdmissionRoute, StewardEvent};
 use crate::replay::{ReserveError, REPLAY_RETENTION_SECS};
-use crate::upstream::{exchange, read_limited, relay, Outgoing, Target, UpstreamError};
+use crate::upstream::{exchange, read_limited, relay_with, Outgoing, Target, UpstreamError};
 use crate::web::{self, WebSurface, WebTarget};
 use crate::{len_u64, Shared, WEB_RESPONSE_DEADLINE};
 use stratum_node_core::{DirectoryMemberState, MemberState};
@@ -43,6 +45,205 @@ pub const BUDGET_RETRY_AFTER_SECS: u64 = 1;
 const CLOSE_LINGER: std::time::Duration = std::time::Duration::from_millis(500);
 
 const ADMISSION_PREFIX: &str = "/api/v1/admission/";
+
+/// The steward route (forum tier), matched as the whole target: a query,
+/// a trailing `/` or any other path under `/api/v1/steward` is 404.
+const STEWARD_TARGET: &str = "/api/v1/steward/invitations";
+
+/// The decision `classify` logs for a malformed pod path: already a pod
+/// route, so its 400 carries the CORS fields.
+const PATH_SHAPE: &str = "path_shape";
+
+/// `Access-Control-Max-Age` on a preflight answer, in seconds: 600.
+///
+/// A browser may skip the preflight for this long after an origin is
+/// removed, but the request it then sends is judged by the directory the
+/// gate holds: 403 with no `Access-Control-Allow-Origin`, so the page reads
+/// nothing (FT77). The age only saves round trips; it grants nothing.
+pub const PREFLIGHT_MAX_AGE_SECS: u64 = 600;
+
+/// The response fields a listed origin's page may read
+/// (`Access-Control-Expose-Headers`): the relayed fields a pod or admission
+/// client needs, less `Content-Type`, which a browser exposes anyway, and
+/// less what no page is ever shown.
+const CORS_EXPOSED: &str = "ETag, Last-Modified, Location, Link, WAC-Allow, Allow, Accept-Patch, \
+Accept-Post, Accept-Put, Content-Range, Accept-Ranges, Retry-After, WWW-Authenticate, \
+MS-Author-Via, Updates-Via";
+
+/// The request fields a preflight to a pod path may ask for, in lower
+/// case: the fields the gate forwards to the pod server besides
+/// `Content-Length`, which a browser never asks for. `Accept` is
+/// CORS-safelisted, but a browser asks for it when its value is not, so it
+/// is allowed too.
+const POD_REQUEST_FIELDS: [&str; 6] = [
+    "accept",
+    "authorization",
+    "content-type",
+    "if-match",
+    "if-none-match",
+    "range",
+];
+
+/// [`POD_REQUEST_FIELDS`] as a preflight answer names them
+/// (`Access-Control-Allow-Headers`).
+const POD_ALLOWED_HEADERS: &str =
+    "Accept, Authorization, Content-Type, If-Match, If-None-Match, Range";
+
+/// The request fields a preflight to an admission route or the steward
+/// route may ask for (review FT-1, L4): the gate forwards only
+/// `Authorization`, `Content-Type` and `Content-Length` there, and
+/// `Accept` is allowed for the reason given at [`POD_REQUEST_FIELDS`].
+const CONTROLLER_REQUEST_FIELDS: [&str; 3] = ["accept", "authorization", "content-type"];
+
+/// [`CONTROLLER_REQUEST_FIELDS`] as a preflight answer names them.
+const CONTROLLER_ALLOWED_HEADERS: &str = "Accept, Authorization, Content-Type";
+
+/// A route a listed browser origin may call (forum tier): the routes the
+/// gate answers preflights for and adds CORS fields to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorsRoute {
+    /// A pod path, the unsigned profile read included.
+    Pod,
+    /// One of the four admission routes.
+    Admission,
+    /// The steward route.
+    Steward,
+}
+
+impl CorsRoute {
+    /// The methods the route takes, as a list and as a preflight answer
+    /// names them.
+    fn methods(self) -> (&'static [&'static str], &'static str) {
+        match self {
+            Self::Pod => (&["GET", "HEAD", "PUT", "DELETE"], "GET, HEAD, PUT, DELETE"),
+            Self::Admission => (&["GET", "HEAD", "POST"], "GET, HEAD, POST"),
+            Self::Steward => (&["POST"], "POST"),
+        }
+    }
+
+    /// The request fields a preflight to the route may ask for, in lower
+    /// case, and as a preflight answer names them.
+    fn request_fields(self) -> (&'static [&'static str], &'static str) {
+        match self {
+            Self::Pod => (&POD_REQUEST_FIELDS, POD_ALLOWED_HEADERS),
+            Self::Admission | Self::Steward => {
+                (&CONTROLLER_REQUEST_FIELDS, CONTROLLER_ALLOWED_HEADERS)
+            }
+        }
+    }
+}
+
+/// What the CORS rules make of one request (forum tier). The default, no
+/// field at all, is every request while no browser origin is listed, on
+/// the proxy listener, or on a route that is not a [`CorsRoute`]: then the
+/// gate answers as alpha.13 did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Cors {
+    /// The answer carries `Vary: Origin`: a CORS route while some browser
+    /// origin is listed, whatever the request's `Origin`.
+    vary: bool,
+    /// The request's `Origin`, when it is listed: named in
+    /// `Access-Control-Allow-Origin`, never `*`, never another value.
+    allowed: Option<String>,
+}
+
+impl Cors {
+    fn judge(
+        head: &RequestHead,
+        directory: &Directory,
+        listener: ListenerKind,
+        route: Option<CorsRoute>,
+    ) -> Self {
+        if listener != ListenerKind::Member
+            || route.is_none()
+            || directory.browser_origins.is_empty()
+        {
+            return Self::default();
+        }
+        Self {
+            vary: true,
+            allowed: head
+                .get("origin")
+                .filter(|origin| directory.lists_browser_origin(origin))
+                .map(str::to_owned),
+        }
+    }
+
+    /// `Access-Control-Allow-Origin` and `Access-Control-Expose-Headers`,
+    /// for a listed origin.
+    fn allow_fields(&self) -> Vec<(&'static str, String)> {
+        self.allowed.as_ref().map_or_else(Vec::new, |origin| {
+            vec![
+                ("Access-Control-Allow-Origin", origin.clone()),
+                ("Access-Control-Expose-Headers", CORS_EXPOSED.to_owned()),
+            ]
+        })
+    }
+
+    /// The CORS fields of the 204 answer to a listed origin's preflight on
+    /// `route`, in the order the answer writes them: the request's
+    /// `Origin`, the route's methods and request fields, the cache age and
+    /// `Vary: Origin`. Empty for an origin that is not listed, which is
+    /// never answered 204. With [`Cors::allow_fields`] the only writer of
+    /// `Access-Control-*` fields (review FT-1, L2).
+    fn preflight_fields(&self, route: CorsRoute) -> Vec<(&'static str, String)> {
+        let Some(origin) = &self.allowed else {
+            return Vec::new();
+        };
+        vec![
+            ("Access-Control-Allow-Origin", origin.clone()),
+            ("Access-Control-Allow-Methods", route.methods().1.to_owned()),
+            (
+                "Access-Control-Allow-Headers",
+                route.request_fields().1.to_owned(),
+            ),
+            ("Access-Control-Max-Age", PREFLIGHT_MAX_AGE_SECS.to_string()),
+            ("Vary", "Origin".to_owned()),
+        ]
+    }
+
+    /// The fields of an answer the gate makes itself.
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        let mut fields = self.allow_fields();
+        if self.vary {
+            fields.push(("Vary", "Origin".to_owned()));
+        }
+        fields
+    }
+
+    /// The fields to add to a relayed answer. A relayed `Vary` is taken out
+    /// of `head` and comes back as one field that names `Origin` once.
+    fn relay_fields(&self, head: &mut crate::http::ResponseHead) -> Vec<(&'static str, String)> {
+        let mut fields = self.allow_fields();
+        if self.vary {
+            let mut tokens: Vec<String> = Vec::new();
+            for (_, value) in head
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
+            {
+                for token in String::from_utf8_lossy(value).split(',') {
+                    let token = token.trim_matches([' ', '\t']);
+                    if !token.is_empty() && !tokens.iter().any(|t| t.eq_ignore_ascii_case(token)) {
+                        tokens.push(token.to_owned());
+                    }
+                }
+            }
+            head.headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("vary"));
+            let value = if tokens.iter().any(|t| t == "*") {
+                "*".to_owned()
+            } else {
+                if !tokens.iter().any(|t| t.eq_ignore_ascii_case("origin")) {
+                    tokens.push("Origin".to_owned());
+                }
+                tokens.join(", ")
+            };
+            fields.push(("Vary", value));
+        }
+        fields
+    }
+}
 
 /// The prefix of the installation tenant routes.
 const INSTALLATIONS_PREFIX: &str = "/api/v1/installations/";
@@ -200,6 +401,12 @@ impl Refusal {
 
     fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
         self.headers.push((name, value.into()));
+        self
+    }
+
+    /// Adds the CORS fields `cors` calls for; none for the default.
+    fn with_cors(mut self, cors: &Cors) -> Self {
+        self.headers.extend(cors.fields());
         self
     }
 
@@ -519,6 +726,17 @@ enum Stop {
     BodyStalled,
 }
 
+impl Stop {
+    /// A refusal gains the CORS fields; a connection closed with no answer
+    /// has nothing to carry them.
+    fn with_cors(self, cors: &Cors) -> Self {
+        match self {
+            Self::Refuse(refusal) => Self::Refuse(refusal.with_cors(cors)),
+            Self::BodyStalled => Self::BodyStalled,
+        }
+    }
+}
+
 impl From<Refusal> for Stop {
     fn from(refusal: Refusal) -> Self {
         Self::Refuse(refusal)
@@ -532,6 +750,8 @@ enum Route {
     Admission(AdmissionRoute),
     /// A tenant route path, forwarded to `tenant.sock` (Step 3b-2).
     Tenant,
+    /// The steward route, forwarded to `tenant.sock` (forum tier).
+    Steward,
     /// The front page or one of its assets, answered from memory.
     Web(WebTarget),
 }
@@ -556,6 +776,10 @@ fn classify(
         entry.route = RouteClass::Tenant;
         return Ok(Route::Tenant);
     }
+    if target == STEWARD_TARGET {
+        entry.route = RouteClass::Steward;
+        return Ok(Route::Steward);
+    }
     if let Some(name) = path.strip_prefix(ADMISSION_PREFIX) {
         entry.route = RouteClass::Admission;
         // The allow-list names the routes the controller serves, exactly:
@@ -578,15 +802,30 @@ fn classify(
             entry.route = RouteClass::Pod;
             Err(Refusal::bad_request(
                 "path holds a character, segment or form that is not accepted",
-                "path_shape",
+                PATH_SHAPE,
             ))
         }
     }
 }
 
+/// The CORS route `route` is, if any.
+fn cors_route(route: &Route) -> Option<CorsRoute> {
+    match route {
+        Route::Pod(_) => Some(CorsRoute::Pod),
+        Route::Admission(_) => Some(CorsRoute::Admission),
+        Route::Steward => Some(CorsRoute::Steward),
+        Route::Tenant | Route::Web(_) => None,
+    }
+}
+
 /// Decision 2: `Host` must name the canonical authority and `Origin`, when
-/// present, the canonical origin.
-fn check_host_origin(head: &RequestHead, directory: &Directory) -> Result<(), Refusal> {
+/// present, the canonical origin, or a listed browser origin where `cors`
+/// allows it (a CORS route on the member listener).
+fn check_host_origin(
+    head: &RequestHead,
+    directory: &Directory,
+    cors: &Cors,
+) -> Result<(), Refusal> {
     let host_ok = head
         .get("host")
         .is_some_and(|h| h.eq_ignore_ascii_case(&directory.origin.authority));
@@ -600,7 +839,7 @@ fn check_host_origin(head: &RequestHead, directory: &Directory) -> Result<(), Re
     }
     if head
         .get("origin")
-        .is_some_and(|o| o != directory.origin.origin)
+        .is_some_and(|o| o != directory.origin.origin && cors.allowed.as_deref() != Some(o))
     {
         return Err(Refusal::new(
             403,
@@ -619,16 +858,41 @@ async fn handle(
     entry: &mut Entry,
     listener: ListenerKind,
 ) -> Result<ConnectionEnd, Stop> {
-    let route = classify(head.path(), &head.target, &shared.web, entry)?;
+    let current = shared.state.directory();
+    if let Some(directory) = &current {
+        entry.origin = head
+            .get("origin")
+            .filter(|origin| directory.lists_browser_origin(origin))
+            .map(str::to_owned);
+    }
+    let route = match classify(head.path(), &head.target, &shared.web, entry) {
+        Ok(route) => route,
+        // A malformed pod path is a pod route already: its 400 carries the
+        // CORS fields when a directory is current to judge the `Origin` by.
+        Err(refusal) if refusal.decision == PATH_SHAPE => {
+            let cors = current.as_deref().map_or_else(Cors::default, |directory| {
+                Cors::judge(head, directory, listener, Some(CorsRoute::Pod))
+            });
+            return Err(Stop::Refuse(refusal.with_cors(&cors)));
+        }
+        Err(refusal) => return Err(Stop::Refuse(refusal)),
+    };
     // Without a directory the canonical origin is unknown, so decision 2
     // cannot be taken and the request is refused as decision 3 would.
-    let directory = shared
-        .state
-        .directory()
-        .ok_or_else(|| Refusal::unavailable("no member directory", "no_directory"))?;
-    check_host_origin(head, &directory)?;
-    match route {
-        Route::Pod(path) => pod(shared, conn, head, entry, &directory, path, listener).await,
+    let directory =
+        current.ok_or_else(|| Refusal::unavailable("no member directory", "no_directory"))?;
+    let cors_route = cors_route(&route);
+    let cors = Cors::judge(head, &directory, listener, cors_route);
+    check_host_origin(head, &directory, &cors).map_err(|refusal| refusal.with_cors(&cors))?;
+    // 2a. A listed origin's preflight, answered here: before the lease,
+    // the method and any membership decision, so it reveals nothing.
+    if let (Some(route), true) = (cors_route, cors.allowed.is_some()) {
+        if head.method == "OPTIONS" && head.get("access-control-request-method").is_some() {
+            return preflight(shared, conn, head, entry, route, &cors).await;
+        }
+    }
+    let result = match route {
+        Route::Pod(path) => pod(shared, conn, head, entry, &directory, path, listener, &cors).await,
         Route::Admission(route) => {
             if listener == ListenerKind::Proxy {
                 return Err(Stop::Refuse(Refusal::app_forbidden(
@@ -636,13 +900,99 @@ async fn handle(
                     "proxy_admission_forbidden",
                 )));
             }
-            admission(shared, conn, head, entry, &directory, route).await
+            admission(shared, conn, head, entry, &directory, route, &cors).await
         }
+        Route::Steward => steward(shared, conn, head, entry, &directory, listener, &cors).await,
         Route::Tenant => tenant(shared, conn, head, entry, &directory, listener).await,
         Route::Web(target) => {
             web_surface(shared, conn, head, entry, &directory, target, listener).await
         }
+    };
+    result.map_err(|stop| stop.with_cors(&cors))
+}
+
+/// Decision 2a (forum tier): a preflight from a listed browser origin to a
+/// CORS route on the member listener, answered by the gate and never
+/// forwarded. It takes no rate token, no lease test, no permit and no
+/// upstream exchange.
+///
+/// It is answered 204 when `Access-Control-Request-Method` appears once and
+/// names a method the route takes, and every field
+/// `Access-Control-Request-Headers` names is one the route takes
+/// ([`CorsRoute::request_fields`]: [`POD_REQUEST_FIELDS`] on a pod path,
+/// [`CONTROLLER_REQUEST_FIELDS`] on an admission or the steward route);
+/// the answer carries [`Cors::preflight_fields`], the request's `Origin`,
+/// the route's methods and request fields and [`PREFLIGHT_MAX_AGE_SECS`],
+/// and never allows credentials. Anything else
+/// is 403 `preflight_refused` without `Access-Control-Allow-Origin`, so the
+/// browser sends nothing further. The answer is the same for every path of
+/// the route, so it tells nothing about members or pods.
+async fn preflight(
+    shared: &Arc<Shared>,
+    conn: &mut Conn<TcpStream>,
+    head: &RequestHead,
+    entry: &mut Entry,
+    route: CorsRoute,
+    cors: &Cors,
+) -> Result<ConnectionEnd, Stop> {
+    let (methods, _) = route.methods();
+    let (fields, _) = route.request_fields();
+    let mut asked = head.all("access-control-request-method");
+    let method_ok = match (asked.next(), asked.next()) {
+        (Some(method), None) => methods.contains(&method),
+        _ => false,
+    };
+    let fields_ok = head
+        .all("access-control-request-headers")
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim_matches([' ', '\t']))
+        .filter(|name| !name.is_empty())
+        .all(|name| {
+            fields
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        });
+    if !(method_ok && fields_ok) {
+        return Err(Stop::Refuse(
+            Refusal::new(
+                403,
+                "preflight_refused",
+                "the preflight asks for a method or a header field this route does not take",
+                "preflight_refused",
+            )
+            .with_header("Vary", "Origin"),
+        ));
     }
+    // A preflight has no body; one that declares one is answered and the
+    // connection closed, so no unread byte is taken for the next request.
+    let end = if head.close || head.content_length.is_some_and(|n| n > 0) {
+        ConnectionEnd::Close
+    } else {
+        ConnectionEnd::KeepAlive
+    };
+    // 204 carries no `Content-Length` (RFC 9110, section 8.6): it has no
+    // body by definition.
+    let mut answer = String::from("HTTP/1.1 204 No Content\r\n");
+    for (name, value) in cors.preflight_fields(route) {
+        // Infallible: writing to a `String`.
+        let _ = write!(answer, "{name}: {value}\r\n");
+    }
+    answer.push_str("X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n");
+    if end == ConnectionEnd::Close {
+        answer.push_str("Connection: close\r\n");
+    }
+    answer.push_str("\r\n");
+    entry.decision = "preflight";
+    if conn
+        .write_all_within(answer.as_bytes(), shared.timeouts.body)
+        .await
+        .is_err()
+    {
+        return Ok(ConnectionEnd::Close);
+    }
+    entry.status = Some(204);
+    entry.bytes_out = len_u64(answer.len());
+    Ok(end)
 }
 
 /// The front page (`/`) or one of its assets, answered from what is
@@ -839,7 +1189,7 @@ async fn tenant(
     if head.target == SESSION_STREAM_TARGET {
         return relay_session_stream(shared, conn, head, entry, directory).await;
     }
-    send_to_controller(shared, conn, head, entry, directory, body).await
+    send_to_controller(shared, conn, head, entry, directory, body, &Cors::default()).await
 }
 
 /// Forwards an authenticated WebSocket upgrade for `/api/v1/sessions/stream`
@@ -953,6 +1303,10 @@ async fn relay_session_stream(
     clippy::too_many_lines,
     reason = "the decisions are kept in one function, in the contract's order"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the request, its route, its listener and its CORS judgement are each needed"
+)]
 async fn pod(
     shared: &Arc<Shared>,
     conn: &mut Conn<TcpStream>,
@@ -961,6 +1315,7 @@ async fn pod(
     directory: &Directory,
     path: PodPath,
     listener: ListenerKind,
+    cors: &Cors,
 ) -> Result<ConnectionEnd, Stop> {
     let now = shared.clock.now();
     // 3. Lease, on the monotonic clock. An expired lease serves nothing
@@ -991,7 +1346,7 @@ async fn pod(
         && head.get("authorization").is_none()
     {
         if let Some(owner) = profile_owner(head.target.as_bytes()) {
-            return Ok(profile(shared, conn, head, entry, directory, &owner).await);
+            return Ok(profile(shared, conn, head, entry, directory, &owner, cors).await);
         }
     }
     // 5. A well-formed event.
@@ -1221,7 +1576,7 @@ async fn pod(
     };
     let mut answer = answer;
     confine_pod_answer(&mut answer.head);
-    Ok(respond(shared, conn, head, entry, answer).await)
+    Ok(respond(shared, conn, head, entry, answer, cors).await)
 }
 
 /// The fields the gate sets itself on every answer relayed from a pod,
@@ -1313,6 +1668,7 @@ async fn admission(
     entry: &mut Entry,
     directory: &Directory,
     route: AdmissionRoute,
+    cors: &Cors,
 ) -> Result<ConnectionEnd, Stop> {
     if !matches!(head.method.as_str(), "GET" | "HEAD" | "POST") {
         return Err(Stop::Refuse(Refusal::method_not_allowed("GET, HEAD, POST")));
@@ -1340,7 +1696,159 @@ async fn admission(
         .map_err(Refusal::admission_rate_limited)?;
     let length = controller_body_length(head)?;
     let body = read_admission_body(shared, conn, length, entry).await?;
-    send_to_controller(shared, conn, head, entry, directory, body).await
+    send_to_controller(shared, conn, head, entry, directory, body, cors).await
+}
+
+/// The steward route (forum tier): forwarded to `tenant.sock`, which
+/// authenticates it again, after these refusals in order (the grammar, the
+/// directory, `Host` and `Origin`, and a listed origin's preflight have been
+/// decided):
+///
+/// 1. the proxy listener: 403 `app_forbidden`;
+/// 2. a method other than `POST`: 405 with `Allow: POST`;
+/// 3. the directory lease has run out: 503;
+/// 4. no `Authorization` field, or one that is not a NIP-98 event: 401;
+/// 5. a claimed author that is a listed application key, or a key listed in
+///    both roles: 403 `app_forbidden`;
+/// 6. every request draws on a gate-wide budget of signature checks
+///    (`admission_requests_per_minute`), whatever key it claims, so the
+///    budget's state says nothing about who is a steward (review FT-3,
+///    F1). Once it is spent, a claimed author that is not a steward in
+///    force gets the same 401 as step 7, with no signature checked; a
+///    claimed steward's key is still checked, as a claimed member's is on
+///    a pod route (review FT-2, N3). The budget bounds the Schnorr
+///    verifications forced for keys that are no steward; those for a
+///    steward's key are not bounded before authentication (N4);
+/// 7. the signature over `<canonical origin>/api/v1/steward/invitations`
+///    and `POST`: 401, one answer whatever key the request claims. For a steward
+///    in force, freshness aside: a stale event that verifies goes on, so
+///    the controller can answer a resend with its stored response; any
+///    other key's stale event is 401, as the controller answers it;
+/// 8. a validly signed request by a key that is not a steward in force:
+///    403 `forbidden`, the controller's body for it, byte for byte;
+/// 9. a declared body over 64 KiB: 413; then, with the body read (at most
+///    64 KiB, and only for a steward's verified signature), a `payload` tag
+///    that is not its SHA-256: 401;
+/// 10. the steward's own window at the directory's
+///     `admission_requests_per_minute`, apart from `redeem`'s and every
+///     other steward's, for a fresh event it has not counted: 429 with
+///     `Retry-After`. The same event again, or a stale one, is a resend,
+///     counted only in the gate-wide resend window at the same rate (429
+///     too). Nothing before this point takes from the steward's window and
+///     a resend never does, so no one but the steward, signing new events,
+///     can spend it (review FT-1, L1; FT-2, N2).
+///
+/// Then `Authorization`, `Content-Type` and `Content-Length` go to the
+/// controller with the body, as on an admission route, and the steward is
+/// logged as the requester.
+async fn steward(
+    shared: &Arc<Shared>,
+    conn: &mut Conn<TcpStream>,
+    head: &RequestHead,
+    entry: &mut Entry,
+    directory: &Directory,
+    listener: ListenerKind,
+    cors: &Cors,
+) -> Result<ConnectionEnd, Stop> {
+    if listener == ListenerKind::Proxy {
+        return Err(Stop::Refuse(Refusal::app_forbidden(
+            "the steward route is not served on the proxy listener",
+            "proxy_steward_forbidden",
+        )));
+    }
+    if head.method != "POST" {
+        return Err(Stop::Refuse(Refusal::method_not_allowed("POST")));
+    }
+    if !shared.state.lease_current(&*shared.clock) {
+        return Err(Stop::Refuse(Refusal::lease_expired()));
+    }
+    let unverified = head
+        .get("authorization")
+        .and_then(|auth| UnverifiedRequest::parse(auth, &shared.policy).ok())
+        .ok_or_else(|| {
+            Stop::Refuse(Refusal::unauthorized(
+                "a signed request is required",
+                "steward_unsigned",
+            ))
+        })?;
+    let author = unverified.claimed_author();
+    if directory.is_app_key(&author) || directory.is_conflicted(&author) {
+        return Err(Stop::Refuse(Refusal::app_forbidden(
+            "application keys are not admitted on the steward route",
+            "app_on_steward",
+        )));
+    }
+    let bad_signature = || Refusal::unauthorized("signed request is not valid", "bad_signature");
+    let now = shared.clock.now();
+    let listed = directory.is_steward(&author);
+    // Every claimed key draws on the budget, so its state, which anyone can
+    // read with a key of their own, does not depend on whether the claimed
+    // key is a steward (review FT-3, F1). Only a key that is no steward is
+    // refused unchecked once it is spent: a steward is always checked.
+    let budget = shared
+        .admission_limiter
+        .check_steward_stranger(now, directory.admission_requests_per_minute);
+    if budget.is_err() && !listed {
+        return Err(Stop::Refuse(bad_signature()));
+    }
+    let url = format!("{}{}", directory.origin.origin, head.target);
+    let target = RequestTarget::new(&head.method, &url);
+    let (checked, fresh) = match unverified.clone().verify_without_body(&target, now) {
+        Ok(checked) => (checked, true),
+        Err(
+            VerifyRequestError::CreatedTooLongAgo { created_at, .. }
+            | VerifyRequestError::CreatedTooFarInFuture { created_at, .. },
+        ) if listed => (
+            unverified
+                .verify_without_body(&target, created_at)
+                .map_err(|_| bad_signature())?,
+            false,
+        ),
+        Err(_) => return Err(Stop::Refuse(bad_signature())),
+    };
+    if !listed {
+        return Err(Stop::Refuse(Refusal::new(
+            403,
+            "forbidden",
+            "signer is not a steward of this node",
+            "not_steward",
+        )));
+    }
+    let signer: DidNostr = checked.signer();
+    entry.requester = Some(signer.to_hex());
+    let length = controller_body_length(head)?;
+    let body = read_admission_body(shared, conn, length, entry).await?;
+    if checked
+        .claimed_payload()
+        .is_some_and(|claimed| claimed != Sha256Digest::of(&body))
+    {
+        return Err(Stop::Refuse(Refusal::unauthorized(
+            "signed request does not match its body",
+            "payload_mismatch",
+        )));
+    }
+    let event = StewardEvent {
+        steward: signer,
+        id: checked.event_id(),
+        fresh_until: fresh.then(|| {
+            UnixTime::from_secs(
+                checked
+                    .created_at()
+                    .as_secs()
+                    .saturating_add(shared.policy.max_clock_skew().as_secs()),
+            )
+        }),
+    };
+    shared
+        .admission_limiter
+        .check_steward(
+            event,
+            &directory.stewards,
+            now,
+            directory.admission_requests_per_minute,
+        )
+        .map_err(Refusal::admission_rate_limited)?;
+    send_to_controller(shared, conn, head, entry, directory, body, cors).await
 }
 
 /// The declared length of a body bound for the controller: 413 above
@@ -1356,7 +1864,8 @@ fn controller_body_length(head: &RequestHead) -> Result<u64, Refusal> {
 
 /// Forwards the request, with the `body` already read, to the controller's
 /// `tenant.sock` with `Authorization`, `Content-Type` and `Content-Length`
-/// only, then relays the answer: the tail of an admission or tenant route.
+/// only, then relays the answer with the CORS fields `cors` calls for: the
+/// tail of an admission or tenant route.
 async fn send_to_controller(
     shared: &Arc<Shared>,
     conn: &mut Conn<TcpStream>,
@@ -1364,6 +1873,7 @@ async fn send_to_controller(
     entry: &mut Entry,
     directory: &Directory,
     body: Vec<u8>,
+    cors: &Cors,
 ) -> Result<ConnectionEnd, Stop> {
     let mut headers = Vec::new();
     if let Some(value) = head.get("authorization") {
@@ -1386,7 +1896,7 @@ async fn send_to_controller(
     let answer = exchange(&target, &request, shared.timeouts.upstream)
         .await
         .map_err(|err| Refusal::upstream(err, Side::Controller))?;
-    Ok(respond(shared, conn, head, entry, answer).await)
+    Ok(respond(shared, conn, head, entry, answer, cors).await)
 }
 
 /// The unsigned profile read, between decisions 4 and 5. The parser and
@@ -1408,15 +1918,17 @@ async fn profile(
     entry: &mut Entry,
     directory: &Directory,
     owner: &DidNostr,
+    cors: &Cors,
 ) -> ConnectionEnd {
     let deadline = Instant::now() + shared.timeouts.profile;
     let framing = Framing::for_method(&head.method);
     if let Err(refusal) = shared.state.profile_check(&*shared.clock, owner) {
-        let refusal = Refusal::profile_refusal(refusal);
+        let refusal = Refusal::profile_refusal(refusal).with_cors(cors);
         return refuse_within(shared, conn, entry, &refusal, framing, deadline).await;
     }
     let Ok(slot) = Arc::clone(&shared.profile_slots).try_acquire_owned() else {
-        let refusal = Refusal::unavailable("too many unsigned reads in flight", "profile_busy");
+        let refusal = Refusal::unavailable("too many unsigned reads in flight", "profile_busy")
+            .with_cors(cors);
         return refuse_within(shared, conn, entry, &refusal, framing, deadline).await;
     };
     let fetched = tokio::time::timeout_at(deadline, fetch_profile(shared, head, directory)).await;
@@ -1425,13 +1937,16 @@ async fn profile(
             entry.decision = "profile_timeout";
             ConnectionEnd::Close
         }
-        Ok(Err(refusal)) => refuse_within(shared, conn, entry, &refusal, framing, deadline).await,
+        Ok(Err(refusal)) => {
+            let refusal = refusal.with_cors(cors);
+            refuse_within(shared, conn, entry, &refusal, framing, deadline).await
+        }
         Ok(Ok(card)) => match shared.state.profile_check(&*shared.clock, owner) {
             Err(refusal) => {
-                let refusal = Refusal::profile_refusal(refusal);
+                let refusal = Refusal::profile_refusal(refusal).with_cors(cors);
                 refuse_within(shared, conn, entry, &refusal, framing, deadline).await
             }
-            Ok(()) => write_card(shared, conn, head, entry, &card, deadline).await,
+            Ok(()) => write_card(shared, conn, head, entry, &card, deadline, cors).await,
         },
     };
     drop(slot);
@@ -1474,13 +1989,14 @@ async fn write_card(
     entry: &mut Entry,
     card: &Card,
     deadline: Instant,
+    cors: &Cors,
 ) -> ConnectionEnd {
     let end = if head.close {
         ConnectionEnd::Close
     } else {
         ConnectionEnd::KeepAlive
     };
-    let bytes = card.encode(end);
+    let bytes = card.encode(end, &cors.fields());
     let written = tokio::time::timeout_at(
         deadline,
         conn.write_all_within(&bytes, shared.timeouts.body),
@@ -1510,9 +2026,10 @@ struct Card {
 
 impl Card {
     /// The whole answer: exactly the seven permitted fields (`ETag` and
-    /// `Last-Modified` when upstream sent them), `Connection: close` when
-    /// the connection ends, and the body (empty for `HEAD`).
-    fn encode(&self, end: ConnectionEnd) -> Vec<u8> {
+    /// `Last-Modified` when upstream sent them), then the CORS fields in
+    /// `cors` (none while no browser origin is listed), `Connection: close`
+    /// when the connection ends, and the body (empty for `HEAD`).
+    fn encode(&self, end: ConnectionEnd, cors: &[(&'static str, String)]) -> Vec<u8> {
         let mut out = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {PROFILE_CONTENT_TYPE}\r\nContent-Length: {}\r\n",
             self.length
@@ -1529,6 +2046,9 @@ impl Card {
         out.extend_from_slice(
             b"X-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nCache-Control: no-store\r\n",
         );
+        for (name, value) in cors {
+            out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
         if end == ConnectionEnd::Close {
             out.extend_from_slice(b"Connection: close\r\n");
         }
@@ -1685,8 +2205,10 @@ async fn respond(
     conn: &mut Conn<TcpStream>,
     head: &RequestHead,
     entry: &mut Entry,
-    answer: crate::upstream::Answer,
+    mut answer: crate::upstream::Answer,
+    cors: &Cors,
 ) -> ConnectionEnd {
+    let extra = cors.relay_fields(&mut answer.head);
     let status = answer.head.status;
     let end = if head.close {
         ConnectionEnd::Close
@@ -1697,12 +2219,13 @@ async fn respond(
     entry.status = Some(status);
     // A caller that stops reading is given the body stall timeout per
     // write, as a caller that stops sending is.
-    match relay(
+    match relay_with(
         answer,
         conn,
         end,
         shared.timeouts.upstream,
         shared.timeouts.body,
+        &extra,
     )
     .await
     {

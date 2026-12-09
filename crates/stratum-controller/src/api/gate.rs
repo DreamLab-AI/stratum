@@ -147,6 +147,17 @@ struct DirectoryResponse {
     rev: u64,
     lease_secs: u64,
     canonical_origin: String,
+    /// `node.browser_origins` (forum tier): the browser origins whose pages
+    /// the gate lets call pod, admission and steward routes. Always sent,
+    /// empty when the feature is off; a gate that predates the field
+    /// ignores it.
+    browser_origins: Vec<String>,
+    /// `membership.stewards` in force (forum tier): the keys the gate lets
+    /// spend the steward route's window once their signature verifies.
+    /// Always sent, empty when no steward is listed. Like
+    /// `browser_origins`, a removal held beside a restart-class change is
+    /// already left out (FT74).
+    stewards: Vec<String>,
     pod_writes: &'static str,
     members: Vec<DirectoryMember>,
     app_keys: Vec<DirectoryAppKey>,
@@ -187,12 +198,14 @@ fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, Api
             rev: state.rev,
             lease_secs: DIRECTORY_LEASE_SECS,
             canonical_origin: config.canonical_origin().unwrap_or_default().to_owned(),
+            browser_origins: core.runtime.browser_origins(),
+            stewards: core.runtime.stewards(),
             pod_writes: state.pod_writes(),
             members,
             app_keys,
             limits: Limits {
                 max_pod_body_bytes: config.max_pod_body_bytes(),
-                admission_requests_per_minute: config.admission_requests_per_minute(),
+                admission_requests_per_minute: core.runtime.admission_requests_per_minute(),
             },
         },
     ))

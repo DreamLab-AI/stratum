@@ -1,10 +1,14 @@
 //! Field-specific rules applied after the type check. Each returns a
 //! lowercase message on failure and never echoes secret values.
 
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
+
+use stratum_node_core::{check_browser_origins, check_https_origin, BrowserOriginsError};
 
 use crate::recipient;
-use crate::schema::MAX_BACKUP_RECIPIENTS;
+#[cfg(doc)]
+use crate::schema::MAX_BROWSER_ORIGINS;
+use crate::schema::{MAX_BACKUP_RECIPIENTS, MAX_STEWARDS};
 use crate::value::Value;
 
 /// Longest accepted `node.name`, in characters.
@@ -29,84 +33,79 @@ pub(crate) fn canonical_origin(value: &Value) -> Result<(), String> {
     if s.is_empty() {
         return Ok(());
     }
-    let Some(authority) = s.strip_prefix("https://") else {
-        return Err("must start with \"https://\"".to_owned());
-    };
-    if authority.contains(['/', '?', '#']) {
-        return Err("must be an origin with no path, query, fragment or trailing slash".to_owned());
+    check_https_origin(s).map_err(|err| err.to_string())
+}
+
+/// `node.browser_origins`: at most [`MAX_BROWSER_ORIGINS`] entries, each a
+/// non-empty origin that passes the `node.canonical_origin` rule (so
+/// `https://` only, a lowercase host, no path, and never `null`, `*` or a
+/// wildcard), and no entry twice. The count is checked first. The rule is
+/// [`check_browser_origins`], the function the gate decides a directory's
+/// list by.
+pub(crate) fn browser_origins(value: &Value) -> Result<(), String> {
+    let list = value.as_string_list().unwrap_or_default();
+    check_browser_origins(None, list).map_err(|err| err.to_string())
+}
+
+/// The cross-field rule between `node.browser_origins` and
+/// `node.canonical_origin`: the node's own origin is never listed, since a
+/// request from it is same-origin already. Only that finding is reported
+/// here; any other is [`browser_origins`]'s.
+pub(crate) fn browser_origins_beside(canonical: &str, origins: &[String]) -> Result<(), String> {
+    match check_browser_origins(Some(canonical), origins) {
+        Err(err @ BrowserOriginsError::Canonical { .. }) => Err(err.to_string()),
+        _ => Ok(()),
     }
-    if authority.contains('@') {
-        return Err("must not contain user information".to_owned());
+}
+
+/// `membership.stewards`: at most [`MAX_STEWARDS`] entries, each an x-only
+/// public key written as 64 lower-case hexadecimal digits with no prefix
+/// (no `npub`, no `did:nostr:`) that names a point on secp256k1, and no
+/// key twice. The count is checked first.
+pub(crate) fn stewards(value: &Value) -> Result<(), String> {
+    let list = value.as_string_list().unwrap_or_default();
+    if list.len() > MAX_STEWARDS {
+        return Err(format!(
+            "must hold at most {MAX_STEWARDS} keys, found {}",
+            list.len()
+        ));
     }
-    if authority
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err("must not contain whitespace or control characters".to_owned());
-    }
-    let (host_ok, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, after)) = rest.split_once(']') else {
-            return Err("has an unterminated ipv6 literal".to_owned());
-        };
-        let port = match after {
-            "" => None,
-            p => match p.strip_prefix(':') {
-                Some(p) => Some(p),
-                None => return Err("has text after the ipv6 literal".to_owned()),
-            },
-        };
-        // One spelling per address: the RFC 5952 text form, which is what
-        // `Ipv6Addr`'s `Display` writes (lowercase, no leading zeros, the
-        // longest run of two or more zero groups compressed).
-        match host.parse::<Ipv6Addr>() {
-            Ok(addr) if addr.to_string() == host => {}
-            Ok(_) => {
-                return Err(
-                    "must write the ipv6 address in canonical lowercase form (rfc 5952)".to_owned(),
-                )
-            }
-            Err(_) => return Err("must name a valid lowercase host".to_owned()),
+    for (i, key) in list.iter().enumerate() {
+        let n = i + 1;
+        let hex = key.len() == 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hex {
+            return Err(format!(
+                "entry {n} must be an x-only public key in 64 lower-case hexadecimal digits, \
+                 with no npub or did:nostr: prefix"
+            ));
         }
-        (true, port)
-    } else {
-        let (host, port) = match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        };
-        (is_dns_host(host), port)
-    };
-    if !host_ok {
-        return Err("must name a valid lowercase host".to_owned());
-    }
-    if let Some(port) = port {
-        let valid = !port.is_empty()
-            && port.bytes().all(|b| b.is_ascii_digit())
-            && !port.starts_with('0')
-            && port.parse::<u16>().is_ok();
-        if !valid {
-            return Err("must have a port between 1 and 65535".to_owned());
+        if !is_xonly_key(key) {
+            return Err(format!("entry {n} is not a valid x-only public key"));
         }
-        if port == "443" {
-            return Err("must omit the default port 443".to_owned());
+        if list[..i].contains(key) {
+            return Err(format!("entry {n} repeats an earlier entry"));
         }
     }
     Ok(())
 }
 
-/// A lowercase DNS name or IPv4 literal: dot-separated labels of 1 to 63
-/// characters from `a-z`, `0-9` and `-`, not starting or ending with `-`.
-fn is_dns_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
+/// Whether 64 lower-case hexadecimal digits are the x-coordinate of a
+/// point on secp256k1, by `k256`.
+fn is_xonly_key(hex: &str) -> bool {
+    let mut bytes = [0u8; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let Some(pair) = hex.get(2 * i..2 * i + 2) else {
+            return false;
+        };
+        let Ok(value) = u8::from_str_radix(pair, 16) else {
+            return false;
+        };
+        *byte = value;
+    }
+    k256::schnorr::VerifyingKey::from_bytes(&bytes.into()).is_ok()
 }
 
 /// Parses a listen address; shared with [`crate::Config`].

@@ -217,6 +217,13 @@ pub(crate) struct Dir {
     pub(crate) over_quota: Vec<String>,
     pub(crate) max_pod_body_bytes: u64,
     pub(crate) admission_per_minute: u32,
+    /// `browser_origins` (forum tier, FT7): `None` leaves the field out, as
+    /// an alpha.13 controller does; `Some` sends it, even when empty.
+    pub(crate) browser_origins: Option<Vec<String>>,
+    /// `stewards` (forum tier, review FT-1 L1): `None` leaves the field
+    /// out, as an alpha.13 controller does; `Some` sends it, even when
+    /// empty.
+    pub(crate) stewards: Option<Vec<String>>,
 }
 
 impl Dir {
@@ -230,6 +237,8 @@ impl Dir {
             over_quota: Vec::new(),
             max_pod_body_bytes: 1024,
             admission_per_minute: 30,
+            browser_origins: None,
+            stewards: None,
         }
     }
 
@@ -255,13 +264,32 @@ impl Dir {
                 .collect();
             format!(r#","app_keys":[{}]"#, entries.join(","))
         };
+        let origins_field = self
+            .browser_origins
+            .as_ref()
+            .map_or_else(String::new, |list| {
+                let entries: Vec<String> = list
+                    .iter()
+                    .map(|o| serde_json::Value::from(o.as_str()).to_string())
+                    .collect();
+                format!(r#","browser_origins":[{}]"#, entries.join(","))
+            });
+        let stewards_field = self.stewards.as_ref().map_or_else(String::new, |list| {
+            let entries: Vec<String> = list
+                .iter()
+                .map(|k| serde_json::Value::from(k.as_str()).to_string())
+                .collect();
+            format!(r#","stewards":[{}]"#, entries.join(","))
+        });
         format!(
-            r#"{{"epoch":"{}","rev":{},"lease_secs":300,"canonical_origin":"{ORIGIN}","pod_writes":"{}","members":[{}]{},"limits":{{"max_pod_body_bytes":{},"admission_requests_per_minute":{}}}}}"#,
+            r#"{{"epoch":"{}","rev":{},"lease_secs":300,"canonical_origin":"{ORIGIN}","pod_writes":"{}","members":[{}]{}{}{},"limits":{{"max_pod_body_bytes":{},"admission_requests_per_minute":{}}}}}"#,
             self.epoch,
             self.rev,
             self.pod_writes,
             members.join(","),
             app_keys_field,
+            origins_field,
+            stewards_field,
             self.max_pod_body_bytes,
             self.admission_per_minute
         )
@@ -289,6 +317,17 @@ struct CtlInner {
     /// When set, the next directory answer waits for this notification
     /// before it is sent (taken by that answer).
     hold: Mutex<Option<Arc<Notify>>>,
+    /// When set, `tenant.sock` answers with this status, these fields and
+    /// this body instead of its usual 200.
+    tenant_answer: Mutex<Option<TenantAnswer>>,
+}
+
+/// An answer `tenant.sock` gives in place of its usual 200.
+#[derive(Debug, Clone)]
+pub(crate) struct TenantAnswer {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(&'static str, &'static str)>,
+    pub(crate) body: &'static str,
 }
 
 /// A stand-in controller: `gate.sock` with the long-poll rules of the
@@ -355,6 +394,18 @@ async fn tenant(
             .collect(),
         body: body.to_vec(),
     });
+    let set = ctl.tenant_answer.lock().expect("lock").clone();
+    if let Some(answer) = set {
+        let mut response = answer.body.into_response();
+        *response.status_mut() = StatusCode::from_u16(answer.status).expect("status");
+        for (name, value) in answer.headers {
+            response.headers_mut().append(
+                axum::http::HeaderName::from_static(name),
+                axum::http::HeaderValue::from_static(value),
+            );
+        }
+        return response;
+    }
     (
         StatusCode::OK,
         [
@@ -376,6 +427,7 @@ impl Controller {
                 tenant: Mutex::default(),
                 stops: std::sync::atomic::AtomicU64::new(0),
                 hold: Mutex::default(),
+                tenant_answer: Mutex::default(),
             }),
             run_dir: run_dir.to_owned(),
             tasks: Arc::default(),
@@ -429,6 +481,12 @@ impl Controller {
     /// until `release` is notified.
     pub(crate) fn hold_next_answer(&self, release: Arc<Notify>) {
         *self.inner.hold.lock().expect("lock") = Some(release);
+    }
+
+    /// Makes `tenant.sock` answer with `answer` from now on (`None`: its
+    /// usual 200).
+    pub(crate) fn set_tenant_answer(&self, answer: Option<TenantAnswer>) {
+        *self.inner.tenant_answer.lock().expect("lock") = answer;
     }
 
     pub(crate) fn queries(&self) -> Vec<HashMap<String, String>> {

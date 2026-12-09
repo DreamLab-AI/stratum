@@ -32,6 +32,18 @@ environment or secret resolution.
   the node floors the grace at 120 seconds) and `limits.pod_bytes_per_tenant`
   (default 10 GiB, 0 means no limit), both applied live, with
   `Config::removal_grace` and `Config::is_over_quota`.
+- **Browser origins.** `node.browser_origins` (default empty, applied
+  live): at most `MAX_BROWSER_ORIGINS` (8) `https://` origins, each under the
+  `node.canonical_origin` rule and none equal to it, whose pages a node lets
+  call its pod, admission and steward routes. `Config::browser_origins`.
+  The rule is `stratum_node_core::check_browser_origins`, which the gate
+  applies to its directory too.
+- **Stewards.** `membership.stewards` (default empty, live): at most
+  `MAX_STEWARDS` (4) x-only keys, 64 lower-case hex digits each, checked to
+  be points on secp256k1 with `k256`, that may issue invitations within the
+  free capacity; `membership.steward_invitation_ttl_secs` (60 to 604800,
+  default 86400) bounds their lifetime. `Config::stewards`,
+  `Config::is_steward`, `Config::steward_invitation_ttl_secs`.
 - **Public hash.** SHA-256 over a documented canonical encoding of the
   effective configuration with secret-reference fields removed, prefixed
   with a hash-format version.

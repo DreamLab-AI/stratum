@@ -57,6 +57,7 @@ impl fmt::Debug for SecretRef {
 pub struct Config {
     node_name: String,
     canonical_origin: Option<String>,
+    browser_origins: Vec<String>,
     listen_address: SocketAddr,
     state_dir: PathBuf,
     backup_dir: PathBuf,
@@ -66,6 +67,8 @@ pub struct Config {
     max_tenants: u32,
     invitations_enabled: bool,
     invitation_ttl_secs: u32,
+    stewards: Vec<String>,
+    steward_invitation_ttl_secs: u32,
     removal_grace_days: u32,
     max_body_bytes: u32,
     max_outstanding_challenges: u32,
@@ -101,6 +104,7 @@ impl Config {
         Ok(Self {
             node_name: v.str("node.name")?.to_owned(),
             canonical_origin: non_empty(v.str("node.canonical_origin")?),
+            browser_origins: v.list("node.browser_origins")?.to_vec(),
             listen_address: rules::parse_loopback(listen).map_err(|msg| {
                 ValidationError::at(ValidationErrorKind::InvalidValue, "listen.address", msg)
             })?,
@@ -113,6 +117,8 @@ impl Config {
             max_tenants: v.u32("membership.max_tenants")?,
             invitations_enabled: v.bool("membership.invitations_enabled")?,
             invitation_ttl_secs: v.u32("membership.invitation_ttl_secs")?,
+            stewards: v.list("membership.stewards")?.to_vec(),
+            steward_invitation_ttl_secs: v.u32("membership.steward_invitation_ttl_secs")?,
             removal_grace_days: v.u32("membership.removal_grace_days")?,
             max_outstanding_challenges: v.u32("limits.max_outstanding_challenges")?,
             max_pod_body_bytes: v.u32("limits.max_pod_body_bytes")?,
@@ -140,6 +146,13 @@ impl Config {
     /// Returns `node.canonical_origin`, or `None` while it is empty.
     pub fn canonical_origin(&self) -> Option<&str> {
         self.canonical_origin.as_deref()
+    }
+
+    /// Returns `node.browser_origins`: the browser origins, besides the
+    /// canonical one, whose pages may call pod, admission and steward
+    /// routes. Empty when the feature is off.
+    pub fn browser_origins(&self) -> &[String] {
+        &self.browser_origins
     }
 
     /// Returns `listen.address`, which is always a loopback address.
@@ -190,6 +203,38 @@ impl Config {
     /// Returns `membership.max_tenants`, in `1..=10000`.
     pub fn max_tenants(&self) -> u32 {
         self.max_tenants
+    }
+
+    /// Returns `membership.stewards`: x-only public keys, each 64
+    /// lower-case hexadecimal digits, that may issue invitations within
+    /// the free capacity. Empty when the steward route is off.
+    pub fn stewards(&self) -> &[String] {
+        &self.stewards
+    }
+
+    /// Whether `key`, 64 lower-case hexadecimal digits, is listed in
+    /// `membership.stewards`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_config::ConfigDocument;
+    ///
+    /// let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    /// let doc = ConfigDocument::parse(&format!(
+    ///     "schema_version = 1\n[membership]\nstewards = [\"{key}\"]\n"
+    /// ))?;
+    /// assert!(doc.config().is_steward(key));
+    /// assert!(!doc.config().is_steward(&"ab".repeat(32)));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn is_steward(&self, key: &str) -> bool {
+        self.stewards.iter().any(|k| k == key)
+    }
+
+    /// Returns `membership.steward_invitation_ttl_secs`, in `60..=604800`.
+    pub fn steward_invitation_ttl_secs(&self) -> u32 {
+        self.steward_invitation_ttl_secs
     }
 
     /// Returns `membership.invitations_enabled`.

@@ -39,7 +39,7 @@ Declining a prompt is final for that action. The page tells you nothing was sent
 
 ## Joining with an invitation
 
-An administrator issues an invitation for one key. They can send it as a link, `https://stratum.example/#/join/<invitation>`, or as the 32-character invitation alone, which you paste into the box on the join screen. The invitation is in the part of the address after `#`, which a browser does not send to the server. Once the page has read it, the page takes it out of the address, so it is not left in the address bar or in the browser's history.
+An administrator, or a steward the administrator has named (a forum's administrator, say), issues an invitation for one key. They can send it as a link, `https://stratum.example/#/join/<invitation>`, or as the 32-character invitation alone, which you paste into the box on the join screen. The invitation is in the part of the address after `#`, which a browser does not send to the server. Once the page has read it, the page takes it out of the address, so it is not left in the address bar or in the browser's history.
 
 1. Open the link, and **Continue with PodKey**.
 2. The page shows **the key about to be used**. Check that it is the key the invitation was issued for.
@@ -95,4 +95,6 @@ Administration, exporting a pod, editing access rules, deleting folders, install
 
 ## For operators
 
-There is nothing to switch on. A gate with a member directory serves the page at `/` on its canonical origin, from files compiled into the binary. A server build needs no WebAssembly toolchain. To change the page, edit `crates/stratum-web` or `crates/stratum-web-core`, run `scripts/build-web.sh` and commit `crates/stratum-gate/web-dist/`.
+There is nothing to switch on. A gate with a member directory serves the page at `/` on its canonical origin, from files compiled into the binary.
+
+**Pages on other sites.** The page is served only to the node's own origin. To let another site's pages, such as a forum at `https://forum.example`, call members' pods and the admission routes from the browser, list that origin in `node.browser_origins` (at most eight, `https://` only, live). Such a page may then also call the steward route, `POST /api/v1/steward/invitations`, signed by a key in `membership.stewards`. The gate then answers those pages' preflight requests and names their origin in its answers; it never allows credentials and never answers with `*`. Each request is still signed with the member's key over the node's own URL, `https://stratum.example/pods/…`, and judged exactly as before. Such a page cannot reach the front page, its assets, the tenant routes or the administrator API. A page on a listed origin that holds a member's key can do in the browser whatever that key can do elsewhere: list an origin only if you trust its pages with your members' keys. The [gate notes](crates/stratum-gate.md#forum-tier-additions-s1-browser-origins) say exactly what is answered. A server build needs no WebAssembly toolchain. To change the page, edit `crates/stratum-web` or `crates/stratum-web-core`, run `scripts/build-web.sh` and commit `crates/stratum-gate/web-dist/`.

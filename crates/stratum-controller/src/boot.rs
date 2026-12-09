@@ -7,7 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use stratum_node_config::ConfigDocument;
+use stratum_node_config::{Config, ConfigDocument};
 use stratum_node_core::{DidNostr, UnixTime};
 use stratum_store::{action, Actor, AuditError, NodeDidRecord, Store};
 
@@ -119,6 +119,131 @@ pub(crate) struct Runtime {
     /// Whether the store was restored and no configuration has been applied
     /// since (ADR D08): federation egress is reported disabled.
     pub(crate) restored: bool,
+    /// The latest applied revision while it is not running: an apply whose
+    /// differences are not all live is held until the restart. A removal
+    /// it makes from `node.browser_origins` or `membership.stewards` still
+    /// counts at once (review FT-1, M2): see [`Runtime::browser_origins`]
+    /// and [`Runtime::is_steward`]. So does a stricter admission setting
+    /// (review FT-2, N1): see [`Runtime::invitations_enabled`] and the
+    /// limits beside it. `None` while the head revision runs.
+    pub(crate) held: Option<ConfigDocument>,
+}
+
+impl Runtime {
+    /// Makes `doc` the running configuration; nothing is held any more.
+    pub(crate) fn run(&mut self, doc: ConfigDocument) {
+        self.running = doc;
+        self.held = None;
+    }
+
+    /// `node.browser_origins` as the gate is to apply it now: the running
+    /// entries less any that a held revision no longer lists. A removal
+    /// takes effect at once; an addition waits until its revision runs.
+    pub(crate) fn browser_origins(&self) -> Vec<String> {
+        let held = self.held.as_ref().map(|doc| doc.config().browser_origins());
+        self.running
+            .config()
+            .browser_origins()
+            .iter()
+            .filter(|origin| held.is_none_or(|list| list.contains(origin)))
+            .cloned()
+            .collect()
+    }
+
+    /// `membership.stewards` in force now, as the directory publishes them
+    /// to the gate: the running keys less any that a held revision no
+    /// longer lists, as [`Runtime::is_steward`] decides.
+    pub(crate) fn stewards(&self) -> Vec<String> {
+        self.running
+            .config()
+            .stewards()
+            .iter()
+            .filter(|key| self.is_steward(key))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `key`, 64 lower-case hexadecimal digits, is a steward now:
+    /// listed in the running configuration and, while a revision is held,
+    /// in that revision too. A removal takes effect at once; an addition
+    /// waits until its revision runs.
+    pub(crate) fn is_steward(&self, key: &str) -> bool {
+        self.running.config().is_steward(key)
+            && self
+                .held
+                .as_ref()
+                .is_none_or(|doc| doc.config().is_steward(key))
+    }
+
+    /// Whether `membership.invitations_enabled` holds now: only while the
+    /// running configuration and, while a revision is held, that revision
+    /// both enable invitations. Turning them off takes effect at once;
+    /// turning them on waits until its revision runs (review FT-2, N1).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one sanctioned reader: it takes the stricter value"
+    )]
+    pub(crate) fn invitations_enabled(&self) -> bool {
+        self.stricter(Config::invitations_enabled)
+    }
+
+    /// `membership.max_tenants` in force now: the smaller of the running
+    /// value and the held revision's.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one sanctioned reader: it takes the stricter value"
+    )]
+    pub(crate) fn max_tenants(&self) -> u32 {
+        self.stricter(Config::max_tenants)
+    }
+
+    /// `membership.invitation_ttl_secs` in force now, the administrator's
+    /// default lifetime: the smaller of the running value and the held
+    /// revision's.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one sanctioned reader: it takes the stricter value"
+    )]
+    pub(crate) fn invitation_ttl_secs(&self) -> u32 {
+        self.stricter(Config::invitation_ttl_secs)
+    }
+
+    /// `membership.steward_invitation_ttl_secs` in force now, the longest
+    /// lifetime a steward may give: the smaller of the running value and
+    /// the held revision's.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one sanctioned reader: it takes the stricter value"
+    )]
+    pub(crate) fn steward_invitation_ttl_secs(&self) -> u32 {
+        self.stricter(Config::steward_invitation_ttl_secs)
+    }
+
+    /// `limits.admission_requests_per_minute` in force now, as the
+    /// directory publishes it to the gate for the admission and steward
+    /// windows: the smaller of the running value and the held revision's.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one sanctioned reader: it takes the stricter value"
+    )]
+    pub(crate) fn admission_requests_per_minute(&self) -> u32 {
+        self.stricter(Config::admission_requests_per_minute)
+    }
+
+    /// The stricter of `read` over the running configuration and, while a
+    /// revision is held, over that revision: the smaller value, which for
+    /// a `bool` (`false < true`) is both being `true`. Every admission
+    /// setting that a held apply may tighten is read through here, so that
+    /// a tightening never waits for the restart and a loosening always
+    /// does. `membership.removal_grace_days` is deliberately not: a shorter
+    /// grace brings a purge forward, which is not the safe direction.
+    fn stricter<T: Ord>(&self, read: impl Fn(&Config) -> T) -> T {
+        let running = read(self.running.config());
+        match &self.held {
+            Some(doc) => running.min(read(doc.config())),
+            None => running,
+        }
+    }
 }
 
 /// Everything the boot sequence produced.
@@ -263,6 +388,7 @@ pub(crate) fn boot(
             running,
             degraded,
             restored,
+            held: None,
         },
         listen,
     })

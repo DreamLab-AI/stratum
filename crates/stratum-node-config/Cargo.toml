@@ -23,9 +23,15 @@ authors.workspace = true
 
 [dependencies]
 bech32.workspace = true
+# Only to check that a steward's key is a point on secp256k1, as
+# stratum-node-core does; no signature is made or checked here.
+k256.workspace = true
 serde.workspace = true
 sha2.workspace = true
 similar.workspace = true
+# The origin rule shared with the gate (`check_https_origin`,
+# `check_browser_origins`), so both refuse exactly the same texts.
+stratum-node-core.workspace = true
 thiserror.workspace = true
 toml_edit.workspace = true
 

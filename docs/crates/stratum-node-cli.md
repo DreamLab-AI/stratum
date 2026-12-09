@@ -56,7 +56,8 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `memory grant create --peer DID --grantee DID --namespace NAME… (--expires-in D \| --expires-at UNIX) [--operation-id ID] [-y]` | Tenant (Step 4e). Grants a principal on a trusted peer read access to named namespaces of the member's memory, at most 90 days; the node DID comes from the unsigned admission notice, which must name `--origin`. Checks the grant's own rules before sending (64), notes what a grant cannot promise on standard error with `--yes` too, and prints the command the grantee runs. | tenant key | gate |
 | `memory grant list`, `memory grant revoke GRANT [--operation-id ID] [-y]` | Tenant. The member's grants, newest first; revokes one (asks first). | tenant key | gate |
 | `memory remote search QUERY [--limit N]`, `memory remote retrieve KEY`, with `--peer DID --grantor DID --grantor-origin ORIGIN --namespace NAME [--wait-secs N]` | Tenant. Signs the inner request for `<grantor origin>/api/v1/memory/federated` over the exact body (which names the granting node as `node` and this node as `peer`), has the member's node carry it, and polls every 2 s for up to `--wait-secs` (0 to 120, default 30). The inner header is never printed; answer text is escaped. | tenant key | gate |
-| `memory remote show ID` | Tenant. A request the member sent: pending, answered (shown once) or expired. | tenant key | gate |
+| `memory remote show ID` | Tenant. A request the member sent: pending, answered (shown once) or expired. | tenant key |
+| `steward invite DID --origin … [--connect …] [--expires-in D] [--operation-id ID] [--expect-node DID]` | Steward (forum tier). Reads the node's DID from the unsigned admission notice, then signs one `POST /api/v1/steward/invitations` and prints the invitation and the join link `<origin>/#/join/<invitation>`. Exit 12 for a key not in `membership.stewards`, 60 for `no_capacity`, 61 for `self_invitation`, 62 for `subject_removed`, 63 for `subject_is_member`. | steward key | gate | gate |
 
 `--set` values are typed by the schema: `true`/`false`, decimal integers, strings as written, and lists either comma-separated or by repeating the path (`path=` is the empty list).
 
@@ -87,6 +88,10 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 51 | `guide`: the proposal or plan file was refused by a local check; nothing about it was sent |
 | 52 | `guide apply`: the plan is stale; nothing was applied |
 | 53–57 | `memory remote`: the granting node answered `refused`, `stale`, `busy` or `unavailable`, or no answer arrived within 120 seconds of sending (`expired`) |
+| 60 | `no_capacity`: `steward invite` found every slot held or promised; nothing was stored |
+| 61 | `self_invitation`: `steward invite` named the steward's own key; nothing was stored |
+| 62 | `subject_removed`: `steward invite` named a key whose membership the administrator ended (removed or cancelled); only the administrator can invite it again; nothing was stored |
+| 63 | `subject_is_member`: `steward invite` named a key that is a member already; nothing was stored |
 | 64 | Invalid command line, or a command that needs `--key-file` without one |
 
 `app_forbidden` exits with the status of `forbidden` (12). For `suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`, `pod_unavailable`, `insufficient_storage`, `app_forbidden` and `rate_limited` a `hint:` line says what to do (the `hint` member under `--json`).
@@ -137,7 +142,7 @@ The checks to run once the tunnel is up are the host cases PO21 to PO27 in the [
 
 ## Guided setup
 
-`guide` lets a model in the operator's own harness propose configuration while the client keeps the checking and the applying: [guide for operators](../guided-setup.md), [contract](../expectations/guided-setup.md). The client starts no model and reaches nothing but the node. A plan may change only `node.name`, `membership.*`, `limits.*` and `runner.max_concurrent_jobs`, and no string value may hold a control, format or separator character; the origin, listen address, directories, backup recipients, secret references and federation egress are reserved for `config apply --set`. Built and tested against the fake node; not yet run on a host.
+`guide` lets a model in the operator's own harness propose configuration while the client keeps the checking and the applying: [guide for operators](../guided-setup.md), [contract](../expectations/guided-setup.md). The client starts no model and reaches nothing but the node. A plan may change only `node.name`, `membership.*` but `membership.stewards`, `limits.*`, `runner.max_concurrent_jobs` and `runner.max_concurrent_jobs_per_tenant`, and no string value may hold a control, format or separator character; the origin, listen address, directories, backup recipients, secret references and federation egress are reserved for `config apply --set`. Built and tested against the fake node; not yet run on a host.
 
 ## What it deliberately does not do
 
@@ -182,3 +187,12 @@ Contract: [Step 4f, slice 1](../expectations/step-4f.md), SJ31 to SJ33. Guide: [
 Library surface: `InstallOptions` gains `calendar` and `missed` (source-breaking for a struct literal); `Session::app_run` takes `Option<u64>`; new `Session::app_schedule_show`, `Session::app_schedule_change`, `ScheduleCommand`, `ScheduleOptions`, `SCHEDULE_STATEMENT`, `exit::SCHEDULE_REFUSED`, `exit::MEMBER_LIMIT`.
 
 Known limits: the next runs are computed from this machine's clock, not the node's. The client does not pre-check a schedule against the manifest's floor; the node refuses it (exit 58).
+
+## Forum tier additions (S2: steward invitations)
+
+Contract: [forum tier](../expectations/forum-tier.md), FT45.
+
+- **`stratum steward invite <did> --origin …`** signs with the global `--key-file` (the contract's `--key` names the same thing; the client has one key option for every command). It reads `GET /api/v1/admission/notice` unsigned for the node's DID and refuses an origin other than the one asked for, or a DID other than `--expect-node`, before anything is signed; then one signed `POST /api/v1/steward/invitations`. It checks that the answer names the subject, node and origin asked for and that `join_url` is `<origin>/#/join/<invitation>`. The key and the `Authorization` value are never printed.
+- **Exit codes 60 to 63**, new and stable: `no_capacity` 60, `self_invitation` 61, `subject_removed` 62, `subject_is_member` 63. The other refusals keep their codes: `forbidden` 12, `invitations_disabled` 25, `workspace_present` 47, `bad_request` 10, `unauthorized` 11, `too_many_requests` 27.
+- **Guided setup** reserves `node.browser_origins` and `membership.stewards` and guides `membership.steward_invitation_ttl_secs`.
+- Library surface: `Session::steward_invite`, `StewardInviteOptions`, `STEWARD_INVITATIONS`, `MAX_STEWARD_INVITATION_LIFETIME`, `exit::NO_CAPACITY`, `exit::SELF_INVITATION`, `exit::SUBJECT_REMOVED`, `exit::SUBJECT_IS_MEMBER`.

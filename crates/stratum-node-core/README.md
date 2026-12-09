@@ -20,6 +20,10 @@ nodes, shared by the node controller and the `stratum` command-line client:
   `BodyUncheckedRequest`: read a header's claimed author before spending a
   signature verification, and verify everything but the body digest for a
   proxy that never sees the body.
+- `check_https_origin` and `check_browser_origins`: the one rule for an
+  `https://` origin (a lower-case DNS name or RFC 5952 IPv6 literal, a
+  non-default port, nothing after the authority) and for a list of browser
+  origins, shared by the configuration validator and the gate.
 - `PodPath` and `is_valid_pod_query`: pod request paths under the Stratum
   gate's allow-list and shape rules, with owner, container and sibling-ACL
   helpers.

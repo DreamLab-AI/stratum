@@ -234,6 +234,10 @@
 //! 6. After a commit the projection is written; an apply activates the new
 //!    revision immediately when every field that differs from the running
 //!    configuration is `live`, and otherwise reports `restart_required`.
+//!    Either way, an entry the applied revision drops from
+//!    `node.browser_origins` or `membership.stewards` counts as removed at
+//!    once; an entry it adds waits until the revision runs (forum tier,
+//!    FT74).
 //!
 //! # Backup
 //!

@@ -334,8 +334,9 @@ pub enum SnapshotError {
 }
 
 /// The reasons
-/// [`Store::issue_invitation`](crate::Store::issue_invitation) and
-/// [`Store::revoke_invitation`](crate::Store::revoke_invitation) can
+/// [`Store::issue_invitation`](crate::Store::issue_invitation),
+/// [`Store::issue_steward_invitation`](crate::Store::issue_steward_invitation)
+/// and [`Store::revoke_invitation`](crate::Store::revoke_invitation) can
 /// refuse. Every refusal leaves the store unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -370,6 +371,30 @@ pub enum InvitationError {
         /// The state it is in.
         state: InvitationState,
     },
+    /// A steward's invitation would leave no free capacity: the members
+    /// holding a slot plus the issued, unexpired invitations already number
+    /// `max` (`no_capacity`, 409). Never returned to the administrator.
+    #[error("no free capacity: {max} slots are held or promised")]
+    NoCapacity {
+        /// `membership.max_tenants`.
+        max: u32,
+    },
+    /// A steward asked for an invitation for its own key
+    /// (`self_invitation`, 403). Never returned to the administrator.
+    #[error("a steward cannot invite its own key")]
+    SelfInvitation,
+    /// A steward asked for an invitation for a key whose membership the
+    /// administrator ended: the key is `removed` or `cancelled`
+    /// (`subject_removed`, 409). Only the administrator admits such a key
+    /// again. Never returned to the administrator.
+    #[error("the administrator ended this key's membership")]
+    SubjectRemoved,
+    /// A steward asked for an invitation for a key that is a member already,
+    /// `reserved`, `provisioned`, `active` or `suspended`
+    /// (`subject_is_member`, 409): one refusal for every such state. Never
+    /// returned to the administrator.
+    #[error("the key is a member already")]
+    SubjectIsMember,
     /// The operation ID was already used by a different request.
     #[error(transparent)]
     OperationConflict(#[from] OperationConflictError),

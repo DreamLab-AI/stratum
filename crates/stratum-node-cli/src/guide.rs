@@ -56,6 +56,7 @@ const GUIDED: &[&str] = &[
     "membership.max_tenants",
     "membership.invitations_enabled",
     "membership.invitation_ttl_secs",
+    "membership.steward_invitation_ttl_secs",
     "membership.removal_grace_days",
     "limits.max_body_bytes",
     "limits.max_outstanding_challenges",
@@ -81,6 +82,14 @@ const RESERVED: &[(&str, &str)] = &[
     (
         "node.canonical_origin",
         "it is the origin every pod URL and signed request is bound to",
+    ),
+    (
+        "membership.stewards",
+        "it decides who besides the administrator may admit members",
+    ),
+    (
+        "node.browser_origins",
+        "it decides which other sites' pages may act in the browser with members' keys",
     ),
     (
         "listen.address",
@@ -1303,7 +1312,8 @@ mod tests {
         let proposal = format!(r#"{{"stratum_proposal": 1, "changes": [{entries}]}}"#);
         let problems = read_proposal(proposal.as_bytes()).expect_err("refused");
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("at most 21 fields"), "{problems:?}");
+        let most = format!("at most {} fields", GUIDED.len());
+        assert!(problems[0].contains(&most), "{problems:?}");
     }
 
     #[test]

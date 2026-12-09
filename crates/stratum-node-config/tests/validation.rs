@@ -1095,3 +1095,265 @@ fn sj28_the_fair_limits_have_schema_entries_defaults_ranges_and_a_live_class() {
         );
     }
 }
+
+// ------------------------------------------------- forum tier, slice S1
+
+/// FT1 (configuration half): `node.browser_origins` defaults to an empty
+/// list, takes effect live, and reads back through the typed view.
+#[test]
+fn ft1_browser_origins_default_to_empty_and_apply_live() {
+    let schema = stratum_node_config::schema();
+    let field = schema
+        .field("node.browser_origins")
+        .expect("node.browser_origins is in the schema");
+    assert_eq!(
+        field.apply_class(),
+        stratum_node_config::ApplyClass::Live,
+        "live"
+    );
+    assert_eq!(
+        field.value_type(),
+        stratum_node_config::ValueType::StringList,
+        "a list of strings"
+    );
+    let seed = ConfigDocument::parse(&schema.seed_text()).expect("seed validates");
+    assert!(seed.config().browser_origins().is_empty(), "off by default");
+    let set = ConfigDocument::parse(
+        "schema_version = 1\n[node]\ncanonical_origin = \"https://stratum.example\"\nbrowser_origins = [\"https://forum.example\", \"https://forum.example:8443\"]\n",
+    )
+    .expect("valid");
+    assert_eq!(
+        set.config().browser_origins(),
+        ["https://forum.example", "https://forum.example:8443"],
+        "read back in order"
+    );
+}
+
+/// FT2: an entry must pass the `node.canonical_origin` rule. Plain http,
+/// an uppercase host, a trailing slash, a path, `null`, `*`, a wildcard
+/// host and the empty string are each refused, naming the field.
+#[test]
+fn ft2_each_browser_origin_must_pass_the_canonical_origin_rule() {
+    for bad in [
+        "http://forum.example",
+        "https://Forum.example",
+        "https://forum.example/",
+        "https://forum.example/x",
+        "null",
+        "*",
+        "https://*.forum.example",
+        "",
+        "https://forum.example:443",
+        "https://user@forum.example",
+        "https://forum.example?x",
+    ] {
+        let body = format!("[node]\nbrowser_origins = [{}]\n", toml_string(bad));
+        let message = single(&body, "node.browser_origins", Kind::InvalidValue);
+        assert!(message.starts_with("entry 1 "), "{bad:?}: {message}");
+    }
+    // The position is named for a later entry.
+    let message = single(
+        "[node]\nbrowser_origins = [\"https://forum.example\", \"http://forum.example\"]\n",
+        "node.browser_origins",
+        Kind::InvalidValue,
+    );
+    assert_eq!(message, "entry 2 must start with \"https://\"");
+    accepts("[node]\nbrowser_origins = [\"https://forum.example\", \"https://[2001:db8::1]:8443\", \"https://192.0.2.7\"]\n");
+}
+
+fn toml_string(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
+}
+
+/// FT3: more than eight entries, an entry listed twice, or an entry equal
+/// to `node.canonical_origin` is refused, naming the field.
+#[test]
+fn ft3_count_duplicates_and_the_canonical_origin_are_refused() {
+    let nine: Vec<String> = (0..9)
+        .map(|i| toml_string(&format!("https://forum{i}.example")))
+        .collect();
+    let message = single(
+        &format!("[node]\nbrowser_origins = [{}]\n", nine.join(", ")),
+        "node.browser_origins",
+        Kind::InvalidValue,
+    );
+    assert_eq!(message, "must hold at most 8 origins, found 9");
+    let eight = &nine[..8];
+    accepts(&format!(
+        "[node]\nbrowser_origins = [{}]\n",
+        eight.join(", ")
+    ));
+
+    let message = single(
+        "[node]\nbrowser_origins = [\"https://forum.example\", \"https://forum.example\"]\n",
+        "node.browser_origins",
+        Kind::InvalidValue,
+    );
+    assert_eq!(message, "entry 2 repeats an earlier entry");
+
+    let message = single(
+        "[node]\ncanonical_origin = \"https://stratum.example\"\nbrowser_origins = [\"https://forum.example\", \"https://stratum.example\"]\n",
+        "node.browser_origins",
+        Kind::Conflict,
+    );
+    assert_eq!(message, "entry 2 must differ from node.canonical_origin");
+
+    // Each cross-field rule is judged on its own: the storage conflict
+    // does not hide the origin conflict.
+    let errors = errors_for(
+        "[node]\ncanonical_origin = \"https://stratum.example\"\nbrowser_origins = [\"https://stratum.example\"]\n[storage]\nstate_dir = \"/srv/s\"\nbackup_dir = \"/srv/s\"\n",
+    );
+    let paths: Vec<Option<&str>> = errors.iter().map(ValidationError::path).collect();
+    assert_eq!(
+        paths,
+        [Some("storage.backup_dir"), Some("node.browser_origins")],
+        "both conflicts reported: {errors:?}"
+    );
+}
+
+/// FT8 (S1 half): `node.browser_origins` is public. It is in the public
+/// configuration, and changing it changes the public hash.
+#[test]
+fn ft8_browser_origins_are_in_the_public_configuration_and_its_hash() {
+    let seed = ConfigDocument::parse(&stratum_node_config::schema().seed_text()).expect("seed");
+    let set = ConfigDocument::parse(
+        "schema_version = 1\n[node]\nbrowser_origins = [\"https://forum.example\"]\n",
+    )
+    .expect("valid");
+    assert!(
+        set.public_config()
+            .canonical_text()
+            .contains("node.browser_origins = [\"https://forum.example\"]\n"),
+        "in the canonical text"
+    );
+    let json = serde_json::to_value(set.public_config()).expect("serialises");
+    assert_eq!(
+        json["node.browser_origins"],
+        serde_json::json!(["https://forum.example"]),
+        "in the public view: {json}"
+    );
+    assert_ne!(set.public_hash(), seed.public_hash(), "changes the hash");
+}
+
+// ------------------------------------------------- forum tier, slice S2
+
+/// The x-coordinate of secp256k1's generator: a valid x-only key.
+const STEWARD_G: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+/// A second valid key (BIP-340 test vector 1's public key).
+const STEWARD_2: &str = "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659";
+
+/// Not the x-coordinate of any point (BIP-340 test vector 5).
+const OFF_CURVE: &str = "eefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34";
+
+/// FT4: `membership.stewards` defaults to empty and applies live; each
+/// entry is 64 lower-case hex digits naming a valid x-only key. Uppercase,
+/// `npub`, a `did:nostr:` prefix, a wrong length, an invalid key, a
+/// duplicate and a fifth entry are refused, naming the field.
+#[test]
+fn ft4_stewards_are_valid_x_only_keys_at_most_four() {
+    let schema = stratum_node_config::schema();
+    let field = schema.field("membership.stewards").expect("in the schema");
+    assert_eq!(
+        field.apply_class(),
+        stratum_node_config::ApplyClass::Live,
+        "live"
+    );
+    let seed = ConfigDocument::parse(&schema.seed_text()).expect("seed");
+    assert!(seed.config().stewards().is_empty(), "off by default");
+    let set = ConfigDocument::parse(&format!(
+        "schema_version = 1\n[membership]\nstewards = [\"{STEWARD_G}\", \"{STEWARD_2}\"]\n"
+    ))
+    .expect("valid");
+    assert_eq!(set.config().stewards(), [STEWARD_G, STEWARD_2], "read back");
+    assert!(set.config().is_steward(STEWARD_2), "listed");
+    assert!(!set.config().is_steward(OFF_CURVE), "not listed");
+
+    let shape = "entry 1 must be an x-only public key in 64 lower-case hexadecimal digits, with no npub or did:nostr: prefix";
+    for (bad, want) in [
+        (STEWARD_G.to_ascii_uppercase(), shape.to_owned()),
+        (
+            "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg".to_owned(),
+            shape.to_owned(),
+        ),
+        (format!("did:nostr:{STEWARD_G}"), shape.to_owned()),
+        (STEWARD_G[..63].to_owned(), shape.to_owned()),
+        (format!("{STEWARD_G}0"), shape.to_owned()),
+        (String::new(), shape.to_owned()),
+        (
+            OFF_CURVE.to_owned(),
+            "entry 1 is not a valid x-only public key".to_owned(),
+        ),
+    ] {
+        let message = single(
+            &format!("[membership]\nstewards = [{}]\n", toml_string(&bad)),
+            "membership.stewards",
+            Kind::InvalidValue,
+        );
+        assert_eq!(message, want, "{bad:?}");
+    }
+    let message = single(
+        &format!("[membership]\nstewards = [\"{STEWARD_G}\", \"{STEWARD_G}\"]\n"),
+        "membership.stewards",
+        Kind::InvalidValue,
+    );
+    assert_eq!(message, "entry 2 repeats an earlier entry");
+    // Five keys: the first four valid keys of BIP-340's vectors and G.
+    let five = [
+        STEWARD_G,
+        STEWARD_2,
+        "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        "25d1dff95105f5253c4022f628a996ad3a0d95fbf21d468a1b33f8c160d8f517",
+        "d69c3509bb99e412e68b0fe8544e72837dfa30746d8be2aa65975f29d22dc7b9",
+    ];
+    let list: Vec<String> = five.iter().map(|k| toml_string(k)).collect();
+    let message = single(
+        &format!("[membership]\nstewards = [{}]\n", list.join(", ")),
+        "membership.stewards",
+        Kind::InvalidValue,
+    );
+    assert_eq!(message, "must hold at most 4 keys, found 5");
+    accepts(&format!(
+        "[membership]\nstewards = [{}]\n",
+        list[..4].join(", ")
+    ));
+}
+
+/// FT5: `membership.steward_invitation_ttl_secs` defaults to 86400 and
+/// takes 60 to 604800, refusing values outside.
+#[test]
+fn ft5_the_steward_ttl_defaults_to_a_day_within_a_minute_and_a_week() {
+    let seed = ConfigDocument::parse(&stratum_node_config::schema().seed_text()).expect("seed");
+    assert_eq!(seed.config().steward_invitation_ttl_secs(), 86_400, "a day");
+    for ok in [60, 604_800] {
+        accepts(&format!(
+            "[membership]\nsteward_invitation_ttl_secs = {ok}\n"
+        ));
+    }
+    for bad in [59, 604_801, 0, -1] {
+        let message = single(
+            &format!("[membership]\nsteward_invitation_ttl_secs = {bad}\n"),
+            "membership.steward_invitation_ttl_secs",
+            Kind::OutOfRange,
+        );
+        assert_eq!(message, "must be between 60 and 604800", "{bad}");
+    }
+}
+
+/// FT8 (S2 half): `membership.stewards` is public: in the public view and
+/// the hash (no key there is a secret).
+#[test]
+fn ft8_stewards_are_in_the_public_configuration_and_its_hash() {
+    let seed = ConfigDocument::parse(&stratum_node_config::schema().seed_text()).expect("seed");
+    let set = ConfigDocument::parse(&format!(
+        "schema_version = 1\n[membership]\nstewards = [\"{STEWARD_G}\"]\n"
+    ))
+    .expect("valid");
+    let json = serde_json::to_value(set.public_config()).expect("serialises");
+    assert_eq!(
+        json["membership.stewards"],
+        serde_json::json!([STEWARD_G]),
+        "in the public view"
+    );
+    assert_ne!(set.public_hash(), seed.public_hash(), "changes the hash");
+}

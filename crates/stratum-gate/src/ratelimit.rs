@@ -13,11 +13,11 @@
 //!    member and for the whole node, taken once the signature has been
 //!    verified and before anything is forwarded to the controller.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use stratum_node_core::{DidNostr, UnixTime};
+use stratum_node_core::{DidNostr, EventId, UnixTime};
 
 use crate::directory::ListenerKind;
 
@@ -350,7 +350,18 @@ impl RateLimiter {
     /// Counts one request at `now` against `limit` per minute. `Err` carries
     /// the seconds until the window ends, for `Retry-After` (at least 1).
     pub(crate) fn check(&self, now: UnixTime, limit: u32) -> Result<(), u64> {
-        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        self.window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .count(now, limit)
+    }
+}
+
+impl Window {
+    /// Counts one request at `now` against `limit` per minute, as
+    /// [`RateLimiter::check`] does.
+    fn count(&mut self, now: UnixTime, limit: u32) -> Result<(), u64> {
+        let window = self;
         let now = now.as_secs();
         if now >= window.start.saturating_add(WINDOW_SECS) || now < window.start {
             window.start = now;
@@ -398,12 +409,49 @@ impl AdmissionRoute {
 
 /// The admission routes' limits, each counted for the whole gate: the gate
 /// verifies no signature on these routes, so there is no principal to
-/// count by.
+/// count by. The steward route is the exception: it is counted per
+/// steward, after the signature verifies.
 #[derive(Debug, Default)]
 pub(crate) struct AdmissionLimiter {
     notice: RateLimiter,
     redeem: RateLimiter,
     signed: Mutex<Option<TokenBucket>>,
+    /// The steward route's windows (forum tier), one per steward, apart
+    /// from `redeem`'s so that a flood on one cannot starve the other. Only
+    /// a listed steward's verified new event is counted, so no one else
+    /// can spend a steward's window (review FT-1, L1; FT-2, N2).
+    stewards: Mutex<HashMap<DidNostr, StewardWindow>>,
+    /// The steward route's resends, for the whole gate: a steward's event
+    /// that its window has counted already, or that is stale (review
+    /// FT-2, N2). A resend can only fetch the controller's stored answer.
+    steward_resends: RateLimiter,
+    /// The steward route's signature checks, for the whole gate, drawn on
+    /// by every request whatever key it claims (review FT-2, N3; FT-3,
+    /// F1): once spent, a claimed key that is no steward is refused
+    /// unchecked, which bounds the Schnorr verifications forced for such
+    /// keys.
+    steward_strangers: RateLimiter,
+}
+
+/// One steward's window, and the events it has counted that are still
+/// fresh, each with the last second it is fresh. An event is counted once:
+/// the same event again is a resend.
+#[derive(Debug, Default)]
+struct StewardWindow {
+    window: Window,
+    counted: HashMap<EventId, u64>,
+}
+
+/// A steward's request, verified, as the steward route counts it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StewardEvent {
+    /// The listed steward that signed it.
+    pub(crate) steward: DidNostr,
+    /// Its event ID.
+    pub(crate) id: EventId,
+    /// The last second its event passes the freshness check, or `None`
+    /// when it is stale now and verified only freshness aside.
+    pub(crate) fresh_until: Option<UnixTime>,
 }
 
 impl AdmissionLimiter {
@@ -431,6 +479,49 @@ impl AdmissionLimiter {
                 .try_take(monotonic),
         }
     }
+
+    /// Counts one verified request by a steward, one of the `listed`, at
+    /// `now`, each window at `per_minute`. A fresh event that the
+    /// steward's window has not counted is counted there, once. Any other,
+    /// the same event again or a stale one, is a resend, which only the
+    /// gate-wide resend window counts: whoever holds a copy of a steward's
+    /// request can spend that window, never the steward's own (review
+    /// FT-2, N2). The windows of keys no longer listed are dropped, and an
+    /// event is forgotten once it is stale, so a steward's window holds at
+    /// most the events counted in three windows (an event is fresh for at
+    /// most twice the clock skew, two minutes). `Err` carries the
+    /// `Retry-After` in seconds.
+    pub(crate) fn check_steward(
+        &self,
+        event: StewardEvent,
+        listed: &HashSet<DidNostr>,
+        now: UnixTime,
+        per_minute: u32,
+    ) -> Result<(), u64> {
+        {
+            let mut windows = self.stewards.lock().unwrap_or_else(PoisonError::into_inner);
+            windows.retain(|key, _| listed.contains(key));
+            let own = windows.entry(event.steward).or_default();
+            own.counted.retain(|_, until| *until >= now.as_secs());
+            if let Some(until) = event.fresh_until {
+                if !own.counted.contains_key(&event.id) {
+                    own.window.count(now, per_minute)?;
+                    own.counted.insert(event.id, until.as_secs());
+                    return Ok(());
+                }
+            }
+        }
+        self.steward_resends.check(now, per_minute)
+    }
+
+    /// Counts one signature check on the steward route, whatever key the
+    /// request claims, against `per_minute` for the whole gate at `now`.
+    /// `Err` means the budget is spent: the route then answers a claimed
+    /// key that is no steward as a request that does not verify, without
+    /// checking it, and still checks a steward's.
+    pub(crate) fn check_steward_stranger(&self, now: UnixTime, per_minute: u32) -> Result<(), u64> {
+        self.steward_strangers.check(now, per_minute)
+    }
 }
 
 #[cfg(test)]
@@ -440,6 +531,51 @@ mod tests {
 
     /// Each admission route is limited; `notice` and `redeem` have their
     /// own windows, and `operation` and `confirm` share one bucket.
+    /// FT42: the steward route's window is its own: exhausting it leaves
+    /// `redeem` unaffected, and the reverse.
+    #[test]
+    fn ft42_the_steward_window_is_apart_from_redeems() {
+        let limiter = AdmissionLimiter::default();
+        let (now, mono) = (UnixTime::from_secs(1000), Duration::from_secs(7));
+        let (one, two) = (key(1), key(2));
+        let listed: HashSet<DidNostr> = [one, two].into_iter().collect();
+        let steward = |who, at| limiter.check_steward(fresh(who), &listed, at, 1);
+        assert_eq!(steward(one, now), Ok(()), "steward 1");
+        assert_eq!(steward(one, now), Err(60), "steward 2");
+        // FT75: each steward has its own window.
+        assert_eq!(steward(two, now), Ok(()), "another steward");
+        assert_eq!(
+            limiter.check(AdmissionRoute::Redeem, now, mono, 1),
+            Ok(()),
+            "redeem unaffected"
+        );
+        assert_eq!(
+            limiter.check(AdmissionRoute::Redeem, now, mono, 1),
+            Err(60),
+            "redeem now empty"
+        );
+        let later = UnixTime::from_secs(1060);
+        assert_eq!(steward(one, later), Ok(()), "a new window");
+        // A key no longer listed loses its window.
+        let only_two: HashSet<DidNostr> = [two].into_iter().collect();
+        assert_eq!(
+            limiter.check_steward(fresh(two), &only_two, later, 1),
+            Ok(())
+        );
+        assert_eq!(
+            limiter
+                .stewards
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1,
+            "the unlisted window is dropped"
+        );
+        for name in ["steward", "invitations", "steward/invitations"] {
+            assert!(AdmissionRoute::from_name(name).is_none(), "{name}");
+        }
+    }
+
     #[test]
     fn e2_15_every_admission_route_has_a_limit() {
         let limiter = AdmissionLimiter::default();
@@ -479,6 +615,59 @@ mod tests {
         for name in ["status", "redeem2", "", "Notice"] {
             assert!(AdmissionRoute::from_name(name).is_none(), "{name:?}");
         }
+    }
+
+    /// A fresh, new event by `steward`.
+    fn fresh(steward: DidNostr) -> StewardEvent {
+        static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        StewardEvent {
+            steward,
+            id: EventId::from_bytes([n; 32]),
+            fresh_until: Some(UnixTime::from_secs(u64::MAX)),
+        }
+    }
+
+    /// FT75 (review FT-2, N2): an event is counted in its steward's window
+    /// once; the same event again, or a stale one, is counted in the
+    /// gate-wide resend window only, and is forgotten once it is stale.
+    #[test]
+    fn ft75_a_steward_event_is_counted_once_and_resends_apart() {
+        let limiter = AdmissionLimiter::default();
+        let now = UnixTime::from_secs(1000);
+        let (one, two) = (key(1), key(2));
+        let listed: HashSet<DidNostr> = [one, two].into_iter().collect();
+        let event = StewardEvent {
+            steward: one,
+            id: EventId::from_bytes([0xee; 32]),
+            fresh_until: Some(UnixTime::from_secs(1059)),
+        };
+        let check = |e, at| limiter.check_steward(e, &listed, at, 2);
+        assert_eq!(check(event, now), Ok(()), "counted");
+        assert_eq!(check(event, now), Ok(()), "a resend");
+        assert_eq!(check(event, now), Ok(()), "a resend");
+        assert_eq!(check(event, now), Err(60), "the resend window is spent");
+        let stale = StewardEvent {
+            fresh_until: None,
+            ..fresh(two)
+        };
+        assert_eq!(check(stale, now), Err(60), "stale: a resend too");
+        assert_eq!(check(fresh(one), now), Ok(()), "steward one's own window");
+        assert_eq!(check(fresh(two), now), Ok(()), "steward two's, untouched");
+        let windows = limiter
+            .stewards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(windows[&one].counted.len(), 2, "two events remembered");
+        drop(windows);
+        // Past its last fresh second the event is forgotten.
+        let later = UnixTime::from_secs(1060);
+        assert_eq!(check(fresh(one), later), Ok(()), "a new window");
+        let windows = limiter
+            .stewards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!windows[&one].counted.contains_key(&event.id), "forgotten");
     }
 
     fn key(byte: u8) -> DidNostr {
