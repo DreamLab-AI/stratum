@@ -171,6 +171,10 @@ pub struct RecordedCreate {
     pub lease_deadline: UnixTime,
     /// `STRATUM_PERIOD`.
     pub period: u64,
+    /// `STRATUM_PERIOD_START`, when the request carried one.
+    pub period_start: Option<UnixTime>,
+    /// `STRATUM_PERIOD_END`, when the request carried one.
+    pub period_end: Option<UnixTime>,
     /// Whether a workspace was asked for.
     pub workspace: bool,
     /// The workspace mount asked for: the slot and the mode.
@@ -197,6 +201,7 @@ struct RunnerState {
     wipe: WipeBehaviour,
     delay: Duration,
     unreachable: bool,
+    stops_fail: bool,
     refuse_next: Option<(u16, String)>,
     calls: Vec<RunnerCall>,
     next_id: u64,
@@ -275,6 +280,7 @@ impl ScriptedRunner {
             wipe: WipeBehaviour::Ok(0),
             delay: Duration::ZERO,
             unreachable: false,
+            stops_fail: false,
             refuse_next: None,
             calls: Vec::new(),
             next_id: 0,
@@ -435,6 +441,20 @@ impl ScriptedRunner {
     /// Makes the runner reachable again after [`ScriptedRunner::go_down`].
     pub fn come_up(&self) {
         lock(&self.state).unreachable = false;
+    }
+
+    /// Makes every stop of one lease's container fail with 503
+    /// `daemon_unavailable`, leaving the container as it was: a container
+    /// that goes on running after its lease has ended, as one does while
+    /// the daemon cannot be reached or the stop has not yet taken effect.
+    /// The call is still recorded.
+    pub fn fail_stops(&self) {
+        lock(&self.state).stops_fail = true;
+    }
+
+    /// Makes stops work again after [`ScriptedRunner::fail_stops`].
+    pub fn allow_stops(&self) {
+        lock(&self.state).stops_fail = false;
     }
 
     /// Refuses the next call, whatever its route, with `status` and `code`.
@@ -913,6 +933,8 @@ fn record_create(request: &CreateRequest, state: &Mutex<RunnerState>) {
             env_names,
             lease_deadline: request.env.lease_deadline,
             period: request.env.period,
+            period_start: request.env.period_start,
+            period_end: request.env.period_end,
             workspace: request.workspace.is_some(),
             mount: request.workspace.clone(),
             not_after: request.not_after,
@@ -926,6 +948,14 @@ fn stop(lease: &str, state: &Mutex<RunnerState>) -> Answer {
     };
     record(state, RunnerCall::Stop(lease));
     let mut s = lock(state);
+    if s.stops_fail {
+        return refuse(
+            503,
+            codes::DAEMON_UNAVAILABLE,
+            "scripted: the stop did not take effect",
+            None,
+        );
+    }
     match s.containers.get_mut(&lease) {
         Some(model) => {
             if model.entry.state.may_run() {

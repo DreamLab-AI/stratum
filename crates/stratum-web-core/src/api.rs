@@ -217,7 +217,7 @@ impl Request {
     pub fn run(id: &InstallationId, operation_id: OperationId, period: u64) -> Self {
         let body = serde_json::to_vec(&RunRequest {
             operation_id,
-            period,
+            period: Some(period),
         })
         .expect("serde_json cannot fail on a string and an integer");
         Self::post_json(format!("/api/v1/installations/{id}/run"), body)

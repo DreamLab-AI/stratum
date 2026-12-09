@@ -21,7 +21,8 @@ use stratum_node_core::{
     ApplicationId, ApplicationState, ApplicationView, CatalogueEntry, ContainerPath,
     EnforcementParts, GrantState, ImageId, InstallationId, InstallationState, InstallationView,
     JobCounts, JobId, JobOutcome, JobState, JobView, KeyReason, KeyStatus, LeaseState, Manifest,
-    OfferedContainer, OfferedGrant, Sha256Digest, WorkspaceMode, WorkspaceSlotState, WorkspaceView,
+    OfferedContainer, OfferedGrant, ScheduleView, Sha256Digest, WorkspaceMode, WorkspaceSlotState,
+    WorkspaceView, CALENDAR_TZ_UTC,
 };
 use stratum_store as store;
 use stratum_work_wire::lease::LeaseId;
@@ -327,6 +328,19 @@ pub(crate) fn job_view(job: &store::Job) -> Result<JobView, Unmapped> {
         sha256: job.result_sha256().map(digest),
         length: job.result_length(),
         exit_code: job.exit_code(),
+        scheduled_for: job.scheduled_for(),
+    })
+}
+
+/// A stored installation's calendar schedule as its views show it; `None`
+/// for a manual or interval installation.
+pub(crate) fn schedule_view(installation: &store::Installation) -> Option<ScheduleView> {
+    installation.calendar().map(|cron| ScheduleView {
+        cron: cron.to_owned(),
+        tz: CALENDAR_TZ_UTC.to_owned(),
+        missed: installation.missed(),
+        paused: installation.schedule_paused(),
+        rev: installation.schedule_rev(),
     })
 }
 
@@ -358,6 +372,7 @@ pub(crate) fn installation_view(
         state: installation.state().to_wire()?,
         generation: installation.generation(),
         schedule_secs: installation.schedule_secs(),
+        schedule: schedule_view(installation),
         workspace: installation.workspace_mode().to_wire()?,
         app_did: installation.app_pk(),
         created_at: installation.created_at(),

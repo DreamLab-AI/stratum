@@ -11,7 +11,9 @@
 //! catalogue, installations and the grant record (`catalogue`), and jobs
 //! and leases (`jobs`). Step 3b-3 adds workspace slots (`slots`: E3b.28,
 //! E3b.29 and the slot transitions of E3b.30). Step 4e adds the schema 6
-//! migration and memory grants (`memory`: MG5 to MG8).
+//! migration and memory grants (`memory`: MG5 to MG8). Step 4f adds the
+//! schema 7 migration (`migration_v7`: SJ29) and calendar schedules with
+//! the fair limits (`schedules`: the store half of SJ6 to SJ25).
 
 mod app_keys;
 mod apply;
@@ -28,8 +30,10 @@ mod memory;
 mod migration;
 mod migration_v3;
 mod migration_v4;
+mod migration_v7;
 mod open;
 mod review_fixes;
 mod review_fixes_3b1;
+mod schedules;
 mod slots;
 mod snapshot;

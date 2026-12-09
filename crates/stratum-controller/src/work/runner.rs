@@ -13,7 +13,13 @@
 //!   launch that gave up, and is judged as a lost claim;
 //! - the earlier leases shown settled: container shown stopped and window
 //!   closed. E3b.19 makes a job's next attempt wait for both, on top of the
-//!   store's backoff.
+//!   store's backoff, and Step 4f makes the installation's next job wait
+//!   for them too;
+//! - the leases this process claimed. Only this process sends a create for
+//!   one of them, and it records every create whose outcome it does not
+//!   know, so a runner list can show such a lease's container stopped or
+//!   absent without the 30 s after the start that a lease claimed by an
+//!   earlier process needs.
 //!
 //! It is a field of the server's state (`AppInner::work_state`), made at
 //! each start, so a restart never inherits it.
@@ -41,6 +47,7 @@ use crate::server::App;
 #[derive(Debug, Default)]
 struct Facts {
     launching: HashSet<LeaseId>,
+    claimed: HashSet<LeaseId>,
     settled: HashSet<LeaseId>,
 }
 
@@ -58,7 +65,15 @@ impl WorkState {
     /// Marks `lease` as launching in this process. Called before its claim
     /// is committed, so no reconcile can see the claim without the mark.
     pub(crate) fn begin_launch(&self, lease: LeaseId) {
-        self.facts().launching.insert(lease);
+        let mut facts = self.facts();
+        facts.launching.insert(lease);
+        facts.claimed.insert(lease);
+    }
+
+    /// Whether this process claimed `lease` (or tried to): no earlier
+    /// process can have sent a create for it.
+    pub(crate) fn claimed_here(&self, lease: &LeaseId) -> bool {
+        self.facts().claimed.contains(lease)
     }
 
     /// The launch of `lease` is over (started, abandoned or refused).

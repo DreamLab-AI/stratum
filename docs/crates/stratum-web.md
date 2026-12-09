@@ -58,3 +58,7 @@ The committed bundle is checked against the source in two ways. `cargo test -p s
 - The address is rewritten with `history.replaceState`. If a browser refuses that call, the invitation stays in the address and the page carries on.
 - Focus returns to the same control after a redraw, with the caret at the end of a text field.
 - `getrandom` is a dependency only so that `k256`, reached through `stratum-node-core`, compiles for the browser.
+
+## Step 4f additions (slice 1)
+
+The installation list and the installation detail show a calendar schedule's text through `stratum_web_core::installation_schedule` where they showed the interval. The page does not set, pause or resume a schedule, and its manual run still asks for a period. The committed bundle was rebuilt for the shared types.

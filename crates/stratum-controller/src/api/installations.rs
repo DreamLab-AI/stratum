@@ -9,7 +9,8 @@
 //! | `GET /api/v1/installations/{id}` | one of them |
 //! | `GET /api/v1/installations/{id}/jobs` | its jobs, newest period first |
 //! | `POST /api/v1/installations/{id}/consent` | `pending_consent` → `active`, key enabled and confirmed |
-//! | `POST /api/v1/installations/{id}/run` | the job for one period |
+//! | `POST /api/v1/installations/{id}/run` | the job for one period; for a calendar installation, the current minute when none is named |
+//! | `POST /api/v1/installations/{id}/schedule` | sets, pauses or resumes a calendar schedule (Step 4f) |
 //! | `POST /api/v1/installations/{id}/withdraw` | → `withdrawn`, answered `enforcing` |
 //! | `POST /api/v1/installations/{id}/cleanup` | reports cleaned containers |
 //! | `POST /api/v1/installations/{id}/resume` | removes the key's `restore` reason |
@@ -48,11 +49,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
+use stratum_node_config::Config;
 use stratum_node_core::{
-    render_offered, Catalogue, CleanupRequest, CleanupResponse, ConsentRequest, ConsentResponse,
-    ContainerPath, CreateInstallationRequest, CreateInstallationResponse, DidNostr, ErrorCode,
-    GrantState, InstallationActionRequest, InstallationList, InstallationView, JobList,
-    MemberState, OfferedGrant, ResumeInstallationResponse, RunRequest, RunResponse, UnixTime,
+    render_offered, CalendarSchedule, Catalogue, CleanupRequest, CleanupResponse, ConsentRequest,
+    ConsentResponse, ContainerPath, CreateInstallationRequest, CreateInstallationResponse,
+    DidNostr, ErrorCode, GrantState, InstallationActionRequest, InstallationList, InstallationView,
+    JobList, Manifest, MemberState, MissedPolicy, OfferedGrant, ResumeInstallationResponse,
+    RunRequest, RunResponse, ScheduleAction, ScheduleRequest, ScheduleResponse, UnixTime,
     VerifiedRequest, WithdrawResponse, WorkspaceGrant, WorkspaceMode,
 };
 use stratum_signer::wire::CreateKeyRequest;
@@ -64,7 +67,7 @@ use stratum_store::{
 
 use super::context::{Mutating, RequestCtx};
 use super::error::{from_stored, json, json_bytes, stored_json, ApiError};
-use super::lifecycle::require_pods;
+use super::lifecycle::{check_node, require_pods};
 use super::{blocking, parse_body};
 use crate::convert::{self, ToWire, Unmapped};
 use crate::keysync::{self, PendingKeys};
@@ -213,9 +216,41 @@ fn installation_error(err: InstallationError) -> Refusal {
         InstallationError::MemberNotActive => {
             ApiError::forbidden("signer is not an active member in the installation's generation")
         }
-        InstallationError::InvalidSchedule => {
-            ApiError::bad_request("schedule_secs must be 0 or between 300 and 604800 seconds")
-        }
+        InstallationError::InvalidSchedule => ApiError::bad_request(
+            "schedule_secs must be 0 or between 300 and 604800 seconds, and 0 beside a calendar \
+             schedule",
+        ),
+        InstallationError::MemberLimit { limit, .. } => ApiError::coded(
+            ErrorCode::MEMBER_LIMIT,
+            format!(
+                "the member already holds {limit} installations that are active or waiting \
+                 for consent, the most this node allows"
+            ),
+        ),
+        InstallationError::ScheduleTooFrequent {
+            gap_secs,
+            floor_secs,
+        } => ApiError::coded(
+            ErrorCode::SCHEDULE_TOO_FREQUENT,
+            format!(
+                "the schedule's closest two runs are {gap_secs} s apart; this application on \
+                 this node needs at least {floor_secs} s"
+            ),
+        ),
+        InstallationError::ScheduleChangedTooOften { retry_at } => ApiError::coded(
+            ErrorCode::RATE_LIMITED,
+            format!(
+                "this installation's schedule has been changed {} times within an hour; the \
+                 next change is accepted at {} (seconds since the Unix epoch)",
+                stratum_store::SCHEDULE_CHANGES_PER_HOUR,
+                retry_at.as_secs()
+            ),
+        ),
+        InstallationError::ScheduleFixed => ApiError::coded(
+            ErrorCode::SCHEDULE_FIXED,
+            "the schedule cannot be what was asked: the installation has no calendar schedule \
+             to change, or the application allows only the skip policy on a calendar schedule",
+        ),
         InstallationError::InvalidTransition { from } => {
             ApiError::conflict(format!("installation is {}", from.as_str()))
         }
@@ -255,6 +290,10 @@ fn job_error(err: JobError) -> Refusal {
         JobError::ApplicationDisabled => ApiError::coded(
             ErrorCode::APPLICATION_UNAVAILABLE,
             "application is disabled",
+        ),
+        JobError::InstallationBusy => ApiError::conflict(
+            "a job of this installation is pending or running; an installation runs one job \
+             at a time",
         ),
         JobError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")
@@ -486,15 +525,13 @@ fn check_workspace(
     app: &App,
     store: &Store,
     request: &CreateInstallationRequest,
+    manifest: Option<&Manifest>,
 ) -> Result<(), Refusal> {
-    if let Some(application) = store.application(&request.application.to_hex())? {
-        let manifest = convert::manifest(application.manifest_json())?;
-        if request.workspace > manifest.workspace {
-            return Err(ApiError::bad_request(
-                "workspace is more than the application's manifest allows",
-            )
-            .into());
-        }
+    if manifest.is_some_and(|manifest| request.workspace > manifest.workspace) {
+        return Err(ApiError::bad_request(
+            "workspace is more than the application's manifest allows",
+        )
+        .into());
     }
     if request.workspace != WorkspaceMode::None
         && (app.runner().is_none() || store.workspace_slots()?.is_empty())
@@ -504,10 +541,65 @@ fn check_workspace(
     Ok(())
 }
 
+/// The bounds a schedule of an application is checked against (Step 4f):
+/// the larger of the node's `limits.job_min_interval_secs` and the
+/// manifest's `schedule.min_interval_secs` (the store adds the fixed
+/// 300 s), and whether the manifest forbids late runs. Both are read at
+/// each use, so a changed limit applies to the next request and to no
+/// installation already made.
+fn schedule_bounds(config: &Config, manifest: Option<&Manifest>) -> store::ScheduleBounds {
+    let schedule = manifest.and_then(|manifest| manifest.schedule);
+    store::ScheduleBounds {
+        min_gap_secs: config
+            .job_min_interval_secs()
+            .max(schedule.and_then(|s| s.min_interval_secs).unwrap_or(0)),
+        skip_only: schedule.is_some_and(|s| s.forbids_late_runs()),
+    }
+}
+
+/// The stored manifest of `application`, if the application exists.
+fn manifest_of(store: &Store, application: &str) -> Result<Option<Manifest>, Refusal> {
+    Ok(store
+        .application(application)?
+        .map(|application| convert::manifest(application.manifest_json()))
+        .transpose()?)
+}
+
+/// The calendar schedule a create asks for, with its policy: `schedule`
+/// excludes an interval, and `missed` goes with `schedule` only. A policy
+/// left out is `run_latest`, or `skip` where the manifest allows nothing
+/// else.
+fn requested_calendar(
+    request: &CreateInstallationRequest,
+    bounds: &store::ScheduleBounds,
+) -> Result<Option<store::NewCalendar>, Refusal> {
+    match (&request.schedule, request.missed) {
+        (Some(_), _) if request.schedule_secs != 0 => Err(ApiError::bad_request(
+            "schedule_secs and schedule exclude each other: an installation is on an interval \
+             or on a calendar",
+        )
+        .into()),
+        (None, Some(_)) => {
+            Err(ApiError::bad_request("missed goes with a calendar schedule only").into())
+        }
+        (None, None) => Ok(None),
+        (Some(schedule), missed) => Ok(Some(store::NewCalendar {
+            schedule: schedule.clone(),
+            missed: missed.unwrap_or(if bounds.skip_only {
+                MissedPolicy::Skip
+            } else {
+                MissedPolicy::RunLatest
+            }),
+        })),
+    }
+}
+
 /// The intent step of a create, under the owner and writer locks: the
 /// signature, the active member, the stored response by event ID, then
-/// the store's own replay lookup by operation ID, the workspace step, and
-/// the row with no key.
+/// the store's own replay lookup by operation ID, the workspace step, the
+/// schedule's shape, and the row with no key. The store applies the
+/// member's installation limit and the schedule's bounds in the
+/// transaction that makes the row.
 fn create_intent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Intent, Refusal> {
     let mut core = app.core();
     let verified = match ctx.authenticate_mutation(&core.store, now, require_active_member)? {
@@ -528,16 +620,23 @@ fn create_intent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Intent, R
     {
         return Ok(intent_from(stored));
     }
-    check_workspace(app, &core.store, &request)?;
+    let manifest = manifest_of(&core.store, &request.application.to_hex())?;
+    check_workspace(app, &core.store, &request, manifest.as_ref())?;
+    let config = core.runtime.running.config();
+    let bounds = store::InstallBounds {
+        max_per_member: u64::from(config.installations_per_tenant()),
+        schedule: schedule_bounds(config, manifest.as_ref()),
+    };
     let new = store::NewInstallation {
         id: random_id()?,
         application: request.application.to_hex(),
         schedule_secs: request.schedule_secs,
         workspace_mode: convert::store_workspace_mode(request.workspace)?,
+        calendar: requested_calendar(&request, &bounds.schedule)?,
     };
     let outcome = core
         .store
-        .create_installation(&mutation, &new, |installation| {
+        .create_installation(&mutation, &new, &bounds, |installation| {
             stored_json(
                 StatusCode::OK,
                 &CreatedIntent {
@@ -1013,8 +1112,42 @@ fn workspace_answer(
     }
 }
 
+/// The period a `run` names. A calendar installation's periods are minutes
+/// since the epoch, so a request without one means the current minute
+/// (Step 4f); every other installation must name its period. An
+/// installation that is not the signer's is left to the store, which
+/// refuses it without saying what kind it is.
+fn run_period(
+    store: &Store,
+    id: &str,
+    signer: DidNostr,
+    request: &RunRequest,
+    now: UnixTime,
+) -> Result<u64, Refusal> {
+    if let Some(period) = request.period {
+        return Ok(period);
+    }
+    match store.installation(id)? {
+        Some(installation) if installation.owner() == signer => {
+            if installation.calendar().is_some() {
+                Ok(CalendarSchedule::period_of(now))
+            } else {
+                Err(ApiError::bad_request(
+                    "period is required: only an installation on a calendar schedule can be \
+                     run for the current minute",
+                )
+                .into())
+            }
+        }
+        _ => Ok(0),
+    }
+}
+
 /// `POST /api/v1/installations/{id}/run`: the job for `period`, or the
-/// existing one for that period.
+/// existing one for that period. For a calendar installation `period` may
+/// be left out (the current minute), a run in the minute of a scheduled
+/// occurrence answers with that occurrence's job, and a run while another
+/// job of the installation is `pending` or `running` is 409.
 fn run_job(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let id = installation_in_path(ctx, "/run")?;
     let signer = signer_of(ctx, now)?;
@@ -1025,10 +1158,11 @@ fn run_job(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             Ok(posted) => posted,
             Err(stored) => return Ok(from_stored(stored)),
         };
+    let period = run_period(&core.store, &id, signer, &request, now)?;
     let new = store::NewJob {
         id: random_id()?,
         installation: id.clone(),
-        period: request.period,
+        period,
     };
     let outcome = core
         .store
@@ -1043,7 +1177,70 @@ fn run_job(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let fresh = matches!(outcome, Outcome::Fresh { .. });
     drop(core);
     if fresh {
-        tracing::info!(installation = %id, period = request.period, "run requested");
+        tracing::info!(installation = %id, period, "run requested");
+        app.work().wake(&WakeCause::Jobs);
+    }
+    Ok(from_stored(outcome.into_response()))
+}
+
+/// The change a schedule request asks for: `schedule` is required with
+/// `set`, and `schedule` and `missed` go with `set` only.
+fn schedule_change(request: ScheduleRequest) -> Result<store::ScheduleChange, Refusal> {
+    match (request.action, request.schedule, request.missed) {
+        (ScheduleAction::Set, Some(schedule), missed) => {
+            Ok(store::ScheduleChange::Set { schedule, missed })
+        }
+        (ScheduleAction::Set, None, _) => {
+            Err(ApiError::bad_request("schedule is required with the action set").into())
+        }
+        (ScheduleAction::Pause, None, None) => Ok(store::ScheduleChange::Pause),
+        (ScheduleAction::Resume, None, None) => Ok(store::ScheduleChange::Resume),
+        _ => Err(ApiError::bad_request("schedule and missed go with the action set only").into()),
+    }
+}
+
+/// `POST /api/v1/installations/{id}/schedule` (Step 4f): the owner sets,
+/// pauses or resumes the installation's calendar schedule. Every change
+/// raises the schedule's revision and sets its cursor to this node's time,
+/// so nothing that fell earlier runs; `set` is checked against the floor
+/// and the manifest as an install is. An installation of another member
+/// is 404, as one that does not exist; one made manual or on an interval
+/// is 409 `schedule_fixed`. The scheduler is woken, and looks at the new
+/// schedule on its next pass.
+fn schedule(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let id = installation_in_path(ctx, "/schedule")?;
+    let signer = signer_of(ctx, now)?;
+    let _owner = app.owners().blocking_lock(signer);
+    let mut core = app.core();
+    let Posted { mutation, request } =
+        match posted::<ScheduleRequest>(&core.store, ctx, now, |r| r.operation_id.clone())? {
+            Ok(posted) => posted,
+            Err(stored) => return Ok(from_stored(stored)),
+        };
+    check_node(app, &request.node)?;
+    let change = schedule_change(request)?;
+    let manifest = match core.store.installation(&id)? {
+        Some(installation) => manifest_of(&core.store, installation.application_id())?,
+        None => None,
+    };
+    let bounds = schedule_bounds(core.runtime.running.config(), manifest.as_ref());
+    let outcome = core
+        .store
+        .change_installation_schedule(&mutation, &id, &change, &bounds, |updated| {
+            match convert::schedule_view(updated) {
+                Some(schedule) => stored_json(StatusCode::OK, &ScheduleResponse { schedule }),
+                None => ApiError::internal(&"a changed schedule has no calendar").stored(),
+            }
+        })
+        .map_err(|err| match err {
+            // Not the signer's: the same answer as one that does not exist.
+            InstallationError::NotOwner => Refusal::Api(ApiError::not_found()),
+            other => installation_error(other),
+        })?;
+    let fresh = matches!(outcome, Outcome::Fresh { .. });
+    drop(core);
+    if fresh {
+        tracing::info!(installation = %id, owner = %signer, "calendar schedule changed");
         app.work().wake(&WakeCause::Jobs);
     }
     Ok(from_stored(outcome.into_response()))
@@ -1252,6 +1449,10 @@ async fn run_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     serve(app, ctx, run_job).await
 }
 
+async fn schedule_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, schedule).await
+}
+
 async fn withdraw_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     serve(app, ctx, withdraw).await
 }
@@ -1274,6 +1475,7 @@ pub(super) fn router() -> Router<App> {
         .route("/api/v1/installations/{id}/jobs", get(jobs_route))
         .route("/api/v1/installations/{id}/consent", post(consent_route))
         .route("/api/v1/installations/{id}/run", post(run_route))
+        .route("/api/v1/installations/{id}/schedule", post(schedule_route))
         .route("/api/v1/installations/{id}/withdraw", post(withdraw_route))
         .route("/api/v1/installations/{id}/cleanup", post(cleanup_route))
         .route("/api/v1/installations/{id}/resume", post(resume_route))

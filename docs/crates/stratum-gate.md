@@ -190,3 +190,7 @@ The list is `POD_RELAYED_FIELDS` in `src/handler.rs`. Names are compared whole a
 - **The member listener by name.** `--listen` takes a host name as well as an address (`GateOptions::with_listen_at`, `GateHandle::local_addrs`, `StartError::ListenUnresolved`). The Compose file passes `gate-member-listener`, an alias that exists on `gate-edge` alone, so the member listener is no longer reachable from `gate-pod` or `proxy-gate`.
 - **`stratum_gate::wire`.** The strict HTTP/1.1 reader and writer, the upstream exchange, the token buckets, the clocks, the four timeouts and `PodPath` are public in one documented module, which the pod proxy uses so that it parses a job exactly as the gate parses a remote caller. Nothing in it is a second copy.
 - The request log's documentation of the `tenant` route class still says Step 3b-1 forwards no tenant route.
+
+## Step 4f additions (slice 1)
+
+None to the source. `POST /api/v1/installations/<id>/schedule` is forwarded under the existing tenant route rule (`<id>/<action>`, `GET` or `POST`, a 64 KiB body); `tests/gate/tenant.rs` has a case for it (SJ11). The embedded web bundle was rebuilt.

@@ -180,7 +180,9 @@ fn seed(
                 application,
                 schedule_secs,
                 workspace_mode: stratum_store::WorkspaceMode::None,
+                calendar: None,
             },
+            &stratum_store::InstallBounds::UNBOUNDED,
             ok,
         )
         .expect("create installation");
@@ -717,35 +719,76 @@ fn e3b_19_a_lease_past_its_deadline_expires_and_the_job_backs_off() {
     assert!(view.leases.iter().all(|l| l.lease.to_hex() != lease.id()));
 }
 
-/// E3b.20: several ended periods give one job for the latest and `skipped`
-/// for the rest; the next period's job follows when it ends.
+/// E3b.20, as Step 4f changed it (`docs/expectations/step-4f.md`, SJ40):
+/// several ended periods give one job for the latest and one
+/// `schedule.missed` record for the rest, with no `skipped` row each;
+/// while that job is in progress the next ended period makes no job; and
+/// its job follows once the first has ended.
 #[test]
-fn e3b_20_the_latest_ended_period_runs_and_earlier_ones_are_skipped() {
+fn e3b_20_the_latest_ended_period_runs_and_the_next_waits_for_it() {
     let work = work_node();
     let signer_admin = work.volume.signer_admin.clone();
     let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xa6, 0xb6, 300);
+    let mut proxy = work.scripted_proxy(1);
+    proxy.poll(0).expect("the proxy polls");
     let jobs = |node: &Node| node.store().jobs_of(&seeded.installation).expect("jobs");
     let activated = node_activation(&work.node, &seeded);
     let anchor = activated - activated % 300;
     // Move to 10 s past the end of period 3: periods 0 to 3 have ended.
     work.node.clock.set(anchor + 4 * 300 + 10);
-    wait_for("the period jobs", ACT, || jobs(&work.node).len() == 4);
+    wait_for("the period job", ACT, || !jobs(&work.node).is_empty());
     std::thread::sleep(Duration::from_secs(2));
     let all = jobs(&work.node);
-    assert_eq!(all.len(), 4, "one job per ended period, no more");
-    for job in &all {
-        if job.period() == 3 {
-            assert_ne!(job.state(), JobState::Skipped, "the latest runs");
-        } else {
-            assert_eq!(job.state(), JobState::Skipped, "period {}", job.period());
-        }
-    }
-    assert_eq!(audit_count(&work.node, action::JOB_SKIPPED), 3);
-    work.node.clock.advance(300);
+    assert_eq!(all.len(), 1, "one job, for the latest ended period");
+    assert_eq!(all[0].period(), 3, "the latest runs");
+    assert_eq!(
+        audit_count(&work.node, action::JOB_SKIPPED),
+        0,
+        "no row for a passed-over period"
+    );
+    let missed: Vec<_> = work
+        .node
+        .store()
+        .audit_entries(0, 1_000_000)
+        .expect("audit")
+        .iter()
+        .filter(|e| e.record().action() == action::SCHEDULE_MISSED)
+        .map(|e| e.record().detail().clone())
+        .collect();
+    assert_eq!(missed.len(), 1, "one record for the three passed over");
+    assert_eq!(missed[0]["count"], "3", "count");
+    assert_eq!(missed[0]["first_period"], "0", "first period");
+    assert_eq!(missed[0]["last_period"], "2", "last period");
+    assert_eq!(missed[0]["reason"], "downtime", "reason");
+    assert_eq!(missed[0]["target"], seeded.installation, "the installation");
+
+    // Period 4 ends while the job of period 3 is running: no job is made
+    // for it. (The lease runs until 300 s after its claim, so the clock
+    // stops short of that.)
+    let first = all[0].id().to_owned();
+    let lease = until_started(&work, &mut proxy, &first);
+    work.node.clock.set(anchor + 5 * 300);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        jobs(&work.node).len(),
+        1,
+        "no job behind the one in progress"
+    );
+
+    // It ends: the job of period 4 follows, and nothing was passed over.
+    let lease_id: LeaseId = lease.id().parse().expect("lease id");
+    proxy
+        .report(&report(lease_id, "reports/x-3.json"))
+        .expect("the result is recorded");
     wait_for("the next period's job", ACT, || {
         jobs(&work.node).iter().any(|j| j.period() == 4)
     });
-    assert_eq!(jobs(&work.node).len(), 5);
+    assert_eq!(jobs(&work.node).len(), 2, "two jobs, one after the other");
+    assert_eq!(
+        audit_count(&work.node, action::SCHEDULE_MISSED),
+        1,
+        "no second record"
+    );
 }
 
 /// The activation time of `seeded`'s installation.
@@ -761,13 +804,25 @@ fn node_activation(node: &Node, seeded: &Seeded) -> u64 {
 
 /// `runner.max_concurrent_jobs` (default 4) is counted from current leases
 /// at claim: five eligible jobs give four claims while none can start.
+///
+/// Repaired for Step 4f (SJ18, SJ19; `docs/expectations/step-4f.md`,
+/// "Changes to earlier contracts"). The five jobs were five periods of one
+/// installation of one member, which no longer run together: an
+/// installation holds one current lease, and a member two by default. They
+/// are now one job each of five installations, with
+/// `runner.max_concurrent_jobs_per_tenant` raised above the node's bound,
+/// so that the node's bound is still the one this test meets.
 #[test]
 fn e3b_19_max_concurrent_jobs_bounds_the_claims() {
     let work = work_node();
     let signer_admin = work.volume.signer_admin.clone();
-    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xa7, 0xb7, 0);
-    for period in 1..=5 {
-        job(&work.node, &seeded, period);
+    apply_config(
+        &work.node,
+        &json!([{"path": "runner.max_concurrent_jobs_per_tenant", "value": 8}]),
+    );
+    for n in 0..5_u8 {
+        let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xa7, 0xb0 + n, 0);
+        job(&work.node, &seeded, u64::from(n) + 1);
     }
     wait_for("four claims", ACT, || {
         work.node.store().current_lease_count().expect("count") == 4
@@ -940,6 +995,7 @@ fn claim_directly(node: &Node, job: &str, lease: u8) -> String {
                 deadline: UnixTime::from_secs(now.as_secs() + 3_600),
                 now,
                 max_current: 4,
+                max_current_per_member: 4,
             },
         )
         .expect("claim");

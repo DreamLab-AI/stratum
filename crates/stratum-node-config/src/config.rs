@@ -80,6 +80,9 @@ pub struct Config {
     job_max_timeout_secs: u64,
     max_concurrent_jobs: u32,
     workspace_bytes_per_tenant: u64,
+    installations_per_tenant: u32,
+    job_min_interval_secs: u64,
+    max_concurrent_jobs_per_tenant: u32,
 }
 
 impl Config {
@@ -123,6 +126,9 @@ impl Config {
             job_max_timeout_secs: v.u64("limits.job_max_timeout_secs")?,
             max_concurrent_jobs: v.u32("runner.max_concurrent_jobs")?,
             workspace_bytes_per_tenant: v.u64("limits.workspace_bytes_per_tenant")?,
+            installations_per_tenant: v.u32("limits.installations_per_tenant")?,
+            job_min_interval_secs: v.u64("limits.job_min_interval_secs")?,
+            max_concurrent_jobs_per_tenant: v.u32("runner.max_concurrent_jobs_per_tenant")?,
         })
     }
 
@@ -345,6 +351,41 @@ impl Config {
     /// ```
     pub fn workspace_bytes_per_tenant(&self) -> u64 {
         self.workspace_bytes_per_tenant
+    }
+
+    /// Returns `limits.installations_per_tenant`, `1..=1024`: the most
+    /// installations one member may hold that are `pending_consent` or
+    /// `active`. Checked when an installation is created.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_config::{schema, ConfigDocument};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let seed = ConfigDocument::parse(&schema().seed_text())?;
+    /// assert_eq!(seed.config().installations_per_tenant(), 16);
+    /// assert_eq!(seed.config().job_min_interval_secs(), 300);
+    /// assert_eq!(seed.config().max_concurrent_jobs_per_tenant(), 2);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn installations_per_tenant(&self) -> u32 {
+        self.installations_per_tenant
+    }
+
+    /// Returns `limits.job_min_interval_secs`, `300..=31536000`: the
+    /// smallest gap between two scheduled runs of one installation that
+    /// the node accepts at install and at a schedule change.
+    pub fn job_min_interval_secs(&self) -> u64 {
+        self.job_min_interval_secs
+    }
+
+    /// Returns `runner.max_concurrent_jobs_per_tenant`, `1..=256`: the
+    /// most current leases one member may hold, counted in the claim
+    /// transaction beside [`max_concurrent_jobs`](Self::max_concurrent_jobs).
+    pub fn max_concurrent_jobs_per_tenant(&self) -> u32 {
+        self.max_concurrent_jobs_per_tenant
     }
 
     /// Returns `true` when a pod of `pod_bytes` bytes is over quota: the

@@ -53,12 +53,22 @@
 //!   [`ImageId`], [`ContainerPath`], [`MilliCpus`] and [`JobLimits`] are its
 //!   parts. [`render_offered`] renders the [`OfferedGrant`], the WAC
 //!   authorisations a member consents to, byte for byte as the controller
-//!   stores them. [`Schedule`] does the period arithmetic. The tenant and
+//!   stores them. [`Schedule`] does the period arithmetic of an interval
+//!   schedule. The tenant and
 //!   administrator route bodies, the identifiers ([`ApplicationId`],
 //!   [`InstallationId`], [`JobId`]), the states and the
 //!   [`EnforcementParts`] of a withdrawal or suspension are in the same
 //!   group, and [`DirectoryAppKey`] is the gate directory's `app_keys`
 //!   entry.
+//! - **Calendar schedules (Step 4f).** [`CalendarSchedule`] is a restricted
+//!   five-field cron read in UTC: [`CalendarSchedule::latest_at_or_before`],
+//!   [`CalendarSchedule::next_after`] and
+//!   [`CalendarSchedule::min_gap_secs`] are what a scheduler and a client's
+//!   preview need, and each refusal names its [`CalendarRule`].
+//!   [`MissedPolicy`] says what becomes of occurrences that passed while
+//!   nothing could run, [`ManifestSchedule`] is the bound an application's
+//!   author sets, and [`ScheduleRequest`] is the body that sets, pauses or
+//!   resumes a schedule.
 //! - **Workspace slots (Step 3b-3).** [`SlotListResponse`] and [`SlotEntry`]
 //!   show the administrator each slot's state, owner, sizes, quarantine
 //!   ([`QuarantineView`], [`MarkerView`]) and the runner's last report
@@ -117,6 +127,7 @@
 //! ```
 
 mod admission;
+mod calendar;
 mod claim;
 mod did;
 mod directory;
@@ -144,6 +155,11 @@ pub use admission::{
     DirectoryMemberState, MemberState, ParseAdmissionError, ParseMemberStateError,
     ADMISSION_CLAIM_PURPOSE, ADMISSION_NOTICE_V1,
 };
+pub use calendar::{
+    calendar_time_text, CalendarError, CalendarField, CalendarRule, CalendarSchedule, MissedPolicy,
+    Occurrences, ParseMissedPolicyError, CALENDAR_TZ_UTC, MAX_CALENDAR_TEXT_BYTES,
+    MAX_CALENDAR_TIME, MIN_CALENDAR_GAP_SECS, MISSED_COUNT_CAP, MISSED_GRACE_SECS,
+};
 pub use claim::{CheckClaimError, ClaimBody, ClaimFields, ParseClaimError, CLAIM_BODY_VERSION};
 pub use did::{DidNostr, ParseDidError};
 pub use directory::DirectoryAppKey;
@@ -169,13 +185,15 @@ pub use installations::{
     EnforcementParts, GrantState, InstallationActionRequest, InstallationId, InstallationList,
     InstallationState, InstallationView, JobCounts, JobId, JobList, JobOutcome, JobState, JobView,
     KeyReason, KeyStatus, KeysPart, LeaseState, ResumeInstallationResponse, RunRequest,
-    RunResponse, WithdrawResponse, WorkPart, WorkspaceGrant, WorkspaceSlotState, WorkspaceView,
+    RunResponse, ScheduleAction, ScheduleRequest, ScheduleResponse, ScheduleView, WithdrawResponse,
+    WorkPart, WorkspaceGrant, WorkspaceSlotState, WorkspaceView,
 };
 pub use manifest::{
     AclMode, ContainerGrant, ContainerPath, ContainerPathError, ImageId, JobCeilings, JobLimits,
-    Manifest, ManifestError, ManifestLimits, ManifestProfile, ManifestRule, MilliCpus,
-    ParseImageIdError, ParseNameError, PodMethod, ValidManifest, WorkspaceMode, MAX_CONTAINERS,
-    MAX_LABEL_CHARS, MEMORY_STEP_BYTES, MIN_MEMORY_BYTES, MIN_TIMEOUT_SECS,
+    Manifest, ManifestError, ManifestLimits, ManifestProfile, ManifestRule, ManifestSchedule,
+    MilliCpus, ParseImageIdError, ParseNameError, PodMethod, ValidManifest, WorkspaceMode,
+    MAX_CONTAINERS, MAX_LABEL_CHARS, MAX_MANIFEST_SCHEDULE_INTERVAL_SECS, MEMORY_STEP_BYTES,
+    MIN_MEMORY_BYTES, MIN_TIMEOUT_SECS,
 };
 pub use members::{
     ArchiveResponse, Enforcement, MemberActionRequest, MemberView, ParseRemovalArchiveError,

@@ -14,7 +14,7 @@ use std::time::Duration;
 use rusqlite::types::Value;
 use stratum_node_core::{DidNostr, InvitationId, MemberState, UnixTime};
 use stratum_store::{
-    action, Actor, Admission, ArchivePolicy, AuditRecord, Consented, ExpiryCause,
+    action, Actor, Admission, ArchivePolicy, AuditRecord, Consented, ExpiryCause, InstallBounds,
     InstallationError, InstallationKey, InstallationState, Intake, InvitationError,
     InvitationState, JobError, JobResult, JobState, LeaseState, MarkerIdentity, Mutation,
     NewInstallation, NewInvitation, NewJob, Outcome, OwnerRecord, PodData, PurgeError, Quarantine,
@@ -148,7 +148,9 @@ impl Node {
                     application,
                     schedule_secs: 300,
                     workspace_mode: mode,
+                    calendar: None,
                 },
+                &InstallBounds::UNBOUNDED,
                 ok,
             )
             .expect("create installation");

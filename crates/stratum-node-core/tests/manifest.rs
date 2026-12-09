@@ -462,3 +462,124 @@ fn e3b_5_cpus_round_trips_as_a_decimal_without_floating_point_after_parsing() {
         assert_eq!(cpus.nano_cpus(), u64::from(milli) * 1_000_000, "NanoCpus");
     }
 }
+
+// ---------------------------------------------------------------- SJ5
+
+/// SJ5: a manifest without `schedule` validates and serialises exactly as
+/// at alpha.12. The pinned text is the alpha.12 serialisation of `base()`.
+#[test]
+fn sj5_a_manifest_without_schedule_serialises_as_at_alpha_12() {
+    let valid = ValidManifest::from_value(&base(), &JobCeilings::DEFAULT).expect("valid");
+    assert_eq!(valid.manifest().schedule, None, "no schedule member");
+    let pinned = format!(
+        r#"{{"name":"report","version":"1.0.0","image_id":"{}","profile":"job","containers":[{{"path":"reports-input/","modes":["Read"],"operations":["GET","HEAD"]}},{{"path":"reports/","modes":["Read","Write"],"operations":["GET","HEAD","PUT"]}}],"workspace":"none","max_body_bytes":65536,"limits":{{"cpus":1.5,"memory_bytes":268435456,"pids":64,"tmp_bytes":16777216,"timeout_secs":300}}}}"#,
+        image()
+    );
+    assert_eq!(valid.to_json(), pinned, "the alpha.12 bytes");
+    let back = ValidManifest::parse(pinned.as_bytes(), &JobCeilings::DEFAULT).expect("parses");
+    assert_eq!(back, valid, "and reads back");
+}
+
+#[test]
+fn sj5_a_manifest_may_carry_a_floor_and_forbid_late_runs() {
+    use stratum_node_core::MissedPolicy;
+
+    let m = with(|m| m["schedule"] = json!({"min_interval_secs": 3600, "missed": "skip"}));
+    let valid = ValidManifest::from_value(&m, &JobCeilings::DEFAULT).expect("valid");
+    let schedule = valid.manifest().schedule.expect("schedule");
+    assert_eq!(schedule.min_interval_secs, Some(3600), "floor");
+    assert_eq!(schedule.missed, Some(MissedPolicy::Skip), "policy");
+    assert!(schedule.forbids_late_runs(), "late runs forbidden");
+    assert!(
+        valid
+            .to_json()
+            .ends_with(r#","schedule":{"min_interval_secs":3600,"missed":"skip"}}"#),
+        "serialised after limits: {}",
+        valid.to_json()
+    );
+    let back =
+        ValidManifest::parse(valid.to_json().as_bytes(), &JobCeilings::DEFAULT).expect("parses");
+    assert_eq!(back, valid, "round trip");
+
+    for (schedule, floor, late) in [
+        (json!({}), None, false),
+        (json!({"min_interval_secs": 300}), Some(300), false),
+        (
+            json!({"min_interval_secs": 31_536_000}),
+            Some(31_536_000),
+            false,
+        ),
+        (json!({"missed": "skip"}), None, true),
+    ] {
+        let m = with(|m| m["schedule"] = schedule.clone());
+        let valid = ValidManifest::from_value(&m, &JobCeilings::DEFAULT)
+            .unwrap_or_else(|e| panic!("{schedule} must be valid: {e}"));
+        let got = valid.manifest().schedule.expect("schedule");
+        assert_eq!(got.min_interval_secs, floor, "floor of {schedule}");
+        assert_eq!(got.forbids_late_runs(), late, "policy of {schedule}");
+    }
+}
+
+#[test]
+fn sj5_schedule_refusals_name_their_rule_and_member() {
+    for (schedule, rule, field) in [
+        (
+            json!({"min_interval_secs": 299}),
+            ManifestRule::ScheduleInterval,
+            "schedule.min_interval_secs",
+        ),
+        (
+            json!({"min_interval_secs": 0}),
+            ManifestRule::ScheduleInterval,
+            "schedule.min_interval_secs",
+        ),
+        (
+            json!({"min_interval_secs": 31_536_001}),
+            ManifestRule::ScheduleInterval,
+            "schedule.min_interval_secs",
+        ),
+        (
+            json!({"min_interval_secs": "hourly"}),
+            ManifestRule::WrongType,
+            "schedule.min_interval_secs",
+        ),
+        (
+            json!({"missed": "run_latest"}),
+            ManifestRule::ScheduleMissed,
+            "schedule.missed",
+        ),
+        (
+            json!({"missed": "never"}),
+            ManifestRule::ScheduleMissed,
+            "schedule.missed",
+        ),
+        (
+            json!({"missed": true}),
+            ManifestRule::WrongType,
+            "schedule.missed",
+        ),
+        (
+            json!({"cron": "* * * * *"}),
+            ManifestRule::UnknownMember,
+            "schedule.cron",
+        ),
+        (json!("hourly"), ManifestRule::WrongType, "schedule"),
+    ] {
+        let m = with(|m| m["schedule"] = schedule.clone());
+        assert_eq!(
+            refused(&m),
+            (rule, field.to_owned()),
+            "refusal of {schedule}"
+        );
+    }
+    assert_eq!(
+        ManifestRule::ScheduleInterval.as_str(),
+        "schedule_interval",
+        "name"
+    );
+    assert_eq!(
+        ManifestRule::ScheduleMissed.as_str(),
+        "schedule_missed",
+        "name"
+    );
+}

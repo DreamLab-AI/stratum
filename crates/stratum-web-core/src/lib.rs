@@ -40,7 +40,7 @@ pub use files::{
     NameProblem, PreviewKind, HASH_CHUNK_BYTES, MAX_DOWNLOAD_BYTES, MAX_PREVIEW_IMAGE_BYTES,
     MAX_PREVIEW_TEXT_BYTES, MAX_UPLOAD_BYTES,
 };
-pub use format::{bytes, schedule, short_key, utc};
+pub use format::{bytes, installation_schedule, schedule, short_key, utc};
 pub use join::{
     check_notice, check_operation, parse_invitation, parse_operation, InvitationProblem, Notice,
     NoticeProblem, Operation, OperationProblem,

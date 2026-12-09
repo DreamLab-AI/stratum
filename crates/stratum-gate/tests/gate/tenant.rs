@@ -158,6 +158,54 @@ async fn e3b_6_an_active_members_tenant_routes_are_forwarded_with_three_headers(
     );
 }
 
+/// SJ11 (Step 4f): the schedule route is forwarded under the tenant route
+/// rule as it stands, target and body as sent, with no change to the gate:
+/// `/api/v1/installations/<id>/schedule` is one more `<action>`. The rule
+/// stays exact: a suspended member is refused before forwarding, and an
+/// extra segment or a query is not a tenant route.
+#[tokio::test]
+async fn sj11_the_schedule_route_is_forwarded_under_the_existing_tenant_rule() {
+    let h = harness().await;
+    let target = format!("{INSTALLATION}/schedule");
+    let body = br#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"s-1","action":"set","schedule":{"cron":"30 6 * * 1-5","tz":"UTC"},"missed":"skip"}"#;
+    let r = post(&h, &h.a, &target, body).await;
+    assert_eq!(r.status, 200, "forwarded");
+    assert_eq!(
+        r.body, br#"{"ok":true}"#,
+        "the controller's answer is relayed"
+    );
+    let got = h.controller.tenant_requests();
+    assert_eq!(got.len(), 1, "it reached tenant.sock once");
+    assert_eq!(got[0].method, "POST", "method as sent");
+    assert_eq!(got[0].uri, target, "target as sent");
+    assert_eq!(got[0].body, body, "body as sent, byte for byte");
+    let mut names: Vec<&str> = got[0]
+        .headers
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .filter(|n| *n != "host" && *n != "connection")
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["authorization", "content-length", "content-type"],
+        "three headers only"
+    );
+
+    // Not forwarded: a suspended member, an extra segment, a query.
+    let r = post(&h, &key(SUSPENDED), &target, body).await;
+    assert_eq!(r.status, 403, "a suspended member is refused at the gate");
+    for not_a_route in [format!("{target}/pause"), format!("{target}?action=pause")] {
+        let r = post(&h, &h.a, &not_a_route, body).await;
+        assert_ne!(r.status, 200, "{not_a_route}: not a tenant route");
+    }
+    assert_eq!(
+        h.controller.tenant_requests().len(),
+        1,
+        "nothing else reached tenant.sock"
+    );
+}
+
 /// E3b.6: before forwarding, an application key is 403 `app_forbidden` on
 /// either listener, a suspended member 403 `suspended`, and a provisioned
 /// or unknown key, or a request with no well-formed signature, 403;

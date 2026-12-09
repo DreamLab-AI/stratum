@@ -1,4 +1,6 @@
-//! Text forms of sizes, times and keys.
+//! Text forms of sizes, times, keys and schedules.
+
+use stratum_node_core::{MissedPolicy, ScheduleView};
 
 /// Writes a byte count with a binary unit: `0 B`, `1.5 KiB`, `50 MiB`.
 ///
@@ -120,9 +122,153 @@ pub fn schedule(secs: u64) -> String {
     format!("every {count} {unit}{plural}")
 }
 
+/// Writes the schedule of an installation as its view gives it: a calendar
+/// schedule's own text where it has one (Step 4f), read in the zone the
+/// node names, with what the member should know beside it; otherwise the
+/// interval, as [`schedule`] writes it.
+///
+/// The five fields are shown as the member wrote them, never reworded: a
+/// paraphrase of a cron line that was wrong would mislead more than the
+/// line itself.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{MissedPolicy, ScheduleView};
+/// use stratum_web_core::installation_schedule;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let weekdays = ScheduleView::new(&"30 6 * * 1-5".parse()?, MissedPolicy::RunLatest);
+/// assert_eq!(installation_schedule(0, Some(&weekdays)), "30 6 * * 1-5 (UTC)");
+/// let paused = ScheduleView { paused: true, missed: MissedPolicy::Skip, ..weekdays };
+/// assert_eq!(
+///     installation_schedule(0, Some(&paused)),
+///     "30 6 * * 1-5 (UTC), never run late, paused",
+/// );
+/// assert_eq!(installation_schedule(3600, None), "every 1 hour");
+/// assert_eq!(installation_schedule(0, None), "manual only");
+/// # Ok(())
+/// # }
+/// ```
+pub fn installation_schedule(schedule_secs: u64, calendar: Option<&ScheduleView>) -> String {
+    let Some(calendar) = calendar else {
+        return schedule(schedule_secs);
+    };
+    let mut text = format!("{} ({})", calendar.cron, calendar.tz);
+    if calendar.missed == MissedPolicy::Skip {
+        text.push_str(", never run late");
+    }
+    if calendar.paused {
+        text.push_str(", paused");
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SJ34: the front page shows a calendar schedule's text where it
+    /// showed an interval.
+    #[test]
+    fn sj34_a_calendar_schedule_is_shown_as_its_own_text_where_an_interval_was() {
+        let view = |cron: &str, missed, paused| ScheduleView {
+            cron: cron.to_owned(),
+            tz: "UTC".to_owned(),
+            missed,
+            paused,
+            rev: 1,
+        };
+        for (calendar, text) in [
+            (
+                view("*/5 * * * *", MissedPolicy::RunLatest, false),
+                "*/5 * * * * (UTC)",
+            ),
+            (
+                view("30 6 * * 1-5", MissedPolicy::Skip, false),
+                "30 6 * * 1-5 (UTC), never run late",
+            ),
+            (
+                view("0 0 1 * *", MissedPolicy::RunLatest, true),
+                "0 0 1 * * (UTC), paused",
+            ),
+            (
+                view("0 0 1 * *", MissedPolicy::Skip, true),
+                "0 0 1 * * (UTC), never run late, paused",
+            ),
+        ] {
+            // The interval beside a calendar is always 0 and is not shown.
+            assert_eq!(
+                installation_schedule(0, Some(&calendar)),
+                text,
+                "{calendar:?}"
+            );
+        }
+        // A zone a newer node accepts is shown as the node names it.
+        let zoned = ScheduleView {
+            tz: "Europe/London".to_owned(),
+            ..view("30 6 * * *", MissedPolicy::RunLatest, false)
+        };
+        assert_eq!(
+            installation_schedule(0, Some(&zoned)),
+            "30 6 * * * (Europe/London)",
+            "the zone the node names"
+        );
+        // Without a calendar the interval is shown exactly as before.
+        for secs in [0, 300, 3600, 86_400, 90] {
+            assert_eq!(
+                installation_schedule(secs, None),
+                schedule(secs),
+                "{secs} s"
+            );
+        }
+    }
+
+    /// SJ34: a view as the controller serialises it, with and without a
+    /// calendar schedule, gives the text the page shows.
+    #[test]
+    fn sj34_the_text_comes_from_the_installation_view_as_the_node_sends_it() {
+        let view = |extra: serde_json::Value| -> stratum_node_core::InstallationView {
+            let mut body = serde_json::json!({
+                "installation": "01".repeat(16),
+                "application": "07".repeat(16),
+                "owner": format!("did:nostr:{}", "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"),
+                "state": "active",
+                "generation": 1,
+                "schedule_secs": 0,
+                "workspace": "none",
+                "app_did": null,
+                "created_at": 1_700_000_000,
+                "activated_at": 1_700_000_100,
+                "withdrawn_at": null,
+                "key_reasons": [],
+                "grant": "consented",
+                "cleanup_pending": [],
+                "enforcement": null,
+                "jobs": {"pending": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0, "conflict": 0, "skipped": 0},
+            });
+            if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+                for (name, value) in extra {
+                    body.insert(name.clone(), value.clone());
+                }
+            }
+            serde_json::from_value(body).expect("an installation view")
+        };
+        let calendar = view(serde_json::json!({
+            "schedule": {"cron": "30 6 * * 1-5", "tz": "UTC", "missed": "run_latest", "paused": false, "rev": 3},
+        }));
+        assert_eq!(
+            installation_schedule(calendar.schedule_secs, calendar.schedule.as_ref()),
+            "30 6 * * 1-5 (UTC)",
+            "a calendar installation"
+        );
+        let interval = view(serde_json::json!({"schedule_secs": 300}));
+        assert_eq!(
+            installation_schedule(interval.schedule_secs, interval.schedule.as_ref()),
+            "every 5 minutes",
+            "an interval installation, as an alpha.12 node sends it"
+        );
+    }
 
     #[test]
     fn sizes_round_down_to_one_decimal() {

@@ -44,7 +44,7 @@ A proposal is untrusted. It may set only these fields:
 - `node.name`
 - `membership.max_tenants`, `membership.invitations_enabled`, `membership.invitation_ttl_secs`, `membership.removal_grace_days`
 - every `limits.*` field
-- `runner.max_concurrent_jobs`
+- `runner.max_concurrent_jobs` and `runner.max_concurrent_jobs_per_tenant`
 
 It may not set `node.canonical_origin`, `listen.address`, `storage.state_dir`, `storage.backup_dir`, `backup.age_recipients`, `secrets.pod_admin_key_ref` or `federation.egress_enabled`. Those decide who the node is, where it listens and stores, who can read its backups and whether it talks to other nodes. The model can still advise you on them; you set them with `stratum config apply --set`.
 

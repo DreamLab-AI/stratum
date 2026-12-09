@@ -539,6 +539,14 @@ impl Store {
     /// response stored. The suspension number is kept, so a later
     /// suspension gets the next number.
     ///
+    /// For a member who returns to `active`, each calendar schedule they
+    /// hold (Step 4f) is brought up to the request's time in the same
+    /// transaction: the occurrences that fell during the suspension are
+    /// counted in one `schedule.missed` record (reason `suspended`) and the
+    /// cursor is left so that the scheduler's next pass makes at most one
+    /// job, for the latest of them, where the installation's policy allows
+    /// it.
+    ///
     /// # Errors
     ///
     /// As for [`suspend_member`](Self::suspend_member);
@@ -597,6 +605,9 @@ impl Store {
                 .map(stratum_node_core::OperationId::as_str),
             bound.now(),
         )?;
+        if updated.state() == MemberState::Active {
+            crate::schedule::after_owner_resumed(&tx, did, current.generation(), bound.now())?;
+        }
         let response = respond(&updated);
         mutation::record(&tx, &bound, action::MEMBER_RESUMED, &response)?;
         tx.commit()?;

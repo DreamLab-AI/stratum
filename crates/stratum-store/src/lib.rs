@@ -33,6 +33,7 @@
 //! | `federation_peer`, `federation_outbox`, `federation_inbox` | Since schema 5 (Step 4a). Trusted peer nodes, the durable outbox of wrapped messages and the inbox, deduplicated by sender, recipient and rumor ID. |
 //! | `memory_grant` | Since schema 6 (Step 4e). A member's grant of read access to named memory namespaces for one principal on one trusted peer, with the signed request that made it; at most one `active` row per grantor, peer and grantee. See [Step 4e](#step-4e-memory-grants). |
 //! | `memory_request_seen`, `memory_remote_request` | Since schema 6. The event IDs of federated memory requests already executed, and the requests this node's members have sent with their answers. Both are pruned. |
+//! | `installation` (schedule columns), `job.scheduled_for` | Since schema 7 (Step 4f, slice 1). A calendar schedule's five fields, its missed-run policy, pause flag, cursor and revision, and the window its changes are counted in; and the occurrence a scheduled job was made for. See [`Store::consider_calendar`]. Schema 7 also indexes the current leases, a job's leases, an installation's leases, and the jobs that are `pending` or in progress, which the scheduler reads every second. |
 //!
 //! # Schema versions
 //!
@@ -40,8 +41,9 @@
 //! version 3 adds generations, suspension, removal, purge and the quota flag;
 //! version 4 adds the Step 3b catalogue, installations, grants, application
 //! keys, jobs, leases and workspace slots; version 5 adds federation peers,
-//! the outbox and the inbox; version 6 ([`DB_SCHEMA_VERSION`]) adds memory
-//! grants. [`Store::open`]
+//! the outbox and the inbox; version 6 adds memory grants; version 7
+//! ([`DB_SCHEMA_VERSION`]) adds calendar schedules and the scheduler's
+//! indexes, and nothing for the later slices of Step 4f. [`Store::open`]
 //! (or [`Store::open_with_grace`]) migrates an older file in one immediate
 //! transaction that also appends one `store.migrated` audit record, leaving
 //! every earlier audit
@@ -97,7 +99,8 @@
 //! controller records the key the signer made and the offered grant
 //! ([`Store::attach_installation_key`]); the member consents, withdraws,
 //! reports cleanup and resumes after a restore. The scheduler and the
-//! member create jobs ([`Store::create_job`], [`Store::run_installation`]);
+//! member create jobs ([`Store::consider_interval`],
+//! [`Store::consider_calendar`], [`Store::run_installation`]);
 //! the controller claims, starts, ends and expires leases and records
 //! results ([`Store::claim_lease`], [`Store::start_lease`],
 //! [`Store::record_result`], [`Store::end_lease_without_result`],
@@ -276,6 +279,9 @@ mod lifecycle;
 mod membership;
 mod memory;
 mod mutation;
+#[cfg(test)]
+mod plans;
+mod schedule;
 mod schema;
 mod slot;
 mod snapshot;
@@ -289,10 +295,11 @@ pub use application::{
     Application, ApplicationDisabled, ApplicationListing, ApplicationState, NewApplication,
 };
 pub use installation::{
-    CleanupRecorded, CleanupReport, Consent, Consented, GrantRecord, GrantState, Installation,
-    InstallationKey, InstallationState, InstallationSummary, InstallationTarget, KeyAttached,
-    NewInstallation, OfferedContainer, Resumed, Withdrawn, WorkspaceMode, MAX_GRANT_CONTAINERS,
-    MAX_SCHEDULE_SECS, MIN_SCHEDULE_SECS,
+    CleanupRecorded, CleanupReport, Consent, Consented, GrantRecord, GrantState, InstallBounds,
+    Installation, InstallationKey, InstallationState, InstallationSummary, InstallationTarget,
+    KeyAttached, NewCalendar, NewInstallation, OfferedContainer, Resumed, ScheduleBounds,
+    ScheduleChange, Withdrawn, WorkspaceMode, MAX_GRANT_CONTAINERS, MAX_SCHEDULE_SECS,
+    MIN_SCHEDULE_SECS, SCHEDULE_CHANGES_PER_HOUR, SCHEDULE_CHANGE_WINDOW_SECS,
 };
 pub use job::{
     Job, JobCounts, JobCreate, JobRef, JobState, NewJob, ResultKind, FIRST_RETRY_DELAY,
@@ -332,6 +339,7 @@ pub use memory::{
     MemoryRemoteRequest, MemoryRemoteState, NewMemoryGrant,
 };
 pub use mutation::{Mutation, OperationConflictError, Outcome, StoredResponse};
+pub use schedule::{CalendarPass, IntervalPass, MissedReason, MissedRun, CLOCK_STEP_SLACK_SECS};
 pub use schema::{APPLICATION_ID, BUSY_TIMEOUT, DB_SCHEMA_VERSION};
 pub use slot::{
     MarkerIdentity, OwnerRecord, Quarantine, QuarantineCause, QuarantineSlot, SlotSeen, SlotState,

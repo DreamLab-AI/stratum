@@ -59,7 +59,9 @@
 //! | 55 | `memory remote`: the granting node answered `busy` (more than 30 requests a minute on the grant) |
 //! | 56 | `memory remote`: the granting node answered `unavailable` (the grantor's memory could not be read) |
 //! | 57 | `memory remote`: no answer arrived within 120 seconds of sending; a later one is dropped |
-//! | 64 | Invalid command line |
+//! | 58 | Server error `schedule_too_frequent` or `schedule_fixed`: the schedule runs more often than the node or the application allows, the installation has no calendar schedule to change, or the application allows only the `skip` policy; nothing was stored |
+//! | 59 | Server error `member_limit`: the member already holds the most installations the node allows (`limits.installations_per_tenant`); nothing was stored |
+//! | 64 | Invalid command line, a calendar schedule the parser refuses included: nothing was sent |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
 //! when that was only the gate's log name for a decision. `lease_expired` is
@@ -296,7 +298,37 @@ pub const MEMORY_UNAVAILABLE: u8 = 56;
 /// `memory remote`: no answer arrived within 120 seconds of sending, so the
 /// asking node marked the request `expired`; a later answer is dropped.
 pub const MEMORY_EXPIRED: u8 = 57;
-/// The command line could not be parsed.
+/// Server error `schedule_too_frequent` or `schedule_fixed` (HTTP 409): the
+/// schedule asked for runs more often than the node or the application
+/// allows; or the installation has no calendar schedule to change; or the
+/// application's manifest allows only the `skip` policy. Nothing was
+/// stored.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("schedule_too_frequent"), exit::SCHEDULE_REFUSED);
+/// assert_eq!(exit::for_server_code("schedule_fixed"), exit::SCHEDULE_REFUSED);
+/// assert_eq!(exit::SCHEDULE_REFUSED, 58);
+/// ```
+pub const SCHEDULE_REFUSED: u8 = 58;
+/// Server error `member_limit` (HTTP 409): the member already holds
+/// `limits.installations_per_tenant` installations that are active or
+/// waiting for consent. Nothing was stored.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("member_limit"), exit::MEMBER_LIMIT);
+/// assert_eq!(exit::MEMBER_LIMIT, 59);
+/// ```
+pub const MEMBER_LIMIT: u8 = 59;
+/// The command line could not be parsed, or names a calendar schedule the
+/// parser refuses; nothing was sent.
 pub const USAGE: u8 = 64;
 
 /// The server error codes no person meets, which therefore have no exit code
@@ -400,6 +432,8 @@ pub fn for_server_code(code: &str) -> u8 {
         "workspace_in_use" => WORKSPACE_IN_USE,
         "workspace_wipe_incomplete" => WORKSPACE_WIPE_INCOMPLETE,
         "workspace_mismatch" => WORKSPACE_MISMATCH,
+        "schedule_too_frequent" | "schedule_fixed" => SCHEDULE_REFUSED,
+        "member_limit" => MEMBER_LIMIT,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

@@ -167,6 +167,19 @@ pub mod action {
     pub const MEMORY_GRANT_READ: &str = "memory_grant.read";
     /// A federated memory request was refused, with the local reason.
     pub const MEMORY_GRANT_REFUSED: &str = "memory_grant.refused";
+    /// The owner set, paused or resumed an installation's calendar
+    /// schedule (Step 4f): the old and new text, the policy, paused or not.
+    pub const INSTALLATION_SCHEDULE_CHANGED: &str = "installation.schedule_changed";
+    /// Occurrences of a calendar schedule, or periods of an interval,
+    /// passed without a job (Step 4f): the first, the last, the count (to
+    /// 1 000, then `more`) and the reason, one of `downtime`, `overlap`,
+    /// `suspended`, `key_disabled`; for an interval also `first_period` and
+    /// `last_period`. One record however many passed.
+    pub const SCHEDULE_MISSED: &str = "schedule.missed";
+    /// A calendar schedule's cursor lay more than 300 s after the node's
+    /// time, as a stepped clock leaves it, and was set to the node's time
+    /// (Step 4f): `from` and `to`.
+    pub const SCHEDULE_CURSOR_RESET: &str = "schedule.cursor_reset";
 
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
@@ -188,7 +201,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 64] = [
+    pub(crate) const RESERVED: [&str; 67] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -253,6 +266,9 @@ pub mod action {
         MEMORY_GRANT_REVOKED,
         MEMORY_GRANT_READ,
         MEMORY_GRANT_REFUSED,
+        INSTALLATION_SCHEDULE_CHANGED,
+        SCHEDULE_MISSED,
+        SCHEDULE_CURSOR_RESET,
     ];
 }
 

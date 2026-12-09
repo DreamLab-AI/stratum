@@ -39,8 +39,13 @@ nodes, shared by the node controller and the `stratum` command-line client:
   `JobLimits`: an application manifest, validated member by member against
   the node's ceilings, with each refusal naming its member and rule.
   `render_offered` renders the WAC authorisations (`OfferedGrant`) a member
-  consents to, byte for byte as the node stores them, and `Schedule` does a
-  scheduled installation's period arithmetic.
+  consents to, byte for byte as the node stores them, and `Schedule` does an
+  interval installation's period arithmetic.
+- `CalendarSchedule`: a restricted five-field cron read in UTC, with
+  `latest_at_or_before`, `next_after` and `min_gap_secs`, no clock and no
+  time-zone data. Each refusal names its `CalendarRule`. `MissedPolicy`
+  says what becomes of occurrences that passed while nothing could run, and
+  `ManifestSchedule` is the bound an application's author sets.
 - The bodies of the administrator's application routes and the member's
   installation routes, their identifiers (`ApplicationId`,
   `InstallationId`, `JobId`) and states, the `EnforcementParts` of a

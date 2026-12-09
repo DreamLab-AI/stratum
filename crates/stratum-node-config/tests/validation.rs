@@ -993,3 +993,105 @@ fn e3b_32_workspace_bytes_per_tenant_changes_the_public_hash() {
         "in the canonical text, in path order: {text}"
     );
 }
+
+/// SJ28 (configuration half): the three Step 4f limits have schema
+/// entries, the contract's defaults (16, 300, 2), ranges and the `live`
+/// apply class, and appear in the serialised schema `stratum config
+/// schema` prints.
+#[test]
+fn sj28_the_fair_limits_have_schema_entries_defaults_ranges_and_a_live_class() {
+    let schema = stratum_node_config::schema();
+    let json = serde_json::to_value(schema).expect("schema serialises");
+    let fields = json["fields"].as_array().expect("fields");
+    for (path, default, min, max) in [
+        ("limits.installations_per_tenant", 16, 1, 1024),
+        ("limits.job_min_interval_secs", 300, 300, 31_536_000),
+        ("runner.max_concurrent_jobs_per_tenant", 2, 1, 256),
+    ] {
+        let field = schema
+            .fields()
+            .find(|f| f.path() == path)
+            .unwrap_or_else(|| panic!("{path} is in the schema"));
+        assert_eq!(
+            field.apply_class(),
+            stratum_node_config::ApplyClass::Live,
+            "{path} takes effect without a restart"
+        );
+        assert!(!field.description().is_empty(), "{path} is described");
+        let shown = fields
+            .iter()
+            .find(|f| f["path"] == path)
+            .unwrap_or_else(|| panic!("{path} is in the serialised schema"));
+        assert_eq!(
+            shown["type"],
+            serde_json::json!({"kind": "integer", "min": min, "max": max}),
+            "{path} range"
+        );
+        assert_eq!(shown["default"], default, "{path} default");
+        assert_eq!(shown["apply_class"], "live", "{path} class");
+    }
+
+    let seed = ConfigDocument::parse(&schema.seed_text()).expect("seed validates");
+    let c = seed.config();
+    assert_eq!(c.installations_per_tenant(), 16, "default installations");
+    assert_eq!(c.job_min_interval_secs(), 300, "default floor");
+    assert_eq!(c.max_concurrent_jobs_per_tenant(), 2, "default concurrency");
+
+    let set = ConfigDocument::parse(
+        "schema_version = 1\n[limits]\ninstallations_per_tenant = 3\njob_min_interval_secs = 3600\n[runner]\nmax_concurrent_jobs_per_tenant = 1\n",
+    )
+    .expect("valid");
+    assert_eq!(
+        set.config().installations_per_tenant(),
+        3,
+        "set installations"
+    );
+    assert_eq!(set.config().job_min_interval_secs(), 3600, "set floor");
+    assert_eq!(
+        set.config().max_concurrent_jobs_per_tenant(),
+        1,
+        "set concurrency"
+    );
+    assert_ne!(
+        set.public_hash(),
+        seed.public_hash(),
+        "the limits are public: they change the public hash"
+    );
+
+    for (text, path) in [
+        (
+            "[limits]\ninstallations_per_tenant = 0\n",
+            "limits.installations_per_tenant",
+        ),
+        (
+            "[limits]\ninstallations_per_tenant = 1025\n",
+            "limits.installations_per_tenant",
+        ),
+        (
+            "[limits]\njob_min_interval_secs = 299\n",
+            "limits.job_min_interval_secs",
+        ),
+        (
+            "[limits]\njob_min_interval_secs = 31536001\n",
+            "limits.job_min_interval_secs",
+        ),
+        (
+            "[runner]\nmax_concurrent_jobs_per_tenant = 0\n",
+            "runner.max_concurrent_jobs_per_tenant",
+        ),
+        (
+            "[runner]\nmax_concurrent_jobs_per_tenant = 257\n",
+            "runner.max_concurrent_jobs_per_tenant",
+        ),
+        (
+            "[runner]\nmax_concurrent_jobs_per_tenant = \"two\"\n",
+            "runner.max_concurrent_jobs_per_tenant",
+        ),
+    ] {
+        let errors = errors_for(text);
+        assert!(
+            errors.iter().any(|e| e.path() == Some(path)),
+            "{text}: {errors:?}"
+        );
+    }
+}

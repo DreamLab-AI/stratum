@@ -15,13 +15,14 @@ use stratum_node_cli::{
     FederationSendOptions, GateTarget, GrantExpiry, GuideApplyOptions, GuideCheckOptions,
     GuideDescribeOptions, InstallOptions, InviteOptions, JoinOptions, KeyExchange, LoopbackUrl,
     MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output, OutputFormat, ProfileInitOptions,
-    PutOptions, RemoveOptions, Scheme, Session, SetupOptions, SuspendOptions, TlsOptions,
-    WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    PutOptions, RemoveOptions, ScheduleCommand, ScheduleOptions, Scheme, Session, SetupOptions,
+    SuspendOptions, TlsOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT,
+    DEFAULT_URL,
 };
 use stratum_node_core::{
-    ApplicationId, DidNostr, EventId, FederationDirection, InstallationId, InvitationId,
-    Sha256Digest, UnixTime, WorkspaceMode, DEFAULT_FEDERATION_KIND, DEFAULT_SESSION_NAME,
-    MEMORY_REMOTE_PENDING_SECS,
+    ApplicationId, CalendarSchedule, DidNostr, EventId, FederationDirection, InstallationId,
+    InvitationId, MissedPolicy, Sha256Digest, UnixTime, WorkspaceMode, DEFAULT_FEDERATION_KIND,
+    DEFAULT_SESSION_NAME, MEMORY_REMOTE_PENDING_SECS,
 };
 
 /// The exit-code table shown at the end of `--help`.
@@ -73,6 +74,8 @@ Exit codes:
   55  memory remote: busy (over 30 requests a minute on the grant)
   56  memory remote: unavailable (the grantor's memory could not be read)
   57  memory remote: no answer within 120 s of sending (expired)
+  58  schedule_too_frequent or schedule_fixed (the schedule runs too often, or cannot be changed to what was asked; nothing stored)
+  59  member_limit (the member holds the most installations the node allows; nothing stored)
   64  invalid command line
 
 Server errors are printed as `code: message`.";
@@ -579,7 +582,19 @@ enum AppCommand {
         gate: GateArgs,
     },
     /// Create the job for one period now, if it has none.
+    ///
+    /// An installation on a calendar schedule needs no --period: the node
+    /// takes the current minute (UTC). There are never two runs at once: a
+    /// run while another job of the installation is pending or running is
+    /// refused.
     Run(RunArgs),
+    /// Show, set, pause or resume an installation's calendar schedule.
+    ///
+    /// A calendar schedule is five cron fields, read in UTC: minute, hour,
+    /// day of month, month, day of week (0 to 6, Sunday 0). After downtime
+    /// or a suspension at most the latest missed run is made up, once, and
+    /// there are never two runs at once.
+    Schedule(ScheduleArgs),
     /// Withdraw an installation, then remove its authorisation from each
     /// granted container's ACL and report the cleanup.
     Withdraw(InstallationArgs),
@@ -596,8 +611,29 @@ struct InstallArgs {
 
     /// Run every SECONDS (300 to 604800); 0, the default, is manual runs
     /// only.
-    #[arg(long = "schedule", value_name = "SECONDS", default_value_t = 0)]
+    #[arg(
+        long = "schedule",
+        value_name = "SECONDS",
+        default_value_t = 0,
+        conflicts_with = "calendar"
+    )]
     schedule_secs: u64,
+
+    /// Run on a calendar: five cron fields, read in UTC, "minute hour
+    /// day-of-month month day-of-week" (weekday 0 to 6, Sunday 0), each *,
+    /// a number, a list a,b, a range a-b, or a step */n or a-b/n. Names,
+    /// @ macros, L, W, # and ? are refused, and so is a schedule that
+    /// restricts both day fields. Times are UTC and do not follow local or
+    /// summer time; there are never two runs at once.
+    #[arg(long, value_name = "CRON")]
+    calendar: Option<CalendarSchedule>,
+
+    /// With --calendar: what becomes of runs missed while the node was
+    /// down or the member suspended. run-latest (the default) makes up at
+    /// most the latest missed run, once, however late; skip makes no run
+    /// more than 300 s late. An application may allow only skip.
+    #[arg(long, value_name = "POLICY", value_parser = parse_missed, requires = "calendar")]
+    missed: Option<MissedPolicy>,
 
     /// The workspace to grant: none (default), read or write; no more than
     /// the manifest allows. Before asking, install shows the least usable
@@ -607,7 +643,8 @@ struct InstallArgs {
     workspace: WorkspaceMode,
 
     /// Operation ID of the create request, to continue an installation an
-    /// earlier run created (repeat its --schedule and --workspace). After
+    /// earlier run created (repeat its --schedule or --calendar, --missed
+    /// and --workspace). After
     /// exit 45 or 46 at consent, this is how the consent is sent again.
     #[arg(long, value_name = "ID")]
     operation_id: Option<String>,
@@ -625,9 +662,11 @@ struct RunArgs {
     /// The installation (32 hex characters).
     installation: InstallationId,
 
-    /// The period to run.
+    /// The period to run. Required for a manual or interval installation.
+    /// Without it, an installation on a calendar schedule runs for the
+    /// current minute (UTC).
     #[arg(long, value_name = "N")]
-    period: u64,
+    period: Option<u64>,
 
     /// Operation ID to reuse when retrying; random when omitted.
     #[arg(long, value_name = "ID")]
@@ -639,6 +678,81 @@ struct RunArgs {
     /// Proceed without asking.
     #[arg(long, short = 'y')]
     yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct ScheduleArgs {
+    /// The installation (32 hex characters).
+    installation: InstallationId,
+
+    #[command(subcommand)]
+    action: ScheduleAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum ScheduleAction {
+    /// Show the schedule, its missed-run rule, whether it is paused and
+    /// its next three runs in UTC.
+    Show {
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Replace the schedule. It starts again from now: nothing that fell
+    /// earlier runs.
+    Set(ScheduleSetArgs),
+    /// Make no run until resumed; `stratum app run` still works.
+    Pause(ScheduleToggleArgs),
+    /// Make runs again, from now: nothing that fell during the pause runs.
+    Resume(ScheduleToggleArgs),
+}
+
+#[derive(Debug, Args)]
+struct ScheduleSetArgs {
+    /// The new schedule: five cron fields, read in UTC, "minute hour
+    /// day-of-month month day-of-week" (weekday 0 to 6, Sunday 0). Times
+    /// are UTC and do not follow local or summer time.
+    #[arg(long, value_name = "CRON")]
+    calendar: CalendarSchedule,
+
+    /// What becomes of missed runs: run-latest makes up at most the latest
+    /// missed run, once; skip makes no run more than 300 s late. Omitted,
+    /// the rule in force is kept.
+    #[arg(long, value_name = "POLICY", value_parser = parse_missed)]
+    missed: Option<MissedPolicy>,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct ScheduleToggleArgs {
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+/// Parses `--missed`: `run-latest` or `skip`.
+fn parse_missed(text: &str) -> Result<MissedPolicy, String> {
+    match text {
+        "run-latest" => Ok(MissedPolicy::RunLatest),
+        "skip" => Ok(MissedPolicy::Skip),
+        _ => Err("the policy is run-latest or skip".to_owned()),
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1287,6 +1401,18 @@ trait YesFlag {
     }
 }
 
+impl YesFlag for ScheduleSetArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for ScheduleToggleArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
 impl YesFlag for ApplyArgs {
     fn yes(&self) -> bool {
         self.yes
@@ -1760,6 +1886,53 @@ fn run_profile(session: &Session, command: ProfileCommand) -> Result<u8, CliErro
     }
 }
 
+/// Runs `app schedule`.
+fn run_app_schedule(session: &Session, args: ScheduleArgs) -> Result<u8, CliError> {
+    let installation = args.installation;
+    let (gate, options) = match args.action {
+        ScheduleAction::Show { gate } => {
+            return session.app_schedule_show(&gate.target()?, &installation);
+        }
+        ScheduleAction::Set(set) => {
+            let confirmation = set.confirmation();
+            (
+                set.gate,
+                ScheduleOptions {
+                    command: ScheduleCommand::Set {
+                        calendar: set.calendar,
+                        missed: set.missed,
+                    },
+                    operation_id: set.operation_id,
+                    confirmation,
+                },
+            )
+        }
+        ScheduleAction::Pause(toggle) => {
+            let confirmation = toggle.confirmation();
+            (
+                toggle.gate,
+                ScheduleOptions {
+                    command: ScheduleCommand::Pause,
+                    operation_id: toggle.operation_id,
+                    confirmation,
+                },
+            )
+        }
+        ScheduleAction::Resume(toggle) => {
+            let confirmation = toggle.confirmation();
+            (
+                toggle.gate,
+                ScheduleOptions {
+                    command: ScheduleCommand::Resume,
+                    operation_id: toggle.operation_id,
+                    confirmation,
+                },
+            )
+        }
+    };
+    session.app_schedule_change(&gate.target()?, &installation, &options)
+}
+
 /// Runs an `app` command.
 fn run_app(session: &Session, command: AppCommand) -> Result<u8, CliError> {
     match command {
@@ -1771,6 +1944,8 @@ fn run_app(session: &Session, command: AppCommand) -> Result<u8, CliError> {
                 &InstallOptions {
                     application: args.application,
                     schedule_secs: args.schedule_secs,
+                    calendar: args.calendar,
+                    missed: args.missed,
                     workspace: args.workspace,
                     operation_id: args.operation_id,
                     confirmation,
@@ -1790,6 +1965,7 @@ fn run_app(session: &Session, command: AppCommand) -> Result<u8, CliError> {
                 confirmation,
             )
         }
+        AppCommand::Schedule(args) => run_app_schedule(session, args),
         AppCommand::Withdraw(args) => {
             let confirmation = args.confirmation();
             session.app_withdraw(

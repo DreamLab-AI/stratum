@@ -2,9 +2,9 @@
 
 use stratum_node_core::{CatalogueEntry, DidNostr, InstallationView, JobView, PodPath};
 use stratum_web_core::{
-    attach_command, bytes, public_card_url, schedule, short_key, utc, AclState, BannerKind,
-    CardState, Entry, EntryKind, Field, InstallationDetail, JoinStage, KeyRefusal, Load, Model,
-    Msg, Preview, Route, Session, UploadStage, MAX_UPLOAD_BYTES,
+    attach_command, bytes, installation_schedule, public_card_url, short_key, utc, AclState,
+    BannerKind, CardState, Entry, EntryKind, Field, InstallationDetail, JoinStage, KeyRefusal,
+    Load, Model, Msg, Preview, Route, Session, UploadStage, MAX_UPLOAD_BYTES,
 };
 use web_sys::Element;
 
@@ -951,7 +951,12 @@ fn installation_detail(
     let facts = ui.el("dl", "");
     pair(ui, &facts, "Installation", &view.installation.to_string());
     pair(ui, &facts, "State", &view.state.to_string());
-    pair(ui, &facts, "Schedule", &schedule(view.schedule_secs));
+    pair(
+        ui,
+        &facts,
+        "Schedule",
+        &installation_schedule(view.schedule_secs, view.schedule.as_ref()),
+    );
     pair(ui, &facts, "Workspace", &view.workspace.to_string());
     pair(ui, &facts, "Access", &view.grant.to_string());
     pair(ui, &facts, "Created", &utc(view.created_at.as_secs()));
@@ -1181,7 +1186,10 @@ fn apps(ui: &Ui, model: &Model) -> Element {
                                 &format!(
                                     "{}, {}, {} job(s)",
                                     view.state,
-                                    schedule(view.schedule_secs),
+                                    installation_schedule(
+                                        view.schedule_secs,
+                                        view.schedule.as_ref()
+                                    ),
                                     view.jobs.total()
                                 ),
                             ),

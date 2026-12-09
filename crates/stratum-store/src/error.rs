@@ -593,9 +593,44 @@ pub enum InstallationError {
     /// included).
     #[error("signer is not the installation's owner")]
     NotOwner,
-    /// `schedule_secs` is neither 0 nor between 300 and 604800.
-    #[error("schedule is neither 0 nor between 300 and 604800 seconds")]
+    /// `schedule_secs` is neither 0 nor between 300 and 604800, or it is
+    /// above 0 beside a calendar schedule.
+    #[error("schedule is neither 0 nor between 300 and 604800 seconds, or names an interval beside a calendar")]
     InvalidSchedule,
+    /// The member already holds `limits.installations_per_tenant`
+    /// installations that are `pending_consent` or `active`
+    /// (`member_limit`, 409).
+    #[error("member holds {held} installations; the limit is {limit}")]
+    MemberLimit {
+        /// The live installations the member holds.
+        held: u64,
+        /// The limit in force.
+        limit: u64,
+    },
+    /// The schedule's smallest gap between two runs is below the floor
+    /// (`schedule_too_frequent`, 409).
+    #[error("schedule runs every {gap_secs} s at its closest; the floor is {floor_secs} s")]
+    ScheduleTooFrequent {
+        /// The schedule's smallest gap, in seconds.
+        gap_secs: u64,
+        /// The floor in force, in seconds.
+        floor_secs: u64,
+    },
+    /// The schedule cannot be what was asked (`schedule_fixed`, 409): the
+    /// installation has no calendar schedule to change, or the
+    /// application's manifest forbids late runs and the request asked for
+    /// a policy or an interval that runs late.
+    #[error("the schedule cannot be changed to what was asked")]
+    ScheduleFixed,
+    /// The installation's schedule has been changed
+    /// [`SCHEDULE_CHANGES_PER_HOUR`](crate::SCHEDULE_CHANGES_PER_HOUR)
+    /// times in the hour that began with the first of them
+    /// (`rate_limited`, 429).
+    #[error("the schedule was changed too often; the next change is accepted at {retry_at}")]
+    ScheduleChangedTooOften {
+        /// When a change is accepted again.
+        retry_at: UnixTime,
+    },
     /// The offered grant has no container, more than eight, or one path
     /// twice.
     #[error("offered grant must name one to eight distinct containers")]
@@ -712,6 +747,24 @@ pub enum JobError {
         /// The number of current leases.
         current: u64,
     },
+    /// The job's owner already holds
+    /// `runner.max_concurrent_jobs_per_tenant` current leases (Step 4f).
+    #[error("the owner already holds {current} current leases")]
+    MemberAtCapacity {
+        /// The number of current leases the owner holds.
+        current: u64,
+    },
+    /// The job's installation already has a current lease, or (for a
+    /// member's `run` on a calendar installation) a job that is `pending`
+    /// or `running`: an installation never runs two jobs at once
+    /// (Step 4f).
+    #[error("the installation already has a job in progress")]
+    InstallationBusy,
+    /// The job is a calendar job under the `skip` policy whose first lease
+    /// was not claimed within 300 s of its scheduled time: it is to be
+    /// recorded `skipped`, not run (Step 4f).
+    #[error("job is too late to run under the skip policy")]
+    TooLate,
     /// A lease with this identifier already exists.
     #[error("lease already exists")]
     LeaseExists,

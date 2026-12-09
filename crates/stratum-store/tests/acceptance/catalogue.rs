@@ -12,10 +12,10 @@ use rusqlite::types::Value;
 use stratum_node_core::{DidNostr, EventId, MemberState, Sha256Digest, UnixTime};
 use stratum_store::{
     action, ApplicationError, ApplicationState, ArchivePolicy, AuditRecord, ClaimArgs,
-    CleanupReport, Consent, GrantRecord, GrantState, InstallationError, InstallationKey,
-    InstallationState, JobCreate, JobError, JobState, KeyDisableReason, LeaseState, Mutation,
-    NewApplication, NewInstallation, NewJob, OfferedContainer, Outcome, Removal, Store,
-    StoredResponse, WorkspaceMode,
+    CleanupReport, Consent, GrantRecord, GrantState, InstallBounds, InstallationError,
+    InstallationKey, InstallationState, JobCreate, JobError, JobState, KeyDisableReason,
+    LeaseState, Mutation, NewApplication, NewInstallation, NewJob, OfferedContainer, Outcome,
+    Removal, Store, StoredResponse, WorkspaceMode,
 };
 
 use crate::app_keys::admit_active_member;
@@ -88,7 +88,9 @@ impl World {
                     application: application.to_owned(),
                     schedule_secs: 300,
                     workspace_mode: WorkspaceMode::None,
+                    calendar: None,
                 },
+                &InstallBounds::UNBOUNDED,
                 ok,
             )
             .expect("create installation");
@@ -518,7 +520,9 @@ fn e3b_30_application_disable_disables_keys_revokes_leases_and_cancels_jobs() {
                 application: app.clone(),
                 schedule_secs: 0,
                 workspace_mode: WorkspaceMode::None,
+                calendar: None,
             },
+            &InstallBounds::UNBOUNDED,
             ok,
         ),
         Err(InstallationError::ApplicationUnavailable {
@@ -535,6 +539,7 @@ pub(crate) fn claim(lease: String, now: UnixTime) -> ClaimArgs {
         deadline: UnixTime::from_secs(now.as_secs() + 600),
         now,
         max_current: 4,
+        max_current_per_member: 4,
     }
 }
 
@@ -561,36 +566,49 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
         application: application.to_owned(),
         schedule_secs,
         workspace_mode: WorkspaceMode::None,
+        calendar: None,
     };
     // Not a member; an unknown application; a bad schedule; a bad id.
     let stranger = world.mutation(did(21), "i-1", "a", at(110));
     assert_eq!(
-        world
-            .store
-            .create_installation(&stranger, &create(&inst, &app, 300), ok),
+        world.store.create_installation(
+            &stranger,
+            &create(&inst, &app, 300),
+            &InstallBounds::UNBOUNDED,
+            ok
+        ),
         Err(InstallationError::MemberNotActive)
     );
     let unknown = world.mutation(owner, "i-2", "b", at(110));
     assert_eq!(
-        world
-            .store
-            .create_installation(&unknown, &create(&inst, &hex_id(9), 300), ok),
+        world.store.create_installation(
+            &unknown,
+            &create(&inst, &hex_id(9), 300),
+            &InstallBounds::UNBOUNDED,
+            ok
+        ),
         Err(InstallationError::UnknownApplication)
     );
     for (n, schedule) in [(3, 1), (4, 299), (5, 604_801)] {
         let bad = world.mutation(owner, &format!("i-{n}"), &format!("{n}"), at(110));
         assert_eq!(
-            world
-                .store
-                .create_installation(&bad, &create(&inst, &app, schedule), ok),
+            world.store.create_installation(
+                &bad,
+                &create(&inst, &app, schedule),
+                &InstallBounds::UNBOUNDED,
+                ok
+            ),
             Err(InstallationError::InvalidSchedule)
         );
     }
     let bad_id = world.mutation(owner, "i-6", "c", at(110));
     assert_eq!(
-        world
-            .store
-            .create_installation(&bad_id, &create("short", &app, 0), ok),
+        world.store.create_installation(
+            &bad_id,
+            &create("short", &app, 0),
+            &InstallBounds::UNBOUNDED,
+            ok
+        ),
         Err(InstallationError::InvalidId)
     );
     assert_unchanged(&world, &before, "a refused create");
@@ -598,7 +616,12 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     let mutation = world.mutation(owner, "install-1", "install", at(110));
     world
         .store
-        .create_installation(&mutation, &create(&inst, &app, 604_800), ok)
+        .create_installation(
+            &mutation,
+            &create(&inst, &app, 604_800),
+            &InstallBounds::UNBOUNDED,
+            ok,
+        )
         .expect("create");
     let created = world.store.installation(&inst).expect("read").expect("row");
     assert_eq!(created.state(), InstallationState::PendingConsent);
@@ -624,7 +647,12 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     // A resend with a new id replays rather than creating a second row.
     let replay = world
         .store
-        .create_installation(&mutation, &create(&hex_id(77), &app, 0), ok)
+        .create_installation(
+            &mutation,
+            &create(&hex_id(77), &app, 0),
+            &InstallBounds::UNBOUNDED,
+            ok,
+        )
         .expect("replay");
     assert!(replay.is_replayed());
     assert_eq!(world.store.installations().expect("all").len(), 1);
@@ -986,7 +1014,9 @@ fn e3b_30_withdrawal_before_the_key_is_attached() {
                 application: app,
                 schedule_secs: 0,
                 workspace_mode: WorkspaceMode::None,
+                calendar: None,
             },
+            &InstallBounds::UNBOUNDED,
             ok,
         )
         .expect("create");

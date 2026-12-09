@@ -27,12 +27,12 @@ The scope document says the guide "proposes field values" and "never sees the bo
 |---|---|
 | `node.name` | `node.canonical_origin`: the origin every pod URL and signed request is bound to |
 | `membership.*` (four fields) | `listen.address`: where the administrative API listens |
-| `limits.*` (twelve fields) | `storage.state_dir`, `storage.backup_dir`: where the keystore and the backups live |
-| `runner.max_concurrent_jobs` | `backup.age_recipients`: who can decrypt a backup |
+| `limits.*` (fourteen fields) | `storage.state_dir`, `storage.backup_dir`: where the keystore and the backups live |
+| `runner.max_concurrent_jobs`, `runner.max_concurrent_jobs_per_tenant` | `backup.age_recipients`: who can decrypt a backup |
 | | `secrets.pod_admin_key_ref`: a secret reference |
 | | `federation.egress_enabled`: whether the node connects to other nodes |
 
-The list is by path, not by section, so a field added to the schema later is reserved until someone decides otherwise.
+The list is by path, not by section, so a field added to the schema later is reserved until someone decides otherwise. The three fields the first slice of [Step 4f](step-4f.md) adds were placed among the guided ones when they were added: they are limits on capacity, as their neighbours are.
 
 ## The description
 

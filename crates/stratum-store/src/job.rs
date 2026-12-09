@@ -2,8 +2,8 @@
 //!
 //! | From | To | By | Audit |
 //! |---|---|---|---|
-//! | — | `pending` | [`Store::create_job`] (scheduler), [`Store::run_installation`] (the member's `run`) | `job.created` |
-//! | — or `pending` with no lease | `skipped` | [`Store::skip_periods`] (scheduler) | `job.skipped` |
+//! | — | `pending` | [`Store::consider_interval`] (scheduler, an interval period), [`Store::consider_calendar`] (scheduler, a calendar occurrence), [`Store::run_installation`] (the member's `run`), [`Store::create_job`] (the bare transition) | `job.created` |
+//! | `pending` with no lease | `skipped`, outcome `late` | [`Store::skip_late_jobs`] (scheduler: a calendar job under the `skip` policy not claimed within 300 s) | `job.skipped` |
 //! | `pending` | `running` | [`Store::claim_lease`] | `lease.claimed` |
 //! | `running` | `succeeded`, `conflict`, `failed` | [`Store::record_result`] | `job.succeeded`, `job.conflict`, `lease.ended` + `job.failed` |
 //! | `running` | `pending`, `failed` | [`Store::end_lease_without_result`], [`Store::expire_lease`], [`Store::expire_leases_after_restore`] | `lease.ended` / `lease.expired`, `job.failed` when final |
@@ -14,7 +14,10 @@
 //! One job exists per (installation, period): the schema's `UNIQUE`
 //! constraint, and a create for a period that has a job returns
 //! [`JobCreate::Existing`] and writes nothing. A job carries the generation
-//! of its installation. An attempt counts once its container has started
+//! of its installation. An interval job's period counts intervals from the
+//! installation's anchor; a calendar job's period is its occurrence in
+//! whole minutes since the Unix epoch, and the job records the occurrence
+//! as `scheduled_for`. An attempt counts once its container has started
 //! ([`Store::start_lease`]); a job gets at most [`MAX_ATTEMPTS`].
 
 use std::fmt;
@@ -32,7 +35,7 @@ use crate::error::JobError;
 use crate::installation::{fetch_installation, Installation, InstallationState};
 use crate::membership::member;
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
-use crate::schema::STEP4_SCHEMA_VERSION;
+use crate::schema::{DB_SCHEMA_VERSION, STEP4_SCHEMA_VERSION};
 use crate::store::{mutation_detail, Store};
 use stratum_node_core::MemberState;
 
@@ -62,7 +65,11 @@ pub enum JobState {
     Cancelled,
     /// A result `conflict` was recorded.
     Conflict,
-    /// The scheduler skipped the period.
+    /// Skipped without a lease: a calendar job under the `skip` policy
+    /// that was not claimed in time (outcome `late`). A store written
+    /// before Step 4f also holds one for each interval period the
+    /// scheduler passed over; since then those are counted in a
+    /// `schedule.missed` record and have no row.
     Skipped,
 }
 
@@ -112,11 +119,11 @@ impl fmt::Display for JobState {
 
 /// What a job's last attempt came to (`job.outcome`): one of the five
 /// outcomes a job reports through the proxy (`outcome` in the result body,
-/// [`ResultKind::REPORTED`]), or one of the three the controller records
+/// [`ResultKind::REPORTED`]), or one of the four the controller records
 /// itself ([`LimitsNotApplied`](Self::LimitsNotApplied),
 /// [`LimitAboveCeiling`](Self::LimitAboveCeiling),
-/// [`WorkspaceUnavailable`](Self::WorkspaceUnavailable)), which
-/// [`Store::record_result`] refuses.
+/// [`WorkspaceUnavailable`](Self::WorkspaceUnavailable),
+/// [`Late`](Self::Late)), which [`Store::record_result`] refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResultKind {
@@ -147,11 +154,16 @@ pub enum ResultKind {
     /// ([`ExpiryCause::WorkspaceRefused`](crate::ExpiryCause::WorkspaceRefused)).
     /// Never reported by a job.
     WorkspaceUnavailable,
+    /// The job was skipped without a lease: it is a calendar job whose
+    /// installation's policy is `skip`, and no lease was claimed within
+    /// 300 s of its scheduled time ([`Store::skip_late_jobs`]). Never
+    /// reported by a job.
+    Late,
 }
 
 impl ResultKind {
     /// Every outcome, reported or recorded by the controller.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Created,
         Self::Existing,
         Self::Conflict,
@@ -160,6 +172,7 @@ impl ResultKind {
         Self::LimitsNotApplied,
         Self::LimitAboveCeiling,
         Self::WorkspaceUnavailable,
+        Self::Late,
     ];
 
     /// The outcomes a job may report through the proxy.
@@ -182,6 +195,7 @@ impl ResultKind {
             Self::LimitsNotApplied => "limits_not_applied",
             Self::LimitAboveCeiling => "limit_above_ceiling",
             Self::WorkspaceUnavailable => "workspace_unavailable",
+            Self::Late => "late",
         }
     }
 
@@ -190,7 +204,10 @@ impl ResultKind {
     pub const fn is_reported(self) -> bool {
         !matches!(
             self,
-            Self::LimitsNotApplied | Self::LimitAboveCeiling | Self::WorkspaceUnavailable
+            Self::LimitsNotApplied
+                | Self::LimitAboveCeiling
+                | Self::WorkspaceUnavailable
+                | Self::Late
         )
     }
 
@@ -209,8 +226,9 @@ impl ResultKind {
 
     /// The job state a reported outcome leads to: `succeeded` for
     /// `created` and `existing`, `conflict` for `conflict`, and `failed` at
-    /// once for `insufficient_storage` and `not_granted`. The three
-    /// outcomes the controller records are `failed`.
+    /// once for `insufficient_storage` and `not_granted`. Of the outcomes
+    /// the controller records, `late` is `skipped` and the others are
+    /// `failed`.
     pub const fn job_state(self) -> JobState {
         match self {
             Self::Created | Self::Existing => JobState::Succeeded,
@@ -220,6 +238,7 @@ impl ResultKind {
             | Self::LimitsNotApplied
             | Self::LimitAboveCeiling
             | Self::WorkspaceUnavailable => JobState::Failed,
+            Self::Late => JobState::Skipped,
         }
     }
 }
@@ -230,8 +249,7 @@ impl fmt::Display for ResultKind {
     }
 }
 
-/// A job to create: [`Store::create_job`], [`Store::run_installation`] and
-/// [`Store::skip_periods`].
+/// A job to create: [`Store::create_job`] and [`Store::run_installation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewJob {
     /// The job's identifier: 32 lower-case hexadecimal characters from the
@@ -260,6 +278,7 @@ pub struct Job {
     exit_code: Option<i64>,
     created_at: UnixTime,
     updated_at: UnixTime,
+    scheduled_for: Option<UnixTime>,
 }
 
 impl Job {
@@ -332,6 +351,12 @@ impl Job {
     /// Returns when the job last changed.
     pub fn updated_at(&self) -> UnixTime {
         self.updated_at
+    }
+
+    /// Returns the calendar occurrence the scheduler made the job for;
+    /// `None` for an interval period and for a member's `run`.
+    pub fn scheduled_for(&self) -> Option<UnixTime> {
+        self.scheduled_for
     }
 }
 
@@ -412,11 +437,27 @@ impl JobCounts {
     }
 }
 
-pub(crate) const JOB_SELECT: &str = "
-SELECT id, installation_id, period, generation, state, attempts, next_eligible_at, outcome,
-       result_resource, result_sha256, result_length, exit_code, created_at, updated_at
-FROM job
-";
+/// The columns [`read_job`] reads, on a schema 7 file. Every query names
+/// the table `j`.
+pub(crate) const JOB_COLUMNS: &str = "j.id, j.installation_id, j.period, j.generation, j.state, \
+     j.attempts, j.next_eligible_at, j.outcome, j.result_resource, j.result_sha256, \
+     j.result_length, j.exit_code, j.created_at, j.updated_at, j.scheduled_for";
+
+/// The same shape read from a schema 4 to 6 file opened read-only, which
+/// has no `scheduled_for`.
+const JOB_COLUMNS_BEFORE_V7: &str = "j.id, j.installation_id, j.period, j.generation, j.state, \
+     j.attempts, j.next_eligible_at, j.outcome, j.result_resource, j.result_sha256, \
+     j.result_length, j.exit_code, j.created_at, j.updated_at, NULL";
+
+/// `SELECT … FROM job j` for a file at `schema`.
+fn job_select(schema: u32) -> String {
+    let columns = if schema < DB_SCHEMA_VERSION {
+        JOB_COLUMNS_BEFORE_V7
+    } else {
+        JOB_COLUMNS
+    };
+    format!("SELECT {columns} FROM job j")
+}
 
 pub(crate) fn read_job(row: &Row<'_>) -> Result<Job, DatabaseError> {
     let state: String = row.get(4)?;
@@ -446,22 +487,34 @@ pub(crate) fn read_job(row: &Row<'_>) -> Result<Job, DatabaseError> {
         exit_code: row.get(11)?,
         created_at: time_from_sql(row.get(12)?)?,
         updated_at: time_from_sql(row.get(13)?)?,
+        scheduled_for: row
+            .get::<_, Option<i64>>(14)?
+            .map(time_from_sql)
+            .transpose()?,
     })
 }
 
 pub(crate) fn fetch_job(conn: &Connection, id: &str) -> Result<Option<Job>, DatabaseError> {
-    let sql = format!("{JOB_SELECT} WHERE id = ?1");
+    fetch_job_at(conn, DB_SCHEMA_VERSION, id)
+}
+
+/// [`fetch_job`] for a file at `schema`.
+fn fetch_job_at(conn: &Connection, schema: u32, id: &str) -> Result<Option<Job>, DatabaseError> {
+    let sql = format!("{} WHERE j.id = ?1", job_select(schema));
     conn.query_row(&sql, [id], |row| Ok(read_job(row)))
         .optional()?
         .transpose()
 }
 
-fn job_for_period(
+pub(crate) fn job_for_period(
     conn: &Connection,
     installation: &str,
     period: u64,
 ) -> Result<Option<Job>, DatabaseError> {
-    let sql = format!("{JOB_SELECT} WHERE installation_id = ?1 AND period = ?2");
+    let sql = format!(
+        "{} WHERE j.installation_id = ?1 AND j.period = ?2",
+        job_select(DB_SCHEMA_VERSION)
+    );
     conn.query_row(&sql, params![installation, to_sql_int(period)?], |row| {
         Ok(read_job(row))
     })
@@ -482,7 +535,7 @@ pub(crate) fn query_jobs(
 }
 
 /// The audit detail of a job record: target, installation, owner,
-/// generation and period.
+/// generation and period, and the occurrence of a calendar job.
 pub(crate) fn job_detail(base: &AuditDetail, job: &Job, owner: DidNostr) -> AuditDetail {
     let mut detail = base.clone();
     detail.insert("target".to_owned(), job.id.clone());
@@ -490,6 +543,9 @@ pub(crate) fn job_detail(base: &AuditDetail, job: &Job, owner: DidNostr) -> Audi
     detail.insert("owner".to_owned(), owner.to_string());
     detail.insert("generation".to_owned(), job.generation.to_string());
     detail.insert("period".to_owned(), job.period.to_string());
+    if let Some(occurrence) = job.scheduled_for {
+        detail.insert("scheduled_for".to_owned(), occurrence.as_secs().to_string());
+    }
     detail
 }
 
@@ -510,7 +566,7 @@ pub(crate) fn next_eligible(now: UnixTime, attempts: u64) -> Result<UnixTime, Da
 
 /// Checks that `installation` may get a new job: it exists, is `active`,
 /// is in `generation`, and its owner is `active` in that generation.
-fn require_runnable(
+pub(crate) fn require_runnable(
     tx: &Connection,
     installation: &str,
     generation: Option<u64>,
@@ -536,17 +592,80 @@ fn require_runnable(
     Ok(found)
 }
 
-/// Inserts a job in `state` (`pending` or `skipped`) and appends its
-/// record, inside the caller's transaction.
-fn insert_job(
+/// The statement behind [`has_job_in_progress`].
+pub(crate) const JOB_IN_PROGRESS_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM job INDEXED BY job_in_progress \
+     WHERE installation_id = ?1 AND state IN ('pending', 'running'))";
+
+/// Whether `installation` has a job that is `pending` or `running`.
+pub(crate) fn has_job_in_progress(
+    conn: &Connection,
+    installation: &str,
+) -> Result<bool, DatabaseError> {
+    Ok(conn.query_row(JOB_IN_PROGRESS_SQL, [installation], |row| row.get(0))?)
+}
+
+/// The statement behind [`Store::eligible_jobs`]: `?1` the time, `?2` the
+/// attempt limit, `?3` the row limit, `?4` the per-member limit.
+pub(crate) fn eligible_jobs_sql() -> String {
+    format!(
+        "WITH eligible AS ( \
+           SELECT {JOB_COLUMNS}, i.owner AS owner_did, \
+                  row_number() OVER (PARTITION BY j.installation_id \
+                                     ORDER BY j.created_at, j.id) AS nth \
+           FROM job j INDEXED BY job_pending \
+           CROSS JOIN installation i ON i.id = j.installation_id \
+           JOIN member m ON m.did = i.owner \
+           JOIN application a ON a.id = i.application_id \
+           JOIN app_key k ON k.pk = i.app_pk \
+           WHERE j.state = 'pending' \
+             AND (j.next_eligible_at IS NULL OR j.next_eligible_at <= ?1) \
+             AND j.attempts < ?2 \
+             AND i.state = 'active' AND i.generation = j.generation \
+             AND m.state = 'active' AND m.generation = i.generation \
+             AND a.state <> 'disabled' \
+             AND k.enabled = 1 AND k.destroyed = 0 AND k.destroy_pending = 0 \
+             AND NOT EXISTS (SELECT 1 FROM lease l INDEXED BY lease_current_installation \
+                             WHERE l.installation_id = j.installation_id \
+                               AND l.state IN ('claimed', 'started')) \
+         ), ranked AS ( \
+           SELECT e.*, \
+                  (SELECT count(*) FROM lease l INDEXED BY lease_current_owner \
+                   WHERE l.owner = e.owner_did AND l.state IN ('claimed', 'started')) \
+                  + row_number() OVER (PARTITION BY e.owner_did \
+                                       ORDER BY e.created_at, e.id) AS turn \
+           FROM eligible e WHERE e.nth = 1 \
+         ) \
+         SELECT id, installation_id, period, generation, state, attempts, \
+                next_eligible_at, outcome, result_resource, result_sha256, result_length, \
+                exit_code, created_at, updated_at, scheduled_for \
+         FROM ranked WHERE turn <= ?4 ORDER BY turn, created_at, id LIMIT ?3"
+    )
+}
+
+/// Who makes a job, and for which calendar occurrence if any.
+#[derive(Clone, Copy)]
+pub(crate) struct JobOrigin<'a> {
+    pub(crate) actor: Actor,
+    pub(crate) base: &'a AuditDetail,
+    /// The occurrence a scheduler-made calendar job is for.
+    pub(crate) scheduled_for: Option<UnixTime>,
+}
+
+/// Inserts a `pending` job and appends its `job.created` record, inside
+/// the caller's transaction.
+pub(crate) fn insert_job(
     tx: &Connection,
     new: &NewJob,
     installation: &Installation,
-    state: JobState,
-    actor: Actor,
-    base: &AuditDetail,
+    origin: JobOrigin<'_>,
     now: UnixTime,
 ) -> Result<Job, JobError> {
+    let JobOrigin {
+        actor,
+        base,
+        scheduled_for,
+    } = origin;
     if !is_record_id(&new.id) {
         return Err(JobError::InvalidId);
     }
@@ -556,24 +675,19 @@ fn insert_job(
     let at = time_to_sql(now)?;
     tx.execute(
         "INSERT INTO job (id, installation_id, period, generation, state, attempts, \
-         created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+         created_at, updated_at, scheduled_for) VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5, ?5, ?6)",
         params![
             new.id,
             new.installation,
             to_sql_int(new.period)?,
             to_sql_int(installation.generation())?,
-            state.as_str(),
-            at
+            at,
+            scheduled_for.map(time_to_sql).transpose()?
         ],
     )?;
     let job = fetch_job(tx, &new.id)?.ok_or(DatabaseError::corrupt("job"))?;
-    let audit_action = if state == JobState::Skipped {
-        action::JOB_SKIPPED
-    } else {
-        action::JOB_CREATED
-    };
     let detail = job_detail(base, &job, installation.owner());
-    audit::append(tx, now, actor, audit_action, &detail)?;
+    audit::append(tx, now, actor, action::JOB_CREATED, &detail)?;
     Ok(job)
 }
 
@@ -599,7 +713,15 @@ pub(crate) fn job_counts(
 
 impl Store {
     /// Creates the job for an installation and period: `— → pending`, by
-    /// the scheduler (or any internal caller acting as `actor`).
+    /// an internal caller acting as `actor`.
+    ///
+    /// This is the bare transition. It does not apply the rule that an
+    /// installation has one job in progress at a time: the scheduler goes
+    /// through [`consider_interval`](Self::consider_interval) and
+    /// [`consider_calendar`](Self::consider_calendar), and a member through
+    /// [`run_installation`](Self::run_installation), which do. A store
+    /// written before Step 4f may hold several `pending` jobs of one
+    /// installation; they are claimed one at a time, oldest first.
     ///
     /// In one immediate transaction: the installation must exist, be
     /// `active` and be in `generation`, and its owner must be `active` in
@@ -630,9 +752,11 @@ impl Store {
             &tx,
             new,
             &installation,
-            JobState::Pending,
-            actor,
-            &AuditDetail::new(),
+            JobOrigin {
+                actor,
+                base: &AuditDetail::new(),
+                scheduled_for: None,
+            },
             now,
         )?;
         tx.commit()?;
@@ -651,10 +775,20 @@ impl Store {
     /// `pending` with `job.created` (actor the owner). In both cases
     /// `respond`'s response is stored.
     ///
+    /// A new job is refused while another job of the installation is
+    /// `pending` or `running` ([`JobError::InstallationBusy`], nothing
+    /// written), whatever the installation's schedule (Step 4f): an
+    /// installation runs one job at a time, so a second could only wait,
+    /// and any number of them could be queued. The existing job of the
+    /// period named is still returned, so a `run` in the minute of a
+    /// scheduled occurrence answers with that occurrence's job. A paused
+    /// schedule does not stop a `run`.
+    ///
     /// # Errors
     ///
     /// [`JobError::UnknownInstallation`], [`JobError::NotOwner`],
     /// [`JobError::InstallationNotActive`], [`JobError::MemberNotActive`],
+    /// [`JobError::InstallationBusy`],
     /// [`JobError::InvalidId`], [`JobError::JobExists`],
     /// [`JobError::OperationConflict`] and [`JobError::Database`].
     pub fn run_installation<F>(
@@ -678,79 +812,28 @@ impl Store {
             return Err(JobError::NotOwner);
         }
         let installation = require_runnable(&tx, &new.installation, None)?;
-        let value = match job_for_period(&tx, &new.installation, new.period)? {
-            Some(existing) => JobCreate::Existing(existing),
-            None => JobCreate::Created(insert_job(
+        let value = if let Some(existing) = job_for_period(&tx, &new.installation, new.period)? {
+            JobCreate::Existing(existing)
+        } else {
+            if has_job_in_progress(&tx, &new.installation)? {
+                return Err(JobError::InstallationBusy);
+            }
+            JobCreate::Created(insert_job(
                 &tx,
                 new,
                 &installation,
-                JobState::Pending,
-                Actor::Principal(bound.actor()),
-                &mutation_detail(&bound),
+                JobOrigin {
+                    actor: Actor::Principal(bound.actor()),
+                    base: &mutation_detail(&bound),
+                    scheduled_for: None,
+                },
                 bound.now(),
-            )?),
+            )?)
         };
         let response = respond(&value);
         mutation::record(&tx, &bound, action::JOB_CREATED, &response)?;
         tx.commit()?;
         Ok(Outcome::Fresh { value, response })
-    }
-
-    /// Records periods as `skipped` (scheduler): for each entry, a period
-    /// with no job gets a new `skipped` job, and a `pending` job that has
-    /// never had a lease becomes `skipped`; a period whose job has had a
-    /// lease or is in any other state is left as it is.
-    ///
-    /// One immediate transaction for every entry. Each installation named
-    /// must exist, be `active`, be in `generation`, with its owner `active`
-    /// in it. Each skip appends `job.skipped` (actor `system`). Returns the
-    /// jobs that became `skipped`.
-    ///
-    /// # Errors
-    ///
-    /// As for [`create_job`](Self::create_job); on any error nothing is
-    /// written.
-    pub fn skip_periods(
-        &mut self,
-        skips: &[NewJob],
-        generation: u64,
-        now: UnixTime,
-    ) -> Result<Vec<Job>, JobError> {
-        let tx = self.write()?;
-        let mut skipped = Vec::new();
-        for new in skips {
-            let installation = require_runnable(&tx, &new.installation, Some(generation))?;
-            match job_for_period(&tx, &new.installation, new.period)? {
-                None => skipped.push(insert_job(
-                    &tx,
-                    new,
-                    &installation,
-                    JobState::Skipped,
-                    Actor::System,
-                    &AuditDetail::new(),
-                    now,
-                )?),
-                Some(job) if job.state == JobState::Pending => {
-                    let changed = tx.execute(
-                        "UPDATE job SET state = 'skipped', updated_at = ?2 \
-                         WHERE id = ?1 AND state = 'pending' \
-                           AND NOT EXISTS (SELECT 1 FROM lease WHERE lease.job_id = job.id)",
-                        params![job.id, time_to_sql(now)?],
-                    )?;
-                    if changed == 1 {
-                        let updated =
-                            fetch_job(&tx, &job.id)?.ok_or(DatabaseError::corrupt("job"))?;
-                        let detail =
-                            job_detail(&AuditDetail::new(), &updated, installation.owner());
-                        audit::append(&tx, now, Actor::System, action::JOB_SKIPPED, &detail)?;
-                        skipped.push(updated);
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-        tx.commit()?;
-        Ok(skipped)
     }
 
     /// Reads one job.
@@ -762,7 +845,7 @@ impl Store {
         if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(None);
         }
-        fetch_job(&self.conn, id)
+        fetch_job_at(&self.conn, self.schema, id)
     }
 
     /// Lists an installation's jobs, newest period first
@@ -775,64 +858,60 @@ impl Store {
         if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
-        let sql = format!("{JOB_SELECT} WHERE installation_id = ?1 ORDER BY period DESC");
+        let sql = format!(
+            "{} WHERE j.installation_id = ?1 ORDER BY j.period DESC",
+            job_select(self.schema)
+        );
         query_jobs(&self.conn, &sql, [installation])
     }
 
-    /// Returns the highest period that has a job (in any state) for an
-    /// installation, or `None` when it has none: the scheduler's "last
-    /// seen" period.
+    /// Lists up to `limit` jobs a lease may be claimed for at `now`, in
+    /// the order they are to be claimed: `pending`, eligible
+    /// (`next_eligible_at` unset or at or before `now`), with attempts
+    /// left, whose installation is `active` in the job's generation, whose
+    /// owner is `active` in it, whose key is enabled and whose application
+    /// is not `disabled`. A claim re-checks all of this in its own
+    /// transaction.
+    ///
+    /// Three rules shape the list (Step 4f):
+    ///
+    /// - **One job of an installation at a time.** An installation that
+    ///   holds a current lease is left out, and of several eligible jobs of
+    ///   one installation only the oldest is listed.
+    /// - **A share per member.** Each job listed takes a turn number: the
+    ///   current leases its owner holds, plus its place among that owner's
+    ///   listed jobs, oldest first. A job whose turn is above
+    ///   `max_per_member` (`runner.max_concurrent_jobs_per_tenant`) is left
+    ///   out, so a member at the cap does not crowd the list.
+    /// - **Fewest leases first.** The list is ordered by turn, then by the
+    ///   job's creation time: the member with the fewest current leases is
+    ///   claimed for first, whichever job is older, and one member's
+    ///   second job waits behind every other member's first.
     ///
     /// # Errors
     ///
     /// [`DatabaseError`].
-    pub fn last_period(&self, installation: &str) -> Result<Option<u64>, DatabaseError> {
-        if self.schema < STEP4_SCHEMA_VERSION {
-            return Ok(None);
-        }
-        let max: Option<i64> = self.conn.query_row(
-            "SELECT max(period) FROM job WHERE installation_id = ?1",
-            [installation],
-            |row| row.get(0),
-        )?;
-        max.map(|value| from_sql_int(value, "period")).transpose()
-    }
-
-    /// Lists up to `limit` jobs a lease may be claimed for at `now`,
-    /// oldest first: `pending`, eligible (`next_eligible_at` unset or at or
-    /// before `now`), with attempts left, whose installation is `active` in
-    /// the job's generation, whose owner is `active` in it, whose key is
-    /// enabled and whose application is not `disabled`. A claim re-checks
-    /// all of this in its own transaction.
-    ///
-    /// # Errors
-    ///
-    /// [`DatabaseError`].
-    pub fn eligible_jobs(&self, now: UnixTime, limit: usize) -> Result<Vec<Job>, DatabaseError> {
-        if self.schema < STEP4_SCHEMA_VERSION {
+    pub fn eligible_jobs(
+        &self,
+        now: UnixTime,
+        limit: usize,
+        max_per_member: u64,
+    ) -> Result<Vec<Job>, DatabaseError> {
+        if self.schema < DB_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let sql = "SELECT j.id, j.installation_id, j.period, j.generation, j.state, j.attempts, \
-                   j.next_eligible_at, j.outcome, j.result_resource, j.result_sha256, \
-                   j.result_length, j.exit_code, j.created_at, j.updated_at \
-                   FROM job j \
-                   JOIN installation i ON i.id = j.installation_id \
-                   JOIN member m ON m.did = i.owner \
-                   JOIN application a ON a.id = i.application_id \
-                   JOIN app_key k ON k.pk = i.app_pk \
-                   WHERE j.state = 'pending' \
-                     AND (j.next_eligible_at IS NULL OR j.next_eligible_at <= ?1) \
-                     AND j.attempts < ?2 \
-                     AND i.state = 'active' AND i.generation = j.generation \
-                     AND m.state = 'active' AND m.generation = i.generation \
-                     AND a.state <> 'disabled' \
-                     AND k.enabled = 1 AND k.destroyed = 0 AND k.destroy_pending = 0 \
-                   ORDER BY j.created_at, j.id LIMIT ?3";
+        let per_member = i64::try_from(max_per_member).unwrap_or(i64::MAX);
+        let sql = eligible_jobs_sql();
         query_jobs(
             &self.conn,
-            sql,
-            params![time_to_sql(now)?, to_sql_int(MAX_ATTEMPTS)?, limit],
+            &sql,
+            params![
+                time_to_sql(now)?,
+                to_sql_int(MAX_ATTEMPTS)?,
+                limit,
+                per_member
+            ],
         )
     }
 
@@ -846,7 +925,8 @@ impl Store {
             return Ok(Vec::new());
         }
         let sql = format!(
-            "{JOB_SELECT} WHERE installation_id = ?1 AND state = 'pending' ORDER BY created_at, id"
+            "{} WHERE j.installation_id = ?1 AND j.state = 'pending' ORDER BY j.created_at, j.id",
+            job_select(self.schema)
         );
         query_jobs(&self.conn, &sql, [installation])
     }
