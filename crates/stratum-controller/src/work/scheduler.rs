@@ -492,7 +492,10 @@ async fn claims(app: &App, launches: &mut JoinSet<launch::Ended>) {
         if !candidate.unsettled.is_empty() && !settle(app, &runner, &candidate).await {
             continue;
         }
-        match claim(app, &work, candidate, limits).await {
+        // Both limits apply live (SJ28), and the runner was asked between
+        // the read above and here: a claim is held to the limits as they
+        // are now, not as they were when the pass began.
+        match claim(app, &work, candidate, app.job_concurrency()).await {
             Claimed::Launch(launch) => {
                 launches.spawn(launch::run(app.clone(), *launch));
             }
