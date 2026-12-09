@@ -32,6 +32,8 @@
 //!   of Docker Engine API calls it makes.
 //! - [`profile`]: the fixed profile, [`profile::build_spec`],
 //!   [`profile::expected`] and [`profile::normalise`] (E3b.13).
+//! - [`projects`]: host project directories bound into one member's
+//!   workspace worker, from the operator's project mounts file (D17).
 //! - [`cgroup`]: [`cgroup::CgroupReader`], [`cgroup::FsCgroupReader`] and
 //!   the comparison of the four limit files (E3b.15).
 //! - [`validate`]: parsing and validating a create (E3b.14).
@@ -67,6 +69,7 @@ pub mod docker;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod profile;
+pub mod projects;
 pub mod refusal;
 pub mod server;
 pub mod service;

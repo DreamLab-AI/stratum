@@ -519,3 +519,176 @@ async fn e3b_35a_the_controller_client_drives_the_runner_over_runner_sock_on_the
         "the fake's own record redacts the secret"
     );
 }
+
+/// PM16 through the real client: a workspace spec with project binds goes
+/// through bollard to the fake engine, whose inspect echo normalises back
+/// to the same bind mounts, so an unchanged configuration reads as
+/// unchanged; a flipped mode reads as changed. The create body carries the
+/// project binds' `BindOptions` and no other mount's.
+#[tokio::test(flavor = "multi_thread")]
+async fn pm16_project_binds_round_trip_through_bollard_and_the_fake_engine() {
+    use stratum_runner::backend::{BindMount, BindOptions, RuntimeBackend};
+    use stratum_runner::profile::{
+        bind_mount_differences, workspace_spec, WorkspaceSizing, WorkspaceSockets,
+    };
+
+    let fake = Fake::start();
+    let backend = DockerBackend::connect(&fake.socket).expect("the socket exists");
+    let slot = fake.dir.path().join("slot0");
+    let example = fake.dir.path().join("example");
+    let tools = fake.dir.path().join("tools");
+    for dir in [&slot, &example, &tools] {
+        std::fs::create_dir_all(dir).expect("a source directory");
+    }
+    let text = |path: &Path| path.display().to_string();
+    let sockets = WorkspaceSockets {
+        project_mounts: vec![
+            BindMount {
+                source: text(&example),
+                target: "/srv/projects/example".to_owned(),
+                read_only: true,
+                options: BindOptions::PrivateNonRecursive,
+            },
+            BindMount {
+                source: text(&tools),
+                target: "/mnt/tools".to_owned(),
+                read_only: false,
+                options: BindOptions::PrivateNonRecursive,
+            },
+        ],
+        ..WorkspaceSockets::default()
+    };
+    let spec = workspace_spec(
+        &did(1),
+        &did(2),
+        1,
+        "slot0",
+        &text(&slot),
+        &image(1),
+        &Ceilings::DEFAULT,
+        &sockets,
+        &WorkspaceSizing::default(),
+    );
+    backend.create(&spec).await.expect("created");
+
+    let bodies = create_bodies(&fake);
+    assert_eq!(bodies.len(), 1, "one create");
+    let mounts = bodies[0]["HostConfig"]["Mounts"]
+        .as_array()
+        .expect("mounts")
+        .clone();
+    assert_eq!(mounts.len(), 3, "{mounts:?}");
+    assert!(
+        mounts[0].get("BindOptions").is_none(),
+        "the slot: {mounts:?}"
+    );
+    for mount in &mounts[1..] {
+        assert_eq!(
+            mount["BindOptions"],
+            json!({"Propagation": "private", "NonRecursive": true}),
+            "{mount}"
+        );
+    }
+    assert_eq!(mounts[1]["ReadOnly"], true);
+    assert_eq!(mounts[2]["ReadOnly"], false);
+
+    let facts = backend
+        .inspect(&spec.name)
+        .await
+        .expect("inspected")
+        .expect("present");
+    assert_eq!(
+        bind_mount_differences(&facts.profile, &spec),
+        Vec::<String>::new(),
+        "the echo reads back as the spec: {:?}",
+        facts.profile.mounts
+    );
+    let mut flipped = spec.clone();
+    flipped.mounts[1].read_only = false;
+    assert_eq!(
+        bind_mount_differences(&facts.profile, &flipped),
+        ["/srv/projects/example"],
+        "a changed mode reads as changed"
+    );
+}
+
+/// PM33 and PM32 through bollard: `list_workspaces` asks the daemon with
+/// both the node and the workspace role labels, so a job and another
+/// node's worker are not answered; `force_remove` removes a running worker
+/// (`force=true`), and removing it again succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn pm33_list_workspaces_filters_at_the_daemon_and_force_remove_removes_a_running_worker() {
+    use stratum_runner::backend::{ListedWorker, RuntimeBackend};
+    use stratum_runner::profile::{workspace_spec, WorkspaceSizing, WorkspaceSockets};
+    use stratum_work_wire::runner::{LABEL_NODE, LABEL_ROLE};
+
+    let fake = Fake::start();
+    let backend = DockerBackend::connect(&fake.socket).expect("the socket exists");
+    let slot = fake.dir.path().join("slot0");
+    std::fs::create_dir_all(&slot).expect("a slot directory");
+    let spec = workspace_spec(
+        &did(1),
+        &did(2),
+        1,
+        "slot0",
+        &slot.display().to_string(),
+        &image(1),
+        &Ceilings::DEFAULT,
+        &WorkspaceSockets::default(),
+        &WorkspaceSizing::default(),
+    );
+    let worker = backend.create(&spec).await.expect("created");
+    backend.start(&worker.id).await.expect("started");
+    let mut job = spec.clone();
+    job.name.push_str("-job");
+    job.labels.insert(LABEL_ROLE.to_owned(), "job".to_owned());
+    backend.create(&job).await.expect("created");
+    let mut theirs = spec.clone();
+    theirs.name.push_str("-theirs");
+    theirs
+        .labels
+        .insert(LABEL_NODE.to_owned(), did(3).to_string());
+    backend.create(&theirs).await.expect("created");
+
+    let listed = backend.list_workspaces(&did(1)).await.expect("listed");
+    let names: Vec<String> = listed
+        .iter()
+        .map(|found| match found {
+            ListedWorker::Read(facts) => facts.name.clone(),
+            other => panic!("every worker inspects: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        names,
+        std::slice::from_ref(&spec.name),
+        "only this node's worker"
+    );
+    let inspected: Vec<String> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r["method"] == "GET"
+                && r["route"].as_str().is_some_and(|route| {
+                    route.ends_with("/json")
+                        && route.starts_with("/containers/")
+                        && route != "/containers/json"
+                })
+        })
+        .map(|r| r["route"].to_string())
+        .collect();
+    assert_eq!(
+        inspected.len(),
+        1,
+        "only the worker is inspected: {inspected:?}"
+    );
+
+    backend
+        .force_remove(&worker.id)
+        .await
+        .expect("a running worker is removed by force");
+    assert!(backend.inspect(&spec.name).await.expect("asked").is_none());
+    backend
+        .force_remove(&worker.id)
+        .await
+        .expect("removing it again succeeds");
+}

@@ -30,7 +30,7 @@ use stratum_work_wire::runner::{
     WORKSPACE_PROFILE_VERSION, WORKSPACE_TARGET,
 };
 
-use crate::backend::{BindMount, ContainerSpec, SpecEnv};
+use crate::backend::{BindMount, BindOptions, ContainerSpec, SpecEnv};
 use crate::validate::Ceilings;
 use crate::wipe::MemberDir;
 use zeroize::Zeroizing;
@@ -107,6 +107,7 @@ pub fn build_spec(node: &DidNostr, lease_bridge: &str, request: &CreateRequest) 
             source: format!("{}/{lease}", lease_bridge.trim_end_matches('/')),
             target: LEASE_DIR_TARGET.to_owned(),
             read_only: true,
+            options: BindOptions::Default,
         }],
         tmpfs: BTreeMap::from([(TMP_TARGET.to_owned(), tmpfs_options(limits.tmp_bytes))]),
         memory,
@@ -138,6 +139,7 @@ pub fn mount_workspace(
         source: slot_source.to_owned(),
         target: WORKSPACE_TARGET.to_owned(),
         read_only: mode != WorkspaceMode::Write,
+        options: BindOptions::Default,
     });
     spec.labels.insert(LABEL_SLOT.to_owned(), slot.to_owned());
 }
@@ -213,11 +215,13 @@ pub fn oneoff_spec(
             source: sources.slot.to_owned(),
             target: WORKSPACE_TARGET.to_owned(),
             read_only,
+            options: BindOptions::Default,
         },
         BindMount {
             source: sources.report.to_owned(),
             target: WIPE_REPORT_TARGET.to_owned(),
             read_only: false,
+            options: BindOptions::Default,
         },
     ];
     if !sources.member_dirs.is_empty() {
@@ -231,6 +235,7 @@ pub fn oneoff_spec(
             source: source.clone(),
             target: dir.target().to_owned(),
             read_only,
+            options: BindOptions::Default,
         }));
     }
     ContainerSpec {
@@ -406,6 +411,10 @@ pub struct WorkspaceSockets {
     /// name on its own loopback address, where the in-container bridge
     /// listens.
     pub extra_hosts: Vec<String>,
+    /// This owner's project mounts from the operator's file
+    /// ([`crate::projects::ProjectMounts::bind_mounts`]), appended after
+    /// every other mount. Empty for an owner with none.
+    pub project_mounts: Vec<BindMount>,
 }
 
 /// Builds the hardened `workspace/1` container specification for a member's
@@ -516,6 +525,7 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
         source: slot_source.to_owned(),
         target: WORKSPACE_TARGET.to_owned(),
         read_only: false,
+        options: BindOptions::Default,
     }];
     if let Some(ref egress) = sockets.egress_socket {
         // Bind-mount the parent directory rather than the individual socket
@@ -526,6 +536,7 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             source,
             target,
             read_only: false,
+            options: BindOptions::Default,
         });
     }
     if let Some(ref memory) = sockets.memory_socket {
@@ -534,6 +545,7 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             source,
             target,
             read_only: false,
+            options: BindOptions::Default,
         });
     }
     if let Some(ref gateway) = sockets.gateway_socket {
@@ -547,6 +559,7 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             source,
             target,
             read_only: true,
+            options: BindOptions::Default,
         });
     }
     if let Some(ref telemetry) = sockets.telemetry_dir {
@@ -554,6 +567,7 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             source: telemetry.clone(),
             target: "/run/telemetry".to_owned(),
             read_only: true,
+            options: BindOptions::Default,
         });
     }
     if let Some(ref dir) = sockets.sidecar_dir {
@@ -561,6 +575,7 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             source: dir.clone(),
             target: WORKSPACE_SIDECARS_TARGET.to_owned(),
             read_only: false,
+            options: BindOptions::Default,
         });
     }
     if let Some(ref dir) = sockets.skills_dir {
@@ -568,6 +583,7 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             source: dir.clone(),
             target: WORKSPACE_SKILLS_TARGET.to_owned(),
             read_only: true,
+            options: BindOptions::Default,
         });
     }
     if let Some(ref file) = sockets.floor_file {
@@ -576,6 +592,7 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
                 source: file.clone(),
                 target: target.to_owned(),
                 read_only: true,
+                options: BindOptions::Default,
             });
         }
     }
@@ -584,6 +601,7 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             source: dir.clone(),
             target: WORKSPACE_CACHE_TARGET.to_owned(),
             read_only: false,
+            options: BindOptions::Default,
         });
     }
     // After the slot's own mount, which it sits inside.
@@ -592,6 +610,7 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             source: dir.clone(),
             target: WORKSPACE_AUTH_TARGET.to_owned(),
             read_only: false,
+            options: BindOptions::Default,
         });
     }
     if let Some(ref dir) = sockets.member_skills_source {
@@ -599,8 +618,12 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             source: dir.clone(),
             target: WORKSPACE_MEMBER_SKILLS_TARGET.to_owned(),
             read_only: false,
+            options: BindOptions::Default,
         });
     }
+    // Last, so that none sits beneath a fixed mount: the file's checks keep
+    // every destination clear of the fixed targets.
+    mounts.extend(sockets.project_mounts.iter().cloned());
     mounts
 }
 
@@ -639,6 +662,24 @@ pub struct ProfileMount {
     pub target: String,
     /// Whether it is read-only.
     pub read_only: bool,
+    /// `BindOptions.Propagation` as asked, empty for the daemon's default
+    /// (none given, or `rprivate`). Only `mounts` carries it: the top-level
+    /// `Mounts` reports a propagation for every bind, which is not compared.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub propagation: String,
+    /// `BindOptions.NonRecursive` as asked.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub non_recursive: bool,
+}
+
+/// For `skip_serializing_if`: a member that is `false` is left out, so a
+/// profile without project mounts serialises as it always has.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A mount the runtime adds by itself. Listed, never compared.
@@ -772,20 +813,66 @@ impl NormalisedProfile {
     }
 }
 
+/// How a correct daemon echoes `mount` in `HostConfig.Mounts`.
+fn profile_mount(mount: &BindMount) -> ProfileMount {
+    let (propagation, non_recursive) = match mount.options {
+        BindOptions::Default => (String::new(), false),
+        BindOptions::PrivateNonRecursive => ("private".to_owned(), true),
+    };
+    ProfileMount {
+        kind: "bind".to_owned(),
+        source: mount.source.clone(),
+        target: mount.target.clone(),
+        read_only: mount.read_only,
+        propagation,
+        non_recursive,
+    }
+}
+
+/// The targets of the project binds that differ between a running
+/// worker's profile (`found`) and the binds the current file grants its
+/// owner (`granted`), each target once; empty when they match.
+///
+/// A project bind is any mount with bind options: only project mounts
+/// carry them (PM13). Unlike [`bind_mount_differences`], this needs no
+/// slot or fixed mount, so the runner can apply it at start to every
+/// worker, whatever its slot's state (PM25).
+pub fn project_bind_differences(found: &NormalisedProfile, granted: &[BindMount]) -> Vec<String> {
+    let wanted: Vec<ProfileMount> = granted.iter().map(profile_mount).collect();
+    let carried: Vec<&ProfileMount> = found
+        .mounts
+        .iter()
+        .filter(|mount| mount.non_recursive || !mount.propagation.is_empty())
+        .collect();
+    let mut targets: Vec<String> = carried
+        .iter()
+        .filter(|mount| !wanted.contains(mount))
+        .map(|mount| mount.target.clone())
+        .chain(
+            wanted
+                .iter()
+                .filter(|mount| !carried.contains(mount))
+                .map(|mount| mount.target.clone()),
+        )
+        .collect();
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
 /// The profile a correct daemon reports for a container created from
 /// `spec`. The version is the label the spec carries.
 pub fn expected(spec: &ContainerSpec) -> NormalisedProfile {
-    let mounts: Vec<ProfileMount> = sorted(
-        spec.mounts
-            .iter()
-            .map(|mount| ProfileMount {
-                kind: "bind".to_owned(),
-                source: mount.source.clone(),
-                target: mount.target.clone(),
-                read_only: mount.read_only,
-            })
-            .collect(),
-    );
+    let mounts: Vec<ProfileMount> = sorted(spec.mounts.iter().map(profile_mount).collect());
+    // What the daemon made carries no bind options (see `made_mounts`).
+    let effective_mounts = mounts
+        .iter()
+        .map(|mount| ProfileMount {
+            propagation: String::new(),
+            non_recursive: false,
+            ..mount.clone()
+        })
+        .collect();
     NormalisedProfile {
         version: spec.labels.get(LABEL_PROFILE).cloned().unwrap_or_default(),
         image: spec.image.as_str().to_owned(),
@@ -805,7 +892,7 @@ pub fn expected(spec: &ContainerSpec) -> NormalisedProfile {
         pid_mode: namespace_mode(&spec.pid_mode),
         ipc_mode: spec.ipc_mode.clone(),
         cgroupns_mode: spec.cgroupns_mode.clone(),
-        effective_mounts: mounts.clone(),
+        effective_mounts,
         mounts,
         binds: Vec::new(),
         storage_opt: BTreeMap::new(),
@@ -818,6 +905,29 @@ pub fn expected(spec: &ContainerSpec) -> NormalisedProfile {
         restart_policy: restart_name(&spec.restart_policy),
         runtime_mounts: standard_runtime_mounts(),
     }
+}
+
+/// The targets of the bind mounts that differ between a container's
+/// profile (`HostConfig.Mounts`, as the daemon echoes what it was asked)
+/// and what `spec` asks for: a mount present in one and not the other, or
+/// present in both with another source, mode or bind option. Sorted, each
+/// target once; empty when they match.
+///
+/// Only the asked-for mounts are compared, not the whole profile: the
+/// daemon echoes `HostConfig` exactly, while other members of an inspect
+/// document can differ from a spec without anything having changed.
+pub fn bind_mount_differences(found: &NormalisedProfile, spec: &ContainerSpec) -> Vec<String> {
+    let wanted = expected(spec).mounts;
+    let mut targets: Vec<String> = found
+        .mounts
+        .iter()
+        .filter(|mount| !wanted.contains(mount))
+        .chain(wanted.iter().filter(|mount| !found.mounts.contains(mount)))
+        .map(|mount| mount.target.clone())
+        .collect();
+    targets.sort();
+    targets.dedup();
+    targets
 }
 
 /// Why an inspect document could not be normalised.
@@ -878,6 +988,8 @@ pub fn normalise(inspect: &Value) -> Result<NormalisedProfile, NormaliseError> {
                 source: text(&mount["Source"]),
                 target: text(&mount["Target"]),
                 read_only: flag(&mount["ReadOnly"]),
+                propagation: propagation(&text(&mount["BindOptions"]["Propagation"])),
+                non_recursive: flag(&mount["BindOptions"]["NonRecursive"]),
             })
             .collect(),
     );
@@ -958,6 +1070,8 @@ fn made_mounts(object: &Value) -> (Vec<ProfileMount>, Vec<RuntimeMount>) {
             source: text(&mount["Source"]),
             target: text(&mount["Destination"]),
             read_only: !flag(&mount["RW"]),
+            propagation: String::new(),
+            non_recursive: false,
         };
         if entry.kind == "tmpfs" && entry.target == TMP_TARGET {
             runtime_mounts.push(RuntimeMount {
@@ -1051,6 +1165,16 @@ fn namespace_mode(mode: &str) -> String {
         "private".to_owned()
     } else {
         mode.to_owned()
+    }
+}
+
+/// A bind's propagation in one spelling: the daemon's default, `rprivate`,
+/// reads as empty, as when none was given, so a daemon that fills in its
+/// default never makes a mount look changed.
+fn propagation(value: &str) -> String {
+    match value {
+        "rprivate" => String::new(),
+        other => other.to_owned(),
     }
 }
 

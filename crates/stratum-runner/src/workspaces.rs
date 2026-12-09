@@ -10,22 +10,27 @@
 //! `docker exec` running a private `tmux` server on `/run/tmux/stratum.sock`
 //! inside that container and relays framed PTY I/O + terminal resize messages.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use futures_util::StreamExt as _;
-use stratum_node_core::{clamp_term_size, is_valid_session_name, DidNostr, ErrorCode};
+use stratum_node_core::{clamp_term_size, is_valid_session_name, DidNostr, ErrorCode, ImageId};
 use stratum_work_wire::runner::{
     pty_frame, ContainerState, WorkspaceEnsureRequest, WorkspaceEnsured, LABEL_GENERATION,
-    LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE, LABEL_SLOT, ROLE_WORKSPACE, WORKSPACE_PROFILE_VERSION,
-    WORKSPACE_TARGET,
+    LABEL_NODE, LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE, LABEL_SLOT, ROLE_WORKSPACE,
+    WORKSPACE_PROFILE_VERSION, WORKSPACE_TARGET,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use crate::backend::{ExecSpec, PtySession, RuntimeBackend};
+use crate::backend::{
+    ContainerId, ContainerSpec, ExecSpec, ListedWorker, PtySession, RuntimeBackend,
+};
 use crate::cgroup::CgroupReader;
-use crate::profile::{workspace_container_name, workspace_spec, WorkspaceSockets, JOB_USER};
+use crate::profile::{
+    bind_mount_differences, project_bind_differences, workspace_container_name, workspace_spec,
+    WorkspaceSockets, JOB_USER,
+};
 use crate::refusal::Refusal;
-use crate::service::Runner;
+use crate::service::{HeldWorker, Runner, StartError};
 use crate::wipe::MemberDir;
 
 /// Path of the private tmux socket inside a member's workspace worker.
@@ -57,6 +62,22 @@ fn workspace_unavailable(field: &'static str, message: &'static str) -> Refusal 
     }
 }
 
+/// The refusal while an owner has a held worker (PM32).
+fn held_refusal() -> Refusal {
+    workspace_unavailable(
+        "container",
+        "a workspace worker holding project mounts the operator revoked could not be removed; \
+         the operator must remove it",
+    )
+}
+
+/// The owner a worker's labels name, if the label reads as a key.
+fn owner_of(labels: &std::collections::BTreeMap<String, String>) -> Option<DidNostr> {
+    labels
+        .get(LABEL_OWNER)
+        .and_then(|hex| DidNostr::from_hex(hex).ok())
+}
+
 fn labels_match(
     labels: &std::collections::BTreeMap<String, String>,
     owner: &DidNostr,
@@ -70,7 +91,213 @@ fn labels_match(
         && labels.get(LABEL_PROFILE).map(String::as_str) == Some(WORKSPACE_PROFILE_VERSION)
 }
 
+/// What [`Runner::remove_stale_workspaces`] did at start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SweepOutcome {
+    /// How many workers it removed.
+    pub removed: usize,
+    /// The names of the workers it could not remove. Each one's owner is
+    /// refused ensure and attach until a retry removes it.
+    pub held: Vec<String>,
+}
+
 impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
+    /// The tenant daemon's data root, as it reports it: the start keeps
+    /// every project mount source clear of it (PM30).
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::DaemonUnavailable`] when the daemon does not answer.
+    pub async fn daemon_data_root(&self) -> Result<Option<String>, StartError> {
+        self.backend
+            .data_root()
+            .await
+            .map_err(|_| StartError::DaemonUnavailable)
+    }
+
+    /// Force-removes each of this node's workspace workers whose project
+    /// binds differ from what the current file grants the owner its labels
+    /// name (PM25). Call it at start, after [`Runner::with_project_mounts`]
+    /// and before serving: a revoked or narrowed entry then ends with the
+    /// runner's restart, not at the member's next attach.
+    ///
+    /// The daemon is asked only for containers labelled with this node and
+    /// the workspace role, and each is checked again here, so a job, a
+    /// one-off or another node's container is never touched or inspected.
+    /// Only project binds are compared. A worker whose fixed mounts differ
+    /// is left to the next ensure, which compares every mount; comparing
+    /// those here would need the slot, which a start does not check.
+    ///
+    /// A worker counts as stale, and is removed, when its owner label is
+    /// unreadable (it is granted nothing) or its inspect answer cannot be
+    /// read (its mounts cannot be shown to be granted). A stale worker the
+    /// daemon will not remove, even by force, does not stop the start: it
+    /// is logged as an error, and its owner's ensure and attach are refused
+    /// until a retry removes it (PM32). Refusing the whole node would not
+    /// end the worker's access, and would take every other member's
+    /// service with it.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::WorkspaceListUnavailable`] when the daemon will not
+    /// list the workers: the runner cannot then tell whether any holds a
+    /// revoked grant, file or no file (PM35).
+    pub async fn remove_stale_workspaces(&self) -> Result<SweepOutcome, StartError> {
+        let found = self
+            .backend
+            .list_workspaces(&self.node)
+            .await
+            .map_err(|_| StartError::WorkspaceListUnavailable)?;
+        let mut outcome = SweepOutcome::default();
+        for listed in found {
+            let (id, name, labels) = match listed {
+                ListedWorker::Read(worker) => {
+                    if !self.is_own_workspace(&worker.labels) {
+                        continue;
+                    }
+                    let granted = owner_of(&worker.labels)
+                        .map(|owner| self.project_mounts.bind_mounts(&owner))
+                        .unwrap_or_default();
+                    let differing = project_bind_differences(&worker.profile, &granted);
+                    if differing.is_empty() {
+                        continue;
+                    }
+                    tracing::warn!(
+                        container = %worker.name,
+                        ?differing,
+                        "workspace worker holds project mounts the file no longer grants; removing it"
+                    );
+                    (worker.id, worker.name, worker.labels)
+                }
+                ListedWorker::Unreadable { id, name, labels } => {
+                    if !self.is_own_workspace(&labels) {
+                        continue;
+                    }
+                    tracing::warn!(
+                        container = %name,
+                        "workspace worker will not inspect, so its project mounts cannot be \
+                         shown to be granted; removing it"
+                    );
+                    (id, name, labels)
+                }
+            };
+            if self.backend.force_remove(&id).await.is_ok() {
+                outcome.removed += 1;
+                continue;
+            }
+            if let Some(owner) = owner_of(&labels) {
+                tracing::error!(
+                    container = %name,
+                    owner = %owner.to_hex(),
+                    "workspace worker holding project mounts the file no longer grants could \
+                     not be removed; refusing this member's workspace until it is gone \
+                     (docker rm -f it)"
+                );
+                self.hold(
+                    owner,
+                    HeldWorker {
+                        id,
+                        name: name.clone(),
+                    },
+                );
+            } else {
+                tracing::error!(
+                    container = %name,
+                    "workspace worker with no readable owner could not be removed; no member \
+                     can reach it through the runner, but it keeps its mounts until it is \
+                     removed (docker rm -f it)"
+                );
+            }
+            outcome.held.push(name);
+        }
+        Ok(outcome)
+    }
+
+    /// Whether `labels` are those of one of this node's workspace workers.
+    fn is_own_workspace(&self, labels: &std::collections::BTreeMap<String, String>) -> bool {
+        labels.get(LABEL_NODE).map(String::as_str) == Some(self.node.to_string().as_str())
+            && labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE)
+    }
+
+    /// Force-removes `owner`'s worker `id`, named `name`. If the daemon will
+    /// not remove it, logs an error naming it, holds `owner` (PM32) and
+    /// answers false.
+    async fn remove_or_hold(&self, owner: &DidNostr, id: &ContainerId, name: &str) -> bool {
+        if self.backend.force_remove(id).await.is_ok() {
+            return true;
+        }
+        tracing::error!(
+            owner = %owner.to_hex(),
+            container = %name,
+            "workspace worker could not be removed; refusing this member's workspace until it \
+             is gone (docker rm -f it)"
+        );
+        self.hold(
+            *owner,
+            HeldWorker {
+                id: id.clone(),
+                name: name.to_owned(),
+            },
+        );
+        false
+    }
+
+    /// Records `worker`, which the daemon would not remove, against
+    /// `owner` (PM32).
+    fn hold(&self, owner: DidNostr, worker: HeldWorker) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let workers = held.entry(owner).or_default();
+        if !workers.contains(&worker) {
+            workers.push(worker);
+        }
+    }
+
+    /// Retries the removal of each worker held against `owner` (PM32), and
+    /// refuses while any stays. Call it under the owner's turn, before
+    /// anything else acts on the owner's workspace.
+    ///
+    /// # Errors
+    ///
+    /// 409 `workspace_unavailable` (field `container`) while a held worker
+    /// stays.
+    async fn release_held(&self, owner: &DidNostr) -> Result<(), Refusal> {
+        let workers = {
+            let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            held.get(owner).cloned().unwrap_or_default()
+        };
+        if workers.is_empty() {
+            return Ok(());
+        }
+        let mut staying = Vec::new();
+        for worker in workers {
+            if self.backend.force_remove(&worker.id).await.is_ok() {
+                tracing::info!(
+                    container = %worker.name,
+                    owner = %owner.to_hex(),
+                    "held workspace worker removed; serving this member again"
+                );
+            } else {
+                staying.push(worker);
+            }
+        }
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if staying.is_empty() {
+            held.remove(owner);
+            return Ok(());
+        }
+        for worker in &staying {
+            tracing::error!(
+                container = %worker.name,
+                owner = %owner.to_hex(),
+                "workspace worker holding project mounts the file no longer grants still \
+                 cannot be removed; refusing this member's workspace (docker rm -f it)"
+            );
+        }
+        held.insert(*owner, staying);
+        Err(held_refusal())
+    }
+
     /// `POST /v1/workspaces/ensure`: verifies the slot marker and daemon view,
     /// then reuses a running workspace worker for `(owner, generation)` or
     /// starts a fresh hardened `workspace/1` container.
@@ -91,6 +318,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             ));
         };
         let _turn = self.owner_turn(request.owner).await;
+        self.release_held(&request.owner).await?;
         let (slot_source, facts) =
             self.check_owned_slot(&request.slot, request.owner, request.generation)?;
         self.confirm_daemon_view(&request.slot, &facts).await?;
@@ -117,50 +345,68 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         }
 
         let name = workspace_container_name(&self.node, &request.owner, request.generation);
+        let spec = self.member_workspace_spec(
+            &request.owner,
+            request.generation,
+            &request.slot,
+            &slot_source,
+            &image_id,
+        );
         if let Some(existing) = self.backend.inspect(&name).await? {
-            if self.ours(&existing)
+            let identity = self.ours(&existing)
                 && labels_match(
                     &existing.labels,
                     &request.owner,
                     request.generation,
                     &request.slot,
                 )
-                && existing.state == ContainerState::Running
-            {
+                && existing.state == ContainerState::Running;
+            // A worker made under another configuration (a project mount
+            // added, removed or changed, or another fixed mount) is never
+            // reused: it is replaced below, as a worker of another identity.
+            let differing = bind_mount_differences(&existing.profile, &spec);
+            if identity && differing.is_empty() {
                 return Ok(WorkspaceEnsured {
                     container_id: existing.id.as_str().to_owned(),
                     slot: request.slot.clone(),
                     reused: true,
                 });
             }
-            if existing.state.may_run() {
-                let _ = self.backend.kill(&existing.id).await;
+            if identity {
+                tracing::warn!(
+                    owner = %request.owner.to_hex(),
+                    container = %name,
+                    ?differing,
+                    "workspace worker mounts differ from the configuration; recreating it"
+                );
             }
-            let _ = self.backend.remove(&existing.id).await;
+            // Forced, so a failed kill cannot leave it (PM36).
+            if !self
+                .remove_or_hold(&request.owner, &existing.id, &name)
+                .await
+            {
+                return Err(held_refusal());
+            }
         }
 
-        let sockets = self.workspace_sockets(&request.owner, &request.slot);
-        let spec = workspace_spec(
-            &self.node,
-            &request.owner,
-            request.generation,
-            &request.slot,
-            &slot_source,
-            &image_id,
-            self.ceilings(),
-            &sockets,
-            &self.workspace_extras.sizing,
-        );
         let handle = self.backend.create(&spec).await?;
         if let Err(err) = self.backend.start(&handle.id).await {
             let _ = self.backend.remove(&handle.id).await;
             return Err(err.into());
         }
+        let projects: Vec<String> = self
+            .project_mounts
+            .entries()
+            .iter()
+            .filter(|entry| *entry.member() == request.owner)
+            .map(|entry| format!("{} ({})", entry.destination(), entry.mode()))
+            .collect();
         tracing::info!(
             owner = %request.owner.to_hex(),
             generation = request.generation,
             slot = %request.slot,
             container = %name,
+            ?projects,
             "workspace worker started"
         );
         Ok(WorkspaceEnsured {
@@ -170,9 +416,35 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         })
     }
 
+    /// The spec of `owner`'s workspace worker under the runner's current
+    /// configuration: what ensure creates, and what reuse and attach
+    /// compare a running worker's mounts with.
+    fn member_workspace_spec(
+        &self,
+        owner: &DidNostr,
+        generation: u64,
+        slot: &str,
+        slot_source: &str,
+        image_id: &ImageId,
+    ) -> ContainerSpec {
+        let sockets = self.workspace_sockets(owner, slot);
+        workspace_spec(
+            &self.node,
+            owner,
+            generation,
+            slot,
+            slot_source,
+            image_id,
+            self.ceilings(),
+            &sockets,
+            &self.workspace_extras.sizing,
+        )
+    }
+
     /// The host-prepared mounts and `/etc/hosts` entries for one owner's
-    /// worker: the shared sockets and store, and this owner's memory
-    /// socket, model gateway socket and slot cache.
+    /// worker: the shared sockets and store, this owner's memory socket,
+    /// model gateway socket and slot cache, and this owner's project
+    /// mounts.
     fn workspace_sockets(&self, owner: &DidNostr, slot: &str) -> WorkspaceSockets {
         let memory_socket = self
             .workspace_memory_dir
@@ -206,6 +478,9 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             auth_source: per_slot(MemberDir::Auth),
             member_skills_source: per_slot(MemberDir::MemberSkills),
             extra_hosts: extras.extra_hosts.clone(),
+            // Keyed by the owner the ensure names, never by the slot: a slot
+            // handed to another member brings that member's entries only.
+            project_mounts: self.project_mounts.bind_mounts(owner),
         }
     }
 
@@ -224,8 +499,15 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         if !is_valid_session_name(&args.session) {
             return Err(Refusal::bad_request("session", "session name is malformed"));
         }
+        let Some(image_id) = self.workspace_image.clone() else {
+            return Err(workspace_unavailable(
+                "workspace_image",
+                "the runner has no interactive workspace image configured",
+            ));
+        };
         let _turn = self.owner_turn(args.owner).await;
-        let (_slot_source, _facts) =
+        self.release_held(&args.owner).await?;
+        let (slot_source, _facts) =
             self.check_owned_slot(&args.slot, args.owner, args.generation)?;
         let name = workspace_container_name(&self.node, &args.owner, args.generation);
         let Some(existing) = self.backend.inspect(&name).await? else {
@@ -241,6 +523,30 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             return Err(workspace_unavailable(
                 "container",
                 "the workspace worker is not running for this owner and slot",
+            ));
+        }
+        let spec = self.member_workspace_spec(
+            &args.owner,
+            args.generation,
+            &args.slot,
+            &slot_source,
+            &image_id,
+        );
+        let differing = bind_mount_differences(&existing.profile, &spec);
+        if !differing.is_empty() {
+            tracing::warn!(
+                owner = %args.owner.to_hex(),
+                container = %name,
+                ?differing,
+                "attach refused: workspace worker mounts differ from the configuration; removing it"
+            );
+            // A stale worker never outlives the first attach that finds it
+            // (PM26): its mounts may be ones the operator has revoked. One
+            // the daemon will not remove holds its owner (PM32).
+            self.remove_or_hold(&args.owner, &existing.id, &name).await;
+            return Err(workspace_unavailable(
+                "mounts",
+                "the workspace worker's mounts differ from the runner's configuration; ensure it again",
             ));
         }
         let spec = ExecSpec {

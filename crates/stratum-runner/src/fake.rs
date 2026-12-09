@@ -10,10 +10,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use stratum_node_core::{DidNostr, ImageId, MilliCpus, UnixTime};
-use stratum_work_wire::runner::{ContainerState, DaemonInfo, ImageFacts, LABEL_NODE};
+use stratum_work_wire::runner::{
+    ContainerState, DaemonInfo, ImageFacts, LABEL_NODE, LABEL_ROLE, ROLE_WORKSPACE,
+};
 
 use crate::backend::{
-    BackendError, ContainerFacts, ContainerHandle, ContainerId, ContainerSpec, RuntimeBackend,
+    BackendError, ContainerFacts, ContainerHandle, ContainerId, ContainerSpec, ListedWorker,
+    RuntimeBackend,
 };
 use crate::cgroup::{CgroupError, CgroupLimits, CgroupReader};
 use crate::profile::{expected, NormalisedProfile};
@@ -49,12 +52,20 @@ pub enum FakeCall {
     Inspect(String),
     /// `list`.
     List(DidNostr),
+    /// `list_workspaces`.
+    ListWorkspaces(DidNostr),
     /// `stop`.
     Stop(ContainerId),
     /// `kill`.
     Kill(ContainerId),
     /// `remove`.
     Remove(ContainerId),
+    /// `force_remove`.
+    ForceRemove(ContainerId),
+    /// `data_root`.
+    DataRoot,
+    /// `exec_pty`.
+    Exec(ContainerId),
 }
 
 /// One container held by the fake.
@@ -101,6 +112,16 @@ struct FakeState {
     create_delay: Duration,
     ignore_label_filter: bool,
     unreachable: bool,
+    data_root: Option<String>,
+    refusing: Refusing,
+    spoilt: Vec<ContainerId>,
+}
+
+/// The calls the fake daemon refuses, as a daemon in trouble would.
+#[derive(Debug, Clone, Copy, Default)]
+struct Refusing {
+    removals: bool,
+    kills: bool,
 }
 
 impl std::fmt::Debug for FakeState {
@@ -141,8 +162,43 @@ impl FakeBackend {
                 create_delay: Duration::ZERO,
                 ignore_label_filter: false,
                 unreachable: false,
+                data_root: Some(Self::DATA_ROOT.to_owned()),
+                refusing: Refusing::default(),
+                spoilt: Vec::new(),
             })),
         }
+    }
+
+    /// The data root a new fake reports: a rootless tenant daemon's.
+    pub const DATA_ROOT: &'static str = "/home/tenant/.local/share/docker";
+
+    /// Replaces the data root the daemon reports.
+    pub fn set_data_root(&self, root: Option<String>) {
+        self.lock().data_root = root;
+    }
+
+    /// Makes every later `remove` and `force_remove` fail, as a daemon
+    /// refusing them would (a container stuck in `removing`, say).
+    pub fn refuse_removals(&self) {
+        self.lock().refusing.removals = true;
+    }
+
+    /// Undoes [`FakeBackend::refuse_removals`].
+    pub fn allow_removals(&self) {
+        self.lock().refusing.removals = false;
+    }
+
+    /// Makes every later `kill` fail and leave the container running, as
+    /// a kill that errors or times out would.
+    pub fn refuse_kills(&self) {
+        self.lock().refusing.kills = true;
+    }
+
+    /// Makes the container `id` answer no readable inspect from now on:
+    /// `inspect` fails as malformed, and `list_workspaces` names it as
+    /// [`ListedWorker::Unreadable`].
+    pub fn spoil_inspect(&self, id: &ContainerId) {
+        self.lock().spoilt.push(id.clone());
     }
 
     /// The daemon facts of the target host (host spike).
@@ -357,6 +413,11 @@ impl RuntimeBackend for FakeBackend {
         guard.info.clone().ok_or(BackendError::Unreachable)
     }
 
+    async fn data_root(&self) -> Result<Option<String>, BackendError> {
+        let guard = self.enter(FakeCall::DataRoot).await?;
+        Ok(guard.data_root.clone())
+    }
+
     async fn image(&self, id: &ImageId) -> Result<Option<ImageFacts>, BackendError> {
         let guard = self.enter(FakeCall::Image(id.clone())).await?;
         Ok(guard.images.get(id.as_str()).map(|volumes| ImageFacts {
@@ -439,17 +500,51 @@ impl RuntimeBackend for FakeBackend {
 
     async fn inspect(&self, name: &str) -> Result<Option<ContainerFacts>, BackendError> {
         let mut guard = self.enter(FakeCall::Inspect(name.to_owned())).await?;
-        Ok(find(&mut guard, name).map(|c| c.facts()))
+        let spoilt = guard.spoilt.clone();
+        match find(&mut guard, name) {
+            Some(found) if spoilt.contains(&found.id) => Err(BackendError::Malformed),
+            found => Ok(found.map(|c| c.facts())),
+        }
     }
 
     async fn list(&self, node: &DidNostr) -> Result<Vec<ContainerFacts>, BackendError> {
         let guard = self.enter(FakeCall::List(*node)).await?;
         let label = node.to_string();
-        Ok(guard
+        let listed: Vec<&FakeContainer> = guard
             .containers
             .iter()
             .filter(|c| guard.ignore_label_filter || c.labels.get(LABEL_NODE) == Some(&label))
-            .map(FakeContainer::facts)
+            .collect();
+        // As the Docker backend: one listed container that will not
+        // inspect fails the whole list.
+        if listed.iter().any(|c| guard.spoilt.contains(&c.id)) {
+            return Err(BackendError::Malformed);
+        }
+        Ok(listed.into_iter().map(FakeContainer::facts).collect())
+    }
+
+    async fn list_workspaces(&self, node: &DidNostr) -> Result<Vec<ListedWorker>, BackendError> {
+        let guard = self.enter(FakeCall::ListWorkspaces(*node)).await?;
+        let label = node.to_string();
+        Ok(guard
+            .containers
+            .iter()
+            .filter(|c| {
+                guard.ignore_label_filter
+                    || (c.labels.get(LABEL_NODE) == Some(&label)
+                        && c.labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE))
+            })
+            .map(|c| {
+                if guard.spoilt.contains(&c.id) {
+                    ListedWorker::Unreadable {
+                        id: c.id.clone(),
+                        name: c.name.clone(),
+                        labels: c.labels.clone(),
+                    }
+                } else {
+                    ListedWorker::Read(Box::new(c.facts()))
+                }
+            })
             .collect())
     }
 
@@ -467,6 +562,9 @@ impl RuntimeBackend for FakeBackend {
 
     async fn kill(&self, id: &ContainerId) -> Result<(), BackendError> {
         let mut guard = self.enter(FakeCall::Kill(id.clone())).await?;
+        if guard.refusing.kills {
+            return Err(BackendError::Refused { status: 500 });
+        }
         if let Some(container) = find(&mut guard, id.as_str()) {
             if container.state == ContainerState::Running {
                 container.state = ContainerState::Exited;
@@ -479,6 +577,9 @@ impl RuntimeBackend for FakeBackend {
 
     async fn remove(&self, id: &ContainerId) -> Result<(), BackendError> {
         let mut guard = self.enter(FakeCall::Remove(id.clone())).await?;
+        if guard.refusing.removals {
+            return Err(BackendError::Refused { status: 500 });
+        }
         if let Some(at) = guard
             .containers
             .iter()
@@ -492,13 +593,23 @@ impl RuntimeBackend for FakeBackend {
         Ok(())
     }
 
+    async fn force_remove(&self, id: &ContainerId) -> Result<(), BackendError> {
+        let mut guard = self.enter(FakeCall::ForceRemove(id.clone())).await?;
+        if guard.refusing.removals {
+            return Err(BackendError::Refused { status: 500 });
+        }
+        guard.containers.retain(|c| c.id.as_str() != id.as_str());
+        Ok(())
+    }
+
     fn exec_pty(
         &self,
         id: &ContainerId,
         spec: &crate::backend::ExecSpec,
     ) -> impl std::future::Future<Output = Result<crate::backend::PtySession, BackendError>> + Send
     {
-        let guard = self.lock();
+        let mut guard = self.lock();
+        guard.calls.push(FakeCall::Exec(id.clone()));
         let Some(found) = guard.containers.iter().find(|c| c.id == *id) else {
             return std::future::ready(Err(BackendError::Refused { status: 404 }));
         };

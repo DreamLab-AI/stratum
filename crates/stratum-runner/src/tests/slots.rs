@@ -33,9 +33,10 @@ use stratum_work_wire::runner::{
 use tokio::sync::oneshot;
 
 use super::{blocking, capture_logs, daemon, did, image, lease, logs, node, raw, request, BRIDGE};
-use crate::backend::ContainerSpec;
+use crate::backend::{BindMount, BindOptions, ContainerSpec};
 use crate::fake::{FakeBackend, FakeCgroup};
 use crate::profile::{build_spec, expected, mount_workspace, oneoff_spec, OneOffSources, JOB_USER};
+use crate::projects::{ProjectMode, ProjectMounts};
 use crate::refusal::Refusal;
 use crate::server::{bind_socket, serve};
 use crate::service::{Runner, RunnerConfig, StartError, WorkspaceExtras};
@@ -289,6 +290,16 @@ impl Site {
     /// A runner that also starts workspace workers, from `image(1)`, with
     /// `extras`.
     async fn workspace_runner(&self, extras: WorkspaceExtras) -> TestRunner {
+        self.workspace_runner_with(extras, ProjectMounts::default())
+            .await
+    }
+
+    /// [`Site::workspace_runner`] with the operator's project mounts.
+    async fn workspace_runner_with(
+        &self,
+        extras: WorkspaceExtras,
+        projects: ProjectMounts,
+    ) -> TestRunner {
         let store = SlotStore::open(
             self.config(),
             Box::new(FakeSlotProbe::new(self.facts_dir())),
@@ -307,7 +318,8 @@ impl Site {
                 .await
                 .expect("the runner starts")
                 .with_workspace_image(Some(image(1)))
-                .with_workspace_extras(extras),
+                .with_workspace_extras(extras)
+                .with_project_mounts(projects),
         )
     }
 
@@ -4299,4 +4311,1048 @@ async fn a_slot_handed_to_another_member_carries_nothing_of_the_previous_members
         }),
         "theirs"
     );
+}
+
+// ---------------------------------------------------------------------
+// D17: project mounts (docs/expectations/project-mounts.md)
+// ---------------------------------------------------------------------
+
+/// A project mounts file for these tests: `entries` are
+/// `(member, source, destination or "", mode or "")`.
+/// One entry of a test file: `(member, source, destination or "", mode or "")`.
+type TestEntry<'a> = (DidNostr, &'a str, &'a str, &'a str);
+
+fn project_file(entries: &[TestEntry<'_>]) -> ProjectMounts {
+    use std::fmt::Write as _;
+    let mut text = String::from("version = 1\n");
+    for (member, source, destination, mode) in entries {
+        let _ = write!(
+            text,
+            "[[mount]]\nmember = \"{member}\"\nsource = \"{source}\"\n"
+        );
+        if !destination.is_empty() {
+            let _ = writeln!(text, "destination = \"{destination}\"");
+        }
+        if !mode.is_empty() {
+            let _ = writeln!(text, "mode = \"{mode}\"");
+        }
+    }
+    ProjectMounts::parse(&text, "test.toml", &[]).expect("a valid project mounts file")
+}
+
+fn ensure_for(owner: DidNostr, slot: &str) -> WorkspaceEnsureRequest {
+    WorkspaceEnsureRequest {
+        owner,
+        generation: 1,
+        slot: slot.to_owned(),
+    }
+}
+
+/// The workspace specs created so far for `owner`, oldest first.
+fn workspace_specs_of(site: &Site, owner: DidNostr) -> Vec<ContainerSpec> {
+    site.backend
+        .created_specs()
+        .into_iter()
+        .filter(|spec| {
+            spec.labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE)
+                && spec.labels.get(LABEL_OWNER) == Some(&owner.to_hex())
+        })
+        .collect()
+}
+
+/// The project binds of a spec: those with the project bind options.
+fn project_binds(spec: &ContainerSpec) -> Vec<BindMount> {
+    spec.mounts
+        .iter()
+        .filter(|mount| mount.options == BindOptions::PrivateNonRecursive)
+        .cloned()
+        .collect()
+}
+
+fn project_bind(source: &str, target: &str, mode: ProjectMode) -> BindMount {
+    BindMount {
+        source: source.to_owned(),
+        target: target.to_owned(),
+        read_only: mode == ProjectMode::ReadOnly,
+        options: BindOptions::PrivateNonRecursive,
+    }
+}
+
+/// PM1: without a project mounts file, a workspace and a job are created
+/// as before: no mount carries bind options and the workspace has the slot
+/// alone.
+#[tokio::test]
+async fn pm1_without_a_file_every_container_is_created_as_before() {
+    let site = Site::new();
+    let runner = site.workspace_runner(WorkspaceExtras::default()).await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("the workspace starts");
+    runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect("a job");
+    let specs = site.backend.created_specs();
+    // The workspace, the job, and the check that confirmed the job's slot.
+    assert_eq!(specs.len(), 3, "{specs:?}");
+    for spec in &specs {
+        assert!(
+            spec.mounts
+                .iter()
+                .all(|m| m.options == BindOptions::Default),
+            "{}: {:?}",
+            spec.name,
+            spec.mounts
+        );
+    }
+    let workspace = workspace_specs_of(&site, did(2));
+    let targets: Vec<&str> = workspace[0]
+        .mounts
+        .iter()
+        .map(|m| m.target.as_str())
+        .collect();
+    assert_eq!(targets, ["/workspace"], "the slot alone");
+}
+
+/// PM12: a member's workspace gets each of that member's entries after the
+/// fixed mounts, at its destination, read-only unless it says rw.
+#[tokio::test]
+async fn pm12_a_members_workspace_gets_its_entries_after_the_fixed_mounts() {
+    let site = Site::new();
+    let extras = WorkspaceExtras {
+        cache_root: Some("/srv/stratum/cache".to_owned()),
+        ..WorkspaceExtras::default()
+    };
+    let projects = project_file(&[
+        (did(2), "/srv/projects/example", "", ""),
+        (did(2), "/srv/projects/tools", "/mnt/tools", "rw"),
+        (did(2), "/home/alice/notes", "", "ro"),
+    ]);
+    let runner = site.workspace_runner_with(extras, projects).await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("the workspace starts");
+    let spec = &workspace_specs_of(&site, did(2))[0];
+    let targets: Vec<&str> = spec.mounts.iter().map(|m| m.target.as_str()).collect();
+    assert_eq!(
+        targets,
+        [
+            "/workspace",
+            "/cache",
+            "/srv/projects/example",
+            "/mnt/tools",
+            "/home/alice/notes"
+        ],
+        "the fixed mounts, then the entries in file order"
+    );
+    assert_eq!(
+        project_binds(spec),
+        [
+            project_bind(
+                "/srv/projects/example",
+                "/srv/projects/example",
+                ProjectMode::ReadOnly
+            ),
+            project_bind("/srv/projects/tools", "/mnt/tools", ProjectMode::ReadWrite),
+            project_bind(
+                "/home/alice/notes",
+                "/home/alice/notes",
+                ProjectMode::ReadOnly
+            ),
+        ]
+    );
+}
+
+/// PM14: another member's workspace gets none of a member's entries, and a
+/// slot handed to a new member brings that member's entries only.
+#[tokio::test]
+async fn pm14_entries_follow_the_member_not_the_slot() {
+    let site = Site::new();
+    let projects = project_file(&[
+        (did(2), "/srv/projects/example", "", "rw"),
+        (did(3), "/srv/projects/other", "", ""),
+    ]);
+    let runner = site
+        .workspace_runner_with(WorkspaceExtras::default(), projects)
+        .await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    site.plant_marker(&marker_for("slot1", did(4), 1));
+    runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("the first member's workspace");
+    runner
+        .ensure_workspace(&ensure_for(did(4), "slot1"))
+        .await
+        .expect("a member with no entry");
+    assert_eq!(
+        project_binds(&workspace_specs_of(&site, did(2))[0]),
+        [project_bind(
+            "/srv/projects/example",
+            "/srv/projects/example",
+            ProjectMode::ReadWrite
+        )]
+    );
+    assert!(
+        project_binds(&workspace_specs_of(&site, did(4))[0]).is_empty(),
+        "a member with no entry gets none"
+    );
+
+    // slot0 is handed to the third member (the marker names them now).
+    site.plant_marker(&marker_for("slot0", did(3), 1));
+    runner
+        .ensure_workspace(&ensure_for(did(3), "slot0"))
+        .await
+        .expect("the new member's workspace on the same slot");
+    assert_eq!(
+        project_binds(&workspace_specs_of(&site, did(3))[0]),
+        [project_bind(
+            "/srv/projects/other",
+            "/srv/projects/other",
+            ProjectMode::ReadOnly
+        )],
+        "the new member's own entry, and not the slot's previous member's"
+    );
+}
+
+/// PM15: no job (of the same member, on the same slot) and no wipe or check
+/// container carries an entry's source or destination.
+#[tokio::test]
+async fn pm15_no_job_wipe_or_check_container_gets_a_project_mount() {
+    let site = Site::new();
+    let projects = project_file(&[
+        (did(2), "/srv/projects/example", "", "rw"),
+        (did(2), "/srv/projects/tools", "/mnt/tools", ""),
+    ]);
+    let runner = site
+        .workspace_runner_with(WorkspaceExtras::default(), projects)
+        .await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("the workspace starts");
+    for mode in [WorkspaceMode::Write, WorkspaceMode::Read] {
+        let job_lease = if mode == WorkspaceMode::Write {
+            lease(1)
+        } else {
+            lease(2)
+        };
+        runner
+            .create(create_with(did(2), job_lease, "slot0", mode))
+            .await
+            .expect("a job of the same member on the same slot");
+    }
+    runner
+        .create(request(did(2), lease(3)))
+        .await
+        .expect("a job without a slot");
+    // A wipe of the unmarked slot1, then a check (a reserve of it).
+    runner
+        .wipe("slot1", &QUARANTINED)
+        .await
+        .expect("slot1 is wiped");
+    runner
+        .reserve("slot1", &reserve_for(did(3), 1))
+        .await
+        .expect("slot1 is reserved");
+
+    let specs = site.backend.created_specs();
+    let roles: Vec<String> = specs
+        .iter()
+        .map(|spec| spec.labels.get(LABEL_ROLE).cloned().unwrap_or_default())
+        .collect();
+    assert!(roles.iter().any(|r| r == "check"), "a check ran: {roles:?}");
+    assert!(roles.iter().any(|r| r == "wipe"), "a wipe ran: {roles:?}");
+    assert_eq!(
+        roles.iter().filter(|r| r.is_empty()).count(),
+        3,
+        "three jobs: {roles:?}"
+    );
+    for spec in &specs {
+        if spec.labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE) {
+            continue;
+        }
+        for mount in &spec.mounts {
+            assert!(
+                mount.options == BindOptions::Default
+                    && !mount.source.starts_with("/srv/projects")
+                    && mount.target != "/srv/projects/example"
+                    && mount.target != "/mnt/tools",
+                "{} carries a project mount: {mount:?}",
+                spec.name
+            );
+        }
+    }
+}
+
+/// PM16: ensure reuses a running workspace whose mounts are the fixed and
+/// configured list.
+#[tokio::test]
+async fn pm16_an_unchanged_configuration_reuses_the_running_workspace() {
+    let site = Site::new();
+    let projects = project_file(&[(did(2), "/srv/projects/example", "", "rw")]);
+    let runner = site
+        .workspace_runner_with(WorkspaceExtras::default(), projects)
+        .await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let first = runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    assert!(!first.reused);
+    let again = runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("reused");
+    assert!(again.reused, "{again:?}");
+    assert_eq!(again.container_id, first.container_id);
+    assert_eq!(workspace_specs_of(&site, did(2)).len(), 1, "one create");
+}
+
+/// PM17: a configuration changed since the workspace was made (an entry
+/// added, removed, its mode or its destination changed) recreates it on
+/// the next ensure, with the current list. It is never reused.
+#[tokio::test]
+async fn pm17_a_changed_configuration_recreates_the_workspace() {
+    let before = [(did(2), "/srv/projects/example", "", "ro")];
+    let cases: [(&str, Vec<TestEntry<'_>>); 6] = [
+        (
+            "an entry added",
+            vec![before[0], (did(2), "/srv/projects/tools", "", "")],
+        ),
+        ("the entry removed", vec![]),
+        (
+            "its mode changed",
+            vec![(did(2), "/srv/projects/example", "", "rw")],
+        ),
+        (
+            "its mode narrowed from rw to ro (the start runs with rw below)",
+            vec![(did(2), "/srv/projects/example", "", "ro")],
+        ),
+        (
+            "its destination changed",
+            vec![(did(2), "/srv/projects/example", "/mnt/example", "ro")],
+        ),
+        (
+            "its source changed",
+            vec![(
+                did(2),
+                "/srv/projects/example2",
+                "/srv/projects/example",
+                "ro",
+            )],
+        ),
+    ];
+    let wide = [(did(2), "/srv/projects/example", "", "rw")];
+    for (what, after) in cases {
+        let site = Site::new();
+        site.plant_marker(&marker_for("slot0", did(2), 1));
+        let start: &[TestEntry<'_>] = if what.contains("narrowed") {
+            &wide
+        } else {
+            &before
+        };
+        let old = site
+            .workspace_runner_with(WorkspaceExtras::default(), project_file(start))
+            .await;
+        let first = old
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect("starts");
+        // The runner restarted with the changed file, on the same daemon.
+        let new = site
+            .workspace_runner_with(WorkspaceExtras::default(), project_file(&after))
+            .await;
+        let again = new
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect("recreated");
+        assert!(!again.reused, "{what}: never reused");
+        assert_ne!(again.container_id, first.container_id, "{what}: a new one");
+        let specs = workspace_specs_of(&site, did(2));
+        assert_eq!(specs.len(), 2, "{what}: created again");
+        let want: Vec<BindMount> = project_file(&after).bind_mounts(&did(2));
+        assert_eq!(project_binds(&specs[1]), want, "{what}: the current list");
+        assert!(
+            force_removed(&site, &first.container_id),
+            "{what}: the old worker was removed, by force"
+        );
+        assert_eq!(site.backend.container_count(), 1, "{what}: one worker left");
+        // And the new one is now reused.
+        let third = new
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect("reused");
+        assert!(third.reused, "{what}: reused once current");
+    }
+}
+
+/// PM18: attaching to a workspace whose mounts differ from the current list
+/// is refused, 409 `workspace_unavailable`, field `mounts`, and no exec is
+/// made.
+#[tokio::test]
+async fn pm18_attach_refuses_a_workspace_whose_mounts_differ() {
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let old = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "ro")]),
+        )
+        .await;
+    old.ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let args = attach_args(did(2), "slot0");
+    // The same attach through the runner that made it is not refused for
+    // its mounts: the fake daemon opens the exec.
+    old.open_workspace_pty(&args)
+        .await
+        .expect("the runner that made it attaches");
+    let execs_before = exec_calls(&site);
+    assert_eq!(execs_before, 1, "the one attach made one exec");
+
+    let new = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "rw")]),
+        )
+        .await;
+    let Err(refusal) = new.open_workspace_pty(&args).await else {
+        panic!("attach to a workspace with other mounts must be refused");
+    };
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("mounts"));
+    assert_eq!(exec_calls(&site), execs_before, "no exec is made");
+}
+
+fn attach_args(owner: DidNostr, slot: &str) -> crate::workspaces::WorkspaceAttachArgs {
+    crate::workspaces::WorkspaceAttachArgs {
+        owner,
+        generation: 1,
+        slot: slot.to_owned(),
+        session: "main".to_owned(),
+        cols: 80,
+        rows: 24,
+    }
+}
+
+fn exec_calls(site: &Site) -> usize {
+    site.backend
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, crate::fake::FakeCall::Exec(_)))
+        .count()
+}
+
+/// Whether the runner asked the daemon to remove the container `id`, with
+/// or without force.
+fn removed(site: &Site, id: &str) -> bool {
+    site.backend.calls().iter().any(|call| {
+        matches!(
+            call,
+            crate::fake::FakeCall::Remove(found) | crate::fake::FakeCall::ForceRemove(found)
+                if found.as_str() == id
+        )
+    })
+}
+
+/// Whether the runner force-removed the container `id`.
+fn force_removed(site: &Site, id: &str) -> bool {
+    site.backend.calls().iter().any(
+        |call| matches!(call, crate::fake::FakeCall::ForceRemove(found) if found.as_str() == id),
+    )
+}
+
+/// PM25: at start, a worker whose project binds differ from what the
+/// current file gives its owner is force-removed before anyone attaches:
+/// an entry removed, narrowed from rw to ro, moved to another member or
+/// given another destination, or another entry added. A worker whose
+/// project binds match is left and later reused.
+#[tokio::test]
+async fn pm25_start_removes_workers_whose_project_binds_are_no_longer_granted() {
+    let wide = [(did(2), "/srv/projects/example", "", "rw")];
+    let cases: [(&str, Vec<TestEntry<'_>>); 5] = [
+        ("the entry removed", vec![]),
+        (
+            "narrowed from rw to ro",
+            vec![(did(2), "/srv/projects/example", "", "ro")],
+        ),
+        (
+            "moved to another member",
+            vec![(did(3), "/srv/projects/example", "", "rw")],
+        ),
+        (
+            "another entry added",
+            vec![wide[0], (did(2), "/srv/projects/tools", "", "")],
+        ),
+        (
+            "given another destination",
+            vec![(did(2), "/srv/projects/example", "/mnt/example", "rw")],
+        ),
+    ];
+    for (what, after) in cases {
+        let site = Site::new();
+        site.plant_marker(&marker_for("slot0", did(2), 1));
+        site.plant_marker(&marker_for("slot1", did(4), 1));
+        let old = site
+            .workspace_runner_with(WorkspaceExtras::default(), project_file(&wide))
+            .await;
+        let stale = old
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect("starts");
+        // A member with no entry: no project bind, nothing to revoke.
+        let plain = old
+            .ensure_workspace(&ensure_for(did(4), "slot1"))
+            .await
+            .expect("starts");
+
+        let new = site
+            .workspace_runner_with(WorkspaceExtras::default(), project_file(&after))
+            .await;
+        let swept = new.remove_stale_workspaces().await.expect("the sweep runs");
+        assert_eq!(swept.removed, 1, "{what}: one worker removed");
+        assert!(swept.held.is_empty(), "{what}: {swept:?}");
+        assert!(
+            force_removed(&site, &stale.container_id),
+            "{what}: removed with force, whatever its state"
+        );
+        assert!(
+            !removed(&site, &plain.container_id),
+            "{what}: the other left"
+        );
+        assert_eq!(site.backend.container_count(), 1, "{what}");
+    }
+}
+
+/// PM25's negative control: the same file at the next start removes
+/// nothing, and the worker is then reused.
+#[tokio::test]
+async fn pm25_an_unchanged_file_removes_nothing_at_start() {
+    let entries = [
+        (did(2), "/srv/projects/example", "", "rw"),
+        (did(2), "/srv/projects/tools", "/mnt/tools", "ro"),
+    ];
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let extras = WorkspaceExtras {
+        cache_root: Some("/srv/stratum/cache".to_owned()),
+        ..WorkspaceExtras::default()
+    };
+    let old = site
+        .workspace_runner_with(extras.clone(), project_file(&entries))
+        .await;
+    let first = old
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let new = site
+        .workspace_runner_with(extras, project_file(&entries))
+        .await;
+    let before = site.backend.calls().len();
+    assert_eq!(
+        new.remove_stale_workspaces().await.expect("sweeps"),
+        crate::workspaces::SweepOutcome::default()
+    );
+    let calls = site.backend.calls().split_off(before);
+    assert!(
+        !calls.iter().any(|call| matches!(
+            call,
+            crate::fake::FakeCall::Kill(_)
+                | crate::fake::FakeCall::Remove(_)
+                | crate::fake::FakeCall::ForceRemove(_)
+        )),
+        "{calls:?}"
+    );
+    let again = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("reused");
+    assert!(again.reused, "{again:?}");
+    assert_eq!(again.container_id, first.container_id);
+}
+
+/// PM25: a worker with no readable owner keeps no project bind, so it is
+/// removed.
+#[tokio::test]
+async fn pm25_a_worker_with_an_unreadable_owner_is_removed() {
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let entries = [(did(2), "/srv/projects/example", "", "rw")];
+    let old = site
+        .workspace_runner_with(WorkspaceExtras::default(), project_file(&entries))
+        .await;
+    old.ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    // A copy of the worker with its owner label spoilt, under another name.
+    let mut spec = workspace_specs_of(&site, did(2))[0].clone();
+    spec.name.push_str("-copy");
+    spec.labels
+        .insert(LABEL_OWNER.to_owned(), "not-a-key".to_owned());
+    let copy = site.backend.adopt(spec, ContainerState::Running);
+
+    let same = site
+        .workspace_runner_with(WorkspaceExtras::default(), project_file(&entries))
+        .await;
+    let swept = same.remove_stale_workspaces().await.expect("sweeps");
+    assert_eq!(swept.removed, 1, "only the copy: its owner is unreadable");
+    assert!(removed(&site, copy.as_str()));
+}
+
+/// PM25: a stale worker whose kill fails is still removed: the removal is
+/// forced, so it does not depend on the kill.
+#[tokio::test]
+async fn pm25_a_stale_worker_whose_kill_fails_is_still_removed() {
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let old = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "rw")]),
+        )
+        .await;
+    let stale = old
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    site.backend.refuse_kills();
+    let new = site
+        .workspace_runner_with(WorkspaceExtras::default(), ProjectMounts::default())
+        .await;
+    let swept = new
+        .remove_stale_workspaces()
+        .await
+        .expect("a failed kill does not stop the start");
+    assert_eq!(swept.removed, 1, "{swept:?}");
+    assert!(force_removed(&site, &stale.container_id));
+    assert_eq!(site.backend.container_count(), 0);
+}
+
+/// PM32: a stale worker the daemon will not remove, even by force, does
+/// not stop the start. It is logged as an error naming it, its owner alone
+/// is refused ensure and attach while it stays, every other member is
+/// served, and the owner's next ensure tries the removal again.
+#[tokio::test]
+async fn pm32_a_worker_that_will_not_be_removed_holds_only_its_owner() {
+    capture_logs();
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    site.plant_marker(&marker_for("slot1", did(4), 1));
+    let old = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "rw")]),
+        )
+        .await;
+    let stale = old
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let plain = old
+        .ensure_workspace(&ensure_for(did(4), "slot1"))
+        .await
+        .expect("starts");
+    let stale_name = workspace_specs_of(&site, did(2))[0].name.clone();
+
+    site.backend.refuse_removals();
+    let new = site
+        .workspace_runner_with(WorkspaceExtras::default(), ProjectMounts::default())
+        .await;
+    let swept = new
+        .remove_stale_workspaces()
+        .await
+        .expect("one stuck worker does not stop the start");
+    assert_eq!(swept.removed, 0);
+    assert_eq!(swept.held, std::slice::from_ref(&stale_name));
+    assert!(force_removed(&site, &stale.container_id), "forced first");
+    // One line: at error level, naming this worker, saying why. The log
+    // is shared by every test in the binary, so the three must meet on
+    // one line.
+    let logged = logs();
+    assert!(
+        logged.lines().any(|line| line.contains("ERROR")
+            && line.contains(&stale_name)
+            && line.contains("could not be removed")),
+        "an error naming the worker: {logged}"
+    );
+
+    // Its owner is refused, both ways, and no worker is created for it.
+    let creates = site.backend.created_specs().len();
+    let refusal = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect_err("the held owner's ensure is refused");
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
+    let Err(refusal) = new.open_workspace_pty(&attach_args(did(2), "slot0")).await else {
+        panic!("the held owner's attach is refused");
+    };
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
+    assert_eq!(
+        site.backend.created_specs().len(),
+        creates,
+        "nothing created"
+    );
+    assert_eq!(exec_calls(&site), 0, "no exec");
+
+    // Every other member is served.
+    let other = new
+        .ensure_workspace(&ensure_for(did(4), "slot1"))
+        .await
+        .expect("another member is served");
+    assert!(other.reused);
+    assert_eq!(other.container_id, plain.container_id);
+    new.open_workspace_pty(&attach_args(did(4), "slot1"))
+        .await
+        .expect("another member attaches");
+
+    // Once the daemon removes it, the owner's next ensure clears the hold
+    // and starts a current worker.
+    site.backend.allow_removals();
+    let again = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("served once the worker is gone");
+    assert!(!again.reused);
+    assert_ne!(again.container_id, stale.container_id);
+    assert!(site.backend.state_of(&stale_name).is_some(), "the new one");
+    assert_eq!(
+        workspace_specs_of(&site, did(2)).last().map(project_binds),
+        Some(Vec::new()),
+        "with no project mount"
+    );
+}
+
+/// A stale worker of `did(2)` on slot0, made by a runner whose file gave
+/// it an `rw` entry, and a runner with no file over the same site, with
+/// removals refused. The new runner has not swept.
+async fn stuck_stale_worker(
+    site: &Site,
+) -> (
+    stratum_work_wire::runner::WorkspaceEnsured,
+    String,
+    TestRunner,
+) {
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let old = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "rw")]),
+        )
+        .await;
+    let stale = old
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let name = workspace_specs_of(site, did(2))[0].name.clone();
+    site.backend.refuse_removals();
+    let new = site
+        .workspace_runner_with(WorkspaceExtras::default(), ProjectMounts::default())
+        .await;
+    (stale, name, new)
+}
+
+/// PM36: the ensure replace path removes a worker of another configuration
+/// by force; one the daemon will not remove holds its owner as PM32 does
+/// (409 `workspace_unavailable`, field `container`, nothing created), and
+/// the next ensure retries.
+#[tokio::test]
+async fn pm36_the_ensure_replace_path_forces_the_removal_and_holds_on_failure() {
+    let site = Site::new();
+    let (stale, _name, new) = stuck_stale_worker(&site).await;
+    let workers = workspace_specs_of(&site, did(2)).len();
+    let refusal = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect_err("the worker stays, so the ensure is refused");
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
+    assert!(
+        force_removed(&site, &stale.container_id),
+        "removed by force"
+    );
+    assert_eq!(
+        workspace_specs_of(&site, did(2)).len(),
+        workers,
+        "no worker created (the daemon view probe is not one)"
+    );
+    let again = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect_err("still held");
+    assert_refused(&again, 409, "workspace_unavailable", Some("container"));
+
+    site.backend.allow_removals();
+    let served = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("served once the worker is gone");
+    assert!(!served.reused);
+}
+
+/// PM26 with PM32: an attach refused for its mounts whose removal fails
+/// holds the owner; the next attach and ensure are refused for the held
+/// worker until it is gone.
+#[tokio::test]
+async fn pm32_the_attach_path_holds_when_the_removal_fails() {
+    let site = Site::new();
+    let (stale, _name, new) = stuck_stale_worker(&site).await;
+    let Err(first) = new.open_workspace_pty(&attach_args(did(2), "slot0")).await else {
+        panic!("the attach is refused for its mounts");
+    };
+    assert_refused(&first, 409, "workspace_unavailable", Some("mounts"));
+    assert!(force_removed(&site, &stale.container_id));
+    let Err(next) = new.open_workspace_pty(&attach_args(did(2), "slot0")).await else {
+        panic!("the next attach is refused for the held worker");
+    };
+    assert_refused(&next, 409, "workspace_unavailable", Some("container"));
+    let refusal = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect_err("held");
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
+    assert_eq!(exec_calls(&site), 0, "no exec");
+}
+
+/// PM32: a held worker of generation 1 blocks an ensure for generation 2,
+/// whose worker would have another name; once it is gone, generation 2 is
+/// served.
+#[tokio::test]
+async fn pm32_a_held_worker_blocks_a_new_generation() {
+    let site = Site::new();
+    let (_stale, name, new) = stuck_stale_worker(&site).await;
+    let swept = new.remove_stale_workspaces().await.expect("sweeps");
+    assert_eq!(swept.held, std::slice::from_ref(&name));
+    site.plant_marker(&marker_for("slot0", did(2), 2));
+    let next = WorkspaceEnsureRequest {
+        owner: did(2),
+        generation: 2,
+        slot: "slot0".to_owned(),
+    };
+    let creates = site.backend.created_specs().len();
+    let refusal = new
+        .ensure_workspace(&next)
+        .await
+        .expect_err("generation 2 is held by generation 1's worker");
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
+    assert_eq!(
+        site.backend.created_specs().len(),
+        creates,
+        "nothing created"
+    );
+
+    site.backend.allow_removals();
+    let served = new.ensure_workspace(&next).await.expect("served");
+    assert!(!served.reused);
+    assert!(
+        site.backend.state_of(&name).is_none(),
+        "generation 1 is gone"
+    );
+}
+
+/// PM32 across a restart: the hold is not stored, so a fresh runner's
+/// sweep finds the worker again and holds its owner again.
+#[tokio::test]
+async fn pm32_a_restarted_runner_holds_the_owner_again() {
+    let site = Site::new();
+    let (_stale, name, first) = stuck_stale_worker(&site).await;
+    let swept = first.remove_stale_workspaces().await.expect("sweeps");
+    assert_eq!(swept.held, std::slice::from_ref(&name));
+    drop(first);
+
+    let restarted = site
+        .workspace_runner_with(WorkspaceExtras::default(), ProjectMounts::default())
+        .await;
+    let swept = restarted.remove_stale_workspaces().await.expect("sweeps");
+    assert_eq!(swept.held, std::slice::from_ref(&name), "held again");
+    // An attach, not an ensure: an unheld attach would be refused for its
+    // mounts (PM18), and an unheld ensure would hold at its replace path
+    // (PM36), so only the attach shows the sweep itself held the owner.
+    let Err(refusal) = restarted
+        .open_workspace_pty(&attach_args(did(2), "slot0"))
+        .await
+    else {
+        panic!("held");
+    };
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
+}
+
+/// PM33: the sweep acts only on this node's workspace workers. Even when
+/// the daemon ignores the label filter, a job container and another
+/// node's workspace worker, both holding binds the file does not grant,
+/// are left alone.
+#[tokio::test]
+async fn pm33_the_sweep_leaves_jobs_and_other_nodes_alone() {
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let old = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "rw")]),
+        )
+        .await;
+    old.ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let base = workspace_specs_of(&site, did(2))[0].clone();
+    let mut job = base.clone();
+    job.name.push_str("-job");
+    job.labels.insert(LABEL_ROLE.to_owned(), "job".to_owned());
+    let job = site.backend.adopt(job, ContainerState::Running);
+    let mut theirs = base.clone();
+    theirs.name.push_str("-theirs");
+    theirs.labels.insert(
+        stratum_work_wire::runner::LABEL_NODE.to_owned(),
+        did(3).to_string(),
+    );
+    let theirs = site.backend.adopt(theirs, ContainerState::Running);
+
+    site.backend.ignore_label_filter();
+    let new = site
+        .workspace_runner_with(WorkspaceExtras::default(), ProjectMounts::default())
+        .await;
+    let swept = new.remove_stale_workspaces().await.expect("sweeps");
+    assert_eq!(swept.removed, 1, "only this node's worker: {swept:?}");
+    assert!(!removed(&site, job.as_str()), "the job is left");
+    assert!(!removed(&site, theirs.as_str()), "the other node's is left");
+    assert_eq!(site.backend.container_count(), 2);
+}
+
+/// PM34: a container that will not inspect never stops the start. The
+/// daemon is asked only for this node's workspace workers, so a job that
+/// will not inspect is never looked at; a workspace worker that will not
+/// inspect cannot be shown to hold only what the file grants, so it is
+/// force-removed, and its owner is held if that fails (PM32).
+#[tokio::test]
+async fn pm34_a_container_that_will_not_inspect_does_not_stop_the_start() {
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    site.plant_marker(&marker_for("slot1", did(4), 1));
+    let entries = [(did(2), "/srv/projects/example", "", "rw")];
+    let old = site
+        .workspace_runner_with(WorkspaceExtras::default(), project_file(&entries))
+        .await;
+    let current = old
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let mut job = workspace_specs_of(&site, did(2))[0].clone();
+    job.name.push_str("-job");
+    job.labels.insert(LABEL_ROLE.to_owned(), "job".to_owned());
+    let job = site.backend.adopt(job, ContainerState::Running);
+    site.backend.spoil_inspect(&job);
+
+    // No file, no stale worker but a job that will not inspect: the start
+    // goes on and removes nothing. The same file: nothing removed.
+    let none = site
+        .workspace_runner_with(WorkspaceExtras::default(), project_file(&entries))
+        .await;
+    let swept = none
+        .remove_stale_workspaces()
+        .await
+        .expect("a job that will not inspect does not stop the start");
+    assert_eq!(swept, crate::workspaces::SweepOutcome::default());
+    assert!(!removed(&site, job.as_str()));
+    assert!(!removed(&site, &current.container_id));
+
+    // A workspace worker that will not inspect is removed, as stale.
+    let current_id = crate::backend::ContainerId::parse(&current.container_id).expect("an id");
+    site.backend.spoil_inspect(&current_id);
+    let swept = none.remove_stale_workspaces().await.expect("sweeps");
+    assert_eq!(swept.removed, 1, "{swept:?}");
+    assert!(force_removed(&site, &current.container_id));
+    assert!(!removed(&site, job.as_str()));
+
+    // One that will not inspect nor be removed holds its owner only.
+    let plain = old
+        .ensure_workspace(&ensure_for(did(4), "slot1"))
+        .await
+        .expect("starts");
+    let plain_id = crate::backend::ContainerId::parse(&plain.container_id).expect("an id");
+    site.backend.spoil_inspect(&plain_id);
+    site.backend.refuse_removals();
+    let swept = none.remove_stale_workspaces().await.expect("sweeps");
+    assert_eq!(swept.held.len(), 1, "{swept:?}");
+    let refusal = none
+        .ensure_workspace(&ensure_for(did(4), "slot1"))
+        .await
+        .expect_err("held");
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("container"));
+}
+
+/// PM35: when the daemon will not list this node's workspace workers at
+/// all, the runner cannot tell whether one holds a revoked grant, so it
+/// refuses to start, with or without a file, and says so: not as a daemon
+/// that did not answer its info call.
+#[tokio::test]
+async fn pm35_a_list_the_daemon_will_not_answer_refuses_the_start() {
+    let site = Site::new();
+    let runner = site
+        .workspace_runner_with(WorkspaceExtras::default(), ProjectMounts::default())
+        .await;
+    site.backend.go_down();
+    let err = runner.remove_stale_workspaces().await.expect_err("refused");
+    assert_eq!(err, StartError::WorkspaceListUnavailable, "{err}");
+    assert!(err.to_string().contains("workspace workers"), "{err}");
+}
+
+/// PM26: an attach refused for its mounts also kills and removes the
+/// worker; the next ensure creates a current one.
+#[tokio::test]
+async fn pm26_an_attach_refused_for_its_mounts_removes_the_worker() {
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let old = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "rw")]),
+        )
+        .await;
+    let stale = old
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let new = site
+        .workspace_runner_with(
+            WorkspaceExtras::default(),
+            project_file(&[(did(2), "/srv/projects/example", "", "ro")]),
+        )
+        .await;
+    let Err(refusal) = new.open_workspace_pty(&attach_args(did(2), "slot0")).await else {
+        panic!("refused");
+    };
+    assert_refused(&refusal, 409, "workspace_unavailable", Some("mounts"));
+    assert!(removed(&site, &stale.container_id), "the worker is removed");
+    assert_eq!(site.backend.container_count(), 0);
+    assert_eq!(exec_calls(&site), 0, "no exec");
+    let again = new
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("a current worker");
+    assert!(!again.reused);
+}
+
+/// PM30: the runner asks the tenant daemon for its data root, which the
+/// start then protects from every source.
+#[tokio::test]
+async fn pm30_the_runner_asks_the_daemon_for_its_data_root() {
+    let site = Site::new();
+    site.backend
+        .set_data_root(Some("/srv/tenant/.local/share/docker".to_owned()));
+    let runner = site.workspace_runner(WorkspaceExtras::default()).await;
+    assert_eq!(
+        runner.daemon_data_root().await.expect("answers"),
+        Some("/srv/tenant/.local/share/docker".to_owned())
+    );
+    site.backend.set_data_root(None);
+    assert_eq!(runner.daemon_data_root().await.expect("answers"), None);
+    site.backend.go_down();
+    assert!(matches!(
+        runner.daemon_data_root().await,
+        Err(StartError::DaemonUnavailable)
+    ));
 }

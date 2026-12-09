@@ -75,6 +75,17 @@ jobs:
           echo "$RUNNER_TEMP/binaryen-version_132/bin" >> "$GITHUB_PATH"
       - run: scripts/build-web.sh
       - run: git diff --exit-code -- crates/stratum-gate/web-dist
+  # The host scripts under deploy/host: shellcheck at warning level, then the
+  # instance wrapper's tests (stub runuser and getent, no root). The runner's
+  # Compose plugin resolves the example instance file, which needs no daemon.
+  deploy-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck --version
+      - run: shellcheck -S warning deploy/host/stratum-host.sh deploy/host/stratum-instance deploy/host/tests/stratum-instance-test.sh
+      - run: docker compose version
+      - run: STRATUM_INSTANCE_TEST_COMPOSE=1 deploy/host/tests/stratum-instance-test.sh
   supply-chain:
     runs-on: ubuntu-latest
     steps:

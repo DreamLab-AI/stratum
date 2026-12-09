@@ -21,6 +21,7 @@ use crate::service::{Runner, RunnerConfig};
 use crate::validate::Ceilings;
 
 mod profile;
+mod projects;
 mod secret;
 mod server;
 mod service;

@@ -428,7 +428,7 @@ For multi-repo workspaces, build the image with `docker build --build-arg WITH_M
 
 8. Optional, built and not yet run on a host: the model gateway. Install `stratum-gateway` (`cargo build --release -p stratum-gateway`; it links `SQLite` and `aws-lc`, so a static musl build needs a C toolchain for that target) and `deploy/host/stratum-gateway.service`. Write `/etc/stratum/gateway.toml` from `deploy/examples/gateway.example.toml`, with `socket_owner` as for the hub and each route's key in a root-owned 0600 file, and `/etc/stratum/gateway-consent.toml` from `deploy/examples/gateway-consent.example.toml` for any remote route a member has agreed to. Check it with `stratum-gateway check --config /etc/stratum/gateway.toml`, which prints every member's socket, routes and budgets and never a key, then start the unit. Set `STRATUM_WORKSPACE_GATEWAY_DIR` in the tenant env file to the gateway's `socket_dir` and recreate the runner with `deploy/tenant-compose.defaults.yml`. Each workspace then has its own member's socket at `/run/gateway/gateway.sock` and `STRATUM_MODEL_GATEWAY=http://127.0.0.1:8119`; a job has neither. No harness uses it until a profile says so: `deploy/examples/profile.gateway.example.toml` has the features to add, and adding one takes that harness off its direct subscription route.
 
-A running worker keeps its old image and mounts until it is recreated: stopping it ends its tmux sessions and empties its `/tmp` and home, while `/workspace` and `/cache` stay.
+A running worker keeps its old image until it is recreated. A worker whose bind mounts differ from the runner's current flags (a mount flag changed, or a [project mount](../docs/project-mounts.md) added, removed or changed) is recreated by the member's next attach and never reused. A worker holding project mounts the file no longer grants is force-removed as the runner starts, before anyone attaches. If the daemon will not remove one, the runner still serves everyone else, logs an error naming it, and refuses that member's workspace until it is gone (`docker rm -f` it). Recreating it ends its tmux sessions and empties its `/tmp` and home, while `/workspace`, `/cache` and project directories stay.
 
 ### Adding a skill on a running node
 
@@ -448,7 +448,7 @@ To give each workspace a member store, as root make one directory per slot under
 STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT=/var/lib/stratum-skills-member
 ```
 
-Each workspace container then has its own slot's directory read-write at `/var/lib/stratum-skills-member` and `STRATUM_SKILLS_MEMBER_STORE` set to that path, so `stratum-skills add <skill dir>` in a pane needs nothing else, and the `stratum-skills` MCP server every harness starts reads it. A job container gets neither, and one member's directory is never mounted into another member's workspace. A workspace that was already running gets the mount when it is next recreated. Leave the variable unset and nothing changes.
+Each workspace container then has its own slot's directory read-write at `/var/lib/stratum-skills-member` and `STRATUM_SKILLS_MEMBER_STORE` set to that path, so `stratum-skills add <skill dir>` in a pane needs nothing else, and the `stratum-skills` MCP server every harness starts reads it. A job container gets neither, and one member's directory is never mounted into another member's workspace. A workspace that was already running gets the mount at its next attach, which recreates it. Leave the variable unset and nothing changes.
 
 Three things to know before turning it on. Nothing limits the store's size: it is member-writable, persistent and bounded only by the filesystem the root is on, so put the root on a filesystem of its own if that matters. A slot's wipe empties it, with the slot's cache and credential directories, so a slot that goes to another member starts with none of the previous member's skills; the directory itself must stay in place. And this has not had a host run: the runner's mount and variable are covered by tests, while a skill added inside a real workspace being found there and surviving a restart is still to be observed. Details, the threat model and the known limits are in [`stratum-skills`](../docs/crates/stratum-skills.md#skills-added-at-run-time) and [`stratum-runner`](../docs/crates/stratum-runner.md#member-skill-store).
 
@@ -508,15 +508,59 @@ stratum --key-file ./operator.nsec config apply --set "limits.pod_bytes_per_tena
 
 ## A second project beside the first
 
-Pick two other loopback ports and a project name:
+A second node on the same host is described by an **instance file**, one per
+node, and run through `deploy/host/stratum-instance`. The wrapper refuses to
+start either node while the two files share a port, a Compose project, a
+bridge, state, slot or workspace directory, a public origin or a tenant user.
+[`deploy/host/README.md`](host/README.md#several-nodes-on-one-host-stratum-instance)
+has the rules, and
+[`deploy/examples/instance.env.example`](examples/instance.env.example)
+explains each variable.
+
+The two nodes share the node daemon user and the images. Each node has:
+
+- its own Compose projects, with their own containers, volumes and networks;
+- its own pair of loopback ports;
+- its own tenant daemon user, and so its own rootless tenant daemon;
+- its own `stratum-host.sh` state directory, slot directory and workspace root.
+
+The first node also needs an instance file. Write it from the values it
+actually runs with, so that `check` has something to compare against. Writing
+the file changes nothing on the running node. A node set up before the
+wrapper may use a host-script project that is not its Compose project, or run
+its tenant project from another release: `STRATUM_HOST_PROJECT` and
+`STRATUM_TENANT_RELEASE_DIR` describe that
+([Adopting a node that predates the wrapper](host/README.md#adopting-a-node-that-predates-the-wrapper)).
 
 ```sh
-STRATUM_NODE_PORT=7470 STRATUM_GATE_PORT=7471 \
-  docker compose -f deploy/compose.yml -p other up -d
-docker compose -f deploy/compose.yml -p other logs node
+sudo install -d -m 0755 /etc/stratum/instances
+sudo install -m 0644 <filled-in copy> /etc/stratum/instances/forum.env
+sudo deploy/host/stratum-instance check
+sudo deploy/host/stratum-instance forum host prepare --dry-run --rootless-extras … --image …
+sudo deploy/host/stratum-instance forum host prepare --rootless-extras … --image …
+sudo deploy/host/stratum-instance forum host add-slots
+sudo deploy/host/stratum-instance forum node up -d
+sudo deploy/host/stratum-instance forum node logs node        # the node DID
+sudo deploy/host/stratum-instance forum node exec -T node stratum status   # exits 3: not claimed yet
+sudo deploy/host/stratum-instance forum tenant up -d
 ```
 
-The second project has its own containers, volumes (`other_state`, `other_pods` and so on) and networks; it shares only the images. Point the client at it with `--url http://127.0.0.1:7470` (or `STRATUM_URL`), and tenant commands with `--connect 127.0.0.1:7471`. Every later `docker compose` command for it needs `-p other` and, where it starts containers, the same two port variables.
+To claim the second node, copy the bootstrap token out with `node cp`, not
+`node exec … cat`: the node image has no shell tools.
+`sudo deploy/host/stratum-instance forum node cp node:/var/lib/stratum/state/bootstrap-token - | tar -xO >./bootstrap-token`
+does it in one step, with `umask 077` set first
+([Runbook notes for the node image](host/README.md#runbook-notes-for-the-node-image)).
+Then run `setup` as in [Claim the node](#claim-the-node), with `--url http://127.0.0.1:7470`.
+
+The wrapper runs Compose as the right user, with an empty environment and
+`-p`, `-f` and `--env-file` from the instance file, so a later command needs
+none of them: `stratum-instance forum node ps`, `… node restart node`.
+
+- Point the client at the node with `--url http://127.0.0.1:7470` (or
+  `STRATUM_URL`).
+- Give tenant commands `--connect 127.0.0.1:7471`.
+- Route the node's public hostname to `http://127.0.0.1:7471`, and set its
+  `node.canonical_origin` to that hostname.
 
 ## Check what the host can reach
 
@@ -535,13 +579,13 @@ Every line must say "not reachable". If one says "REACHABLE", stop and report it
 The two published ports must be bound to loopback only:
 
 ```sh
-ss -ltn | grep -E ':(7460|7461|3000)\b'
+ss -ltn | grep -E ':(7460|7461|7470|7471|3000)\b'
 ```
 
-Only `127.0.0.1:7460` and `127.0.0.1:7461` may appear. With Docker's userland proxy turned off, `ss` shows nothing at all, so also try the host's own non-loopback addresses. Both requests must fail, from the host and from another machine on the same network:
+Only `127.0.0.1:7460` and `127.0.0.1:7461` may appear. With a second node ([A second project beside the first](#a-second-project-beside-the-first)), add its pair (for example `7470|7471`) to the pattern; again only the `127.0.0.1:` forms may appear. With Docker's userland proxy turned off, `ss` shows nothing at all, so also try the host's own non-loopback addresses. Every request must fail, from the host and from another machine on the same network:
 
 ```sh
-for port in 7460 7461; do curl -s -o /dev/null -m 3 "http://<host address>:$port/" && echo "EXPOSED on $port"; done
+for port in 7460 7461 7470 7471; do curl -s -o /dev/null -m 3 "http://<host address>:$port/" && echo "EXPOSED on $port"; done
 ```
 
 ## Suspend, remove and purge a member

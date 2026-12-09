@@ -56,6 +56,8 @@ stratum-node-core.workspace = true
 stratum-work-wire.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
+# The operator's project mounts file (D17).
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
