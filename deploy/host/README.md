@@ -306,9 +306,9 @@ line is `KEY=VALUE`, and a value may not contain quotes, spaces, `$` or `#`.
   by the user running it), or writable by group or others;
 - a file whose `STRATUM_INSTANCE` is not its file name;
 - a missing required key, a key set twice, and an unknown key. A key is known
-  if the wrapper reads it or one of the release's `deploy/*.yml` files does.
-  This catches a misspelt port, which Compose would otherwise replace with its
-  default;
+  if the wrapper reads it, or if one of the release's `deploy/*.yml` files or
+  one of the instance's own override files does. This catches a misspelt
+  port, which Compose would otherwise replace with its default;
 - a key whose name looks like a secret (`PASSWORD`, `SECRET`, `TOKEN`, `NSEC`,
   `PRIVATE`);
 - a port that is not a number from 1024 to 65535;
