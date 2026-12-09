@@ -278,8 +278,10 @@ const POD_PORTS: std::ops::Range<u16> = 20_000..32_000;
 /// A loopback port for the pod server that is free now. The launcher
 /// refuses port 0, so the test chooses one. Ports are taken in turn from a
 /// random starting point in [`POD_PORTS`], so parallel tests and parallel
-/// test processes do not pick the same one.
-fn free_port() -> u16 {
+/// test processes do not pick the same one. Any other listener a test must
+/// name a port for in advance (a gate binary's addresses) takes one here
+/// for the same reason.
+pub(crate) fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::OnceLock;
     static NEXT: OnceLock<AtomicU16> = OnceLock::new();

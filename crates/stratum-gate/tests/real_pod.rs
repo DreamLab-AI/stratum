@@ -86,52 +86,164 @@ struct PodServer {
     child: Child,
     port: u16,
     root: tempfile::TempDir,
+    /// The server's standard output and error, printed when a test fails.
+    log: PathBuf,
+    _logs: tempfile::TempDir,
 }
 
 impl Drop for PodServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "pod server on port {} ({}), log:\n{}",
+                self.port,
+                self.root.path().display(),
+                log_text(&self.log)
+            );
+        }
     }
 }
 
+/// The ports the pod server is given: below the kernel's ephemeral range
+/// (32768 and up on Linux by default), as in the end-to-end stack. A port
+/// found by binding port 0 is an ephemeral one, so between the test
+/// choosing it and the server binding it the kernel may hand it to a
+/// parallel test's gate (which listens on port 0) or use it as an outgoing
+/// connection's source port. The server then moves to a neighbouring port
+/// (review C30), and a probe that only connects is answered by whoever
+/// holds the port, or by the probe's own socket (a TCP self-connect), and
+/// the next connect is refused.
+const POD_PORTS: std::ops::Range<u16> = 20_000..32_000;
+
+/// A loopback port in [`POD_PORTS`] that is free now, taken in turn from a
+/// random starting point so that parallel tests do not pick the same one.
 fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr").port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::OnceLock;
+    static NEXT: OnceLock<AtomicU16> = OnceLock::new();
+    let span = POD_PORTS.end - POD_PORTS.start;
+    let next = NEXT.get_or_init(|| {
+        let mut seed = [0u8; 2];
+        getrandom::fill(&mut seed).expect("random");
+        AtomicU16::new(u16::from_be_bytes(seed) % span)
+    });
+    for _ in 0..span {
+        let port = POD_PORTS.start + next.fetch_add(1, Ordering::Relaxed) % span;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free loopback port in {POD_PORTS:?}");
 }
+
+/// Whether process `pid` itself holds a listening TCP socket on
+/// 127.0.0.1:`port`: a `LISTEN` row of its network namespace's table for
+/// that address whose inode is one of the process's open sockets. Unlike a
+/// connect, no other listener and no self-connect can satisfy it.
+fn listens_on(pid: u32, port: u16) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let sockets: Vec<String> = fds
+        .filter_map(Result::ok)
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter_map(|link| {
+            link.to_str()
+                .and_then(|l| l.strip_prefix("socket:["))
+                .and_then(|l| l.strip_suffix(']'))
+                .map(str::to_owned)
+        })
+        .collect();
+    let Ok(table) = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")) else {
+        return false;
+    };
+    // The kernel prints the address in host byte order: 127.0.0.1 on a
+    // little-endian machine is 0100007F.
+    let local = format!(
+        "{:08X}:{port:04X}",
+        u32::from_ne_bytes(std::net::Ipv4Addr::LOCALHOST.octets())
+    );
+    table.lines().skip(1).any(|row| {
+        let fields: Vec<&str> = row.split_whitespace().collect();
+        fields.len() > 9
+            && fields[1] == local
+            && fields[3] == "0A"
+            && sockets.iter().any(|inode| inode == fields[9])
+    })
+}
+
+/// What the server wrote to its log so far, for a failure message.
+fn log_text(log: &Path) -> String {
+    std::fs::read_to_string(log).unwrap_or_else(|err| format!("(log unreadable: {err})"))
+}
+
+/// How many times a start is tried on a fresh port before the test fails.
+const START_ATTEMPTS: usize = 3;
 
 async fn start_pod_server() -> PodServer {
-    let binary = std::env::var_os("STRATUM_TEST_POD_SERVER").expect(
+    let binary = PathBuf::from(std::env::var_os("STRATUM_TEST_POD_SERVER").expect(
         "STRATUM_TEST_POD_SERVER must name the solid-pod-rs-server binary; the real_pod target \
          fails rather than skips without it",
-    );
-    let root = tempfile::tempdir().expect("pod root");
-    let port = free_port();
-    let child = Command::new(PathBuf::from(binary))
-        .env_clear()
-        .env("JSS_HOST", "127.0.0.1")
-        .env("JSS_PORT", port.to_string())
-        .env("JSS_ROOT", root.path())
-        .env("JSS_BASE_URL", ORIGIN)
-        .env("JSS_PUBLIC_BASE_URL", ORIGIN)
-        .env("SOLID_ADMIN_KEY", ADMIN_KEY)
-        .env("SOLID_ALLOWED_ORIGINS", ORIGIN)
-        .env("RUST_LOG", "warn")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("starting the pod server");
-    let server = PodServer { child, port, root };
-    // The server moves to a neighbouring port when its own is busy (review
-    // C30); only the exact port counts as started.
-    for _ in 0..300 {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return server;
+    ));
+    let mut failures = Vec::new();
+    for attempt in 1..=START_ATTEMPTS {
+        let logs = tempfile::tempdir().expect("pod log dir");
+        let root = tempfile::tempdir().expect("pod root");
+        let port = free_port();
+        let log = logs.path().join(format!("pod-{attempt}.log"));
+        let log_file = std::fs::File::create(&log).expect("pod log");
+        let child = Command::new(&binary)
+            .env_clear()
+            .env("JSS_HOST", "127.0.0.1")
+            .env("JSS_PORT", port.to_string())
+            .env("JSS_ROOT", root.path())
+            .env("JSS_BASE_URL", ORIGIN)
+            .env("JSS_PUBLIC_BASE_URL", ORIGIN)
+            .env("SOLID_ADMIN_KEY", ADMIN_KEY)
+            .env("SOLID_ALLOWED_ORIGINS", ORIGIN)
+            .env("RUST_LOG", "warn")
+            .stdin(Stdio::null())
+            .stdout(log_file.try_clone().expect("pod log"))
+            .stderr(log_file)
+            .spawn()
+            .expect("starting the pod server");
+        let mut server = PodServer {
+            child,
+            port,
+            root,
+            log: log.clone(),
+            _logs: logs,
+        };
+        // Started means this child listens on this exact port: the server
+        // moves to a neighbouring port when its own is busy (review C30).
+        let mut outcome = None;
+        for _ in 0..300 {
+            if let Some(status) = server.child.try_wait().expect("pod server status") {
+                outcome = Some(format!("exited with {status}"));
+                break;
+            }
+            if listens_on(server.child.id(), port) {
+                return server;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let outcome = outcome
+            .unwrap_or_else(|| format!("did not listen on 127.0.0.1:{port} itself within 30 s"));
+        failures.push(format!(
+            "attempt {attempt}, port {port}: {outcome}; log:\n{}",
+            log_text(&log)
+        ));
+        // Not a test failure yet: the next attempt says so if it fails too.
+        let _ = server.child.kill();
+        let _ = server.child.wait();
     }
-    panic!("the pod server did not listen on its exact port {port} within 30 s");
+    panic!(
+        "the pod server did not start in {START_ATTEMPTS} attempts:\n{}",
+        failures.join("\n")
+    );
 }
 
 // ------------------------------------------------------------------ client
@@ -198,7 +310,9 @@ fn parse_reply(raw: &[u8]) -> Reply {
 }
 
 async fn send(addr: SocketAddr, raw: &[u8]) -> Reply {
-    let mut s = TcpStream::connect(addr).await.expect("connect");
+    let mut s = TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|err| panic!("connect to {addr}: {err}"));
     s.write_all(raw).await.expect("write");
     let mut out = Vec::new();
     tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut out))

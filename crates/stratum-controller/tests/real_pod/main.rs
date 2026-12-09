@@ -16,7 +16,7 @@
 #[path = "../step2/common.rs"]
 mod common;
 
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,55 +50,144 @@ fn binary() -> String {
     })
 }
 
+/// The ports the pod server is given: below the kernel's ephemeral range
+/// (32768 and up on Linux by default), as in the end-to-end stack. A port
+/// found by binding port 0 is an ephemeral one, so between the test
+/// choosing it and the server binding it the kernel may hand it to another
+/// listener on port 0 or use it as an outgoing connection's source port.
+/// The server then moves to a neighbouring port (review C30), and a probe
+/// that only connects is answered by whoever holds the port, or by the
+/// probe's own socket (a TCP self-connect).
+const POD_PORTS: std::ops::Range<u16> = 20_000..32_000;
+
+/// A loopback port in [`POD_PORTS`] that is free now, taken in turn from a
+/// random starting point so that parallel tests do not pick the same one.
 fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.local_addr().expect("address").port()
+    use std::sync::atomic::AtomicU16;
+    use std::sync::OnceLock;
+    static NEXT: OnceLock<AtomicU16> = OnceLock::new();
+    let span = POD_PORTS.end - POD_PORTS.start;
+    let next = NEXT.get_or_init(|| {
+        let mut seed = [0u8; 2];
+        getrandom::fill(&mut seed).expect("random");
+        AtomicU16::new(u16::from_be_bytes(seed) % span)
+    });
+    for _ in 0..span {
+        let port = POD_PORTS.start + next.fetch_add(1, Ordering::Relaxed) % span;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free loopback port in {POD_PORTS:?}");
 }
 
+/// Whether process `pid` itself holds a listening TCP socket on
+/// 127.0.0.1:`port`: a `LISTEN` row of its network namespace's table for
+/// that address whose inode is one of the process's open sockets. Unlike a
+/// connect, no other listener and no self-connect can satisfy it.
+fn listens_on(pid: u32, port: u16) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let sockets: Vec<String> = fds
+        .filter_map(Result::ok)
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter_map(|link| {
+            link.to_str()
+                .and_then(|l| l.strip_prefix("socket:["))
+                .and_then(|l| l.strip_suffix(']'))
+                .map(str::to_owned)
+        })
+        .collect();
+    let Ok(table) = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")) else {
+        return false;
+    };
+    // The kernel prints the address in host byte order: 127.0.0.1 on a
+    // little-endian machine is 0100007F.
+    let local = format!(
+        "{:08X}:{port:04X}",
+        u32::from_ne_bytes(std::net::Ipv4Addr::LOCALHOST.octets())
+    );
+    table.lines().skip(1).any(|row| {
+        let fields: Vec<&str> = row.split_whitespace().collect();
+        fields.len() > 9
+            && fields[1] == local
+            && fields[3] == "0A"
+            && sockets.iter().any(|inode| inode == fields[9])
+    })
+}
+
+/// What the server wrote to its log so far, for a failure message.
+fn log_text(log: &Path) -> String {
+    std::fs::read_to_string(log).unwrap_or_else(|err| format!("(log unreadable: {err})"))
+}
+
+/// How many times a start is tried on a fresh port before the test fails.
+const START_ATTEMPTS: usize = 3;
+
 impl PodServer {
+    /// Starts the server on a fresh port in [`POD_PORTS`]. Started means
+    /// this child listens on that exact port and answers its node info
+    /// with the pinned version; a child that exits first, or ends up on
+    /// another port, is tried again on a fresh port (a restart on the same
+    /// root is what the deployment does too).
     fn start(root: &Path, admin_key: &str, log: &Path) -> Self {
-        let port = free_port();
-        let log = std::fs::File::create(log).expect("log file");
-        let child = Command::new(binary())
-            .env_clear()
-            .env("JSS_HOST", "127.0.0.1")
-            .env("JSS_PORT", port.to_string())
-            .env("JSS_ROOT", root)
-            .env("JSS_BASE_URL", ORIGIN)
-            .env("JSS_PUBLIC_BASE_URL", ORIGIN)
-            .env("SOLID_ADMIN_KEY", admin_key)
-            .env("SOLID_ALLOWED_ORIGINS", ORIGIN)
-            .env("RUST_LOG", "warn")
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().expect("log"))
-            .stderr(log)
-            .spawn()
-            .expect("start the pod server");
-        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("address");
-        let server = Self { child, addr };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if TcpStream::connect(addr).is_ok() {
-                let info = send_tcp(
-                    addr,
-                    &Req::get("/.well-known/nodeinfo/2.1").host(&addr.to_string()),
-                );
-                if info.status == 200 {
-                    assert_eq!(
-                        info.json()["software"]["version"],
-                        PINNED_POD_VERSION,
-                        "pinned version"
-                    );
-                    break;
+        let mut failures = Vec::new();
+        for attempt in 1..=START_ATTEMPTS {
+            let port = free_port();
+            let log_file = std::fs::File::create(log).expect("log file");
+            let child = Command::new(binary())
+                .env_clear()
+                .env("JSS_HOST", "127.0.0.1")
+                .env("JSS_PORT", port.to_string())
+                .env("JSS_ROOT", root)
+                .env("JSS_BASE_URL", ORIGIN)
+                .env("JSS_PUBLIC_BASE_URL", ORIGIN)
+                .env("SOLID_ADMIN_KEY", admin_key)
+                .env("SOLID_ALLOWED_ORIGINS", ORIGIN)
+                .env("RUST_LOG", "warn")
+                .stdin(Stdio::null())
+                .stdout(log_file.try_clone().expect("log"))
+                .stderr(log_file)
+                .spawn()
+                .expect("start the pod server");
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("address");
+            let mut server = Self { child, addr };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let outcome = loop {
+                if let Some(status) = server.child.try_wait().expect("pod server status") {
+                    break format!("exited with {status}");
                 }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the pod server did not answer on its own port {port}"
-            );
-            std::thread::sleep(Duration::from_millis(100));
+                if listens_on(server.child.id(), port) {
+                    let info = send_tcp(
+                        addr,
+                        &Req::get("/.well-known/nodeinfo/2.1").host(&addr.to_string()),
+                    );
+                    if info.status == 200 {
+                        assert_eq!(
+                            info.json()["software"]["version"],
+                            PINNED_POD_VERSION,
+                            "pinned version"
+                        );
+                        return server;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break format!(
+                        "did not listen on {addr} itself and answer its node info within 30 s"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            failures.push(format!(
+                "attempt {attempt}, port {port}: {outcome}; log:\n{}",
+                log_text(log)
+            ));
         }
-        server
+        panic!(
+            "the pod server did not start in {START_ATTEMPTS} attempts:\n{}",
+            failures.join("\n")
+        );
     }
 }
 

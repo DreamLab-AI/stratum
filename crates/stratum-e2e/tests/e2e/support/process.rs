@@ -137,3 +137,41 @@ impl Drop for Proc {
         self.kill();
     }
 }
+
+/// Whether process `pid` itself holds a listening TCP socket on
+/// 127.0.0.1:`port`: a `LISTEN` row of its network namespace's table for
+/// that address whose inode is one of the process's open sockets. Unlike a
+/// connect, neither another process's listener on the port nor a TCP
+/// self-connect (a loopback connect to a free ephemeral port can be given
+/// that same port as its source) can satisfy it.
+pub(crate) fn listens_on(pid: u32, port: u16) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let sockets: Vec<String> = fds
+        .filter_map(Result::ok)
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter_map(|link| {
+            link.to_str()
+                .and_then(|l| l.strip_prefix("socket:["))
+                .and_then(|l| l.strip_suffix(']'))
+                .map(str::to_owned)
+        })
+        .collect();
+    let Ok(table) = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")) else {
+        return false;
+    };
+    // The kernel prints the address in host byte order: 127.0.0.1 on a
+    // little-endian machine is 0100007F.
+    let local = format!(
+        "{:08X}:{port:04X}",
+        u32::from_ne_bytes(std::net::Ipv4Addr::LOCALHOST.octets())
+    );
+    table.lines().skip(1).any(|row| {
+        let fields: Vec<&str> = row.split_whitespace().collect();
+        fields.len() > 9
+            && fields[1] == local
+            && fields[3] == "0A"
+            && sockets.iter().any(|inode| inode == fields[9])
+    })
+}

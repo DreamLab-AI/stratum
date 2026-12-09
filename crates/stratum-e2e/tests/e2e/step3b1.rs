@@ -24,7 +24,7 @@
 #![expect(clippy::too_many_lines, reason = "multi-step end-to-end scenarios")]
 
 use std::collections::BTreeSet;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -41,8 +41,8 @@ use stratum_store::{Actor, ConfirmedKeyState, KeyConfirmation, NewAppKey, Store}
 use crate::support::binaries::binaries;
 use crate::support::http;
 use crate::support::offline::{only_backup, pq_identity, restore, stratumd};
-use crate::support::process::Proc;
-use crate::support::stack::{Dirs, Stack, Tenant};
+use crate::support::process::{listens_on, Proc};
+use crate::support::stack::{free_port, Dirs, Stack, Tenant};
 use crate::support::step3a_gate::step3a_gate;
 use crate::support::{
     eventually, now_secs, path_str, random_bytes, random_hex16, AUTHORITY, ORIGIN,
@@ -651,44 +651,68 @@ struct ScaledPod {
 }
 
 impl ScaledPod {
+    /// Starts the server on a fresh port from [`free_port`]. Started means
+    /// this child listens on that exact port (the server moves to a
+    /// neighbouring one when its own is busy, review C30); a child that
+    /// exits first, or never listens there, is tried again on a fresh port.
     fn start(replay_max_size: usize) -> Self {
-        let dir = tempfile::tempdir().expect("pod temp dir");
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-            l.local_addr().expect("addr").port()
-        };
-        let admin_key = "ab".repeat(32);
-        let child = Command::new(&binaries().pod_server)
-            .env_clear()
-            .env("JSS_HOST", "127.0.0.1")
-            .env("JSS_PORT", port.to_string())
-            .env("JSS_ROOT", dir.path())
-            .env("JSS_BASE_URL", ORIGIN)
-            .env("JSS_PUBLIC_BASE_URL", ORIGIN)
-            .env("SOLID_ADMIN_KEY", &admin_key)
-            .env("SOLID_ALLOWED_ORIGINS", ORIGIN)
-            .env("RUST_LOG", "warn")
-            .env(
-                "SOLID_POD_NIP98_REPLAY_MAX_SIZE",
-                replay_max_size.to_string(),
-            )
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn solid-pod-rs-server");
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(addr).is_err() {
-            assert!(Instant::now() < deadline, "scaled pod did not start");
-            std::thread::sleep(Duration::from_millis(50));
+        const ATTEMPTS: usize = 3;
+        let mut failures = Vec::new();
+        for attempt in 1..=ATTEMPTS {
+            let dir = tempfile::tempdir().expect("pod temp dir");
+            let logs = tempfile::tempdir().expect("pod log dir");
+            let log = logs.path().join("pod.log");
+            let log_file = std::fs::File::create(&log).expect("pod log");
+            let port = free_port();
+            let admin_key = "ab".repeat(32);
+            let mut child = Command::new(&binaries().pod_server)
+                .env_clear()
+                .env("JSS_HOST", "127.0.0.1")
+                .env("JSS_PORT", port.to_string())
+                .env("JSS_ROOT", dir.path())
+                .env("JSS_BASE_URL", ORIGIN)
+                .env("JSS_PUBLIC_BASE_URL", ORIGIN)
+                .env("SOLID_ADMIN_KEY", &admin_key)
+                .env("SOLID_ALLOWED_ORIGINS", ORIGIN)
+                .env("RUST_LOG", "warn")
+                .env(
+                    "SOLID_POD_NIP98_REPLAY_MAX_SIZE",
+                    replay_max_size.to_string(),
+                )
+                .stdin(Stdio::null())
+                .stdout(log_file.try_clone().expect("pod log"))
+                .stderr(log_file)
+                .spawn()
+                .expect("spawn solid-pod-rs-server");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let outcome = loop {
+                if let Some(status) = child.try_wait().expect("pod server status") {
+                    break format!("exited with {status}");
+                }
+                if listens_on(child.id(), port) {
+                    return Self {
+                        child,
+                        addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                        admin_key,
+                        _dir: dir,
+                    };
+                }
+                if Instant::now() >= deadline {
+                    break format!("did not listen on 127.0.0.1:{port} itself within 30 s");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let _ = child.kill();
+            let _ = child.wait();
+            failures.push(format!(
+                "attempt {attempt}, port {port}: {outcome}; log:\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            ));
         }
-        Self {
-            child,
-            addr,
-            admin_key,
-            _dir: dir,
-        }
+        panic!(
+            "scaled pod did not start in {ATTEMPTS} attempts:\n{}",
+            failures.join("\n")
+        );
     }
 
     fn provision(&self, pk_hex: &str) {
@@ -812,15 +836,6 @@ fn signed_by(
         headers.push(("Content-Type", content_type));
     }
     http::request(method, target, AUTHORITY, &headers, body.map(|(b, _)| b))
-}
-
-/// A loopback port free a moment ago.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
 }
 
 /// A fresh random secret key.
