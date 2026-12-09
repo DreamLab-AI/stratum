@@ -333,7 +333,13 @@ fn e3b_28_end_to_end_reserve_assign_mount_quarantine_and_reinstate() {
         "B sees nothing of A's: {}",
         listed_b[0]
     );
-    let listed_a = run_plan(&stack, &a, &ia, 1, &json!([["workspace-list"]]));
+    // A's first job waits for its retry (a probe reports no result), and
+    // an installation takes no second job while one is in progress (Step
+    // 4f), so A's later jobs are those of further installations of A's:
+    // the slot is the member's, not the installation's.
+    let ia_second = installation_of(&install_with(&stack, &a, &app, "write"));
+    let ia_third = installation_of(&install_with(&stack, &a, &app, "write"));
+    let listed_a = run_plan(&stack, &a, &ia_second, 0, &json!([["workspace-list"]]));
     assert_eq!(listed_a[0]["names"], json!(["a.txt"]), "{}", listed_a[0]);
     assert_eq!(names_in(&workspace.slot_dir(&slot_a)), ["a.txt"]);
     assert!(
@@ -371,8 +377,8 @@ fn e3b_28_end_to_end_reserve_assign_mount_quarantine_and_reinstate() {
     // into nobody.
     workspace.set_fact(&slot_a, "mount_point", json!(false));
     let before_mounts = job_workspace_mounts(&stack).len();
-    stack.run_period(&a, &ia, 2);
-    let failed = stack.wait_job(&a, &ia, 2, JOB, |job| job["state"] == "failed");
+    stack.run_period(&a, &ia_third, 0);
+    let failed = stack.wait_job(&a, &ia_third, 0, JOB, |job| job["state"] == "failed");
     assert_eq!(failed["outcome"], "workspace_unavailable", "{failed}");
     assert_eq!(
         job_workspace_mounts(&stack).len(),
@@ -401,7 +407,7 @@ fn e3b_28_end_to_end_reserve_assign_mount_quarantine_and_reinstate() {
         .json();
     assert_eq!(done["state"], "assigned", "{done}");
     assert_eq!(slot_entry(&stack, &slot_a)["state"], "assigned");
-    let again = run_plan(&stack, &a, &ia, 3, &json!([["workspace-list"]]));
+    let again = run_plan(&stack, &a, &ia_third, 1, &json!([["workspace-list"]]));
     assert_eq!(
         again[0]["names"],
         json!(["a.txt"]),
@@ -530,11 +536,16 @@ fn e3b_28_a_job_reads_back_what_an_earlier_job_wrote() {
     assert_eq!(first[0]["read"], false, "nothing there yet: {}", first[0]);
     assert_eq!(first[1]["written"], true, "{}", first[1]);
 
+    // The first job waits for its retry (a probe reports no result), and an
+    // installation takes no second job while one is in progress (Step 4f):
+    // the later job is that of a second installation of the same member,
+    // which mounts the same slot.
+    let later = installation_of(&install_with(&stack, &a, &app, "write"));
     let second = run_plan(
         &stack,
         &a,
-        &ia,
-        1,
+        &later,
+        0,
         &json!([["workspace-read", "--name", "keep/note.txt"]]),
     );
     assert_eq!(second[0]["read"], true, "{}", second[0]);

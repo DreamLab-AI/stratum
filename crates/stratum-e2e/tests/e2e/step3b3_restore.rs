@@ -44,6 +44,10 @@ const MIN_USABLE: &str = "limits.workspace_bytes_per_tenant=1073741824";
 /// How long a job or a request may take.
 const JOB: Duration = Duration::from_secs(30);
 
+/// How long a job left waiting for its retry may take to come due and be
+/// decided: the 30 s retry delay, and room for the scheduler's pass.
+const RETRY_DUE: Duration = Duration::from_secs(60);
+
 /// How long the slot reconcile (every 30 s) may take to act, with room for
 /// a pass that misses.
 const RECONCILE: Duration = Duration::from_secs(120);
@@ -315,6 +319,13 @@ fn e3b_28_a_slot_fault_while_assigned_is_quarantined_and_reinstated_with_its_dat
         quarantined["quarantine"]["cause"], "not_mounted",
         "{quarantined}"
     );
+    // The writer's first job waits for its retry, and an installation
+    // takes no second job meanwhile (Step 4f). When the retry comes due it
+    // is refused for want of a workspace, and so is the next run.
+    let waiting = stack.wait_job(&a, &writer_inst, 0, RETRY_DUE, |job| {
+        job["state"] == "failed"
+    });
+    assert_eq!(waiting["outcome"], "workspace_unavailable", "{waiting}");
     wait_workspace_unavailable(&stack, &a, &writer_inst, 1);
     assert_eq!(
         creates_mentioning(&stack, &stack.workspace().slot_dir("slot0")),
@@ -529,6 +540,10 @@ fn e3b_28_restore_quarantines_an_assigned_slot_whose_marker_is_gone() {
     let write_app = approve_with_workspace(&stack, "ws-write");
     let a = stack.member("a", b"a's input");
     let a_inst = installation_of(&stack.install(&a, &write_app, &["--workspace", "write"]));
+    // A second installation of A's, with no job yet: the first one's job
+    // will still be waiting for a retry after the restore, and an
+    // installation takes no second job while one is in progress (Step 4f).
+    let spare = installation_of(&stack.install(&a, &write_app, &["--workspace", "write"]));
     wait_slot(&stack, "slot0", RECONCILE, "assigned", |entry| {
         entry["state"] == "assigned"
     });
@@ -555,9 +570,9 @@ fn e3b_28_restore_quarantines_an_assigned_slot_whose_marker_is_gone() {
     );
 
     stack
-        .as_member(&a, &["--json", "app", "resume", &a_inst, "--yes"])
+        .as_member(&a, &["--json", "app", "resume", &spare, "--yes"])
         .ok();
-    wait_workspace_unavailable(&stack, &a, &a_inst, 1);
+    wait_workspace_unavailable(&stack, &a, &spare, 0);
     assert_eq!(
         creates_mentioning(&stack, &stack.workspace().slot_dir("slot0")),
         0,
