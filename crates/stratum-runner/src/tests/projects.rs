@@ -740,3 +740,12 @@ fn pm20_the_host_check_examines_each_source() {
         .check_sources()
         .expect("nothing to check");
 }
+
+/// PM2: the example in `deploy/examples` is a valid file.
+#[test]
+fn pm2_the_deploy_example_is_a_valid_file() {
+    let text = include_str!("../../../../deploy/examples/project-mounts.example.toml");
+    let mounts = parse(text).expect("the example is valid");
+    assert_eq!(mounts.len(), 3);
+    assert_eq!(mounts.entries()[2].destination(), "/mnt/datasheets");
+}

@@ -1,0 +1,37 @@
+# Stratum, D17: the project mounts override for the tenant project. Use it
+# only on a node whose operator binds host project directories into members'
+# workspaces (docs/project-mounts.md), after the other tenant files:
+#
+#   docker compose -f deploy/tenant-compose.yml \
+#     -f deploy/tenant-compose.workspace.yml \
+#     -f deploy/tenant-compose.defaults.yml \
+#     -f deploy/tenant-compose.projects.yml --env-file <env file> up -d
+#
+# It gives the runner one more mount, read-only: the project mounts file, so
+# the runner can read it at start. The runner never mounts the project
+# directories themselves; it names each host path to the tenant daemon when
+# it creates that member's workspace, and never in a job.
+#
+# Two variables, both in the tenant env file; Compose refuses to start while
+# the first is unset:
+#   STRATUM_PROJECT_MOUNTS_FILE         the file's host path, outside /etc and
+#                                       /run (the rootless daemon keeps its own
+#                                       copy of both and cannot bind a file
+#                                       written there later), root-owned, mode
+#                                       0644 or 0600
+#   STRATUM_PROJECT_MOUNTS_RUNNER_PATH  /run/project-mounts/project-mounts.toml,
+#                                       the target below
+#
+# Check the file on the host first, as root:
+#   stratum-runner check-project-mounts --file "$STRATUM_PROJECT_MOUNTS_FILE"
+# The runner, in its container, sees neither the sources nor the file's owner.
+
+services:
+  runner:
+    volumes:
+      - type: bind
+        source: ${STRATUM_PROJECT_MOUNTS_FILE:?set STRATUM_PROJECT_MOUNTS_FILE to the project mounts file's host path}
+        target: /run/project-mounts/project-mounts.toml
+        read_only: true
+        bind:
+          create_host_path: false

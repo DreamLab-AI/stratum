@@ -2340,6 +2340,68 @@ fn the_floor_override_adds_one_read_only_mount_from_a_variable() {
     );
 }
 
+/// PM21 (D17): the project mounts file reaches the runner as one flag from
+/// a variable that is off when unset, and the projects override adds one
+/// read-only bind of the file from a variable with no default, restating
+/// no command. No other file names the project mounts.
+#[test]
+fn pm21_the_project_mounts_file_is_one_flag_and_one_read_only_runner_mount() {
+    let defaults = deploy_file("tenant-compose.defaults.yml");
+    let (overlay, _) = parse_project(&defaults).expect("defaults override");
+    let flags: Vec<&String> = overlay.services["runner"]
+        .command
+        .iter()
+        .filter(|arg| arg.starts_with("--project-mounts"))
+        .collect();
+    assert_eq!(
+        flags,
+        ["--project-mounts-file=${STRATUM_PROJECT_MOUNTS_RUNNER_PATH:-}"],
+        "one flag, empty (off) unless the variable is set"
+    );
+
+    let text = deploy_file("tenant-compose.projects.yml");
+    let (projects, _) = parse_project(&text).expect("projects override");
+    assert_eq!(
+        projects.services.keys().collect::<Vec<_>>(),
+        ["runner"],
+        "only the runner is touched"
+    );
+    let mounts: Vec<String> = projects.services["runner"]
+        .mounts
+        .iter()
+        .map(|mount| {
+            format!(
+                "{:?} {} at {} ro={}",
+                mount.kind, mount.source, mount.target, mount.read_only
+            )
+        })
+        .collect();
+    assert_eq!(
+        mounts,
+        ["Bind ${STRATUM_PROJECT_MOUNTS_FILE} at /run/project-mounts/project-mounts.toml ro=true"]
+    );
+    assert!(
+        text.contains("source: ${STRATUM_PROJECT_MOUNTS_FILE:?"),
+        "the source is required, never defaulted to a literal host path"
+    );
+    assert!(text.contains("create_host_path: false"));
+    assert!(
+        !text.contains("command:"),
+        "an override that restated the command would drop the other files' flags"
+    );
+    for file in [
+        "compose.yml",
+        "tenant-compose.yml",
+        "tenant-compose.workspace.yml",
+        "tenant-compose.floor.yml",
+    ] {
+        assert!(
+            !deploy_file(file).contains("PROJECT_MOUNTS"),
+            "{file} does not name the project mounts"
+        );
+    }
+}
+
 /// The member skill store (Step 4b) reaches the runner as one flag from a
 /// variable that is off when unset. The defaults file gives the runner no
 /// mount for it (the runner only names the host path to the tenant daemon)
