@@ -891,6 +891,65 @@ fn pm30_the_daemon_data_root_is_protected() {
     }
 }
 
+/// PM30, the tenant user's home: a source in, at or over it is refused.
+/// The host check takes it as `--tenant-home`; the runner, which is not
+/// told it, infers it from a rootless data root at its default place
+/// (`<home>/.local/share/docker`), and from no other data root.
+#[test]
+fn pm30_the_tenant_home_is_protected() {
+    let mounts = parse(&file(&[
+        entry(&member(2), "/srv/projects/example", ""),
+        entry(&member(3), "/srv/tenant/bin", ""),
+    ]))
+    .expect("valid");
+    let inferred: Vec<String> = data_root_protected(Some("/srv/tenant/.local/share/docker"))
+        .iter()
+        .map(|p| p.path().to_owned())
+        .collect();
+    assert_eq!(
+        inferred,
+        ["/srv/tenant/.local/share/docker", "/srv/tenant"],
+        "the data root, then the home it implies"
+    );
+    let err = mounts
+        .check_protected(&data_root_protected(Some(
+            "/srv/tenant/.local/share/docker",
+        )))
+        .expect_err("a source in the tenant home");
+    assert_eq!(err.entry(), Some(2));
+    assert!(
+        matches!(err.problem(), Problem::SourceProtected { .. }),
+        "{err}"
+    );
+    // Another data root, or one whose home would be `/`: the data root
+    // alone.
+    for elsewhere in ["/srv/docker", "/srv/tenant/docker", "/.local/share/docker"] {
+        assert_eq!(
+            data_root_protected(Some(elsewhere)).len(),
+            1,
+            "{elsewhere}: no home is inferred"
+        );
+    }
+
+    let check = <CheckProjectMountsArgs as clap::Args>::augment_args(clap::Command::new("t"))
+        .try_get_matches_from([
+            "t",
+            "--file",
+            "/srv/stratum/project-mounts.toml",
+            "--tenant-home",
+            "/srv/tenant",
+        ])
+        .and_then(|m| <CheckProjectMountsArgs as clap::FromArgMatches>::from_arg_matches(&m))
+        .expect("parses");
+    let guarded = check.protected();
+    assert!(
+        guarded.iter().any(|p| p.path() == "/srv/tenant"),
+        "{guarded:?}"
+    );
+    let err = mounts.check_protected(&guarded).expect_err("refused");
+    assert_eq!(err.entry(), Some(2), "{err}");
+}
+
 /// PM11: a refusal names the file, the entry's number, its member and its
 /// source, and `ServeArgs` refuses the whole file.
 #[test]

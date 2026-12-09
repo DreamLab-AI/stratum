@@ -544,14 +544,20 @@ pub struct CheckProjectMountsArgs {
     /// The runner's host path flags.
     #[command(flatten)]
     pub host_paths: WorkspaceHostPaths,
+    /// The tenant user's home (`STRATUM_TENANT_HOME`, or the home `getent
+    /// passwd <tenant user>` gives), which no source may equal, lie under
+    /// or contain.
+    #[arg(long)]
+    pub tenant_home: Option<String>,
 }
 
 impl CheckProjectMountsArgs {
     /// The paths no source may equal, lie under or contain:
     /// [`WorkspaceHostPaths::protected`], as the runner computes it from
     /// the same flags; the file and its directory, both as given and, when
-    /// it resolves, as the canonical path behind any link; and the host
-    /// daemons' data roots ([`projects::host_daemon_protected`]).
+    /// it resolves, as the canonical path behind any link; the host
+    /// daemons' data roots ([`projects::host_daemon_protected`]); and the
+    /// tenant user's home, if given ([`projects::tenant_home_protected`]).
     pub fn protected(&self) -> Vec<ProtectedPath> {
         let mut paths = self.host_paths.protected(self.lease_bridge.as_deref());
         paths.extend(projects::file_protected(&self.file.to_string_lossy()));
@@ -564,6 +570,9 @@ impl CheckProjectMountsArgs {
             }
         }
         paths.extend(projects::host_daemon_protected());
+        if let Some(home) = &self.tenant_home {
+            paths.extend(projects::tenant_home_protected(home));
+        }
         paths
     }
 }

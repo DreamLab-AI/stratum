@@ -222,18 +222,59 @@ pub fn file_protected(host_file: &str) -> Vec<ProtectedPath> {
 /// one, `/` or a relative path: none of these names a data root to keep
 /// sources clear of, and `/` would refuse every source.
 ///
+/// A data root at a rootless daemon's default place,
+/// `<home>/.local/share/docker`, also names the tenant user's home, which
+/// is protected too: an `rw` source in it (`~/bin`, `~/.bashrc` through
+/// its parent) runs code as the tenant user, who controls the daemon. This
+/// is a heuristic, the runner's only view of the home; a data root moved
+/// elsewhere protects no home here, and the host check's `--tenant-home`
+/// is the reliable route.
+///
 /// ```
 /// use stratum_runner::projects::data_root_protected;
 ///
 /// assert_eq!(data_root_protected(Some("/srv/docker"))[0].path(), "/srv/docker");
 /// assert!(data_root_protected(Some("/")).is_empty());
+/// let rootless = data_root_protected(Some("/srv/tenant/.local/share/docker"));
+/// assert_eq!(rootless[1].path(), "/srv/tenant");
 /// ```
 pub fn data_root_protected(root: Option<&str>) -> Vec<ProtectedPath> {
-    match root {
-        Some(root) if root.starts_with('/') && !root.trim_end_matches('/').is_empty() => {
-            vec![ProtectedPath::new("the tenant daemon's data root", root)]
+    let Some(root) = root.map(|root| root.trim_end_matches('/')) else {
+        return Vec::new();
+    };
+    if !root.starts_with('/') {
+        return Vec::new();
+    }
+    let mut paths = vec![ProtectedPath::new("the tenant daemon's data root", root)];
+    if let Some(home) = root.strip_suffix(ROOTLESS_DATA_ROOT) {
+        if home.len() > 1 && home.starts_with('/') {
+            paths.push(ProtectedPath::new("the tenant user's home", home));
         }
-        _ => Vec::new(),
+    }
+    paths
+}
+
+/// Where a rootless daemon keeps its data, under its user's home, unless
+/// told otherwise.
+const ROOTLESS_DATA_ROOT: &str = "/.local/share/docker";
+
+/// The tenant user's home, as the host check is given it
+/// (`--tenant-home`), as a protected path: an `rw` source in it runs code
+/// as the tenant user, who controls the tenant daemon. Nothing for a path
+/// that is not absolute, or `/`.
+///
+/// ```
+/// use stratum_runner::projects::tenant_home_protected;
+///
+/// assert_eq!(tenant_home_protected("/srv/tenant")[0].path(), "/srv/tenant");
+/// assert!(tenant_home_protected("").is_empty());
+/// ```
+pub fn tenant_home_protected(home: &str) -> Vec<ProtectedPath> {
+    let home = home.trim_end_matches('/');
+    if home.starts_with('/') {
+        vec![ProtectedPath::new("the tenant user's home", home)]
+    } else {
+        Vec::new()
     }
 }
 

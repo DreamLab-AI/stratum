@@ -7,7 +7,8 @@
 # it holds member keys and paths, no secret), and check it on the host before
 # recreating the runner:
 #   stratum-runner check-project-mounts --file /srv/stratum/project-mounts.toml \
-#     [the runner's --lease-bridge and --workspace-* path flags]
+#     [the runner's --lease-bridge and --workspace-* path flags] \
+#     --tenant-home <the tenant user's home>
 #
 # Each [[mount]]:
 #   member       did:nostr: and 64 lower-case hex digits; replace each
