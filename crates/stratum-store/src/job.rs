@@ -6,7 +6,7 @@
 //! | `pending` with no lease | `skipped`, outcome `late` | [`Store::skip_late_jobs`] (scheduler: a calendar job under the `skip` policy not claimed within 300 s) | `job.skipped` |
 //! | `pending` | `running` | [`Store::claim_lease`] | `lease.claimed` |
 //! | `running` | `succeeded`, `conflict`, `failed` | [`Store::record_result`] | `job.succeeded`, `job.conflict`, `lease.ended` + `job.failed` |
-//! | `running` | `pending`, `failed` | [`Store::end_lease_without_result`], [`Store::expire_lease`], [`Store::expire_leases_after_restore`] | `lease.ended` / `lease.expired`, `job.failed` when final |
+//! | `running` | `pending`, `failed` | [`Store::end_lease_without_result`], [`Store::expire_lease`], [`Store::expire_lease_with_exit_code`], [`Store::expire_leases_after_restore`] | `lease.ended` / `lease.expired`, `job.failed` when final |
 //! | `pending` | `failed` | [`Store::fail_job_above_ceiling`] (launch: the manifest asks for a limit above a lowered ceiling), [`Store::fail_job_workspace_unavailable`] (the scheduler: the owner has no workspace slot a job may mount) | `job.failed` |
 //! | `running` | `failed` | [`Store::expire_lease`] with [`ExpiryCause::WorkspaceRefused`](crate::ExpiryCause::WorkspaceRefused) (the runner refused the create for its workspace) | `lease.expired`, `job.failed` |
 //! | `pending`, `running` | `cancelled` | withdrawal, suspension, application disable, removal | `job.cancelled` |

@@ -332,6 +332,17 @@ line is `KEY=VALUE`, and a value may not contain quotes, spaces, `$` or `#`.
 The bridge parent may be shared. So may the node daemon user: every node on
 the host normally uses the same one.
 
+An override that binds a host file needs the file's path in the instance
+file. For LAN federation, for instance, add `compose.federation.yml` to
+`STRATUM_NODE_OVERRIDES` and set `STRATUM_FEDERATION_CA_FILE` to the CA
+certificate's path. Keep such a bind source out of `/etc` and `/run`. A
+rootless Docker daemon runs in a mount namespace of its own, with a private
+copy of `/etc` made when it started, so it may not see a file put under `/etc`
+afterwards, and `up` fails with `bind source path does not exist` (seen on a
+host when the federation override was added to a second instance). Put the
+file where the node daemon user's daemon reads the host's own tree, such as
+`/var/lib/stratum-federation/ca.pem`, root-owned and mode 0644.
+
 How the wrapper runs Compose:
 
 - Compose runs as the daemon user through `runuser` (directly, if the caller

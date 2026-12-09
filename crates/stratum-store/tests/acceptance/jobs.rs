@@ -565,6 +565,68 @@ fn e3b_19_expiry_and_lost_claims() {
     assert_eq!(job.next_eligible_at(), Some(at(1090)));
 }
 
+/// E3b.19: a container that exited before its lease was recorded
+/// `started` (a job finished within milliseconds, so the runner answered
+/// the create with it already exited) is a lost claim that counts, and the
+/// exit code the runner read is stored in the same transaction as the
+/// job's return to `pending`. An expiry with no code leaves the earlier
+/// attempt's code.
+#[test]
+fn e3b_19_a_lost_claim_keeps_the_exit_code_the_runner_read() {
+    let mut world = world();
+    created(&mut world, 10, 1, at(200));
+    let lease = world
+        .store
+        .claim_lease(&hex_id(10), &claim(hex_id(50), at(210)))
+        .expect("claim");
+    let job = world
+        .store
+        .expire_lease_with_exit_code(
+            lease.id(),
+            ExpiryCause::ClaimLost {
+                container_started: true,
+            },
+            Some(0),
+            at(211),
+        )
+        .expect("expire");
+    assert_eq!(job.state(), JobState::Pending);
+    assert_eq!(job.attempts(), 1);
+    assert_eq!(
+        job.exit_code(),
+        Some(0),
+        "the code is stored with the expiry"
+    );
+    assert_eq!(job.next_eligible_at(), Some(at(241)));
+    let expired = records(&world.store, action::LEASE_EXPIRED).remove(0);
+    assert_eq!(expired.detail()["counted"], "true");
+    assert_eq!(expired.detail()["exit_code"], "0");
+
+    // The second attempt is lost with no code read: the first one's stays.
+    let lease = world
+        .store
+        .claim_lease(&hex_id(10), &claim(hex_id(51), at(250)))
+        .expect("claim");
+    let job = world
+        .store
+        .expire_lease(
+            lease.id(),
+            ExpiryCause::ClaimLost {
+                container_started: true,
+            },
+            at(251),
+        )
+        .expect("expire");
+    assert_eq!(job.attempts(), 2);
+    assert_eq!(job.exit_code(), Some(0));
+    let expired = records(&world.store, action::LEASE_EXPIRED).remove(1);
+    assert!(
+        !expired.detail().contains_key("exit_code"),
+        "no code was read: {:?}",
+        expired.detail()
+    );
+}
+
 /// E3b.18 (store half): an identical resubmission returns the stored
 /// acknowledgement and writes nothing, a different body is a conflict,
 /// a result for a lease that is not current is refused: exactly one

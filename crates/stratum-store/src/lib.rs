@@ -104,7 +104,7 @@
 //! the controller claims, starts, ends and expires leases and records
 //! results ([`Store::claim_lease`], [`Store::start_lease`],
 //! [`Store::record_result`], [`Store::end_lease_without_result`],
-//! [`Store::expire_lease`]). Suspension, removal, withdrawal and
+//! [`Store::expire_lease`], [`Store::expire_lease_with_exit_code`]). Suspension, removal, withdrawal and
 //! application disable revoke current leases and cancel jobs in their own
 //! transactions.
 //!

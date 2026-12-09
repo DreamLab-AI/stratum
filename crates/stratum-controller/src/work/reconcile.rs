@@ -49,7 +49,9 @@ use stratum_work_wire::lease::{LeaseId, MonoNanos, NOT_AFTER_MARGIN};
 use stratum_work_wire::runner::{ContainerEntry, ContainerState};
 
 use super::owners::OwnerGuard;
-use super::runner::{self as work_runner, check_node, expire, lease_left, with_store};
+use super::runner::{
+    self as work_runner, check_node, expire, expire_with_exit_code, lease_left, with_store,
+};
 use crate::runner_client::RunnerHandle;
 use crate::server::App;
 
@@ -407,13 +409,14 @@ async fn act_on_owner(
                 let judged =
                     judge_lost_claim(Some(entry), list_began, app.owners().started(), unknown);
                 if let LostClaim::Expire { counted } = judged {
-                    expire(
+                    expire_with_exit_code(
                         app,
                         entry.lease,
                         entry.owner,
                         ExpiryCause::ClaimLost {
                             container_started: counted,
                         },
+                        entry.exit_code,
                     )
                     .await;
                     stop_and_remove(runner, entry).await;

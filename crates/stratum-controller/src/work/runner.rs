@@ -223,10 +223,26 @@ pub(crate) fn lease_left(app: &App, lease: LeaseId, owner: DidNostr) {
 /// Expires `lease` for `cause` and announces it. Returns whether the
 /// store expired it; a lease no longer current is left as it is.
 pub(crate) async fn expire(app: &App, lease: LeaseId, owner: DidNostr, cause: ExpiryCause) -> bool {
+    expire_with_exit_code(app, lease, owner, cause, None).await
+}
+
+/// [`expire`], storing `exit_code` (the code the runner read for the
+/// lease's exited container) in the same transaction.
+pub(crate) async fn expire_with_exit_code(
+    app: &App,
+    lease: LeaseId,
+    owner: DidNostr,
+    cause: ExpiryCause,
+    exit_code: Option<i64>,
+) -> bool {
     let hex = lease.to_hex();
-    match with_store(app, move |store, now| store.expire_lease(&hex, cause, now)).await {
+    match with_store(app, move |store, now| {
+        store.expire_lease_with_exit_code(&hex, cause, exit_code, now)
+    })
+    .await
+    {
         Some(Ok(_)) => {
-            tracing::info!(lease = %lease, cause = ?cause, "a lease expired");
+            tracing::info!(lease = %lease, cause = ?cause, ?exit_code, "a lease expired");
             lease_left(app, lease, owner);
             true
         }

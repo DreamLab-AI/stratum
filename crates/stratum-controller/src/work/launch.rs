@@ -60,11 +60,12 @@ use stratum_node_core::{
 use stratum_store::{Actor, ExpiryCause, OwnerRecord, Quarantine, QuarantineCause, SlotState};
 use stratum_work_wire::lease::{not_after, LeaseId, LeaseSecret, MonoNanos};
 use stratum_work_wire::runner::{
-    codes, CreateRequest, Info, JobEnv, RunLimits, SlotInfo, SlotProblem, WorkspaceMount,
+    codes, ContainerEntry, ContainerState, CreateRequest, Info, JobEnv, RunLimits, SlotInfo,
+    SlotProblem, WorkspaceMount,
 };
 
 use super::owners::OwnerGuard;
-use super::runner::{expire, outcome_unknown, state, with_store};
+use super::runner::{expire, expire_with_exit_code, outcome_unknown, state, with_store};
 use super::slots;
 use super::wake::WakeCause;
 use crate::runner_client::{RunnerError, RunnerHandle};
@@ -175,18 +176,23 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         return Ended::Refused;
     }
     if created.state != stratum_work_wire::runner::ContainerState::Running {
+        // A job that finishes within milliseconds is already exited here:
+        // its attempt counts, and its exit code is kept with it.
+        let exit_code = exited_code(runner, owner, lease).await;
         tracing::warn!(
             lease = %lease,
             state = ?created.state,
+            ?exit_code,
             "container is no longer running after limit verification; counting attempt without opening window"
         );
-        expire(
+        expire_with_exit_code(
             app,
             lease,
             owner,
             ExpiryCause::ClaimLost {
                 container_started: true,
             },
+            exit_code,
         )
         .await;
         app.work().wake(&WakeCause::Lease { lease, owner });
@@ -226,6 +232,29 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         }
         None => Ended::GaveUp,
     }
+}
+
+/// The exit code the runner reads for `lease`'s container, from the
+/// owner's list: `None` when the list fails, or does not show the
+/// container exited with a code. Only ever recorded, never acted on, so a
+/// failed read costs the code and nothing else.
+async fn exited_code(runner: &RunnerHandle, owner: DidNostr, lease: LeaseId) -> Option<i64> {
+    match runner.containers(Some(owner)).await {
+        Ok(list) => exit_code_of(&list.containers, lease),
+        Err(err) => {
+            tracing::debug!(lease = %lease, error = %err, "reading an exited container's code failed");
+            None
+        }
+    }
+}
+
+/// The exit code of `lease`'s container in `containers`, when it is shown
+/// exited.
+fn exit_code_of(containers: &[ContainerEntry], lease: LeaseId) -> Option<i64> {
+    containers
+        .iter()
+        .find(|entry| entry.lease == lease && entry.state == ContainerState::Exited)
+        .and_then(|entry| entry.exit_code)
 }
 
 /// What a create was sent for, kept for judging its failure.
@@ -548,8 +577,38 @@ mod tests {
     };
     use stratum_work_wire::BootId;
 
-    use super::{refusal_counts, refused_quarantine, slot_reading, RefusedSlot};
+    use super::{exit_code_of, refusal_counts, refused_quarantine, slot_reading, RefusedSlot};
     use crate::runner_client::RunnerError;
+    use stratum_node_core::InstallationId;
+    use stratum_work_wire::lease::LeaseId;
+    use stratum_work_wire::runner::{ContainerEntry, ContainerState};
+
+    fn container(lease: u8, state: ContainerState, exit_code: Option<i64>) -> ContainerEntry {
+        ContainerEntry {
+            lease: LeaseId::from_bytes([lease; 16]),
+            owner: owner(0x22),
+            generation: 1,
+            installation: InstallationId::from_bytes([2; 16]),
+            state,
+            started_at: Some(stratum_node_core::UnixTime::from_secs(5)),
+            exit_code,
+            slot: None,
+        }
+    }
+
+    #[test]
+    fn e3b_19_a_container_exited_before_started_gives_its_code_to_the_expiry() {
+        let lease = LeaseId::from_bytes([1; 16]);
+        let listed = [
+            container(9, ContainerState::Exited, Some(3)),
+            container(1, ContainerState::Exited, Some(0)),
+        ];
+        assert_eq!(exit_code_of(&listed, lease), Some(0), "its own code");
+        let running = [container(1, ContainerState::Running, None)];
+        assert_eq!(exit_code_of(&running, lease), None, "not exited");
+        let other = [container(9, ContainerState::Exited, Some(3))];
+        assert_eq!(exit_code_of(&other, lease), None, "not listed");
+    }
 
     fn owner(byte: u8) -> DidNostr {
         NostrSecretKey::from_hex(&format!("{byte:02x}").repeat(32))
