@@ -1416,7 +1416,10 @@ fn e3b_28_a_reservation_that_keeps_failing_is_retried_and_logged_as_an_error_fro
             r.text()
         );
     }
-    assert!(logged(), "four failures in a row are logged as an error");
+    // A resend that arrives while the slot pass the first consent woke has
+    // the same reserve out answers at once and leaves the count to that
+    // pass, which may record its failure a moment after the answer.
+    wait_for("four failures in a row to be logged as an error", logged);
     assert_eq!(facts(node, "slot0"), reserved, "still reserved");
 
     // The slot pass the first consent woke has run by now, so the next

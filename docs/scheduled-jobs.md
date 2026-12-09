@@ -2,7 +2,7 @@
 
 A member can install an application to run at stated times: every day at 06:30, every five minutes, on the first of the month. The node makes one job for each time, runs at most the latest one it missed, never runs two jobs of one installation at once, and shares its job slots between members.
 
-**Status: built, not run on a host.** This is the first slice of [Step 4f](design/roadmap.md). Everything here is checked by automated tests against one controller with a settable clock; nothing has been run on a real node, and no figure for delay or load is claimed. The [contract](expectations/step-4f.md) says which cases are tested (SJ1 to SJ34 and SJ40 to SJ44) and which need a host (SJ35 to SJ39, none run). Secrets and network egress for jobs are later slices and are not built.
+**Status: released in `0.1.0-alpha.13`; run on a host in part** ([record](evidence/step-4/step-4f-slice-1-host-run.md)). This is the first slice of [Step 4f](design/roadmap.md). An upgrade in place, an hour of two members' five-minute schedules, downtime and a suspension have been run on a real node; three members sharing two job slots and a clock set back are checked only by automated tests. The [contract](expectations/step-4f.md) lists every case. Secrets and network egress for jobs are later slices and are not built.
 
 ## What a schedule is, and what it is not
 

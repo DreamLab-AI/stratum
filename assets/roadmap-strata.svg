@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 814" width="800" height="814" role="img" aria-labelledby="t d">
   <title id="t">Stratum roadmap as strata</title>
-  <desc id="d">The roadmap drawn as rock layers, oldest at the bottom. Verified on a host: steps 0 and 1, step 2, step 3a, step 3b, step 4a and step 4b slice 1. Built and awaiting a host run: in 0.1.0-alpha.9, step 4b slice 2 (the workspace profile, the MCP hub and the shared-memory single-writer rule); in 0.1.0-alpha.10, the rest of step 4b (decline recorder, declared tabs), the step 4c model gateway, skills added at run time and multi-repo workspaces using meta. Planned: the public origin, steps 4d to 4f, service nodes and governed corpus packages, and step 5. The step 4c memory server and egress proxy are built; the roadmap reports them run on a host, without a trial record in this repository.</desc>
+  <desc id="d">The roadmap drawn as rock layers, oldest at the bottom. Verified on a host: steps 0 and 1, step 2, step 3a, step 3b, step 4a, step 4b slice 1 and the public origin. Run on hosts with cases outstanding: step 4e (memory grants between nodes, 0.1.0-alpha.12) and step 4f slice 1 (calendar schedules, 0.1.0-alpha.13). Built and awaiting a host run: in 0.1.0-alpha.9, step 4b slice 2 (the workspace profile, the MCP hub and the shared-memory single-writer rule); in 0.1.0-alpha.10, the rest of step 4b (decline recorder, declared tabs), the step 4c model gateway, skills added at run time and multi-repo workspaces using meta. Planned: step 4d, the rest of step 4f (secrets and egress for jobs), service nodes and governed corpus packages, and step 5. The step 4c memory server and egress proxy are built; the roadmap reports them run on a host, without a trial record in this repository.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -63,19 +63,19 @@
     <text x="636" y="260" class="sans tag" fill="#f4d9a0">built in alpha.10</text>
   </g>
   <g>
-    <polygon points="30,280 600,280 618,272 48,272" fill="#1b2644"/>
-    <polygon points="600,280 618,272 618,316 600,324" fill="#0b1222"/>
-    <rect x="30" y="280" width="570" height="44" fill="#111a30" stroke="#7d8bab" stroke-width="1.5" stroke-dasharray="5 4" class="pl"/>
-    <text x="46" y="300" class="sans lbl" fill="#c9d3ea">Steps 4d to 4f · optional sidecars, memory from a</text>
-    <text x="46" y="316" class="sans lbl" fill="#c9d3ea">peer, scheduled jobs with egress</text>
-    <text x="636" y="300" class="sans tag" fill="#a9b6d3">planned</text>
+    <polygon points="30,280 600,280 618,272 48,272" fill="#5a4628"/>
+    <polygon points="600,280 618,272 618,316 600,324" fill="#1d180f"/>
+    <rect x="30" y="280" width="570" height="44" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" class="bu"/>
+    <text x="46" y="300" class="sans lbl" fill="#f4d9a0">Steps 4e and 4f slice 1 · memory grants between</text>
+    <text x="46" y="316" class="sans lbl" fill="#f4d9a0">nodes, calendar schedules (4d and the rest of 4f: planned)</text>
+    <text x="636" y="300" class="sans tag" fill="#f4d9a0">run in part</text>
   </g>
   <g>
-    <polygon points="30,334 600,334 618,326 48,326" fill="#1b2644"/>
-    <polygon points="600,334 618,326 618,356 600,364" fill="#0b1222"/>
-    <rect x="30" y="334" width="570" height="30" fill="#111a30" stroke="#7d8bab" stroke-width="1.5" stroke-dasharray="5 4" class="pl"/>
-    <text x="46" y="354" class="sans lbl" fill="#c9d3ea">Public origin · TLS through a tunnel</text>
-    <text x="636" y="354" class="sans tag" fill="#a9b6d3">planned</text>
+    <polygon points="30,334 600,334 618,326 48,326" fill="#25665e"/>
+    <polygon points="600,334 618,326 618,356 600,364" fill="#0f2c2b"/>
+    <rect x="30" y="334" width="570" height="30" fill="#17403f" stroke="#3fb8a5" stroke-width="1.5"/>
+    <text x="46" y="354" class="sans lbl" fill="#d6f3ec">Public origin · TLS through a tunnel</text>
+    <text x="636" y="354" class="sans tag" fill="#9fe6d6">verified</text>
   </g>
   <g>
     <polygon points="30,374 600,374 618,366 48,366" fill="#5a4628"/>

@@ -22,6 +22,8 @@ Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see 
 
 - **Isolated jobs.** Approved container images run on a separate rootless Docker daemon with no network. Each installation gets its own key, held by the node's signer.
 - **One way out.** A job reaches a pod only through a socket opened for that run, and only the pod of the member who installed it.
+- **On your schedule.** Run an application on a calendar you choose, written as a cron line. After downtime a run is made up once, not in a burst, and an application that must never run late can say so. [Guide](docs/scheduled-jobs.md)
+- **A fair share.** One run per installation at a time and a cap on each member's concurrent jobs, so nobody's work crowds out anyone else's.
 
 ### AI coding workspaces
 
@@ -73,7 +75,7 @@ Three limits of the current release are worth knowing:
 
 ## Maturity
 
-Stratum is alpha software. The core has passed acceptance runs on real hosts, with the records in this repository: install, membership and pods, isolated jobs and grants, workspace slots, interactive workspaces, backup and restore, and federation between two nodes. Newer parts, including the model gateway, the MCP hub, the workspace profile and the web front page, pass their automated tests and are at different stages of host verification.
+Stratum is alpha software. The core has passed acceptance runs on real hosts, with the records in this repository: install, membership and pods, isolated jobs and grants, workspace slots, interactive workspaces, backup and restore, and federation between two nodes. Memory grants between nodes and calendar schedules have been run on real hosts with a few cases outstanding. Newer parts, including the model gateway, the MCP hub, the workspace profile and the web front page, pass their automated tests and are at different stages of host verification.
 
 The [roadmap](docs/design/roadmap.md) gives the state of every feature, the [contracts](docs/expectations/) say what each must do, and the [evidence](docs/evidence/) holds the host-run records.
 

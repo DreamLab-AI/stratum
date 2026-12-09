@@ -66,7 +66,7 @@
       <circle cx="76" cy="266" r="7" fill="#f4d9a0"/>
       <text x="98" y="273" fill="#e6eaf4"><tspan font-weight="700" fill="#f4d9a0">Your pod, your key.</tspan> You sign every grant.</text>
       <circle cx="76" cy="304" r="7" fill="#3fb8a5"/>
-      <text x="98" y="311" fill="#e6eaf4"><tspan font-weight="700" fill="#9fe6d6">Sealed by default.</tspan> Apps run with no network.</text>
+      <text x="98" y="311" fill="#e6eaf4"><tspan font-weight="700" fill="#9fe6d6">Sealed by default.</tspan> Scheduled apps, no network.</text>
       <circle cx="76" cy="342" r="7" fill="#8fa0f0"/>
       <text x="98" y="349" fill="#e6eaf4"><tspan font-weight="700" fill="#b9c4f7">Nodes that federate.</tspan> Over post-quantum TLS.</text>
     </g>
