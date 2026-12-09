@@ -32,6 +32,10 @@ environment or secret resolution.
   the node floors the grace at 120 seconds) and `limits.pod_bytes_per_tenant`
   (default 10 GiB, 0 means no limit), both applied live, with
   `Config::removal_grace` and `Config::is_over_quota`.
+- **Browser origins.** `node.browser_origins` (default empty, applied
+  live): at most `MAX_BROWSER_ORIGINS` (8) `https://` origins, each under the
+  `node.canonical_origin` rule and none equal to it, whose pages a node lets
+  call its pod and admission routes. `Config::browser_origins`.
 - **Public hash.** SHA-256 over a documented canonical encoding of the
   effective configuration with secret-reference fields removed, prefixed
   with a hash-format version.
