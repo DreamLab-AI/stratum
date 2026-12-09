@@ -724,10 +724,10 @@ pub fn check_root_owned(path: &Path) -> Result<(), ProjectMountsError> {
 /// that of `/proc/sys/kernel/overflowuid`, the uid an unmapped owner shows
 /// as.
 ///
-/// - **No user namespace** (the identity map, or an empty map): only uid
-///   0, which is root.
-/// - **In a user namespace**, as under a rootless daemon: only the
-///   overflow uid. Host root is never mapped there, so its files show as
+/// - **No user namespace** (exactly the identity map): only uid 0, which
+///   is root.
+/// - **In a user namespace**, as under a rootless daemon, or when the map
+///   is empty because it could not be read: only the overflow uid. Host root is never mapped there, so its files show as
 ///   the overflow uid. Uid 0 there is the tenant user, and any other uid a
 ///   subordinate uid a container (a member's workspace among them) may run
 ///   as.
@@ -749,6 +749,8 @@ pub fn check_root_owned(path: &Path) -> Result<(), ProjectMountsError> {
 /// assert!(check_seen_owner(65534, rootless, 65534).is_ok());
 /// assert!(check_seen_owner(0, rootless, 65534).is_err());
 /// assert!(check_seen_owner(0, "0 0 4294967295\n", 65534).is_ok());
+/// // An unreadable map, read as empty, never accepts uid 0.
+/// assert!(check_seen_owner(0, "", 65534).is_err());
 /// ```
 pub fn check_seen_owner(uid: u32, uid_map: &str, overflow_uid: u32) -> Result<(), Problem> {
     let accepted = if is_identity_map(uid_map) {
@@ -763,8 +765,9 @@ pub fn check_seen_owner(uid: u32, uid_map: &str, overflow_uid: u32) -> Result<()
     }
 }
 
-/// Whether `uid_map` maps every uid to itself, or is empty (no map to
-/// read): no user namespace.
+/// Whether `uid_map` maps every uid to itself: no user namespace. An
+/// empty map (one that could not be read) is not the identity map, so it
+/// fails closed to the stricter rule.
 fn is_identity_map(uid_map: &str) -> bool {
     let lines: Vec<Vec<&str>> = uid_map
         .lines()
@@ -772,7 +775,6 @@ fn is_identity_map(uid_map: &str) -> bool {
         .filter(|fields| !fields.is_empty())
         .collect();
     match lines.as_slice() {
-        [] => true,
         [only] => only.as_slice() == ["0", "0", "4294967295"],
         _ => false,
     }

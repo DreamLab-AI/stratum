@@ -689,12 +689,13 @@ fn pm28_the_runner_refuses_a_file_root_may_not_own() {
     }
     // Another overflow uid configured on the host.
     assert_eq!(check_seen_owner(4242, rootless, 4242), Ok(()));
-    // An empty or unreadable map is treated as no user namespace.
-    assert_eq!(check_seen_owner(0, "", 65534), Ok(()));
+    // An empty map is no evidence of the identity map: only the overflow
+    // uid is accepted, so uid 0 (the tenant user, under rootless) is not.
     assert_eq!(
-        check_seen_owner(65534, "", 65534),
-        Err(Problem::NotRootOwned(65534))
+        check_seen_owner(0, "", 65534),
+        Err(Problem::NotRootOwned(0))
     );
+    assert_eq!(check_seen_owner(65534, "", 65534), Ok(()));
 
     // The file as the runner reads it: this test's own file is not root's
     // unless the test runs as root.

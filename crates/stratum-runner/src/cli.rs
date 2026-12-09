@@ -423,7 +423,16 @@ impl ServeArgs {
         }
         let path = Path::new(&self.project_mounts_file);
         let mounts = ProjectMounts::load(path, &self.protected_host_paths())?;
-        let uid_map = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+        // An unreadable map is no evidence of the identity map. Read as
+        // empty, it accepts only the overflow uid, never uid 0, which under
+        // a rootless daemon is the tenant user (PM28).
+        let uid_map = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_else(|err| {
+            tracing::warn!(
+                error = %err,
+                "/proc/self/uid_map is unreadable; accepting only an unmapped file owner"
+            );
+            String::new()
+        });
         let overflow_uid = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
             .ok()
             .and_then(|text| text.trim().parse::<u32>().ok())

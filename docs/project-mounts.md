@@ -29,7 +29,7 @@ The runner reads the file once at start. Any fault stops it, with a message nami
 
 - **The file:**
   - a symlink (when examined directly), anything but a regular file, more than 64 KiB, writable by group or others, not UTF-8, an unknown key, or a `version` other than 1
-  - an owner, as the runner sees it, that cannot be host root. Under a rootless daemon host root shows as the overflow uid (65534), so the runner accepts only that. It refuses uid 0, which there is the tenant user, and any other uid, which is a subordinate uid a container may run as. Without a user namespace it accepts only uid 0. The host check (step 2) is the authority on ownership.
+  - an owner, as the runner sees it, that cannot be host root. Under a rootless daemon host root shows as the overflow uid (65534), so the runner accepts only that. It refuses uid 0, which there is the tenant user, and any other uid, which is a subordinate uid a container may run as. Without a user namespace it accepts only uid 0. If it cannot read its uid map, it applies the user namespace rule, never accepting uid 0. The host check (step 2) is the authority on ownership.
   - no `--project-mounts-host-file`: the runner must know the file's host path to keep sources clear of it
 - **`member`:** anything but `did:nostr:` followed by 64 lower-case hex digits.
 - **`source`:**
