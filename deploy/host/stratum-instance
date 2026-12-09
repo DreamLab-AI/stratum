@@ -32,7 +32,8 @@ REQUIRED_KEYS=(STRATUM_INSTANCE STRATUM_PROJECT STRATUM_TENANT_PROJECT STRATUM_N
     STRATUM_RELEASE_DIR STRATUM_NODE_USER STRATUM_TENANT_USER STRATUM_BRIDGE_PARENT STRATUM_RUNNER_BRIDGE
     STRATUM_LEASE_BRIDGE STRATUM_STATE_DIR)
 # Read by this script when set. Any other key must be a variable that one of
-# the release's Compose files reads (deploy/*.yml), or the file is refused, so
+# the release's Compose files (deploy/*.yml) or one of the instance's override
+# files reads, or the file is refused, so
 # a misspelt port cannot silently fall back to a Compose default.
 OPTIONAL_KEYS=(STRATUM_NODE_OVERRIDES STRATUM_TENANT_OVERRIDES STRATUM_TENANT_HOME STRATUM_NODE_DOCKER_SOCKET
     STRATUM_SLOT_DIR STRATUM_WORKSPACE_ROOT STRATUM_SLOT_COUNT STRATUM_USABLE_SIZE STRATUM_SLOTS STRATUM_NODE_DID
@@ -137,14 +138,19 @@ owner_ok() {
     (((8#$mode & 8#022) == 0))
 }
 
-# Variables the release's Compose files read, from ${NAME...} references.
+# Variables a Compose file reads, from its ${NAME...} references.
+vars_in() { # FILE -> space-separated names
+    { grep -oE '\$\{[A-Z_][A-Z0-9_]*' -- "$1" || true; } | sed 's/^\${//' | sort -u | paste -sd ' ' -
+}
+
+# Variables the release's Compose files read (deploy/*.yml), cached per release.
 declare -A COMPOSE_VARS_OF=()
 compose_vars() { # RELEASE_DIR -> space-separated names
     local rel=$1 f names=''
     if [[ -z ${COMPOSE_VARS_OF[$rel]+set} ]]; then
         for f in "$rel"/deploy/*.yml; do
             [[ -f $f ]] || continue
-            names+=" $( { grep -oE '\$\{[A-Z_][A-Z0-9_]*' -- "$f" || true; } | sed 's/^\${//' | sort -u | paste -sd ' ' -)"
+            names+=" $(vars_in "$f")"
         done
         COMPOSE_VARS_OF[$rel]="$names "
     fi
@@ -198,13 +204,28 @@ check_file() { # INDEX
             refuse "$f: STRATUM_RELEASE_DIR=$rel has no deploy/compose.yml and deploy/tenant-compose.yml"; rel=''
         else allowed=$(compose_vars "$rel"); fi
     fi
+
+    # Override files: relative to the release's deploy/ directory, or
+    # absolute. The variables they read are known keys too.
+    for k in STRATUM_NODE_OVERRIDES STRATUM_TENANT_OVERRIDES; do
+        v=$(get "$i" "$k")
+        [[ -n $v && -n $rel ]] || continue
+        local -a parts
+        IFS=: read -r -a parts <<<"$v"
+        for o in "${parts[@]}"; do
+            if [[ -z $o ]]; then refuse "$f: $k has an empty entry"; continue; fi
+            if [[ $o == /* ]]; then p=$o; else p=$rel/deploy/$o; fi
+            valid_abs "$p" || { refuse "$f: $k: '$o' is not a plain path (no '.' or '..' components)"; continue; }
+            if [[ -f $p ]]; then allowed+=" $(vars_in "$p") "; else refuse "$f: $k: $p does not exist"; fi
+        done
+    done
     for p in "${!LINE[@]}"; do
         [[ ${p%%|*} == "$i" ]] || continue
         k=${p#*|}
         if [[ $k =~ (PASSWORD|SECRET|TOKEN|NSEC|PRIVATE) ]]; then
             refuse "$f: line ${LINE[$p]}: $k looks like a secret; an instance file is world-readable and holds none"
         elif [[ $known != *" $k "* && ( -z $rel || $allowed != *" $k "* ) ]]; then
-            refuse "$f: line ${LINE[$p]}: unknown key $k (neither this script nor the release's Compose files read it)"
+            refuse "$f: line ${LINE[$p]}: unknown key $k (neither this script, the release's Compose files nor the instance's overrides read it)"
         fi
     done
 
@@ -276,19 +297,6 @@ check_file() { # INDEX
     [[ -z $v || $v =~ ^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[1-9][0-9]{0,4})?$ ]] ||
         refuse "$f: STRATUM_PUBLIC_ORIGIN=$v must be https://<lower-case host>[:port], with no path or trailing '/'"
 
-    # Override files: relative to the release's deploy/ directory, or absolute.
-    for k in STRATUM_NODE_OVERRIDES STRATUM_TENANT_OVERRIDES; do
-        v=$(get "$i" "$k")
-        [[ -n $v && -n $rel ]] || continue
-        local -a parts
-        IFS=: read -r -a parts <<<"$v"
-        for o in "${parts[@]}"; do
-            if [[ -z $o ]]; then refuse "$f: $k has an empty entry"; continue; fi
-            if [[ $o == /* ]]; then p=$o; else p=$rel/deploy/$o; fi
-            valid_abs "$p" || { refuse "$f: $k: '$o' is not a plain path (no '.' or '..' components)"; continue; }
-            [[ -f $p ]] || refuse "$f: $k: $p does not exist"
-        done
-    done
     return 0
 }
 

@@ -271,6 +271,14 @@ refused_with "a secret-looking key is refused even when Compose reads it" "looks
 reset; printf 'STRATUM_WORKSPACE_CPUS=2\n' >>"$INST/forum.env"
 run_wrapper check
 expect_rc "a variable the release's Compose files read is accepted" 0 && pass "a variable the release's Compose files read is accepted"
+reset
+# shellcheck disable=SC2016 # a literal Compose reference
+printf 'services:\n  node:\n    environment:\n      X: ${STRATUM_SITE_EXTRA:?}\n' >"$T/site.yml"
+printf 'STRATUM_SITE_EXTRA=1\n' >>"$INST/forum.env"
+refused_with "a key only an unlisted override reads is refused" "unknown key STRATUM_SITE_EXTRA"
+set_key "$INST/forum.env" STRATUM_NODE_OVERRIDES "$T/site.yml"
+run_wrapper check
+expect_rc "a key read by one of the instance's override files is accepted" 0 && pass "a key read by one of the instance's override files is accepted"
 reset; set_key "$INST/forum.env" STRATUM_LEASE_BRIDGE /var/lib/stratum-bridges/elsewhere/lease
 refused_with "a bridge not at <parent>/<project>/lease is refused" "where stratum-host.sh makes it"
 reset; sed -i 's|^STRATUM_PUBLIC_ORIGIN=.*|STRATUM_PUBLIC_ORIGIN="https://pods.forum.example"|' "$INST/forum.env"
