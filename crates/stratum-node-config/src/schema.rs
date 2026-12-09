@@ -53,7 +53,7 @@ pub const MAX_BACKUP_RECIPIENTS: usize = 32;
 /// let err = field.validate(&Value::from(many)).unwrap_err();
 /// assert_eq!(err.message(), "must hold at most 8 origins, found 9");
 /// ```
-pub const MAX_BROWSER_ORIGINS: usize = 8;
+pub const MAX_BROWSER_ORIGINS: usize = stratum_node_core::MAX_BROWSER_ORIGINS;
 
 /// The largest number of entries `membership.stewards` may hold: 4.
 ///

@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
-use stratum_node_core::{DidNostr, DirectoryMemberState, MemberState, UnixTime};
+use stratum_node_core::{
+    check_browser_origins, DidNostr, DirectoryMemberState, MemberState, UnixTime,
+};
 
 use crate::clock::Clock;
 use crate::ratelimit::PodRateLimiter;
@@ -108,7 +110,7 @@ pub(crate) enum AnswerError {
     AppKey,
     #[error("application key listed twice")]
     DuplicateAppKey,
-    #[error("browser origin is not a lowercase https origin, or more than 8 are listed")]
+    #[error("browser origins are not a valid node.browser_origins list for the canonical origin")]
     BrowserOrigin,
     #[error("steward is not a valid public key in lowercase hex, is listed twice, or more than 4 are listed")]
     Steward,
@@ -117,21 +119,6 @@ pub(crate) enum AnswerError {
 /// Most stewards a directory may list: 4, as `membership.stewards` allows.
 /// An answer listing more is refused whole.
 const MAX_STEWARDS: usize = 4;
-
-/// Most browser origins a directory may list: 8, as `node.browser_origins`
-/// allows. An answer listing more is refused whole.
-const MAX_BROWSER_ORIGINS: usize = 8;
-
-/// Whether `text` may be a listed browser origin: what [`Origin::parse`]
-/// accepts, `https://` only (never plain http, `null` or `*`), with no
-/// upper-case letter, since a browser serialises an origin in lower case
-/// and the gate compares `Origin` byte for byte.
-fn is_browser_origin(text: &str) -> bool {
-    text.starts_with("https://")
-        && text.len() <= 255
-        && !text.bytes().any(|b| b.is_ascii_uppercase())
-        && Origin::parse(text).is_some()
-}
 
 /// The canonical origin, split for the `Host` and `Origin` checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,11 +235,10 @@ impl Directory {
             return Err(AnswerError::Epoch);
         }
         let origin = Origin::parse(&answer.canonical_origin).ok_or(AnswerError::Origin)?;
-        if answer.browser_origins.len() > MAX_BROWSER_ORIGINS
-            || !answer.browser_origins.iter().all(|o| is_browser_origin(o))
-        {
-            return Err(AnswerError::BrowserOrigin);
-        }
+        // The configuration validator's own rule (review FT-1, L3): an
+        // entry the controller would refuse refuses the answer whole.
+        check_browser_origins(Some(&answer.canonical_origin), &answer.browser_origins)
+            .map_err(|_| AnswerError::BrowserOrigin)?;
         if answer.stewards.len() > MAX_STEWARDS {
             return Err(AnswerError::Steward);
         }
@@ -835,6 +821,57 @@ mod tests {
                     AnswerError::Shape
                 }),
                 "{bad}"
+            );
+        }
+    }
+
+    /// FT7, review FT-1 L3: the gate refuses exactly what the controller's
+    /// configuration rule refuses, by the same function: an empty port,
+    /// the default port, a trailing dot, a bracket out of place, a host
+    /// that is not a DNS name, a repeated entry, or the canonical origin
+    /// itself each refuse the answer whole.
+    #[test]
+    fn ft7_the_gate_refuses_what_the_configuration_rule_refuses() {
+        let with = |origins: &str| {
+            format!(
+                r#"{{"epoch":"ab","rev":1,"lease_secs":300,"canonical_origin":"https://stratum.test","pod_writes":"open","members":[],"browser_origins":{origins},"limits":{{"max_pod_body_bytes":1,"admission_requests_per_minute":1}}}}"#
+            )
+        };
+        for bad in [
+            "https://forum.example:",
+            "https://forum.example:443",
+            "https://forum.example.",
+            "https://forum.example:08443",
+            "https://forum.example:65536",
+            "https://fo[rum].example",
+            "https://[::1",
+            "https://[0:0:0:0:0:0:0:1]",
+            "https://-forum.example",
+            "https://forum..example",
+            "https://stratum.test",
+        ] {
+            assert_eq!(
+                Directory::parse(with(&format!(r#"["{bad}"]"#)).as_bytes()).map(|_| ()),
+                Err(AnswerError::BrowserOrigin),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            Directory::parse(
+                with(r#"["https://forum.example","https://forum.example"]"#).as_bytes()
+            )
+            .map(|_| ()),
+            Err(AnswerError::BrowserOrigin),
+            "repeated"
+        );
+        for good in [
+            "https://[::1]:8443",
+            "https://192.0.2.7",
+            "https://xn--frum-1qa.example",
+        ] {
+            assert!(
+                Directory::parse(with(&format!(r#"["{good}"]"#)).as_bytes()).is_ok(),
+                "{good}"
             );
         }
     }

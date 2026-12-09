@@ -2857,6 +2857,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "similar",
+ "stratum-node-core",
  "thiserror 2.0.21",
  "toml_edit",
 ]
