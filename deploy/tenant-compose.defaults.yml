@@ -39,6 +39,14 @@
 #                                   sidecar name, for the worker's /etc/hosts
 #   STRATUM_WORKSPACE_CPUS / _MEMORY_BYTES / _PIDS / _TMP_BYTES / _HOME_BYTES /
 #   _NOFILE                         worker sizes (still capped by STRATUM_RUNNER_MAX_*)
+#   STRATUM_PROJECT_MOUNTS_RUNNER_PATH  where the runner reads the operator's
+#                                   project mounts file (D17, docs/project-mounts.md):
+#                                   /run/project-mounts/project-mounts.toml with
+#                                   deploy/tenant-compose.projects.yml, which adds
+#                                   the mount. Empty (the default) for none
+#   STRATUM_PROJECT_MOUNTS_FILE     the same file's host path, passed as
+#                                   --project-mounts-host-file so no source can
+#                                   contain it or its directory. Empty for none
 
 services:
   runner:
@@ -86,3 +94,5 @@ services:
       - --workspace-tmp-bytes=${STRATUM_WORKSPACE_TMP_BYTES:-536870912}
       - --workspace-home-bytes=${STRATUM_WORKSPACE_HOME_BYTES:-134217728}
       - --workspace-nofile=${STRATUM_WORKSPACE_NOFILE:-0}
+      - --project-mounts-file=${STRATUM_PROJECT_MOUNTS_RUNNER_PATH:-}
+      - --project-mounts-host-file=${STRATUM_PROJECT_MOUNTS_FILE:-}

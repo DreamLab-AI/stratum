@@ -106,6 +106,24 @@ pub struct BindMount {
     pub target: String,
     /// Whether the mount is read-only.
     pub read_only: bool,
+    /// How the bind treats mounts beneath its source and later mount
+    /// events.
+    pub options: BindOptions,
+}
+
+/// A bind mount's propagation and recursion, as `HostConfig.Mounts[].BindOptions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum BindOptions {
+    /// The daemon's default (recursive, `rprivate`), sent with no
+    /// `BindOptions` at all, so the create body is the one the runner has
+    /// always sent.
+    #[default]
+    Default,
+    /// `Propagation: private` and `NonRecursive: true`: the source's own
+    /// mount only, never a filesystem mounted beneath it, and no mount event
+    /// crosses in either direction. A project mount ([`crate::projects`]).
+    PrivateNonRecursive,
 }
 
 /// Everything a backend needs to create one container. Built only by
@@ -194,6 +212,25 @@ pub struct ContainerFacts {
     pub profile: NormalisedProfile,
 }
 
+/// One workspace worker found by [`RuntimeBackend::list_workspaces`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ListedWorker {
+    /// The worker, as its inspect answer gives it.
+    Read(Box<ContainerFacts>),
+    /// The list named the worker, but its inspect answer could not be
+    /// read: what the list itself gave. Its mounts are unknown.
+    Unreadable {
+        /// The full container ID.
+        id: ContainerId,
+        /// The container name, without a leading `/`; empty if the list
+        /// gave none.
+        name: String,
+        /// The labels the list gave.
+        labels: BTreeMap<String, String>,
+    },
+}
+
 /// Why a backend call failed. It never carries the daemon's message text,
 /// which could echo part of a request: only a category and a status.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -250,11 +287,16 @@ impl fmt::Debug for PtySession {
 /// The container daemon, as the runner uses it.
 ///
 /// Every method is one or a few daemon calls; none relays a caller's
-/// request. `inspect`, `list`, `stop`, `kill` and `remove` act on whatever
+/// request. `inspect`, `list`, `list_workspaces`, `stop`, `kill`, `remove` and
+/// `force_remove` act on whatever
 /// they are given: the runner itself checks the node label before acting.
 pub trait RuntimeBackend: Send + Sync + 'static {
     /// The daemon's facts, for the start checks and `GET /v1/info`.
     fn info(&self) -> impl Future<Output = Result<DaemonInfo, BackendError>> + Send;
+
+    /// The daemon's data root (`DockerRootDir`) as a host path, if it
+    /// reports one: no project mount source may lie in or over it (D17).
+    fn data_root(&self) -> impl Future<Output = Result<Option<String>, BackendError>> + Send;
 
     /// One image's facts, or `None` if the daemon has no image with exactly
     /// this ID.
@@ -287,6 +329,16 @@ pub trait RuntimeBackend: Send + Sync + 'static {
         node: &DidNostr,
     ) -> impl Future<Output = Result<Vec<ContainerFacts>, BackendError>> + Send;
 
+    /// Every container carrying both `org.stratum.node=<node>` and
+    /// `org.stratum.role=workspace`, in any state, filtered by the daemon.
+    /// A container that is listed but will not inspect is answered as
+    /// [`ListedWorker::Unreadable`], not as a failed call; one that has
+    /// gone between the list and its inspect is left out.
+    fn list_workspaces(
+        &self,
+        node: &DidNostr,
+    ) -> impl Future<Output = Result<Vec<ListedWorker>, BackendError>> + Send;
+
     /// SIGTERM, then SIGKILL after `grace`. Stopping a container that is not
     /// running succeeds.
     fn stop(
@@ -301,6 +353,13 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// Removes a container that is not running. Removing one that is
     /// already gone succeeds.
     fn remove(&self, id: &ContainerId) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// Removes a container in any state, killing it first if it runs
+    /// (`docker rm -f`). Removing one that is already gone succeeds.
+    fn force_remove(
+        &self,
+        id: &ContainerId,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
     /// Creates and starts an attached PTY `exec` inside a running container.
     fn exec_pty(

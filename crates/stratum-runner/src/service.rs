@@ -37,7 +37,7 @@
 //! slot's marker and filesystem; the wipe and check containers the runner
 //! starts on a slot carry `org.stratum.role` and are never listed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use stratum_node_core::{DidNostr, ErrorCode, ImageId, InstallationId};
@@ -55,6 +55,7 @@ use tokio::task::JoinSet;
 use crate::backend::{ContainerFacts, ContainerId, RuntimeBackend};
 use crate::cgroup::{CgroupLimits, CgroupReader};
 use crate::profile::{build_spec, expected, mount_workspace, STOP_GRACE};
+use crate::projects::ProjectMounts;
 use crate::refusal::Refusal;
 use crate::slots::{SlotStore, SlotsConfig, SlotsStartError};
 use crate::validate::{validate, Ceilings};
@@ -98,6 +99,15 @@ pub enum StartError {
     /// requires.
     #[error("the workspace slots are refused")]
     Slots(#[source] SlotsStartError),
+    /// The daemon would not list this node's workspace workers, so the
+    /// runner cannot tell whether one holds project mounts the current
+    /// file no longer grants (D17, PM25). Deleting the file is itself a
+    /// revocation, so this holds with or without a file.
+    #[error(
+        "the tenant daemon would not list this node's workspace workers, so their project \
+         mounts cannot be checked against the file"
+    )]
+    WorkspaceListUnavailable,
 }
 
 /// Checks the daemon's facts against what the runner requires.
@@ -255,6 +265,23 @@ pub struct Runner<B, C> {
     pub(crate) workspace_telemetry_dir: Option<String>,
     /// Sidecars, skill store, cache root and sizes for workspace workers.
     pub(crate) workspace_extras: WorkspaceExtras,
+    /// The operator's project mounts (D17), applied to each member's own
+    /// workspace worker only.
+    pub(crate) project_mounts: ProjectMounts,
+    /// Workspace workers holding project mounts the file no longer grants
+    /// that the daemon would not remove, by owner (PM32). While an owner
+    /// has one, its ensure and attach retry the removal and are refused
+    /// if it stays.
+    pub(crate) held: Mutex<BTreeMap<DidNostr, Vec<HeldWorker>>>,
+}
+
+/// A stale workspace worker the daemon would not remove (PM32).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldWorker {
+    /// Its full container ID, which a retry removes it by.
+    pub(crate) id: ContainerId,
+    /// Its name, for the log.
+    pub(crate) name: String,
 }
 
 /// The optional workspace-worker additions a workstation node turns on and
@@ -358,6 +385,8 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             workspace_gateway_dir: None,
             workspace_telemetry_dir: None,
             workspace_extras: WorkspaceExtras::default(),
+            project_mounts: ProjectMounts::default(),
+            held: Mutex::default(),
         })
     }
 
@@ -432,6 +461,16 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     #[must_use]
     pub fn with_workspace_extras(mut self, extras: WorkspaceExtras) -> Self {
         self.workspace_extras = extras;
+        self
+    }
+
+    /// Configures the operator's project mounts (D17): each member's
+    /// entries are bound into that member's workspace worker when it is
+    /// created, and a running worker whose mounts no longer match is
+    /// recreated by the next ensure. The default has none.
+    #[must_use]
+    pub fn with_project_mounts(mut self, mounts: ProjectMounts) -> Self {
+        self.project_mounts = mounts;
         self
     }
 

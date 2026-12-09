@@ -18,11 +18,17 @@
 //! - `stratum-runner check-slot`: counts the slot's entries, and those of
 //!   each member directory named, and reads the slot's filesystem,
 //!   changing nothing, and writes a report.
+//! - `stratum-runner check-project-mounts --file <path>`: run as root on
+//!   the host, checks a project mounts file, including each source on the
+//!   host's filesystem, which the runner in its container cannot see.
 
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use stratum_runner::cli::{exit_code, normalise_profile, serve_blocking, ProbeKind, ServeArgs};
+use stratum_runner::cli::{
+    check_project_mounts, exit_code, normalise_profile, serve_blocking, CheckProjectMountsArgs,
+    ProbeKind, ServeArgs,
+};
 use stratum_runner::wipe::{check_main, wipe_main, SlotArgs};
 
 #[derive(Debug, Parser)]
@@ -46,6 +52,10 @@ enum Command {
     /// nothing, and write a report (run by the runner in a one-off
     /// container).
     CheckSlot(SlotArgs),
+    /// Check a project mounts file on the host, as root: everything the
+    /// runner checks at start, and that each source exists, is a directory,
+    /// has no symlink component and is canonical.
+    CheckProjectMounts(CheckProjectMountsArgs),
 }
 
 fn main() -> ExitCode {
@@ -54,5 +64,6 @@ fn main() -> ExitCode {
         Command::NormaliseProfile => exit_code(normalise_profile()),
         Command::WipeSlot(args) => wipe_main(&args),
         Command::CheckSlot(args) => check_main(&args),
+        Command::CheckProjectMounts(args) => exit_code(check_project_mounts(&args)),
     }
 }

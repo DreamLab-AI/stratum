@@ -102,8 +102,9 @@ use bollard::errors::Error as BollardError;
 use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, HostConfig,
-    HostConfigCgroupnsModeEnum, HostConfigLogConfig, Mount, MountType, ResourcesUlimits,
-    RestartPolicy, RestartPolicyNameEnum,
+    HostConfigCgroupnsModeEnum, HostConfigLogConfig, Mount, MountBindOptions,
+    MountBindOptionsPropagationEnum, MountType, ResourcesUlimits, RestartPolicy,
+    RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
     CreateContainerOptions, InspectContainerOptions, InspectImageOptions, KillContainerOptions,
@@ -113,11 +114,13 @@ use bollard::query_parameters::{
 use bollard::{ClientVersion, Docker};
 use futures_util::StreamExt as _;
 use stratum_node_core::{DidNostr, ImageId};
-use stratum_work_wire::runner::{ContainerState, DaemonInfo, ImageFacts, LABEL_NODE};
+use stratum_work_wire::runner::{
+    ContainerState, DaemonInfo, ImageFacts, LABEL_NODE, LABEL_ROLE, ROLE_WORKSPACE,
+};
 
 use crate::backend::{
-    BackendError, ContainerFacts, ContainerHandle, ContainerId, ContainerSpec, ExecSpec,
-    PtySession, RuntimeBackend,
+    BackendError, BindOptions, ContainerFacts, ContainerHandle, ContainerId, ContainerSpec,
+    ExecSpec, ListedWorker, PtySession, RuntimeBackend,
 };
 use crate::profile::normalise;
 use crate::time::parse_rfc3339;
@@ -189,6 +192,21 @@ fn refused_with(err: &BollardError, statuses: &[u16]) -> bool {
     matches!(err, BollardError::DockerResponseServerError { status_code, .. } if statuses.contains(status_code))
 }
 
+/// A bind's `BindOptions`: none for the daemon's default, so every mount
+/// but a project mount is sent exactly as before; private and
+/// non-recursive for a project mount. `ReadOnlyForceRecursive` is never
+/// set: the daemon refuses it beside `NonRecursive`.
+fn bind_options(options: BindOptions) -> Option<MountBindOptions> {
+    match options {
+        BindOptions::Default => None,
+        BindOptions::PrivateNonRecursive => Some(MountBindOptions {
+            propagation: Some(MountBindOptionsPropagationEnum::PRIVATE),
+            non_recursive: Some(true),
+            ..MountBindOptions::default()
+        }),
+    }
+}
+
 /// Translates a spec into the Engine API's create body. Every member comes
 /// from the spec; nothing else is set.
 fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
@@ -200,6 +218,7 @@ fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
             source: Some(mount.source.clone()),
             typ: Some(MountType::BIND),
             read_only: Some(mount.read_only),
+            bind_options: bind_options(mount.options),
             ..Mount::default()
         })
         .collect();
@@ -366,6 +385,11 @@ impl RuntimeBackend for DockerBackend {
         })
     }
 
+    async fn data_root(&self) -> Result<Option<String>, BackendError> {
+        let info = self.docker.info().await.map_err(|e| category(&e))?;
+        Ok(info.docker_root_dir.filter(|root| !root.is_empty()))
+    }
+
     async fn image(&self, id: &ImageId) -> Result<Option<ImageFacts>, BackendError> {
         match self
             .docker
@@ -465,6 +489,51 @@ impl RuntimeBackend for DockerBackend {
         Ok(out)
     }
 
+    async fn list_workspaces(&self, node: &DidNostr) -> Result<Vec<ListedWorker>, BackendError> {
+        // Two `label` values: the daemon answers only containers carrying
+        // both, so a job, a one-off or another node's container is never
+        // inspected here.
+        let filters = HashMap::from([(
+            "label".to_owned(),
+            vec![
+                format!("{LABEL_NODE}={node}"),
+                format!("{LABEL_ROLE}={ROLE_WORKSPACE}"),
+            ],
+        )]);
+        let options = ListContainersOptions {
+            all: true,
+            limit: None,
+            size: false,
+            filters: Some(filters),
+        };
+        let summaries = self
+            .docker
+            .list_containers(Some(options))
+            .await
+            .map_err(|e| category(&e))?;
+        let mut out = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            let Some(id) = summary.id.as_deref().and_then(ContainerId::parse) else {
+                return Err(BackendError::Malformed);
+            };
+            match self.inspect(id.as_str()).await {
+                Ok(Some(found)) => out.push(ListedWorker::Read(Box::new(found))),
+                Ok(None) => {}
+                Err(_) => out.push(ListedWorker::Unreadable {
+                    name: summary
+                        .names
+                        .as_ref()
+                        .and_then(|names| names.first())
+                        .map(|name| name.trim_start_matches('/').to_owned())
+                        .unwrap_or_default(),
+                    labels: summary.labels.unwrap_or_default().into_iter().collect(),
+                    id,
+                }),
+            }
+        }
+        Ok(out)
+    }
+
     async fn stop(&self, id: &ContainerId, grace: Duration) -> Result<(), BackendError> {
         let options = StopContainerOptions {
             signal: Some("SIGTERM".to_owned()),
@@ -493,6 +562,22 @@ impl RuntimeBackend for DockerBackend {
         match self
             .docker
             .remove_container(id.as_str(), None::<RemoveContainerOptions>)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if refused_with(&err, &[404]) => Ok(()),
+            Err(err) => Err(category(&err)),
+        }
+    }
+
+    async fn force_remove(&self, id: &ContainerId) -> Result<(), BackendError> {
+        let options = RemoveContainerOptions {
+            force: true,
+            ..RemoveContainerOptions::default()
+        };
+        match self
+            .docker
+            .remove_container(id.as_str(), Some(options))
             .await
         {
             Ok(()) => Ok(()),
@@ -570,7 +655,7 @@ impl RuntimeBackend for DockerBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{BindMount, SpecEnv};
+    use crate::backend::{BindMount, BindOptions, SpecEnv};
 
     fn spec() -> ContainerSpec {
         ContainerSpec {
@@ -593,6 +678,7 @@ mod tests {
                 source: "/bridge/lease".to_owned(),
                 target: "/run/stratum".to_owned(),
                 read_only: true,
+                options: BindOptions::Default,
             }],
             tmpfs: BTreeMap::from([("/tmp".to_owned(), "size=1,noexec,nosuid,nodev".to_owned())]),
             memory: 1024,
@@ -628,6 +714,39 @@ mod tests {
             body["Healthcheck"]["Test"],
             serde_json::json!(["NONE"]),
             "image healthcheck disabled so lease secret cannot leak into inspect history"
+        );
+    }
+
+    /// PM13: a project bind is sent with `BindOptions` private and
+    /// non-recursive and `ReadOnly` from its mode; every other mount is sent
+    /// without `BindOptions`, as before.
+    #[test]
+    fn pm13_a_project_bind_carries_private_non_recursive_bind_options() {
+        let mut spec = spec();
+        for (source, target, read_only) in [
+            ("/srv/projects/example", "/srv/projects/example", true),
+            ("/srv/projects/tools", "/mnt/tools", false),
+        ] {
+            spec.mounts.push(BindMount {
+                source: source.to_owned(),
+                target: target.to_owned(),
+                read_only,
+                options: BindOptions::PrivateNonRecursive,
+            });
+        }
+        let body = serde_json::to_value(create_body(&spec)).expect("serialises");
+        assert_eq!(
+            body["HostConfig"]["Mounts"],
+            serde_json::json!([
+                {"Target": "/run/stratum", "Source": "/bridge/lease", "Type": "bind",
+                 "ReadOnly": true},
+                {"Target": "/srv/projects/example", "Source": "/srv/projects/example",
+                 "Type": "bind", "ReadOnly": true,
+                 "BindOptions": {"Propagation": "private", "NonRecursive": true}},
+                {"Target": "/mnt/tools", "Source": "/srv/projects/tools", "Type": "bind",
+                 "ReadOnly": false,
+                 "BindOptions": {"Propagation": "private", "NonRecursive": true}},
+            ])
         );
     }
 

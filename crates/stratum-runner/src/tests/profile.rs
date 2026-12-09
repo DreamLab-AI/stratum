@@ -702,3 +702,103 @@ fn the_shipped_skills_server_entry_names_the_member_store_where_the_runner_mount
     );
     assert!(entry.get("env").is_none(), "no environment of its own");
 }
+
+/// PM19: a bind whose propagation the daemon reports as its default,
+/// `rprivate`, reads as one with none, so a fixed mount never looks
+/// changed; a project bind's options are read from `HostConfig.Mounts` and
+/// compared, and serialise only when set.
+#[test]
+fn pm19_the_default_propagation_reads_as_none_and_project_options_are_compared() {
+    use crate::backend::{BindMount, BindOptions};
+    use crate::profile::bind_mount_differences;
+
+    let mut spec = spec();
+    spec.mounts.push(BindMount {
+        source: "/srv/projects/example".to_owned(),
+        target: "/srv/projects/example".to_owned(),
+        read_only: true,
+        options: BindOptions::PrivateNonRecursive,
+    });
+    let lease_mount = |options: serde_json::Value| {
+        let mut mount = json!({
+            "Type": "bind",
+            "Source": format!("{BRIDGE}/{}", "ab".repeat(16)),
+            "Target": "/run/stratum",
+            "ReadOnly": true
+        });
+        if !options.is_null() {
+            mount["BindOptions"] = options;
+        }
+        mount
+    };
+    let project = json!({
+        "Type": "bind", "Source": "/srv/projects/example",
+        "Target": "/srv/projects/example", "ReadOnly": true,
+        "BindOptions": {"Propagation": "private", "NonRecursive": true}
+    });
+    for (what, lease_options) in [
+        ("no options", serde_json::Value::Null),
+        ("rprivate filled in", json!({"Propagation": "rprivate"})),
+        (
+            "rprivate, not non-recursive",
+            json!({"Propagation": "rprivate", "NonRecursive": false}),
+        ),
+    ] {
+        let found =
+            normalise(&json!({"HostConfig": {"Mounts": [lease_mount(lease_options), project]}}))
+                .expect("normalises");
+        assert_eq!(
+            bind_mount_differences(&found, &spec),
+            Vec::<String>::new(),
+            "{what}"
+        );
+    }
+    // A project bind made recursive, or shared, or writable, differs.
+    for (what, changed) in [
+        ("recursive", json!({"Propagation": "private"})),
+        (
+            "rshared",
+            json!({"Propagation": "rshared", "NonRecursive": true}),
+        ),
+        ("no options", serde_json::Value::Null),
+    ] {
+        let mut other = project.clone();
+        if changed.is_null() {
+            other.as_object_mut().expect("object").remove("BindOptions");
+        } else {
+            other["BindOptions"] = changed;
+        }
+        let found = normalise(
+            &json!({"HostConfig": {"Mounts": [lease_mount(serde_json::Value::Null), other]}}),
+        )
+        .expect("normalises");
+        assert_eq!(
+            bind_mount_differences(&found, &spec),
+            ["/srv/projects/example"],
+            "{what}"
+        );
+    }
+    // A missing project bind differs; so does an extra one.
+    let found =
+        normalise(&json!({"HostConfig": {"Mounts": [lease_mount(serde_json::Value::Null)]}}))
+            .expect("normalises");
+    assert_eq!(
+        bind_mount_differences(&found, &spec),
+        ["/srv/projects/example"]
+    );
+    let plain = super::profile::spec();
+    let found = normalise(
+        &json!({"HostConfig": {"Mounts": [lease_mount(serde_json::Value::Null), project]}}),
+    )
+    .expect("normalises");
+    assert_eq!(
+        bind_mount_differences(&found, &plain),
+        ["/srv/projects/example"]
+    );
+    // A profile without project binds serialises with no new member.
+    let text = serde_json::to_string(&expected(&plain)).expect("serialises");
+    assert!(
+        !text.contains("propagation") && !text.contains("non_recursive"),
+        "{text}"
+    );
+}

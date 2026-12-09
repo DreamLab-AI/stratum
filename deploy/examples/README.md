@@ -12,6 +12,7 @@ keep it there.
 | [instance.env.example](instance.env.example) | `deploy/host/stratum-instance` and, through it, `docker compose --env-file …` and `stratum-host.sh`: one file per node when a host runs more than one (`/etc/stratum/instances/<instance>.env`), in place of the three files above | root writes it; the wrapper runs each part as the right user |
 | [telemetry.example.env](telemetry.example.env) | `deploy/host/stratum-telemetry.service` (`/etc/stratum/telemetry.env`) | root installs it; the operator account runs the daemon |
 | [profile.example.toml](profile.example.toml) | `stratum-skills project --profile` (see [stratum-skills](../../docs/crates/stratum-skills.md)) | the workspace operator |
+| [project-mounts.example.toml](project-mounts.example.toml) | `stratum-runner --project-mounts-file` (see [project mounts](../../docs/project-mounts.md)): host project directories bound into named members' workspaces | root, on the host |
 | [gateway.example.toml](gateway.example.toml) | `stratum-gateway` (`/etc/stratum/gateway.toml`; see [stratum-gateway](../../docs/crates/stratum-gateway.md)): model routes, members and budgets | root, on the host |
 | [gateway-consent.example.toml](gateway-consent.example.toml) | `stratum-gateway` (`consent_file`): each member's consent to a remote model route | root, on the member's instruction |
 | [profile.gateway.example.toml](profile.gateway.example.toml) | `stratum-skills project --profile`: optional features that point a harness at the model gateway | the workspace operator |
