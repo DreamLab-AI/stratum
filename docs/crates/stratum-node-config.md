@@ -36,6 +36,8 @@ Diagrams and the register of known limits: [PUB-02](../diagrams/published/02-nod
 | `membership.max_tenants` | 8 (1 to 10,000) | live |
 | `membership.invitations_enabled` | `true` | live |
 | `membership.invitation_ttl_secs` | 604800 (60 to 2592000) | live |
+| `membership.stewards` | empty (steward route off) | live |
+| `membership.steward_invitation_ttl_secs` | 86400 (60 to 604800) | live |
 | `limits.max_pod_body_bytes` | 16777216 (up to 50 MiB) | live |
 | `limits.admission_requests_per_minute` | 30 (1 to 6000) | live |
 | `limits.min_pod_free_bytes` | 1073741824 (0 turns the check off) | live |
@@ -101,4 +103,15 @@ One setting, `live` and public, so it changes the public configuration hash (the
 | `node.browser_origins` | at most `MAX_BROWSER_ORIGINS` (8) entries; each passes the `node.canonical_origin` rule (`https://` only, lower-case host, optional non-default port, no path, query, fragment or trailing slash), none twice, none equal to `node.canonical_origin` | empty | Pages on these origins may call the node's pod and admission routes; the gate answers their preflights |
 
 Accessor: `Config::browser_origins`. The rule refuses `null`, `*`, wildcards, the empty string and plain `http://`, each naming the entry's position. Cross-field rules are now judged one by one, so the storage-directory conflict and the browser-origin conflict are both reported when both occur; before, only the storage rule existed.
+
+## Forum tier additions (S2: steward invitations)
+
+Two settings, both `live` and public (the pinned default hash was recomputed out of band again). Contract: [forum tier](../expectations/forum-tier.md), FT4, FT5, FT8.
+
+| Setting | Rule | Default | What it allows |
+|---|---|---|---|
+| `membership.stewards` | at most `MAX_STEWARDS` (4) entries; each an x-only public key in 64 lower-case hex digits with no `npub` or `did:nostr:` prefix, checked to be a point on secp256k1 by `k256` (as `stratum-node-core` checks keys; no other cryptography here); none twice | empty | These keys may issue invitations through the node's steward route, within the free capacity |
+| `membership.steward_invitation_ttl_secs` | 60 to 604800 | 86400 | The longest lifetime a steward may give an invitation, and the lifetime of one issued without `expires_in` |
+
+Accessors: `Config::stewards`, `Config::is_steward`, `Config::steward_invitation_ttl_secs`. The crate now depends on `k256` (already in the workspace).
 

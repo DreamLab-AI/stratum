@@ -33,7 +33,7 @@ The request log, one JSON line per request, goes to standard output. Operational
 A request is read under a strict HTTP/1.1 grammar and refused with 400 if it breaks it. For a pod route the decisions then run in this order, each refusal ending the connection:
 
 1. Path outside the allow-list (404) or of the wrong shape (400).
-2. A directory must be held (503), then `Host` must be the canonical authority (421) and any `Origin` the canonical origin (403), or, on the member listener, one of the directory's browser origins (forum tier; see below).
+2. A directory must be held (503), then `Host` must be the canonical authority (421) and any `Origin` the canonical origin (403), or, on the member listener and a pod, admission or steward route, one of the directory's browser origins (forum tier; see below).
    2a. A listed browser origin's preflight is answered here, 204 or 403 `preflight_refused`, and goes no further.
 3. The directory's lease must be current (503).
 4. Method must be `GET`, `HEAD`, `PUT` or `DELETE`, and not `DELETE` of a root ACL (405).
@@ -192,15 +192,16 @@ The list is `POD_RELAYED_FIELDS` in `src/handler.rs`. Names are compared whole a
 - **`stratum_gate::wire`.** The strict HTTP/1.1 reader and writer, the upstream exchange, the token buckets, the clocks, the four timeouts and `PodPath` are public in one documented module, which the pod proxy uses so that it parses a job exactly as the gate parses a remote caller. Nothing in it is a second copy.
 - The request log's documentation of the `tenant` route class still says Step 3b-1 forwards no tenant route.
 
-## Forum tier additions (S1: browser origins)
+## Forum tier additions (S1: browser origins; S2: the steward route)
 
 Contract: [forum tier](../expectations/forum-tier.md), FT1 to FT29, FT70, FT71.
 
 - **The directory carries `browser_origins`** (`node.browser_origins`). The gate reads it with a default of none, accepts only lower-case `https://` origins, at most eight, and refuses the whole answer otherwise, keeping the directory it held.
-- **With none listed, nothing changes**: every answer is byte for byte alpha.13's. `tests/data/ft1-alpha13-answers.txt` holds the alpha.13 gate's answers to a 20-request corpus, written before the change, and the new gate is checked against it with the field absent and present but empty.
+- **With none listed, nothing changes**: every answer is byte for byte alpha.13's, except on the steward route below, which alpha.13 did not serve. `tests/data/ft1-alpha13-answers.txt` holds the alpha.13 gate's answers to a 20-request corpus, written before the change, and the new gate is checked against it with the field absent and present but empty.
 - **With some listed**, the pod paths (the profile read included) and the four admission routes on the member listener are CORS routes. A listed `Origin` passes decision 2 there and nowhere else. Its preflight is answered at decision 2a: 204 with the origin, the route's methods, `Accept, Authorization, Content-Type, If-Match, If-None-Match, Range`, ten minutes, `Vary: Origin`, `nosniff`, `no-store`; or 403 `preflight_refused` without `Access-Control-Allow-Origin`. It is decided before the lease, the method and membership, the same for every path, and takes no rate token. Every other answer on a CORS route, relayed or refused, carries `Vary` naming `Origin` once (merged into a relayed `Vary`), and to a listed origin `Access-Control-Allow-Origin` naming it and the exposed-field list. Never credentials, never `*`. The pod server's and the controller's own `Access-Control-*` fields are still dropped; `Origin` is not forwarded.
 - **The log** records a listed `Origin` as `origin`, and the decisions `preflight` and `preflight_refused`. A line without a listed `Origin` is alpha.13's line.
 - **`PREFLIGHT_MAX_AGE_SECS`** (600) is public.
+- **The steward route (S2)**, `/api/v1/steward/invitations`, matched as the whole target, is a new route class (`steward` in the log). On the member listener only (403 `app_forbidden` on the proxy listener); `POST` only (405 `Allow: POST`); a current lease (503); no application key (403 `app_forbidden`); its own window at `admission_requests_per_minute`, apart from `redeem`'s (429 with `Retry-After`); 64 KiB (413); then `tenant.sock` with `Authorization`, `Content-Type` and `Content-Length`. It is a CORS route (its preflight lists `POST`). The gate verifies no signature here and holds no steward list. alpha.13 answered this path 404; with no steward listed the controller answers 403, which is the one change to a feature-off gate's answers. Tests: `tests/gate/steward.rs`.
 
 ## Step 4f additions (slice 1)
 

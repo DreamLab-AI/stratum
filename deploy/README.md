@@ -130,13 +130,13 @@ The apply writes `canonical-origin` into the control directory, and the pod serv
 
 ## Upgrading from `0.1.0-alpha.13`
 
-The next release adds browser origins: pages on other sites, such as a forum, may call members' pods and the admission routes from the browser ([contract](../docs/expectations/forum-tier.md)). **Nothing needs doing at the upgrade**: the feature is off until you configure it, and with it off the gate answers every request byte for byte as `0.1.0-alpha.13` does.
+The next release adds browser origins, so that pages on other sites, such as a forum, may call members' pods and the admission routes from the browser, and stewards, keys other than the administrator's that may issue invitations within the free capacity ([contract](../docs/expectations/forum-tier.md)). **Nothing needs doing at the upgrade**: both are off until you configure them. With them off the gate answers every request byte for byte as `0.1.0-alpha.13` does, with one exception: `POST /api/v1/steward/invitations`, which `0.1.0-alpha.13` answered 404, now reaches the node and is refused 403 `forbidden` while no steward is listed.
 
-- **The store does not change** (schema 7). No migration.
-- **One new setting**, applying without a restart: `node.browser_origins` (empty). It is public, so **the node's public configuration hash changes** at the upgrade, the default included.
-- **Upgrade order.** Gate and controller come from the same release, gate first as usual. A new gate beside an old controller reads no origins (feature off); an old gate beside a new controller ignores them (feature off).
+- **Three new settings**, applying without a restart: `node.browser_origins` (empty), `membership.stewards` (empty) and `membership.steward_invitation_ttl_secs` (86400). They are public, so **the node's public configuration hash changes** at the upgrade, the defaults included. Guided setup may set only the last.
+- **Upgrade order.** Gate and controller come from the same release, gate first as usual. A new gate beside an old controller reads no origins (feature off); an old gate beside a new controller ignores them (feature off). A new gate beside an old controller forwards the steward route, which the old controller answers 404; an old gate answers it 404 itself.
 - **A configuration apply now wakes the gate at once.** A live setting the gate reads (the pod body limit, the admission rate, the browser origins) used to reach it at the end of its current long poll, up to 30 seconds later; it now reaches it as soon as the apply is made.
-- **Rolling back.** `0.1.0-alpha.13` refuses a configuration that carries a key it does not know, so it will not start on a store whose configuration names `node.browser_origins`, and an older `stratum` client refuses such a document wherever it validates one locally. A node that never applied the key rolls back as before. Once applied, the key stays in the configuration text even when set back to empty (an apply writes `browser_origins = []`), and no command deletes a key; rolling back then means restoring a backup taken before the key was first applied. Take one (`stratum backup`) before you first set it.
+- **Rolling back.** `0.1.0-alpha.13` refuses a configuration that carries a key it does not know, so it will not start on a store whose configuration names `node.browser_origins`, `membership.stewards` or `membership.steward_invitation_ttl_secs`, and an older `stratum` client refuses such a document wherever it validates one locally. A node that never applied any of them rolls back as before. Once applied, a key stays in the configuration text even when set back to its default (an apply writes `browser_origins = []`), and no command deletes a key; rolling back then means restoring a backup taken before the first such key was applied. Take one (`stratum backup`) before you first set one. Invitations a steward issued are ordinary invitations to an older node.
+- **The store does not change** (schema 7, no migration), and a steward's invitation is an ordinary row: the `invitation.issuer` column, which always held the administrator, holds the steward's key.
 
 ### Letting a forum's pages in
 
@@ -147,6 +147,14 @@ stratum --key-file ./operator.nsec config apply --set node.browser_origins=https
 Several origins are separated by commas; `--set node.browser_origins=` (nothing after `=`) empties the list.
 
 From then on a page on `https://forum.example` may send signed requests to `https://stratum.example/pods/…` and `/api/v1/admission/…`. It signs the node's URL, not its own; the gate checks the signature and membership exactly as for any client. List only sites whose pages you trust with your members' keys: a script on a listed site that holds a member's key can do in the browser whatever the key can do anywhere. Removing the entry takes effect at once. The tunnel or proxy in front must pass `OPTIONS` requests and the `Access-Control-*` and `Vary` fields unchanged.
+
+### Naming a steward
+
+```sh
+stratum --key-file ./operator.nsec config apply --set membership.stewards=<64 hex digits of the steward's key>
+```
+
+The steward then issues invitations with `stratum steward invite <did> --origin https://stratum.example`, or from a listed origin's page, never more than `membership.max_tenants` less the members holding a slot and the invitations outstanding. A steward cannot revoke, list, suspend or remove; you do that. Taking a key out of the list stops its next request; invitations it issued stay redeemable until they expire (at most `membership.steward_invitation_ttl_secs`, one day by default) or you revoke them with `stratum invite revoke`. Each is in the audit log under the steward's key.
 
 ## Upgrading from `0.1.0-alpha.12`
 
