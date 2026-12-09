@@ -19,6 +19,9 @@
 # is in the instance files.
 
 set -Eeuo pipefail
+# The ERR trap reports the wrapper's own faults. The command it runs for the
+# caller (docker compose, stratum-host.sh) replaces it through exec, so that
+# command's exit status comes back unchanged and never trips this message.
 trap 'printf "%s: unexpected failure at line %s (exit %s); see the lines above\n" "${0##*/}" "$LINENO" "$?" >&2' ERR
 export LC_ALL=C
 umask 022
@@ -37,7 +40,14 @@ REQUIRED_KEYS=(STRATUM_INSTANCE STRATUM_PROJECT STRATUM_TENANT_PROJECT STRATUM_N
 # a misspelt port cannot silently fall back to a Compose default.
 OPTIONAL_KEYS=(STRATUM_NODE_OVERRIDES STRATUM_TENANT_OVERRIDES STRATUM_TENANT_HOME STRATUM_NODE_DOCKER_SOCKET
     STRATUM_SLOT_DIR STRATUM_WORKSPACE_ROOT STRATUM_SLOT_COUNT STRATUM_USABLE_SIZE STRATUM_SLOTS STRATUM_NODE_DID
-    STRATUM_TENANT_DOCKER_SOCKET STRATUM_TENANT_CGROUP_SLICE STRATUM_PUBLIC_ORIGIN STRATUM_SHARE_TENANT_DAEMON)
+    STRATUM_TENANT_DOCKER_SOCKET STRATUM_TENANT_CGROUP_SLICE STRATUM_PUBLIC_ORIGIN STRATUM_SHARE_TENANT_DAEMON
+    STRATUM_HOST_PROJECT STRATUM_TENANT_RELEASE_DIR)
+# For a node that predates this script (see deploy/host/README.md, "Adopting
+# a node that predates the wrapper"):
+#   STRATUM_HOST_PROJECT         stratum-host.sh's --project, which names the
+#                                bridges and slot units; default STRATUM_PROJECT
+#   STRATUM_TENANT_RELEASE_DIR   the release whose tenant-compose.yml the tenant
+#                                project runs; default STRATUM_RELEASE_DIR
 # Values that no two instances may share. Ports and names are compared across
 # kinds (one file's node port against another's gate port); directories are
 # refused when equal or when one lies inside the other, since the workspace
@@ -73,15 +83,19 @@ node     As STRATUM_NODE_USER: docker compose -p STRATUM_PROJECT
          -f STRATUM_RELEASE_DIR/deploy/compose.yml [-f each STRATUM_NODE_OVERRIDES]
          --env-file <instance file> <arguments>.
 tenant   As STRATUM_TENANT_USER, the same for the tenant project:
-         -p STRATUM_TENANT_PROJECT -f .../deploy/tenant-compose.yml [-f each STRATUM_TENANT_OVERRIDES].
+         -p STRATUM_TENANT_PROJECT -f STRATUM_TENANT_RELEASE_DIR/deploy/tenant-compose.yml
+         [-f each STRATUM_TENANT_OVERRIDES] (STRATUM_TENANT_RELEASE_DIR defaults to
+         STRATUM_RELEASE_DIR).
 host     As root: STRATUM_RELEASE_DIR/deploy/host/stratum-host.sh with the instance's
-         --tenant-user, --node-user, --bridge-parent, --project, --state-dir and, when
+         --tenant-user, --node-user, --bridge-parent, --project (STRATUM_HOST_PROJECT,
+         default STRATUM_PROJECT), --state-dir and, when
          set, --tenant-home, --slot-dir, --workspace-root, --slots STRATUM_SLOT_COUNT,
          --usable-size. Pass the host-wide inputs (--rootless-extras, --slirp4netns,
          their SHA-256, --image, --dry-run, --host, ...) as options or in the
          environment as for stratum-host.sh.
 
-node, tenant and host run check first and do nothing if it fails.
+node, tenant and host run check first and do nothing if it fails. The command
+they run replaces the wrapper, so its exit status is returned unchanged.
 EOF
 }
 
@@ -127,6 +141,10 @@ PROBLEMS=()
 refuse() { PROBLEMS+=("$*"); }
 
 get() { printf '%s' "${V[$1|$2]:-}"; }
+
+# Effective values of the keys with a default.
+host_project() { local v; v=$(get "$1" STRATUM_HOST_PROJECT); printf '%s' "${v:-$(get "$1" STRATUM_PROJECT)}"; }
+tenant_release() { local v; v=$(get "$1" STRATUM_TENANT_RELEASE_DIR); printf '%s' "${v:-$(get "$1" STRATUM_RELEASE_DIR)}"; }
 
 # Owned by root (or, for a read-only check run by another user, by that
 # user), and not writable by group or others.
@@ -185,7 +203,7 @@ load_file() { # INDEX PATH
 }
 
 check_file() { # INDEX
-    local i=$1 f=${FILES[$1]} stem k v rel known allowed p o count name seen
+    local i=$1 f=${FILES[$1]} stem k v rel trel known allowed p o count name seen base
     stem=$(basename -- "$f" .env)
     valid_instance "$stem" || refuse "$f: the file name must be <instance>.env, <instance> being lower-case letters, digits and '-' (at most 32)"
     for k in "${REQUIRED_KEYS[@]}"; do
@@ -194,27 +212,40 @@ check_file() { # INDEX
     v=$(get "$i" STRATUM_INSTANCE)
     [[ -z $v || $v == "$stem" ]] || refuse "$f: STRATUM_INSTANCE=$v does not match the file name ($stem.env)"
 
-    # Keys: known to this script or read by one of the release's Compose files.
+    # Keys: known to this script or read by one of the releases' Compose
+    # files. The node runs from STRATUM_RELEASE_DIR (which also holds
+    # stratum-host.sh), the tenant project from STRATUM_TENANT_RELEASE_DIR.
     rel=$(get "$i" STRATUM_RELEASE_DIR)
     known=" ${REQUIRED_KEYS[*]} ${OPTIONAL_KEYS[*]} "
     allowed=''
     if [[ -n $rel ]]; then
         if ! valid_abs "$rel"; then refuse "$f: STRATUM_RELEASE_DIR must be an absolute path"; rel=''
-        elif [[ ! -f $rel/deploy/compose.yml || ! -f $rel/deploy/tenant-compose.yml ]]; then
-            refuse "$f: STRATUM_RELEASE_DIR=$rel has no deploy/compose.yml and deploy/tenant-compose.yml"; rel=''
-        else allowed=$(compose_vars "$rel"); fi
+        elif [[ ! -f $rel/deploy/compose.yml ]]; then
+            refuse "$f: STRATUM_RELEASE_DIR=$rel has no deploy/compose.yml"; rel=''
+        else allowed+=$(compose_vars "$rel"); fi
+    fi
+    trel=$(get "$i" STRATUM_TENANT_RELEASE_DIR)
+    [[ -n $trel ]] || trel=$rel
+    if [[ -n $trel ]]; then
+        k=STRATUM_TENANT_RELEASE_DIR
+        [[ -n $(get "$i" $k) ]] || k=STRATUM_RELEASE_DIR
+        if ! valid_abs "$trel"; then refuse "$f: $k must be an absolute path"; trel=''
+        elif [[ ! -f $trel/deploy/tenant-compose.yml ]]; then
+            refuse "$f: $k=$trel has no deploy/tenant-compose.yml"; trel=''
+        elif [[ $trel != "$rel" ]]; then allowed+=$(compose_vars "$trel"); fi
     fi
 
-    # Override files: relative to the release's deploy/ directory, or
+    # Override files: relative to their release's deploy/ directory, or
     # absolute. The variables they read are known keys too.
     for k in STRATUM_NODE_OVERRIDES STRATUM_TENANT_OVERRIDES; do
         v=$(get "$i" "$k")
-        [[ -n $v && -n $rel ]] || continue
+        if [[ $k == STRATUM_NODE_OVERRIDES ]]; then base=$rel; else base=$trel; fi
+        [[ -n $v && -n $base ]] || continue
         local -a parts
         IFS=: read -r -a parts <<<"$v"
         for o in "${parts[@]}"; do
             if [[ -z $o ]]; then refuse "$f: $k has an empty entry"; continue; fi
-            if [[ $o == /* ]]; then p=$o; else p=$rel/deploy/$o; fi
+            if [[ $o == /* ]]; then p=$o; else p=$base/deploy/$o; fi
             valid_abs "$p" || { refuse "$f: $k: '$o' is not a plain path (no '.' or '..' components)"; continue; }
             if [[ -f $p ]]; then allowed+=" $(vars_in "$p") "; else refuse "$f: $k: $p does not exist"; fi
         done
@@ -224,7 +255,7 @@ check_file() { # INDEX
         k=${p#*|}
         if [[ $k =~ (PASSWORD|SECRET|TOKEN|NSEC|PRIVATE) ]]; then
             refuse "$f: line ${LINE[$p]}: $k looks like a secret; an instance file is world-readable and holds none"
-        elif [[ $known != *" $k "* && ( -z $rel || $allowed != *" $k "* ) ]]; then
+        elif [[ $known != *" $k "* && " $allowed " != *" $k "* ]]; then
             refuse "$f: line ${LINE[$p]}: unknown key $k (neither this script, the release's Compose files nor the instance's overrides read it)"
         fi
     done
@@ -242,7 +273,7 @@ check_file() { # INDEX
     done
     [[ -z $(get "$i" STRATUM_TENANT_USER) || $(get "$i" STRATUM_NODE_USER) != "$(get "$i" STRATUM_TENANT_USER)" ]] ||
         refuse "$f: STRATUM_NODE_USER and STRATUM_TENANT_USER must differ"
-    for k in "${NAME_KEYS[@]}"; do
+    for k in "${NAME_KEYS[@]}" STRATUM_HOST_PROJECT; do
         v=$(get "$i" "$k")
         [[ -z $v ]] || valid_project "$v" || refuse "$f: $k=$v is not a valid Compose project name (lower-case letters, digits, '-', '_')"
     done
@@ -255,12 +286,16 @@ check_file() { # INDEX
         [[ -z $v ]] || valid_abs "$v" || refuse "$f: $k=$v must be an absolute path"
     done
 
-    # The bridges are where stratum-host.sh made them.
-    p=$(get "$i" STRATUM_BRIDGE_PARENT)/$(get "$i" STRATUM_PROJECT)
+    # The bridges are where stratum-host.sh made them, under its --project.
+    p=$(get "$i" STRATUM_BRIDGE_PARENT)/$(host_project "$i")
     for k in runner lease; do
         v=$(get "$i" "STRATUM_${k^^}_BRIDGE")
         [[ -z $v || $v == "$p/$k" ]] ||
-            refuse "$f: STRATUM_${k^^}_BRIDGE=$v is not STRATUM_BRIDGE_PARENT/STRATUM_PROJECT/$k ($p/$k), where stratum-host.sh makes it"
+            refuse "$f: STRATUM_${k^^}_BRIDGE=$v is not STRATUM_BRIDGE_PARENT/<host project>/$k ($p/$k), where stratum-host.sh makes it (the host project is STRATUM_HOST_PROJECT, or STRATUM_PROJECT if unset)"
+    done
+    for k in STRATUM_TENANT_RELEASE_DIR STRATUM_HOST_PROJECT; do
+        v=$(get "$i" "$k")
+        [[ -z ${LINE[$i|$k]+set} || -n $v ]] || refuse "$f: line ${LINE[$i|$k]}: $k is empty; leave it out to use the default"
     done
 
     # Slots: all of the slot settings, or none of the host-side ones.
@@ -321,6 +356,9 @@ check_pairs() {
                     else refuse "$fa and $fb: $va ($ka) and $vb ($kb) lie one inside the other"; fi
                 fi
             done; done
+            # stratum-host.sh's --project names the bridges and slot units.
+            va=$(host_project "$a"); vb=$(host_project "$b")
+            [[ -n $va && $va == "$vb" ]] && refuse "$fa and $fb both use the host-script project $va (STRATUM_HOST_PROJECT, or STRATUM_PROJECT if unset)"
             va=$(get "$a" STRATUM_PUBLIC_ORIGIN); vb=$(get "$b" STRATUM_PUBLIC_ORIGIN)
             [[ -n $va && $va == "$vb" ]] && refuse "$fa and $fb both use the public origin $va (STRATUM_PUBLIC_ORIGIN)"
             ua=$(get "$a" STRATUM_TENANT_USER); ub=$(get "$b" STRATUM_TENANT_USER)
@@ -370,9 +408,10 @@ do_check() {
         printf 'check: %d instance file(s) in %s, no clash:\n' "${#FILES[@]}" "$INSTANCE_DIR"
         local i
         for i in "${!FILES[@]}"; do
-            printf '  %s: node project %s on 127.0.0.1:%s and :%s, tenant project %s as %s\n' \
+            printf '  %s: node project %s on 127.0.0.1:%s and :%s, tenant project %s as %s, host project %s\n' \
                 "$(get "$i" STRATUM_INSTANCE)" "$(get "$i" STRATUM_PROJECT)" "$(get "$i" STRATUM_NODE_PORT)" \
-                "$(get "$i" STRATUM_GATE_PORT)" "$(get "$i" STRATUM_TENANT_PROJECT)" "$(get "$i" STRATUM_TENANT_USER)"
+                "$(get "$i" STRATUM_GATE_PORT)" "$(get "$i" STRATUM_TENANT_PROJECT)" "$(get "$i" STRATUM_TENANT_USER)" \
+                "$(host_project "$i")"
         done
     fi
 }
@@ -395,20 +434,23 @@ select_instance() { # NAME
 # Runs a command as USER with a clean environment (as stratum-host.sh's
 # as_user does), talking to the Docker daemon at SOCKET. The caller's
 # environment is dropped, because Compose prefers it to --env-file.
-as_user() { # USER SOCKET CMD...
-    local u=$1 sock=$2 entry uid home
-    shift 2
+# MODE exec replaces this script with the command, so its exit status (and a
+# signal that ends it) is the wrapper's, unchanged; MODE run returns.
+as_user() { # MODE USER SOCKET CMD...
+    local mode=$1 u=$2 sock=$3 entry uid home
+    shift 3
     entry=$(getent passwd "$u") || die "user $u does not exist"
     IFS=: read -r _ _ uid _ _ home _ <<<"$entry"
     [[ -n $sock ]] || sock=/run/user/$uid/docker.sock
     local -a envs=(HOME="$home" USER="$u" LOGNAME="$u" PATH="$home/bin:/usr/local/bin:/usr/bin:/bin"
         XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
         DOCKER_HOST="unix://$sock")
-    if [[ $(id -un) == "$u" ]]; then
-        env -i "${envs[@]}" "$@"
-    else
-        runuser -u "$u" -- env -i "${envs[@]}" "$@"
+    local -a pre=()
+    [[ $(id -un) == "$u" ]] || pre=(runuser -u "$u" --)
+    if [[ $mode == exec ]]; then
+        exec "${pre[@]}" env -i "${envs[@]}" "$@"
     fi
+    "${pre[@]}" env -i "${envs[@]}" "$@"
 }
 
 # Refuses a resolved Compose configuration (docker compose config) that
@@ -440,15 +482,18 @@ loopback_only() { # reads `docker compose config` YAML on stdin; prints problems
 }
 
 compose_cmd=()
+compose_dir=''
 build_compose() { # KIND -> compose_cmd
     local kind=$1 rel base proj ovs o
     local -a parts=()
-    rel=$(get "$SEL" STRATUM_RELEASE_DIR)
     if [[ $kind == node ]]; then
+        rel=$(get "$SEL" STRATUM_RELEASE_DIR)
         base=compose.yml; proj=$(get "$SEL" STRATUM_PROJECT); ovs=$(get "$SEL" STRATUM_NODE_OVERRIDES)
     else
+        rel=$(tenant_release "$SEL")
         base=tenant-compose.yml; proj=$(get "$SEL" STRATUM_TENANT_PROJECT); ovs=$(get "$SEL" STRATUM_TENANT_OVERRIDES)
     fi
+    compose_dir=$rel/deploy
     compose_cmd=(docker compose -p "$proj" -f "$rel/deploy/$base")
     if [[ -n $ovs ]]; then IFS=: read -r -a parts <<<"$ovs"; fi
     for o in "${parts[@]}"; do
@@ -473,10 +518,10 @@ do_compose() { # KIND ARGS...
         u=$(get "$SEL" STRATUM_TENANT_USER); sock=$(get "$SEL" STRATUM_TENANT_DOCKER_SOCKET)
     fi
     build_compose "$kind"
-    cd -- "$(get "$SEL" STRATUM_RELEASE_DIR)/deploy"
+    cd -- "$compose_dir"
     sub=$(compose_subcommand "$@")
     if [[ $STARTING_SUBCOMMANDS == *" $sub "* ]]; then
-        out=$(as_user "$u" "$sock" "${compose_cmd[@]}" config) ||
+        out=$(as_user run "$u" "$sock" "${compose_cmd[@]}" config) ||
             { printf '%s: docker compose config failed for %s; nothing was started\n' "$PROG" "${FILES[$SEL]}" >&2; exit 1; }
         bad=$(loopback_only <<<"$out")
         if [[ -n $bad ]]; then
@@ -485,7 +530,7 @@ do_compose() { # KIND ARGS...
             exit 1
         fi
     fi
-    as_user "$u" "$sock" "${compose_cmd[@]}" "$@"
+    as_user exec "$u" "$sock" "${compose_cmd[@]}" "$@"
 }
 
 do_host() { # CMD ARGS...
@@ -515,7 +560,7 @@ do_host() { # CMD ARGS...
     script=$(get "$SEL" STRATUM_RELEASE_DIR)/deploy/host/stratum-host.sh
     [[ -f $script && -x $script ]] || die "$script is missing or not executable"
     local -a opts=(--tenant-user "$(get "$SEL" STRATUM_TENANT_USER)" --node-user "$(get "$SEL" STRATUM_NODE_USER)"
-        --bridge-parent "$(get "$SEL" STRATUM_BRIDGE_PARENT)" --project "$(get "$SEL" STRATUM_PROJECT)"
+        --bridge-parent "$(get "$SEL" STRATUM_BRIDGE_PARENT)" --project "$(host_project "$SEL")"
         --state-dir "$(get "$SEL" STRATUM_STATE_DIR)")
     v=$(get "$SEL" STRATUM_TENANT_HOME)
     if [[ -n $v && $cmd == prepare ]]; then opts+=(--tenant-home "$v"); fi

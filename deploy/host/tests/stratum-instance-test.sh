@@ -32,17 +32,23 @@ fail() { FAILED=$((FAILED + 1)); printf 'FAIL  %s\n' "$1"; shift; local l; for l
 # Fixtures.
 
 REL=$T/release
+# The first node's tenant project runs from an older release, as on a host
+# whose node predates the wrapper.
+REL2=$T/release-tenant
 INST=$T/instances
 STUBS=$T/stubs
 LOG=$T/calls.log
-mkdir -p "$REL/deploy/host" "$INST" "$STUBS" "$T/home"
+mkdir -p "$REL/deploy/host" "$REL2/deploy" "$INST" "$STUBS" "$T/home"
 chmod 0755 "$INST"
 cp "$DEPLOY"/*.yml "$REL/deploy/"
+cp "$DEPLOY"/tenant-compose*.yml "$REL2/deploy/"
 
-# stratum-host.sh stand-in: records its arguments and the STRATUM_* environment.
+# stratum-host.sh stand-in: records its arguments and the STRATUM_* environment,
+# then exits with $STRATUM_TEST_EXIT (default 0).
 cat >"$REL/deploy/host/stratum-host.sh" <<'EOF'
 #!/bin/bash
-{ printf 'HOST'; printf ' %s' "$@"; printf '\n'; env | grep '^STRATUM_' | sort | sed 's/^/ENV /'; } >>"$STRATUM_TEST_LOG"
+{ printf 'HOST'; printf ' %s' "$@"; printf '\n'; env | grep '^STRATUM_' | grep -v '^STRATUM_TEST_' | sort | sed 's/^/ENV /'; } >>"$STRATUM_TEST_LOG"
+exit "${STRATUM_TEST_EXIT:-0}"
 EOF
 chmod 0755 "$REL/deploy/host/stratum-host.sh"
 
@@ -57,7 +63,8 @@ esac
 EOF
 # runuser stand-in: records the call. For `docker compose ... config` it
 # prints $STRATUM_TEST_CONFIG, or with STRATUM_TEST_REAL_CONFIG=1 runs the
-# real command (everything after `--`).
+# real command (everything after `--`). Any other command exits with
+# $STRATUM_TEST_EXIT (default 0), as the passed-through command would.
 cat >"$STUBS/runuser" <<'EOF'
 #!/bin/bash
 { printf 'RUNUSER'; printf ' %s' "$@"; printf '\n'; } >>"$STRATUM_TEST_LOG"
@@ -69,7 +76,9 @@ if [[ $last == config ]]; then
         exec "$@"
     fi
     cat -- "$STRATUM_TEST_CONFIG"
+    exit 0
 fi
+exit "${STRATUM_TEST_EXIT:-0}"
 EOF
 chmod 0755 "$STUBS/getent" "$STUBS/runuser"
 
@@ -89,22 +98,26 @@ config_with_host_ip() { # HOST_IP (empty: no host_ip line)
     } >"$STRATUM_TEST_CONFIG"
 }
 
-# The first node, described as it runs.
+# The first node, described as it runs: it predates the wrapper, so its
+# host-script project (stratum, which names its bridges) is not its Compose
+# project, and its tenant project runs from another release directory.
 write_unified() {
     cat >"$INST/unified.env" <<EOF
 STRATUM_INSTANCE=unified
 STRATUM_PROJECT=stratum-unified
+STRATUM_HOST_PROJECT=stratum
 STRATUM_TENANT_PROJECT=stratum-tenant
 STRATUM_NODE_PORT=7460
 STRATUM_GATE_PORT=7461
 STRATUM_RELEASE_DIR=$REL
+STRATUM_TENANT_RELEASE_DIR=$REL2
 STRATUM_NODE_OVERRIDES=
 STRATUM_TENANT_OVERRIDES=tenant-compose.workspace.yml:tenant-compose.defaults.yml
 STRATUM_NODE_USER=stratum-node
 STRATUM_TENANT_USER=stratum-jobs
 STRATUM_BRIDGE_PARENT=/var/lib/stratum-bridges
-STRATUM_RUNNER_BRIDGE=/var/lib/stratum-bridges/stratum-unified/runner
-STRATUM_LEASE_BRIDGE=/var/lib/stratum-bridges/stratum-unified/lease
+STRATUM_RUNNER_BRIDGE=/var/lib/stratum-bridges/stratum/runner
+STRATUM_LEASE_BRIDGE=/var/lib/stratum-bridges/stratum/lease
 STRATUM_STATE_DIR=/var/lib/stratum-host-state/unified
 STRATUM_SLOT_DIR=/var/lib/stratum-slots/unified
 STRATUM_WORKSPACE_ROOT=/var/lib/stratum-workspaces/unified
@@ -208,8 +221,8 @@ reset; set_key "$INST/forum.env" STRATUM_PROJECT stratum-unified
 expect_clash "FT49 shared project" "stratum-unified"
 reset; set_key "$INST/forum.env" STRATUM_TENANT_PROJECT stratum-tenant
 expect_clash "FT49 shared tenant project" "stratum-tenant"
-reset; set_key "$INST/forum.env" STRATUM_RUNNER_BRIDGE /var/lib/stratum-bridges/stratum-unified/runner
-expect_clash "FT49 shared bridge directory" "/var/lib/stratum-bridges/stratum-unified/runner"
+reset; set_key "$INST/forum.env" STRATUM_RUNNER_BRIDGE /var/lib/stratum-bridges/stratum/runner
+expect_clash "FT49 shared bridge directory" "/var/lib/stratum-bridges/stratum/runner"
 reset; set_key "$INST/forum.env" STRATUM_STATE_DIR /var/lib/stratum-host-state/unified
 expect_clash "FT49 shared state directory" "/var/lib/stratum-host-state/unified"
 reset; set_key "$INST/forum.env" STRATUM_SLOT_DIR /var/lib/stratum-slots/unified
@@ -387,6 +400,72 @@ run_wrapper forum host undo --host --dry-run
 if expect_rc "undo --host with a shared tenant daemon" 1 && expect_err_has "undo --host with a shared tenant daemon" "$INST/unified.env" && [[ ! -s $LOG ]]; then
     pass "host undo --host is refused while another instance shares the tenant user"
 fi
+
+# ---------------------------------------------------------------------------
+# A passed-through command's exit status comes back unchanged, with no
+# "unexpected failure" message (that is for the wrapper's own faults).
+
+passthrough() { # NAME EXPECTED_RC WRAPPER_ARGS...
+    local name=$1 want=$2
+    shift 2
+    reset
+    STRATUM_TEST_EXIT=$want run_wrapper "$@"
+    if expect_rc "$name" "$want"; then
+        if [[ $ERR == *"unexpected failure"* ]]; then fail "$name" "stderr: $ERR"; else pass "$name"; fi
+    fi
+}
+passthrough "node exec exiting 3 (stratum status on an unclaimed node) returns 3, silently" 3 forum node exec -T node stratum status
+passthrough "node up whose compose fails returns compose's status" 1 forum node up -d
+passthrough "tenant command exiting 17 returns 17" 17 forum tenant ps
+passthrough "host command exiting 3 returns 3" 3 forum host check
+reset
+STRATUM_TEST_EXIT=3 "$WRAPPER" forum node exec -T node stratum status 2>"$T/err" | cat >/dev/null
+rcs=("${PIPESTATUS[@]}")
+if [[ ${rcs[0]} == 3 ]]; then pass "the status survives a pipe (PIPESTATUS[0] is 3)"
+else fail "the status survives a pipe (PIPESTATUS[0] is 3)" "PIPESTATUS: ${rcs[*]}" "stderr: $(cat "$T/err")"; fi
+
+# ---------------------------------------------------------------------------
+# A node that predates the wrapper: STRATUM_HOST_PROJECT and
+# STRATUM_TENANT_RELEASE_DIR describe it truthfully (the fixture's unified.env).
+
+reset
+run_wrapper unified host add-slots --dry-run
+if expect_rc "adopted node: host add-slots" 0 && [[ $(sed -n 1p "$LOG") == "HOST add-slots "*"--project stratum --state-dir /var/lib/stratum-host-state/unified "* ]]; then
+    pass "adopted node: host commands pass --project STRATUM_HOST_PROJECT, not the Compose project"
+else fail "adopted node: host commands pass --project STRATUM_HOST_PROJECT, not the Compose project" "log: $(cat "$LOG")"; fi
+
+reset
+run_wrapper unified tenant up -d
+if expect_rc "adopted node: tenant up" 0 &&
+    [[ $(sed -n 2p "$LOG") == *" docker compose -p stratum-tenant -f $REL2/deploy/tenant-compose.yml -f $REL2/deploy/tenant-compose.workspace.yml -f $REL2/deploy/tenant-compose.defaults.yml --env-file $INST/unified.env up -d" ]]; then
+    pass "adopted node: the tenant project and its overrides come from STRATUM_TENANT_RELEASE_DIR"
+else fail "adopted node: the tenant project and its overrides come from STRATUM_TENANT_RELEASE_DIR" "log: $(cat "$LOG")"; fi
+
+reset
+run_wrapper unified node ps
+if expect_rc "adopted node: node ps" 0 && log_has "docker compose -p stratum-unified -f $REL/deploy/compose.yml --env-file $INST/unified.env ps"; then
+    pass "adopted node: the node project still runs from STRATUM_RELEASE_DIR"
+else fail "adopted node: the node project still runs from STRATUM_RELEASE_DIR" "log: $(cat "$LOG")"; fi
+
+reset; set_key "$INST/unified.env" STRATUM_RUNNER_BRIDGE /var/lib/stratum-bridges/stratum-unified/runner
+refused_with "adopted node: the bridge rule follows the host project, not the Compose project" "where stratum-host.sh makes it"
+
+reset; set_key "$INST/forum.env" STRATUM_HOST_PROJECT stratum
+expect_clash "a shared host-script project is refused" "host-script project stratum"
+
+reset; set_key "$INST/forum.env" STRATUM_PROJECT stratum
+set_key "$INST/forum.env" STRATUM_RUNNER_BRIDGE /var/lib/stratum-bridges/stratum-x/runner
+expect_clash "a Compose project equal to another node's host-script project is refused" "host-script project stratum"
+
+reset; rm -f "$REL2/deploy/tenant-compose.yml"
+refused_with "a tenant release without tenant-compose.yml is refused" "STRATUM_TENANT_RELEASE_DIR=$REL2 has no deploy/tenant-compose.yml"
+cp "$DEPLOY/tenant-compose.yml" "$REL2/deploy/"
+
+reset; set_key "$INST/unified.env" STRATUM_HOST_PROJECT ''
+refused_with "an empty STRATUM_HOST_PROJECT is refused" "STRATUM_HOST_PROJECT is empty"
+
+reset; set_key "$INST/unified.env" STRATUM_HOST_PROJECT Stratum
+refused_with "an invalid STRATUM_HOST_PROJECT is refused" "STRATUM_HOST_PROJECT=Stratum is not a valid"
 
 # ---------------------------------------------------------------------------
 # FT54, the repository's side: the only published ports are the two

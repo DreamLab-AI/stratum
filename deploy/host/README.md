@@ -297,7 +297,7 @@ line is `KEY=VALUE`, and a value may not contain quotes, spaces, `$` or `#`.
 |---|---|
 | `stratum-instance check` | Reads every `*.env` in the directory (no other file) and refuses, with exit 1, anything listed below. Read-only; needs no root |
 | `stratum-instance <instance> node <compose args>` | `check`, then, as `STRATUM_NODE_USER`: `docker compose -p $STRATUM_PROJECT -f $STRATUM_RELEASE_DIR/deploy/compose.yml [-f each of STRATUM_NODE_OVERRIDES] --env-file <instance file> <compose args>` |
-| `stratum-instance <instance> tenant <compose args>` | The same for the tenant project, as `STRATUM_TENANT_USER`, with `-p $STRATUM_TENANT_PROJECT`, `tenant-compose.yml` and `STRATUM_TENANT_OVERRIDES` |
+| `stratum-instance <instance> tenant <compose args>` | The same for the tenant project, as `STRATUM_TENANT_USER`, with `-p $STRATUM_TENANT_PROJECT`, `$STRATUM_TENANT_RELEASE_DIR/deploy/tenant-compose.yml` (default `STRATUM_RELEASE_DIR`) and `STRATUM_TENANT_OVERRIDES` |
 | `stratum-instance <instance> host <check\|prepare\|add-slots\|undo> [options]` | `check`, then, as root, `$STRATUM_RELEASE_DIR/deploy/host/stratum-host.sh` with the options in the table below |
 
 `check` refuses:
@@ -312,12 +312,14 @@ line is `KEY=VALUE`, and a value may not contain quotes, spaces, `$` or `#`.
 - a key whose name looks like a secret (`PASSWORD`, `SECRET`, `TOKEN`, `NSEC`,
   `PRIVATE`);
 - a port that is not a number from 1024 to 65535;
-- bridges that are not `<STRATUM_BRIDGE_PARENT>/<STRATUM_PROJECT>/runner` and
-  `…/lease`, where this script makes them;
+- bridges that are not `<STRATUM_BRIDGE_PARENT>/<host project>/runner` and
+  `…/lease`, where this script makes them. The host project is
+  `STRATUM_HOST_PROJECT`, or `STRATUM_PROJECT` if that is unset;
 - slot settings given only in part;
 - across any two files, naming both files and the value:
   - one port used twice, in any combination of node and gate ports;
   - one Compose project name used twice, node or tenant;
+  - one host project (this script's `--project`) used twice;
   - the same public origin;
   - a runner or lease bridge, state directory, slot directory or workspace
     root that is equal to, or lies inside, one of the other file's. The
@@ -333,7 +335,12 @@ the host normally uses the same one.
 How the wrapper runs Compose:
 
 - Compose runs as the daemon user through `runuser` (directly, if the caller
-  is already that user), in the release's `deploy/` directory.
+  is already that user), in its release's `deploy/` directory.
+- Compose replaces the wrapper (`exec`), so its exit status is the wrapper's,
+  unchanged: `node exec -T node stratum status` exits 3 on an unclaimed node,
+  as `stratum status` does. `host` replaces itself with this script the same
+  way. The wrapper's own message, `unexpected failure at line …`, means a
+  fault in the wrapper, never a failing Compose or host command.
 - The environment is empty apart from `HOME`, `USER`, `PATH`,
   `XDG_RUNTIME_DIR` and `DOCKER_HOST`. That user's rootless socket, or
   `STRATUM_NODE_DOCKER_SOCKET` or `STRATUM_TENANT_DOCKER_SOCKET` if set, goes
@@ -349,7 +356,7 @@ Options passed to `stratum-host.sh` by `host`:
 
 | Option | From | Commands |
 |---|---|---|
-| `--tenant-user`, `--node-user`, `--bridge-parent`, `--project`, `--state-dir` | `STRATUM_TENANT_USER`, `STRATUM_NODE_USER`, `STRATUM_BRIDGE_PARENT`, `STRATUM_PROJECT`, `STRATUM_STATE_DIR` | all |
+| `--tenant-user`, `--node-user`, `--bridge-parent`, `--project`, `--state-dir` | `STRATUM_TENANT_USER`, `STRATUM_NODE_USER`, `STRATUM_BRIDGE_PARENT`, `STRATUM_HOST_PROJECT` (default `STRATUM_PROJECT`), `STRATUM_STATE_DIR` | all |
 | `--tenant-home` | `STRATUM_TENANT_HOME`, if set | prepare |
 | `--slot-dir`, `--workspace-root` | `STRATUM_SLOT_DIR`, `STRATUM_WORKSPACE_ROOT`, if set | all |
 | `--slots`, `--usable-size` | `STRATUM_SLOT_COUNT` (the count, never the list of names in `STRATUM_SLOTS`), `STRATUM_USABLE_SIZE` | check, add-slots |
@@ -368,6 +375,79 @@ their SHA-256, `--image`, `--rootful-socket`, `--tenant-shell`, `--dry-run`,
 `host undo --host` is refused while another instance file names the same
 tenant user. With a shared tenant daemon, the images and daemon items that one
 instance's state file records are also in use by the other node.
+
+### Adopting a node that predates the wrapper
+
+A node set up by hand before this wrapper may not fit the instance file's
+defaults. A real first node was found with:
+
+- this script run with `--project stratum`, so its bridges are under
+  `<bridge parent>/stratum/`;
+- its node Compose project named `stratum-unified` and its tenant project
+  `stratum-tenant`;
+- the node and tenant projects run from different release directories.
+
+Describe it as it is, so that `check` compares the new node with what is
+really on the host:
+
+```sh
+STRATUM_INSTANCE=unified
+STRATUM_PROJECT=stratum-unified               # the node project's -p, as `docker compose ls` shows it
+STRATUM_HOST_PROJECT=stratum                  # this script's --project: the name in the bridge paths
+STRATUM_TENANT_PROJECT=stratum-tenant
+STRATUM_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.13          # the node project's files, and this script
+STRATUM_TENANT_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.12   # the tenant project's files
+STRATUM_RUNNER_BRIDGE=/var/lib/stratum-bridges/stratum/runner      # under STRATUM_HOST_PROJECT
+STRATUM_LEASE_BRIDGE=/var/lib/stratum-bridges/stratum/lease
+STRATUM_STATE_DIR=<the --state-dir it was prepared with>
+…
+```
+
+Read each value from the host, not from memory:
+
+- `docker compose ls`, as each daemon user, gives the project names and the
+  Compose files they were started from;
+- `findmnt` and the bridge directories give the bridge, slot and workspace
+  paths;
+- the state file gives the state directory.
+
+Writing this file changes nothing on the node, and `check` only reads it.
+Keep the node on its old commands until `stratum-instance unified node config`
+and `… tenant config` print the same resolved configuration as the commands
+it was started with (diff the two outputs). After that, the wrapper can run
+it. `host` passes `--project stratum`, so `add-slots` and `undo` find the
+node's own records.
+
+### Runbook notes for the node image
+
+The node image has no shell tools: no `sh` and no `cat`. So
+`node exec -T node cat …` fails. Copy files out of the container with
+`docker compose cp`, which needs no tool inside it:
+
+```sh
+# As root: cp to stdout gives a tar stream; tar extracts the one file.
+stratum-instance forum node cp node:/var/lib/stratum/state/bootstrap-token - | tar -xO >./bootstrap-token
+```
+
+The destination of a plain `node cp node:… <path>` is written by the node
+daemon user, not by the caller, and a relative path is relative to the
+release's `deploy/` directory, where the wrapper runs Compose. Name an
+absolute path in a directory that user can write, such as its home, then move
+the file:
+
+```sh
+node_home=$(getent passwd stratum-node | cut -d: -f6)
+stratum-instance forum node cp node:/var/lib/stratum/state/bootstrap-token "$node_home/bootstrap-token"
+```
+
+The token is a secret until it is used: keep it mode 0600, and delete it once
+`setup` has claimed the node.
+
+`stratum-instance forum node exec -T node stratum status` exits 3 on a node
+that has not been claimed yet (see
+[`crates/stratum-node-cli/README.md`](../../crates/stratum-node-cli/README.md)). That is the expected state before `setup`,
+not a fault, and the wrapper returns the 3 unchanged. After `setup` it exits
+0, or 4 when the node is degraded (for example, with the signer down).
 
 ### A second tenant user beside the first: what this script touches
 

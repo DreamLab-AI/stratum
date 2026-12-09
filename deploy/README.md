@@ -497,7 +497,11 @@ The two nodes share the node daemon user and the images. Each node has:
 
 The first node also needs an instance file. Write it from the values it
 actually runs with, so that `check` has something to compare against. Writing
-the file changes nothing on the running node.
+the file changes nothing on the running node. A node set up before the
+wrapper may use a host-script project that is not its Compose project, or run
+its tenant project from another release: `STRATUM_HOST_PROJECT` and
+`STRATUM_TENANT_RELEASE_DIR` describe that
+([Adopting a node that predates the wrapper](host/README.md#adopting-a-node-that-predates-the-wrapper)).
 
 ```sh
 sudo install -d -m 0755 /etc/stratum/instances
@@ -508,8 +512,16 @@ sudo deploy/host/stratum-instance forum host prepare --rootless-extras … --ima
 sudo deploy/host/stratum-instance forum host add-slots
 sudo deploy/host/stratum-instance forum node up -d
 sudo deploy/host/stratum-instance forum node logs node        # the node DID
+sudo deploy/host/stratum-instance forum node exec -T node stratum status   # exits 3: not claimed yet
 sudo deploy/host/stratum-instance forum tenant up -d
 ```
+
+To claim the second node, copy the bootstrap token out with `node cp`, not
+`node exec … cat`: the node image has no shell tools.
+`sudo deploy/host/stratum-instance forum node cp node:/var/lib/stratum/state/bootstrap-token - | tar -xO >./bootstrap-token`
+does it in one step, with `umask 077` set first
+([Runbook notes for the node image](host/README.md#runbook-notes-for-the-node-image)).
+Then run `setup` as in [Claim the node](#claim-the-node), with `--url http://127.0.0.1:7470`.
 
 The wrapper runs Compose as the right user, with an empty environment and
 `-p`, `-f` and `--env-file` from the instance file, so a later command needs
