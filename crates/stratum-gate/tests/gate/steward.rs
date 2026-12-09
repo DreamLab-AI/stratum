@@ -504,3 +504,47 @@ async fn ft75_a_resend_never_spends_the_stewards_window() {
         assert_eq!(r.status, expected, "the steward's own window, untouched");
     }
 }
+
+/// FT75 (review FT-3, F1): the strangers' budget is spent alike whatever
+/// key a request claims, so its state, which anyone can read with a key of
+/// their own (403 while it lasts, 401 once spent), says nothing about
+/// whether a claimed key is a steward. A steward's validly signed request
+/// is still checked and forwarded while the budget is spent.
+#[tokio::test]
+async fn ft75_the_strangers_budget_is_spent_alike_by_every_claimed_key() {
+    let own = key(0x67);
+    let other = key(0x68);
+    let h = Harness::start_with(
+        |o| o,
+        |d| {
+            d.admission_per_minute = 2;
+            d.stewards = Some(vec![pk(&steward())]);
+        },
+    )
+    .await;
+    let body = br#"{"node":"x"}"#;
+    for claimed in [steward(), other] {
+        // Two requests that claim `claimed` and do not verify spend the
+        // budget, steward or not.
+        for _ in 0..2 {
+            let junk =
+                with_broken_signature(&sign_nonce(&claimed, "POST", STEWARD, Some(body), h.now()));
+            let r = send(h.addr, &post(STEWARD, Some(&junk), body, "")).await;
+            assert_eq!(r.status, 401, "junk");
+        }
+        let probe = sign_nonce(&own, "POST", STEWARD, Some(body), h.now());
+        let r = send(h.addr, &post(STEWARD, Some(&probe), body, "")).await;
+        assert_eq!(
+            r.status, 401,
+            "the budget reads spent after claims of either key"
+        );
+        // A steward is still checked and forwarded.
+        let r = send(h.addr, &signed(body, "", h.now())).await;
+        assert_eq!(r.status, 200, "the steward, budget spent");
+        h.clock.advance(60);
+    }
+    // A fresh window: the probe sees budget left.
+    let probe = sign_nonce(&own, "POST", STEWARD, Some(body), h.now());
+    let r = send(h.addr, &post(STEWARD, Some(&probe), body, "")).await;
+    assert_eq!(r.status, 403, "budget left");
+}

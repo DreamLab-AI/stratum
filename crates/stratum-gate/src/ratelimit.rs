@@ -425,9 +425,11 @@ pub(crate) struct AdmissionLimiter {
     /// that its window has counted already, or that is stale (review
     /// FT-2, N2). A resend can only fetch the controller's stored answer.
     steward_resends: RateLimiter,
-    /// The signature checks the steward route makes for claimed authors
-    /// that are no steward, for the whole gate (review FT-2, N3): the
-    /// bound on the Schnorr verifications anyone can make the gate run.
+    /// The steward route's signature checks, for the whole gate, drawn on
+    /// by every request whatever key it claims (review FT-2, N3; FT-3,
+    /// F1): once spent, a claimed key that is no steward is refused
+    /// unchecked, which bounds the Schnorr verifications forced for such
+    /// keys.
     steward_strangers: RateLimiter,
 }
 
@@ -512,10 +514,11 @@ impl AdmissionLimiter {
         self.steward_resends.check(now, per_minute)
     }
 
-    /// Counts one signature check on the steward route for a claimed author
-    /// that is no steward, against `per_minute` for the whole gate at
-    /// `now`. `Err` means the budget is spent: the route then answers as to
-    /// a request that does not verify, without checking it.
+    /// Counts one signature check on the steward route, whatever key the
+    /// request claims, against `per_minute` for the whole gate at `now`.
+    /// `Err` means the budget is spent: the route then answers a claimed
+    /// key that is no steward as a request that does not verify, without
+    /// checking it, and still checks a steward's.
     pub(crate) fn check_steward_stranger(&self, now: UnixTime, per_minute: u32) -> Result<(), u64> {
         self.steward_strangers.check(now, per_minute)
     }
