@@ -127,11 +127,10 @@ fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErro
     if request.node != app.node_did {
         return Err(ApiError::bad_request("request names another node"));
     }
-    let config = core.runtime.running.config();
-    if !config.invitations_enabled() {
+    if !core.runtime.invitations_enabled() {
         return Err(ApiError::invitations_disabled());
     }
-    let longest = u64::from(config.steward_invitation_ttl_secs());
+    let longest = u64::from(core.runtime.steward_invitation_ttl_secs());
     let ttl = request.expires_in.unwrap_or(longest);
     if !(MIN_INVITATION_TTL_SECS..=longest).contains(&ttl) {
         return Err(ApiError::bad_request(format!(
@@ -139,7 +138,7 @@ fn issue(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErro
              (membership.steward_invitation_ttl_secs)"
         )));
     }
-    let max_tenants = config.max_tenants();
+    let max_tenants = core.runtime.max_tenants();
     let origin = ctx.origin.clone();
     let workspace = workspace_evidence(app, &core.store, request.subject)?;
     let mut raw = [0u8; 16];

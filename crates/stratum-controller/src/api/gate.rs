@@ -205,7 +205,7 @@ fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, Api
             app_keys,
             limits: Limits {
                 max_pod_body_bytes: config.max_pod_body_bytes(),
-                admission_requests_per_minute: config.admission_requests_per_minute(),
+                admission_requests_per_minute: core.runtime.admission_requests_per_minute(),
             },
         },
     ))

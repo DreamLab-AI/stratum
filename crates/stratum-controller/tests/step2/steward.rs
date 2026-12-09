@@ -653,3 +653,132 @@ fn ft74_a_steward_removed_beside_a_restart_change_is_refused_at_once() {
     ));
     assert_eq!(restored.status, 201, "listed in both: {}", restored.text());
 }
+
+/// FT74 (live membership settings, review FT-2 N1): an apply that also
+/// carries a restart-class change still makes a stricter
+/// `membership.invitations_enabled`, `membership.max_tenants`,
+/// `membership.steward_invitation_ttl_secs` or
+/// `membership.invitation_ttl_secs` count at once, for the steward route,
+/// redemption and the administrator's issue alike: invitations are enabled
+/// only while the running configuration and the latest applied revision
+/// both enable them, and each limit is the smaller of the two. A refusal
+/// writes nothing. A looser value waits for the restart.
+#[test]
+fn ft74_stricter_live_membership_settings_beside_a_restart_change_count_at_once() {
+    let (_volume, _pod, node) =
+        with_steward(&[json!({"path": "membership.max_tenants", "value": 3})]);
+    active(&node, &tenant_b());
+    let issued = node.tenant(&request(
+        &node,
+        &steward(),
+        &body(&node, &tenant_a().public(), None),
+    ));
+    assert_eq!(issued.status, 201, "issued: {}", issued.text());
+    let for_a: InvitationId = issued.json()["invitation"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("id");
+
+    // Invitations off, beside a restart-class change.
+    let mixed = apply_as(
+        &node,
+        "mixed-closed",
+        &json!([
+            {"path": "membership.invitations_enabled", "value": false},
+            {"path": "listen.address", "value": "127.0.0.1:7999"},
+        ]),
+    );
+    assert_eq!(mixed["restart_required"], true, "not live: {mixed}");
+    let before = written(&node);
+    let refused = node.tenant(&request(
+        &node,
+        &steward(),
+        &body(&node, &stranger().public(), None),
+    ));
+    assert_eq!(refused.status, 403, "steward: {}", refused.text());
+    assert_eq!(refused.code(), "invitations_disabled", "steward code");
+    let closed = node.tenant(&redeem_req(&node, &tenant_a(), for_a));
+    assert_eq!(closed.status, 403, "redeem: {}", closed.text());
+    assert_eq!(closed.code(), "invitations_disabled", "redeem code");
+    assert_eq!(written(&node), before, "nothing written");
+    let by_admin = invite(&node, &stranger().public(), None);
+    assert_eq!(
+        by_admin.code(),
+        "invitations_disabled",
+        "administrator: {}",
+        by_admin.text()
+    );
+
+    // Back on, but capacity lowered to the one member: the steward has no
+    // free capacity and the invitee no slot.
+    let mixed = apply_as(
+        &node,
+        "mixed-full",
+        &json!([
+            {"path": "membership.invitations_enabled", "value": true},
+            {"path": "membership.max_tenants", "value": 1},
+        ]),
+    );
+    assert_eq!(mixed["restart_required"], true, "still held: {mixed}");
+    let before = written(&node);
+    let full = node.tenant(&request(
+        &node,
+        &steward(),
+        &body(&node, &stranger().public(), None),
+    ));
+    assert_eq!(full.status, 409, "steward: {}", full.text());
+    assert_eq!(full.code(), "no_capacity", "steward code");
+    let no_slot = node.tenant(&redeem_req(&node, &tenant_a(), for_a));
+    assert_eq!(no_slot.status, 409, "redeem: {}", no_slot.text());
+    assert_eq!(no_slot.code(), "capacity_exhausted", "redeem code");
+    assert_eq!(written(&node), before, "nothing written");
+    let listed = node.admin_get(&admin(), "/api/v1/members");
+    assert_eq!(listed.json()["capacity"], 1, "{}", listed.text());
+
+    // Capacity raised past the running value (that waits), lifetimes
+    // shortened (that counts at once).
+    let mixed = apply_as(
+        &node,
+        "mixed-short",
+        &json!([
+            {"path": "membership.max_tenants", "value": 10},
+            {"path": "membership.steward_invitation_ttl_secs", "value": 600},
+            {"path": "membership.invitation_ttl_secs", "value": 120},
+        ]),
+    );
+    assert_eq!(mixed["restart_required"], true, "still held: {mixed}");
+    let listed = node.admin_get(&admin(), "/api/v1/members");
+    assert_eq!(
+        listed.json()["capacity"],
+        3,
+        "the smaller: {}",
+        listed.text()
+    );
+    let before = written(&node);
+    let long = node.tenant(&request(
+        &node,
+        &steward(),
+        &body(&node, &stranger().public(), Some(601)),
+    ));
+    assert_eq!(long.status, 400, "steward lifetime: {}", long.text());
+    assert_eq!(written(&node), before, "nothing written");
+    let short = node.tenant(&request(
+        &node,
+        &steward(),
+        &body(&node, &stranger().public(), None),
+    ));
+    assert_eq!(short.status, 201, "{}", short.text());
+    assert_eq!(
+        short.json()["expires_at"].as_u64(),
+        Some(node.now() + 600),
+        "the steward default is the smaller lifetime"
+    );
+    let by_admin = invite(&node, &key(0x66).public(), None);
+    assert_eq!(by_admin.status, 200, "{}", by_admin.text());
+    assert_eq!(
+        by_admin.json()["expires_at"].as_u64(),
+        Some(node.now() + 120),
+        "the administrator's default is the smaller lifetime"
+    );
+}

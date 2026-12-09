@@ -1,0 +1,26 @@
+# BeautifulRust clippy configuration. Copy to your crate or workspace root, next to
+# Cargo.toml, alongside the [lints] block from lints.toml.
+
+# Flag any function with a bool parameter, not just functions with four or more.
+# A bool argument is unreadable at the call site (report(true)) and can't grow a
+# third mode; use a two-variant enum or two methods instead.
+max-fn-params-bools = 0
+
+# Allow unwrap, expect, and printing in tests, where a panic is the assertion.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+
+# stratum-controller only (review FT-2, N1). Clippy reads the first
+# clippy.toml it finds walking up from the crate, so this file repeats the
+# workspace settings above. An admission setting that a held apply may
+# tighten is read through `Runtime` in `src/boot.rs`, which takes the
+# stricter of the running and the held revision; reading it straight from a
+# configuration would let a tightening wait for the restart.
+disallowed-methods = [
+    { path = "stratum_node_config::Config::invitations_enabled", reason = "read Runtime::invitations_enabled: a held apply may have turned invitations off" },
+    { path = "stratum_node_config::Config::max_tenants", reason = "read Runtime::max_tenants: a held apply may have lowered it" },
+    { path = "stratum_node_config::Config::invitation_ttl_secs", reason = "read Runtime::invitation_ttl_secs: a held apply may have lowered it" },
+    { path = "stratum_node_config::Config::steward_invitation_ttl_secs", reason = "read Runtime::steward_invitation_ttl_secs: a held apply may have lowered it" },
+    { path = "stratum_node_config::Config::admission_requests_per_minute", reason = "read Runtime::admission_requests_per_minute: a held apply may have lowered it" },
+]

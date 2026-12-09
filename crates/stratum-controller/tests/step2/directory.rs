@@ -553,7 +553,9 @@ fn apply_as(node: &crate::common::Node, operation: &str, changes: &Value) -> Val
 /// directory revision rises and its list drops the entry. An entry added
 /// in such an apply is not published before the restart: until then the
 /// list is the entries in both the running configuration and the applied
-/// one.
+/// one. A lower `limits.admission_requests_per_minute` in the same apply
+/// is published at once too: the smaller of the two values (review FT-2,
+/// N1).
 #[test]
 fn ft74_an_origin_removed_beside_a_restart_change_leaves_the_directory_at_once() {
     let volume = Volume::new();
@@ -578,6 +580,7 @@ fn ft74_an_origin_removed_beside_a_restart_change_leaves_the_directory_at_once()
         "mixed-remove",
         &json!([
             {"path": "node.browser_origins", "value": ["https://forum.example", "https://new.example"]},
+            {"path": "limits.admission_requests_per_minute", "value": 3},
             {"path": "listen.address", "value": "127.0.0.1:7999"},
         ]),
     );
@@ -587,6 +590,10 @@ fn ft74_an_origin_removed_beside_a_restart_change_leaves_the_directory_at_once()
         after["browser_origins"],
         json!(["https://forum.example"]),
         "removed at once, the addition waits for the restart"
+    );
+    assert_eq!(
+        after["limits"]["admission_requests_per_minute"], 3,
+        "a lower admission rate counts at once (review FT-2, N1): {after}"
     );
     assert!(
         after["rev"].as_u64().expect("rev") > before["rev"].as_u64().expect("rev")

@@ -187,15 +187,14 @@ fn redeem(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
         )
         .map_err(claim_refusal)?;
     let workspace = super::members::workspace_evidence(app, &core.store, verified.signer())?;
-    let config = core.runtime.running.config();
     let admission = Admission {
         invitation: claim.invitation(),
         pod_url: pod_url(&ctx.origin, &verified.signer()),
         operation_id: format!("{ADMISSION_OPERATION_PREFIX}{}", claim.invitation())
             .parse()
             .map_err(|e| ApiError::internal(&e))?,
-        max_tenants: config.max_tenants(),
-        intake: if config.invitations_enabled() {
+        max_tenants: core.runtime.max_tenants(),
+        intake: if core.runtime.invitations_enabled() {
             Intake::Open
         } else {
             Intake::Closed
