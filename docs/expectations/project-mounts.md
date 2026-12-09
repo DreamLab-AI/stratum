@@ -62,7 +62,7 @@ A host operator names, in a file only they write, host directories to bind into 
 
 | # | Expectation | Checked by |
 |---|---|---|
-| PM20 | `stratum-runner check-project-mounts --file <host path>`, run as root on the host, applies PM3 to PM10 and PM27. For PM7 it takes the runner's own path flags (the same flags, by the same names, read by the same code) and, whether or not they are given, protects the file and its directory (PM29) and the host daemon's data root (PM30). It also refuses a file not owned by root, a file with an ancestor directory not owned by root or writable by group or others, and a source that does not exist, is not a directory, has a symbolic link in any component or is not its own canonical path. It names the entry and exits non-zero. On success it prints each entry (member prefix, source, destination, mode) and exits 0. | tests |
+| PM20 | `stratum-runner check-project-mounts --file <host path>`, run as root on the host, applies PM3 to PM10 and PM27. For PM7 it takes the runner's own path flags (the same flags, by the same names, read by the same code) and, whether or not they are given, protects the file and its directory, as given and as canonical paths (PM29), the host daemon's data root (PM30) and, when given `--tenant-home`, the tenant user's home (PM30). It also refuses a file not owned by root, a file with an ancestor directory not owned by root or writable by group or others, and a source that does not exist, is not a directory, has a symbolic link in any component or is not its own canonical path. It names the entry and exits non-zero. On success it prints each entry (member prefix, source, destination, mode) and exits 0. | tests |
 
 ## Deployment
 
