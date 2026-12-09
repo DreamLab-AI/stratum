@@ -9,6 +9,7 @@ keep it there.
 | [host.env.example](host.env.example) | `deploy/host/stratum-host.sh` (`check`, `prepare`, `undo`) | root, once |
 | [node.env.example](node.env.example) | `docker compose -f deploy/compose.yml --env-file …` | the node daemon user |
 | [tenant.env.example](tenant.env.example) | `docker compose -f deploy/tenant-compose.yml --env-file …`, with `-f deploy/tenant-compose.workspace.yml` as well on a host with workspace slots | the tenant daemon user |
+| [instance.env.example](instance.env.example) | `deploy/host/stratum-instance` and, through it, `docker compose --env-file …` and `stratum-host.sh`: one file per node when a host runs more than one (`/etc/stratum/instances/<instance>.env`), in place of the three files above | root writes it; the wrapper runs each part as the right user |
 | [telemetry.example.env](telemetry.example.env) | `deploy/host/stratum-telemetry.service` (`/etc/stratum/telemetry.env`) | root installs it; the operator account runs the daemon |
 | [profile.example.toml](profile.example.toml) | `stratum-skills project --profile` (see [stratum-skills](../../docs/crates/stratum-skills.md)) | the workspace operator |
 | [gateway.example.toml](gateway.example.toml) | `stratum-gateway` (`/etc/stratum/gateway.toml`; see [stratum-gateway](../../docs/crates/stratum-gateway.md)): model routes, members and budgets | root, on the host |

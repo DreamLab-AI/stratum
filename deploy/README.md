@@ -479,15 +479,47 @@ stratum --key-file ./operator.nsec config apply --set "limits.pod_bytes_per_tena
 
 ## A second project beside the first
 
-Pick two other loopback ports and a project name:
+A second node on the same host is described by an **instance file**, one per
+node, and run through `deploy/host/stratum-instance`. The wrapper refuses to
+start either node while the two files share a port, a Compose project, a
+bridge, state, slot or workspace directory, a public origin or a tenant user.
+[`deploy/host/README.md`](host/README.md#several-nodes-on-one-host-stratum-instance)
+has the rules, and
+[`deploy/examples/instance.env.example`](examples/instance.env.example)
+explains each variable.
+
+The two nodes share the node daemon user and the images. Each node has:
+
+- its own Compose projects, with their own containers, volumes and networks;
+- its own pair of loopback ports;
+- its own tenant daemon user, and so its own rootless tenant daemon;
+- its own `stratum-host.sh` state directory, slot directory and workspace root.
+
+The first node also needs an instance file. Write it from the values it
+actually runs with, so that `check` has something to compare against. Writing
+the file changes nothing on the running node.
 
 ```sh
-STRATUM_NODE_PORT=7470 STRATUM_GATE_PORT=7471 \
-  docker compose -f deploy/compose.yml -p other up -d
-docker compose -f deploy/compose.yml -p other logs node
+sudo install -d -m 0755 /etc/stratum/instances
+sudo install -m 0644 <filled-in copy> /etc/stratum/instances/forum.env
+sudo deploy/host/stratum-instance check
+sudo deploy/host/stratum-instance forum host prepare --dry-run --rootless-extras … --image …
+sudo deploy/host/stratum-instance forum host prepare --rootless-extras … --image …
+sudo deploy/host/stratum-instance forum host add-slots
+sudo deploy/host/stratum-instance forum node up -d
+sudo deploy/host/stratum-instance forum node logs node        # the node DID
+sudo deploy/host/stratum-instance forum tenant up -d
 ```
 
-The second project has its own containers, volumes (`other_state`, `other_pods` and so on) and networks; it shares only the images. Point the client at it with `--url http://127.0.0.1:7470` (or `STRATUM_URL`), and tenant commands with `--connect 127.0.0.1:7471`. Every later `docker compose` command for it needs `-p other` and, where it starts containers, the same two port variables.
+The wrapper runs Compose as the right user, with an empty environment and
+`-p`, `-f` and `--env-file` from the instance file, so a later command needs
+none of them: `stratum-instance forum node ps`, `… node restart node`.
+
+- Point the client at the node with `--url http://127.0.0.1:7470` (or
+  `STRATUM_URL`).
+- Give tenant commands `--connect 127.0.0.1:7471`.
+- Route the node's public hostname to `http://127.0.0.1:7471`, and set its
+  `node.canonical_origin` to that hostname.
 
 ## Check what the host can reach
 
@@ -506,13 +538,13 @@ Every line must say "not reachable". If one says "REACHABLE", stop and report it
 The two published ports must be bound to loopback only:
 
 ```sh
-ss -ltn | grep -E ':(7460|7461|3000)\b'
+ss -ltn | grep -E ':(7460|7461|7470|7471|3000)\b'
 ```
 
-Only `127.0.0.1:7460` and `127.0.0.1:7461` may appear. With Docker's userland proxy turned off, `ss` shows nothing at all, so also try the host's own non-loopback addresses. Both requests must fail, from the host and from another machine on the same network:
+Only `127.0.0.1:7460` and `127.0.0.1:7461` may appear. With a second node ([A second project beside the first](#a-second-project-beside-the-first)), add its pair (for example `7470|7471`) to the pattern; again only the `127.0.0.1:` forms may appear. With Docker's userland proxy turned off, `ss` shows nothing at all, so also try the host's own non-loopback addresses. Every request must fail, from the host and from another machine on the same network:
 
 ```sh
-for port in 7460 7461; do curl -s -o /dev/null -m 3 "http://<host address>:$port/" && echo "EXPOSED on $port"; done
+for port in 7460 7461 7470 7471; do curl -s -o /dev/null -m 3 "http://<host address>:$port/" && echo "EXPOSED on $port"; done
 ```
 
 ## Suspend, remove and purge a member
