@@ -276,6 +276,247 @@ sudo -E deploy/host/stratum-host.sh undo \
 `sudo -E` keeps the `STRATUM_*` variables. The options work just as well
 without them.
 
+## Several nodes on one host: `stratum-instance`
+
+`stratum-instance`, beside this script, runs one node's two Compose projects
+and its host preparation from that node's **instance file**,
+`/etc/stratum/instances/<instance>.env`. That way, two nodes on one host cannot
+be started with each other's ports, projects, directories or users. Like
+`stratum-host.sh` it is bash, and it holds no host-specific value. The
+instance directory can be moved with `STRATUM_INSTANCE_DIR`, which the tests
+use.
+
+Start the file from
+[`deploy/examples/instance.env.example`](../examples/instance.env.example),
+which explains each variable. The file is root-owned, mode 0644, and **holds
+no secret**: only names, ports and paths. It is read twice, once by the
+wrapper and once by `docker compose --env-file`, so its format is strict. Each
+line is `KEY=VALUE`, and a value may not contain quotes, spaces, `$` or `#`.
+
+| Command | Runs |
+|---|---|
+| `stratum-instance check` | Reads every `*.env` in the directory (no other file) and refuses, with exit 1, anything listed below. Read-only; needs no root |
+| `stratum-instance <instance> node <compose args>` | `check`, then, as `STRATUM_NODE_USER`: `docker compose -p $STRATUM_PROJECT -f $STRATUM_RELEASE_DIR/deploy/compose.yml [-f each of STRATUM_NODE_OVERRIDES] --env-file <instance file> <compose args>` |
+| `stratum-instance <instance> tenant <compose args>` | The same for the tenant project, as `STRATUM_TENANT_USER`, with `-p $STRATUM_TENANT_PROJECT`, `$STRATUM_TENANT_RELEASE_DIR/deploy/tenant-compose.yml` (default `STRATUM_RELEASE_DIR`) and `STRATUM_TENANT_OVERRIDES` |
+| `stratum-instance <instance> host <check\|prepare\|add-slots\|undo> [options]` | `check`, then, as root, `$STRATUM_RELEASE_DIR/deploy/host/stratum-host.sh` with the options in the table below |
+
+`check` refuses:
+
+- a file that is malformed, or not owned by root (or, for a read-only `check`,
+  by the user running it), or writable by group or others;
+- a file whose `STRATUM_INSTANCE` is not its file name;
+- a missing required key, a key set twice, and an unknown key. A key is known
+  if the wrapper reads it, or if one of the release's `deploy/*.yml` files or
+  one of the instance's own override files does. This catches a misspelt
+  port, which Compose would otherwise replace with its default;
+- a key whose name looks like a secret (`PASSWORD`, `SECRET`, `TOKEN`, `NSEC`,
+  `PRIVATE`);
+- a port that is not a number from 1024 to 65535;
+- bridges that are not `<STRATUM_BRIDGE_PARENT>/<host project>/runner` and
+  `…/lease`, where this script makes them. The host project is
+  `STRATUM_HOST_PROJECT`, or `STRATUM_PROJECT` if that is unset;
+- slot settings given only in part;
+- across any two files, naming both files and the value:
+  - one port used twice, in any combination of node and gate ports;
+  - one Compose project name used twice, node or tenant;
+  - one host project (this script's `--project`) used twice;
+  - the same public origin;
+  - a runner or lease bridge, state directory, slot directory or workspace
+    root that is equal to, or lies inside, one of the other file's. The
+    workspace root is bind-mounted recursively, so one inside another would
+    carry the other node's slot mounts into its runner;
+  - the same tenant user, unless both files set
+    `STRATUM_SHARE_TENANT_DAEMON=yes`;
+  - one file's tenant user as the other file's node user.
+
+The bridge parent may be shared. So may the node daemon user: every node on
+the host normally uses the same one.
+
+How the wrapper runs Compose:
+
+- Compose runs as the daemon user through `runuser` (directly, if the caller
+  is already that user), in its release's `deploy/` directory.
+- Compose replaces the wrapper (`exec`), so its exit status is the wrapper's,
+  unchanged: `node exec -T node stratum status` exits 3 on an unclaimed node,
+  as `stratum status` does. `host` replaces itself with this script the same
+  way. The wrapper's own message, `unexpected failure at line …`, means a
+  fault in the wrapper, never a failing Compose or host command.
+- The environment is empty apart from `HOME`, `USER`, `PATH`,
+  `XDG_RUNTIME_DIR` and `DOCKER_HOST`. That user's rootless socket, or
+  `STRATUM_NODE_DOCKER_SOCKET` or `STRATUM_TENANT_DOCKER_SOCKET` if set, goes
+  in `DOCKER_HOST`. The caller's environment is dropped because Compose
+  prefers it to `--env-file`: a `STRATUM_GATE_PORT` exported in root's shell
+  would otherwise win over the instance file.
+- Before `up`, `create`, `start`, `restart` or `run`, the wrapper resolves the
+  configuration with `docker compose … config`. It starts nothing if any
+  service publishes a port on an address other than `127.0.0.1`, or uses
+  `network_mode: host`, whatever an override file says.
+- So that this check cannot be skipped or pointed at other files, the wrapper
+  refuses (exit 2, nothing run):
+  - any option before the subcommand (`node --profile x up -d`, which would
+    hide `up` from the check);
+  - `--file`, `--project-name`, `--env-file`, `--profile` and
+    `--project-directory` anywhere, since Compose also reads them after the
+    subcommand;
+  - `-p` anywhere but `run`, and `-f` anywhere but `logs` (follow) and `rm`
+    (force), alone or in a cluster such as `-dp`;
+  - for `run`, a `-p`/`--publish` not of the form `127.0.0.1:…`;
+  - for `exec` and `run`, an option the wrapper does not know, because it must
+    find the service name. The words after the service name are the
+    container's command and are not read.
+
+Options passed to `stratum-host.sh` by `host`:
+
+| Option | From | Commands |
+|---|---|---|
+| `--tenant-user`, `--node-user`, `--bridge-parent`, `--project`, `--state-dir` | `STRATUM_TENANT_USER`, `STRATUM_NODE_USER`, `STRATUM_BRIDGE_PARENT`, `STRATUM_HOST_PROJECT` (default `STRATUM_PROJECT`), `STRATUM_STATE_DIR` | all |
+| `--tenant-home` | `STRATUM_TENANT_HOME`, if set | prepare |
+| `--slot-dir`, `--workspace-root` | `STRATUM_SLOT_DIR`, `STRATUM_WORKSPACE_ROOT`, if set | all |
+| `--slots`, `--usable-size` | `STRATUM_SLOT_COUNT` (the count, never the list of names in `STRATUM_SLOTS`), `STRATUM_USABLE_SIZE` | check, add-slots |
+
+The caller may not pass these options. The wrapper refuses them, because the
+instance file sets them. It also removes the matching `STRATUM_*` variables
+from the script's environment, so a value left exported in the shell cannot
+stand in for the instance's. A list of slot names in `STRATUM_SLOTS` would
+otherwise stop the script.
+
+The host-wide inputs are passed through, as options or environment variables,
+exactly as for this script alone: `--rootless-extras`, `--slirp4netns` and
+their SHA-256, `--image`, `--rootful-socket`, `--tenant-shell`, `--dry-run`,
+`--host` and `--delete-slots-with-tenant-data`.
+
+> **Warning: undo an instance only through the wrapper.** In this release,
+> the image records in the state file (`image host <id>`) name no tenant user.
+> `stratum-host.sh undo --host` removes those image IDs from the daemon of
+> whatever `--tenant-user` it is given. Image IDs are content hashes, so both
+> tenant daemons hold the same ones. Run by hand with one node's
+> `--state-dir` and the other node's `--tenant-user`, it deletes the other
+> node's unused job and workspace images. `stratum-instance <instance> host
+> undo` always takes both from the same instance file and refuses them on its
+> command line. Never call `stratum-host.sh undo` directly on a host with
+> more than one instance file.
+
+`host undo --host` is refused while another instance file names the same
+tenant user. With a shared tenant daemon, the images and daemon items that one
+instance's state file records are also in use by the other node.
+
+### Adopting a node that predates the wrapper
+
+A node set up by hand before this wrapper may not fit the instance file's
+defaults. A real first node was found with:
+
+- this script run with `--project stratum`, so its bridges are under
+  `<bridge parent>/stratum/`;
+- its node Compose project named `stratum-unified` and its tenant project
+  `stratum-tenant`;
+- the node and tenant projects run from different release directories.
+
+Describe it as it is, so that `check` compares the new node with what is
+really on the host:
+
+```sh
+# Comments go on their own lines: a value may not hold spaces or '#'.
+STRATUM_INSTANCE=unified
+# The node project's -p, as `docker compose ls` shows it.
+STRATUM_PROJECT=stratum-unified
+# This script's --project: the name in the bridge paths.
+STRATUM_HOST_PROJECT=stratum
+STRATUM_TENANT_PROJECT=stratum-tenant
+# The node project's files, and this script.
+STRATUM_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.13
+# The tenant project's files.
+STRATUM_TENANT_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.12
+# Under STRATUM_HOST_PROJECT.
+STRATUM_RUNNER_BRIDGE=/var/lib/stratum-bridges/stratum/runner
+STRATUM_LEASE_BRIDGE=/var/lib/stratum-bridges/stratum/lease
+# The --state-dir it was prepared with.
+STRATUM_STATE_DIR=/var/lib/stratum-host-state/unified
+# ... and the rest, as in deploy/examples/instance.env.example.
+```
+
+Read each value from the host, not from memory:
+
+- `docker compose ls`, as each daemon user, gives the project names and the
+  Compose files they were started from;
+- `findmnt` and the bridge directories give the bridge, slot and workspace
+  paths;
+- the state file gives the state directory.
+
+Writing this file changes nothing on the node, and `check` only reads it.
+Keep the node on its old commands until `stratum-instance unified node config`
+and `… tenant config` print the same resolved configuration as the commands
+it was started with (diff the two outputs). After that, the wrapper can run
+it. `host` passes `--project stratum`, so `add-slots` and `undo` find the
+node's own records.
+
+### Runbook notes for the node image
+
+The node image has no shell tools: no `sh` and no `cat`. So
+`node exec -T node cat …` fails. Copy files out of the container with
+`docker compose cp`, which needs no tool inside it:
+
+```sh
+# As root: cp to stdout gives a tar stream; tar extracts the one file.
+stratum-instance forum node cp node:/var/lib/stratum/state/bootstrap-token - | tar -xO >./bootstrap-token
+```
+
+The destination of a plain `node cp node:… <path>` is written by the node
+daemon user, not by the caller, and a relative path is relative to the
+release's `deploy/` directory, where the wrapper runs Compose. Name an
+absolute path in a directory that user can write, such as its home, then move
+the file:
+
+```sh
+node_home=$(getent passwd stratum-node | cut -d: -f6)
+stratum-instance forum node cp node:/var/lib/stratum/state/bootstrap-token "$node_home/bootstrap-token"
+```
+
+The token is a secret until it is used: keep it mode 0600, and delete it once
+`setup` has claimed the node.
+
+`stratum-instance forum node exec -T node stratum status` exits 3 on a node
+that has not been claimed yet (see
+[`crates/stratum-node-cli/README.md`](../../crates/stratum-node-cli/README.md)). That is the expected state before `setup`,
+not a fault, and the wrapper returns the 3 unchanged. After `setup` it exits
+0, or 4 when the node is degraded (for example, with the signer down).
+
+### A second tenant user beside the first: what this script touches
+
+Prepare a second node with its own tenant user and its own `--state-dir`. Read
+from the script, `prepare`, `add-slots` and `undo` for the second node leave
+the first node's host records alone:
+
+| Record | Why the second node's run does not touch the first's |
+|---|---|
+| Tenant user | `useradd` runs only for a user that does not exist yet (`stratum-host.sh:920-935`). The new user has a new home, and the home must not exist (`:926`) |
+| Subordinate ranges | A new range starts above every existing `/etc/subuid` and `/etc/subgid` entry (`pick_subid_start`, `:508-513`). Any overlap with another entry is refused (`:499-502`). The node user's range is read, never changed (`:944-949`) |
+| Lingering | Per user (`:989-990`) |
+| Daemon files, data root, slice drop-in | Under the new user's home (`:996-1060`, `:1074-1118`). Every `docker` call goes to `/run/user/<new uid>/docker.sock` (`tdocker`, `:397-407`) |
+| Loaded image IDs | Loaded into the new daemon only (`:1197-1211`) |
+| Bridges | The parent is recorded only when this run creates it (`:1161`). Beside a running first node it already exists, so the second node never records it. `<parent>/<project>/…` are the second project's own (`:1165-1176`) |
+| Slot images, mount points, mount units, `markers/` | Under the second node's `--slot-dir` and `--workspace-root`. Unit names come from the mount point (`:694`). `create_slot` refuses an existing image, mount point or unit (`:1278-1280`). The units are ordered against the new user's `user@<uid>.service` (`:1258-1267`), whose `.wants` directory is per UID (`:1326`) |
+
+`undo` with the second node's state directory reads only that state file
+(`:1521-1523`):
+
+- Project records are undone only for the `--project` given (`:1530-1547`).
+  Each recorded path is re-derived from the arguments, and a record that does
+  not match is refused (`:1458-1464`, `:1483-1488`).
+- Of the host-wide records, the user, ranges, lingering, daemon, data root,
+  files, `bin/`, `.wants` and slice records are each checked against
+  `--tenant-user`, or the home and UID derived from it, before anything is
+  removed (`:1579`, `:1591`, `:1606`, `:1616`, `:1628`, `:1635`, `:1643`,
+  `:1430`, `:1429`).
+- **The one exception is images.** An `image host <id>` record names no user
+  (`:1210`), and item 8 of `undo --host` runs `docker image rm` on the daemon
+  of whatever `--tenant-user` is given (`:1559-1566`). Image IDs are content
+  hashes, so both daemons hold the same IDs. If `stratum-host.sh undo --host`
+  is run by hand with the second node's state directory and the **first**
+  node's tenant user, it removes the first node's job images that no container
+  is using. Through `stratum-instance` that cannot happen: the tenant user and
+  the state directory always come from the same instance file. So run every
+  `undo` for an instance through the wrapper.
+
 ## Not verified from the repository
 
 The script was written and linted in a container, not on the target host.
