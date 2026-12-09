@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.14 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.15 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -127,6 +127,15 @@ curl -s http://127.0.0.1:7460/readyz
 ```
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
+
+## Upgrading from `0.1.0-alpha.14`
+
+`0.1.0-alpha.15` is a fix release. The store (schema 7, no migration), the settings, the node's public configuration hash, the protocol and the published crates' interfaces do not change, so it rolls back to `0.1.0-alpha.14` by bringing the older images back up. Behaviour changes in the controller (the node image) and the runner (the tenant project's runner image); every image is otherwise rebuilt only for the version it reports and the `ecdsa` update. Upgrade both projects, gate first as usual.
+
+- **A job that exits before the node records it started keeps its exit code.** A job that finishes within milliseconds can exit before the runner answers the create. Its attempt is still ended as a lost claim that counts, and the job returns to `pending` for its retry (or `failed` once out of attempts), as before. Before, that attempt ended with no exit code; the code the runner read is now stored with the job in the same write, and the `lease.expired` audit record names it.
+- **The runner logs project mounts added to the file as added.** At start the runner logged every workspace whose project mounts differed from the mounts file as holding mounts the file no longer grants, even when the file had only granted it a new one. It now logs a warning for mounts the file no longer grants (or now grants read-only) and an information line for mounts the file now grants that the workspace predates. Only the log changes: **a running workspace whose project mounts differ from the file in any way is still removed as the runner starts**, as before, and the member has the new mounts from their next attach.
+- **Bind sources under a rootless daemon.** [deploy/host/README.md](host/README.md) and `compose.federation.yml` now note that a rootless Docker daemon keeps a private copy of `/etc` and `/run`, made when it started, so a bind source written there later, such as the federation CA file, is not found (`bind source path does not exist`). Keep such files under a path like `/var/lib`.
+- **`ecdsa` 0.17.1.** The 0.17.0 release this was built on has been yanked upstream for a P-521 prehash fix. Stratum signs and verifies with secp256k1 only, so nothing it signs or verifies is affected; the update keeps the dependency audit passing.
 
 ## Upgrading from `0.1.0-alpha.13`
 
