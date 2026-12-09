@@ -14,7 +14,8 @@ use anyhow::{bail, Context};
 use stratum_node_core::{DidNostr, ImageId};
 use stratum_work_wire::runner::RUNNER_SOCKET_PATH;
 
-use crate::cgroup::FsCgroupReader;
+use crate::backend::RuntimeBackend;
+use crate::cgroup::{CgroupReader, FsCgroupReader};
 use crate::docker::DockerBackend;
 use crate::profile::normalise;
 use crate::profile::WorkspaceSizing;
@@ -26,6 +27,10 @@ use crate::slots::ops::own_image;
 use crate::slots::FakeSlotProbe;
 use crate::slots::{FsSlotProbe, SlotProbe, SlotStore, SlotsConfig, DEFAULT_WORKSPACE_ROOT};
 use crate::validate::Ceilings;
+
+/// The uid an unmapped owner shows as when
+/// `/proc/sys/kernel/overflowuid` cannot be read: the kernel's default.
+const DEFAULT_OVERFLOW_UID: u32 = 65534;
 
 /// The file the container runtime writes the container's own ID prefix
 /// to, as its hostname.
@@ -69,10 +74,10 @@ pub struct ServeArgs {
     /// report files are under it.
     #[arg(long, default_value = DEFAULT_WORKSPACE_ROOT)]
     pub workspace_root: PathBuf,
-    /// The workspace root as the tenant daemon resolves it (the host
-    /// path), used only to build bind sources. Required with `--slots`.
-    #[arg(long)]
-    pub workspace_source: Option<String>,
+    /// The host paths of the slots and every workspace mount source: no
+    /// project mount source may equal, lie under or contain one.
+    #[command(flatten)]
+    pub host_paths: WorkspaceHostPaths,
     /// The image of wipe and check containers, `sha256:<64 hex>`. Without
     /// it the runner uses its own image.
     #[arg(long)]
@@ -82,6 +87,65 @@ pub struct ServeArgs {
     /// interactive workspace attach.
     #[arg(long, default_value = "")]
     pub workspace_image: String,
+    /// Where the runner itself sees the floor file, when it runs in a
+    /// container and the host path is not visible to it (the Compose file
+    /// mounts the file at `/run/floor/floor.md`). The checks run there; the
+    /// mount source stays `--workspace-floor-file`. Ignored when that is
+    /// empty.
+    #[arg(long, default_value = "")]
+    pub workspace_floor_check_path: String,
+    /// `/etc/hosts` entries for workspace workers, `name:ip`, where `ip` is an
+    /// IPv4 loopback address (`127.0.0.0/8`); repeat the flag or separate
+    /// entries with commas. Empty entries are ignored.
+    #[arg(
+        long = "workspace-extra-host",
+        value_name = "NAME:IP",
+        value_delimiter = ','
+    )]
+    pub workspace_extra_hosts: Vec<String>,
+    /// Workspace worker CPUs, whole CPUs (still capped by `--max-cpus`).
+    #[arg(long, default_value_t = 4)]
+    pub workspace_cpus: u32,
+    /// Workspace worker memory, bytes (still capped by `--max-memory-bytes`).
+    #[arg(long, default_value_t = 4_294_967_296)]
+    pub workspace_memory_bytes: u64,
+    /// Workspace worker processes (still capped by `--max-pids`).
+    #[arg(long, default_value_t = 512)]
+    pub workspace_pids: u64,
+    /// Workspace worker `/tmp`, bytes (still capped by `--max-tmp-bytes`).
+    #[arg(long, default_value_t = 536_870_912)]
+    pub workspace_tmp_bytes: u64,
+    /// Workspace worker `/home/stratum` tmpfs, bytes.
+    #[arg(long, default_value_t = 134_217_728)]
+    pub workspace_home_bytes: u64,
+    /// Workspace worker open-file limit; 0 keeps the daemon's.
+    #[arg(long, default_value_t = 0)]
+    pub workspace_nofile: u64,
+    /// Optional project mounts file, as the runner sees it (under Compose,
+    /// `deploy/tenant-compose.projects.yml` binds it read-only at
+    /// `/run/project-mounts/project-mounts.toml`): host directories bound
+    /// into one member's workspace worker each (D17). Read once at start;
+    /// any fault refuses the start. Empty for none.
+    #[arg(long, default_value = "")]
+    pub project_mounts_file: String,
+    /// The project mounts file's host path (under Compose,
+    /// `STRATUM_PROJECT_MOUNTS_FILE`). Required with
+    /// `--project-mounts-file`: no source may equal, lie under or contain
+    /// the file or its directory.
+    #[arg(long, default_value = "")]
+    pub project_mounts_host_file: String,
+}
+
+/// The host paths the runner gives the tenant daemon as bind sources: the
+/// slot root and every workspace socket, directory and file. Shared by
+/// `serve` and `check-project-mounts`, so both keep project mount sources
+/// clear of the same paths.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct WorkspaceHostPaths {
+    /// The workspace root as the tenant daemon resolves it (the host
+    /// path), used only to build bind sources. Required with `--slots`.
+    #[arg(long)]
+    pub workspace_source: Option<String>,
     /// Optional host path to the allowlisting `stratum-egress-proxy` Unix
     /// socket, bind-mounted into `workspace/1` containers at
     /// `/run/egress/egress.sock` while keeping `network_mode: none`.
@@ -118,13 +182,6 @@ pub struct ServeArgs {
     /// jobs) at `/etc/claude-code/CLAUDE.md` and `/etc/stratum/floor.md`.
     #[arg(long, default_value = "")]
     pub workspace_floor_file: String,
-    /// Where the runner itself sees the floor file, when it runs in a
-    /// container and the host path is not visible to it (the Compose file
-    /// mounts the file at `/run/floor/floor.md`). The checks run there; the
-    /// mount source stays `--workspace-floor-file`. Ignored when that is
-    /// empty.
-    #[arg(long, default_value = "")]
-    pub workspace_floor_check_path: String,
     /// Optional host directory holding one cache directory per slot
     /// (`<root>/<slot>`, made in advance by root and owned by the
     /// tenant-mapped 65532), bind-mounted at `/cache`.
@@ -145,40 +202,58 @@ pub struct ServeArgs {
     /// that path. Nothing limits its size.
     #[arg(long, default_value = "")]
     pub workspace_member_skills_root: String,
-    /// `/etc/hosts` entries for workspace workers, `name:ip`, where `ip` is an
-    /// IPv4 loopback address (`127.0.0.0/8`); repeat the flag or separate
-    /// entries with commas. Empty entries are ignored.
-    #[arg(
-        long = "workspace-extra-host",
-        value_name = "NAME:IP",
-        value_delimiter = ','
-    )]
-    pub workspace_extra_hosts: Vec<String>,
-    /// Workspace worker CPUs, whole CPUs (still capped by `--max-cpus`).
-    #[arg(long, default_value_t = 4)]
-    pub workspace_cpus: u32,
-    /// Workspace worker memory, bytes (still capped by `--max-memory-bytes`).
-    #[arg(long, default_value_t = 4_294_967_296)]
-    pub workspace_memory_bytes: u64,
-    /// Workspace worker processes (still capped by `--max-pids`).
-    #[arg(long, default_value_t = 512)]
-    pub workspace_pids: u64,
-    /// Workspace worker `/tmp`, bytes (still capped by `--max-tmp-bytes`).
-    #[arg(long, default_value_t = 536_870_912)]
-    pub workspace_tmp_bytes: u64,
-    /// Workspace worker `/home/stratum` tmpfs, bytes.
-    #[arg(long, default_value_t = 134_217_728)]
-    pub workspace_home_bytes: u64,
-    /// Workspace worker open-file limit; 0 keeps the daemon's.
-    #[arg(long, default_value_t = 0)]
-    pub workspace_nofile: u64,
-    /// Optional project mounts file, as the runner sees it (under Compose,
-    /// `deploy/tenant-compose.projects.yml` binds it read-only at
-    /// `/run/project-mounts/project-mounts.toml`): host directories bound
-    /// into one member's workspace worker each (D17). Read once at start;
-    /// any fault refuses the start. Empty for none.
-    #[arg(long, default_value = "")]
-    pub project_mounts_file: String,
+}
+
+impl WorkspaceHostPaths {
+    /// The paths no project mount's source may equal, lie under or
+    /// contain: the lease bridge and the project bridge directory that
+    /// holds it (and the runner bridge), the slot root, every workspace
+    /// socket and directory, the floor file and each member directory
+    /// root. Empty flags name nothing.
+    pub fn protected(&self, lease_bridge: Option<&str>) -> Vec<ProtectedPath> {
+        let mut paths = Vec::new();
+        if let Some(bridge) = lease_bridge.filter(|bridge| bridge.starts_with('/')) {
+            paths.push(ProtectedPath::new("--lease-bridge", bridge));
+            if let Some(parent) = Path::new(bridge.trim_end_matches('/')).parent() {
+                let parent = parent.to_string_lossy();
+                if parent.len() > 1 {
+                    paths.push(ProtectedPath::new(
+                        "the bridge directory holding --lease-bridge",
+                        &parent,
+                    ));
+                }
+            }
+        }
+        let flags: [(&'static str, Option<&str>); 11] = [
+            ("--workspace-source", self.workspace_source.as_deref()),
+            (
+                "--workspace-egress-socket",
+                Some(&self.workspace_egress_socket),
+            ),
+            ("--workspace-memory-dir", Some(&self.workspace_memory_dir)),
+            ("--workspace-gateway-dir", Some(&self.workspace_gateway_dir)),
+            (
+                "--workspace-telemetry-dir",
+                Some(&self.workspace_telemetry_dir),
+            ),
+            ("--workspace-sidecar-dir", Some(&self.workspace_sidecar_dir)),
+            ("--workspace-skills-dir", Some(&self.workspace_skills_dir)),
+            ("--workspace-floor-file", Some(&self.workspace_floor_file)),
+            ("--workspace-cache-root", Some(&self.workspace_cache_root)),
+            ("--workspace-auth-root", Some(&self.workspace_auth_root)),
+            (
+                "--workspace-member-skills-root",
+                Some(&self.workspace_member_skills_root),
+            ),
+        ];
+        paths.extend(
+            flags
+                .into_iter()
+                .filter_map(|(flag, value)| value.filter(|v| v.starts_with('/')).map(|v| (flag, v)))
+                .map(|(flag, value)| ProtectedPath::new(flag, value)),
+        );
+        paths
+    }
 }
 
 impl ServeArgs {
@@ -228,7 +303,10 @@ impl ServeArgs {
             }
             Ok(Some(value.trim_end_matches('/').to_owned()))
         };
-        let floor_file = path("workspace-floor-file", &self.workspace_floor_file)?;
+        let floor_file = path(
+            "workspace-floor-file",
+            &self.host_paths.workspace_floor_file,
+        )?;
         if let Some(ref file) = floor_file {
             let seen = path(
                 "workspace-floor-check-path",
@@ -275,14 +353,23 @@ impl ServeArgs {
             bail!("every workspace size must be above zero");
         }
         Ok(WorkspaceExtras {
-            sidecar_dir: path("workspace-sidecar-dir", &self.workspace_sidecar_dir)?,
-            skills_dir: path("workspace-skills-dir", &self.workspace_skills_dir)?,
+            sidecar_dir: path(
+                "workspace-sidecar-dir",
+                &self.host_paths.workspace_sidecar_dir,
+            )?,
+            skills_dir: path(
+                "workspace-skills-dir",
+                &self.host_paths.workspace_skills_dir,
+            )?,
             floor_file,
-            cache_root: path("workspace-cache-root", &self.workspace_cache_root)?,
-            auth_root: path("workspace-auth-root", &self.workspace_auth_root)?,
+            cache_root: path(
+                "workspace-cache-root",
+                &self.host_paths.workspace_cache_root,
+            )?,
+            auth_root: path("workspace-auth-root", &self.host_paths.workspace_auth_root)?,
             member_skills_root: path(
                 "workspace-member-skills-root",
-                &self.workspace_member_skills_root,
+                &self.host_paths.workspace_member_skills_root,
             )?,
             extra_hosts,
             sizing: WorkspaceSizing {
@@ -297,49 +384,15 @@ impl ServeArgs {
     }
 
     /// The host paths this runner is configured with, which no project
-    /// mount's source may equal, lie under or contain: the lease bridge and
-    /// the project bridge directory that holds it (and the runner bridge),
-    /// the slot root, every workspace socket and directory, the floor file
-    /// and each member directory root. Empty flags name nothing.
+    /// mount's source may equal, lie under or contain:
+    /// [`WorkspaceHostPaths::protected`] with the lease bridge, and the
+    /// project mounts file and its directory
+    /// ([`projects::file_protected`]). Empty flags name nothing.
     pub fn protected_host_paths(&self) -> Vec<ProtectedPath> {
-        let mut paths = vec![ProtectedPath::new("--lease-bridge", &self.lease_bridge)];
-        if let Some(parent) = Path::new(self.lease_bridge.trim_end_matches('/')).parent() {
-            let parent = parent.to_string_lossy();
-            if parent.len() > 1 {
-                paths.push(ProtectedPath::new(
-                    "the bridge directory holding --lease-bridge",
-                    &parent,
-                ));
-            }
+        let mut paths = self.host_paths.protected(Some(&self.lease_bridge));
+        if self.project_mounts_host_file.starts_with('/') {
+            paths.extend(projects::file_protected(&self.project_mounts_host_file));
         }
-        let flags: [(&'static str, Option<&str>); 11] = [
-            ("--workspace-source", self.workspace_source.as_deref()),
-            (
-                "--workspace-egress-socket",
-                Some(&self.workspace_egress_socket),
-            ),
-            ("--workspace-memory-dir", Some(&self.workspace_memory_dir)),
-            ("--workspace-gateway-dir", Some(&self.workspace_gateway_dir)),
-            (
-                "--workspace-telemetry-dir",
-                Some(&self.workspace_telemetry_dir),
-            ),
-            ("--workspace-sidecar-dir", Some(&self.workspace_sidecar_dir)),
-            ("--workspace-skills-dir", Some(&self.workspace_skills_dir)),
-            ("--workspace-floor-file", Some(&self.workspace_floor_file)),
-            ("--workspace-cache-root", Some(&self.workspace_cache_root)),
-            ("--workspace-auth-root", Some(&self.workspace_auth_root)),
-            (
-                "--workspace-member-skills-root",
-                Some(&self.workspace_member_skills_root),
-            ),
-        ];
-        paths.extend(
-            flags
-                .into_iter()
-                .filter_map(|(flag, value)| value.filter(|v| v.starts_with('/')).map(|v| (flag, v)))
-                .map(|(flag, value)| ProtectedPath::new(flag, value)),
-        );
         paths
     }
 
@@ -348,16 +401,34 @@ impl ServeArgs {
     ///
     /// # Errors
     ///
-    /// When the file is refused ([`ProjectMounts::load`]): the message names
-    /// the file and the entry.
+    /// When `--project-mounts-host-file` is missing or not absolute; when
+    /// the file is refused ([`ProjectMounts::load`]), the message naming
+    /// the file and the entry; or when its owner, as the runner sees it,
+    /// may not be root ([`projects::check_seen_owner`]).
     pub fn project_mounts(&self) -> anyhow::Result<ProjectMounts> {
         if self.project_mounts_file.is_empty() {
             return Ok(ProjectMounts::default());
         }
-        let mounts = ProjectMounts::load(
-            Path::new(&self.project_mounts_file),
-            &self.protected_host_paths(),
-        )?;
+        if self.project_mounts_host_file.is_empty() {
+            bail!(
+                "--project-mounts-file needs --project-mounts-host-file, the file's host path, \
+                 so no source can contain it"
+            );
+        }
+        if !self.project_mounts_host_file.starts_with('/') {
+            bail!(
+                "--project-mounts-host-file {}: is not absolute",
+                self.project_mounts_host_file
+            );
+        }
+        let path = Path::new(&self.project_mounts_file);
+        let mounts = ProjectMounts::load(path, &self.protected_host_paths())?;
+        let uid_map = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+        let overflow_uid = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_OVERFLOW_UID);
+        projects::check_file_seen_owner(path, &uid_map, overflow_uid)?;
         Ok(mounts)
     }
 
@@ -372,7 +443,7 @@ impl ServeArgs {
         SlotsConfig::from_flags(
             &self.slots,
             &self.workspace_root,
-            self.workspace_source.as_deref(),
+            self.host_paths.workspace_source.as_deref(),
             self.wipe_image.clone(),
         )
         .context("the workspace slot flags are refused")
@@ -450,28 +521,51 @@ pub fn exit_code(result: anyhow::Result<()>) -> ExitCode {
     }
 }
 
-/// The flags of `check-project-mounts`.
+/// The flags of `check-project-mounts`: the file, and the runner's own
+/// host path flags, by the same names, for the sources to be kept clear
+/// of them as the runner keeps them.
 #[derive(Debug, Clone, clap::Args)]
 pub struct CheckProjectMountsArgs {
     /// The project mounts file, by its host path.
     #[arg(long)]
     pub file: PathBuf,
+    /// The runner's `--lease-bridge`, if it is to be protected.
+    #[arg(long)]
+    pub lease_bridge: Option<String>,
+    /// The runner's host path flags.
+    #[command(flatten)]
+    pub host_paths: WorkspaceHostPaths,
+}
+
+impl CheckProjectMountsArgs {
+    /// The paths no source may equal, lie under or contain:
+    /// [`WorkspaceHostPaths::protected`], as the runner computes it from
+    /// the same flags; the file and its directory; and the host daemons'
+    /// data roots ([`projects::host_daemon_protected`]).
+    pub fn protected(&self) -> Vec<ProtectedPath> {
+        let mut paths = self.host_paths.protected(self.lease_bridge.as_deref());
+        paths.extend(projects::file_protected(&self.file.to_string_lossy()));
+        paths.extend(projects::host_daemon_protected());
+        paths
+    }
 }
 
 /// `check-project-mounts`: run as root on the host, checks a project
-/// mounts file as the runner will at start (all but the relation of each
-/// source to the runner's own paths, which only the runner knows), and
-/// more: the file is owned by root, and each source exists, is a
-/// directory, has no symbolic link in any component and is its own
-/// canonical path. Prints each entry on success.
+/// mounts file as the runner will at start, against the runner's own paths
+/// when its flags are given ([`CheckProjectMountsArgs::protected`]), and
+/// more: the file is owned by root, every directory above it is root's
+/// alone to write, and each source exists, is a directory, has no symbolic
+/// link in any component and is its own canonical path. Prints each entry
+/// on success.
 ///
 /// # Errors
 ///
 /// The first fault, naming the file and the entry; or standard output
 /// cannot be written.
 pub fn check_project_mounts(args: &CheckProjectMountsArgs) -> anyhow::Result<()> {
-    let mounts = ProjectMounts::load(&args.file, &[])?;
+    let mounts = ProjectMounts::load(&args.file, &args.protected())?;
     projects::check_root_owned(&args.file)?;
+    projects::check_ancestors(&args.file)?;
     mounts.check_sources()?;
     let mut out = io::stdout().lock();
     for entry in mounts.entries() {
@@ -487,11 +581,13 @@ pub fn check_project_mounts(args: &CheckProjectMountsArgs) -> anyhow::Result<()>
     }
     writeln!(
         out,
-        "{}: {} entries for {} members; the runner also refuses a source that is, lies under \
-         or contains one of its own paths",
+        "{}: {} entries for {} members; checked against {} protected paths (give the runner's \
+         path flags to check against all of them; the runner also protects its daemon's data \
+         root)",
         args.file.display(),
         mounts.len(),
-        mounts.member_count()
+        mounts.member_count(),
+        args.protected().len()
     )
     .context("write standard output")?;
     Ok(())
@@ -600,6 +696,44 @@ async fn open_slots(
     SlotStore::open(slots, probe, image).context("the workspace slots are refused")
 }
 
+/// Gives the runner the project mounts at start, once the tenant daemon
+/// has named its data root (PM30), and removes each workspace worker that
+/// holds project mounts the file no longer grants (PM25).
+///
+/// # Errors
+///
+/// A source in or over the daemon's data root; the daemon does not answer;
+/// a stale worker cannot be removed.
+async fn settle_project_mounts<B: RuntimeBackend, C: CgroupReader>(
+    runner: Runner<B, C>,
+    project_mounts: ProjectMounts,
+) -> anyhow::Result<Runner<B, C>> {
+    // Only the tenant daemon knows its data root; no source may lie in or
+    // over it (PM30).
+    let data_root = runner
+        .daemon_data_root()
+        .await
+        .context("the runner refuses to start")?;
+    project_mounts
+        .check_protected(&projects::data_root_protected(data_root.as_deref()))
+        .context("the project mounts are refused")?;
+    let runner = runner.with_project_mounts(project_mounts);
+    log_project_mounts(&runner.project_mounts);
+    // A revoked or narrowed entry ends now, not at the member's next
+    // attach (PM25).
+    let removed = runner
+        .remove_stale_workspaces()
+        .await
+        .context("the runner refuses to start")?;
+    if removed > 0 {
+        tracing::warn!(
+            removed,
+            "removed workspace workers holding project mounts the file no longer grants"
+        );
+    }
+    Ok(runner)
+}
+
 async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     let ceilings = args.ceilings()?;
     let slots = args.slots_config()?;
@@ -639,29 +773,28 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     }
     .context("the runner refuses to start")?
     .with_workspace_image(workspace_image)
-    .with_workspace_egress_socket(if args.workspace_egress_socket.is_empty() {
+    .with_workspace_egress_socket(if args.host_paths.workspace_egress_socket.is_empty() {
         None
     } else {
-        Some(args.workspace_egress_socket)
+        Some(args.host_paths.workspace_egress_socket)
     })
-    .with_workspace_memory_dir(if args.workspace_memory_dir.is_empty() {
+    .with_workspace_memory_dir(if args.host_paths.workspace_memory_dir.is_empty() {
         None
     } else {
-        Some(args.workspace_memory_dir)
+        Some(args.host_paths.workspace_memory_dir)
     })
-    .with_workspace_gateway_dir(if args.workspace_gateway_dir.is_empty() {
+    .with_workspace_gateway_dir(if args.host_paths.workspace_gateway_dir.is_empty() {
         None
     } else {
-        Some(args.workspace_gateway_dir)
+        Some(args.host_paths.workspace_gateway_dir)
     })
-    .with_workspace_telemetry_dir(if args.workspace_telemetry_dir.is_empty() {
+    .with_workspace_telemetry_dir(if args.host_paths.workspace_telemetry_dir.is_empty() {
         None
     } else {
-        Some(args.workspace_telemetry_dir)
+        Some(args.host_paths.workspace_telemetry_dir)
     })
-    .with_workspace_extras(workspace_extras)
-    .with_project_mounts(project_mounts);
-    log_project_mounts(&runner.project_mounts);
+    .with_workspace_extras(workspace_extras);
+    let runner = settle_project_mounts(runner, project_mounts).await?;
     let runner = Arc::new(runner);
     let listener =
         bind_socket(&args.socket).with_context(|| format!("bind {}", args.socket.display()))?;
@@ -855,7 +988,7 @@ mod tests {
             Some(DEFAULT_WORKSPACE_ROOT),
             "the default root"
         );
-        assert_eq!(args.workspace_source, None, "no source");
+        assert_eq!(args.host_paths.workspace_source, None, "no source");
         assert_eq!(args.wipe_image, None, "no wipe image");
         let slots = args.slots_config().expect("no slots is valid");
         assert!(slots.is_empty(), "a runner as before");

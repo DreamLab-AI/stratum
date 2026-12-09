@@ -37,6 +37,10 @@ fn pm11_a_refused_file_stops_the_runner_before_it_binds_its_socket() {
         .arg(&socket)
         .arg("--project-mounts-file")
         .arg(&file)
+        .args([
+            "--project-mounts-host-file",
+            "/srv/stratum/project-mounts.toml",
+        ])
         .output()
         .expect("the runner runs");
     let stderr = String::from_utf8_lossy(&output.stderr);

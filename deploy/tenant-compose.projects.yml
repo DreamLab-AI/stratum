@@ -18,13 +18,18 @@
 #                                       /run (the rootless daemon keeps its own
 #                                       copy of both and cannot bind a file
 #                                       written there later), root-owned, mode
-#                                       0644 or 0600
+#                                       0644 or 0600, in a directory only root
+#                                       writes. The defaults file also passes
+#                                       it to the runner as
+#                                       --project-mounts-host-file
 #   STRATUM_PROJECT_MOUNTS_RUNNER_PATH  /run/project-mounts/project-mounts.toml,
 #                                       the target below
 #
-# Check the file on the host first, as root:
-#   stratum-runner check-project-mounts --file "$STRATUM_PROJECT_MOUNTS_FILE"
-# The runner, in its container, sees neither the sources nor the file's owner.
+# Check the file on the host first, as root, with the runner's path flags
+# (docs/project-mounts.md, step 2):
+#   stratum-runner check-project-mounts --file "$STRATUM_PROJECT_MOUNTS_FILE" ...
+# The runner, in its container, sees neither the sources nor the file's real
+# owner: it refuses only an owner host root cannot show as.
 
 services:
   runner:

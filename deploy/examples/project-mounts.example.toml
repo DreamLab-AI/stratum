@@ -4,16 +4,24 @@
 #
 # Keep it outside /etc and /run, owned by root, mode 0644 or 0600, and check
 # it on the host before recreating the runner:
-#   stratum-runner check-project-mounts --file /srv/stratum/project-mounts.toml
+#   stratum-runner check-project-mounts --file /srv/stratum/project-mounts.toml \
+#     [the runner's --lease-bridge and --workspace-* path flags]
 #
 # Each [[mount]]:
-#   member       did:nostr: and 64 lower-case hex digits
+#   member       did:nostr: and 64 lower-case hex digits; replace each
+#                placeholder below with the member's key (as written, the
+#                runner refuses this file)
 #   source       an existing host directory: absolute, canonical, no symlink
 #                in any component, no component beginning with "."
 #   destination  optional; defaults to source (git linked worktrees record
 #                host paths, so keep them equal where git is used)
 #   mode         optional; "ro" (the default) or "rw"
-# At most 16 entries per member. No source may lie inside another's.
+# At most 16 entries per member. No source may lie inside another's, and
+# two members may share a source only if both entries are "ro".
+#
+# An "rw" entry lets code in the workspace plant git hooks, git config and
+# build scripts that run as whoever next uses the checkout on the host:
+# read docs/project-mounts.md, "What rw gives the workspace", first.
 
 version = 1
 
@@ -21,17 +29,17 @@ version = 1
 # points into the repository's .git/worktrees/, so both are mounted, at
 # their own paths, read-write.
 [[mount]]
-member = "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+member = "did:nostr:<64 lower-case hex>"
 source = "/srv/projects/example"
 mode = "rw"
 
 [[mount]]
-member = "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+member = "did:nostr:<64 lower-case hex>"
 source = "/srv/projects/example-feature"
 mode = "rw"
 
 # Reference material, read-only, at another path in the workspace.
 [[mount]]
-member = "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+member = "did:nostr:<64 lower-case hex>"
 source = "/srv/reference/datasheets"
 destination = "/mnt/datasheets"

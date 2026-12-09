@@ -180,6 +180,107 @@ impl ProtectedPath {
             },
         }
     }
+
+    /// The path, without a trailing `/`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// What the path is, for messages.
+    pub fn what(&self) -> &'static str {
+        self.what
+    }
+}
+
+/// The file's own host path and its directory, which no source may equal,
+/// lie under or contain: through a writable bind of either, a member could
+/// rewrite the list the next start reads.
+///
+/// ```
+/// use stratum_runner::projects::file_protected;
+///
+/// let paths = file_protected("/srv/stratum/project-mounts.toml");
+/// let paths: Vec<&str> = paths.iter().map(|p| p.path()).collect();
+/// assert_eq!(paths, ["/srv/stratum/project-mounts.toml", "/srv/stratum"]);
+/// ```
+pub fn file_protected(host_file: &str) -> Vec<ProtectedPath> {
+    let mut paths = vec![ProtectedPath::new("the project mounts file", host_file)];
+    if let Some(parent) = Path::new(host_file.trim_end_matches('/')).parent() {
+        let parent = parent.to_string_lossy();
+        if parent.len() > 1 {
+            paths.push(ProtectedPath::new(
+                "the directory of the project mounts file",
+                &parent,
+            ));
+        }
+    }
+    paths
+}
+
+/// The tenant daemon's data root, as its info call reports it
+/// (`DockerRootDir`), as a protected path. Nothing for no answer, an empty
+/// one, `/` or a relative path: none of these names a data root to keep
+/// sources clear of, and `/` would refuse every source.
+///
+/// ```
+/// use stratum_runner::projects::data_root_protected;
+///
+/// assert_eq!(data_root_protected(Some("/srv/docker"))[0].path(), "/srv/docker");
+/// assert!(data_root_protected(Some("/")).is_empty());
+/// ```
+pub fn data_root_protected(root: Option<&str>) -> Vec<ProtectedPath> {
+    match root {
+        Some(root) if root.starts_with('/') && !root.trim_end_matches('/').is_empty() => {
+            vec![ProtectedPath::new("the tenant daemon's data root", root)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The host daemon's configuration file, read by the host check for its
+/// `data-root`.
+pub const HOST_DAEMON_JSON: &str = "/etc/docker/daemon.json";
+
+/// The `data-root` of a Docker daemon configuration file's text, if it
+/// names one.
+///
+/// ```
+/// use stratum_runner::projects::daemon_json_data_root;
+///
+/// assert_eq!(
+///     daemon_json_data_root(r#"{"data-root": "/srv/docker"}"#).as_deref(),
+///     Some("/srv/docker")
+/// );
+/// assert_eq!(daemon_json_data_root("{}"), None);
+/// ```
+pub fn daemon_json_data_root(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    value.get("data-root")?.as_str().map(str::to_owned)
+}
+
+/// The host daemons' state the host check keeps sources clear of: the
+/// default Docker and containerd roots, named explicitly although `/var`
+/// covers them, and the `data-root` of [`HOST_DAEMON_JSON`] if it sets
+/// one. The tenant daemon's own root is the runner's to protect
+/// ([`data_root_protected`]): only that daemon can report it.
+pub fn host_daemon_protected() -> Vec<ProtectedPath> {
+    let mut paths = vec![
+        ProtectedPath::new("the default Docker data root", "/var/lib/docker"),
+        ProtectedPath::new("the default containerd root", "/var/lib/containerd"),
+    ];
+    if let Some(root) = std::fs::read_to_string(HOST_DAEMON_JSON)
+        .ok()
+        .as_deref()
+        .and_then(daemon_json_data_root)
+    {
+        if root.starts_with('/') && !root.trim_end_matches('/').is_empty() {
+            paths.push(ProtectedPath::new(
+                "the data-root of /etc/docker/daemon.json",
+                &root,
+            ));
+        }
+    }
+    paths
 }
 
 /// Why a project mounts file is refused.
@@ -201,9 +302,14 @@ pub enum Problem {
     /// The file is writable by group or others.
     #[error("is writable by group or others; run chmod go-w on it")]
     Writable,
-    /// The file is not owned by root (checked on the host only).
-    #[error("is owned by uid {0}, not root")]
+    /// The file is not owned by root: on the host, any uid but 0; in the
+    /// runner, a uid host root cannot show as ([`check_seen_owner`]).
+    #[error("is owned by uid {0}, which is not root as this process sees it")]
     NotRootOwned(u32),
+    /// An ancestor directory of the file is not owned by root, or is
+    /// writable by group or others (checked on the host only).
+    #[error("has the ancestor directory {0}, which is not root's alone to write")]
+    AncestorNotRootOnly(String),
     /// The file is not UTF-8.
     #[error("is not UTF-8")]
     NotUtf8,
@@ -271,6 +377,13 @@ pub enum Problem {
     /// The source lies under or contains another entry's source.
     #[error("source is nested with entry {0}'s source")]
     NestedSource(usize),
+    /// Another member's entry has the same source, and one of the two is
+    /// `rw`.
+    #[error(
+        "source is also entry {0}'s, of another member, and one of the two is rw; \
+         a writable checkout is one member's"
+    )]
+    SharedReadWrite(usize),
     /// A component of the source does not exist (host check).
     #[error("source component {0} does not exist")]
     Missing(String),
@@ -415,13 +528,14 @@ impl ProjectMounts {
     /// ```
     /// use stratum_runner::projects::{ProjectMode, ProjectMounts};
     ///
-    /// let text = r#"
+    /// # let member = "did:nostr:c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    /// let text = format!(r#"
     ///     version = 1
     ///     [[mount]]
-    ///     member = "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    ///     member = "{member}"
     ///     source = "/srv/projects/example"
-    /// "#;
-    /// let mounts = ProjectMounts::parse(text, "example.toml", &[])?;
+    /// "#);
+    /// let mounts = ProjectMounts::parse(&text, "example.toml", &[])?;
     /// let entry = &mounts.entries()[0];
     /// assert_eq!(entry.destination(), "/srv/projects/example");
     /// assert_eq!(entry.mode(), ProjectMode::ReadOnly);
@@ -509,6 +623,31 @@ impl ProjectMounts {
             .collect()
     }
 
+    /// Checks each source against `protected`, as [`ProjectMounts::parse`]
+    /// does: for paths learnt after the file was read, such as the tenant
+    /// daemon's data root.
+    ///
+    /// # Errors
+    ///
+    /// The first entry whose source equals, lies under or contains one of
+    /// `protected`.
+    pub fn check_protected(&self, protected: &[ProtectedPath]) -> Result<(), ProjectMountsError> {
+        for (index, entry) in self.entries.iter().enumerate() {
+            check_protected_source(&entry.source, protected).map_err(|problem| {
+                ProjectMountsError::new(ErrorDetail {
+                    file: self.file.clone(),
+                    entry: Some(EntryRef {
+                        number: index + 1,
+                        member: shown_member_did(&entry.member),
+                        source: entry.source.clone(),
+                    }),
+                    problem,
+                })
+            })?;
+        }
+        Ok(())
+    }
+
     /// Checks each source on the filesystem this process sees, which must
     /// be the host's: every component exists and is not a symbolic link,
     /// the source is a directory, and it is its own canonical path.
@@ -576,6 +715,123 @@ pub fn check_root_owned(path: &Path) -> Result<(), ProjectMountsError> {
     let meta = std::fs::symlink_metadata(path).map_err(|err| refuse(io_problem(&err)))?;
     if meta.uid() != 0 {
         return Err(refuse(Problem::NotRootOwned(meta.uid())));
+    }
+    Ok(())
+}
+
+/// Whether a file owned by `uid`, as this process sees it, may be host
+/// root's. `uid_map` is the text of `/proc/self/uid_map`; `overflow_uid`
+/// that of `/proc/sys/kernel/overflowuid`, the uid an unmapped owner shows
+/// as.
+///
+/// - **No user namespace** (the identity map, or an empty map): only uid
+///   0, which is root.
+/// - **In a user namespace**, as under a rootless daemon: only the
+///   overflow uid. Host root is never mapped there, so its files show as
+///   the overflow uid. Uid 0 there is the tenant user, and any other uid a
+///   subordinate uid a container (a member's workspace among them) may run
+///   as.
+///
+/// This cannot tell host root from another unmapped host user, and the
+/// overflow uid from a subordinate uid mapped at the same number: the host
+/// check ([`check_root_owned`]) is the authority.
+///
+/// # Errors
+///
+/// [`Problem::NotRootOwned`].
+///
+/// # Examples
+///
+/// ```
+/// use stratum_runner::projects::check_seen_owner;
+///
+/// let rootless = "0 1000 1\n1 100000 65536\n";
+/// assert!(check_seen_owner(65534, rootless, 65534).is_ok());
+/// assert!(check_seen_owner(0, rootless, 65534).is_err());
+/// assert!(check_seen_owner(0, "0 0 4294967295\n", 65534).is_ok());
+/// ```
+pub fn check_seen_owner(uid: u32, uid_map: &str, overflow_uid: u32) -> Result<(), Problem> {
+    let accepted = if is_identity_map(uid_map) {
+        0
+    } else {
+        overflow_uid
+    };
+    if uid == accepted {
+        Ok(())
+    } else {
+        Err(Problem::NotRootOwned(uid))
+    }
+}
+
+/// Whether `uid_map` maps every uid to itself, or is empty (no map to
+/// read): no user namespace.
+fn is_identity_map(uid_map: &str) -> bool {
+    let lines: Vec<Vec<&str>> = uid_map
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .filter(|fields| !fields.is_empty())
+        .collect();
+    match lines.as_slice() {
+        [] => true,
+        [only] => only.as_slice() == ["0", "0", "4294967295"],
+        _ => false,
+    }
+}
+
+/// [`check_seen_owner`] for the file at `path`, as this process sees it.
+///
+/// # Errors
+///
+/// [`Problem::NotRootOwned`], or the file cannot be examined.
+pub fn check_file_seen_owner(
+    path: &Path,
+    uid_map: &str,
+    overflow_uid: u32,
+) -> Result<(), ProjectMountsError> {
+    let refuse = |problem| {
+        ProjectMountsError::new(ErrorDetail {
+            file: path.display().to_string(),
+            entry: None,
+            problem,
+        })
+    };
+    let meta = std::fs::metadata(path).map_err(|err| refuse(io_problem(&err)))?;
+    check_seen_owner(meta.uid(), uid_map, overflow_uid).map_err(refuse)
+}
+
+/// Refuses a file with an ancestor directory that is not root's, or is
+/// writable by group or others: whoever can write a directory on the path
+/// can replace the file. Both the path as given and its canonical path are
+/// walked, so a link on the way is no way round. Only meaningful on the
+/// host.
+///
+/// # Errors
+///
+/// [`Problem::AncestorNotRootOnly`] naming the first such directory, or a
+/// directory cannot be examined.
+pub fn check_ancestors(path: &Path) -> Result<(), ProjectMountsError> {
+    let refuse = |problem| {
+        ProjectMountsError::new(ErrorDetail {
+            file: path.display().to_string(),
+            entry: None,
+            problem,
+        })
+    };
+    let canonical = std::fs::canonicalize(path).map_err(|err| refuse(io_problem(&err)))?;
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .chain(canonical.ancestors().skip(1))
+    {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let meta = std::fs::metadata(dir).map_err(|err| refuse(io_problem(&err)))?;
+        if meta.uid() != 0 || meta.permissions().mode() & 0o022 != 0 {
+            return Err(refuse(Problem::AncestorNotRootOnly(
+                dir.display().to_string(),
+            )));
+        }
     }
     Ok(())
 }
@@ -689,6 +945,10 @@ fn check_source(source: &str, protected: &[ProtectedPath]) -> Result<(), Problem
     {
         return Err(Problem::SourceHidden);
     }
+    check_protected_source(source, protected)
+}
+
+fn check_protected_source(source: &str, protected: &[ProtectedPath]) -> Result<(), Problem> {
     for guarded in protected {
         if let Some(relation) = relation(source, &guarded.path) {
             return Err(Problem::SourceProtected {
@@ -734,6 +994,15 @@ fn check_against(entry: &ProjectMount, earlier: &[ProjectMount]) -> Result<(), P
         // redirect the inner bind the next time it is made.
         if other.source != entry.source && relation(&entry.source, &other.source).is_some() {
             return Err(Problem::NestedSource(number));
+        }
+        // A writable checkout shared by two members lets either plant a
+        // git hook or build script that runs in the other's workspace, with
+        // the other's slot, credentials and sockets.
+        if other.member != entry.member
+            && other.source == entry.source
+            && (other.mode == ProjectMode::ReadWrite || entry.mode == ProjectMode::ReadWrite)
+        {
+            return Err(Problem::SharedReadWrite(number));
         }
     }
     Ok(())

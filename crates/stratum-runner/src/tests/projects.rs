@@ -6,11 +6,12 @@ use std::os::unix::fs::PermissionsExt as _;
 
 use super::{did, image, node};
 use crate::backend::{BindOptions, ContainerSpec};
-use crate::cli::ServeArgs;
+use crate::cli::{CheckProjectMountsArgs, ServeArgs};
 use crate::profile::{oneoff_spec, workspace_spec, OneOffSources, WorkspaceSockets};
 use crate::projects::{
-    check_root_owned, check_source_on_disk, Problem, ProjectMode, ProjectMounts, ProtectedPath,
-    MAX_FILE_BYTES, RESERVED_DESTINATIONS,
+    check_ancestors, check_file_seen_owner, check_root_owned, check_seen_owner,
+    check_source_on_disk, daemon_json_data_root, data_root_protected, Problem, ProjectMode,
+    ProjectMounts, ProtectedPath, MAX_FILE_BYTES, RESERVED_DESTINATIONS,
 };
 use crate::validate::Ceilings;
 use crate::wipe::MemberDir;
@@ -607,9 +608,9 @@ fn pm9_per_member_limits_duplicates_and_nesting() {
 }
 
 /// PM10: a source strictly inside another entry's source is refused, for
-/// any member; two members may name the same source.
+/// any member; two members may name the same source read-only.
 #[test]
-fn pm10_nested_sources_are_refused_and_shared_sources_allowed() {
+fn pm10_nested_sources_are_refused_and_shared_read_only_sources_allowed() {
     for (first, second) in [
         ((2, "/srv/projects"), (3, "/srv/projects/example")),
         ((2, "/srv/projects/example"), (3, "/srv/projects")),
@@ -627,11 +628,234 @@ fn pm10_nested_sources_are_refused_and_shared_sources_allowed() {
         );
     }
     let shared = parse(&file(&[
-        entry(&member(2), "/srv/projects/example", "mode = \"rw\""),
+        entry(&member(2), "/srv/projects/example", "mode = \"ro\""),
         entry(&member(3), "/srv/projects/example", ""),
     ]))
-    .expect("two members, one checkout");
+    .expect("two members, one checkout, read-only");
     assert_eq!(shared.member_count(), 2);
+}
+
+/// PM27: two members may not share a source when either entry is `rw`,
+/// in either order.
+#[test]
+fn pm27_a_source_shared_by_two_members_is_refused_when_either_is_rw() {
+    for (first, second) in [("rw", "ro"), ("ro", "rw"), ("rw", "rw"), ("rw", "")] {
+        let err = parse(&file(&[
+            entry(
+                &member(2),
+                "/srv/projects/example",
+                &format!("mode = \"{first}\""),
+            ),
+            entry(
+                &member(3),
+                "/srv/projects/example",
+                &if second.is_empty() {
+                    String::new()
+                } else {
+                    format!("mode = \"{second}\"")
+                },
+            ),
+        ]))
+        .expect_err("a shared writable checkout");
+        assert_eq!(
+            (err.problem(), err.entry()),
+            (&Problem::SharedReadWrite(1), Some(2)),
+            "{first} {second}"
+        );
+    }
+}
+
+/// PM28: the owner the runner sees must be one host root may show as:
+/// uid 0 without a user namespace, the overflow uid within one.
+#[test]
+fn pm28_the_runner_refuses_a_file_root_may_not_own() {
+    let identity = "         0          0 4294967295\n";
+    let rootless = "         0       1000          1\n         1     100000      65536\n";
+    assert_eq!(check_seen_owner(0, identity, 65534), Ok(()));
+    for uid in [1000, 65532, 65534] {
+        assert_eq!(
+            check_seen_owner(uid, identity, 65534),
+            Err(Problem::NotRootOwned(uid)),
+            "identity map, uid {uid}"
+        );
+    }
+    assert_eq!(check_seen_owner(65534, rootless, 65534), Ok(()));
+    for uid in [0, 1, 65532, 1000] {
+        assert_eq!(
+            check_seen_owner(uid, rootless, 65534),
+            Err(Problem::NotRootOwned(uid)),
+            "user namespace, uid {uid}"
+        );
+    }
+    // Another overflow uid configured on the host.
+    assert_eq!(check_seen_owner(4242, rootless, 4242), Ok(()));
+    // An empty or unreadable map is treated as no user namespace.
+    assert_eq!(check_seen_owner(0, "", 65534), Ok(()));
+    assert_eq!(
+        check_seen_owner(65534, "", 65534),
+        Err(Problem::NotRootOwned(65534))
+    );
+
+    // The file as the runner reads it: this test's own file is not root's
+    // unless the test runs as root.
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("project-mounts.toml");
+    fs::write(&path, b"version = 1\n").expect("writes");
+    let mine = rustix::process::getuid().as_raw();
+    let err = check_file_seen_owner(&path, identity, 65534);
+    if mine == 0 {
+        err.expect("root's file");
+    } else {
+        let err = err.expect_err("not root's");
+        assert_eq!(err.problem(), &Problem::NotRootOwned(mine));
+        assert!(err.to_string().contains("project-mounts.toml"), "{err}");
+    }
+}
+
+fn serve_args(extra: &[&str]) -> ServeArgs {
+    let node = node().to_string();
+    let mut argv = vec![
+        "t",
+        "--node",
+        &node,
+        "--lease-bridge",
+        "/srv/stratum/bridges/node/lease",
+    ];
+    argv.extend_from_slice(extra);
+    <ServeArgs as clap::Args>::augment_args(clap::Command::new("t"))
+        .try_get_matches_from(argv)
+        .and_then(|matches| <ServeArgs as clap::FromArgMatches>::from_arg_matches(&matches))
+        .expect("parses")
+}
+
+/// PM29: the runner protects the file's host path and its directory, and
+/// needs that path whenever it reads a file; the host check protects the
+/// same paths, from the same flags, read by the same code.
+#[test]
+fn pm29_the_file_and_its_directory_are_protected() {
+    let args = serve_args(&[
+        "--project-mounts-host-file",
+        "/srv/stratum/config/project-mounts.toml",
+        "--workspace-cache-root",
+        "/srv/stratum/cache",
+    ]);
+    let guarded = args.protected_host_paths();
+    for source in [
+        "/srv/stratum/config",
+        "/srv/stratum/config/project-mounts.toml",
+        "/srv/stratum",
+    ] {
+        let found = ProjectMounts::parse(&file(&[entry(&member(2), source, "")]), "t", &guarded)
+            .expect_err(source);
+        assert!(
+            matches!(found.problem(), Problem::SourceProtected { .. }),
+            "{source}: {found}"
+        );
+    }
+    ProjectMounts::parse(
+        &file(&[entry(&member(2), "/srv/projects/example", "")]),
+        "t",
+        &guarded,
+    )
+    .expect("an unrelated source");
+
+    // A file without its host path is refused before it is read.
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("project-mounts.toml");
+    fs::write(&path, file(&[entry(&member(2), "/srv/projects/a", "")])).expect("writes");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("mode");
+    let without = serve_args(&["--project-mounts-file", path.to_str().expect("utf-8")]);
+    let message = format!("{:#}", without.project_mounts().expect_err("refused"));
+    assert!(message.contains("--project-mounts-host-file"), "{message}");
+    let relative = serve_args(&[
+        "--project-mounts-file",
+        path.to_str().expect("utf-8"),
+        "--project-mounts-host-file",
+        "project-mounts.toml",
+    ]);
+    let message = format!("{:#}", relative.project_mounts().expect_err("refused"));
+    assert!(message.contains("absolute"), "{message}");
+
+    // The host check: the same flags give the same protected paths, plus
+    // the file and its directory, whether or not the flags are given.
+    let check = <CheckProjectMountsArgs as clap::Args>::augment_args(clap::Command::new("t"))
+        .try_get_matches_from([
+            "t",
+            "--file",
+            "/srv/stratum/config/project-mounts.toml",
+            "--lease-bridge",
+            "/srv/stratum/bridges/node/lease",
+            "--workspace-cache-root",
+            "/srv/stratum/cache",
+        ])
+        .and_then(|m| <CheckProjectMountsArgs as clap::FromArgMatches>::from_arg_matches(&m))
+        .expect("parses");
+    let host: Vec<String> = check
+        .protected()
+        .iter()
+        .map(|p| p.path().to_owned())
+        .collect();
+    for path in guarded.iter().map(|p| p.path().to_owned()) {
+        assert!(host.contains(&path), "{path} in {host:?}");
+    }
+    let bare = <CheckProjectMountsArgs as clap::Args>::augment_args(clap::Command::new("t"))
+        .try_get_matches_from(["t", "--file", "/srv/stratum/project-mounts.toml"])
+        .and_then(|m| <CheckProjectMountsArgs as clap::FromArgMatches>::from_arg_matches(&m))
+        .expect("parses");
+    let host: Vec<String> = bare
+        .protected()
+        .iter()
+        .map(|p| p.path().to_owned())
+        .collect();
+    for path in [
+        "/srv/stratum/project-mounts.toml",
+        "/srv/stratum",
+        "/var/lib/docker",
+        "/var/lib/containerd",
+    ] {
+        assert!(host.iter().any(|p| p == path), "{path} in {host:?}");
+    }
+}
+
+/// PM30: the tenant daemon's data root is protected; an empty or `/`
+/// answer is ignored. The host check reads `data-root` from the host
+/// daemon's configuration.
+#[test]
+fn pm30_the_daemon_data_root_is_protected() {
+    let mounts = parse(&file(&[
+        entry(&member(2), "/srv/projects/example", ""),
+        entry(&member(3), "/srv/tenant/work", ""),
+    ]))
+    .expect("valid");
+    for (root, refused_entry) in [
+        ("/srv/tenant/work/.local/share/docker", Some(2)),
+        ("/srv/tenant", Some(2)),
+        ("/srv/projects/example", Some(1)),
+        ("/srv/docker", None),
+    ] {
+        let found = mounts.check_protected(&data_root_protected(Some(root)));
+        match refused_entry {
+            None => found.expect(root),
+            Some(number) => {
+                let err = found.expect_err(root);
+                assert_eq!(err.entry(), Some(number), "{root}");
+                assert!(
+                    matches!(err.problem(), Problem::SourceProtected { .. }),
+                    "{root}: {err}"
+                );
+            }
+        }
+    }
+    for ignored in [None, Some(""), Some("/"), Some("relative/docker")] {
+        assert!(data_root_protected(ignored).is_empty(), "{ignored:?}");
+    }
+    assert_eq!(
+        daemon_json_data_root(r#"{"data-root": "/srv/docker", "log-driver": "journald"}"#),
+        Some("/srv/docker".to_owned())
+    );
+    for none in ["{}", "not json", r#"{"data-root": 3}"#, ""] {
+        assert_eq!(daemon_json_data_root(none), None, "{none}");
+    }
 }
 
 /// PM11: a refusal names the file, the entry's number, its member and its
@@ -676,6 +900,8 @@ fn pm11_a_refusal_names_the_file_entry_member_and_source() {
             "/srv/stratum/bridges/node/lease",
             "--project-mounts-file",
             path.to_str().expect("utf-8"),
+            "--project-mounts-host-file",
+            "/srv/stratum/project-mounts.toml",
         ])
         .and_then(|matches| <ServeArgs as clap::FromArgMatches>::from_arg_matches(&matches))
         .expect("parses");
@@ -735,6 +961,20 @@ fn pm20_the_host_check_examines_each_source() {
         let err = check_root_owned(&owned).expect_err("not root's");
         assert!(matches!(err.problem(), Problem::NotRootOwned(_)), "{err}");
     }
+    // Every ancestor directory of the file must be root's and not writable
+    // by group or others: a temporary directory is neither.
+    let err = check_ancestors(&owned).expect_err("a temporary directory's file");
+    assert!(
+        matches!(err.problem(), Problem::AncestorNotRootOnly(_)),
+        "{err}"
+    );
+    // A directory tree root keeps to itself passes.
+    let system = std::path::Path::new("/usr/bin/env");
+    if fs::symlink_metadata("/usr")
+        .is_ok_and(|meta| std::os::unix::fs::MetadataExt::uid(&meta) == 0)
+    {
+        check_ancestors(system).expect("/usr and / are root's");
+    }
     // An empty list passes the source check.
     ProjectMounts::default()
         .check_sources()
@@ -745,7 +985,20 @@ fn pm20_the_host_check_examines_each_source() {
 #[test]
 fn pm2_the_deploy_example_is_a_valid_file() {
     let text = include_str!("../../../../deploy/examples/project-mounts.example.toml");
-    let mounts = parse(text).expect("the example is valid");
+    // The example names no real key: copied as it is, it is refused.
+    assert!(
+        !text.contains("79be667ef9dcbbac"),
+        "the example member is a placeholder, not the generator point"
+    );
+    assert!(
+        matches!(
+            parse(text).map_err(|err| err.problem().clone()),
+            Err(Problem::Member)
+        ),
+        "the placeholder is refused as it stands"
+    );
+    let text = text.replace("did:nostr:<64 lower-case hex>", &member(2));
+    let mounts = parse(&text).expect("the example is valid with a member filled in");
     assert_eq!(mounts.len(), 3);
     assert_eq!(mounts.entries()[2].destination(), "/mnt/datasheets");
 }

@@ -2341,7 +2341,8 @@ fn the_floor_override_adds_one_read_only_mount_from_a_variable() {
 }
 
 /// PM21 (D17): the project mounts file reaches the runner as one flag from
-/// a variable that is off when unset, and the projects override adds one
+/// a variable that is off when unset, with its host path as a second
+/// (PM29), and the projects override adds one
 /// read-only bind of the file from a variable with no default, restating
 /// no command. No other file names the project mounts.
 #[test]
@@ -2355,8 +2356,12 @@ fn pm21_the_project_mounts_file_is_one_flag_and_one_read_only_runner_mount() {
         .collect();
     assert_eq!(
         flags,
-        ["--project-mounts-file=${STRATUM_PROJECT_MOUNTS_RUNNER_PATH:-}"],
-        "one flag, empty (off) unless the variable is set"
+        [
+            "--project-mounts-file=${STRATUM_PROJECT_MOUNTS_RUNNER_PATH:-}",
+            "--project-mounts-host-file=${STRATUM_PROJECT_MOUNTS_FILE:-}",
+        ],
+        "the file as the runner sees it and its host path (PM29), both empty \
+         (off) unless the variables are set"
     );
 
     let text = deploy_file("tenant-compose.projects.yml");
