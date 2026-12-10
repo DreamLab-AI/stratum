@@ -26,7 +26,7 @@ pub(crate) const ORIGIN: &str = "https://stratum.test";
 pub(crate) const AUTHORITY: &str = "stratum.test";
 
 /// The pod server version the controller pins.
-pub(crate) const POD_VERSION: &str = "0.5.0-alpha.26";
+pub(crate) const POD_VERSION: &str = "0.5.0-alpha.28";
 
 /// Polls `check` every 50 ms until it returns `Some`, or panics naming
 /// `what` once `timeout` has passed.

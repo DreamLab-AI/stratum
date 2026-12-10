@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.16 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.17 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -16,7 +16,7 @@ All commands run from the repository root. `stratum` is the client: install it w
 | `node` | `stratum-node` (`stratumd`, `stratum-signer` for `keymove`, `stratum`) | The state volume (store, bootstrap token, backups — no private keys). The control directory (pod admin key). Read-only access to `signer-admin` and `pods`. | `127.0.0.1:7460` on the host: the administrator API and setup page. Two Unix sockets in `run`, for the gate. |
 | `signer` | `stratum-signer` (`stratum-signer` alone) | The `keys` volume (version 2 keystore: node key, application keys, export recipients). Creates `signer-admin.sock` and `signer-app.sock`. | No network (`network_mode: none`); Unix sockets only. |
 | `gate` | `stratum-gate` | Nothing durable: no key, no database, no state. Mounts only `run` read-only. | `127.0.0.1:7461` on the host (members), the listener bound to the gate's `gate-edge` address alone through the alias `gate-member-listener`; and port 7462 on internal `proxy-gate` only (applications; not published), bound to the gate's address on that network through the alias `gate-proxy-listener`. |
-| `pod` | `stratum-pod` (`stratum-pod-launch`, `solid-pod-rs-server` 0.5.0-alpha.26) | The pod data volume. Read-only access to the control directory. | Port 3000 on `gate-pod` and `node-pod` only. Nothing is published, and neither network has a route out. |
+| `pod` | `stratum-pod` (`stratum-pod-launch`, `solid-pod-rs-server` 0.5.0-alpha.28) | The pod data volume. Read-only access to the control directory. | Port 3000 on `gate-pod` and `node-pod` only. Nothing is published, and neither network has a route out. |
 | `proxy` (3b-2) | `stratum-pod-proxy` (`stratum-pod-proxy` alone, no `VOLUME`) | Nothing durable. Read-only access to `signer-app` (it asks the signer to sign) and `proxy-run` (the controller's `proxy.sock`). The lease bridge, read-write: one directory and socket per lease. | `proxy-gate` only, as a client of the gate's proxy listener. It does not mount `run`, so it cannot reach `gate.sock`. |
 | `runner` (3b-2, tenant project) | `stratum-runner` | Nothing durable. The tenant daemon's socket, the runner bridge (read-write) and the tenant user manager's container slice of the cgroup tree (read-only). Runs as container UID 0, which is the tenant daemon user on the host. | No network (`network_mode: none`); `runner.sock` in the runner bridge only. |
 | `restore` | `stratum-node` | Runs `stratumd restore` once, with no network, installing `state`, `keys` and `pods`. Behind the `restore` profile. | — |
@@ -127,6 +127,17 @@ curl -s http://127.0.0.1:7460/readyz
 ```
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
+
+## Upgrading from `0.1.0-alpha.16`
+
+`0.1.0-alpha.17` moves the pinned pod server and carries three small changes. The store (schema 7, no migration), the settings, the node's public configuration hash, the protocol and the published crates' interfaces do not change. **No member action is needed.** Upgrade the node project and the tenant project as before, the gate side first.
+
+- **The pinned pod server is `solid-pod-rs-server` 0.5.0-alpha.28** (it was 0.5.0-alpha.26). The controller pins the exact version, so `/readyz` reports the pod as degraded until the `pod` image is the new one: bring the images up together. The archive's SHA-256 in `deploy/solid-pod-rs-server.sha256` equals the checksum in the crates.io index.
+- **A stricter key-case rule.** alpha.28 refuses a NIP-98 event whose `pubkey`, `id` or `sig` is not lower-case hex. Stratum's own client and signer already write lower-case hex, and the end-to-end suite against the real alpha.28 server passes, so members see no change. A third-party client that signs requests for a pod with upper-case hex is now refused by the pod server and must send lower case.
+- **The profile card address.** The web page offers the card's public address only once the card exists.
+- **`p521` 0.14.1** replaces 0.14.0, which was yanked (RUSTSEC-2026-0662).
+- **Not in any image:** an RVF export sidecar (`sidecars/stratum-rvf`) is added to the repository as a workspace of its own. It is off by default and nothing starts it.
+- **Rollback.** The store is unchanged, so bringing the alpha.16 images back works, and with them pod server alpha.26. Nothing a member stores depends on the new pod server.
 
 ## Upgrading from `0.1.0-alpha.15`
 
