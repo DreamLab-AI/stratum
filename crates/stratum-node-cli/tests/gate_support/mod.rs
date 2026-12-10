@@ -245,6 +245,25 @@ pub struct Apps {
     pub consents: Vec<Json>,
     /// Every cleanup body received, parsed.
     pub cleanups: Vec<Json>,
+    /// The scripted secrets of Step 4f, slice 2.
+    pub secrets: SecretsScript,
+}
+
+/// What the scripted controller says and keeps of secrets: the recipient it
+/// states and the node-signed event over it (the test builds both), the
+/// state of each secret, and every set and delete body received.
+#[derive(Default)]
+pub struct SecretsScript {
+    /// The recipient the answer states; empty answers 503.
+    pub recipient: String,
+    /// The node's signed event over it, as JSON.
+    pub recipient_event: Json,
+    /// Secret name → state (`set`, `missing`); absent is `unset`.
+    pub states: BTreeMap<String, String>,
+    /// Every `POST …/secret` body received, parsed.
+    pub sets: Vec<Json>,
+    /// Every `POST …/secret-delete` body received, parsed.
+    pub deletes: Vec<Json>,
 }
 
 /// One installation of the scripted controller.
@@ -1263,6 +1282,37 @@ fn tenant(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
             };
             ok_json(&json!({"installation": id, "jobs": inst.jobs}))
         }
+        ("GET", ["installations", id, "secrets"]) => {
+            let script = &st.apps.secrets;
+            let (recipient, event, states) = (
+                script.recipient.clone(),
+                script.recipient_event.clone(),
+                script.states.clone(),
+            );
+            let Some(inst) = owned(st, id, signer) else {
+                return envelope(404, "not_found", "no such installation");
+            };
+            if recipient.is_empty() {
+                return envelope(503, "signer_unavailable", "no recipient");
+            }
+            let secrets: Vec<Json> = inst
+                .manifest
+                .secrets
+                .iter()
+                .map(|declared| {
+                    json!({
+                        "name": declared.name,
+                        "required": declared.required,
+                        "state": states.get(&declared.name).map_or("unset", String::as_str),
+                    })
+                })
+                .collect();
+            ok_json(&json!({
+                "secrets": secrets,
+                "recipient": recipient,
+                "recipient_event": event,
+            }))
+        }
         _ => envelope(404, "not_found", "no such route"),
     }
 }
@@ -1436,6 +1486,36 @@ fn tenant_post(
                     inst.view["schedule"]["rev"] =
                         json!(inst.view["schedule"]["rev"].as_u64().unwrap_or(1) + 1);
                     ok_json(&json!({"schedule": inst.view["schedule"]}))
+                }
+                "secret" | "secret-delete" => {
+                    // Step 4f, slice 2: set or delete a secret.
+                    if body["node"] != json!(st_node) {
+                        return envelope(403, "forbidden", "request names another node");
+                    }
+                    let name = body["name"].as_str().unwrap_or_default().to_owned();
+                    let declared = inst
+                        .manifest
+                        .secrets
+                        .iter()
+                        .find(|s| s.name == name)
+                        .map(|s| (s.name.clone(), s.required));
+                    let Some((declared_name, required)) = declared else {
+                        return envelope(400, "secret_undeclared", "not declared");
+                    };
+                    let view = |state: &str| {
+                        json!({"secret": {
+                            "name": declared_name, "required": required, "state": state,
+                        }})
+                    };
+                    if *action == "secret" {
+                        st.apps.secrets.sets.push(body.clone());
+                        st.apps.secrets.states.insert(name, "set".to_owned());
+                        ok_json(&view("set"))
+                    } else {
+                        st.apps.secrets.deletes.push(body.clone());
+                        st.apps.secrets.states.remove(&name);
+                        ok_json(&view("unset"))
+                    }
                 }
                 "run" => {
                     // Step 4f: without a period, the current minute of a

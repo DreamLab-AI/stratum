@@ -319,7 +319,8 @@ impl Session {
                 options.name,
                 value.len()
             ))?;
-            output.line(SECRET_STATEMENT)?;
+            // On standard error, so that it is read under --json too.
+            output.note(SECRET_STATEMENT)?;
             if !self.confirmed(
                 &format!(
                     "set secret {} of installation {installation}?",
@@ -331,10 +332,6 @@ impl Session {
             }
             let value_age = encrypt(&listed.recipient, &value)?;
             drop(value);
-            tenant.note_operation(
-                &operation,
-                &format!(" --file/stdin (same value) {}", options.name),
-            )?;
             let body = to_body(&SetSecretRequest {
                 node,
                 name: options.name.clone(),
