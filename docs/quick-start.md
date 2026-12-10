@@ -189,9 +189,10 @@ Without a container (Rust 1.89 or later):
 
 ```sh
 cargo build --release
-mkdir -p -m 700 ./keys ./run
+mkdir -p -m 700 ./keys ./secrets ./run
 ./target/release/stratum-signer serve \
   --keys ./keys \
+  --secrets ./secrets \
   --admin-socket ./run/signer-admin.sock \
   --app-socket ./run/signer-app.sock &
 ./target/release/stratumd serve \

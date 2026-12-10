@@ -2,7 +2,7 @@
 
 A member can install an application to run at stated times: every day at 06:30, every five minutes, on the first of the month. The node makes one job for each time, runs at most the latest one it missed, never runs two jobs of one installation at once, and shares its job slots between members.
 
-**Status: released in `0.1.0-alpha.13`; run on a host in part** ([record](evidence/step-4/step-4f-slice-1-host-run.md)). This is the first slice of [Step 4f](design/roadmap.md). An upgrade in place, an hour of two members' five-minute schedules, downtime and a suspension have been run on a real node; three members sharing two job slots and a clock set back are checked only by automated tests. The [contract](expectations/step-4f.md) lists every case. Secrets and network egress for jobs are later slices and are not built.
+**Status of schedules: released in `0.1.0-alpha.13`; run on a host in part** ([record](evidence/step-4/step-4f-slice-1-host-run.md)). This is the first slice of [Step 4f](design/roadmap.md). An upgrade in place, an hour of two members' five-minute schedules, downtime and a suspension have been run on a real node; three members sharing two job slots and a clock set back are checked only by automated tests. The [contract](expectations/step-4f.md) lists every case. Secrets and network egress for jobs are later slices and are not built.
 
 ## What a schedule is, and what it is not
 
@@ -155,3 +155,80 @@ The worst case one member can impose at the defaults is 16 installations every 3
 ### Upgrading
 
 See [the deployment notes](../deploy/README.md). The store moves to schema 7, one way: take a backup first.
+
+
+## Secrets
+
+**Status: built, not released, not run on a host.** This is the second slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease) (SJ45 to SJ72). A job often needs a credential for a service outside the node: an API token, a password. A member sets one for an installation; the node's signer holds it; a running job is given it once.
+
+### The one thing to read first
+
+**The node's operator can read every secret.** They hold root on the host: they read the signer's volume (its identity and the records), the memory of the job that is given a secret, and every backup of the volume. Stratum does not stop that. What it does is narrower: the gate, the tunnel that carries your request, and the node's controller see only an encrypted value, and the controller cannot plant or swap one because it cannot sign as you. And an application that is given a secret can send it anywhere it can reach, or write it into your pod or its result; Stratum cannot recall it. If you doubt an application, rotate the credential at the service it belongs to.
+
+### For an application's author
+
+Declare the secrets the application uses in the manifest, at most eight:
+
+```json
+"secrets": [
+  {"name": "api_token", "required": true, "description": "the report API"},
+  {"name": "proxy_password"}
+]
+```
+
+A name is a lower-case letter then up to 31 lower-case letters, digits or underscores, and unique. `required` defaults to false. A required secret that is not set fails the job at once, before it has a lease or a container, with the outcome `secret_missing`. A job asks its lease socket:
+
+```
+GET /_lease/v1/secrets/api_token      Authorization: Bearer <the lease secret>
+```
+
+The answer is the value, with `Content-Type: application/octet-stream`. It is given **once per lease and name**: a second ask is 409 `secret_released`, so a job keeps what it was given. 404 means the name is not declared or has no value; 503 `lease_starting` means the lease has not started. It is never an environment variable (the container's configuration is readable on the tenant daemon) and never in the image. In Rust, `LeaseClient::secret(name)` of `stratum-node-sdk` does it and clears the buffer when dropped.
+
+### For a member
+
+```sh
+stratum app secret list 0123456789abcdef0123456789abcdef --origin https://stratum.example --connect 127.0.0.1:7461
+printf '%s' "$TOKEN" | stratum app secret set 0123456789abcdef0123456789abcdef api_token --origin https://stratum.example --connect 127.0.0.1:7461
+stratum app secret set 0123456789abcdef0123456789abcdef api_token --file token.txt --yes --origin https://stratum.example --connect 127.0.0.1:7461
+stratum app secret delete 0123456789abcdef0123456789abcdef api_token --origin https://stratum.example --connect 127.0.0.1:7461
+```
+
+`list` shows each declared secret as `set`, `unset` or `missing`, with the manifest's words, and **exits 66** while a required one has no value. A value is 1 to 4,096 bytes, read from `--file` or standard input **exactly as it is**, so a trailing newline from `echo` is part of it (use `printf '%s'`). It is never an argument. `set` encrypts it on your machine with `age` to a post-quantum recipient that only the node's signer holds, after checking the node key's signature over that recipient against the node's key; a signature that does not verify is exit 65, and nothing is sent. It prints the statement above and asks unless `--yes`.
+
+- **Rotation** is another `set`. It applies from the next job; a job already running keeps what it was given. A request signed before the one stored is refused (409 `secret_stale`): set it again.
+- **`delete`** removes it. A job that requires it then fails `secret_missing` until it is set again.
+- **After a restore** every secret is `missing` (below). Set each again.
+- **Exit codes**: 65 for a refusal (`secret_undeclared`, `secret_invalid`, `secret_stale`, a recipient that does not verify, a name the application does not declare), 66 for `list` with a required secret missing, 64 for a name outside the grammar or a value outside 1 to 4,096 bytes (nothing is sent).
+
+### For the administrator
+
+- **Deploy**: the signer needs the new `secrets` volume. `deploy/compose.yml` has it; see [the deployment notes](../deploy/README.md) before upgrading.
+- **Backups carry no secret values.** After a restore onto a node whose signer holds none, the controller marks each secret it had as set `missing` and writes `secret.lost`; members set them again. This is deliberate: a credential in a stolen backup is live at a third party, and the node cannot revoke it. An in-place restore where the `secrets` volume survives and the keys keep their public keys leaves the secrets live; that has not been run.
+- **What the audit log holds**:
+
+| Record | When |
+|---|---|
+| `secret.set` | The owner set or replaced a secret: its name and the identifier of the request. Also `reason: reconciled` when the controller found one the signer holds that its store did not know (a crash between the two) |
+| `secret.deleted` | The owner deleted one |
+| `secret.released` | A running job asked for a secret and the controller allowed the signer to be asked. **Written before the signer is asked**, so the log can say a secret was released that the signer then refused, and never the other way |
+| `secret.lost` | The signer no longer holds a secret the store recorded as set |
+| `job.failed` with `reason: secret_missing` | A job's manifest requires a secret that was not set; it had no lease and no container |
+
+No record carries a value, a ciphertext or any part of one.
+
+### What is and is not defended
+
+| Adversary | Defended | Not defended |
+|---|---|---|
+| The gate, the tunnel provider and the controller process | They see the encrypted value only. The signer verifies the member's signature itself, so a compromised controller cannot plant or replace a value | A compromised controller can delete a member's secret (a denial of service), open a window for a lease of its own making, and have an installation's secrets released to a container of any image already on the tenant daemon: the runner checks that an image is present, not whose it is |
+| A member | Cannot set or read another member's secret, or one the manifest does not declare; a value over 4,096 bytes or a malformed file is refused | |
+| A malicious application | Is given only its own installation's declared secrets, once per lease, only while its lease runs, and every release is audited | It can send what it was given anywhere it can reach, or write it into the member's pod. The remedy is rotating the credential |
+| The operator | Nothing | Root reads the signer's identity and records and the memory of a running job |
+
+### Limits
+
+- A value is 1 to 4,096 bytes. The signer's request bound of 16 KiB is wider than that needs: measured, a 4,096-byte value makes an 8,914-byte request, and the signer reads requests up to a value of about 9,700 bytes before it answers 413. The measurement is in the contract.
+- Eight secrets per application.
+- The signer keeps, in memory, the time of the last request for a deleted secret, so the request just replaced cannot be replayed in its minute. After a signer restart the 60 seconds of the signature are the only limit.
+- A restart of the signer closes every window until the controller reopens them, and forgets which secrets a lease was given: a secret may be given a second time in that lease. Two `secret.released` records for one lease and name show it.
+- Nothing here runs on a host. The `secrets` volume's ownership, an in-place restore, a real job in a real container reading a secret, and the largest value through the real tunnel are open cases (SJ70 to SJ72).

@@ -110,3 +110,14 @@ Contract: [forum tier](../expectations/forum-tier.md), FT31 to FT39, FT72 and FT
 
 - **`Store::issue_steward_invitation`** issues an invitation for a steward through the administrator's issue path, with the steward as the invitation's issuer and the audit record's actor (`via: steward`). In the one immediate transaction, after the replay check: the subject must not be the steward's own key (`InvitationError::SelfInvitation`), a key whose membership the administrator ended, `removed` or `cancelled` (`InvitationError::SubjectRemoved`, whatever pod data is left: member rows are never deleted, so the store always knows), or a member in any other state (`InvitationError::SubjectIsMember`); then the expiry and identifier, then the free capacity (`InvitationError::NoCapacity`: members holding a slot plus issued, unexpired invitations from any issuer must be fewer than `max_tenants`), then the workspace check. Nothing is written on a refusal. The administrator's own issue is held to none of the steward rules.
 
+
+## Step 4f additions: secrets (slice 2)
+
+Contract: [Step 4f, slice 2](../expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease). Built; not run on a host. Tests: `cargo test -p stratum-store --test acceptance secret_records migration_v8`.
+
+Schema 8 adds `installation_secret (installation_id, name, state, event_id, set_at, updated_at)`: the state is `set`, `missing` or `deleted`; **no value, no ciphertext, no signature**. A file at schema 1 to 7 is migrated on open in the one transaction (no downgrade). Code that told an older read-only file apart now compares with schema 7, not the current version, so a schema 7 file is read as it is.
+
+- `record_secret_set` / `record_secret_deleted`: the owner's change, after the signer answered, with `secret.set` / `secret.deleted`, the replay check and the stored response in one transaction.
+- `record_secret_release(lease, name, now, declares)`: re-checks in one transaction that the lease is `started`, its job running, its installation and owner `active` in the lease's generation, its key enabled, its application not disabled and its deadline not past, and that the manifest declares the name; then writes `secret.released`. Called **before** the signer is asked.
+- `reconcile_secrets(held, now)`: marks a row that says `set` for a secret the signer does not hold `missing` (`secret.lost`), and adopts a secret the signer holds that no row says is set (`secret.set`, reason `reconciled`).
+- `fail_job_secret_missing`: `pending → failed`, outcome `secret_missing`, no lease. `secret.set`, `secret.deleted`, `secret.released` and `secret.lost` are reserved audit names.

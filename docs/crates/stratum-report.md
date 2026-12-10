@@ -80,3 +80,7 @@ Every failed call is reported as `{"message", "kind", "os_error", "errno"}`: Rus
 - `workspace-fill` holds 1 MiB and writes through the page cache; the count is of bytes the kernel accepted, synced before it is reported when no write was refused.
 - The second pause flag, between the write and the result, is not in the contract; it exists for the test that restarts the proxy before a result is reported.
 - The contract gives the report no exit codes beyond "exits 0"; 2 and 3 are the build's choice.
+
+## Step 4f additions: secrets (slice 2)
+
+`stratum-probe secret --name <name>` asks the lease socket for one secret, once and with no retry, and reports the status and, for a 200, the value's length and SHA-256, never the value. In plan mode (`["secret","--name","api_token"]`) it is how the end-to-end tests see what a lease was given.

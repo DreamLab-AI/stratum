@@ -62,3 +62,7 @@ The result route needs the lease (claimed, started or ended) and the secret, a `
 - The result route does not compare the secret hash a second time after the body, as the pod route does.
 - The start-up sweep is spent on the first applied answer even if a bind in it failed.
 - It reports nothing of the signer's or the gate's reachability.
+
+## Step 4f additions: secrets (slice 2)
+
+`GET /_lease/v1/secrets/<name>` on a lease socket: 405 for another method; 503 `lease_starting` for a `claimed` lease and 403 `lease_revoked` for an `ended` one; 404 for a name the lease's view does not list; then the controller is asked (`POST /internal/v1/secrets/release`: it re-checks and writes `secret.released`; 409 is `lease_revoked`) and **only then** the signer's `POST /v1/secret`, which refuses once per lease and name (409 `secret_released`) and for a closed window or disabled key. The value is written with `Content-Type: application/octet-stream` and `Cache-Control: no-store`, and the proxy's buffers are cleared (`zeroize`, one more dependency of this crate already in the workspace). The proxy still holds no secret between requests and decides nothing about one.
