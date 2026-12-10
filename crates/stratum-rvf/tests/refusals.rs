@@ -295,6 +295,38 @@ fn refuses_a_rollback_to_an_older_signed_state() {
     verify(older, &write_pin(d.path(), &own)).unwrap();
 }
 
+/// A newer signed state with an older signed page swapped back over its end:
+/// the file ends in an authentic page that does not name the newest manifest.
+fn page_swapped_back(newest: &Path, older: &Path, into: &Path) {
+    let page = rvf_runtime::root_page::PAGE_SIZE;
+    let mut bytes = fs::read(newest).unwrap();
+    let old = fs::read(older).unwrap();
+    bytes.truncate(bytes.len() - page);
+    bytes.extend_from_slice(&old[old.len() - page..]);
+    fs::write(into, bytes).unwrap();
+}
+
+#[test]
+fn refuses_an_older_signed_page_swapped_over_a_newer_manifest() {
+    let d = tempfile::tempdir().unwrap();
+    let (store, snapshots) = build(d.path(), "s.rvf", &SECRET, &keys());
+    let swapped = d.path().join("swapped.rvf");
+    page_swapped_back(&store, &snapshots[1], &swapped);
+
+    // Under the pin of the newest state the older epoch is the first thing
+    // the runtime refuses (freshness is checked before the tail).
+    let newest_pin = write_pin(d.path(), &pin_for(&store, &SECRET));
+    let error = verify(&swapped, &newest_pin).unwrap_err();
+    assert!(matches!(error, VerifyError::StaleEpoch { .. }), "{error:?}");
+
+    // Under the pin of the older state the epoch is acceptable, and the newer
+    // manifest beyond the signed page is what is refused.
+    let older_pin = d.path().join("older.json");
+    fs::write(&older_pin, pin_for(&snapshots[1], &SECRET).to_json()).unwrap();
+    let error = verify(&swapped, &older_pin).unwrap_err();
+    assert!(matches!(error, VerifyError::UnsignedTail), "{error:?}");
+}
+
 #[test]
 fn refuses_a_store_newer_than_the_pin_record() {
     let d = tempfile::tempdir().unwrap();

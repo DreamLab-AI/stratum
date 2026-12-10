@@ -694,7 +694,7 @@ administrator revokes them.
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
 in Step 2, 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
 38 was given to it), 39 to 50 in Step 3b, 51 and 52 with guided setup, 53 to 57 in Step 4e, 58 and 59 with
-calendar schedules (Step 4f, slice 1), and 60 with steward invitations (forum tier). Code 37 is unassigned: an
+calendar schedules (Step 4f, slice 1), and 60 with steward invitations (forum tier), and 65 to 74 with `rvf pack` and `rvf verify`. Code 37 is unassigned: an
 earlier pre-release gave it to `lease_expired` when that was only the gate's
 log name for a decision. `lease_expired` is now the pod proxy's answer to a
 job; it and the other codes only a job or the controller meets

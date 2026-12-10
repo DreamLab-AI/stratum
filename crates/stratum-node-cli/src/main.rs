@@ -1234,8 +1234,8 @@ enum AclCommand {
 enum RvfCommand {
     /// Pack JSON-lines records into a signed `.rvf` store and a pin record.
     ///
-    /// Each input line is {"namespace": "...", "key": "...", "value": <any
-    /// JSON>}. At most 1000 records; a repeated namespace and key is
+    /// Each input line is `{"namespace": "...", "key": "...", "value": ...}`,
+    /// the value being any JSON. At most 1,000 records; a repeated namespace and key is
     /// refused. A signing key is made for this pack alone and discarded;
     /// only its public half is written, in the pin record. Keep the pin
     /// record apart from the store: it is what shows a rollback or a

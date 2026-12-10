@@ -27,7 +27,7 @@ use stratum_rvf::{pack, verify, Overwrite};
 #[ignore = "a measurement; run with --release and --ignored"]
 fn pack_time_and_size_by_record_count() {
     let filler = "x".repeat(300);
-    for count in [500_usize, 1_000, 1_500] {
+    for count in [500_usize, 1_000] {
         let input = (0..count).fold(String::new(), |mut text, i| {
             writeln!(
                 text,

@@ -12,10 +12,11 @@ use crate::error::PackError;
 /// `rvf-runtime` has no batch append: each record is written and the whole
 /// manifest is re-signed, so the bytes written grow with the square of the
 /// record count, and every append is flushed to disk. Measured in release mode
-/// with records of about 400 bytes (`tests/measure.rs`): 500 records took 12 s
-/// and made a 7.7 MiB store, 1,000 took 15 s and 27 MiB, and a run of 2,000
-/// had not finished after ten minutes at 80 MiB, so it was abandoned. The cap
-/// is the largest size measured to finish promptly.
+/// with records of about 400 bytes (`tests/measure.rs`, one machine): 500
+/// records took 12 s and made a 7.7 MiB store, 1,000 took 15 s and 27 MiB, and
+/// a run of 2,000 had not finished after ten minutes at 80 MiB, so it was
+/// abandoned. The cap is the largest size that finished promptly, not a point
+/// read off a clean curve.
 pub const MAX_RECORDS: usize = 1_000;
 
 /// The longest key the runtime stores, in bytes (`namespace`, a NUL, `key`).
