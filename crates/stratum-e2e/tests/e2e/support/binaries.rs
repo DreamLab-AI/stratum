@@ -33,7 +33,7 @@ pub(crate) fn binaries() -> &'static Binaries {
             || {
                 panic!(
                     "{POD_SERVER_ENV} must name the solid-pod-rs-server binary \
-                     (0.5.0-alpha.26); the e2e target fails rather than skips without it"
+                     (0.5.0-alpha.28); the e2e target fails rather than skips without it"
                 )
             },
             PathBuf::from,

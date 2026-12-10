@@ -39,7 +39,7 @@ Step 2 adds remote callers. The gate treats every byte arriving on its listener 
 |---|---|---|---|
 | `stratumd` | `stratum-controller` | State volume, node key, pod admin key, read access to the pod data for backup | Loopback administrator API (Step 1); two Unix sockets in the run directory |
 | `stratum-gate` | `stratum-gate` (new, unpublished) | Nothing durable. An in-memory copy of the member directory, a replay cache and a random boot identifier | The only listener a remote caller can reach |
-| `solid-pod-rs-server` | upstream, pinned `=0.5.0-alpha.26`, default features | Pod data volume | A network with no route out, shared with the gate and the controller only |
+| `solid-pod-rs-server` | upstream, pinned `=0.5.0-alpha.28`, default features | Pod data volume | A network with no route out, shared with the gate and the controller only |
 | `stratum-pod-launch` | `stratum-pod-launch` (new, unpublished) | Nothing; it starts the pod server and is replaced by it | — |
 
 ## Fixed design choices

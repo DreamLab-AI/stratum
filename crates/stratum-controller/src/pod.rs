@@ -22,7 +22,7 @@ use crate::control::AdminKey;
 
 /// The pod server version the node is pinned to; any other version reported
 /// by `NodeInfo` makes the node `degraded`.
-pub const PINNED_POD_VERSION: &str = "0.5.0-alpha.26";
+pub const PINNED_POD_VERSION: &str = "0.5.0-alpha.28";
 
 /// Deadline for one provisioning call.
 const PROVISION_TIMEOUT: Duration = Duration::from_secs(10);

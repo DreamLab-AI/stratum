@@ -8,7 +8,7 @@
 #
 # Build context is staged by `deploy/workspace-bundle.sh`:
 #   deploy/workspace-bundle.sh /tmp/ws-ctx /path/to/stratum-ws-bridge /path/to/stratum-sessions
-#   docker build -f deploy/Dockerfile.workspace.harnesses -t stratum-workspace:0.1.0-alpha.16 /tmp/ws-ctx
+#   docker build -f deploy/Dockerfile.workspace.harnesses -t stratum-workspace:0.1.0-alpha.17 /tmp/ws-ctx
 #
 # Preserves all workspace/1 invariants: digest-pinned base, UID/GID 65532,
 # read-only rootfs, network_mode: none, zero declared VOLUMEs.

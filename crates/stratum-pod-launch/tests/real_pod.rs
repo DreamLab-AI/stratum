@@ -117,7 +117,7 @@ fn server_path() -> PathBuf {
     let Some(path) = std::env::var_os(SERVER_VAR) else {
         panic!(
             "{SERVER_VAR} is not set. This test needs the real pod server: set it to the absolute \
-             path of a solid-pod-rs-server 0.5.0-alpha.26 binary and run again."
+             path of a solid-pod-rs-server 0.5.0-alpha.28 binary and run again."
         );
     };
     let path = PathBuf::from(path);
