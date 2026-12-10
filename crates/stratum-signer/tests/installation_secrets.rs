@@ -449,14 +449,29 @@ fn sj53_a_hostile_value_is_refused_and_stores_nothing() {
             "{label}"
         );
     }
-    // A line break anywhere in the body or the header.
-    let mut wire = request(&h, &member(), "api_token", &good, "o-2", T0);
-    wire.body = wire.body.replacen("\"name\"", "\n\"name\"", 1);
-    assert_eq!(
-        refused_code(h.admin.set_secret(&wire)),
-        codes::SECRET_INVALID,
-        "newline in body"
-    );
+    // A line break in a body that was signed with it: JSON allows one
+    // between members, the record's two lines do not.
+    for (what, breaker) in [("a line feed", "\n"), ("a carriage return", "\r")] {
+        let plain = request(&h, &member(), "api_token", &good, "o-2", T0);
+        let body = plain.body.replacen(',', &format!(",{breaker}"), 1);
+        let authorization = member()
+            .sign_request(
+                &ExpectedRequest::new("POST", &url(ORIGIN, INSTALLATION), Some(body.as_bytes())),
+                stratum_node_core::UnixTime::from_secs(T0),
+                &[7; 32],
+            )
+            .expect("signs");
+        let wire = SetSecretWire {
+            installation: INSTALLATION.to_owned(),
+            authorization,
+            body,
+        };
+        assert_eq!(
+            refused_code(h.admin.set_secret(&wire)),
+            codes::SECRET_INVALID,
+            "{what} in a signed body"
+        );
+    }
     let mut wire = request(&h, &member(), "api_token", &good, "o-3", T0);
     wire.authorization.push('\r');
     assert_eq!(
