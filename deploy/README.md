@@ -130,14 +130,15 @@ The apply writes `canonical-origin` into the control directory, and the pod serv
 
 ## Upgrading from `0.1.0-alpha.16`
 
-`0.1.0-alpha.17` moves the pinned pod server and carries three small changes. The store (schema 7, no migration), the settings, the node's public configuration hash, the protocol and the published crates' interfaces do not change. **No member action is needed.** Upgrade the node project and the tenant project as before, the gate side first.
+`0.1.0-alpha.17` moves the pinned pod server and carries a few small changes. The store (schema 7, no migration), the settings, the node's public configuration hash, the protocol and the published crates' interfaces do not change. **No member action is needed.** Upgrade the node project and the tenant project as before, the gate side first.
 
-- **The pinned pod server is `solid-pod-rs-server` 0.5.0-alpha.28** (it was 0.5.0-alpha.26). The controller pins the exact version, so `/readyz` reports the pod as degraded until the `pod` image is the new one: bring the images up together. The archive's SHA-256 in `deploy/solid-pod-rs-server.sha256` equals the checksum in the crates.io index.
-- **A stricter key-case rule.** alpha.28 refuses a NIP-98 event whose `pubkey`, `id` or `sig` is not lower-case hex. Stratum's own client and signer already write lower-case hex, and the end-to-end suite against the real alpha.28 server passes, so members see no change. A third-party client that signs requests for a pod with upper-case hex is now refused by the pod server and must send lower case.
+- **The pinned pod server is `solid-pod-rs-server` 0.5.0-alpha.28** (it was 0.5.0-alpha.26; the two releases in between are alpha.27 and alpha.28). The controller pins the exact version, so `/readyz` reports the pod as degraded until the `pod` image is the new one: bring the images up together. The archive's SHA-256 in `deploy/solid-pod-rs-server.sha256` equals the checksum in the crates.io index.
+- **Pods created from now on are JSON-LD pods (alpha.27).** A new pod gets `profile/card.jsonld`, JSON-LD preferences and a recorded layout file that the pod server owns. Pods that already exist keep their layout; nothing is rewritten. Stratum's own `stratum profile init` and gate already use `profile/card.jsonld` (alpha.16).
+- **A stricter key-case rule (alpha.28).** The pod server refuses a NIP-98 event whose `pubkey`, `id` or `sig` is not lower-case hex. Stratum's client and signer write lower-case hex, so members see no change. A third-party client that signs requests for a pod in upper case is now refused and must send lower case.
 - **The profile card address.** The web page offers the card's public address only once the card exists.
 - **`p521` 0.14.1** replaces 0.14.0, which was yanked (RUSTSEC-2026-0662).
 - **Not in any image:** an RVF export sidecar (`sidecars/stratum-rvf`) is added to the repository as a workspace of its own. It is off by default and nothing starts it.
-- **Rollback.** The store is unchanged, so bringing the alpha.16 images back works, and with them pod server alpha.26. Nothing a member stores depends on the new pod server.
+- **Rollback.** The store is unchanged, so bringing the alpha.16 images back works, and with them pod server alpha.26. One caveat: a pod created under the new server carries the layout record and JSON-LD documents that alpha.26 does not know. Roll back before any member is admitted on alpha.17, or treat pods created since as needing a check by hand.
 
 ## Upgrading from `0.1.0-alpha.15`
 
