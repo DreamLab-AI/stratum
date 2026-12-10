@@ -620,6 +620,7 @@ const EXPECTED: &[Expected] = &[
         net: Net::None,
         volumes: &[
             ("keys", "/keys", false),
+            ("secrets", "/secrets", false),
             ("signer-admin", "/run/signer-admin", false),
             ("signer-app", "/run/signer-app", false),
         ],
@@ -742,6 +743,7 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
         "control",
         "pods",
         "keys",
+        "secrets",
         "signer-admin",
         "signer-app",
         "proxy-run",
@@ -960,6 +962,18 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
     };
     if mounters("keys") != [("signer", false)] {
         problems.push(format!("keys mounted by {:?}", mounters("keys")));
+    }
+    // Step 4f, slice 2: the signer's own identity and the members' secrets.
+    // Nothing else mounts them: not the node, not the proxy, not a one-off.
+    if mounters("secrets") != [("signer", false)] {
+        problems.push(format!("secrets mounted by {:?}", mounters("secrets")));
+    }
+    if project
+        .services
+        .iter()
+        .any(|(name, svc)| name != "signer" && svc.mounts.iter().any(|m| m.source == "secrets"))
+    {
+        problems.push("a one-off or another service mounts secrets".to_owned());
     }
     if mounters("signer-app") != [("proxy", true), ("signer", false)] {
         problems.push(format!(
