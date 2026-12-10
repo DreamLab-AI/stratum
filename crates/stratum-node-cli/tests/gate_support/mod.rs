@@ -1282,39 +1282,44 @@ fn tenant(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
             };
             ok_json(&json!({"installation": id, "jobs": inst.jobs}))
         }
-        ("GET", ["installations", id, "secrets"]) => {
-            let script = &st.apps.secrets;
-            let (recipient, event, states) = (
-                script.recipient.clone(),
-                script.recipient_event.clone(),
-                script.states.clone(),
-            );
-            let Some(inst) = owned(st, id, signer) else {
-                return envelope(404, "not_found", "no such installation");
-            };
-            if recipient.is_empty() {
-                return envelope(503, "signer_unavailable", "no recipient");
-            }
-            let secrets: Vec<Json> = inst
-                .manifest
-                .secrets
-                .iter()
-                .map(|declared| {
-                    json!({
-                        "name": declared.name,
-                        "required": declared.required,
-                        "state": states.get(&declared.name).map_or("unset", String::as_str),
-                    })
-                })
-                .collect();
-            ok_json(&json!({
-                "secrets": secrets,
-                "recipient": recipient,
-                "recipient_event": event,
-            }))
-        }
+        ("GET", ["installations", id, "secrets"]) => secrets_view(st, id, signer),
         _ => envelope(404, "not_found", "no such route"),
     }
+}
+
+/// `GET …/secrets` of the scripted controller (Step 4f, slice 2): the
+/// declared secrets with their scripted states, the recipient and the
+/// node-signed event over it.
+fn secrets_view(st: &mut GateState, id: &str, signer: DidNostr) -> Reply {
+    let script = &st.apps.secrets;
+    let (recipient, event, states) = (
+        script.recipient.clone(),
+        script.recipient_event.clone(),
+        script.states.clone(),
+    );
+    let Some(inst) = owned(st, id, signer) else {
+        return envelope(404, "not_found", "no such installation");
+    };
+    if recipient.is_empty() {
+        return envelope(503, "signer_unavailable", "no recipient");
+    }
+    let secrets: Vec<Json> = inst
+        .manifest
+        .secrets
+        .iter()
+        .map(|declared| {
+            json!({
+                "name": declared.name,
+                "required": declared.required,
+                "state": states.get(&declared.name).map_or("unset", String::as_str),
+            })
+        })
+        .collect();
+    ok_json(&json!({
+        "secrets": secrets,
+        "recipient": recipient,
+        "recipient_event": event,
+    }))
 }
 
 /// The installation `id` if `signer` owns it.

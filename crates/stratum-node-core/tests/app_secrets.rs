@@ -66,7 +66,7 @@ fn sj45_a_manifest_may_declare_up_to_eight_secrets_and_serialises_them_after_sch
 #[test]
 fn sj45_a_manifest_without_secrets_serialises_without_the_member() {
     let valid = ValidManifest::from_value(&base(), &JobCeilings::DEFAULT).expect("valid");
-    assert!(valid.manifest().secrets.is_empty());
+    assert_eq!(valid.manifest().secrets.len(), 0);
     assert!(!valid.to_json().contains("secrets"), "{}", valid.to_json());
     let empty = ValidManifest::from_value(&with_secrets(&json!([])), &JobCeilings::DEFAULT)
         .expect("an empty list is valid");

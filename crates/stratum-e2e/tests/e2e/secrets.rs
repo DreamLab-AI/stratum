@@ -287,9 +287,9 @@ fn encrypt_to(recipient: &str, value: &[u8]) -> String {
     use std::str::FromStr as _;
 
     let recipient = age::pq::Recipient::from_str(recipient).expect("a pq recipient");
+    let as_recipient: &dyn age::Recipient = &recipient;
     let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-            .expect("encryptor");
+        age::Encryptor::with_recipients(std::iter::once(as_recipient)).expect("encryptor");
     let mut out = Vec::new();
     let mut writer = encryptor.wrap_output(&mut out).expect("wrap");
     writer.write_all(value).expect("write");
@@ -299,6 +299,10 @@ fn encrypt_to(recipient: &str, value: &[u8]) -> String {
 
 /// The controller's and the gate's refusals.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario of refusals walked in order"
+)]
 fn sj48_sj50_sj52_sj68_undeclared_names_other_members_stale_requests_and_missing_routes() {
     let stack = WorkStack::fresh_with(vec![JobImage::probe("refuse", &[])], &[]);
     let app = stack.approve(&manifest("refuse"));

@@ -9,13 +9,6 @@
 //! 4. exact dispatch: any query is 400; then the result route (with its
 //!    own bucket and held answers, see `result_route`), or a pod route, or
 //!    404;
-//! 4a. on the secret route (`GET /_lease/v1/secrets/<name>`, Step 4f
-//!     slice 2): a `claimed` lease is 503 `lease_starting` and an `ended`
-//!     one 403 `lease_revoked`; a method other than `GET` is 405; a name
-//!     the lease's view does not list is 404; then the controller is
-//!     asked, which re-checks the lease and writes `secret.released`, and
-//!     only then the signer, which releases once per lease and name. The
-//!     value is written to the job and the proxy's copy is cleared;
 //! 5. on a pod route: an `ended` lease or one past its deadline (403
 //!    `lease_revoked`), a `claimed` one (503 `lease_starting`); a method
 //!    other than `GET`, `HEAD`, `PUT`, `DELETE` (405); a path outside the
@@ -26,6 +19,15 @@
 //! 6. the body, within the read stall and the body deadline (408);
 //! 7. the lease again, on a fresh view;
 //! 8. the signer, the gate, and the relay.
+//!
+//! The secret route (`GET /_lease/v1/secrets/<name>`, Step 4f slice 2) is
+//! dispatched at step 4 beside the result route. A method other than `GET`
+//! is 405; a `claimed` lease is 503 `lease_starting` and an `ended` one 403
+//! `lease_revoked`; a name the lease's view does not list is 404; then the
+//! controller is asked, which re-checks the lease and writes
+//! `secret.released`, and only then the signer, which releases once per
+//! lease and name. The value is written to the job and the proxy's copy is
+//! cleared.
 //!
 //! The job's `Authorization` header is its lease secret. It is read only by
 //! the secret check, never logged, never forwarded and never formatted:

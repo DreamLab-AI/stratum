@@ -9,6 +9,7 @@
 //! from its admission notice, so a gate or a controller that substituted
 //! its own recipient is refused here and nothing is sent.
 
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::str::FromStr as _;
@@ -151,9 +152,9 @@ fn encrypt(recipient: &str, value: &[u8]) -> Result<String, CliError> {
             "the node's secret recipient is not a post-quantum recipient".into(),
         )
     })?;
-    let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-            .map_err(|_| CliError::Local("the value could not be encrypted".to_owned()))?;
+    let as_recipient: &dyn age::Recipient = &recipient;
+    let encryptor = age::Encryptor::with_recipients(std::iter::once(as_recipient))
+        .map_err(|_| CliError::Local("the value could not be encrypted".to_owned()))?;
     let mut file = Vec::new();
     let mut writer = encryptor
         .wrap_output(&mut file)
@@ -205,13 +206,10 @@ fn describe(answer: &SecretsResponse) -> Vec<String> {
                 if secret.required { " (required)" } else { "" }
             );
             if let Some(at) = secret.set_at {
-                line.push_str(&format!(
-                    " since {}",
-                    stratum_node_core::calendar_time_text(at)
-                ));
+                let _ = write!(line, " since {}", stratum_node_core::calendar_time_text(at));
             }
             if let Some(description) = &secret.description {
-                line.push_str(&format!(" - {}", sanitize(description)));
+                let _ = write!(line, " - {}", sanitize(description));
             }
             line
         })

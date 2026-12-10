@@ -71,8 +71,8 @@ async fn sj56_a_lease_that_has_not_started_or_has_ended_is_refused_before_anyone
         (ended.status, ended.code().as_deref()),
         (403, Some("lease_revoked"))
     );
-    assert!(h.controller.releases().is_empty());
-    assert!(h.signer.calls().is_empty());
+    assert_eq!(h.controller.releases().len(), 0);
+    assert_eq!(h.signer.calls().len(), 0);
 }
 
 #[tokio::test]
@@ -108,8 +108,8 @@ async fn sj56_a_name_the_view_does_not_list_a_bad_method_and_a_bad_secret_are_re
         None,
     );
     assert_eq!(h.send(1, &query).await.status, 400);
-    assert!(h.controller.releases().is_empty());
-    assert!(h.signer.calls().is_empty());
+    assert_eq!(h.controller.releases().len(), 0);
+    assert_eq!(h.signer.calls().len(), 0);
 }
 
 #[tokio::test]

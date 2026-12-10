@@ -24,8 +24,8 @@
 
 use axum::http::StatusCode;
 use stratum_node_core::{
-    DeleteSecretRequest, ErrorCode, ManifestSecret, SecretResponse, SecretState,
-    SecretView, SecretsResponse, SetSecretRequest, UnixTime,
+    DeleteSecretRequest, ErrorCode, ManifestSecret, SecretResponse, SecretState, SecretView,
+    SecretsResponse, SetSecretRequest, UnixTime,
 };
 use stratum_signer::client::ClientError;
 use stratum_signer::wire::{codes as signer_codes, SetSecretWire};

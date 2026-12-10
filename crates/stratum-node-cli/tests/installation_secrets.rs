@@ -77,7 +77,7 @@ fn setup() -> (StandInGate, String, age::pq::Identity) {
     let identity = age::pq::Identity::generate();
     let recipient = identity.to_public().to_string();
     gate.with(|st| {
-        st.apps.secrets.recipient = recipient.clone();
+        st.apps.secrets.recipient.clone_from(&recipient);
         st.apps.secrets.recipient_event = signed_recipient(&key(NODE_SECRET_HEX), &recipient);
     });
     let fx = Fixture::new();
@@ -114,8 +114,9 @@ fn decrypt(identity: &age::pq::Identity, value_age: &str) -> Vec<u8> {
         .decode(value_age)
         .expect("base64");
     let decryptor = age::Decryptor::new_buffered(file.as_slice()).expect("an age file");
+    let as_identity: &dyn age::Identity = identity;
     let mut reader = decryptor
-        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .decrypt(std::iter::once(as_identity))
         .expect("decrypts to the signer's identity");
     let mut out = Vec::new();
     reader.read_to_end(&mut out).expect("read");
