@@ -180,6 +180,21 @@ pub mod action {
     /// time, as a stepped clock leaves it, and was set to the node's time
     /// (Step 4f): `from` and `to`.
     pub const SCHEDULE_CURSOR_RESET: &str = "schedule.cursor_reset";
+    /// A secret's value was set or replaced at the signer, by the
+    /// installation's owner, or the controller found one the signer holds
+    /// that its store did not record (Step 4f, slice 2). Names the secret
+    /// and the request that set it; never a value.
+    pub const SECRET_SET: &str = "secret.set";
+    /// A secret was deleted at the signer by the installation's owner.
+    pub const SECRET_DELETED: &str = "secret.deleted";
+    /// A running job asked for a secret, and the controller allowed the
+    /// signer to be asked. Written before the signer is: the log may
+    /// over-report a release and never under-report one.
+    pub const SECRET_RELEASED: &str = "secret.released";
+    /// The signer no longer holds a secret the store recorded as set: a
+    /// restore from a backup, which carries no secret values, or a lost
+    /// volume.
+    pub const SECRET_LOST: &str = "secret.lost";
 
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
@@ -201,7 +216,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 67] = [
+    pub(crate) const RESERVED: [&str; 71] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -269,6 +284,10 @@ pub mod action {
         INSTALLATION_SCHEDULE_CHANGED,
         SCHEDULE_MISSED,
         SCHEDULE_CURSOR_RESET,
+        SECRET_SET,
+        SECRET_DELETED,
+        SECRET_RELEASED,
+        SECRET_LOST,
     ];
 }
 

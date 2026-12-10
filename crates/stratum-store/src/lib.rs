@@ -17,6 +17,7 @@
 //!
 //! | Table | Holds |
 //! |---|---|
+//! | `installation_secret` | One row per installation and secret name: its state (`set`, `missing`, `deleted`), the identifier of the request that set it and when. Never a value, a ciphertext or a signature (Step 4f, slice 2). |
 //! | `meta` | `schema_version` ([`DB_SCHEMA_VERSION`]) and `audit_encoding_version` ([`AUDIT_ENCODING_VERSION`]). The file header's `application_id` is [`APPLICATION_ID`]. |
 //! | `node_identity` | At most one row: the node DID, recorded once. |
 //! | `bootstrap_token` | At most one row: the SHA-256 of the single-use bootstrap token. Never the token. Deleted when a claim commits. |
@@ -41,9 +42,11 @@
 //! version 3 adds generations, suspension, removal, purge and the quota flag;
 //! version 4 adds the Step 3b catalogue, installations, grants, application
 //! keys, jobs, leases and workspace slots; version 5 adds federation peers,
-//! the outbox and the inbox; version 6 adds memory grants; version 7
-//! ([`DB_SCHEMA_VERSION`]) adds calendar schedules and the scheduler's
-//! indexes, and nothing for the later slices of Step 4f. [`Store::open`]
+//! the outbox and the inbox; version 6 adds memory grants; version 7 adds
+//! calendar schedules and the scheduler's indexes; version 8
+//! ([`DB_SCHEMA_VERSION`]) adds `installation_secret`, the names and states
+//! of the secrets the signer holds (never a value), and nothing for the
+//! later slices of Step 4f. [`Store::open`]
 //! (or [`Store::open_with_grace`]) migrates an older file in one immediate
 //! transaction that also appends one `store.migrated` audit record, leaving
 //! every earlier audit
@@ -283,6 +286,7 @@ mod mutation;
 mod plans;
 mod schedule;
 mod schema;
+mod secret;
 mod slot;
 mod snapshot;
 mod store;
@@ -341,6 +345,9 @@ pub use memory::{
 pub use mutation::{Mutation, OperationConflictError, Outcome, StoredResponse};
 pub use schedule::{CalendarPass, IntervalPass, MissedReason, MissedRun, CLOCK_STEP_SLACK_SECS};
 pub use schema::{APPLICATION_ID, BUSY_TIMEOUT, DB_SCHEMA_VERSION};
+pub use secret::{
+    HeldSecret, SecretRecord, SecretRecordState, SecretReleaseError, SecretsReconciled,
+};
 pub use slot::{
     MarkerIdentity, OwnerRecord, Quarantine, QuarantineCause, QuarantineSlot, SlotSeen, SlotState,
     WipeFrom, WipeStart, WorkspaceEvidence, WorkspaceSlot,

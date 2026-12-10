@@ -38,7 +38,7 @@ use crate::job::{
 };
 use crate::membership::member;
 use crate::schedule;
-use crate::schema::{DB_SCHEMA_VERSION, STEP4_SCHEMA_VERSION};
+use crate::schema::{STEP4_SCHEMA_VERSION, STEP7_SCHEMA_VERSION};
 use crate::store::Store;
 
 /// The state of a lease, as the schema's `CHECK` names it.
@@ -1422,7 +1422,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn leases_before_claim(&self, job: &str) -> Result<Vec<Lease>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP7_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let mut leases = query_leases(&self.conn, &job_leases_sql(), [job])?;
