@@ -17,6 +17,8 @@ Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see 
 - **A pod per member.** A gate checks membership on every request, and the pod server enforces access itself.
 - **Grants you sign.** An application reads or writes only the folders you granted it, in a change your own client signs. Withdraw the grant and running work stops.
 - **A front page in the browser.** Open the node's address, sign in with a NIP-07 extension such as PodKey, and list, upload and download your files, read your profile card and manage your applications. No password, no cookie: every request is signed by the extension. [Guide](docs/web-surface.md)
+- **A profile card the public can read.** Each member publishes one JSON-LD card at `profile/card.jsonld`, the only thing the gate serves without a signature, and only while the card names its owner and nobody else.
+- **Your pod from other sites.** A website the operator lists can make the same signed requests from the browser, so a forum or an application elsewhere can use a member's pod without holding their key.
 
 ### Applications that cannot wander
 
@@ -32,6 +34,7 @@ Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see 
 - **One profile, every harness.** A single TOML document declares the MCP servers, hooks, settings and instructions a workspace gets, and is written into each harness on attach.
 - **Tools without the secrets.** The MCP hub runs servers on the host and serves them over Unix sockets, so credentials never enter a workspace.
 - **Models on a budget.** The model gateway keeps API keys on the host, gives each member their own routes, asks consent for remote ones and meters tokens or cost per member.
+- **Your projects, mounted.** The operator can mount named host directories into one member's workspace, read-only or read-write, and a mount that is withdrawn is gone at the next start. [Guide](docs/project-mounts.md)
 - **Memory of your own.** A per-member memory server with its own database, plus governed access to an operator's shared memory.
 - **Named hosts only.** Outbound traffic goes through an allowlisting HTTPS proxy that refuses private and loopback addresses.
 - **A floor the operator sets.** One read-only instruction file reaches every workspace, and a session that declines a task has its words kept verbatim for the member.
@@ -46,6 +49,8 @@ Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see 
 - **Encrypted backups.** Store, configuration and pods are encrypted with `age`; signer keys go only to post-quantum hybrid recipients. Restore runs offline and is verified before the node starts.
 - **A hash-chained audit trail** of every administrative change.
 - **Suspension that takes effect at once.** Suspending a member stops their jobs and closes their sessions.
+- **Stewards who can invite.** Members the administrator names may invite new keys while the node has room, and hold no other power. [Guide](deploy/README.md#naming-a-steward)
+- **Several nodes on one host.** Each node has one instance file, and `stratum-instance` refuses to start two that would share a port, project name or directory. [Guide](deploy/host/README.md#several-nodes-on-one-host-stratum-instance)
 
 ## How it works
 
@@ -75,7 +80,7 @@ Three limits of the current release are worth knowing:
 
 ## Maturity
 
-Stratum is alpha software. The core has passed acceptance runs on real hosts, with the records in this repository: install, membership and pods, isolated jobs and grants, workspace slots, interactive workspaces, backup and restore, and federation between two nodes. Memory grants between nodes and calendar schedules have been run on real hosts with a few cases outstanding. Newer parts, including the model gateway, the MCP hub, the workspace profile and the web front page, pass their automated tests and are at different stages of host verification.
+Stratum is alpha software. The core has passed acceptance runs on real hosts, with the records in this repository: install, membership and pods, isolated jobs and grants, workspace slots, interactive workspaces, backup and restore, and federation between two nodes. Memory grants between nodes and calendar schedules have been run on real hosts with a few cases outstanding. Newer parts, including the model gateway, the MCP hub, the workspace profile, the web front page, browser origins, stewards and project mounts, pass their automated tests and are at different stages of host verification.
 
 The [roadmap](docs/design/roadmap.md) gives the state of every feature, the [contracts](docs/expectations/) say what each must do, and the [evidence](docs/evidence/) holds the host-run records.
 
