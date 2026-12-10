@@ -419,13 +419,17 @@ fn server_hint(code: &str) -> Option<&'static str> {
 fn secret_hint(code: &str) -> Option<&'static str> {
     match code {
         "secret_undeclared" => Some(
-            "the application's manifest does not declare a secret of that name:              `stratum app secret list <installation>` shows the ones it does. Nothing was stored",
+            "the application's manifest does not declare a secret of that name: \
+             `stratum app secret list <installation>` shows the ones it does. Nothing was stored",
         ),
         "secret_invalid" => Some(
-            "the node's signer did not accept the value: it must be 1 to 4096 bytes, encrypted              for the signer's recipient, in a request signed by you and not more than a minute              old. Check the clock of this machine and set it again. Nothing was stored",
+            "the node's signer did not accept the value: it must be 1 to 4096 bytes, encrypted \
+             for the signer's recipient, in a request signed by you and not more than a minute \
+             old. Check the clock of this machine and set it again. Nothing was stored",
         ),
         "secret_stale" => Some(
-            "a request signed later than this one is already stored for the secret, so this              one was not applied: set it again to replace what is stored",
+            "a request signed later than this one is already stored for the secret, so this \
+             one was not applied: set it again to replace what is stored",
         ),
         _ => None,
     }
