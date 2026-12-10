@@ -157,6 +157,17 @@ pub enum CliError {
     /// was checked against, so nothing was applied.
     #[error("the plan is stale: {0}")]
     PlanStale(String),
+    /// `rvf pack` or `rvf verify` refused: the message says why in plain
+    /// language, and the exit code says which refusal it was.
+    #[error("{message}")]
+    Rvf {
+        /// The short machine-readable code, `rvf_` and the refusal.
+        code: &'static str,
+        /// The exit code, one of the `RVF_` constants of [`exit`].
+        exit: u8,
+        /// What was refused and why.
+        message: String,
+    },
 }
 
 impl CliError {
@@ -197,6 +208,7 @@ impl CliError {
             Self::AclNotEvaluated(_) => exit::ACL_NOT_EVALUATED,
             Self::GuideRefused { .. } => exit::GUIDE_REFUSED,
             Self::PlanStale(_) => exit::PLAN_STALE,
+            Self::Rvf { exit, .. } => *exit,
         }
     }
 
@@ -204,7 +216,8 @@ impl CliError {
     /// one of `usage`, `local`, `unreachable`, `protocol`, `refused`,
     /// `invalid`, `not_confirmed`, `timed_out`, `export_incomplete`,
     /// `read_back_mismatch`, `consent_refused`, `cleanup_pending`,
-    /// `acl_not_evaluated`, `guide_refused` and `plan_stale` for failures
+    /// `acl_not_evaluated`, `guide_refused`, `plan_stale` and the `rvf_` codes of
+    /// `rvf pack` and `rvf verify` for failures
     /// found by the client.
     pub fn code(&self) -> &str {
         match self {
@@ -228,6 +241,7 @@ impl CliError {
             Self::AclNotEvaluated(_) => "acl_not_evaluated",
             Self::GuideRefused { .. } => "guide_refused",
             Self::PlanStale(_) => "plan_stale",
+            Self::Rvf { code, .. } => code,
         }
     }
 

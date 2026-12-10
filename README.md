@@ -48,6 +48,7 @@ Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see 
 
 - **Encrypted backups.** Store, configuration and pods are encrypted with `age`; signer keys go only to post-quantum hybrid recipients. Restore runs offline and is verified before the node starts.
 - **A hash-chained audit trail** of every administrative change.
+- **Signed exports you can check offline.** `stratum rvf pack` seals records into a signed RVF store with a separate pin record, and `stratum rvf verify` refuses a changed, truncated, rolled-back or re-signed copy. No node or network needed. [Guide](docs/rvf-exports.md)
 - **Suspension that takes effect at once.** Suspending a member stops their jobs and closes their sessions.
 - **Stewards who can invite.** Members the administrator names may invite new keys while the node has room, and hold no other power. [Guide](deploy/README.md#naming-a-steward)
 - **Several nodes on one host.** Each node has one instance file, and `stratum-instance` refuses to start two that would share a port, project name or directory. [Guide](deploy/host/README.md#several-nodes-on-one-host-stratum-instance)
