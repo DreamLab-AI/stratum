@@ -103,6 +103,9 @@ jobs:
       MANIFEST: sidecars/stratum-rvf/Cargo.toml
     steps:
       - uses: actions/checkout@v4
+      # The declared `rust-version`, compiled as the root's `msrv` job does.
+      - uses: dtolnay/rust-toolchain@1.89
+      - run: cargo check --manifest-path "$MANIFEST" --all-targets --locked
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
@@ -122,22 +125,8 @@ jobs:
           outputs=$(find sidecars/stratum-rvf/target -path '*build/curve25519-dalek-*/output' -type f)
           test -n "$outputs"
           ! grep -q 'rustc-cfg=nightly' $outputs
-  # The sidecar's declared `rust-version`, compiled as the root's is.
-  rvf-sidecar-msrv:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: sidecars/stratum-rvf
-      - run: cargo check --manifest-path sidecars/stratum-rvf/Cargo.toml --all-targets --locked
-  # The sidecar's own policy (sidecars/stratum-rvf/deny.toml): the root policy
-  # plus two dated exceptions. A manifest-path run is not the root's run above.
-  rvf-sidecar-supply-chain:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      # The sidecar's own policy (sidecars/stratum-rvf/deny.toml): the root
+      # policy plus two dated exceptions.
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: sidecars/stratum-rvf/Cargo.toml

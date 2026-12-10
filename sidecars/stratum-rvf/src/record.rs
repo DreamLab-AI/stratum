@@ -15,9 +15,9 @@ use crate::error::PackError;
 /// on a quiet disk, with records of about 400 bytes (`tests/measure.rs`, one
 /// machine): 500 records took 6.8 s and made a 7.7 MiB store; 1,000 took 18.5 s
 /// and 27.1 MiB; 2,000 took 29.1 s and 101.2 MiB (appending through the
-/// runtime, over this cap). The time is tolerable at 2,000; the store size
-/// is what climbs fastest (about 3.7 times for twice the records), so the cap
-/// stays at the size already measured through `pack` itself.
+/// runtime, over this cap, without the self-check). The time is tolerable at
+/// 2,000; the store passes 100 MiB, and the cap stays at the size measured
+/// through `pack` itself.
 pub const MAX_RECORDS: usize = 1_000;
 
 /// The longest key the runtime stores, in bytes (`namespace`, a NUL, `key`).

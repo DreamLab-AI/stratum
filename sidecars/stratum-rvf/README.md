@@ -80,7 +80,7 @@ One pack holds at most 1,000 records (`MAX_RECORDS`). `rvf-runtime` has no batch
 | 1,000 | 18.5 s (pack, then verify 0.17 s) | 27.1 MiB |
 | 2,000 | 29.1 s (appending through the runtime, over the cap; not packed or verified) | 101.2 MiB |
 
-The earlier run that did not finish in ten minutes at 2,000 records was on a disk that was 99% full, and is not representative. The time at 2,000 is acceptable; the store, about 3.7 times larger for twice the records, is what grows fastest, so the cap stays at 1,000. Reproduce with `RVF_MEASURE_COUNTS=500,1000 cargo test --release --test measure -- --ignored --nocapture`.
+The earlier run that did not finish in ten minutes at 2,000 records was on a disk that was 99% full, and is not representative. The 2,000 run appends through the runtime directly (the cap would refuse it in `pack`), keeps the whole input line as the value and skips the self-check, so it is not measured the same way as the other two. The time at 2,000 is acceptable; the store passes 100 MiB, so the cap stays at 1,000. Reproduce with `RVF_MEASURE_COUNTS=500,1000 cargo test --release --test measure -- --ignored --nocapture`.
 
 ## `serve`
 

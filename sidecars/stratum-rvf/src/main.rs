@@ -122,7 +122,21 @@ impl Failed {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            // clap's own exit code for a usage error is 2; this tool's is 64,
+            // and help and version are not errors.
+            let code = if err.use_stderr() {
+                exit::USAGE
+            } else {
+                exit::OK
+            };
+            // Nothing useful can be done if printing the usage message fails.
+            let _printed = err.print();
+            return ExitCode::from(code);
+        }
+    };
     let format = if cli.json { Format::Json } else { Format::Text };
     let overwrite_of = |force: bool| {
         if force {
@@ -146,11 +160,13 @@ fn main() -> ExitCode {
         Err(failed) => {
             let mut err = io::stderr().lock();
             if format == Format::Json {
-                let value =
-                    json!({"error": failed.code, "message": failed.message, "exit": failed.exit});
+                let value = json!({
+                    "error": {"code": failed.code, "message": failed.message},
+                    "exit_code": failed.exit,
+                });
                 let _ = writeln!(err, "{value}");
             } else {
-                let _ = writeln!(err, "stratum-rvf: {}", failed.message);
+                let _ = writeln!(err, "error: {}", failed.message);
             }
             ExitCode::from(failed.exit)
         }
@@ -185,13 +201,19 @@ fn pin_json(pin: &Pin) -> serde_json::Value {
     serde_json::to_value(pin).unwrap_or_default()
 }
 
+fn say_json(value: &serde_json::Value) -> Result<(), Failed> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| Failed::local(format!("encoding output failed: {e}")))?;
+    say(&text)
+}
+
 fn say(text: &str) -> Result<(), Failed> {
     writeln!(io::stdout().lock(), "{text}")
         .map_err(|e| Failed::local(format!("cannot write the output: {e}")))
 }
 
 fn note(text: &str) -> Result<(), Failed> {
-    writeln!(io::stderr().lock(), "note: {text}")
+    writeln!(io::stderr().lock(), "{text}")
         .map_err(|e| Failed::local(format!("cannot write the output: {e}")))
 }
 
@@ -212,14 +234,13 @@ fn run_pack(
     }
     .map_err(|e| pack_failed(&e))?;
     if format == Format::Json {
-        say(&json!({
+        say_json(&json!({
             "store": store.display().to_string(),
             "pin": pin_path.display().to_string(),
             "record_count": packed.pin.record_count,
             "epoch": packed.pin.epoch,
             "pin_record": pin_json(&packed.pin),
-        })
-        .to_string())?;
+        }))?;
     } else {
         say(&format!(
             "packed {} records into {}",
@@ -241,13 +262,12 @@ fn run_verify(format: Format, store: &Path, pin: Option<&Path>) -> Result<(), Fa
     let pin_path = pin.map_or_else(|| default_pin_path(store), Path::to_owned);
     let verified = stratum_rvf::verify(store, &pin_path).map_err(|e| verify_failed(&e))?;
     if format == Format::Json {
-        say(&json!({
+        say_json(&json!({
             "verified": true,
             "store": store.display().to_string(),
             "pin_record": pin_json(&verified.pin),
             "attested": false,
-        })
-        .to_string())?;
+        }))?;
     } else {
         say(&format!(
             "verified: {} is the file that was packed ({} records, epoch {})",

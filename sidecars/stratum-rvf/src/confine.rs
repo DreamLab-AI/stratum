@@ -108,6 +108,12 @@ impl Root {
         if path.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(ConfineError::ParentComponent(arg.to_owned()));
         }
+        // An absolute path outside the root is refused before the file system
+        // is asked about it, so a refusal cannot tell a caller which host
+        // paths exist.
+        if path.is_absolute() && !path.starts_with(&self.dir) {
+            return Err(ConfineError::Outside(arg.to_owned()));
+        }
         // `Path::join` replaces the base with an absolute argument, which is
         // what is wanted: the containment check below decides.
         Ok(self.dir.join(path))
@@ -244,6 +250,22 @@ mod tests {
             root.existing_file("/etc/passwd"),
             Err(ConfineError::Outside(_))
         ));
+    }
+
+    #[test]
+    fn an_absolute_path_outside_is_refused_the_same_way_whether_or_not_it_exists() {
+        let (_o, _r, root) = fixture();
+        for arg in [
+            "/etc/passwd",
+            "/definitely/not/here",
+            "/root/.ssh/id_ed25519",
+        ] {
+            assert_eq!(
+                root.existing_file(arg),
+                Err(ConfineError::Outside(arg.to_owned())),
+                "{arg}"
+            );
+        }
     }
 
     #[test]

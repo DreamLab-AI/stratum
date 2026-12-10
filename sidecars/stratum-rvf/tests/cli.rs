@@ -200,3 +200,33 @@ fn the_help_text_lists_the_exit_codes() {
         assert!(stdout.contains(line), "missing {line:?}");
     }
 }
+
+#[test]
+fn a_bad_command_line_exits_64_and_help_and_version_exit_0() {
+    for args in [
+        &["verify"][..],
+        &["pack", "x.jsonl"][..],
+        &["serve", "--socket", "s"][..],
+        &["frobnicate"][..],
+    ] {
+        let refused = stratum(args);
+        assert_eq!(code(&refused), 64, "{args:?}: {}", text(&refused.stderr));
+    }
+    for args in [&["--help"][..], &["pack", "--help"][..], &["--version"][..]] {
+        let ok = stratum(args);
+        assert_eq!(code(&ok), 0, "{args:?}");
+        assert!(!ok.stdout.is_empty(), "{args:?} prints to standard output");
+    }
+}
+
+#[test]
+fn a_refusal_under_json_is_one_object_on_standard_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("none.rvf");
+    let refused = stratum(&["--json", "verify", missing.to_str().expect("utf-8")]);
+    assert_eq!(code(&refused), 73, "{}", text(&refused.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&refused.stderr).expect("one JSON value");
+    assert_eq!(json["error"]["code"], "rvf_pin_invalid");
+    assert_eq!(json["exit_code"], 73);
+    assert_eq!(refused.stdout, b"", "nothing on standard output");
+}
