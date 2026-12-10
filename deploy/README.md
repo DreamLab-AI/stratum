@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.15 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.16 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -127,6 +127,22 @@ curl -s http://127.0.0.1:7460/readyz
 ```
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
+
+## Upgrading from `0.1.0-alpha.15`
+
+**Breaking: the profile card is JSON-LD at `profile/card.jsonld` (`application/ld+json`); `card_names_owner` takes the card URL; the gate serves a card unsigned only if it names its owner; a legacy `profile/card` is no longer published.**
+
+The store (schema 7, no migration), the settings, the node's public configuration hash and the protocol do not change. The published crate `stratum-node-core` changes its interface (below), so the three crates move together.
+
+- **Member action: run `stratum profile init` once after the node is upgraded.** The gate and the client move together. A client from before writes `profile/card`, which an alpha.16 gate does not serve; an alpha.16 client's `profile/card.jsonld` is a path an older gate does not match. Either mismatch leaves the card unpublished, never exposed. `stratum profile init` writes the JSON-LD card and its ACL (`profile/card.jsonld.acl`), leaves a customised card that names its owner alone, and notes a legacy `profile/card` without deleting it.
+- **The card is plain JSON-LD, as JavaScriptSolidServer writes it.** One subject, `#me`, typed `foaf:Person`, with `owl:sameAs` set to `{"@id": "did:nostr:<pk>"}`. The WebID is `<origin>/pods/<pk>/profile/card.jsonld#me`. The gate's unsigned route is the exact `.jsonld` path. It fetches upstream with a fixed `GET` (also for `HEAD`) and `Accept: application/ld+json`.
+- **The gate enforces ownership on what it serves.** It answers a card unsigned only if `card_names_owner` accepts it: strict parse with no repeated member name, depth at most 8, at most 64 KiB, no BOM, only allow-listed prefixes and JavaScriptSolidServer's link terms, `sameAs` as `{"@id"}` references only, and no `did:` value other than the owner's. Any other card gets the same 404 as a private one, logged `profile_not_owner`.
+- **Interface change in `stratum-node-core`.** `card_names_owner(card, owner, card_url)` takes the card URL; new `profile_card` and `profile_acl` produce the JSON-LD forms.
+- **A legacy Turtle `profile/card` is no longer published.** An unsigned request for it is 401 like any other path. Nothing is deleted; `stratum profile show` and `init` note one they find and say how to remove it.
+- **`stratum profile show`** also prints whether the card names its owner.
+- **Rollback.** The store is unchanged, so bringing the alpha.15 images back works; members' cards then need `stratum profile init` again from an alpha.15 client.
+
+The contract is the "Amendment (0.1.0-alpha.16)" in [docs/expectations/step-3a.md](../docs/expectations/step-3a.md).
 
 ## Upgrading from `0.1.0-alpha.14`
 
