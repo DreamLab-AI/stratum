@@ -230,5 +230,7 @@ No record carries a value, a ciphertext or any part of one.
 - A value is 1 to 4,096 bytes. The signer's request bound of 16 KiB is wider than that needs: measured, a 4,096-byte value makes an 8,914-byte request, and the signer reads requests up to a value of about 9,700 bytes before it answers 413. The measurement is in the contract.
 - Eight secrets per application.
 - The signer keeps, in memory, the time of the last request for a deleted secret, so the request just replaced cannot be replayed in its minute. After a signer restart the 60 seconds of the signature are the only limit.
+- Every ask for a secret that reaches the controller is written to the audit log (`secret.released`) before the signer is asked, including an ask the signer then refuses. A job that keeps asking for a name it already has therefore adds a record an ask, at the pod token bucket's rate. The proxy does not answer a repeat itself.
+- At start the signer removes the records of keys it does not hold; started with the wrong `--keys`, it removes them all (see the deployment notes).
 - A restart of the signer closes every window until the controller reopens them, and forgets which secrets a lease was given: a secret may be given a second time in that lease. Two `secret.released` records for one lease and name show it.
 - Nothing here runs on a host. The `secrets` volume's ownership, an in-place restore, a real job in a real container reading a secret, and the largest value through the real tunnel are open cases (SJ70 to SJ72).

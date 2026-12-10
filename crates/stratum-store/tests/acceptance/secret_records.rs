@@ -479,3 +479,43 @@ fn sj61_a_pending_job_is_failed_for_a_missing_secret_with_no_lease() {
     );
     assert_unchanged(&world, &before, "a second failure");
 }
+
+/// A withdrawal destroys the key and with it the signer's records, so the
+/// rows of an installation that is over are not reported lost, run after
+/// run, and a secret the signer still holds for it is not adopted.
+#[test]
+fn sj65_reconcile_leaves_the_rows_of_a_withdrawn_installation_alone() {
+    let mut world = world();
+    set(&mut world, "s-1", "api_token", EVENT_A, at(100)).expect("set");
+    let withdraw = world.mutation(did(OWNER), "w-1", "w-1", at(150));
+    world
+        .store
+        .withdraw_installation(&withdraw, &hex_id(INSTALLATION), ok)
+        .expect("withdraw");
+    let before = snapshot(world.store.path());
+    let reconciled = world
+        .store
+        .reconcile_secrets(&[], at(300))
+        .expect("reconcile");
+    assert!(
+        reconciled.lost.is_empty() && reconciled.adopted.is_empty(),
+        "{reconciled:?}"
+    );
+    assert_unchanged(&world, &before, "a reconcile after a withdrawal");
+    assert_eq!(records(&world.store, action::SECRET_LOST).len(), 0);
+    // Nor is one the signer still holds taken back in.
+    let held = HeldSecret {
+        installation: hex_id(INSTALLATION),
+        name: "extra".to_owned(),
+        event_id: EVENT_B.to_owned(),
+    };
+    let reconciled = world
+        .store
+        .reconcile_secrets(&[held], at(301))
+        .expect("reconcile");
+    assert!(reconciled.adopted.is_empty(), "{reconciled:?}");
+    assert_eq!(
+        states(&world),
+        [("api_token".to_owned(), SecretRecordState::Set)]
+    );
+}

@@ -104,9 +104,14 @@ impl Stamp {
     /// Reads the stamp from an `Authorization` header: `Nostr <base64 of
     /// the event's JSON>`.
     pub(crate) fn of(authorization: &str) -> Option<Self> {
-        let token = authorization.strip_prefix("Nostr ")?;
+        // As the verifier reads it: the scheme is compared without regard to
+        // case, and the token follows the first space, spaces skipped.
+        let (scheme, token) = authorization.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("Nostr") {
+            return None;
+        }
         let json = base64::engine::general_purpose::STANDARD
-            .decode(token)
+            .decode(token.trim_start_matches(' '))
             .ok()?;
         let event = SignedEvent::from_json(&json).ok()?;
         Some(Self {

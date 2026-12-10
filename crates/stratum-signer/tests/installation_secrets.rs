@@ -814,3 +814,32 @@ fn the_identity_and_every_record_are_private_files_and_a_bad_identity_stops_the_
         .is_err());
     let _ = raw;
 }
+
+/// The verifier reads the `Authorization` scheme without regard to case,
+/// and the gate and the controller forward the header as it came, so a
+/// record written for `nostr <token>` is a record like any other: it is
+/// listed, and an older request for its name is stale.
+#[test]
+fn sj50_a_request_with_a_lower_case_scheme_is_listed_and_guards_the_name() {
+    let (h, pk, recipient) = ready();
+    let value = encrypt_to(std::slice::from_ref(&recipient), b"one");
+    let mut wire = request(&h, &member(), "api_token", &value, "o-1", T0 + 10);
+    wire.authorization = wire.authorization.replacen("Nostr ", "nostr  ", 1);
+    assert!(h.admin.set_secret(&wire).expect("stored").written);
+    let listed = h.admin.list_secrets().expect("list").secrets;
+    assert_eq!(listed.len(), 1, "the record is listed: {listed:?}");
+    assert_eq!((listed[0].pk, listed[0].name.as_str()), (pk, "api_token"));
+    assert_eq!(listed[0].created_at, T0 + 10);
+    let older = request(
+        &h,
+        &member(),
+        "api_token",
+        &encrypt_to(std::slice::from_ref(&recipient), b"two"),
+        "o-2",
+        T0 + 9,
+    );
+    assert_eq!(
+        refused_code(h.admin.set_secret(&older)),
+        codes::SECRET_STALE
+    );
+}

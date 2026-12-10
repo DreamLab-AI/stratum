@@ -423,6 +423,19 @@ impl Store {
             return Ok(out);
         }
         let tx = self.write()?;
+        // Only live installations: a withdrawal or a removal destroys the
+        // key, and with it the signer's records, so the rows of the
+        // installations that are over would be reported lost for ever.
+        let live: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM installation WHERE state IN ('pending_consent', 'active')",
+            )?;
+            let ids = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            ids
+        };
+        let is_live = |installation: &str| live.iter().any(|id| id == installation);
         let held: BTreeMap<(&str, &str), &str> = held
             .iter()
             .map(|h| {
@@ -441,7 +454,7 @@ impl Store {
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
-        for row in &rows {
+        for row in rows.iter().filter(|row| is_live(&row.installation)) {
             let key = (row.installation.as_str(), row.name.as_str());
             match (row.state, held.get(&key)) {
                 (SecretRecordState::Set, None) => {
@@ -472,7 +485,7 @@ impl Store {
             let known = rows
                 .iter()
                 .any(|r| r.installation == *installation && r.name == *name);
-            if known || fetch_installation(&tx, installation)?.is_none() {
+            if known || !is_live(installation) {
                 continue;
             }
             adopt(&tx, now, installation, name, event, None)?;
