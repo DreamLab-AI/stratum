@@ -25,6 +25,10 @@ name = "stratum"
 path = "src/main.rs"
 
 [dependencies]
+# The client encrypts a secret to the signer's post-quantum recipient on
+# this machine (`age::pq`, ML-KEM-768 with X25519). The same crate and
+# features as the signer; nothing hand-rolled.
+age.workspace = true
 stratum-node-core.workspace = true
 stratum-node-config.workspace = true
 base64.workspace = true

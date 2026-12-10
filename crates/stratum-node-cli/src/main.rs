@@ -15,9 +15,9 @@ use stratum_node_cli::{
     FederationSendOptions, GateTarget, GrantExpiry, GuideApplyOptions, GuideCheckOptions,
     GuideDescribeOptions, InstallOptions, InviteOptions, JoinOptions, KeyExchange, LoopbackUrl,
     MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output, OutputFormat, ProfileInitOptions,
-    PutOptions, RemoveOptions, ScheduleCommand, ScheduleOptions, Scheme, Session, SetupOptions,
-    StewardInviteOptions, SuspendOptions, TlsOptions, WipeWorkspaceOptions, WriteCondition,
-    DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    PutOptions, RemoveOptions, ScheduleCommand, ScheduleOptions, Scheme, SecretDeleteOptions,
+    SecretSetOptions, SecretSource, Session, SetupOptions, StewardInviteOptions, SuspendOptions,
+    TlsOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{
     ApplicationId, CalendarSchedule, DidNostr, EventId, FederationDirection, InstallationId,
@@ -79,6 +79,10 @@ Exit codes:
   60  no_capacity (steward invite: no free capacity; nothing stored)
   61  self_invitation        62  subject_removed       63  subject_is_member
   64  invalid command line
+  65  app secret: the secret was refused (the node's signature over its
+      recipient did not verify, the name is not declared, or the node
+      answered secret_undeclared, secret_invalid or secret_stale)
+  66  app secret list: a required secret has no value
 
 Server errors are printed as `code: message`.";
 
@@ -603,6 +607,12 @@ enum AppCommand {
     /// or a suspension at most the latest missed run is made up, once, and
     /// there are never two runs at once.
     Schedule(ScheduleArgs),
+    /// List, set or delete an installation's secrets: credentials the
+    /// application's jobs are given, one at a time, while they run.
+    ///
+    /// A value is encrypted on this machine to the node's signer and never
+    /// printed. The node's operator can read every secret.
+    Secret(SecretArgs),
     /// Withdraw an installation, then remove its authorisation from each
     /// granted container's ACL and report the cleanup.
     Withdraw(InstallationArgs),
@@ -742,6 +752,68 @@ struct ScheduleSetArgs {
 
 #[derive(Debug, Args)]
 struct ScheduleToggleArgs {
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct SecretArgs {
+    /// The installation (32 hex characters).
+    installation: InstallationId,
+
+    #[command(subcommand)]
+    action: SecretAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum SecretAction {
+    /// List the secrets the application declares and whether each has a
+    /// value. Exits 66 when a required one has none. Never prints a value.
+    List {
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Set or replace a secret. The value is read from --file or standard
+    /// input, exactly as it is (a trailing newline is part of it: use
+    /// printf '%s'), never from an argument. It is encrypted here, to the
+    /// node's signer, after its signature over the recipient is verified.
+    Set(SecretSetArgs),
+    /// Delete a secret. A job that requires it then fails until it is set
+    /// again.
+    Delete(SecretDeleteArgs),
+}
+
+#[derive(Debug, Args)]
+struct SecretSetArgs {
+    /// The secret's name, one the application declares: a lower-case
+    /// letter, then up to 31 lower-case letters, digits or underscores.
+    name: String,
+
+    /// Read the value from this file. Without it, from standard input.
+    #[arg(long, value_name = "PATH")]
+    file: Option<PathBuf>,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct SecretDeleteArgs {
+    /// The secret's name.
+    name: String,
+
     /// Operation ID to reuse when retrying; random when omitted.
     #[arg(long, value_name = "ID")]
     operation_id: Option<String>,
@@ -1442,6 +1514,18 @@ impl YesFlag for ScheduleSetArgs {
     }
 }
 
+impl YesFlag for SecretSetArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+impl YesFlag for SecretDeleteArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
 impl YesFlag for ScheduleToggleArgs {
     fn yes(&self) -> bool {
         self.yes
@@ -1992,6 +2076,38 @@ fn run_app_schedule(session: &Session, args: ScheduleArgs) -> Result<u8, CliErro
     session.app_schedule_change(&gate.target()?, &installation, &options)
 }
 
+/// Runs `app secret`.
+fn run_app_secret(session: &Session, args: SecretArgs) -> Result<u8, CliError> {
+    let installation = args.installation;
+    match args.action {
+        SecretAction::List { gate } => session.app_secret_list(&gate.target()?, &installation),
+        SecretAction::Set(set) => {
+            let confirmation = set.confirmation();
+            session.app_secret_set(
+                &set.gate.target()?,
+                &installation,
+                &SecretSetOptions {
+                    name: set.name,
+                    source: set.file.map_or(SecretSource::Stdin, SecretSource::File),
+                    confirmation,
+                },
+            )
+        }
+        SecretAction::Delete(delete) => {
+            let confirmation = delete.confirmation();
+            session.app_secret_delete(
+                &delete.gate.target()?,
+                &installation,
+                &SecretDeleteOptions {
+                    name: delete.name,
+                    operation_id: delete.operation_id,
+                    confirmation,
+                },
+            )
+        }
+    }
+}
+
 /// Runs an `app` command.
 fn run_app(session: &Session, command: AppCommand) -> Result<u8, CliError> {
     match command {
@@ -2025,6 +2141,7 @@ fn run_app(session: &Session, command: AppCommand) -> Result<u8, CliError> {
             )
         }
         AppCommand::Schedule(args) => run_app_schedule(session, args),
+        AppCommand::Secret(args) => run_app_secret(session, args),
         AppCommand::Withdraw(args) => {
             let confirmation = args.confirmation();
             session.app_withdraw(

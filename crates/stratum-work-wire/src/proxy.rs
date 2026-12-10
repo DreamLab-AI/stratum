@@ -27,6 +27,14 @@ pub const LEASES_PATH: &str = "/internal/v1/leases";
 pub const RESULTS_PATH: &str = "/internal/v1/results";
 /// The result route on a lease socket.
 pub const LEASE_RESULT_PATH: &str = "/_lease/v1/result";
+
+/// The path on `proxy.sock` at which the proxy asks the controller to
+/// allow a secret to be released to a lease (Step 4f, slice 2).
+pub const SECRET_RELEASE_PATH: &str = "/internal/v1/secrets/release";
+
+/// The prefix of the lease-socket route a job reads a secret from:
+/// `GET /_lease/v1/secrets/<name>`.
+pub const LEASE_SECRETS_PREFIX: &str = "/_lease/v1/secrets/";
 /// A lease socket's file name inside `<lease dir>/<lease>/`.
 pub const LEASE_SOCKET_NAME: &str = "pod.sock";
 /// The lease socket's path inside a job container.
@@ -220,6 +228,24 @@ pub struct ViewLease {
     pub max_body_bytes: u64,
     /// The manifest's containers: the grant the proxy checks.
     pub containers: Vec<ContainerGrant>,
+    /// The names of the secrets the manifest declares: the only ones the
+    /// proxy will ask the controller to release to this lease. Absent when
+    /// the manifest declares none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+}
+
+/// The body of `POST /internal/v1/secrets/release` on `proxy.sock`: the
+/// proxy asks the controller to allow one secret to be released to one
+/// lease. The controller re-checks the lease, writes `secret.released`
+/// before it answers 200, and the proxy then asks the signer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretReleaseRequest {
+    /// The lease the job holds.
+    pub lease: LeaseId,
+    /// The secret's name.
+    pub name: String,
 }
 
 /// The answer to `GET /internal/v1/leases`.

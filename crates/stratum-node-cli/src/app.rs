@@ -29,6 +29,10 @@ use crate::output::sanitize;
 use crate::session::{operation_id, to_body, Confirmation, Session};
 use crate::wire::NoticeResponse;
 
+mod secret;
+
+pub use secret::{SecretDeleteOptions, SecretSetOptions, SecretSource, SECRET_STATEMENT};
+
 /// `GET` route: the catalogue of approved applications.
 const CATALOGUE: &str = "/api/v1/catalogue";
 /// The installations route; each installation is `INSTALLATIONS/<id>`.

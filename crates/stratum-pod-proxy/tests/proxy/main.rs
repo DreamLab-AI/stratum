@@ -4,5 +4,6 @@
 
 mod limits;
 mod requests;
+mod secrets;
 mod support;
 mod view;

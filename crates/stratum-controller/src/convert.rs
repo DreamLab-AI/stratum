@@ -465,6 +465,11 @@ pub(crate) fn view_lease(
         deadline: lease.deadline(),
         max_body_bytes: manifest.max_body_bytes.min(max_pod_body_bytes),
         containers: manifest.containers,
+        secrets: manifest
+            .secrets
+            .into_iter()
+            .map(|secret| secret.name)
+            .collect(),
     })
 }
 

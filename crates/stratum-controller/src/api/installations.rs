@@ -14,6 +14,9 @@
 //! | `POST /api/v1/installations/{id}/withdraw` | → `withdrawn`, answered `enforcing` |
 //! | `POST /api/v1/installations/{id}/cleanup` | reports cleaned containers |
 //! | `POST /api/v1/installations/{id}/resume` | removes the key's `restore` reason |
+//! | `GET /api/v1/installations/{id}/secrets` | the declared secrets, their states, and the signer's recipient with the node's signature (Step 4f, slice 2) |
+//! | `POST /api/v1/installations/{id}/secret` | sets or replaces one secret: the value is an `age` file for the signer's recipient |
+//! | `POST /api/v1/installations/{id}/secret-delete` | removes one secret |
 //!
 //! Wave 0 merged [`router`] into `tenant::router` (`api/tenant.rs`), ahead
 //! of its fallback and inside the tenant socket's policy (`tenant::enforce`:
@@ -1408,6 +1411,8 @@ fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     Ok(from_stored(outcome.into_response()))
 }
 
+mod secrets;
+
 // ------------------------------------------------------------------ router
 
 type Ctx = Extension<Arc<RequestCtx>>;
@@ -1465,6 +1470,18 @@ async fn resume_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     serve(app, ctx, resume).await
 }
 
+async fn secrets_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, secrets::list).await
+}
+
+async fn secret_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, secrets::set).await
+}
+
+async fn secret_delete_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, secrets::delete).await
+}
+
 /// The tenant routes, without state, fallback or layers: `tenant::router`
 /// merges them before adding those.
 pub(super) fn router() -> Router<App> {
@@ -1479,4 +1496,10 @@ pub(super) fn router() -> Router<App> {
         .route("/api/v1/installations/{id}/withdraw", post(withdraw_route))
         .route("/api/v1/installations/{id}/cleanup", post(cleanup_route))
         .route("/api/v1/installations/{id}/resume", post(resume_route))
+        .route("/api/v1/installations/{id}/secrets", get(secrets_route))
+        .route("/api/v1/installations/{id}/secret", post(secret_route))
+        .route(
+            "/api/v1/installations/{id}/secret-delete",
+            post(secret_delete_route),
+        )
 }

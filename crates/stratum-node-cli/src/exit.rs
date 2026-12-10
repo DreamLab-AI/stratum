@@ -66,6 +66,8 @@
 //! | 62 | Server error `subject_removed`: `steward invite` named a key whose membership the administrator ended (removed or cancelled); only the administrator can invite it again; nothing was stored |
 //! | 63 | Server error `subject_is_member`: `steward invite` named a key that is a member already; nothing was stored |
 //! | 64 | Invalid command line, a calendar schedule the parser refuses included: nothing was sent |
+//! | 65 | `app secret`: the secret was refused, locally (the node's signature over its secret recipient does not verify, or the name is not declared) or by the node (`secret_undeclared`, `secret_invalid`, `secret_stale`); nothing was stored |
+//! | 66 | `app secret list`: a secret the application requires has no value (`unset` or `missing`) |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
 //! when that was only the gate's log name for a decision. `lease_expired` is
@@ -391,6 +393,26 @@ pub const SUBJECT_IS_MEMBER: u8 = 63;
 /// The command line could not be parsed, or names a calendar schedule the
 /// parser refuses; nothing was sent.
 pub const USAGE: u8 = 64;
+/// `app secret`: a secret was refused, by a local check (the node's
+/// signature over its secret recipient did not verify, or the name is not
+/// one the application declares) or by the node (`secret_undeclared`,
+/// `secret_invalid` or `secret_stale`). Nothing was stored.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("secret_invalid"), exit::SECRET_REFUSED);
+/// assert_eq!(exit::for_server_code("secret_undeclared"), exit::SECRET_REFUSED);
+/// assert_eq!(exit::for_server_code("secret_stale"), exit::SECRET_REFUSED);
+/// assert_eq!(exit::SECRET_REFUSED, 65);
+/// ```
+pub const SECRET_REFUSED: u8 = 65;
+/// `app secret list`: a secret the application requires has no value,
+/// because it was never set, it was deleted, or it was lost (a restore
+/// carries no secret values). The list was printed.
+pub const SECRET_MISSING: u8 = 66;
 
 /// The server error codes no person meets, which therefore have no exit code
 /// of their own and fall to [`UNKNOWN_SERVER_ERROR`] (21) if they ever reach
@@ -499,6 +521,7 @@ pub fn for_server_code(code: &str) -> u8 {
         "self_invitation" => SELF_INVITATION,
         "subject_removed" => SUBJECT_REMOVED,
         "subject_is_member" => SUBJECT_IS_MEMBER,
+        "secret_undeclared" | "secret_invalid" | "secret_stale" => SECRET_REFUSED,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

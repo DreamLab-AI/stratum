@@ -146,6 +146,15 @@ impl Refusal {
         )
     }
 
+    /// 409 on the secret route: this lease has been given this secret.
+    pub(crate) fn secret_released() -> Self {
+        Self::new(
+            409,
+            "secret_released",
+            "this lease has been given this secret",
+        )
+    }
+
     pub(crate) fn bad_gateway() -> Self {
         Self::new(502, "bad_gateway", "upstream did not answer")
     }

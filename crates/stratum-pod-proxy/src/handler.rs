@@ -9,6 +9,13 @@
 //! 4. exact dispatch: any query is 400; then the result route (with its
 //!    own bucket and held answers, see `result_route`), or a pod route, or
 //!    404;
+//! 4a. on the secret route (`GET /_lease/v1/secrets/<name>`, Step 4f
+//!     slice 2): a `claimed` lease is 503 `lease_starting` and an `ended`
+//!     one 403 `lease_revoked`; a method other than `GET` is 405; a name
+//!     the lease's view does not list is 404; then the controller is
+//!     asked, which re-checks the lease and writes `secret.released`, and
+//!     only then the signer, which releases once per lease and name. The
+//!     value is written to the job and the proxy's copy is cleared;
 //! 5. on a pod route: an `ended` lease or one past its deadline (403
 //!    `lease_revoked`), a `claimed` one (503 `lease_starting`); a method
 //!    other than `GET`, `HEAD`, `PUT`, `DELETE` (405); a path outside the
@@ -35,8 +42,8 @@ use stratum_node_core::{ContainerGrant, PodMethod, Sha256Digest};
 use stratum_signer::client::ClientError as SignerError;
 use stratum_work_wire::lease::{LeaseId, LeaseSecret};
 use stratum_work_wire::proxy::{
-    canonical_body_sha256, JobResult, ViewLease, ViewLeaseState, LEASE_RESULT_PATH,
-    MAX_RESULT_BYTES, RESULTS_PATH,
+    canonical_body_sha256, JobResult, SecretReleaseRequest, ViewLease, ViewLeaseState,
+    LEASE_RESULT_PATH, LEASE_SECRETS_PREFIX, MAX_RESULT_BYTES, RESULTS_PATH, SECRET_RELEASE_PATH,
 };
 use tokio::net::UnixStream;
 use tokio::time::Instant;
@@ -148,6 +155,9 @@ async fn handle(
         }
         return Err(Refusal::not_found());
     }
+    if let Some(name) = path.strip_prefix(LEASE_SECRETS_PREFIX) {
+        return secret_route(shared, lease_id, conn, &head, &found, name).await;
+    }
     if path.starts_with("/pods/") {
         return pod_route(shared, lease_id, conn, &head, &found).await;
     }
@@ -248,6 +258,130 @@ async fn pod_route(
     }
     relay_answer(shared, lease_id, conn, answer, reservation).await;
     Ok(Finish::Relayed)
+}
+
+/// `GET /_lease/v1/secrets/<name>` (Step 4f, slice 2): one secret, once.
+///
+/// The proxy holds no secret and decides nothing about one. It checks what
+/// it can see (the lease is `started`, the name is one the view lists),
+/// asks the controller to allow the release, which writes `secret.released`
+/// first, and asks the signer, which answers only for an enabled key with
+/// a window open for this lease, once per lease and name. The value is
+/// held in buffers that are cleared when they are dropped, and written to
+/// the job with no `Content-Type` beyond `application/octet-stream`.
+async fn secret_route(
+    shared: &Arc<Shared>,
+    lease_id: LeaseId,
+    conn: &mut Conn<UnixStream>,
+    head: &RequestHead,
+    found: &Found,
+    name: &str,
+) -> Result<Finish, Refusal> {
+    if head.method != "GET" {
+        return Err(Refusal::method_not_allowed());
+    }
+    check_state(shared, &found.lease)?;
+    if !stratum_node_core::is_valid_secret_name(name)
+        || !found.lease.secrets.iter().any(|listed| listed == name)
+    {
+        return Err(Refusal::not_found());
+    }
+    let reservation = shared
+        .limiter
+        .reserve(lease_id, 0)
+        .ok_or_else(Refusal::busy)?;
+    shared
+        .limiter
+        .take_tokens(&found.lease.app_pk, shared.clock.monotonic())
+        .map_err(Refusal::rate_limited)?;
+
+    // The view again, as on every route that waits.
+    let now = look_up(shared, &lease_id)?;
+    if now.lease.secret_sha256 != found.lease.secret_sha256 {
+        return Err(Refusal::lease_revoked());
+    }
+    check_state(shared, &now.lease)?;
+
+    // The controller first: it re-checks and writes `secret.released`.
+    let asked = serde_json::to_vec(&SecretReleaseRequest {
+        lease: lease_id,
+        name: name.to_owned(),
+    })
+    .map_err(|_| Refusal::bad_gateway())?;
+    let request = Outgoing {
+        method: "POST".to_owned(),
+        target: SECRET_RELEASE_PATH.to_owned(),
+        headers: vec![
+            ("Content-Type", "application/json".to_owned()),
+            ("Content-Length", asked.len().to_string()),
+        ],
+        host: "localhost".to_owned(),
+        body: asked,
+    };
+    let answer = exchange(&shared.controller, &request, shared.timeouts.upstream)
+        .await
+        .map_err(upstream_refusal)?;
+    let status = answer.head.status;
+    // The answer is `{}` or an error envelope; the proxy does not read it.
+    drop(answer);
+    match status {
+        200 => {}
+        404 => return Err(Refusal::not_found()),
+        409 => return Err(Refusal::lease_revoked()),
+        other => {
+            tracing::error!(lease = %lease_id, status = other, "the controller refused to release a secret");
+            return Err(Refusal::bad_gateway());
+        }
+    }
+
+    // Then the signer, off the runtime.
+    let client = shared.signer.clone();
+    let pk = found.lease.app_pk;
+    let lease = stratum_signer::wire::LeaseId::from_bytes(*lease_id.as_bytes());
+    let asked_name = name.to_owned();
+    let released =
+        tokio::task::spawn_blocking(move || client.release_secret(&pk, lease, &asked_name)).await;
+    let value = match released {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => return Err(secret_refusal(lease_id, &err)),
+        Err(_) => {
+            tracing::error!(lease = %lease_id, "the signer call did not complete");
+            return Err(Refusal::bad_gateway());
+        }
+    };
+    let mut out = zeroize::Zeroizing::new(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            value.len()
+        )
+        .into_bytes(),
+    );
+    out.extend_from_slice(&value);
+    drop(value);
+    if let Err(err) = conn.write_all_within(&out, shared.timeouts.stall).await {
+        tracing::info!(lease = %lease_id, ?err, "the job did not read its secret");
+    }
+    drop(out);
+    drop(reservation);
+    Ok(Finish::Relayed)
+}
+
+/// What the job sees for a refusal of the signer to release a secret.
+fn secret_refusal(lease: LeaseId, err: &SignerError) -> Refusal {
+    match err.code() {
+        Some("key_disabled") => Refusal::key_disabled(),
+        Some("no_window") => Refusal::lease_starting(),
+        Some("no_secret") => Refusal::not_found(),
+        Some("secret_released") => Refusal::secret_released(),
+        Some(code) => {
+            tracing::error!(lease = %lease, code, "the signer refused a secret the controller allowed");
+            Refusal::bad_gateway()
+        }
+        None => {
+            tracing::warn!(lease = %lease, error = %err, "the signer could not be reached");
+            Refusal::bad_gateway()
+        }
+    }
 }
 
 /// Reads exactly `length` body bytes. `Ok(None)` when the job broke off.
