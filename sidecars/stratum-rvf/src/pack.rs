@@ -1,7 +1,7 @@
 //! `pack`: JSON-lines records in, a signed store and a pin record out.
 
 use std::fs;
-use std::io::BufRead;
+use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 
 use rvf_runtime::{CustomSegmentType, RvfOptions, RvfStore};
@@ -108,10 +108,23 @@ fn write_both(records: &[Record], temp_store: &Path, temp_pin: &Path) -> Result<
     let public = Ed25519Keypair::from_secret(&secret).public_key();
     // A leftover from an earlier failed pack is ours to replace; a store the
     // runtime would not create over is never one of ours.
+    // Removing a name never follows a symbolic link, so a link left at a
+    // temporary name is dropped rather than written through; the pin record
+    // is then created with `create_new`, which refuses whatever is left.
     let _ = fs::remove_file(temp_store);
+    let _ = fs::remove_file(temp_pin);
+    let _ = fs::remove_file(format!("{}.lock", temp_store.display()));
     write_store(records, temp_store, &secret)?;
     let pin = describe(temp_store, public).map_err(|e| PackError::SelfCheck(Box::new(e)))?;
-    fs::write(temp_pin, pin.to_json()).map_err(|e| PackError::Write(e.to_string()))?;
+    let mut pin_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp_pin)
+        .map_err(|e| PackError::Write(e.to_string()))?;
+    pin_file
+        .write_all(pin.to_json().as_bytes())
+        .and_then(|()| pin_file.sync_all())
+        .map_err(|e| PackError::Write(e.to_string()))?;
     crate::verify::verify(temp_store, temp_pin).map_err(|e| PackError::SelfCheck(Box::new(e)))?;
     Ok(Packed { pin })
 }

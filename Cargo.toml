@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# The RVF export tooling is a sidecar with its own workspace, lockfile and
+# supply-chain policy (sidecars/stratum-rvf/README.md).
+exclude = ["sidecars/stratum-rvf"]
 
 [workspace.package]
 version = "0.1.0-alpha.16"
@@ -25,7 +28,6 @@ stratum-node-sdk = { version = "=0.1.0-alpha.16", path = "crates/stratum-node-sd
 stratum-federation = { version = "=0.1.0-alpha.16", path = "crates/stratum-federation" }
 stratum-egress = { version = "=0.1.0-alpha.16", path = "crates/stratum-egress" }
 stratum-web-core = { version = "=0.1.0-alpha.16", path = "crates/stratum-web-core" }
-stratum-rvf = { version = "=0.1.0-alpha.16", path = "crates/stratum-rvf" }
 
 # `age` 0.13 is the first release with post-quantum hybrid recipients
 # (`age::pq`); the X25519 and SSH APIs sit behind `legacy` and are left off.
@@ -99,15 +101,6 @@ web-sys = "0.3"
 # getrandom 0.4 as `k256` pulls it in; named apart from the 0.3 entry above
 # because only the wasm32 build needs its `wasm_js` feature.
 getrandom-wasm = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
-
-# The RuVector Format runtime and its crypto crate, for `stratum-rvf` alone.
-# Pinned exactly: the format is young (13 runtime releases in about two months),
-# and a release has shipped a writer its own verifier rejected (upstream issue
-# 1275, fixed in 0.5.6). A bump is a deliberate change that reruns the
-# regression test in `crates/stratum-rvf/tests/witness_chain.rs`.
-rvf-runtime = "=0.5.6"
-rvf-crypto = "=0.3.1"
-rvf-types = { version = "=0.3.1", features = ["ed25519"] }
 
 proptest = "1"
 

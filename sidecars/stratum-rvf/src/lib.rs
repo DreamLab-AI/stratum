@@ -1,4 +1,4 @@
-//! Local, offline signed exports in the `RuVector` Format (RVF).
+//! Signed exports in the `RuVector` Format (RVF), packed and verified offline.
 //!
 //! `pack` turns JSON-lines records into one signed `.rvf` store, and writes a
 //! separate **pin record**: the SHA-256 of the file, the manifest epoch, the
@@ -39,10 +39,15 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+#![forbid(unsafe_code)]
+
+pub mod confine;
 mod error;
+pub mod exit;
 mod pack;
 mod pin;
 mod record;
+pub mod serve;
 mod verify;
 
 pub use error::{PackError, VerifyError};

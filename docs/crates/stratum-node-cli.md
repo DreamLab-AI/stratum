@@ -37,8 +37,6 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `guide describe [--include-reserved]` | Guided setup: prints the schema, the node's current values of the fields a plan may change, the constraints and the proposal format, as text or with `--json` as one document for a model in the operator's own harness. Reserved fields' current values only with `--include-reserved`; never a secret reference. | yes | yes |
 | `guide check PROPOSAL [--plan FILE]` | Reads a proposal as untrusted input, refuses anything outside the format or the guided fields, has the node dry-run it and shows the diff. With `--plan`, writes a plan bound to the configuration it was checked against. Changes nothing. | yes | yes |
 | `guide apply PLAN [--plan-sha256 HEX --yes]` | Applies a plan and only a plan, read only if it is the caller's own private file. Writes the changes to standard error before the question; `--yes` requires `--plan-sha256`. Refuses a plan that was changed after it was written (51) or whose node or configuration has changed since (52). | yes | yes |
-| `rvf pack INPUT --out STORE [--pin FILE] [--force]` | Packs JSON-lines records (`-` for standard input) into a signed RVF store and a pin record, on this machine alone. At most 1,000 records. See [RVF exports](../rvf-exports.md). | no | no |
-| `rvf verify STORE [--pin FILE]` | Checks a store against its pin record; each refusal has its own exit code (65 to 73). | no | no |
 | `sign-challenge --claim-body-file FILE --expect-node DID` | Signs a claim body offline and prints the `Authorization` header value. | yes | no |
 | `audit checkpoint` | Prints the audit checkpoint `<seq>:<hex>` and the node DID. | yes | yes |
 | `backup [--operation-id ID] [--expect-node DID]` | Asks the node for a backup and verifies the signed manifest before printing anything. Waits up to 15 minutes, since a node with pods may first wait for its gate to drain. | yes | yes |
@@ -95,8 +93,6 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 62 | `subject_removed`: `steward invite` named a key whose membership the administrator ended (removed or cancelled); only the administrator can invite it again; nothing was stored |
 | 63 | `subject_is_member`: `steward invite` named a key that is a member already; nothing was stored |
 | 64 | Invalid command line, or a command that needs `--key-file` without one |
-| 65–73 | `rvf verify`: the file's SHA-256 differs (65), the signature does not verify (66), rolled back to an older state (67), truncated or extended after the last signature (68), the epoch, witness head or record count differs from the pin record (69), a key appears twice (70), signed by another key (71), unreadable or damaged (72), the pin record is unreadable or invalid (73). See [RVF exports](../rvf-exports.md) |
-| 74 | `rvf pack`: the input was refused (a bad line, a repeated key, over 1,000 records); nothing was written |
 
 `app_forbidden` exits with the status of `forbidden` (12). For `suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`, `pod_unavailable`, `insufficient_storage`, `app_forbidden` and `rate_limited` a `hint:` line says what to do (the `hint` member under `--json`).
 

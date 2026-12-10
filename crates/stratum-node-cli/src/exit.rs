@@ -66,16 +66,6 @@
 //! | 62 | Server error `subject_removed`: `steward invite` named a key whose membership the administrator ended (removed or cancelled); only the administrator can invite it again; nothing was stored |
 //! | 63 | Server error `subject_is_member`: `steward invite` named a key that is a member already; nothing was stored |
 //! | 64 | Invalid command line, a calendar schedule the parser refuses included: nothing was sent |
-//! | 65 | `rvf verify`: the file's SHA-256 is not the pinned one, though every signed check passed |
-//! | 66 | `rvf verify`: the store's signature does not verify: altered or damaged |
-//! | 67 | `rvf verify`: the store is an older signed state than the pin record's epoch (rolled back) |
-//! | 68 | `rvf verify`: no complete signed state at the end of the store (truncated, or bytes added after the last signature) |
-//! | 69 | `rvf verify`: the epoch, witness head or record count differs from the pin record |
-//! | 70 | `rvf verify`: a record key appears more than once in the store |
-//! | 71 | `rvf verify`: the store is signed by a different key than the pin record names |
-//! | 72 | `rvf verify`: the store cannot be read, or a record in it is damaged |
-//! | 73 | `rvf verify`: the pin record cannot be read or is not valid |
-//! | 74 | `rvf pack`: the input was refused (a bad line, a repeated key, too many records); nothing was written |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
 //! when that was only the gate's log name for a decision. `lease_expired` is
@@ -401,30 +391,6 @@ pub const SUBJECT_IS_MEMBER: u8 = 63;
 /// The command line could not be parsed, or names a calendar schedule the
 /// parser refuses; nothing was sent.
 pub const USAGE: u8 = 64;
-/// `rvf verify`: the file's SHA-256 is not the pinned one, though the signed
-/// state, epoch, witness head and record count all matched.
-pub const RVF_DIGEST: u8 = 65;
-/// `rvf verify`: the signed root page does not verify; the store was altered
-/// or damaged.
-pub const RVF_SIGNATURE: u8 = 66;
-/// `rvf verify`: the store's newest signed state is older than the pin
-/// record's epoch.
-pub const RVF_ROLLED_BACK: u8 = 67;
-/// `rvf verify`: the store has no complete signed state at its end.
-pub const RVF_UNSIGNED_TAIL: u8 = 68;
-/// `rvf verify`: the epoch, witness head or record count differs from the
-/// pin record.
-pub const RVF_PIN_MISMATCH: u8 = 69;
-/// `rvf verify`: a record key appears more than once in the store.
-pub const RVF_DUPLICATE_KEYS: u8 = 70;
-/// `rvf verify`: the store is signed by a key the pin record does not name.
-pub const RVF_UNKNOWN_SIGNER: u8 = 71;
-/// `rvf verify`: the store cannot be read, or a record in it is damaged.
-pub const RVF_DAMAGED: u8 = 72;
-/// `rvf verify`: the pin record cannot be read or is not valid.
-pub const RVF_PIN_INVALID: u8 = 73;
-/// `rvf pack`: the input was refused and nothing was written.
-pub const RVF_INPUT_REFUSED: u8 = 74;
 
 /// The server error codes no person meets, which therefore have no exit code
 /// of their own and fall to [`UNKNOWN_SERVER_ERROR`] (21) if they ever reach

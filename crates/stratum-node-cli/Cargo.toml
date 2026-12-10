@@ -27,7 +27,6 @@ path = "src/main.rs"
 [dependencies]
 stratum-node-core.workspace = true
 stratum-node-config.workspace = true
-stratum-rvf.workspace = true
 base64.workspace = true
 bech32.workspace = true
 clap = { workspace = true, features = ["env"] }

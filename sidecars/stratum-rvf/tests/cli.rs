@@ -1,4 +1,4 @@
-//! `stratum rvf pack` and `stratum rvf verify`, through the built binary.
+//! `stratum-rvf pack` and `stratum-rvf verify`, through the built binary.
 //!
 //! The commands are local: no node, no key file and no network exist in these
 //! tests, and the binary is run with no `STRATUM_*` variable set.
@@ -8,10 +8,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn stratum(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_stratum"))
+    Command::new(env!("CARGO_BIN_EXE_stratum-rvf"))
         .args(args)
-        .env_remove("STRATUM_URL")
-        .env_remove("STRATUM_KEY_FILE")
         .output()
         .expect("the stratum binary runs")
 }
@@ -45,7 +43,6 @@ fn pack_then_verify_succeeds_and_each_damage_has_its_own_exit_code() {
     let pin = dir.path().join("export.rvf.pin");
 
     let packed = stratum(&[
-        "rvf",
         "pack",
         input.to_str().expect("utf-8"),
         "--out",
@@ -58,7 +55,7 @@ fn pack_then_verify_succeeds_and_each_damage_has_its_own_exit_code() {
         "the pin record defaults to the store plus .pin"
     );
 
-    let ok = stratum(&["rvf", "verify", store.to_str().expect("utf-8")]);
+    let ok = stratum(&["verify", store.to_str().expect("utf-8")]);
     assert_eq!(code(&ok), 0, "{}", text(&ok.stderr));
     assert!(text(&ok.stdout).contains("verified"));
     assert!(
@@ -72,7 +69,7 @@ fn pack_then_verify_succeeds_and_each_damage_has_its_own_exit_code() {
     let mut digest_only = original.clone();
     digest_only[0] ^= 1;
     fs::write(&store, &digest_only).expect("written");
-    let refused = stratum(&["rvf", "verify", store.to_str().expect("utf-8")]);
+    let refused = stratum(&["verify", store.to_str().expect("utf-8")]);
     assert_eq!(code(&refused), 65, "{}", text(&refused.stderr));
     assert!(text(&refused.stderr).contains("SHA-256"));
 
@@ -81,19 +78,18 @@ fn pack_then_verify_succeeds_and_each_damage_has_its_own_exit_code() {
     let last = signature.len() - 5;
     signature[last] ^= 1;
     fs::write(&store, &signature).expect("written");
-    let refused = stratum(&["rvf", "verify", store.to_str().expect("utf-8")]);
+    let refused = stratum(&["verify", store.to_str().expect("utf-8")]);
     assert_eq!(code(&refused), 66, "{}", text(&refused.stderr));
 
     // A truncated tail.
     fs::write(&store, &original[..original.len() - 4096]).expect("written");
-    let refused = stratum(&["rvf", "verify", store.to_str().expect("utf-8")]);
+    let refused = stratum(&["verify", store.to_str().expect("utf-8")]);
     assert_eq!(code(&refused), 68, "{}", text(&refused.stderr));
     assert!(text(&refused.stderr).contains("truncated"));
 
     // A store signed by another pack's key.
     let other = dir.path().join("other.rvf");
     let other_pack = stratum(&[
-        "rvf",
         "pack",
         input.to_str().expect("utf-8"),
         "-o",
@@ -101,7 +97,6 @@ fn pack_then_verify_succeeds_and_each_damage_has_its_own_exit_code() {
     ]);
     assert_eq!(code(&other_pack), 0);
     let refused = stratum(&[
-        "rvf",
         "verify",
         other.to_str().expect("utf-8"),
         "--pin",
@@ -112,7 +107,7 @@ fn pack_then_verify_succeeds_and_each_damage_has_its_own_exit_code() {
     // A missing pin record.
     fs::write(&store, &original).expect("restored");
     fs::remove_file(&pin).expect("pin removed");
-    let refused = stratum(&["rvf", "verify", store.to_str().expect("utf-8")]);
+    let refused = stratum(&["verify", store.to_str().expect("utf-8")]);
     assert_eq!(code(&refused), 73, "{}", text(&refused.stderr));
 }
 
@@ -123,8 +118,8 @@ fn pack_reads_standard_input_and_reports_json() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store = dir.path().join("s.rvf");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_stratum"))
-        .args(["--json", "rvf", "pack", "-", "--out"])
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stratum-rvf"))
+        .args(["--json", "pack", "-", "--out"])
         .arg(&store)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -143,7 +138,7 @@ fn pack_reads_standard_input_and_reports_json() {
     assert_eq!(json["record_count"], 1);
     assert_eq!(json["pin_record"]["key_suite"], "ed25519");
 
-    let verified = stratum(&["--json", "rvf", "verify", store.to_str().expect("utf-8")]);
+    let verified = stratum(&["--json", "verify", store.to_str().expect("utf-8")]);
     assert_eq!(code(&verified), 0);
     let json: serde_json::Value = serde_json::from_slice(&verified.stdout).expect("JSON");
     assert_eq!(json["verified"], true);
@@ -164,7 +159,6 @@ fn pack_refuses_its_input_with_exit_74_and_writes_nothing() {
     .expect("input written");
     let store = dir.path().join("x.rvf");
     let refused = stratum(&[
-        "rvf",
         "pack",
         input.to_str().expect("utf-8"),
         "--out",
@@ -185,7 +179,6 @@ fn pack_will_not_overwrite_without_force() {
     let input = write_input(dir.path());
     let store = dir.path().join("x.rvf");
     let args = [
-        "rvf",
         "pack",
         input.to_str().expect("utf-8"),
         "--out",
@@ -200,10 +193,10 @@ fn pack_will_not_overwrite_without_force() {
 }
 
 #[test]
-fn the_help_text_lists_the_rvf_exit_codes() {
+fn the_help_text_lists_the_exit_codes() {
     let help = stratum(&["--help"]);
     let stdout = text(&help.stdout);
-    for line in ["65  rvf verify", "74  rvf pack"] {
+    for line in ["65  verify", "74  pack"] {
         assert!(stdout.contains(line), "missing {line:?}");
     }
 }

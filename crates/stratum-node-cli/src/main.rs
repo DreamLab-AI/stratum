@@ -14,10 +14,10 @@ use stratum_node_cli::{
     CliError, Confirmation, ConnectAddress, ExportOptions, FederationAddPeerOptions,
     FederationSendOptions, GateTarget, GrantExpiry, GuideApplyOptions, GuideCheckOptions,
     GuideDescribeOptions, InstallOptions, InviteOptions, JoinOptions, KeyExchange, LoopbackUrl,
-    MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output, OutputFormat, Overwrite,
-    ProfileInitOptions, PutOptions, RemoveOptions, RvfInput, ScheduleCommand, ScheduleOptions,
-    Scheme, Session, SetupOptions, StewardInviteOptions, SuspendOptions, TlsOptions,
-    WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output, OutputFormat, ProfileInitOptions,
+    PutOptions, RemoveOptions, ScheduleCommand, ScheduleOptions, Scheme, Session, SetupOptions,
+    StewardInviteOptions, SuspendOptions, TlsOptions, WipeWorkspaceOptions, WriteCondition,
+    DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{
     ApplicationId, CalendarSchedule, DidNostr, EventId, FederationDirection, InstallationId,
@@ -79,16 +79,6 @@ Exit codes:
   60  no_capacity (steward invite: no free capacity; nothing stored)
   61  self_invitation        62  subject_removed       63  subject_is_member
   64  invalid command line
-  65  rvf verify: the file's SHA-256 differs from the pin record
-  66  rvf verify: the signature does not verify (altered or damaged)
-  67  rvf verify: rolled back to an older state than the pin record
-  68  rvf verify: truncated, or bytes added after the last signature
-  69  rvf verify: epoch, witness head or record count differs from the pin
-  70  rvf verify: a record key appears more than once
-  71  rvf verify: signed by a different key than the pin record names
-  72  rvf verify: unreadable or damaged store
-  73  rvf verify: the pin record is unreadable or invalid
-  74  rvf pack: the input was refused (nothing was written)
 
 Server errors are printed as `code: message`.";
 
@@ -230,12 +220,6 @@ enum Command {
     },
     /// Export your own pod to a .tar.zst archive and a manifest (tenant).
     Export(ExportArgs),
-    /// Pack records into a signed RVF store and verify one, on this machine
-    /// alone: no key file, no node, no network.
-    Rvf {
-        #[command(subcommand)]
-        command: RvfCommand,
-    },
     /// Write your public profile document, or read anyone's.
     ///
     /// The profile is `/pods/<pk>/profile/card.jsonld`: a short JSON-LD
@@ -1230,50 +1214,6 @@ enum AclCommand {
     Put(PutArgs),
 }
 
-#[derive(Debug, Subcommand)]
-enum RvfCommand {
-    /// Pack JSON-lines records into a signed `.rvf` store and a pin record.
-    ///
-    /// Each input line is `{"namespace": "...", "key": "...", "value": ...}`,
-    /// the value being any JSON. At most 1,000 records; a repeated namespace and key is
-    /// refused. A signing key is made for this pack alone and discarded;
-    /// only its public half is written, in the pin record. Keep the pin
-    /// record apart from the store: it is what shows a rollback or a
-    /// truncation. Exit 74: the input was refused; nothing was written.
-    Pack {
-        /// The JSON-lines input file, or `-` for standard input.
-        input: String,
-
-        /// The store to write.
-        #[arg(long, short = 'o', value_name = "FILE")]
-        out: PathBuf,
-
-        /// The pin record to write (default: the store's path plus `.pin`).
-        #[arg(long, value_name = "FILE")]
-        pin: Option<PathBuf>,
-
-        /// Replace the store and pin record if they exist.
-        #[arg(long)]
-        force: bool,
-    },
-    /// Check a store against its pin record: signature, signer, epoch,
-    /// tail, keys, witness head, record count and SHA-256.
-    ///
-    /// Exit 0 verified. Exit 65 digest differs; 66 signature does not verify;
-    /// 67 rolled back to an older state; 68 truncated or extended after the
-    /// last signature; 69 epoch, witness head or count differs from the pin;
-    /// 70 a key appears twice; 71 signed by a different key; 72 unreadable or
-    /// damaged; 73 the pin record is unreadable or invalid.
-    Verify {
-        /// The store to check.
-        store: PathBuf,
-
-        /// The pin record (default: the store's path plus `.pin`).
-        #[arg(long, value_name = "FILE")]
-        pin: Option<PathBuf>,
-    },
-}
-
 #[derive(Debug, Args)]
 struct PutArgs {
     /// The resource (for `acl put`: the resource or container whose ACL is
@@ -1679,7 +1619,6 @@ fn main() -> ExitCode {
         Command::Attach(args) => run_attach(&session, args),
         Command::Federation { command } => run_federation(&session, command),
         Command::Memory { command } => run_memory(&session, command),
-        Command::Rvf { command } => run_rvf(output, command),
         Command::Export(args) => args.gate.target().and_then(|target| {
             session.export(
                 &target,
@@ -1978,33 +1917,6 @@ fn run_member(session: &Session, command: MemberCommand) -> Result<u8, CliError>
                 quarantined: args.quarantined,
                 operation_id: args.operation_id,
             })
-        }
-    }
-}
-
-/// Runs an `rvf` command.
-fn run_rvf(output: Output, command: RvfCommand) -> Result<u8, CliError> {
-    match command {
-        RvfCommand::Pack {
-            input,
-            out,
-            pin,
-            force,
-        } => {
-            let input = if input == "-" {
-                RvfInput::Stdin
-            } else {
-                RvfInput::File(PathBuf::from(input))
-            };
-            let overwrite = if force {
-                Overwrite::Replace
-            } else {
-                Overwrite::Refuse
-            };
-            stratum_node_cli::rvf_pack(output, &input, &out, pin.as_deref(), overwrite)
-        }
-        RvfCommand::Verify { store, pin } => {
-            stratum_node_cli::rvf_verify(output, &store, pin.as_deref())
         }
     }
 }

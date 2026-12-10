@@ -77,8 +77,6 @@ listens only on IPv6 must be addressed as `[::1]`.
 | `stratum guide describe [--include-reserved]` | Guided setup: what a model in your own harness needs to propose configuration: the schema, the node's current values of the fields a plan may change, the constraints and the proposal format. With `--json`, one document (signed read; changes nothing). The current values of reserved fields (origin, listen address, directories, backup recipients, federation switch) are left out unless `--include-reserved`; a secret reference is never included. |
 | `stratum guide check <proposal> [--plan <file>]` | Checks a proposal file as untrusted input, has the node dry-run it and shows the diff and every problem. With `--plan`, writes a plan (mode `0600`, never over an existing file or through a symbolic link) bound to the configuration it was checked against, and prints its SHA-256. Changes nothing. |
 | `stratum guide apply <plan> [--plan-sha256 <hex> --yes]` | Applies a plan written by `guide check`. The changes are written to standard error straight before the question, in every output format. `--yes` requires `--plan-sha256`. The plan must be your own file with no access for group or others. Exit 51 for a plan changed after it was written, 52 when the node's configuration has changed since the plan was made. |
-| `stratum rvf pack <input\|-> --out <store> [--pin <file>] [--force]` | Packs JSON-lines records into a signed RVF store and a pin record. Local: no key file, node or network. At most 1,000 records; a repeated namespace and key is refused. |
-| `stratum rvf verify <store> [--pin <file>]` | Checks a store against its pin record. Exit 0 verified; 65 to 73 name the refusal (changed, bad signature, rolled back, truncated, pin mismatch, repeated key, other signer, damaged, bad pin record). |
 | `stratum sign-challenge --claim-body-file <file> --expect-node <did> [--url <claim url>]` | Offline signing: prints the `Authorization` header value for the claim body and URL. Refuses a body for another claimant or another node than `--expect-node`, or an expired one. No network. |
 | `stratum audit checkpoint` | Prints the audit checkpoint `<seq>:<hex>` and the node DID (signed). |
 | `stratum backup [--operation-id id] [--expect-node <did>]` | Asks the node for a backup and prints the directory, checkpoint and configuration revision (signed). Before printing, the returned manifest event must be validly signed, of NIP-78 kind 30078 and authored by the node DID from `/readyz` (and that DID must be `--expect-node` when given); its content must be a `stratum-backup` manifest naming that node: version 1 listing `stratum.db`, `stratum.toml` and `node-key.age`; version 2 listing those and `pods.tar.zst.age`, with the pod archive counts; or version 3 listing `stratum.db.age`, `stratum.toml.age` and `node-key.age`, then `pods.tar.zst.age` exactly when it carries the pod archive counts (a version 3 manifest also names the signer recipients the keystore is sealed to, and their number is printed); and its signed `audit_checkpoint` must equal the printed checkpoint. |
@@ -680,21 +678,11 @@ administrator revokes them.
 | 62 | `subject_removed` (`steward invite` named a key whose membership the administrator ended, removed or cancelled; only the administrator can invite it again. Nothing was stored) |
 | 63 | `subject_is_member` (`steward invite` named a key that is a member already. Nothing was stored) |
 | 64 | Invalid command line, a calendar schedule the parser refuses included; nothing was sent |
-| 65 | `rvf verify`: the file's SHA-256 differs from the pin record, though every signed check passed |
-| 66 | `rvf verify`: the store's signature does not verify (altered or damaged) |
-| 67 | `rvf verify`: the store is an older signed state than the pin record's epoch (rolled back) |
-| 68 | `rvf verify`: no complete signed state at the end of the store (truncated, or bytes added after the last signature) |
-| 69 | `rvf verify`: the epoch, witness head or record count differs from the pin record |
-| 70 | `rvf verify`: a record key appears more than once in the store |
-| 71 | `rvf verify`: the store is signed by a different key than the pin record names |
-| 72 | `rvf verify`: the store cannot be read, or a record in it is damaged |
-| 73 | `rvf verify`: the pin record cannot be read or is not valid |
-| 74 | `rvf pack`: the input was refused; nothing was written |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
 in Step 2, 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
 38 was given to it), 39 to 50 in Step 3b, 51 and 52 with guided setup, 53 to 57 in Step 4e, 58 and 59 with
-calendar schedules (Step 4f, slice 1), and 60 with steward invitations (forum tier), and 65 to 74 with `rvf pack` and `rvf verify`. Code 37 is unassigned: an
+calendar schedules (Step 4f, slice 1), and 60 with steward invitations (forum tier). Code 37 is unassigned: an
 earlier pre-release gave it to `lease_expired` when that was only the gate's
 log name for a decision. `lease_expired` is now the pod proxy's answer to a
 job; it and the other codes only a job or the controller meets

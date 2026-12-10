@@ -1,13 +1,23 @@
 # Signed exports in the RuVector Format (RVF)
 
-`stratum rvf pack` writes a set of records as one signed `.rvf` store, and a small **pin record** beside it. `stratum rvf verify` checks a store against its pin record and refuses, in plain language and with its own exit code, anything that is not the file that was packed.
+`stratum-rvf pack` writes a set of records as one signed `.rvf` store, and a small **pin record** beside it. `stratum-rvf verify` checks a store against its pin record and refuses, in plain language and with its own exit code, anything that is not the file that was packed.
 
-Both commands run on your machine alone: no node, no key file, no network. They are for taking a copy of records out of a system, keeping it, and being able to show later that it has not been changed, cut short or swapped for an older copy. The library is `stratum-rvf` (unpublished); the signing and checking are the `rvf-runtime` and `rvf-crypto` crates'.
+Both commands run on your machine alone: no node, no key file, no network. They are for taking a copy of records out of a system, keeping it, and being able to show later that it has not been changed, cut short or swapped for an older copy. The signing and checking are the `rvf-runtime` and `rvf-crypto` crates'.
+
+## Where it lives, and why
+
+`stratum-rvf` is a **sidecar**: its code is in [`sidecars/stratum-rvf/`](../sidecars/stratum-rvf/), a Cargo workspace of its own with its own `Cargo.lock` and `deny.toml`, excluded from the root workspace. It is **not** part of the `stratum` command, the node image, the hub's configuration or any compose file, and it is not published to crates.io. Build it where you want it:
+
+```console
+$ cargo build --release --manifest-path sidecars/stratum-rvf/Cargo.toml
+```
+
+The reason for the separate workspace is the supply chain. The RVF crates bring a Boost-licensed checksum crate (`xxhash-rust`, BSL-1.0) and, through `ed25519-dalek 2`, `curve25519-dalek 4.1.3`, which has an open advisory (RUSTSEC-2026-0620) that is fixed only in 5.1.0. The root workspace's policy accepts neither, and the root `Cargo.lock` is shared with the crates that are published; the sidecar carries both exceptions in its own `deny.toml`, each with its reason and a review date, and the root stays as it was. The advisory and why it does not apply to this build are set out in the [sidecar's README](../sidecars/stratum-rvf/README.md#supply-chain-exceptions).
 
 ## Packing
 
 ```console
-$ stratum rvf pack records.jsonl --out export.rvf
+$ stratum-rvf pack records.jsonl --out export.rvf
 packed 3 records into export.rvf
 pin record: export.rvf.pin
 sha256: 9f2c…
@@ -51,7 +61,7 @@ No long-lived key exists. Each pack makes a signing key of its own, uses it once
 ## Verifying
 
 ```console
-$ stratum rvf verify export.rvf
+$ stratum-rvf verify export.rvf
 verified: export.rvf is the file that was packed (3 records, epoch 4)
 ```
 
@@ -77,8 +87,45 @@ The checks run in this order, so that the SHA-256, which sees everything, does n
 
 `pack` exits 74 when its input is refused, 64 when a destination exists without `--force`, and 1 when a file cannot be read or written. With `--json` both commands print one JSON value.
 
+## Serving it to an agent (`stratum-rvf serve`)
+
+```console
+$ stratum-rvf serve --socket /var/lib/stratum-rvf/rvf.sock --root /srv/exports
+```
+
+This is an MCP server on a Unix socket, **off unless you start it**, offering two tools:
+
+| Tool | Arguments | Does |
+|---|---|---|
+| `rvf_pack` | `input`, `out`, optional `pin`, optional `force` | `pack` on a JSON-lines file under the root. |
+| `rvf_verify` | `store`, optional `pin` | `verify`. |
+
+A tool failure has `isError` set and a body of `success: false`, an `exit_code` (the same codes as the table above, 64 for a bad argument or a path outside the root) and a `refusal` name such as `rvf_digest_mismatch`.
+
+- **Every path is confined to `--root`.** A relative path is read from the root, never from the current directory. A path with `..` is refused even where it would stay inside. An absolute path must lie inside the root. A symbolic link that leads out, as a file or as a directory, is refused for inputs and outputs alike, and an output that is itself a link is never written through. Paths in replies are relative to the root. The check and the use are two steps, so keep the root a directory that only the operator and the sidecar write.
+- **The record cap applies:** 1,000 records, refused before anything is written. An input file over 256 MiB is refused too.
+- **No network.** The only listener is the socket, which is mode 0600 from the moment it exists (it is bound in a private staging directory and renamed into place). The socket must be outside the root. The dependency tree has no network or async-runtime crate.
+- **Bounded:** a request line over 64 KiB closes the connection, at most 8 connections are served at once, an idle connection closes after ten minutes, and packs run one at a time.
+- The wire is that of `stratum-memory`: JSON-RPC 2.0, one message per line, `initialize`, `ping`, `tools/list`, `tools/call`. It speaks protocol revision 2025-06-18 and any of the hub's older ones a client asks for.
+
+### Registering it with the hub (an operator's step, not done here)
+
+Nothing in this repository starts it or lists it. The hub runs stdio children, so a socket server is reached through a bridge. One way, as a `per_connection` entry in the hub's `hub.toml`, with the sidecar started by its own unit under an unprivileged user:
+
+```toml
+[[server]]
+name = "rvf"
+kind = "per_connection"
+command = "/usr/bin/socat"
+args = ["STDIO", "UNIX-CONNECT:/var/lib/stratum-rvf/rvf.sock"]
+user = "stratum-rvf"
+max_connections = 4
+```
+
+The hub gives the workspace `<socket_dir>/rvf.sock`; the sidecar's socket stays on the host. This entry has **not been run end to end**: only the sidecar's own socket has been tested. The hub's [configuration reference](crates/stratum-hub.md#configuration) is authoritative.
+
 ## Limits
 
 - The signature scheme is whatever the runtime offers: Ed25519 only today. The pin record names it so that a later suite can be told apart.
-- One pack holds at most 1,000 records, and every record is held in memory while packing.
+- One pack holds at most 1,000 records, and every record is held in memory while packing. The cap was re-measured on a quiet disk; see the [sidecar's README](../sidecars/stratum-rvf/README.md#the-record-cap).
 - The check proves the file is the one that was packed, at its newest signed state. It does not prove the records were true when packed.
