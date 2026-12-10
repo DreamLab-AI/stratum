@@ -140,7 +140,7 @@ async fn e3b_9_app_key_rules_and_proxy_listener() {
     assert_eq!(r.error_code(), "app_forbidden", "code");
 
     // 8. Unsigned profile read is not served on proxy listener (401).
-    let prof = format!("/pods/{}/profile/card", pk(&h.a));
+    let prof = format!("/pods/{}/profile/card.jsonld", pk(&h.a));
     let r = send(proxy, &get_req(&prof, None)).await;
     assert_eq!(r.status, 401, "unsigned profile refused on proxy listener");
 

@@ -31,7 +31,7 @@
 //!
 //!    then **the unsigned profile read**: a `GET` or `HEAD` with no
 //!    `Authorization` field at all whose request target, as received, is
-//!    byte for byte `/pods/<64 lowercase hex>/profile/card`. It is
+//!    byte for byte `/pods/<64 lowercase hex>/profile/card.jsonld`. It is
 //!    forwarded when the owner is `provisioned`, `active` or `suspended`
 //!    and fewer than [`MAX_PROFILE_READS`] are in flight (503 otherwise);
 //!    any other owner gets the same 404, field for field and byte for
@@ -94,16 +94,24 @@
 //!
 //! # The profile read
 //!
-//! The one request served without a signature. Upstream it carries no
-//! `Authorization`, no body and only `Host`, `Accept: text/turtle` (whatever
-//! the caller sent) and `Connection: close`: no conditional or range field.
-//! An upstream 200 whose `Content-Type` is exactly `text/turtle` and whose
-//! body is at most [`PROFILE_MAX_BYTES`](stratum_node_core::PROFILE_MAX_BYTES)
-//! is answered 200 with `Content-Type: text/turtle`, `Content-Length`,
-//! `ETag` and `Last-Modified` (each when upstream sent exactly one),
-//! `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` and
-//! `Cache-Control: no-store`, plus `Connection: close` when the connection
-//! ends; the body for `GET` only. Every other upstream answer is the gate's
+//! The one request served without a signature. Upstream it is always a
+//! `GET` (also for a `HEAD`, so that the card can be read and judged), and
+//! carries no `Authorization`, no body and only `Host`,
+//! `Accept: application/ld+json` (whatever the caller sent) and
+//! `Connection: close`: no conditional or range field. An upstream 200 whose
+//! `Content-Type` is exactly `application/ld+json`, whose body is at most
+//! [`PROFILE_MAX_BYTES`](stratum_node_core::PROFILE_MAX_BYTES) and which
+//! [`card_names_owner`](stratum_node_core::card_names_owner) says names
+//! exactly its owner (given the card's own address under the canonical
+//! origin) is answered 200 with `Content-Type: application/ld+json`,
+//! `Content-Length`, `ETag` and `Last-Modified` (each when upstream sent
+//! exactly one), `X-Content-Type-Options: nosniff`,
+//! `Content-Security-Policy: sandbox` and `Cache-Control: no-store`, plus
+//! `Connection: close` when the connection ends; the body for `GET` only
+//! (a `HEAD` states the length a `GET` has). A card that does not name its
+//! owner is the gate's own 404, byte for byte the answer for a missing one,
+//! and is logged as `profile_not_owner` (a missing or private card is
+//! `profile_not_served`). Every other upstream answer is the gate's
 //! own 404; an upstream that cannot be reached or breaks off is 503
 //! `pod_unavailable`; an exchange whose answer, served or refused, is not
 //! written within [`PROFILE_DEADLINE`] has its connection closed with no

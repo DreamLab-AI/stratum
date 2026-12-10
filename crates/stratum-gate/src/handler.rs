@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use stratum_node_core::{
-    profile_owner, DidNostr, ErrorCode, PodPath, RequestTarget, Sha256Digest, UnixTime,
-    UnverifiedRequest, VerifyRequestError, ATTACH_TICKET_HEADER, PROFILE_CONTENT_TYPE,
-    PROFILE_MAX_BYTES,
+    card_names_owner, profile_owner, profile_webid, DidNostr, ErrorCode, PodPath, RequestTarget,
+    Sha256Digest, UnixTime, UnverifiedRequest, VerifyRequestError, ATTACH_TICKET_HEADER,
+    PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UnixStream};
@@ -1931,7 +1931,8 @@ async fn profile(
             .with_cors(cors);
         return refuse_within(shared, conn, entry, &refusal, framing, deadline).await;
     };
-    let fetched = tokio::time::timeout_at(deadline, fetch_profile(shared, head, directory)).await;
+    let fetched =
+        tokio::time::timeout_at(deadline, fetch_profile(shared, head, directory, owner)).await;
     let end = match fetched {
         Err(_) => {
             entry.decision = "profile_timeout";
@@ -2077,19 +2078,25 @@ fn single<'a>(
 }
 
 /// Sends the fixed profile request upstream and judges the answer: a
-/// [`Card`], the 404 for anything but a small Turtle 200, or 503
-/// `pod_unavailable` when the pod server cannot be reached or breaks off.
+/// [`Card`], the 404 for anything but a small JSON-LD 200 that names exactly
+/// `owner`, or 503 `pod_unavailable` when the pod server cannot be reached or
+/// breaks off.
+///
+/// The request is always a `GET`, even for `HEAD`: the card is read in full
+/// so that [`card_names_owner`] can judge it, and a `HEAD` is then answered
+/// with the length and no body.
 async fn fetch_profile(
     shared: &Shared,
     head: &RequestHead,
     directory: &Directory,
+    owner: &DidNostr,
 ) -> Result<Card, Refusal> {
     let not_found = || Refusal::not_found("profile_not_served");
     // Only the fixed fields: `Host` and `Connection: close` are added by
     // the request builder. No `Authorization`, no body, no conditional or
-    // range field, and Turtle whatever the caller asked for.
+    // range field, and JSON-LD whatever the caller asked for.
     let request = Outgoing {
-        method: head.method.clone(),
+        method: "GET".to_owned(),
         target: head.target.clone(),
         headers: vec![("Accept", PROFILE_CONTENT_TYPE.to_owned())],
         host: directory.origin.authority.clone(),
@@ -2102,39 +2109,33 @@ async fn fetch_profile(
     if answer.head.status != 200 {
         return Err(not_found());
     }
-    let turtle = single(&answer.head, "content-type")
+    let json_ld = single(&answer.head, "content-type")
         .ok()
         .flatten()
         .is_some_and(|v| v.eq_ignore_ascii_case(PROFILE_CONTENT_TYPE.as_bytes()));
-    if !turtle {
+    if !json_ld {
         return Err(not_found());
     }
     let etag = single(&answer.head, "etag").map_err(|Repeated| not_found())?;
     let last_modified = single(&answer.head, "last-modified").map_err(|Repeated| not_found())?;
     let (etag, last_modified) = (etag.map(<[u8]>::to_vec), last_modified.map(<[u8]>::to_vec));
-    let max = len_u64(PROFILE_MAX_BYTES);
-    if head.method == "HEAD" {
-        // No body: the length a GET would have must be stated, and small.
-        let length = single(&answer.head, "content-length")
-            .ok()
-            .flatten()
-            .and_then(|v| std::str::from_utf8(v).ok())
-            .and_then(crate::http::parse_content_length)
-            .filter(|&n| n <= max)
-            .ok_or_else(not_found)?;
-        return Ok(Card {
-            length,
-            etag,
-            last_modified,
-            body: Vec::new(),
-        });
-    }
-    let body = read_limited(answer, PROFILE_MAX_BYTES, shared.timeouts.upstream)
+    let mut body = read_limited(answer, PROFILE_MAX_BYTES, shared.timeouts.upstream)
         .await
         .map_err(|_| Refusal::pod_unavailable())?
         .ok_or_else(not_found)?;
+    // The card's own address, from the canonical origin and the owner, the
+    // way the clients derive it: the WebID without its fragment.
+    let webid = profile_webid(&directory.origin.origin, owner);
+    let card_url = webid.strip_suffix("#me").unwrap_or(&webid);
+    if !card_names_owner(&body, owner, Some(card_url)) {
+        return Err(Refusal::not_found("profile_not_owner"));
+    }
+    let length = len_u64(body.len());
+    if head.method == "HEAD" {
+        body.clear();
+    }
     Ok(Card {
-        length: len_u64(body.len()),
+        length,
         etag,
         last_modified,
         body,

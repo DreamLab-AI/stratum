@@ -94,8 +94,16 @@ async fn e3a_3_suspended_member_is_refused_in_both_directions() {
             (&h.b, format!("/pods/{pb}/x"), "B on its own pod"),
             (&h.b, format!("/pods/{pa}/x"), "B on A's pod"),
             (&h.a, format!("/pods/{pb}/x"), "A on B's pod"),
-            (&h.b, format!("/pods/{pb}/profile/card"), "B's own profile"),
-            (&h.a, format!("/pods/{pb}/profile/card"), "A on B's profile"),
+            (
+                &h.b,
+                format!("/pods/{pb}/profile/card.jsonld"),
+                "B's own profile",
+            ),
+            (
+                &h.a,
+                format!("/pods/{pb}/profile/card.jsonld"),
+                "A on B's profile",
+            ),
         ];
         for (signer, target, what) in cases {
             let r = send(h.addr, &signed(&h, signer, method, &target)).await;
@@ -138,8 +146,8 @@ async fn e3a_3_expired_lease_is_503_not_403() {
     for raw in [
         signed(&h, &h.b, "GET", &format!("/pods/{pb}/x")),
         signed(&h, &h.a, "PUT", &format!("/pods/{pb}/x")),
-        get_req(&format!("/pods/{pb}/profile/card"), None),
-        get_req(&format!("/pods/{}/profile/card", pk(&h.a)), None),
+        get_req(&format!("/pods/{pb}/profile/card.jsonld"), None),
+        get_req(&format!("/pods/{}/profile/card.jsonld", pk(&h.a)), None),
     ] {
         let r = send(h.addr, &raw).await;
         assert_eq!(r.status, 503, "lease over");
@@ -195,7 +203,11 @@ async fn e3a_24_unknown_state_is_refused_in_both_roles_and_others_are_served() {
     assert_eq!(r.status, 403, "unknown requester, other pod");
     let r = send(h.addr, &h.signed_put(&h.a, &format!("/pods/{pb}/x"), b"x")).await;
     assert_eq!(r.status, 404, "unknown owner");
-    let r = send(h.addr, &get_req(&format!("/pods/{pb}/profile/card"), None)).await;
+    let r = send(
+        h.addr,
+        &get_req(&format!("/pods/{pb}/profile/card.jsonld"), None),
+    )
+    .await;
     assert_eq!(r.status, 404, "no unsigned profile for an unknown owner");
     assert_eq!(h.upstream.count(), 0, "nothing forwarded for B");
     // The rest of the directory is served.
@@ -239,8 +251,8 @@ async fn d08_provisioned_owner_writes_card_and_acl_and_resumes() {
     let p = key(5);
     let pp = pk(&p);
     let h = Harness::start_with(|o| o, |dir| dir.members.push((pp.clone(), "provisioned"))).await;
-    let card = format!("/pods/{pp}/profile/card");
-    let acl = format!("/pods/{pp}/profile/card.acl");
+    let card = format!("/pods/{pp}/profile/card.jsonld");
+    let acl = format!("/pods/{pp}/profile/card.jsonld.acl");
     assert_eq!(
         send(h.addr, &h.signed_put(&p, &card, b"card")).await.status,
         201,
@@ -366,7 +378,7 @@ async fn e3a_21_over_quota_put_is_507_without_reading_the_body() {
     for (signer, path) in [
         (&h.a, format!("/pods/{pa}/x")),
         (&h.a, format!("/pods/{pa}/x.acl")),
-        (&h.a, format!("/pods/{pa}/profile/card")),
+        (&h.a, format!("/pods/{pa}/profile/card.jsonld")),
         (&h.b, format!("/pods/{pa}/x")),
     ] {
         let r = send(h.addr, &h.signed_put(signer, &path, b"y")).await;
