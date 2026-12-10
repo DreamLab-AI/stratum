@@ -409,18 +409,47 @@ fn jss_binds(card: &Value, key: &DidNostr, doc_url: &str) -> bool {
     jss_cid_backlink(card, &key.to_hex(), doc_url) || jss_same_as_link(card, &key.to_string())
 }
 
-/// For an accepted card: JSS reading the raw keys binds the owner's key and
-/// no other key.
+/// For an accepted card: JSS reading the raw keys binds the owner, every
+/// key its reader extracts and accepts is the owner's, and every DID-like
+/// value in the four raw sameAs fields is the owner's.
 fn jss_oracle(text: &str, doc_url: &str, owner: &DidNostr) {
     let card: Value = serde_json::from_str(text).expect("an accepted card is JSON");
     assert!(
         jss_binds(&card, owner, doc_url),
         "JSS does not bind the owner in\n{text}"
     );
-    assert!(
-        !jss_binds(&card, &other(), doc_url),
-        "JSS binds a foreign key in\n{text}"
-    );
+    for (key, _) in jss_vm_keys(&card) {
+        let bound = jss_cid_backlink(&card, &key, doc_url);
+        assert!(
+            !bound || key == owner.to_hex(),
+            "JSS binds the key {key} through verificationMethod in\n{text}"
+        );
+    }
+    let did = owner.to_string();
+    for field in [
+        "owl:sameAs",
+        "sameAs",
+        "schema:sameAs",
+        "http://www.w3.org/2002/07/owl#sameAs",
+    ] {
+        let Some(value) = card.get(field) else {
+            continue;
+        };
+        let items: Vec<&Value> = match value {
+            Value::Array(a) => a.iter().collect(),
+            other => vec![other],
+        };
+        for item in items {
+            let text_value = match item {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(o) => o.get("@id").and_then(Value::as_str),
+                _ => None,
+            };
+            if let Some(v) = text_value.filter(|v| v.trim().to_lowercase().starts_with("did:")) {
+                assert_eq!(v.to_lowercase(), did, "a foreign DID in {field} of\n{text}");
+            }
+        }
+    }
 }
 
 // -------------------------------------------------------------- standard
@@ -1433,6 +1462,92 @@ fn e1_to_e5_the_reviewers_cards_are_refused() {
 }
 
 #[test]
+fn r2_topic_properties_name_this_document_only() {
+    let url = card_url(&owner());
+    let jss = |value: Value| {
+        let mut card = jss_profile("#me", "schema:sameAs");
+        card["controller"] = json!("#me");
+        card["service"][0]["@id"] = json!("#oidc");
+        card["isPrimaryTopicOf"] = value;
+        card
+    };
+    let text = |c: &Value| serde_json::to_string(c).expect("json");
+    for good in [json!(""), json!(url)] {
+        assert!(names(&text(&jss(good.clone())), Some(&url)), "{good}");
+    }
+    assert!(!names(&text(&jss(json!(url))), None), "U needs the URL");
+    for bad in [
+        json!(card_url(&other())),
+        json!("https://example.org/"),
+        json!("#me"),
+        json!({"@id": "https://example.org/"}),
+    ] {
+        refused_value("isPrimaryTopicOf", &jss(bad.clone()));
+        refused_value(
+            "mainEntityOfPage",
+            &with(jss(json!("")), "mainEntityOfPage", bad),
+        );
+    }
+    // Compact names follow the same rule, and only on the root.
+    let compact = |name: &str, value: Value| {
+        with(
+            with_context(a1(), "schema", json!("http://schema.org/")),
+            name,
+            value,
+        )
+    };
+    for name in ["foaf:isPrimaryTopicOf", "schema:mainEntityOfPage"] {
+        let ok = compact(name, json!({"@id": ""}));
+        assert!(names(&text(&ok), Some(&url)), "{name}");
+        oracle_accepted(&text(&ok), &owner());
+        refused_value(name, &compact(name, json!({"@id": card_url(&other())})));
+        refused_value(
+            name,
+            &with(a1(), "foaf:knows", json!({"@id": "#f", name: {"@id": ""}})),
+        );
+    }
+    // The ordinary profile properties named by the review stay allowed.
+    for name in ["foaf:homepage", "foaf:weblog", "foaf:jabberID", "foaf:mbox"] {
+        assert!(
+            names_value(&with(a1(), name, json!({"@id": "https://example.org/a"}))),
+            "{name}"
+        );
+    }
+    refused_value(
+        "foaf:mbox_sha1sum",
+        &with(a1(), "foaf:mbox_sha1sum", json!("abc")),
+    );
+}
+
+#[test]
+fn r2_the_lws_prefix_is_not_a_property_prefix() {
+    let lws = |card: Value| with_context(card, "lws", json!("https://www.w3.org/ns/lws#"));
+    for (name, value) in [
+        ("lws:controller", json!({"@id": foreign_web_id()})),
+        (
+            "lws:verificationMethod",
+            json!({"@id": "https://evil.example/k"}),
+        ),
+        ("lws:anything", json!("x")),
+    ] {
+        refused_value(name, &lws(with(a1(), name, value)));
+    }
+    // It stays usable as a type, which JSS needs for `lws:OpenIdProvider`.
+    let typed = lws(with(
+        a1(),
+        "@type",
+        json!(["foaf:Person", "lws:OpenIdProvider"]),
+    ));
+    assert!(names_value(&typed));
+    let url = card_url(&owner());
+    let a4 = jss_profile(&format!("{url}#me"), "schema:sameAs");
+    assert!(names(
+        &serde_json::to_string(&a4).expect("json"),
+        Some(&url)
+    ));
+}
+
+#[test]
 fn the_jss_reader_port_reports_what_jss_reports() {
     let doc = card_url(&owner());
     let text = profile_card(&owner());
@@ -1469,6 +1584,29 @@ impl Rng {
 
     fn below(&mut self, n: usize) -> usize {
         usize::try_from(self.next() % u64::try_from(n).expect("fits")).expect("fits")
+    }
+}
+
+/// A verification-method-shaped object carrying the foreign key.
+fn key_method(pick: usize) -> Value {
+    use base64::Engine as _;
+    let hex = other().to_hex();
+    if pick.is_multiple_of(2) {
+        json!({"id": "#k", "controller": "#me", "publicKeyMultibase": format!("fe70102{hex}")})
+    } else {
+        let x: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex"))
+            .collect();
+        json!({
+            "id": "#k",
+            "controller": "#me",
+            "publicKeyJwk": {
+                "kty": "EC",
+                "crv": "secp256k1",
+                "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x),
+                "y": "AA"
+            }
+        })
     }
 }
 
@@ -1603,7 +1741,7 @@ fn pool_value(rng: &mut Rng, strings: &[String]) -> Value {
 fn mutate(card: &mut Value, rng: &mut Rng, strings: &[String], keys: &[String]) {
     let total = count(card);
     let mut n = rng.below(total);
-    let op = rng.below(8);
+    let op = rng.below(9);
     let key = keys[rng.below(keys.len())].clone();
     let value = pool_value(rng, strings);
     let pick = rng.below(1 << 20);
@@ -1632,6 +1770,12 @@ fn mutate(card: &mut Value, rng: &mut Rng, strings: &[String], keys: &[String]) 
         (5, Value::Array(a)) => a.push(value.clone()),
         (6, Value::String(_)) => *node = json!(strings[pick % strings.len()]),
         (7, _) => *node = json!([node.clone(), value.clone()]),
+        (8, Value::Object(o)) => {
+            // A verification method for a foreign key, in both encodings the
+            // JSS reader knows, listed under `authentication`.
+            o.insert("verificationMethod".into(), json!([key_method(pick)]));
+            o.insert("authentication".into(), json!(["#k"]));
+        }
         _ => {}
     });
 }
@@ -1685,7 +1829,7 @@ fn accepted_mutants_are_safe_to_a_json_ld_processor() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut accepted = 0_usize;
     let mut accepted_changed = 0_usize;
-    let mut generated = [0_usize; 3];
+    let mut generated = [0_usize; 5];
     for round in 0..10_000 {
         let seed = &seeds[round % seeds.len()];
         let mut mutant = seed.clone();
@@ -1704,6 +1848,8 @@ fn accepted_mutants_are_safe_to_a_json_ld_processor() {
                 .iter()
                 .any(|k| text.contains(k)),
             text.contains("\"owl:sameAs\": [") || text.contains("\"schema:sameAs\": ["),
+            text.contains("publicKeyMultibase") && text.contains("\"authentication\": ["),
+            text.contains("publicKeyJwk") && text.contains("\"authentication\": ["),
         ]
         .into_iter()
         .enumerate()

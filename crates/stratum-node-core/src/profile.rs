@@ -86,11 +86,19 @@ const ROOT_FRAGMENT: &str = "me";
 ///   take as a key the `WebID` holds;
 /// - `foaf:openid` names a login identifier for the subject and is
 ///   inverse-functional, so a reasoner merges it with whatever else holds
-///   the same value.
+///   the same value;
+/// - `foaf:mbox_sha1sum` is the hashed form of `foaf:mbox`, an
+///   inverse-functional identifier with no use as contact data.
 ///
-/// `foaf:mbox` stays allowed: it is ordinary contact data, and the rule
-/// does not claim to say who holds a mailbox.
-const BANNED_PROPERTIES: &[&str] = &["vcard:hasKey", "vcard:key", "foaf:openid"];
+/// `foaf:mbox`, `foaf:homepage`, `foaf:weblog` and `foaf:jabberID` stay
+/// allowed: they are ordinary profile data. A reasoner that merges subjects
+/// over such properties is outside what the rule guarantees.
+const BANNED_PROPERTIES: &[&str] = &[
+    "vcard:hasKey",
+    "vcard:key",
+    "foaf:openid",
+    "foaf:mbox_sha1sum",
+];
 
 /// The context prefixes a card may declare, each only with exactly this IRI.
 const PREFIXES: &[(&str, &str)] = &[
@@ -412,19 +420,26 @@ pub fn profile_acl(owner: &DidNostr) -> String {
 ///   (`verificationMethod`, `authentication` and the rest) is refused, and so
 ///   are `@graph`, `@reverse`, `@included` and every other keyword member,
 ///   and the properties that bind a key or login identity (`vcard:hasKey`,
-///   `vcard:key`, `foaf:openid`);
+///   `vcard:key`, `foaf:openid`, `foaf:mbox_sha1sum`); the `lws` prefix is
+///   refused as a property, as `cid` is (it stays usable in `@type`);
 /// - an embedded node (an object with members other than a lone `@id`) has no
 ///   `@id`, or `#frag`, or `card_url` plus `#frag`, and never the root's own
 ///   `#me`; a lone `{"@id": …}` reference may point anywhere the IRI rule
 ///   allows, because it states nothing about its target;
-/// - `owl:sameAs`, `schema:sameAs` and `controller` appear on the root node
-///   only, and every `controller` is the root subject;
+/// - `owl:sameAs`, `schema:sameAs`, `controller`, `isPrimaryTopicOf` and
+///   `mainEntityOfPage` (JSS terms and compact names) appear on the root node
+///   only; every `controller` is the root subject, and the two topic
+///   properties hold only `""` or `card_url`, the document itself;
 /// - `owl:sameAs` and `schema:sameAs` hold exactly `{"@id": "<owner DID>"}`,
 ///   or a non-empty array of only that, and nothing else is a sameAs target;
 /// - a `@list` item is a `{"@id": …}` reference, a value object with a
 ///   `@value`, or a literal; and
 /// - no string anywhere begins with `did:` (any case, after trimming) unless
 ///   it is exactly the owner's DID in the root's sameAs link.
+///
+/// Merging of subjects by a reasoner over ordinary inverse-functional profile
+/// properties (`foaf:homepage`, `foaf:mbox`, `foaf:weblog`, `foaf:jabberID`)
+/// is outside what the rule guarantees.
 ///
 /// A card that is public but fails the rule is read and parsed before it is
 /// refused, while a missing one is refused at once, so an observer may be
@@ -633,6 +648,9 @@ enum Kind {
     Service,
     /// It is `owl:sameAs` or `schema:sameAs`: reference objects only.
     SameAs,
+    /// It is `isPrimaryTopicOf` or `mainEntityOfPage` (term or compact
+    /// name): inverse-functional, so its value is the card document itself.
+    Topic,
 }
 
 /// Where a node sits: the owner's DID may be linked only from the root.
@@ -814,6 +832,7 @@ impl Rule<'_> {
     fn kind(&self, name: &str) -> Option<Kind> {
         if let Some((p, l)) = name.split_once(':') {
             if p == "cid"
+                || p == "lws"
                 || BANNED_PROPERTIES.contains(&name)
                 || !self.prefixes.contains(&p)
                 || !is_local_name(l)
@@ -821,10 +840,10 @@ impl Rule<'_> {
             {
                 return None;
             }
-            return Some(if l == "sameAs" && matches!(p, "owl" | "schema") {
-                Kind::SameAs
-            } else {
-                Kind::Plain
+            return Some(match (p, l) {
+                ("owl" | "schema", "sameAs") => Kind::SameAs,
+                ("foaf", "isPrimaryTopicOf") | ("schema", "mainEntityOfPage") => Kind::Topic,
+                _ => Kind::Plain,
             });
         }
         if !USABLE_TERMS.contains(&name) || !self.terms.contains(&name) {
@@ -833,6 +852,7 @@ impl Rule<'_> {
         Some(match name {
             "service" => Kind::Service,
             "controller" => Kind::Controller,
+            "isPrimaryTopicOf" | "mainEntityOfPage" => Kind::Topic,
             _ => Kind::Iri,
         })
     }
@@ -841,7 +861,8 @@ impl Rule<'_> {
     fn property(&self, name: &str, value: &Strict, place: Place) -> Option<()> {
         let kind = self.kind(name)?;
         // F1: identity links belong to the root node alone.
-        if place == Place::Embedded && matches!(kind, Kind::Controller | Kind::SameAs) {
+        if place == Place::Embedded && matches!(kind, Kind::Controller | Kind::SameAs | Kind::Topic)
+        {
             return None;
         }
         match value {
@@ -886,6 +907,18 @@ impl Rule<'_> {
             };
             return match single_id(members) {
                 Some(Strict::Str(s)) if place == Place::Root && *s == self.owner_did => Some(()),
+                _ => None,
+            };
+        }
+        if kind == Kind::Topic {
+            // The value is this very document: `""`, or the card's address.
+            let this_document = |s: &str| s.is_empty() || self.card_url == Some(s);
+            return match item {
+                Strict::Str(s) if this_document(s) => Some(()),
+                Strict::Obj(members) => match single_id(members) {
+                    Some(Strict::Str(s)) if this_document(s) => Some(()),
+                    _ => None,
+                },
                 _ => None,
             };
         }
