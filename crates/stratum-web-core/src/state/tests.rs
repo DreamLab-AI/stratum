@@ -876,9 +876,9 @@ fn joining_follows_the_client_step_for_step() {
     let effects = send(&mut model, Msg::Response(card, refusal(404, "not_found")));
     let (tag, request) = only_request(&effects);
     assert_eq!(*tag, Tag::Card(Purpose::Join, CardStep::WriteCard));
-    assert_eq!(request.path, format!("/pods/{KEY}/profile/card"));
+    assert_eq!(request.path, format!("/pods/{KEY}/profile/card.jsonld"));
     assert_eq!(request.body, Body::Bytes(profile_card(&me()).into_bytes()));
-    assert_eq!(request.content_type.as_deref(), Some("text/turtle"));
+    assert_eq!(request.content_type.as_deref(), Some("application/ld+json"));
     assert_eq!(request.precondition, Precondition::CreateOnly);
 
     // Then the access rules beside it, the same way.
@@ -891,7 +891,7 @@ fn joining_follows_the_client_step_for_step() {
     );
     let (tag, request) = only_request(&effects);
     assert_eq!(*tag, Tag::Card(Purpose::Join, CardStep::ReadAcl));
-    assert_eq!(request.path, format!("/pods/{KEY}/profile/card.acl"));
+    assert_eq!(request.path, format!("/pods/{KEY}/profile/card.jsonld.acl"));
     let effects = send(
         &mut model,
         Msg::Response(
