@@ -287,6 +287,10 @@ impl LeaseClient {
     ///
     /// The value is given once per lease and name: asking again is refused
     /// with 409 `secret_released`, so a job that needs it twice keeps it.
+    /// 503 `secret_unavailable` means the node recorded the release but the
+    /// signer did not give the value (it was restarting): it is not
+    /// retried, because the lease would be told it has the secret; end the
+    /// attempt, and the next lease is given the value.
     /// It is the job's own memory from here on: write it nowhere, put it in
     /// no result and no log.
     ///

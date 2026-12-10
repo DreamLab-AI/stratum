@@ -392,16 +392,23 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 fn secret_refusal(lease: LeaseId, err: &SignerError) -> Refusal {
     match err.code() {
         Some("key_disabled") => Refusal::key_disabled(),
-        Some("no_window") => Refusal::lease_starting(),
         Some("no_secret") => Refusal::not_found(),
         Some("secret_released") => Refusal::secret_released(),
+        // The controller has recorded this lease's release of the name, so
+        // a retry would be refused: a window that is not open (a signer
+        // that restarted) and every other failure end the ask for good, and
+        // the job is not told to retry (SJ76).
+        Some("no_window") => {
+            tracing::warn!(lease = %lease, "the signer has no open window for the lease");
+            Refusal::secret_unavailable()
+        }
         Some(code) => {
             tracing::error!(lease = %lease, code, "the signer refused a secret the controller allowed");
-            Refusal::bad_gateway()
+            Refusal::secret_unavailable()
         }
         None => {
             tracing::warn!(lease = %lease, error = %err, "the signer could not be reached");
-            Refusal::bad_gateway()
+            Refusal::secret_unavailable()
         }
     }
 }

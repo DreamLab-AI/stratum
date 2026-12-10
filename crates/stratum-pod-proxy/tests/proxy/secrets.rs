@@ -153,9 +153,9 @@ async fn sj56_what_the_signer_refuses_the_job_sees_as_its_own_refusal() {
     for (code, status, expected) in [
         ("no_secret", 404, "not_found"),
         ("secret_released", 409, "secret_released"),
-        ("no_window", 503, "lease_starting"),
+        ("no_window", 503, "secret_unavailable"),
         ("key_disabled", 403, "key_disabled"),
-        ("internal", 502, "bad_gateway"),
+        ("internal", 503, "secret_unavailable"),
     ] {
         h.signer.answer_next(SignerAnswer::Refuse {
             status: 400,

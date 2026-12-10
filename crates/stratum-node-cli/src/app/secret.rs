@@ -224,8 +224,8 @@ impl Tenant<'_> {
         let signed = verify_secret_recipient(&answer.recipient_event, &node, client::now()?)
             .map_err(|err| {
                 CliError::SecretRefused(format!(
-                    "the node's signature over its secret recipient does not verify: {err}; \
-                     nothing was sent"
+                    "the node's signature over its secret recipient does not verify: {err} \
+                     (if it is stale, check this machine's clock); nothing was sent"
                 ))
             })?;
         if signed != answer.recipient {

@@ -182,7 +182,7 @@ A name is a lower-case letter then up to 31 lower-case letters, digits or unders
 GET /_lease/v1/secrets/api_token      Authorization: Bearer <the lease secret>
 ```
 
-The answer is the value, with `Content-Type: application/octet-stream`. It is given **once per lease and name**: a second ask is 409 `secret_released`, so a job keeps what it was given. 404 means the name is not declared or has no value; 503 `lease_starting` means the lease has not started. It is never an environment variable (the container's configuration is readable on the tenant daemon) and never in the image. In Rust, `LeaseClient::secret(name)` of `stratum-node-sdk` does it and clears the buffer when dropped.
+The answer is the value, with `Content-Type: application/octet-stream`. It is given **once per lease and name**: a second ask is 409 `secret_released`, so a job keeps what it was given. 404 means the name is not declared or has no value; 503 `lease_starting` means the lease has not started (retry). **503 `secret_unavailable` is different and is not retried:** the node recorded the release for this lease but its signer did not give the value (it was restarting, or did not answer), and a second ask on the same lease is refused 409 `secret_released` because the node cannot tell a value that arrived from one that did not. End the attempt (a job that cannot do without the secret should exit non-zero); the next lease is given the value. `LeaseClient::secret` does not retry it. It is never an environment variable (the container's configuration is readable on the tenant daemon) and never in the image. In Rust, `LeaseClient::secret(name)` of `stratum-node-sdk` does it and clears the buffer when dropped.
 
 ### For a member
 

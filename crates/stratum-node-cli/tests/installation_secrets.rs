@@ -485,8 +485,7 @@ fn sj73_set_without_node_is_refused_with_a_clear_message_and_nothing_is_sent() {
     let fx = Fixture::new();
     let (gate, installation, _identity) = setup();
     let out = set_with(&fx, &gate, &installation, &[]);
-    assert_ne!(out.code, 0, "{}", out.stderr);
-    assert_ne!(out.code, i32::from(exit::SECRET_REFUSED));
+    assert_eq!(out.code, i32::from(exit::USAGE), "{}", out.stderr);
     let err = flat(&out.stderr);
     assert!(err.contains("--node"), "{err}");
     assert!(err.contains("required"), "{err}");
