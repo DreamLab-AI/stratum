@@ -8,18 +8,36 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
+use stratum_node_core::{profile_card, DidNostr};
+
 use crate::common::{
-    get_req, key, parse_reply, pk, send, send_raw, sign, Behaviour, Harness, Reply, HOST,
+    get_req, key, parse_reply, pk, send, send_raw, sign, Behaviour, Harness, Reply, HOST, ORIGIN,
 };
 use crate::suspension::{apply, set_state};
 
-const CARD: &[u8] = b"@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n<#me> a foaf:Person .\n";
+/// The standard card of the member whose key is `owner` (64 hex digits).
+fn card_of(owner: &str) -> Vec<u8> {
+    profile_card(&DidNostr::from_hex(owner).expect("a key")).into_bytes()
+}
+
+/// The standard card of owner A, as bytes.
+fn a_card(h: &Harness) -> Vec<u8> {
+    card_of(&pk(&h.a))
+}
+
+/// The standard card of `owner`, padded with trailing white space to
+/// exactly `size` bytes: still the same JSON document.
+fn padded_card(owner: &str, size: usize) -> Vec<u8> {
+    let mut card = card_of(owner);
+    card.resize(size, b' ');
+    card
+}
 
 /// What the pod server answers for a public card, with the fields the
 /// profile spike measured and a few more that must not pass.
-fn turtle_ok(body: &[u8]) -> Vec<u8> {
+fn card_ok(body: &[u8]) -> Vec<u8> {
     let mut out = format!(
-        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/turtle\r\netag: \"89f0\"\r\nlast-modified: Thu, 03 Dec 2026 10:00:00 GMT\r\nwac-allow: user=\"\", public=\"\"\r\nupdates-via: wss://stratum.test/.notifications\r\ncache-control: private, no-cache, must-revalidate\r\nlink: </pods/x/profile/card.acl>; rel=\"acl\"\r\naccept-ranges: bytes\r\nx-content-type-options: nosniff\r\nset-cookie: s=1\r\naccess-control-allow-origin: *\r\nvary: Accept\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: application/ld+json\r\netag: \"89f0\"\r\nlast-modified: Thu, 03 Dec 2026 10:00:00 GMT\r\nwac-allow: user=\"\", public=\"\"\r\nupdates-via: wss://stratum.test/.notifications\r\ncache-control: private, no-cache, must-revalidate\r\nlink: </pods/x/profile/card.jsonld.acl>; rel=\"acl\"\r\naccept-ranges: bytes\r\nx-content-type-options: nosniff\r\nset-cookie: s=1\r\naccess-control-allow-origin: *\r\nvary: Accept\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -34,7 +52,7 @@ fn upstream_answer(head: &str, body: &[u8]) -> Vec<u8> {
 }
 
 fn card_path(owner: &str) -> String {
-    format!("/pods/{owner}/profile/card")
+    format!("/pods/{owner}/profile/card.jsonld")
 }
 
 /// An unsigned request with `method` for `target`, closing the connection.
@@ -73,7 +91,7 @@ async fn wait_upstream(h: &Harness, n: usize) {
 /// A gate whose upstream serves a public card.
 async fn harness() -> Harness {
     let h = Harness::start().await;
-    h.upstream.set(Behaviour::Respond(turtle_ok(CARD)));
+    h.upstream.set(Behaviour::Respond(card_ok(&a_card(&h))));
     h
 }
 
@@ -98,10 +116,11 @@ async fn served_matrix(method: &str) {
     let p = key(5);
     let pp = pk(&p);
     let h = Harness::start_with(|o| o, |dir| dir.members.push((pp.clone(), "provisioned"))).await;
-    h.upstream.set(Behaviour::Respond(turtle_ok(CARD)));
     let b = pk(&h.b);
     apply(&h, |d| set_state(d, &b, "suspended")).await;
     for owner in [pk(&h.a), pp.clone(), pk(&h.b)] {
+        let card = card_of(&owner);
+        h.upstream.set(Behaviour::Respond(card_ok(&card)));
         let raw = send_raw(h.addr, &req(method, &card_path(&owner))).await;
         let r = parse_reply(&raw).expect("reply");
         assert_eq!(r.status, 200, "{method}: served for {owner}");
@@ -119,10 +138,14 @@ async fn served_matrix(method: &str) {
             ],
             "{method}: exactly these fields"
         );
-        assert_eq!(r.header("content-type"), Some("text/turtle"), "type");
+        assert_eq!(
+            r.header("content-type"),
+            Some("application/ld+json"),
+            "type"
+        );
         assert_eq!(
             r.header("content-length"),
-            Some(CARD.len().to_string().as_str()),
+            Some(card.len().to_string().as_str()),
             "{method}: the length a GET has"
         );
         assert_eq!(r.header("etag"), Some("\"89f0\""), "etag");
@@ -140,7 +163,7 @@ async fn served_matrix(method: &str) {
         assert_eq!(r.header("cache-control"), Some("no-store"), "no-store");
         assert_eq!(r.header("connection"), Some("close"), "framing");
         if method == "GET" {
-            assert_eq!(r.body, CARD, "the stored bytes");
+            assert_eq!(r.body, card, "the stored bytes");
         } else {
             assert_eq!(raw.len(), head_of(&raw).len(), "HEAD: no body");
         }
@@ -148,8 +171,8 @@ async fn served_matrix(method: &str) {
             h.upstream
                 .last()
                 .head
-                .starts_with(&format!("{method} {} HTTP/1.1\r\n", card_path(&owner))),
-            "forwarded as {method}"
+                .starts_with(&format!("GET {} HTTP/1.1\r\n", card_path(&owner))),
+            "forwarded as GET, whatever the method"
         );
     }
     assert_eq!(h.upstream.count(), 3, "{method}: three reads forwarded");
@@ -175,6 +198,10 @@ async fn e3a_12_every_refusal_is_the_same_404() {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one row per upstream answer the contract refuses"
+)]
 async fn refusal_matrix(method: &str) {
     let h = harness().await;
     let (pa, pb, pc) = (pk(&h.a), pk(&h.b), pk(&h.c));
@@ -185,7 +212,8 @@ async fn refusal_matrix(method: &str) {
         assert_eq!(r.error_code(), "not_found", "code");
     }
     assert_eq!(h.upstream.count(), 0, "not forwarded for a stranger");
-    let big = vec![b'x'; 65_537];
+    let big = padded_card(&pa, 65_537);
+    let own_card = card_of(&pa);
     let upstream_refusals: Vec<(&str, Vec<u8>)> = vec![
         (
             "private",
@@ -204,30 +232,52 @@ async fn refusal_matrix(method: &str) {
         (
             "another type",
             upstream_answer(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/ld+json\r\ncontent-length: 2\r\n\r\n",
-                b"{}",
+                &format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ncontent-length: {}\r\n\r\n",
+                    own_card.len()
+                ),
+                &own_card,
             ),
         ),
         (
-            "turtle with parameters",
+            "plain JSON",
             upstream_answer(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/turtle; charset=utf-8\r\ncontent-length: 2\r\n\r\n",
-                b"<>",
+                &format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    own_card.len()
+                ),
+                &own_card,
+            ),
+        ),
+        (
+            "JSON-LD with parameters",
+            upstream_answer(
+                &format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/ld+json; charset=utf-8\r\ncontent-length: {}\r\n\r\n",
+                    own_card.len()
+                ),
+                &own_card,
             ),
         ),
         (
             "two content types",
             upstream_answer(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ncontent-type: text/html\r\ncontent-length: 2\r\n\r\n",
-                b"<>",
+                &format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/ld+json\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\r\n",
+                    own_card.len()
+                ),
+                &own_card,
             ),
         ),
-        ("oversize by its length", turtle_ok(&big)),
+        ("a card of someone else", card_ok(&card_of(&pb))),
+        ("not JSON", card_ok(b"@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n")),
+        ("an empty card", card_ok(b"")),
+        ("oversize by its length", card_ok(&big)),
         (
             "oversize chunked",
             upstream_answer(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ntransfer-encoding: chunked\r\n\r\n10000\r\n",
-                &[&vec![b'x'; 65_536][..], b"\r\n1\r\nx\r\n0\r\n\r\n"].concat(),
+                "HTTP/1.1 200 OK\r\ncontent-type: application/ld+json\r\ntransfer-encoding: chunked\r\n\r\n10000\r\n",
+                &[&padded_card(&pa, 65_536)[..], b"\r\n1\r\nx\r\n0\r\n\r\n"].concat(),
             ),
         ),
         (
@@ -247,7 +297,7 @@ async fn refusal_matrix(method: &str) {
         );
     }
     // A removed owner, and an owner in a state the gate does not know.
-    h.upstream.set(Behaviour::Respond(turtle_ok(CARD)));
+    h.upstream.set(Behaviour::Respond(card_ok(&own_card)));
     let gone = pb.clone();
     apply(&h, |d| d.members.retain(|(pk, _)| *pk != gone)).await;
     let raw = send_raw(h.addr, &req(method, &card_path(&pb))).await;
@@ -258,8 +308,8 @@ async fn refusal_matrix(method: &str) {
     assert_eq!(raw, reference, "{method}: unknown owner");
     assert_eq!(
         h.upstream.count(),
-        8,
-        "{method}: only the eight listed-owner reads"
+        12,
+        "{method}: only the twelve listed-owner reads"
     );
 }
 
@@ -268,13 +318,13 @@ async fn refusal_matrix(method: &str) {
 #[tokio::test]
 async fn e3a_14_a_card_of_exactly_64_kib_is_served() {
     let h = harness().await;
-    let full = vec![b'y'; 65_536];
-    h.upstream.set(Behaviour::Respond(turtle_ok(&full)));
+    let full = padded_card(&pk(&h.a), 65_536);
+    h.upstream.set(Behaviour::Respond(card_ok(&full)));
     let r = send(h.addr, &get_req(&card_path(&pk(&h.a)), None)).await;
     assert_eq!(r.status, 200, "at the limit");
     assert_eq!(r.body.len(), 65_536, "whole body");
     h.upstream.set(Behaviour::Respond(upstream_answer(
-        "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ntransfer-encoding: chunked\r\n\r\n8000\r\n",
+        "HTTP/1.1 200 OK\r\ncontent-type: application/ld+json\r\ntransfer-encoding: chunked\r\n\r\n8000\r\n",
         &[&full[..32_768], b"\r\n8000\r\n", &full[32_768..], b"\r\n0\r\n\r\n"].concat(),
     )));
     let r = send(h.addr, &get_req(&card_path(&pk(&h.a)), None)).await;
@@ -284,12 +334,14 @@ async fn e3a_14_a_card_of_exactly_64_kib_is_served() {
     assert_eq!(r.header("etag"), None, "no etag sent, none invented");
 }
 
-/// E3a.14: `HEAD` is forwarded as `HEAD`; the answer states the length a
-/// `GET` would have and carries no body. A `HEAD` answer without a length,
-/// or with one over the limit, is the 404.
+/// E3a.14, D1: a `HEAD` is forwarded as a `GET` so that the card can be
+/// judged; the answer states the length a `GET` has and carries no body. A
+/// card over the limit, or naming someone else, is the same 404 as for a
+/// `GET`.
 #[tokio::test]
 async fn e3a_14_head_states_the_length_without_a_body() {
     let h = harness().await;
+    let card = a_card(&h);
     let target = card_path(&pk(&h.a));
     let raw = format!("HEAD {target} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
     let bytes = send_raw(h.addr, raw.as_bytes()).await;
@@ -297,7 +349,7 @@ async fn e3a_14_head_states_the_length_without_a_body() {
     assert_eq!(r.status, 200, "head");
     assert_eq!(
         r.header("content-length"),
-        Some(CARD.len().to_string().as_str()),
+        Some(card.len().to_string().as_str()),
         "length a GET has"
     );
     let end = bytes
@@ -309,22 +361,108 @@ async fn e3a_14_head_states_the_length_without_a_body() {
         h.upstream
             .last()
             .head
-            .starts_with(&format!("HEAD {target} HTTP/1.1\r\n")),
-        "forwarded as HEAD"
+            .starts_with(&format!("GET {target} HTTP/1.1\r\n")),
+        "forwarded as GET"
     );
+    let get = format!("GET {target} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
+    let get_bytes = send_raw(h.addr, get.as_bytes()).await;
+    assert_eq!(
+        head_of(&get_bytes),
+        head_of(&bytes),
+        "HEAD has the head a GET has"
+    );
+    // Over the limit, or naming someone else: the 404.
     for answer in [
-        "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ntransfer-encoding: chunked\r\n\r\n",
-        "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ncontent-length: 65537\r\n\r\n",
+        card_ok(&padded_card(&pk(&h.a), 65_537)),
+        card_ok(&card_of(&pk(&h.b))),
+        card_ok(b"{}"),
     ] {
-        h.upstream
-            .set(Behaviour::Respond(answer.as_bytes().to_vec()));
+        h.upstream.set(Behaviour::Respond(answer));
         let r = send(h.addr, raw.as_bytes()).await;
-        assert_eq!(r.status, 404, "{answer}");
+        assert_eq!(r.status, 404, "refused for HEAD");
+        let g = send(h.addr, get.as_bytes()).await;
+        assert_eq!(g.status, 404, "and for GET");
+    }
+}
+
+/// D1: a card that does not name exactly its owner is the gate's 404, byte
+/// for byte the answer for a missing card, and is logged as
+/// `profile_not_owner` where a missing or private card is
+/// `profile_not_served`. A card that is not the standard one but names the
+/// owner (a JSS-style profile with an absolute subject, a rich hand-written
+/// one) is served.
+#[tokio::test]
+async fn d1_a_card_that_does_not_name_its_owner_is_the_same_404() {
+    let h = harness().await;
+    let (pa, pb) = (pk(&h.a), pk(&h.b));
+    let missing = upstream_answer("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n", b"");
+    h.upstream.set(Behaviour::Respond(missing));
+    let reference = send_raw(h.addr, &req("GET", &card_path(&pa))).await;
+    assert_eq!(
+        parse_reply(&reference).expect("reply").status,
+        404,
+        "missing"
+    );
+    assert_eq!(last_decision(&h), "profile_not_served", "decision");
+
+    let card = |link: &str, extra: &str| {
+        format!(
+            r##"{{"@context": {{"foaf": "http://xmlns.com/foaf/0.1/", "owl": "http://www.w3.org/2002/07/owl#"}},
+              "@id": "#me", "@type": "foaf:Person", {extra} "owl:sameAs": {{"@id": "did:nostr:{link}"}}}}"##
+        )
+        .into_bytes()
+    };
+    for (what, body) in [
+        ("someone else's card", card_of(&pb)),
+        (
+            "a second identity",
+            card(
+                &pa,
+                &format!(r#""foaf:account": {{"@id": "did:nostr:{pb}"}},"#),
+            ),
+        ),
+        (
+            "another subject",
+            String::from_utf8(card(&pa, ""))
+                .expect("utf-8")
+                .replace("\"#me\"", "\"#you\"")
+                .into_bytes(),
+        ),
+        (
+            "not JSON",
+            b"@prefix foaf: <http://xmlns.com/foaf/0.1/> .".to_vec(),
+        ),
+    ] {
+        h.upstream.set(Behaviour::Respond(card_ok(&body)));
+        let raw = send_raw(h.addr, &req("GET", &card_path(&pa))).await;
+        assert_eq!(raw, reference, "{what}: the same 404, byte for byte");
+        assert_eq!(last_decision(&h), "profile_not_owner", "{what}: decision");
+    }
+
+    // Served: a rich card that names the owner, and a JSS-style profile whose
+    // subject is the absolute WebID under the canonical origin.
+    let webid = format!("{ORIGIN}/pods/{pa}/profile/card.jsonld#me");
+    let jss = format!(
+        r#"{{"@context": {{"foaf": "http://xmlns.com/foaf/0.1/", "schema": "http://schema.org/"}},
+          "@id": "{webid}", "@type": ["foaf:Person", "schema:Person"], "foaf:name": "Ada",
+          "schema:sameAs": {{"@id": "did:nostr:{pa}"}}}}"#
+    )
+    .into_bytes();
+    let rich = card(
+        &pa,
+        r#""foaf:nick": "ada", "foaf:interest": ["chess", "rowing"], "foaf:age": 36,"#,
+    );
+    for (what, body) in [("a JSS-style card", jss), ("a rich card", rich)] {
+        h.upstream.set(Behaviour::Respond(card_ok(&body)));
+        let r = send(h.addr, &get_req(&card_path(&pa), None)).await;
+        assert_eq!(r.status, 200, "{what}: served");
+        assert_eq!(r.body, body, "{what}: the stored bytes");
+        assert_eq!(last_decision(&h), "profile", "{what}: decision");
     }
 }
 
 /// E3a.14: the request reaches the pod server with no `Authorization`, no
-/// conditional or range field, `Accept: text/turtle` whatever the caller
+/// conditional or range field, `Accept: application/ld+json` whatever the caller
 /// sent, and only the fixed forwarded fields; nothing of the caller's
 /// passes.
 #[tokio::test]
@@ -339,7 +477,7 @@ async fn e3a_14_upstream_request_is_fixed() {
     let up = h.upstream.last();
     assert_eq!(
         up.head,
-        format!("GET {target} HTTP/1.1\r\nHost: {HOST}\r\nAccept: text/turtle\r\nConnection: close\r\n\r\n"),
+        format!("GET {target} HTTP/1.1\r\nHost: {HOST}\r\nAccept: application/ld+json\r\nConnection: close\r\n\r\n"),
         "byte for byte"
     );
     assert!(up.body.is_empty(), "no body");
@@ -354,7 +492,7 @@ async fn e3a_14_upstream_failure_is_503_pod_unavailable() {
     for behaviour in [
         Behaviour::Close,
         Behaviour::Respond(upstream_answer(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/turtle\r\ncontent-length: 100\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/ld+json\r\ncontent-length: 100\r\n\r\n",
             b"short",
         )),
         Behaviour::Respond(b"NOT HTTP\r\n\r\n".to_vec()),
@@ -374,7 +512,7 @@ async fn e3a_14_the_33rd_concurrent_unsigned_read_is_503() {
     let h = harness().await;
     let release = Arc::new(Notify::new());
     h.upstream
-        .set(Behaviour::Hold(Arc::clone(&release), turtle_ok(CARD)));
+        .set(Behaviour::Hold(Arc::clone(&release), card_ok(&a_card(&h))));
     let target = card_path(&pk(&h.a));
     let mut tasks = Vec::new();
     for _ in 0..stratum_gate::MAX_PROFILE_READS {
@@ -396,7 +534,7 @@ async fn e3a_14_the_33rd_concurrent_unsigned_read_is_503() {
     for t in tasks {
         assert_eq!(t.await.expect("task"), 200, "the 32 complete");
     }
-    h.upstream.set(Behaviour::Respond(turtle_ok(CARD)));
+    h.upstream.set(Behaviour::Respond(card_ok(&a_card(&h))));
     let raw = get_req(&target, None);
     assert_eq!(send(h.addr, &raw).await.status, 200, "slots returned");
     assert_eq!(send(h.addr, &raw).await.status, 200, "no replay entry");
@@ -413,7 +551,7 @@ async fn e3a_14_an_exchange_over_the_deadline_is_closed() {
     .await;
     let release = Arc::new(Notify::new());
     h.upstream
-        .set(Behaviour::Hold(Arc::clone(&release), turtle_ok(CARD)));
+        .set(Behaviour::Hold(Arc::clone(&release), card_ok(&a_card(&h))));
     let target = card_path(&pk(&h.a));
     let at = tokio::time::Instant::now();
     let raw = send_raw(h.addr, &get_req(&target, None)).await;
@@ -423,7 +561,7 @@ async fn e3a_14_an_exchange_over_the_deadline_is_closed() {
         h.log.text().contains(r#""decision":"profile_timeout""#),
         "logged"
     );
-    h.upstream.set(Behaviour::Respond(turtle_ok(CARD)));
+    h.upstream.set(Behaviour::Respond(card_ok(&a_card(&h))));
     release.notify_waiters();
     assert_eq!(
         send(h.addr, &get_req(&target, None)).await.status,
@@ -527,36 +665,41 @@ async fn e3a_13_raw_byte_refusal_table() {
     };
     let method = |m: &str| {
         format!(
-            "{m} /pods/{pa}/profile/card HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "{m} /pods/{pa}/profile/card.jsonld HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         )
     };
     let p = |rest: &str| format!("/pods/{pa}/profile/{rest}");
     let rows: Vec<(&str, String, u16, &str)> = vec![
-        ("card.acl", get(&p("card.acl")), 401, "unauthorized"),
-        ("card/", get(&p("card/")), 401, "unauthorized"),
-        ("Card", get(&p("Card")), 401, "unauthorized"),
-        ("card.ACL", get(&p("card.ACL")), 401, "unauthorized"),
+        ("card.jsonld.acl", get(&p("card.jsonld.acl")), 401, "unauthorized"),
+        ("card.jsonld/", get(&p("card.jsonld/")), 401, "unauthorized"),
+        ("the older name", get(&p("card")), 401, "unauthorized"),
+        ("the older name's ACL", get(&p("card.acl")), 401, "unauthorized"),
+        ("card.json", get(&p("card.json")), 401, "unauthorized"),
+        ("card.JSONLD", get(&p("card.JSONLD")), 401, "unauthorized"),
+        ("card%2ejsonld", get(&p("card%2ejsonld")), 400, "bad_request"),
+        ("Card.jsonld", get(&p("Card.jsonld")), 401, "unauthorized"),
+        ("card.ACL", get(&p("card.jsonld.ACL")), 401, "unauthorized"),
         ("profile/", get(&format!("/pods/{pa}/profile/")), 401, "unauthorized"),
         ("profile", get(&format!("/pods/{pa}/profile")), 401, "unauthorized"),
-        ("card.meta", get(&p("card.meta")), 401, "unauthorized"),
-        ("card.meta.json", get(&p("card.meta.json")), 401, "unauthorized"),
+        ("card.meta", get(&p("card.jsonld.meta")), 401, "unauthorized"),
+        ("card.meta.json", get(&p("card.jsonld.meta.json")), 401, "unauthorized"),
         ("a neighbour", get(&p("other")), 401, "unauthorized"),
         ("the pod root", get(&format!("/pods/{pa}/")), 401, "unauthorized"),
         ("the root ACL", get(&format!("/pods/{pa}.acl")), 401, "unauthorized"),
-        ("profile//card", get(&format!("/pods/{pa}/profile//card")), 400, "bad_request"),
-        ("profile/./card", get(&p("./card")), 400, "bad_request"),
-        ("profile/x/../card", get(&p("x/../card")), 400, "bad_request"),
-        ("profile/%2e/card", get(&p("%2e/card")), 400, "bad_request"),
-        ("card%00", get(&p("card%00")), 400, "bad_request"),
-        ("a fragment", get(&p("card#me")), 400, "bad_request"),
-        ("upper-case key", get(&format!("/pods/{up}/profile/card")), 404, "not_found"),
-        ("a bare ?", get(&p("card?")), 401, "unauthorized"),
-        ("a query", get(&p("card?x=1")), 401, "unauthorized"),
+        ("profile//card", get(&format!("/pods/{pa}/profile//card.jsonld")), 400, "bad_request"),
+        ("profile/./card", get(&p("./card.jsonld")), 400, "bad_request"),
+        ("profile/x/../card", get(&p("x/../card.jsonld")), 400, "bad_request"),
+        ("profile/%2e/card", get(&p("%2e/card.jsonld")), 400, "bad_request"),
+        ("card%00", get(&p("card.jsonld%00")), 400, "bad_request"),
+        ("a fragment", get(&p("card.jsonld#me")), 400, "bad_request"),
+        ("upper-case key", get(&format!("/pods/{up}/profile/card.jsonld")), 404, "not_found"),
+        ("a bare ?", get(&p("card.jsonld?")), 401, "unauthorized"),
+        ("a query", get(&p("card.jsonld?x=1")), 401, "unauthorized"),
         (
             "a body",
             format!(
                 "GET {} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
-                p("card")
+                p("card.jsonld")
             ),
             400,
             "bad_request",
@@ -565,7 +708,7 @@ async fn e3a_13_raw_byte_refusal_table() {
             "an empty Authorization",
             format!(
                 "GET {} HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: \r\nConnection: close\r\n\r\n",
-                p("card")
+                p("card.jsonld")
             ),
             401,
             "unauthorized",
@@ -574,7 +717,7 @@ async fn e3a_13_raw_byte_refusal_table() {
             "a malformed Authorization",
             format!(
                 "GET {} HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Nostr x\r\nConnection: close\r\n\r\n",
-                p("card")
+                p("card.jsonld")
             ),
             401,
             "unauthorized",
@@ -583,7 +726,7 @@ async fn e3a_13_raw_byte_refusal_table() {
             "a HEAD with an empty Authorization",
             format!(
                 "HEAD {} HTTP/1.1\r\nHost: {HOST}\r\nAuthorization:\r\nConnection: close\r\n\r\n",
-                p("card")
+                p("card.jsonld")
             ),
             401,
             "unauthorized",
@@ -624,7 +767,7 @@ async fn e3a_13_raw_byte_refusal_table() {
     );
     // The control: the exact path is served by the same gate and upstream.
     assert_eq!(
-        send(h.addr, get(&p("card")).as_bytes()).await.status,
+        send(h.addr, get(&p("card.jsonld")).as_bytes()).await.status,
         200,
         "control"
     );
@@ -639,6 +782,7 @@ async fn e3a_15_suspended_owner_keeps_only_the_unsigned_profile() {
     let b = pk(&h.b);
     apply(&h, |d| set_state(d, &b, "suspended")).await;
     let pb = pk(&h.b);
+    h.upstream.set(Behaviour::Respond(card_ok(&card_of(&pb))));
     let r = send(h.addr, &get_req(&card_path(&pb), None)).await;
     assert_eq!(r.status, 200, "unsigned profile served");
     let r = send(h.addr, &get_req(&format!("/pods/{pb}/x"), None)).await;
@@ -664,7 +808,7 @@ async fn e3a_14_one_log_line_per_profile_request() {
         |_| {},
     )
     .await;
-    h.upstream.set(Behaviour::Respond(turtle_ok(CARD)));
+    h.upstream.set(Behaviour::Respond(card_ok(&a_card(&h))));
     let lines = || h.log.text().lines().count();
     let served = get_req(&card_path(&pk(&h.a)), None);
     let before = lines();
@@ -676,7 +820,7 @@ async fn e3a_14_one_log_line_per_profile_request() {
     assert_eq!(lines(), before + 1, "one line when refused");
     let release = Arc::new(Notify::new());
     h.upstream
-        .set(Behaviour::Hold(Arc::clone(&release), turtle_ok(CARD)));
+        .set(Behaviour::Hold(Arc::clone(&release), card_ok(&a_card(&h))));
     let before = lines();
     assert!(send_raw(h.addr, &served).await.is_empty(), "closed");
     assert_eq!(lines(), before + 1, "one line when closed at the deadline");
@@ -715,7 +859,7 @@ async fn e3a_14_default_deadline_is_10_s_and_every_slot_comes_back() {
     let target = card_path(&pk(&h.a));
     let first = Arc::new(Notify::new());
     h.upstream
-        .set(Behaviour::Hold(Arc::clone(&first), turtle_ok(CARD)));
+        .set(Behaviour::Hold(Arc::clone(&first), card_ok(&a_card(&h))));
     let n = stratum_gate::MAX_PROFILE_READS;
     let timed: Vec<_> = (0..n)
         .map(|_| tokio::spawn(send_timed(h.addr, get_req(&target, None))))
@@ -735,7 +879,7 @@ async fn e3a_14_default_deadline_is_10_s_and_every_slot_comes_back() {
     assert_eq!(h.upstream.count(), n, "each was forwarded once");
     let second = Arc::new(Notify::new());
     h.upstream
-        .set(Behaviour::Hold(Arc::clone(&second), turtle_ok(CARD)));
+        .set(Behaviour::Hold(Arc::clone(&second), card_ok(&a_card(&h))));
     let held: Vec<_> = (0..n)
         .map(|_| tokio::spawn(send_timed(h.addr, get_req(&target, None))))
         .collect();
@@ -765,7 +909,7 @@ async fn r12_owner_removed_during_the_exchange_is_404() {
     let reference = send_raw(h.addr, &get_req(&card_path(&pc), None)).await;
     let release = Arc::new(Notify::new());
     h.upstream
-        .set(Behaviour::Hold(Arc::clone(&release), turtle_ok(CARD)));
+        .set(Behaviour::Hold(Arc::clone(&release), card_ok(&a_card(&h))));
     let addr = h.addr;
     let raw = get_req(&card_path(&pa), None);
     let read = tokio::spawn(async move { send_raw(addr, &raw).await });
@@ -788,7 +932,7 @@ async fn r12_lease_running_out_during_the_exchange_is_503() {
     h.clock.advance(299);
     let release = Arc::new(Notify::new());
     h.upstream
-        .set(Behaviour::Hold(Arc::clone(&release), turtle_ok(CARD)));
+        .set(Behaviour::Hold(Arc::clone(&release), card_ok(&a_card(&h))));
     let addr = h.addr;
     let raw = get_req(&card_path(&pk(&h.a)), None);
     let read = tokio::spawn(async move { send(addr, &raw).await });
@@ -824,8 +968,8 @@ async fn r16_refusals_of_head_carry_no_body() {
         ),
         (
             "a malformed path",
-            req("GET", &format!("/pods/{pa}/profile//card")),
-            req("HEAD", &format!("/pods/{pa}/profile//card")),
+            req("GET", &format!("/pods/{pa}/profile//card.jsonld")),
+            req("HEAD", &format!("/pods/{pa}/profile//card.jsonld")),
         ),
         (
             "a suspended owner, signed",

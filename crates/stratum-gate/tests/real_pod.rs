@@ -947,6 +947,7 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
         .to_owned();
     let acl = format!("{card}.acl");
     let turtle = "Content-Type: text/turtle\r\n";
+    let jsonld = "Content-Type: application/ld+json\r\n";
     let card_text = stratum_node_core::profile_card(&owner);
     let acl_text = stratum_node_core::profile_acl(&owner);
     let r = fx
@@ -955,16 +956,25 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
             &card,
             Some(&fx.a),
             Some(card_text.as_bytes()),
-            turtle,
+            jsonld,
         )
         .await;
     assert!(is_success(r.status), "card written: {}", r.status);
+    // With no card ACL the card is private: the pod server refuses the
+    // unsigned read and the gate answers 404.
+    assert_eq!(
+        fx.call("GET", &card, None, None, "").await.status,
+        404,
+        "private before its ACL"
+    );
+    // The ACL is JSON-LD: the read that follows is the proof that the pinned
+    // pod server honours it.
     let r = fx
-        .call("PUT", &acl, Some(&fx.a), Some(acl_text.as_bytes()), turtle)
+        .call("PUT", &acl, Some(&fx.a), Some(acl_text.as_bytes()), jsonld)
         .await;
     assert!(is_success(r.status), "acl written: {}", r.status);
 
-    // Served unsigned, Turtle whatever the caller asks for.
+    // Served unsigned, JSON-LD whatever the caller asks for.
     let allowed = [
         "content-type",
         "content-length",
@@ -975,11 +985,15 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
         "cache-control",
         "connection",
     ];
-    for accept in ["", "Accept: application/ld+json\r\n"] {
+    for accept in ["", "Accept: text/turtle\r\n"] {
         let r = fx.call("GET", &card, None, None, accept).await;
         assert_eq!(r.status, 200, "unsigned card ({accept:?})");
         assert_eq!(r.body, card_text.as_bytes(), "the stored bytes");
-        assert_eq!(r.header("content-type"), Some("text/turtle"), "turtle");
+        assert_eq!(
+            r.header("content-type"),
+            Some("application/ld+json"),
+            "JSON-LD"
+        );
         assert_eq!(r.header("cache-control"), Some("no-store"), "no-store");
         assert_eq!(r.header("content-security-policy"), Some("sandbox"), "csp");
         assert_eq!(
@@ -1047,7 +1061,7 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
         assert_eq!(r.status, 401, "{target} refused at the gate");
     }
 
-    // The card stored with another content type is 404; Turtle again, 200.
+    // The card stored with another content type is 404; JSON-LD again, 200.
     let r = fx
         .call(
             "PUT",
@@ -1069,14 +1083,14 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
             &card,
             Some(&fx.a),
             Some(card_text.as_bytes()),
-            turtle,
+            jsonld,
         )
         .await;
-    assert!(is_success(r.status), "rewritten as turtle");
+    assert!(is_success(r.status), "rewritten as JSON-LD");
     assert_eq!(
         fx.call("GET", &card, None, None, "").await.status,
         200,
-        "turtle again"
+        "JSON-LD again"
     );
 
     // The container ACL removed, then the card's ACL made owner-only: 404.
@@ -1091,8 +1105,10 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
         .await;
     assert!(is_success(r.status), "container acl removed: {}", r.status);
     let owner_only = format!(
-        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\
-         <#owner> a acl:Authorization ; acl:agent <did:nostr:{pa}> ; acl:accessTo <{card}> ; acl:mode acl:Read, acl:Write, acl:Control .\n"
+        r##"{{"@context": {{"acl": "http://www.w3.org/ns/auth/acl#"}},
+          "@graph": [{{"@id": "#owner", "@type": "acl:Authorization",
+            "acl:agent": {{"@id": "did:nostr:{pa}"}}, "acl:accessTo": {{"@id": "{card}"}},
+            "acl:mode": [{{"@id": "acl:Read"}}, {{"@id": "acl:Write"}}, {{"@id": "acl:Control"}}]}}]}}"##
     );
     let r = fx
         .call(
@@ -1100,7 +1116,7 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
             &acl,
             Some(&fx.a),
             Some(owner_only.as_bytes()),
-            turtle,
+            jsonld,
         )
         .await;
     assert!(is_success(r.status), "owner-only acl: {}", r.status);
@@ -1110,7 +1126,7 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
     // Deleted (with its public ACL back, so the pod server says 404 rather
     // than 401): still the gate's same 404.
     let r = fx
-        .call("PUT", &acl, Some(&fx.a), Some(acl_text.as_bytes()), turtle)
+        .call("PUT", &acl, Some(&fx.a), Some(acl_text.as_bytes()), jsonld)
         .await;
     assert!(is_success(r.status), "public acl again");
     let r = fx.call("DELETE", &card, Some(&fx.a), None, "").await;
@@ -1127,7 +1143,7 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
     let r = fx
         .call(
             "GET",
-            &format!("/pods/{}/profile/card", fx.pk_b()),
+            &format!("/pods/{}/profile/card.jsonld", fx.pk_b()),
             None,
             None,
             "",
@@ -1143,7 +1159,7 @@ async fn e3a_12_profile_read_through_the_gate_against_the_real_pod_server() {
     let r = fx
         .call(
             "GET",
-            &format!("/pods/{stranger}/profile/card"),
+            &format!("/pods/{stranger}/profile/card.jsonld"),
             None,
             None,
             "",

@@ -222,9 +222,9 @@ enum Command {
     Export(ExportArgs),
     /// Write your public profile document, or read anyone's.
     ///
-    /// The profile is `/pods/<pk>/profile/card`: a short Turtle document
-    /// saying which key owns the pod, readable by anyone without a
-    /// signature, even while the owner is suspended.
+    /// The profile is `/pods/<pk>/profile/card.jsonld`: a short JSON-LD
+    /// document saying which key owns the pod, readable by anyone without
+    /// a signature, even while the owner is suspended.
     Profile {
         #[command(subcommand)]
         command: ProfileCommand,

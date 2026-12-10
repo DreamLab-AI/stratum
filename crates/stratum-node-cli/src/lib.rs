@@ -77,7 +77,8 @@
 //!   container as it is cleaned. Turtle is parsed with `oxttl`. Every `app`
 //!   command shows a withdrawn grant whose cleanup is not yet reported.
 //! - **The public profile.** `join` and `profile init` write the card
-//!   `/pods/<pk>/profile/card` and its public-read ACL with the exact texts
+//!   `/pods/<pk>/profile/card.jsonld` and its public-read ACL (both plain
+//!   JSON-LD) with the exact texts
 //!   of [`profile_card`](stratum_node_core::profile_card) and
 //!   [`profile_acl`](stratum_node_core::profile_acl), reading first and
 //!   creating only what is missing ([`ProfileInitOptions`]). `profile show`

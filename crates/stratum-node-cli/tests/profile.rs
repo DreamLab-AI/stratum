@@ -3,22 +3,17 @@
 //! refusals (`suspended`, 507 over quota) on `pod`, `export` and `join`
 //! (E3a.11, E3a.15, E3a.3 and E3a.21 from the client's side).
 //!
-//! The card and ACL are compared as parsed RDF statements against a
-//! hand-written set, not against the text the client was built from.
+//! The card and ACL are compared as parsed JSON against a hand-written
+//! document, not against the text the client was built from.
 
 mod gate_support;
 mod support;
 
-use std::collections::BTreeSet;
-
 use gate_support::{etag, GateRequest, StandInGate, ORIGIN};
-use oxttl::TurtleParser;
+use serde_json::{json, Value};
 use stratum_node_cli::exit;
-use stratum_node_core::{DidNostr, MemberState};
+use stratum_node_core::{profile_card, DidNostr, MemberState};
 use support::{key, Fixture, Run, NODE_SECRET_HEX, OPERATOR_SECRET_HEX, OTHER_SECRET_HEX};
-
-const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-const ACL: &str = "http://www.w3.org/ns/auth/acl#";
 
 /// The tenant: the fixture's key.
 fn tenant() -> DidNostr {
@@ -30,7 +25,7 @@ fn node() -> DidNostr {
 }
 
 fn card_path(owner: &DidNostr) -> String {
-    format!("/pods/{}/profile/card", owner.to_hex())
+    format!("/pods/{}/profile/card.jsonld", owner.to_hex())
 }
 
 fn acl_path(owner: &DidNostr) -> String {
@@ -60,47 +55,64 @@ fn join(fx: &Fixture, gate: &StandInGate) -> Run {
     )
 }
 
-/// Parses Turtle served at `url` into N-Triples statements.
-fn statements(url: &str, turtle: &[u8]) -> BTreeSet<String> {
-    TurtleParser::new()
-        .with_base_iri(url)
-        .expect("base iri")
-        .for_slice(turtle)
-        .map(|triple| triple.expect("valid turtle").to_string())
-        .collect()
+/// Parses a stored document as JSON.
+fn parsed(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).expect("valid JSON")
 }
 
-/// The statements the card must hold, written out by hand.
-fn expected_card(owner: &DidNostr) -> BTreeSet<String> {
-    let me = format!("<{ORIGIN}{}#me>", card_path(owner));
-    BTreeSet::from([
-        format!("{me} <{RDF_TYPE}> <http://xmlns.com/foaf/0.1/Person>"),
-        format!(
-            "{me} <http://www.w3.org/2002/07/owl#sameAs> <did:nostr:{}>",
-            owner.to_hex()
-        ),
-    ])
+/// The card, written out by hand.
+fn expected_card(owner: &DidNostr) -> Value {
+    json!({
+        "@context": {
+            "foaf": "http://xmlns.com/foaf/0.1/",
+            "owl": "http://www.w3.org/2002/07/owl#"
+        },
+        "@id": "#me",
+        "@type": "foaf:Person",
+        "owl:sameAs": {"@id": format!("did:nostr:{}", owner.to_hex())}
+    })
 }
 
-/// The statements the ACL must hold: the owner with read, write and
-/// control, everyone with read, both on the card itself, no default.
-fn expected_acl(owner: &DidNostr) -> BTreeSet<String> {
-    let doc = format!("{ORIGIN}{}", acl_path(owner));
-    let card = format!("<{ORIGIN}{}>", card_path(owner));
-    let o = format!("<{doc}#owner>");
-    let p = format!("<{doc}#public>");
-    BTreeSet::from([
-        format!("{o} <{RDF_TYPE}> <{ACL}Authorization>"),
-        format!("{o} <{ACL}agent> <did:nostr:{}>", owner.to_hex()),
-        format!("{o} <{ACL}accessTo> {card}"),
-        format!("{o} <{ACL}mode> <{ACL}Read>"),
-        format!("{o} <{ACL}mode> <{ACL}Write>"),
-        format!("{o} <{ACL}mode> <{ACL}Control>"),
-        format!("{p} <{RDF_TYPE}> <{ACL}Authorization>"),
-        format!("{p} <{ACL}agentClass> <http://xmlns.com/foaf/0.1/Agent>"),
-        format!("{p} <{ACL}accessTo> {card}"),
-        format!("{p} <{ACL}mode> <{ACL}Read>"),
-    ])
+/// The ACL, written out by hand: the owner with read, write and control,
+/// everyone with read, both on the card itself, no default.
+fn expected_acl(owner: &DidNostr) -> Value {
+    let card = card_path(owner);
+    json!({
+        "@context": {
+            "acl": "http://www.w3.org/ns/auth/acl#",
+            "foaf": "http://xmlns.com/foaf/0.1/"
+        },
+        "@graph": [
+            {
+                "@id": "#owner",
+                "@type": "acl:Authorization",
+                "acl:agent": {"@id": format!("did:nostr:{}", owner.to_hex())},
+                "acl:accessTo": {"@id": card},
+                "acl:mode": [{"@id": "acl:Read"}, {"@id": "acl:Write"}, {"@id": "acl:Control"}]
+            },
+            {
+                "@id": "#public",
+                "@type": "acl:Authorization",
+                "acl:agentClass": {"@id": "foaf:Agent"},
+                "acl:accessTo": {"@id": card},
+                "acl:mode": [{"@id": "acl:Read"}]
+            }
+        ]
+    })
+}
+
+/// A card in the customised shape that names `owner`, with an extra name.
+fn custom_card(owner: &DidNostr) -> String {
+    format!(
+        r##"{{
+  "@context": {{"foaf": "http://xmlns.com/foaf/0.1/", "owl": "http://www.w3.org/2002/07/owl#"}},
+  "@id": "#me",
+  "@type": "foaf:Person",
+  "foaf:name": "Ada",
+  "owl:sameAs": {{"@id": "{owner}"}}
+}}
+"##
+    )
 }
 
 /// The `PUT`s of the card and its ACL among `requests`.
@@ -162,16 +174,12 @@ fn e3a_11_join_writes_the_card_then_its_acl_while_provisioned_before_confirming(
     for put in [card_put, acl_put] {
         assert_eq!(put.signer, Some(tenant()), "signed by the owner");
         assert_eq!(put.header("if-none-match"), Some("*"), "create only");
-        assert_eq!(put.header("content-type"), Some("text/turtle"));
+        assert_eq!(put.header("content-type"), Some("application/ld+json"));
     }
-    assert_eq!(
-        statements(&format!("{ORIGIN}{card}"), &card_put.body),
-        expected_card(&tenant())
-    );
-    let acl_statements = statements(&format!("{ORIGIN}{acl}"), &acl_put.body);
-    assert_eq!(acl_statements, expected_acl(&tenant()));
+    assert_eq!(parsed(&card_put.body), expected_card(&tenant()));
+    assert_eq!(parsed(&acl_put.body), expected_acl(&tenant()));
     assert!(
-        !acl_statements.iter().any(|s| s.contains("#default>")),
+        !String::from_utf8_lossy(&acl_put.body).contains("acl:default"),
         "no acl:default"
     );
 }
@@ -234,14 +242,9 @@ fn e3a_11_a_customised_card_that_names_the_owner_is_kept() {
     let fx = Fixture::new();
     let gate = StandInGate::start(node());
     let card = card_path(&tenant());
-    let custom = format!(
-        "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
-         <#me> a foaf:Person ; foaf:name \"Ada\" ; owl:sameAs <{}> .\n",
-        tenant()
-    );
+    let custom = custom_card(&tenant());
     gate.add_member(tenant(), MemberState::Active);
-    gate.put(&card, "text/turtle", custom.as_bytes());
+    gate.put(&card, "application/ld+json", custom.as_bytes());
 
     let run = run(&fx, &gate, &["profile", "init"]);
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
@@ -259,10 +262,8 @@ fn e3a_11_a_customised_card_that_names_the_owner_is_kept() {
     let puts = profile_puts(&requests, &tenant());
     assert_eq!(puts.len(), 1, "only the missing ACL");
     assert_eq!(puts[0].path(), acl_path(&tenant()));
-    assert_eq!(
-        statements(&format!("{ORIGIN}{}", acl_path(&tenant())), &puts[0].body),
-        expected_acl(&tenant())
-    );
+    assert_eq!(parsed(&puts[0].body), expected_acl(&tenant()));
+    assert_eq!(puts[0].header("content-type"), Some("application/ld+json"));
 }
 
 #[test]
@@ -277,11 +278,13 @@ fn e3a_11_profile_init_writes_both_and_a_repeat_changes_nothing() {
     assert_eq!(report["acl"]["outcome"], "written");
     assert_eq!(report["acl"]["standard"], true);
     let (content_type, card) = stored(&gate, &card_path(&tenant())).expect("card");
-    assert_eq!(content_type, "text/turtle");
+    assert_eq!(content_type, "application/ld+json");
+    assert_eq!(parsed(&card), expected_card(&tenant()));
     assert_eq!(
-        statements(&format!("{ORIGIN}{}", card_path(&tenant())), &card),
-        expected_card(&tenant())
+        String::from_utf8(card).expect("utf-8"),
+        profile_card(&tenant())
     );
+    assert_eq!(report["legacy_card"], false);
     gate.take();
 
     for _ in 0..2 {
@@ -308,11 +311,14 @@ fn e3a_11_an_existing_acl_is_never_changed() {
     let gate = StandInGate::start(node());
     gate.add_member(tenant(), MemberState::Active);
     let private = format!(
-        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n<#owner> a acl:Authorization ; \
-         acl:agent <{}> ; acl:accessTo <card> ; acl:mode acl:Read, acl:Write, acl:Control .\n",
+        r##"{{"@context": {{"acl": "http://www.w3.org/ns/auth/acl#"}}, "@graph": [{{"@id": "#owner", "@type": "acl:Authorization", "acl:agent": {{"@id": "{}"}}, "acl:accessTo": {{"@id": "card.jsonld"}}, "acl:mode": [{{"@id": "acl:Read"}}, {{"@id": "acl:Write"}}, {{"@id": "acl:Control"}}]}}]}}"##,
         tenant()
     );
-    gate.put(&acl_path(&tenant()), "text/turtle", private.as_bytes());
+    gate.put(
+        &acl_path(&tenant()),
+        "application/ld+json",
+        private.as_bytes(),
+    );
     let run = run(&fx, &gate, &["profile", "init"]);
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     assert!(
@@ -337,9 +343,8 @@ fn e3a_11_a_card_that_does_not_name_the_owner_is_reported_and_left() {
     let gate = StandInGate::start(node());
     let card = card_path(&tenant());
     let other = key(OTHER_SECRET_HEX).public();
-    let foreign =
-        format!("@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<#me> owl:sameAs <{other}> .\n");
-    gate.put(&card, "text/turtle", foreign.as_bytes());
+    let foreign = custom_card(&other);
+    gate.put(&card, "application/ld+json", foreign.as_bytes());
 
     // join reports it, writes no ACL, and still activates the member.
     let joined = join(&fx, &gate);
@@ -386,10 +391,7 @@ fn e3a_11_a_card_that_does_not_name_the_owner_is_reported_and_left() {
         puts[0].header("if-match"),
         Some(etag(foreign.as_bytes()).as_str())
     );
-    assert_eq!(
-        statements(&format!("{ORIGIN}{card}"), &puts[0].body),
-        expected_card(&tenant())
-    );
+    assert_eq!(parsed(&puts[0].body), expected_card(&tenant()));
     assert_eq!(puts[1].header("if-none-match"), Some("*"));
 }
 
@@ -399,11 +401,8 @@ fn e3a_11_a_card_the_gate_would_not_serve_is_a_conflict() {
     let gate = StandInGate::start(node());
     gate.add_member(tenant(), MemberState::Active);
     let card = card_path(&tenant());
-    let turtle = format!(
-        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<#me> owl:sameAs <{}> .\n",
-        tenant()
-    );
-    gate.put(&card, "application/octet-stream", turtle.as_bytes());
+    let own = custom_card(&tenant());
+    gate.put(&card, "text/turtle", own.as_bytes());
     let init = run(&fx, &gate, &["profile", "init"]);
     assert_eq!(init.code, i32::from(exit::REFUSED), "{}", init.stderr);
     assert!(
@@ -412,8 +411,8 @@ fn e3a_11_a_card_the_gate_would_not_serve_is_a_conflict() {
         init.stderr
     );
 
-    let big = format!("{turtle}#{}\n", "x".repeat(70_000));
-    gate.put(&card, "text/turtle", big.as_bytes());
+    let big = format!("{own}{}", " ".repeat(70_000));
+    gate.put(&card, "application/ld+json", big.as_bytes());
     let init = run(&fx, &gate, &["profile", "init"]);
     assert_eq!(init.code, i32::from(exit::REFUSED), "{}", init.stderr);
     assert!(
@@ -429,25 +428,17 @@ fn e3a_11_a_replacement_lost_to_a_concurrent_change_writes_nothing() {
     let gate = StandInGate::start(node());
     gate.add_member(tenant(), MemberState::Active);
     let card = card_path(&tenant());
-    gate.put(
-        &card,
-        "text/turtle",
-        b"<#me> a <http://xmlns.com/foaf/0.1/Person> .\n",
-    );
+    gate.put(&card, "application/ld+json", b"{}");
     // Another writer replaces the card between the client's read and its
     // conditional PUT, so the PUT finds another version.
-    let competing = format!(
-        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<#me> owl:sameAs <{}> ; \
-         <http://xmlns.com/foaf/0.1/name> \"written meanwhile\" .\n",
-        tenant()
-    );
-    gate.lose_race_once(&card, "text/turtle", competing.as_bytes());
+    let competing = custom_card(&tenant()).replace("Ada", "written meanwhile");
+    gate.lose_race_once(&card, "application/ld+json", competing.as_bytes());
     let run = run(&fx, &gate, &["profile", "init", "--replace"]);
     assert_eq!(run.code, i32::from(exit::REFUSED), "{}", run.stderr);
     assert!(run.stderr.contains("changed while"), "{}", run.stderr);
     assert_eq!(
         stored(&gate, &card),
-        Some(("text/turtle".to_owned(), competing.into_bytes())),
+        Some(("application/ld+json".to_owned(), competing.into_bytes())),
         "the competing card survives"
     );
     assert_eq!(
@@ -471,6 +462,11 @@ fn e3a_11_profile_show_reads_without_a_signature() {
     let shown = run(&fx, &gate, &["profile", "show", &did]);
     assert_eq!(shown.code, 0, "stderr: {}", shown.stderr);
     assert!(shown.stdout.contains("owl:sameAs"), "{}", shown.stdout);
+    assert!(
+        shown.stdout.contains("names owner: yes"),
+        "{}",
+        shown.stdout
+    );
     assert!(shown.stdout.contains(&did), "{}", shown.stdout);
     let requests = gate.take();
     assert_eq!(requests.len(), 1);
@@ -481,7 +477,7 @@ fn e3a_11_profile_show_reads_without_a_signature() {
         "exact path, no query"
     );
     assert!(requests[0].authorization.is_none(), "unsigned");
-    assert_eq!(requests[0].header("accept"), Some("text/turtle"));
+    assert_eq!(requests[0].header("accept"), Some("application/ld+json"));
 
     // Without any key file.
     let env = gate.env();
@@ -495,12 +491,10 @@ fn e3a_11_profile_show_reads_without_a_signature() {
     assert_eq!(output.status.code(), Some(0));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
     assert_eq!(report["did"], did);
-    assert_eq!(report["content_type"], "text/turtle");
+    assert_eq!(report["content_type"], "application/ld+json");
+    assert_eq!(report["names_owner"], true);
     assert_eq!(
-        statements(
-            &format!("{ORIGIN}{}", card_path(&tenant())),
-            report["profile"].as_str().expect("text").as_bytes()
-        ),
+        parsed(report["profile"].as_str().expect("text").as_bytes()),
         expected_card(&tenant())
     );
     assert!(gate.violations().is_empty(), "{:?}", gate.violations());
@@ -559,14 +553,19 @@ fn e3a_11_profile_show_escapes_control_characters() {
     assert_eq!(run(&fx, &gate, &["profile", "init"]).code, 0);
     gate.put(
         &card_path(&tenant()),
-        "text/turtle",
-        b"<#me> <http://xmlns.com/foaf/0.1/name> \"\x1b[2Jowned\" .\n",
+        "application/ld+json",
+        b"{\"foaf:name\": \"\x1b[2Jowned\"}",
     );
     let shown = run(&fx, &gate, &["profile", "show", &tenant().to_string()]);
     assert_eq!(shown.code, 0, "{}", shown.stderr);
     assert!(!shown.stdout.contains('\u{1b}'), "{:?}", shown.stdout);
     assert!(
         shown.stdout.contains("\\u{1b}[2Jowned"),
+        "{:?}",
+        shown.stdout
+    );
+    assert!(
+        shown.stdout.contains("names owner: no"),
         "{:?}",
         shown.stdout
     );
@@ -729,6 +728,91 @@ fn e3a_21_over_quota_put_is_507_with_a_hint_and_profile_init_still_reads() {
     let again = run(&fx, &gate, &["profile", "init"]);
     assert_eq!(again.code, 0, "{}", again.stderr);
     // Reading still works.
-    let get = run(&fx, &gate, &["pod", "get", "profile/card"]);
+    let get = run(&fx, &gate, &["pod", "get", "profile/card.jsonld"]);
     assert_eq!(get.code, 0, "{}", get.stderr);
+}
+
+/// The path of the card an earlier release wrote.
+fn legacy_path(owner: &DidNostr) -> String {
+    format!("/pods/{}/profile/card", owner.to_hex())
+}
+
+#[test]
+fn profile_init_notes_a_card_from_before_the_change_and_never_deletes_it() {
+    let fx = Fixture::new();
+    let gate = StandInGate::start(node());
+    gate.add_member(tenant(), MemberState::Active);
+    let legacy = b"<#me> a <http://xmlns.com/foaf/0.1/Person> .\n";
+    gate.put(&legacy_path(&tenant()), "text/turtle", legacy);
+
+    let init = run(&fx, &gate, &["profile", "init"]);
+    assert_eq!(init.code, 0, "stderr: {}", init.stderr);
+    assert!(
+        init.stderr.contains("still at profile/card")
+            && init.stderr.contains("stratum pod rm profile/card --yes")
+            && init
+                .stderr
+                .contains("stratum pod rm profile/card.acl --yes"),
+        "{}",
+        init.stderr
+    );
+    let requests = gate.take();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.method == "GET" && r.path() == legacy_path(&tenant())),
+        "one signed read of the older card"
+    );
+    assert!(
+        !requests.iter().any(|r| r.method == "DELETE"),
+        "nothing is deleted"
+    );
+    assert_eq!(
+        stored(&gate, &legacy_path(&tenant())),
+        Some(("text/turtle".to_owned(), legacy.to_vec())),
+        "the older card is untouched"
+    );
+
+    let json = run(&fx, &gate, &["--json", "profile", "init"]);
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    assert_eq!(json.json()["legacy_card"], true);
+}
+
+#[test]
+fn profile_init_says_nothing_about_the_older_card_when_there_is_none() {
+    let fx = Fixture::new();
+    let gate = StandInGate::start(node());
+    gate.add_member(tenant(), MemberState::Active);
+    let init = run(&fx, &gate, &["profile", "init"]);
+    assert_eq!(init.code, 0, "stderr: {}", init.stderr);
+    assert!(!init.stderr.contains("profile/card "), "{}", init.stderr);
+    assert!(!init.stderr.contains("alpha.16"), "{}", init.stderr);
+    assert!(gate
+        .take()
+        .iter()
+        .any(|r| r.method == "GET" && r.path() == legacy_path(&tenant())));
+}
+
+#[test]
+fn a_hand_edited_card_with_extra_names_is_uploaded_with_the_type_the_gate_serves() {
+    let fx = Fixture::new();
+    let gate = StandInGate::start(node());
+    gate.add_member(tenant(), MemberState::Active);
+    let file = fx.path("card.jsonld");
+    std::fs::write(&file, custom_card(&tenant())).expect("write");
+    let put = run(
+        &fx,
+        &gate,
+        &[
+            "pod",
+            "put",
+            "profile/card.jsonld",
+            file.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(put.code, 0, "{}", put.stderr);
+    assert_eq!(
+        stored(&gate, &card_path(&tenant())).map(|(t, _)| t),
+        Some("application/ld+json".to_owned())
+    );
 }

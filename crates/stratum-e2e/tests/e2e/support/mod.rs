@@ -145,6 +145,33 @@ pub(crate) fn put_acl(stack: &Stack, tenant: &Tenant, target: &str, acl: &[u8]) 
         .ok();
 }
 
+/// As [`put_acl`], with an explicit content type: the profile card's ACL is
+/// JSON-LD, so it is written as `application/ld+json`.
+pub(crate) fn put_acl_as(
+    stack: &Stack,
+    tenant: &Tenant,
+    target: &str,
+    acl: &[u8],
+    content_type: &str,
+) {
+    let file = stack.dirs.work.join(format!("acl-{}", random_hex16()));
+    write_file(&file, acl);
+    stack
+        .tenant(
+            tenant,
+            &[
+                "pod",
+                "acl",
+                "put",
+                target,
+                path_str(&file),
+                "--content-type",
+                content_type,
+            ],
+        )
+        .ok();
+}
+
 /// Exit statuses of the `stratum` client that the scenarios assert.
 pub(crate) mod exit {
     /// `forbidden` (403 other than `suspended`).

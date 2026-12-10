@@ -10,20 +10,24 @@ use stratum_node_core::{
 /// Why an existing card is not served as the member's public profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardProblem {
-    /// It is stored with a media type other than `text/turtle`.
-    NotTurtle,
+    /// It is stored with a media type other than exactly `application/ld+json`
+    /// (a parameter such as `charset` counts as another).
+    NotJsonLd,
     /// It is larger than the 64 KiB the gate serves unsigned.
     TooLarge,
-    /// It does not state, about `<#me>`, that it is this key.
+    /// It does not link `#me` to this key's DID and to no other DID, key or
+    /// sameAs target, by the strict rule of `card_names_owner`.
     NamesSomeoneElse,
 }
 
 impl fmt::Display for CardProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::NotTurtle => "it is not stored as text/turtle, so it is never served publicly",
+            Self::NotJsonLd => {
+                "it is not stored as application/ld+json, so it is never served publicly"
+            }
             Self::TooLarge => "it is larger than 64 KiB, so it is never served publicly",
-            Self::NamesSomeoneElse => "it does not name your key as its owner",
+            Self::NamesSomeoneElse => "it does not name you as its only identity",
         })
     }
 }
@@ -35,7 +39,7 @@ pub enum CardState {
     Missing,
     /// It is exactly the standard card the client writes.
     Standard,
-    /// It is not the standard text, but it is Turtle within the size limit
+    /// It is not the standard text, but it is JSON-LD within the size limit
     /// and names the owner. It is left alone.
     NamesOwner,
     /// It exists and does not qualify.
@@ -46,24 +50,29 @@ pub enum CardState {
 ///
 /// `status` is the HTTP status (200 or 404; any other is not a card state
 /// and is the caller's to report), `content_type` and `body` are the
-/// answer's. The rules are `stratum profile init`'s: stored as
-/// `text/turtle`, at most 64 KiB, and naming the owner by
+/// answer's, and `card_url` is the card's own address (see
+/// [`public_card_url`]). The rules are `stratum profile init`'s: stored as
+/// exactly `application/ld+json` (no parameters, as the gate requires), at most 64 KiB, and naming the owner by
 /// `stratum-node-core`'s `card_names_owner`.
 ///
 /// # Examples
 ///
 /// ```
 /// use stratum_node_core::{profile_card, DidNostr};
-/// use stratum_web_core::{assess_card, CardProblem, CardState};
+/// use stratum_web_core::{assess_card, public_card_url, CardProblem, CardState};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let owner = DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?;
 /// let card = profile_card(&owner);
-/// assert_eq!(assess_card(200, Some("text/turtle"), card.as_bytes(), &owner), CardState::Standard);
-/// assert_eq!(assess_card(404, None, b"", &owner), CardState::Missing);
+/// let url = public_card_url("https://stratum.example", &owner);
 /// assert_eq!(
-///     assess_card(200, Some("text/html"), card.as_bytes(), &owner),
-///     CardState::Conflict(CardProblem::NotTurtle),
+///     assess_card(200, Some("application/ld+json"), card.as_bytes(), &owner, &url),
+///     CardState::Standard,
+/// );
+/// assert_eq!(assess_card(404, None, b"", &owner, &url), CardState::Missing);
+/// assert_eq!(
+///     assess_card(200, Some("text/turtle"), card.as_bytes(), &owner, &url),
+///     CardState::Conflict(CardProblem::NotJsonLd),
 /// );
 /// # Ok(())
 /// # }
@@ -73,16 +82,15 @@ pub fn assess_card(
     content_type: Option<&str>,
     body: &[u8],
     owner: &DidNostr,
+    card_url: &str,
 ) -> CardState {
     if status == 404 {
         return CardState::Missing;
     }
-    let essence = content_type
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .unwrap_or_default();
-    if !essence.eq_ignore_ascii_case(PROFILE_CONTENT_TYPE) {
-        return CardState::Conflict(CardProblem::NotTurtle);
+    // The gate serves only the exact type, with no parameters, so that is
+    // what counts as published.
+    if !content_type.is_some_and(|value| value.eq_ignore_ascii_case(PROFILE_CONTENT_TYPE)) {
+        return CardState::Conflict(CardProblem::NotJsonLd);
     }
     if body.len() > PROFILE_MAX_BYTES {
         return CardState::Conflict(CardProblem::TooLarge);
@@ -90,7 +98,7 @@ pub fn assess_card(
     if body == profile_card(owner).as_bytes() {
         return CardState::Standard;
     }
-    if card_names_owner(body, owner) {
+    if card_names_owner(body, owner, Some(card_url)) {
         return CardState::NamesOwner;
     }
     CardState::Conflict(CardProblem::NamesSomeoneElse)
@@ -133,7 +141,7 @@ pub fn assess_acl(status: u16, body: &[u8], owner: &DidNostr) -> AclState {
 /// let owner = DidNostr::from_hex(key)?;
 /// assert_eq!(
 ///     public_card_url("https://stratum.example", &owner),
-///     format!("https://stratum.example/pods/{key}/profile/card"),
+///     format!("https://stratum.example/pods/{key}/profile/card.jsonld"),
 /// );
 /// # Ok(())
 /// # }
@@ -156,20 +164,46 @@ mod tests {
             .expect("a valid key")
     }
 
+    const URL: &str = "https://stratum.example/pods/79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798/profile/card.jsonld";
+
     #[test]
     fn a_custom_card_that_names_the_owner_is_kept() {
         let owner = owner();
         let custom = format!(
-            "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-             @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
-             <#me> a foaf:Person ; foaf:name \"Ada\" ; owl:sameAs <{owner}> .\n"
+            r##"{{"@context": {{"foaf": "http://xmlns.com/foaf/0.1/", "owl": "http://www.w3.org/2002/07/owl#"}},
+              "@id": "#me", "@type": "foaf:Person", "foaf:name": "Ada",
+              "owl:sameAs": {{"@id": "{owner}"}}}}"##
         );
         assert_eq!(
             assess_card(
                 200,
-                Some("text/turtle; charset=utf-8"),
+                Some("application/ld+json"),
                 custom.as_bytes(),
-                &owner
+                &owner,
+                URL
+            ),
+            CardState::NamesOwner
+        );
+        // A parameter on the type means the gate would not serve it.
+        assert_eq!(
+            assess_card(
+                200,
+                Some("application/ld+json; charset=utf-8"),
+                custom.as_bytes(),
+                &owner,
+                URL
+            ),
+            CardState::Conflict(CardProblem::NotJsonLd)
+        );
+        // The card's own address as its subject is the same card.
+        let absolute = custom.replace("\"#me\"", &format!("\"{URL}#me\""));
+        assert_eq!(
+            assess_card(
+                200,
+                Some("application/ld+json"),
+                absolute.as_bytes(),
+                &owner,
+                URL
             ),
             CardState::NamesOwner
         );
@@ -180,16 +214,32 @@ mod tests {
         let owner = owner();
         let theirs = profile_card(&other());
         assert_eq!(
-            assess_card(200, Some("text/turtle"), theirs.as_bytes(), &owner),
+            assess_card(
+                200,
+                Some("application/ld+json"),
+                theirs.as_bytes(),
+                &owner,
+                URL
+            ),
             CardState::Conflict(CardProblem::NamesSomeoneElse)
         );
         assert_eq!(
-            assess_card(200, None, profile_card(&owner).as_bytes(), &owner),
-            CardState::Conflict(CardProblem::NotTurtle)
+            assess_card(200, None, profile_card(&owner).as_bytes(), &owner, URL),
+            CardState::Conflict(CardProblem::NotJsonLd)
+        );
+        assert_eq!(
+            assess_card(
+                200,
+                Some("text/turtle"),
+                profile_card(&owner).as_bytes(),
+                &owner,
+                URL
+            ),
+            CardState::Conflict(CardProblem::NotJsonLd)
         );
         let large = vec![b' '; PROFILE_MAX_BYTES + 1];
         assert_eq!(
-            assess_card(200, Some("text/turtle"), &large, &owner),
+            assess_card(200, Some("application/ld+json"), &large, &owner, URL),
             CardState::Conflict(CardProblem::TooLarge)
         );
     }

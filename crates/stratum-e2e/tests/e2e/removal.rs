@@ -578,7 +578,7 @@ fn e3a_18_e3a_20_purge_deletes_one_pod_and_the_key_is_readmitted() {
             "{entry} from generation 1 is not on disk"
         );
     }
-    let served = stack.unsigned("GET", &z.pod("profile/card"), &[]);
+    let served = stack.unsigned("GET", &z.pod("profile/card.jsonld"), &[]);
     assert_eq!(served.status, 200, "{}", served.text());
     assert_eq!(
         served.text(),
@@ -598,7 +598,7 @@ fn e3a_18_e3a_20_purge_deletes_one_pod_and_the_key_is_readmitted() {
         stack
             .dirs
             .pods
-            .join(format!("pods/{}/profile/card", z.pk))
+            .join(format!("pods/{}/profile/card.jsonld", z.pk))
             .exists(),
         "a new profile was written"
     );

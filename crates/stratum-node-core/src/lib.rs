@@ -78,8 +78,10 @@
 //! - **Profile document.** [`profile_card_path`] and [`profile_owner`] give
 //!   the one public path per pod and the gate's byte-exact matcher for it;
 //!   [`profile_card`] and [`profile_acl`] are the document and ACL a client
-//!   writes, and [`card_names_owner`] is `profile init`'s conservative
-//!   check of an existing card.
+//!   writes (plain JSON-LD, `application/ld+json`), [`profile_webid`] is
+//!   the `WebID` they give, and [`card_names_owner`] is the strict rule that
+//!   decides whether a card links its `WebID` to the owner's DID and to no
+//!   other DID, key or sameAs target, and speaks only of its own subject.
 //! - **Memory access from a federated node (Step 4e).**
 //!   [`MemoryGrantRequest`] is the body a member signs to grant one
 //!   principal on a trusted peer read access to named memory namespaces,
@@ -219,7 +221,7 @@ pub use origin::{
 };
 pub use pod_path::{is_acl_path, is_valid_pod_query, ParsePodPathError, PodPath};
 pub use profile::{
-    card_names_owner, profile_acl, profile_card, profile_card_path, profile_owner,
+    card_names_owner, profile_acl, profile_card, profile_card_path, profile_owner, profile_webid,
     PROFILE_CARD_RELATIVE, PROFILE_CONTENT_TYPE, PROFILE_MAX_BYTES,
 };
 pub use request::{

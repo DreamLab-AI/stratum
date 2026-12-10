@@ -85,7 +85,7 @@ fn ft1_corpus(h: &Harness) -> Vec<Case> {
             raw: put_req(&file, &sign_nonce(&h.a, "PUT", &file, Some(b"hi"), now), b"hi"),
         },
         Case { name: "non-member GET", raw: get_req(&pod, Some(&sign_nonce(&h.c, "GET", &pod, None, now))) },
-        Case { name: "profile read", raw: get_req(&format!("/pods/{a}/profile/card"), None) },
+        Case { name: "profile read", raw: get_req(&format!("/pods/{a}/profile/card.jsonld"), None) },
         Case { name: "path shape", raw: get_req(&format!("/pods/{a}/%41"), None) },
         Case { name: "outside the allow-list", raw: get_req("/elsewhere", None) },
         Case { name: "OPTIONS, foreign Origin, preflight shape", raw: options_req(&pod, Some(FORUM), Some("PUT")) },
@@ -952,19 +952,22 @@ async fn ft19_rate_limit_timeout_and_lease_refusals_carry_the_cors_fields() {
 #[tokio::test]
 async fn ft20_the_profile_read_from_a_listed_origin() {
     let h = listed().await;
-    let card = b"<#me> a <http://xmlns.com/foaf/0.1/Person> .";
+    let card = stratum_node_core::profile_card(
+        &stratum_node_core::DidNostr::from_hex(&pk(&h.a)).expect("a key"),
+    )
+    .into_bytes();
     h.upstream.set(Behaviour::Respond(
         [
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/turtle\r\nETag: \"c1\"\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/ld+json\r\nETag: \"c1\"\r\nContent-Length: {}\r\n\r\n",
                 card.len()
             )
             .into_bytes(),
-            card.to_vec(),
+            card.clone(),
         ]
         .concat(),
     ));
-    let target = format!("/pods/{}/profile/card", pk(&h.a));
+    let target = format!("/pods/{}/profile/card.jsonld", pk(&h.a));
     let r = send(h.addr, &with_origin(&get_req(&target, None), FORUM)).await;
     assert_eq!(r.status, 200, "served");
     assert_eq!(r.body, card, "the card");
@@ -979,7 +982,7 @@ async fn ft20_the_profile_read_from_a_listed_origin() {
         "no allow-origin"
     );
 
-    let stranger = format!("/pods/{}/profile/card", pk(&h.c));
+    let stranger = format!("/pods/{}/profile/card.jsonld", pk(&h.c));
     let r = send(h.addr, &with_origin(&get_req(&stranger, None), FORUM)).await;
     assert_eq!(r.status, 404, "not a member's card");
     assert_cors(&r, FORUM);

@@ -161,8 +161,11 @@ fn export_holds_the_owners_bytes_and_nothing_else() {
     // exactly the standard document and ACL, as stored on disk.
     let owner: DidNostr = a.did.parse().expect("DID");
     for (path, standard) in [
-        (format!("{root}/profile/card"), profile_card(&owner)),
-        (format!("{root}/profile/card.acl"), profile_acl(&owner)),
+        (format!("{root}/profile/card.jsonld"), profile_card(&owner)),
+        (
+            format!("{root}/profile/card.jsonld.acl"),
+            profile_acl(&owner),
+        ),
     ] {
         let disk = std::fs::read(stack.dirs.pods.join(&path)).expect("profile file on disk");
         assert_eq!(
@@ -216,7 +219,7 @@ fn export_holds_the_owners_bytes_and_nothing_else() {
         a.pod(".acl"),
         a.pod("notes.acl"),
         a.pod("notes/a.txt.acl"),
-        a.pod("profile/card.acl"),
+        a.pod("profile/card.jsonld.acl"),
     ] {
         assert!(acls.contains(&acl.as_str()), "{acl} recorded in {acls:?}");
     }
@@ -248,13 +251,16 @@ fn export_holds_the_owners_bytes_and_nothing_else() {
     );
     assert_eq!(root_entry["content_type"], "application/ld+json");
     assert!(raw.body.starts_with(b"@prefix acl:"), "Turtle bytes");
-    // The card is recorded as the Turtle the client stored it as, the one
+    // The card is recorded as the JSON-LD the client stored it as, the one
     // content type the gate serves unsigned.
     let card_entry = entries
         .iter()
-        .find(|entry| entry["path"] == a.pod("profile/card").as_str())
+        .find(|entry| entry["path"] == a.pod("profile/card.jsonld").as_str())
         .unwrap_or_else(|| panic!("profile card entry in {manifest}"));
-    assert_eq!(card_entry["content_type"], "text/turtle", "{card_entry}");
+    assert_eq!(
+        card_entry["content_type"], "application/ld+json",
+        "{card_entry}"
+    );
 
     // Nothing of B's: no path, no byte.
     let manifest_text = String::from_utf8(std::fs::read(&manifest_path).expect("manifest"))

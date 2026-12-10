@@ -92,8 +92,8 @@ impl Session {
     /// 5. Write a probe resource in the pod (create only), read it back and
     ///    compare, and delete it.
     /// 6. Write the public profile document while the member is still
-    ///    `provisioned`: the card `/pods/<pk>/profile/card` and then its ACL
-    ///    `/pods/<pk>/profile/card.acl`, each read first and created with
+    ///    `provisioned`: the card `/pods/<pk>/profile/card.jsonld` and then its ACL
+    ///    `/pods/<pk>/profile/card.jsonld.acl`, each read first and created with
     ///    `If-None-Match: *` only when missing, so a resumed run neither
     ///    fails nor writes twice. An existing card that names the caller is
     ///    left alone; one that does not is reported and left alone, with no

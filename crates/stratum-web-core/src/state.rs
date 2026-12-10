@@ -15,7 +15,7 @@ use crate::files::{
 use crate::format;
 use crate::join::{check_notice, check_operation, parse_invitation, parse_operation, Notice};
 use crate::listing::Listing;
-use crate::profile::{assess_acl, assess_card, AclState, CardState};
+use crate::profile::{assess_acl, assess_card, public_card_url, AclState, CardState};
 use crate::route::Route;
 use crate::sign::SignedEventProblem;
 use crate::tenant;
@@ -1517,6 +1517,7 @@ fn respond_card(
                 reply.content_type.as_deref(),
                 &reply.body,
                 &owner,
+                &public_card_url(&model.origin, &owner),
             );
             model.profile.etag.clone_from(&reply.etag);
             model.profile.card_text = (reply.status != 404)

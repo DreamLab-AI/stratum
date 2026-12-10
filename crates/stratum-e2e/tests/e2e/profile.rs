@@ -10,7 +10,9 @@ use stratum_node_core::{profile_acl, profile_card, DidNostr};
 
 use crate::support::http::{self, Response};
 use crate::support::stack::{stratum, Run};
-use crate::support::{exit, put_acl, root_acl, Stack, Tenant, Upstream, AUTHORITY, ORIGIN};
+use crate::support::{
+    exit, put_acl, put_acl_as, root_acl, Stack, Tenant, Upstream, AUTHORITY, ORIGIN,
+};
 
 /// The seven fields the gate may send with a served profile, plus the
 /// framing field it adds when the caller asked to close.
@@ -38,12 +40,12 @@ fn card_acl(tenant: &Tenant) -> String {
 /// The card and its ACL on disk.
 fn card_files(stack: &Stack, tenant: &Tenant) -> (PathBuf, PathBuf) {
     let dir = stack.dirs.pods.join(format!("pods/{}/profile", tenant.pk));
-    (dir.join("card"), dir.join("card.acl"))
+    (dir.join("card.jsonld"), dir.join("card.jsonld.acl"))
 }
 
 /// An unsigned `GET` of `tenant`'s profile path.
 fn profile_get(stack: &Stack, tenant: &Tenant) -> Response {
-    stack.unsigned("GET", &tenant.pod("profile/card"), &[])
+    stack.unsigned("GET", &tenant.pod("profile/card.jsonld"), &[])
 }
 
 /// Asserts a served profile: 200, only the permitted fields, the fixed
@@ -64,7 +66,7 @@ fn assert_served(response: &Response, body: &str, method: &str) {
         }
     }
     for (name, value) in [
-        ("content-type", "text/turtle"),
+        ("content-type", "application/ld+json"),
         ("x-content-type-options", "nosniff"),
         ("content-security-policy", "sandbox"),
         ("cache-control", "no-store"),
@@ -137,7 +139,11 @@ fn e3a_11_join_writes_the_profile_and_profile_init_and_show_work() {
     );
     let shown = profile_show(&stack, &a.did).ok();
     assert_eq!(shown.json()["profile"], card(&a), "{shown}");
-    assert_eq!(shown.json()["content_type"], "text/turtle", "{shown}");
+    assert_eq!(
+        shown.json()["content_type"],
+        "application/ld+json",
+        "{shown}"
+    );
 
     // A member with no profile: the profile container and anything kept
     // beside it are removed on disk, as for a member admitted before
@@ -229,7 +235,7 @@ fn e3a_12_profile_is_served_for_listed_owners_and_404_otherwise() {
             &card(owner),
             &format!("GET {who}"),
         );
-        let head = stack.unsigned("HEAD", &owner.pod("profile/card"), &[]);
+        let head = stack.unsigned("HEAD", &owner.pod("profile/card.jsonld"), &[]);
         assert_served(&head, &card(owner), &format!("HEAD {who}"));
     }
 
@@ -240,9 +246,9 @@ fn e3a_12_profile_is_served_for_listed_owners_and_404_otherwise() {
         &stranger_404,
         "removed owner",
     );
-    let stranger_head = stack.unsigned("HEAD", &stranger.pod("profile/card"), &[]);
+    let stranger_head = stack.unsigned("HEAD", &stranger.pod("profile/card.jsonld"), &[]);
     assert_eq!(stranger_head.status, 404, "HEAD of a stranger's profile");
-    let removed_head = stack.unsigned("HEAD", &removed.pod("profile/card"), &[]);
+    let removed_head = stack.unsigned("HEAD", &removed.pod("profile/card.jsonld"), &[]);
     assert_eq!(
         removed_head.headers, stranger_head.headers,
         "HEAD 404 fields"
@@ -305,11 +311,13 @@ fn e3a_13_a_public_default_on_profile_still_leaves_neighbours_refused() {
         (container, 401),
         (a.pod("profile"), 401),
         (a.pod("profile/notes.txt"), 401),
+        (a.pod("profile/card"), 401),
+        (a.pod("profile/card.jsonld.acl"), 401),
         (a.pod("profile/card.acl"), 401),
-        (a.pod("profile/card.meta"), 401),
-        (a.pod("profile/card?x=1"), 401),
-        (a.pod("profile/card?"), 401),
-        (a.pod("profile/Card"), 401),
+        (a.pod("profile/card.jsonld.meta"), 401),
+        (a.pod("profile/card.jsonld?x=1"), 401),
+        (a.pod("profile/card.jsonld?"), 401),
+        (a.pod("profile/Card.jsonld"), 401),
         (a.pod("profile//card"), 400),
         (a.pod("profile/./card"), 400),
         (a.pod("profile/%2e/card"), 400),
@@ -317,10 +325,14 @@ fn e3a_13_a_public_default_on_profile_still_leaves_neighbours_refused() {
         let response = stack.unsigned("GET", &target, &[]);
         assert_eq!(response.status, status, "{target}: {}", response.text());
     }
-    let upper = format!("/pods/{}/profile/card", a.pk.to_ascii_uppercase());
+    let upper = format!("/pods/{}/profile/card.jsonld", a.pk.to_ascii_uppercase());
     let response = stack.unsigned("GET", &upper, &[]);
     assert_eq!(response.status, 404, "upper-case key: {}", response.text());
-    let empty = stack.unsigned("GET", &a.pod("profile/card"), &[("Authorization", "")]);
+    let empty = stack.unsigned(
+        "GET",
+        &a.pod("profile/card.jsonld"),
+        &[("Authorization", "")],
+    );
     assert_eq!(
         empty.status,
         401,
@@ -350,9 +362,9 @@ fn e3a_14_the_upstream_request_is_fixed_and_unservable_cards_are_404() {
     let mark = stack.recorder().upstream_bytes();
     let response = stack.unsigned(
         "GET",
-        &a.pod("profile/card"),
+        &a.pod("profile/card.jsonld"),
         &[
-            ("Accept", "application/ld+json"),
+            ("Accept", "text/turtle"),
             ("If-None-Match", "*"),
             ("If-Modified-Since", "Thu, 01 Jan 2026 00:00:00 GMT"),
             ("Range", "bytes=0-3"),
@@ -366,8 +378,8 @@ fn e3a_14_the_upstream_request_is_fixed_and_unservable_cards_are_404() {
     assert_eq!(
         upstream,
         format!(
-            "GET {} HTTP/1.1\r\nHost: {AUTHORITY}\r\nAccept: text/turtle\r\nConnection: close\r\n\r\n",
-            a.pod("profile/card")
+            "GET {} HTTP/1.1\r\nHost: {AUTHORITY}\r\nAccept: application/ld+json\r\nConnection: close\r\n\r\n",
+            a.pod("profile/card.jsonld")
         ),
         "exactly the fixed upstream request"
     );
@@ -379,7 +391,7 @@ fn e3a_14_the_upstream_request_is_fixed_and_unservable_cards_are_404() {
         .expect("read timeout");
     let unsigned = format!(
         "GET {} HTTP/1.1\r\nHost: {AUTHORITY}\r\n\r\n",
-        a.pod("profile/card")
+        a.pod("profile/card.jsonld")
     );
     stream
         .write_all(unsigned.as_bytes())
@@ -402,18 +414,29 @@ fn e3a_14_the_upstream_request_is_fixed_and_unservable_cards_are_404() {
     );
 
     // An owner-only ACL on the card: private, so 404.
-    let card_path = a.pod("profile/card");
+    let card_path = a.pod("profile/card.jsonld");
     let owner_only = format!(
-        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\
-         <#owner> a acl:Authorization ;\n\
-         acl:agent <{}> ;\n\
-         acl:accessTo <{card_path}> ;\n\
-         acl:mode acl:Read, acl:Write, acl:Control .\n",
+        r##"{{"@context": {{"acl": "http://www.w3.org/ns/auth/acl#"}},
+          "@graph": [{{"@id": "#owner", "@type": "acl:Authorization",
+            "acl:agent": {{"@id": "{}"}}, "acl:accessTo": {{"@id": "{card_path}"}},
+            "acl:mode": [{{"@id": "acl:Read"}}, {{"@id": "acl:Write"}}, {{"@id": "acl:Control"}}]}}]}}"##,
         a.did
     );
-    put_acl(&stack, &a, "profile/card", owner_only.as_bytes());
+    put_acl_as(
+        &stack,
+        &a,
+        "profile/card.jsonld",
+        owner_only.as_bytes(),
+        "application/ld+json",
+    );
     assert_same_404(&profile_get(&stack, &a), &stranger, "owner-only ACL");
-    put_acl(&stack, &a, "profile/card", card_acl(&a).as_bytes());
+    put_acl_as(
+        &stack,
+        &a,
+        "profile/card.jsonld",
+        card_acl(&a).as_bytes(),
+        "application/ld+json",
+    );
     assert_served(
         &profile_get(&stack, &a),
         &card(&a),
@@ -422,7 +445,7 @@ fn e3a_14_the_upstream_request_is_fixed_and_unservable_cards_are_404() {
 
     // The card deleted.
     stack
-        .tenant(&a, &["pod", "rm", "profile/card", "--yes"])
+        .tenant(&a, &["pod", "rm", "profile/card.jsonld", "--yes"])
         .ok();
     assert_same_404(&profile_get(&stack, &a), &stranger, "deleted card");
     let init = stack.tenant(&a, &["--json", "profile", "init"]).ok();
@@ -460,6 +483,78 @@ fn e3a_14_the_upstream_request_is_fixed_and_unservable_cards_are_404() {
     assert_same_404(&profile_get(&stack, &a), &stranger, "card as text/plain");
 }
 
+/// D1 and the card's type, end to end: a card stored as `text/turtle` is the
+/// same 404 as a stranger's; a card that names someone else, or two
+/// identities, is that 404 too (logged as `profile_not_owner`); and a rich
+/// hand-written card that names only its owner is served byte for byte.
+#[test]
+fn d1_a_card_that_does_not_name_its_owner_is_404_and_a_rich_one_is_served() {
+    let stack = Stack::fresh(&[]);
+    let a = stack.new_tenant("a");
+    let x = stack.new_tenant("x");
+    stack.admit(&a);
+    let stranger = profile_get(&stack, &x);
+    assert_eq!(stranger.status, 404);
+    let card_path = a.pod("profile/card.jsonld");
+    let write = |body: &str, content_type: &str| {
+        let put = stack.signed_as(&a, "PUT", &card_path, Some((body.as_bytes(), content_type)));
+        assert!(
+            matches!(put.status, 200 | 201 | 204),
+            "the owner writes the card: {} {}",
+            put.status,
+            put.text()
+        );
+    };
+
+    // A Turtle card, as the earlier release wrote: valid Turtle stored as
+    // text/turtle (the pod server refuses JSON labelled as Turtle).
+    let turtle = format!(
+        "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         <#me> a foaf:Person ; owl:sameAs <{}> .\n",
+        a.did
+    );
+    write(&turtle, "text/turtle");
+    assert_same_404(&profile_get(&stack, &a), &stranger, "stored as text/turtle");
+    let someone_else = stack.new_tenant("y");
+    write(&card(&someone_else), "application/ld+json");
+    assert_same_404(&profile_get(&stack, &a), &stranger, "someone else's card");
+    let two_identities = card(&a).replace(
+        "\"owl:sameAs\"",
+        &format!(
+            "\"foaf:account\": {{\"@id\": \"{}\"}},\n  \"owl:sameAs\"",
+            someone_else.did
+        ),
+    );
+    write(&two_identities, "application/ld+json");
+    assert_same_404(&profile_get(&stack, &a), &stranger, "two identities");
+    write("not JSON at all", "application/ld+json");
+    assert_same_404(&profile_get(&stack, &a), &stranger, "not JSON");
+
+    let rich = format!(
+        r##"{{
+  "@context": {{
+    "foaf": "http://xmlns.com/foaf/0.1/",
+    "owl": "http://www.w3.org/2002/07/owl#",
+    "rdfs": "http://www.w3.org/2000/01/rdf-schema#"
+  }},
+  "@id": "#me",
+  "@type": "foaf:Person",
+  "owl:sameAs": {{"@id": "{}"}},
+  "foaf:nick": "ada",
+  "rdfs:comment": "A comment with a colon: and nothing else.",
+  "foaf:interest": ["chess", "rowing"],
+  "foaf:homepage": {{"@id": "https://example.org/ada/"}}
+}}
+"##,
+        a.did
+    );
+    write(&rich, "application/ld+json");
+    assert_served(&profile_get(&stack, &a), &rich, "GET a rich card");
+    let shown = profile_show(&stack, &a.did).ok();
+    assert_eq!(shown.json()["names_owner"], true, "{shown}");
+    assert_eq!(shown.json()["profile"], rich, "{shown}");
+}
+
 /// E3a.15: while B is suspended B's public profile is still served unsigned
 /// and nothing else of B's is; a member suspended before writing any
 /// profile has none (404).
@@ -478,12 +573,12 @@ fn e3a_15_a_suspended_members_profile_stays_readable_and_nothing_else() {
     stack.suspend(&q.did);
 
     assert_served(&profile_get(&stack, &b), &card(&b), "GET suspended");
-    let head = stack.unsigned("HEAD", &b.pod("profile/card"), &[]);
+    let head = stack.unsigned("HEAD", &b.pod("profile/card.jsonld"), &[]);
     assert_served(&head, &card(&b), "HEAD suspended");
     let shown = profile_show(&stack, &b.did).ok();
     assert_eq!(shown.json()["profile"], card(&b), "{shown}");
 
-    for target in [b.pod("b.txt"), b.pod(""), b.pod("profile/card.acl")] {
+    for target in [b.pod("b.txt"), b.pod(""), b.pod("profile/card.jsonld.acl")] {
         let response = stack.unsigned("GET", &target, &[]);
         assert_eq!(
             response.status,
@@ -493,9 +588,9 @@ fn e3a_15_a_suspended_members_profile_stays_readable_and_nothing_else() {
         );
     }
     for (who, signer, target) in [
-        ("B's own card", &b, b.pod("profile/card")),
+        ("B's own card", &b, b.pod("profile/card.jsonld")),
         ("B's own file", &b, b.pod("b.txt")),
-        ("A on B's card", &a, b.pod("profile/card")),
+        ("A on B's card", &a, b.pod("profile/card.jsonld")),
         ("A on B's file, granted", &a, b.pod("b.txt")),
     ] {
         let response = stack.signed_as(signer, "GET", &target, None);
@@ -505,8 +600,8 @@ fn e3a_15_a_suspended_members_profile_stays_readable_and_nothing_else() {
     let write = stack.signed_as(
         &b,
         "PUT",
-        &b.pod("profile/card"),
-        Some((b"changed", "text/turtle")),
+        &b.pod("profile/card.jsonld"),
+        Some((b"changed", "application/ld+json")),
     );
     assert_eq!(write.status, 403, "B's write to the card: {}", write.text());
 

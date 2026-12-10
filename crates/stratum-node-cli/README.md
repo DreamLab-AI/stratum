@@ -127,7 +127,7 @@ Nothing waits for the clock.
 | `stratum pod acl get [<path>] [-o <file>]` | Reads the ACL beside a resource or container: `x.txt.acl` for `x.txt`, `docs.acl` for `docs/`, and the root ACL `/pods/<pk>.acl` for the pod root. |
 | `stratum pod acl put <path> <file> [--content-type …] [--if-match … \| --create-only]` | Writes the ACL beside a resource or container (`text/turtle` unless given; `""` is the pod root). |
 | `stratum export -o <archive.tar.zst> [--force]` | Exports your own pod; see below. |
-| `stratum profile init [--replace]` | Writes your public profile document: the card `profile/card` and the ACL beside it, changing nothing already right; see below. |
+| `stratum profile init [--replace]` | Writes your public profile document: the card `profile/card.jsonld` and the ACL beside it, changing nothing already right; see below. |
 | `stratum profile show <did>` | Prints any member's public profile, read with an unsigned `GET` (no key needed, even if one is configured). Exit 13 with "no public profile" when the gate answers 404. |
 | `stratum app catalogue` | Lists the applications the node has approved: name, version, image ID, each granted container with its modes and operations, and the most workspace it may be given. |
 | `stratum app install <application> [--schedule <secs> \| --calendar "<cron>"] [--missed run-latest\|skip] [--workspace none\|read\|write] [--operation-id id] [--yes]` | Installs an application; see [Applications](#applications). `--schedule` is 0 (manual runs only, the default) or 300 to 604800 seconds. `--calendar` is five cron fields read in UTC; see [Calendar schedules](#calendar-schedules). |
@@ -329,28 +329,70 @@ with `pod_data_present`, exit 36).
 ### The public profile
 
 Every member's pod can hold one document anyone may read without a
-signature: `/pods/<pk>/profile/card`, Turtle, saying which key owns the pod:
+signature: `/pods/<pk>/profile/card.jsonld`, plain JSON-LD stored as
+`application/ld+json`, saying which key owns the pod. Your WebID is the card's
+address with `#me`: `https://<node>/pods/<pk>/profile/card.jsonld#me`.
 
-```text
-@prefix foaf: <http://xmlns.com/foaf/0.1/> .
-@prefix owl: <http://www.w3.org/2002/07/owl#> .
-
-<#me> a foaf:Person ;
-    owl:sameAs <did:nostr:<pk>> .
+```json
+{
+  "@context": {
+    "foaf": "http://xmlns.com/foaf/0.1/",
+    "owl": "http://www.w3.org/2002/07/owl#"
+  },
+  "@id": "#me",
+  "@type": "foaf:Person",
+  "owl:sameAs": {
+    "@id": "did:nostr:<pk>"
+  }
+}
 ```
 
-Beside it, `profile/card.acl` gives you read, write and control and
-everyone read, on the card only. `join` writes both while the member is
-still `provisioned`, before confirming; `stratum profile init` does the same
-for a member admitted earlier. Each reads before it writes, and creates only
-with `If-None-Match: *`, so an interrupted run resumed writes nothing twice
-and a repeat sends no write at all. A card you customised is left alone as
-long as it still names you (`<#me> owl:sameAs <did:nostr:<pk>>`) and is
-stored as `text/turtle` within 64 KiB; an existing ACL is never changed. A
-card that does not qualify is reported and left alone, with no ACL written:
-`join` carries on, `profile init` exits 7, and `profile init --replace`
-replaces it with the standard card, only if it has not changed since it was
-read.
+Beside it, `profile/card.jsonld.acl` (also JSON-LD) gives you read, write and
+control and everyone read, on the card only. `join` writes both while the
+member is still `provisioned`, before confirming; `stratum profile init` does
+the same for a member admitted earlier. Each reads before it writes, and
+creates only with `If-None-Match: *`, so an interrupted run resumed writes
+nothing twice and a repeat sends no write at all.
+
+You may customise the card, for example:
+
+```json
+{
+  "@context": {
+    "foaf": "http://xmlns.com/foaf/0.1/",
+    "owl": "http://www.w3.org/2002/07/owl#",
+    "rdfs": "http://www.w3.org/2000/01/rdf-schema#"
+  },
+  "@id": "#me",
+  "@type": "foaf:Person",
+  "owl:sameAs": { "@id": "did:nostr:<pk>" },
+  "foaf:nick": "ada",
+  "rdfs:comment": "Hello from stratum.example.",
+  "foaf:homepage": { "@id": "https://example.org/ada/" }
+}
+```
+
+A customised card is left alone, and is served by the gate, only while it
+names you and no one else under a strict rule (it is checked as JSON, not
+by a JSON-LD processor): the subject is `#me`; the context declares only the
+usual prefixes (`foaf`, `owl`, `rdfs`, `dct`, `schema`, `vcard`, `solid`,
+`pim`, `ldp`, `cid`, `lws`, `xsd`) with their usual IRIs; every property is
+a prefixed name such as `foaf:nick`; `owl:sameAs` holds `{"@id": …}`
+references, with yours under `#me` at the top level; no member name repeats;
+no other `did:` identifier appears anywhere; and no key material or
+`@graph`, `@reverse`, `@included` or other `@`-keyword appears. It must also
+be stored as `application/ld+json` within 64 KiB. `stratum profile show`
+prints `names owner: yes` or `no` from the same rule. An existing ACL is
+never changed. A card that does not qualify is reported and left alone, with
+no ACL written: `join` carries on, `profile init` exits 7, and
+`profile init --replace` replaces it with the standard card, only if it has
+not changed since it was read.
+
+A card written before 0.1.0-alpha.16 at `profile/card` (Turtle) is no longer
+published. `profile init` notes it when it is still there and tells you how
+to remove it (`stratum pod rm profile/card --yes`, and the same for
+`profile/card.acl`); it never deletes anything itself. Under `--json` the
+report has `"legacy_card": true`.
 
 The node serves the card unsigned while you are `provisioned`, `active` or
 `suspended`, if the ACL makes it public. Suspension does not create or

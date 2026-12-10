@@ -217,3 +217,12 @@ Effect on Step 2 code, from reading and from one run:
 4. The ACL the client writes must name the owner (409 otherwise) and, if absolute, the configured origin exactly. Recommend root-relative IRIs, as the pod's own root ACL does.
 5. Deleting or replacing the card does not remove `card.acl`; `profile init` being "harmless to repeat" holds (the ACL is rewritten), but a removal path needs to delete both.
 6. `WAC-Allow` is not usable as a signal that the card is public; `Link` and `Updates-Via` expose names and the origin only.
+
+## Addendum (2026-12-10): the card is JSON-LD at `profile/card.jsonld`
+
+This spike measured a Turtle card at `profile/card`. The text above is left as it was written. From Stratum 0.1.0-alpha.16 the card is plain JSON-LD at `profile/card.jsonld`, and these points change:
+
+- **Q6 (content negotiation) is neutralised.** The gate still fixes what it asks for, now `Accept: application/ld+json`, which equals the stored type, so the pod server does not transcode: with an explicit RDF `Accept` equal to the stored type its negotiation returns the stored bytes. The gate also requires the upstream type to be exactly `application/ld+json`. An unsigned caller therefore always gets the stored JSON-LD bytes, whatever it asked for.
+- **The stored type is the type the card was written with.** The pod server keeps the request's `Content-Type` in the sidecar and serves it back. A JSON body sent as `text/turtle` is refused (400, "Turtle syntax error"), and a Turtle body is stored as `text/turtle` and then not served unsigned.
+- **The JSON-LD ACL.** The pod server reads an ACL as JSON-LD first and as Turtle second (`crates/solid-pod-rs/src/wac/resolver.rs`, the JSON-LD reader in `wac/jsonld_acl.rs`, in the pinned release 0.5.0-alpha.26, where root-relative IRIs resolve against the ACL's own path; read in its source for the design record, and confirmed by the tests below). The card's ACL is now JSON-LD at `profile/card.jsonld.acl`. It was checked against the real pod server at that release by `crates/stratum-gate/tests/real_pod.rs` (the card is private before its ACL is written, public after the JSON-LD ACL is written, private again after a JSON-LD owner-only ACL) and by the end-to-end profile tests.
+- **Q3 (equivalent spellings).** Only the exact path `…/profile/card.jsonld` is matched by the gate. The older `profile/card` is no longer special.
