@@ -101,8 +101,8 @@
 //! `Connection: close`: no conditional or range field. An upstream 200 whose
 //! `Content-Type` is exactly `application/ld+json`, whose body is at most
 //! [`PROFILE_MAX_BYTES`](stratum_node_core::PROFILE_MAX_BYTES) and which
-//! [`card_names_owner`](stratum_node_core::card_names_owner) says names
-//! exactly its owner (given the card's own address under the canonical
+//! [`card_names_owner`](stratum_node_core::card_names_owner) says links
+//! its `WebID` to the owner and to no other DID, key or sameAs target (given the card's own address under the canonical
 //! origin) is answered 200 with `Content-Type: application/ld+json`,
 //! `Content-Length`, `ETag` and `Last-Modified` (each when upstream sent
 //! exactly one), `X-Content-Type-Options: nosniff`,

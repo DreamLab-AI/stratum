@@ -145,7 +145,7 @@ fn rich_card() -> Value {
         "rdfs:comment": "A comment with a colon: and a semicolon; and nothing more.",
         "foaf:interest": ["gardening", "chess", "typography", "rowing"],
         "foaf:age": 36,
-        "foaf:openid": true,
+        "foaf:mbox": {"@id": "mailto:ada@example.org"},
         "foaf:workplaceHomepage": {"@id": "https://example.org/"},
         "foaf:homepage": {"@id": "https://example.org/people/ada/"},
         "foaf:account": {"@id": "https://example.org/ada"}
@@ -158,11 +158,32 @@ fn with_xsd(card: Value) -> Value {
 
 // ---------------------------------------------------------------- oracle
 
+/// Properties the rule bans on every node: they bind a key or login identity.
+const BANNED_PREDICATES: [&str; 3] = [
+    "http://www.w3.org/2006/vcard/ns#hasKey",
+    "http://www.w3.org/2006/vcard/ns#key",
+    "http://xmlns.com/foaf/0.1/openid",
+];
+
+/// The only `cid:` predicates an accepted card may carry.
+const CID_NS: &str = "https://www.w3.org/ns/cid/v1#";
+const CID_ALLOWED: [&str; 3] = ["controller", "service", "serviceEndpoint"];
+
 /// Parses `text` as JSON-LD against `base` and asserts the "accepted implies
-/// safe" properties for `owner`.
+/// safe" properties for `owner`:
+///
+/// - every subject is `base#me`, `base#<fragment>` or a blank node;
+/// - the only `owl:sameAs` or `schema:sameAs` triples have subject `base#me`
+///   and the owner's DID as object, and the owner's DID is the object of
+///   nothing else;
+/// - every `cid:controller` object is `base#me`, and no other `cid:`
+///   predicate than `controller`, `service` and `serviceEndpoint` appears;
+/// - no predicate from [`BANNED_PREDICATES`] appears;
+/// - no IRI anywhere begins with `did:` except the owner's DID.
 fn oracle(text: &str, base: &str, owner: &DidNostr) {
     let owner_did = owner.to_string();
-    let subject = format!("<{base}#me>");
+    let root = format!("<{base}#me>");
+    let local = format!("<{base}#");
     let mut linked = false;
     let parser = oxjsonld::JsonLdParser::new()
         .with_base_iri(base)
@@ -173,6 +194,10 @@ fn oracle(text: &str, base: &str, owner: &DidNostr) {
         let predicate = quad.predicate.as_str().to_owned();
         let object = quad.object.to_string();
         let subj = quad.subject.to_string();
+        assert!(
+            subj.starts_with("_:") || subj.starts_with(&local),
+            "a subject {subj} outside this document in\n{text}"
+        );
         for iri in [&subj, &object] {
             if let Some(iri) = iri.strip_prefix('<').and_then(|i| i.strip_suffix('>')) {
                 assert!(
@@ -181,36 +206,221 @@ fn oracle(text: &str, base: &str, owner: &DidNostr) {
                 );
             }
         }
-        for forbidden in [
-            "verificationMethod",
-            "authentication",
-            "assertionMethod",
-            "publicKeyJwk",
-            "publicKeyMultibase",
-        ] {
-            assert_ne!(
-                predicate,
-                format!("https://www.w3.org/ns/cid/v1#{forbidden}"),
-                "key material in\n{text}"
+        assert!(
+            !BANNED_PREDICATES.contains(&predicate.as_str()),
+            "a key or identity property {predicate} in\n{text}"
+        );
+        if let Some(local_name) = predicate.strip_prefix(CID_NS) {
+            assert!(
+                CID_ALLOWED.contains(&local_name),
+                "key material {predicate} in\n{text}"
             );
+            if local_name == "controller" {
+                assert!(
+                    subj == root && object == root,
+                    "a controller triple {subj} -> {object} in\n{text}"
+                );
+            }
         }
         let same_as = predicate == "http://www.w3.org/2002/07/owl#sameAs"
             || predicate == "http://schema.org/sameAs";
         if same_as {
             assert!(
-                !object.starts_with('"'),
-                "a literal sameAs object {object} in\n{text}"
+                subj == root && object == format!("<{owner_did}>"),
+                "a sameAs triple {subj} -> {object} in\n{text}"
             );
-            if subj == subject && object == format!("<{owner_did}>") {
-                linked = true;
-            }
+            linked = true;
+        } else {
+            assert!(
+                object != format!("<{owner_did}>"),
+                "the owner's DID is the object of {predicate} in\n{text}"
+            );
         }
     }
-    assert!(linked, "the owner is not linked from {subject} in\n{text}");
+    assert!(linked, "the owner is not linked from {root} in\n{text}");
 }
 
 fn oracle_accepted(text: &str, owner: &DidNostr) {
     oracle(text, &card_url(owner), owner);
+    jss_oracle(text, &card_url(owner), owner);
+}
+
+// ------------------------------------------------------- JSS raw reader
+
+/// Turns a JSON `@id`-or-string entry into its id, as `collectIds` does.
+fn collect_ids(value: Option<&Value>, base: &str) -> Vec<String> {
+    let absolutize = |s: &str| {
+        if s.starts_with('#') {
+            format!("{base}{s}")
+        } else {
+            s.to_owned()
+        }
+    };
+    let items: Vec<&Value> = match value {
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(other) => vec![other],
+    };
+    items
+        .into_iter()
+        .filter_map(|e| match e {
+            Value::String(s) => Some(absolutize(s)),
+            Value::Object(o) => o
+                .get("@id")
+                .or_else(|| o.get("id"))
+                .and_then(Value::as_str)
+                .map(absolutize),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Port of JSS `checkSameAsLink`: the raw keys `owl:sameAs`, `sameAs`,
+/// `schema:sameAs` and the absolute owl IRI, compared to the DID in lower
+/// case.
+fn jss_same_as_link(card: &Value, did: &str) -> bool {
+    let matches = |v: &Value| match v {
+        Value::String(s) => s.to_lowercase() == did,
+        Value::Object(o) => o
+            .get("@id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.to_lowercase() == did),
+        _ => false,
+    };
+    [
+        "owl:sameAs",
+        "sameAs",
+        "schema:sameAs",
+        "http://www.w3.org/2002/07/owl#sameAs",
+    ]
+    .iter()
+    .filter_map(|k| card.get(*k))
+    .any(|field| match field {
+        Value::Array(items) => items.iter().any(matches),
+        other => matches(other),
+    })
+}
+
+/// Port of JSS `extractNostrPubkeysFromProfile`: the x-only keys of the
+/// root's `verificationMethod` entries, from an f-form Multikey or a
+/// secp256k1 JWK. The JWK's `y` is not checked against the curve here, so
+/// the port reports at least every key JSS would.
+fn jss_vm_keys(card: &Value) -> Vec<(String, Value)> {
+    use base64::Engine as _;
+    let raw = match card.get("verificationMethod") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a.clone(),
+        Some(other) => vec![other.clone()],
+    };
+    let mut out = Vec::new();
+    for vm in raw {
+        if !vm.is_object() {
+            continue;
+        }
+        if let Some(mb) = vm.get("publicKeyMultibase").and_then(Value::as_str) {
+            let hex = mb.strip_prefix('f').map(str::to_lowercase);
+            if let Some(rest) = hex.as_deref().and_then(|h| h.strip_prefix("e701")) {
+                if rest.len() == 66 && (rest.starts_with("02") || rest.starts_with("03")) {
+                    out.push((rest[2..].to_owned(), vm.clone()));
+                }
+            }
+        } else if let Some(jwk) = vm.get("publicKeyJwk").and_then(Value::as_object) {
+            let curve_ok = matches!(
+                jwk.get("crv").and_then(Value::as_str),
+                Some("secp256k1" | "P-256K")
+            );
+            if jwk.get("kty").and_then(Value::as_str) == Some("EC") && curve_ok {
+                if let Some(x) = jwk.get("x").and_then(Value::as_str) {
+                    if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(x) {
+                        if bytes.len() == 32 {
+                            out.push((hex_of(&bytes), vm.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+/// Port of JSS `checkCidVmBacklink`: a verification method for `pubkey`,
+/// listed under `authentication`, whose `controller` is in the root's
+/// controller set (or the subject when none is declared).
+fn jss_cid_backlink(card: &Value, pubkey: &str, doc_url: &str) -> bool {
+    let vms = jss_vm_keys(card);
+    if vms.is_empty() {
+        return false;
+    }
+    let subject = card
+        .get("@id")
+        .or_else(|| card.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let base = if subject.starts_with("http") {
+        subject.split('#').next().unwrap_or("").to_owned()
+    } else {
+        doc_url.split('#').next().unwrap_or("").to_owned()
+    };
+    let profile_subject = if subject.starts_with('#') {
+        format!("{base}{subject}")
+    } else {
+        subject.to_owned()
+    };
+    let auth: Vec<String> = collect_ids(card.get("authentication"), &base);
+    let mut expected = collect_ids(card.get("controller"), &base);
+    if expected.is_empty() && !profile_subject.is_empty() {
+        expected.push(profile_subject);
+    }
+    for (key, vm) in vms {
+        if key != pubkey {
+            continue;
+        }
+        let id = vm
+            .get("id")
+            .or_else(|| vm.get("@id"))
+            .and_then(Value::as_str);
+        let Some(id) = id else { continue };
+        let id = if id.starts_with('#') {
+            format!("{base}{id}")
+        } else {
+            id.to_owned()
+        };
+        if !auth.contains(&id) {
+            continue;
+        }
+        let controllers = collect_ids(vm.get("controller"), &base);
+        if controllers.iter().any(|c| expected.contains(c)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Does JSS bind `key` (x-only hex) to this card's `WebID`?
+fn jss_binds(card: &Value, key: &DidNostr, doc_url: &str) -> bool {
+    jss_cid_backlink(card, &key.to_hex(), doc_url) || jss_same_as_link(card, &key.to_string())
+}
+
+/// For an accepted card: JSS reading the raw keys binds the owner's key and
+/// no other key.
+fn jss_oracle(text: &str, doc_url: &str, owner: &DidNostr) {
+    let card: Value = serde_json::from_str(text).expect("an accepted card is JSON");
+    assert!(
+        jss_binds(&card, owner, doc_url),
+        "JSS does not bind the owner in\n{text}"
+    );
+    assert!(
+        !jss_binds(&card, &other(), doc_url),
+        "JSS binds a foreign key in\n{text}"
+    );
 }
 
 // -------------------------------------------------------------- standard
@@ -384,14 +594,20 @@ fn a2_reformatted() {
 }
 
 #[test]
-fn a3_same_as_array() {
-    let card = with(
-        a1(),
-        "owl:sameAs",
-        json!([owner_ref(), {"@id": "https://example.org/someone"}]),
-    );
+fn a3_same_as_array_of_the_owner() {
+    let card = with(a1(), "owl:sameAs", json!([owner_ref(), owner_ref()]));
     assert!(names_value(&card));
     oracle_accepted(&serde_json::to_string(&card).expect("json"), &owner());
+    // F2: nothing but the owner is a sameAs target, so the old fixture A3
+    // (a second https IRI beside the owner) is refused.
+    refused_value(
+        "A3 old",
+        &with(
+            a1(),
+            "owl:sameAs",
+            json!([owner_ref(), {"@id": "https://example.org/someone"}]),
+        ),
+    );
 }
 
 #[test]
@@ -927,6 +1143,318 @@ fn x27_x28_nulls_and_absolute_names() {
     refused_value("a Multikey type", &with(a1(), "@type", json!("Multikey")));
 }
 
+// ------------------------------------------------------- review fixes
+
+/// A card context wide enough for the reviewer's cards.
+fn review_context() -> Value {
+    json!({
+        "foaf": "http://xmlns.com/foaf/0.1/",
+        "owl": "http://www.w3.org/2002/07/owl#",
+        "solid": "http://www.w3.org/ns/solid/terms#",
+        "vcard": "http://www.w3.org/2006/vcard/ns#",
+        "cid": "https://www.w3.org/ns/cid/v1#",
+        "controller": {"@id": "cid:controller", "@type": "@id"},
+        "oidcIssuer": {"@id": "solid:oidcIssuer", "@type": "@id"},
+        "service": {"@id": "cid:service", "@container": "@set"},
+        "serviceEndpoint": {"@id": "cid:serviceEndpoint", "@type": "@id"}
+    })
+}
+
+/// The owner's card over [`review_context`], with `extra` members added.
+fn review_card(extra: &[(&str, Value)]) -> Value {
+    let mut card = json!({
+        "@context": review_context(),
+        "@id": "#me",
+        "owl:sameAs": owner_ref()
+    });
+    for (name, value) in extra {
+        card = with(card, name, value.clone());
+    }
+    card
+}
+
+/// Another member's `WebID` on the same origin.
+fn foreign_web_id() -> String {
+    format!("{}#me", card_url(&other()))
+}
+
+/// Asserts `oracle` rejects `card`, the way it would have had the rule
+/// accepted it.
+#[track_caller]
+fn oracle_rejects(label: &str, card: &Value) {
+    let text = serde_json::to_string(card).expect("json");
+    let url = card_url(&owner());
+    let outcome = std::panic::catch_unwind(|| oracle(&text, &url, &owner()));
+    assert!(outcome.is_err(), "{label}: the oracle let the card through");
+}
+
+#[test]
+fn f1_embedded_node_subjects() {
+    let url = card_url(&owner());
+    let node = |id: Option<&str>| {
+        let mut n = json!({"foaf:nick": "x"});
+        if let Some(id) = id {
+            n["@id"] = json!(id);
+        }
+        with(a1(), "foaf:knows", n)
+    };
+    let text = |card: &Value| serde_json::to_string(card).expect("json");
+    // Allowed: no subject, #frag, and U#frag with the card URL.
+    for (label, id) in [("no id", None), ("fragment", Some("#frag"))] {
+        let card = node(id);
+        assert!(names(&text(&card), None), "{label}");
+        assert!(names(&text(&card), Some(&url)), "{label} with a URL");
+        oracle_accepted(&text(&card), &owner());
+    }
+    let absolute = node(Some(&format!("{url}#frag")));
+    assert!(names(&text(&absolute), Some(&url)));
+    assert!(!names(&text(&absolute), None), "U#frag needs the URL");
+    oracle_accepted(&text(&absolute), &owner());
+    // Refused: every other subject, and the root's own.
+    for (label, id) in [
+        ("foreign WebID", foreign_web_id()),
+        ("absolute", "https://example.org/x".to_owned()),
+        ("the document", url.clone()),
+        ("empty", String::new()),
+        ("compact", "foaf:Person".to_owned()),
+        ("blank", "_:b0".to_owned()),
+        ("the root", "#me".to_owned()),
+        ("the absolute root", format!("{url}#me")),
+        ("an empty fragment", "#".to_owned()),
+        ("another card", format!("{}#frag", card_url(&other()))),
+        ("a DID", other().to_string()),
+    ] {
+        let card = node(Some(&id));
+        assert!(!names(&text(&card), Some(&url)), "{label} with a URL");
+        assert!(!names(&text(&card), None), "{label}");
+    }
+    // A plain reference to anything allowed stays allowed.
+    let reference = with(a1(), "foaf:knows", json!({"@id": foreign_web_id()}));
+    assert!(names_value(&reference));
+    oracle_accepted(&serde_json::to_string(&reference).expect("json"), &owner());
+    // Identity links belong to the root alone.
+    let ctx = review_context();
+    for (label, member) in [
+        ("controller", ("controller", json!("#me"))),
+        ("owl:sameAs", ("owl:sameAs", owner_ref())),
+        (
+            "owl:sameAs elsewhere",
+            ("owl:sameAs", json!({"@id": "#me"})),
+        ),
+    ] {
+        let mut card = review_card(&[]);
+        card["@context"] = ctx.clone();
+        card["foaf:knows"] = json!({"@id": "#frag", member.0: member.1});
+        assert!(!names_value(&card), "embedded {label}");
+        card["foaf:knows"] = json!({member.0: member.1});
+        assert!(!names_value(&card), "blank embedded {label}");
+    }
+    // The same members on the root are fine.
+    assert!(names_value(&review_card(&[("controller", json!("#me"))])));
+}
+
+#[test]
+fn f2_same_as_is_the_owner_only() {
+    for (label, value) in [
+        (
+            "owner and a WebID",
+            json!([owner_ref(), {"@id": foreign_web_id()}]),
+        ),
+        ("a WebID only", json!({"@id": foreign_web_id()})),
+        (
+            "owner and https",
+            json!([owner_ref(), {"@id": "https://example.org/a"}]),
+        ),
+        ("owner and the root", json!([owner_ref(), {"@id": "#me"}])),
+        ("a foreign DID", json!([owner_ref(), other_ref()])),
+    ] {
+        refused_value(label, &with(a1(), "owl:sameAs", value.clone()));
+        refused_value(
+            label,
+            &with(
+                with_context(a1(), "schema", json!("http://schema.org/")),
+                "schema:sameAs",
+                value,
+            ),
+        );
+    }
+    // The owner twice, or under both predicates, is fine.
+    let both = with(
+        with_context(a1(), "schema", json!("http://schema.org/")),
+        "schema:sameAs",
+        json!([owner_ref()]),
+    );
+    assert!(names_value(&both));
+    oracle_accepted(&serde_json::to_string(&both).expect("json"), &owner());
+    // Other accounts have a home that is not sameAs.
+    assert!(names_value(&with(
+        a1(),
+        "foaf:account",
+        json!({"@id": "https://example.org/ada"})
+    )));
+}
+
+#[test]
+fn f3_key_and_identity_binding_properties() {
+    let hex = other().to_hex();
+    for (name, value) in [
+        ("vcard:hasKey", json!({"@id": "https://evil.example/k.pem"})),
+        ("vcard:key", json!(format!("fe70102{hex}"))),
+        ("foaf:openid", json!({"@id": "https://evil.example/id"})),
+        ("foaf:openid", json!(true)),
+    ] {
+        let root = review_card(&[(name, value.clone())]);
+        refused_value(&format!("root {name}"), &root);
+        let embedded = review_card(&[("foaf:knows", json!({name: value}))]);
+        refused_value(&format!("embedded {name}"), &embedded);
+    }
+    // foaf:mbox is ordinary contact data and stays.
+    let mbox = review_card(&[("foaf:mbox", json!({"@id": "mailto:ada@example.org"}))]);
+    assert!(names_value(&mbox));
+    oracle_accepted(&serde_json::to_string(&mbox).expect("json"), &owner());
+}
+
+#[test]
+fn f4_list_items() {
+    for (label, list) in [
+        ("empty object", json!({"@list": [{}]})),
+        ("type only", json!({"@list": [{"@type": "foaf:Person"}]})),
+        ("language only", json!({"@list": [{"@language": "en"}]})),
+        ("node", json!({"@list": [{"foaf:nick": "x"}]})),
+        (
+            "id and member",
+            json!({"@list": [{"@id": "#a", "foaf:nick": "x"}]}),
+        ),
+        (
+            "foreign DID",
+            json!({"@list": [{"@id": other().to_string()}]}),
+        ),
+    ] {
+        refused_value(label, &with(a1(), "foaf:knows", list));
+    }
+    for (label, list) in [
+        (
+            "references",
+            json!({"@list": [{"@id": "https://example.org/a"}]}),
+        ),
+        (
+            "value objects",
+            json!({"@list": [{"@value": "x", "@language": "en"}]}),
+        ),
+        ("literals", json!({"@list": ["a", 1, true]})),
+    ] {
+        let card = with(a1(), "foaf:knows", list);
+        assert!(names_value(&card), "{label}");
+        oracle_accepted(&serde_json::to_string(&card).expect("json"), &owner());
+    }
+    // An IRI-valued term takes no list at all.
+    let controller_list = |item: Value| review_card(&[("controller", json!({"@list": [item]}))]);
+    refused_value("controller list", &controller_list(json!({"@id": "#me"})));
+    refused_value(
+        "controller list, another reference",
+        &controller_list(json!({"@id": foreign_web_id()})),
+    );
+}
+
+#[test]
+fn e1_to_e5_the_reviewers_cards_are_refused() {
+    let url = card_url(&owner());
+    let foreign = foreign_web_id();
+    let cards = [
+        (
+            "E1",
+            review_card(&[(
+                "foaf:knows",
+                json!({
+                    "@id": foreign,
+                    "controller": "#me",
+                    "owl:sameAs": {"@id": "#me"},
+                    "oidcIssuer": "https://evil.example/"
+                }),
+            )]),
+        ),
+        (
+            "E2",
+            review_card(&[(
+                "owl:sameAs",
+                json!([owner_ref(), {"@id": foreign_web_id()}]),
+            )]),
+        ),
+        (
+            "E3",
+            review_card(&[(
+                "foaf:knows",
+                json!({"@list": [{}, {"@type": "foaf:Person"}]}),
+            )]),
+        ),
+        (
+            "E3b",
+            review_card(&[("foaf:knows", json!({"@list": [{"@language": "en"}]}))]),
+        ),
+        (
+            "E4",
+            review_card(&[
+                ("vcard:hasKey", json!({"@id": "https://evil.example/k.pem"})),
+                ("vcard:key", json!(format!("fe70102{}", other().to_hex()))),
+            ]),
+        ),
+        (
+            "E5",
+            review_card(&[(
+                "service",
+                json!([{
+                    "@id": foreign_web_id(),
+                    "controller": "#me",
+                    "serviceEndpoint": "https://evil.example/"
+                }]),
+            )]),
+        ),
+        (
+            "E15",
+            review_card(&[("foaf:openid", json!({"@id": "https://evil.example/id"}))]),
+        ),
+    ];
+    for (label, card) in &cards {
+        let text = serde_json::to_string(card).expect("json");
+        assert!(!names(&text, None), "{label}");
+        assert!(
+            !card_names_owner(text.as_bytes(), &owner(), Some(&url)),
+            "{label}"
+        );
+    }
+    // The oracle is real: it rejects the cards that carry the identity
+    // statements, so it would have flagged them had the rule let them in.
+    for (label, card) in &cards {
+        if matches!(*label, "E3" | "E3b") {
+            continue; // no identity is reachable through these
+        }
+        oracle_rejects(label, card);
+    }
+}
+
+#[test]
+fn the_jss_reader_port_reports_what_jss_reports() {
+    let doc = card_url(&owner());
+    let text = profile_card(&owner());
+    let card: Value = serde_json::from_str(&text).expect("json");
+    assert!(jss_binds(&card, &owner(), &doc));
+    assert!(!jss_binds(&card, &other(), &doc));
+    // A card that carried key material would be seen by the port.
+    let f = other();
+    let mut keyed = card.clone();
+    keyed["@id"] = json!("#me");
+    keyed["verificationMethod"] = json!([{
+        "id": "#k", "controller": "#me",
+        "publicKeyMultibase": format!("fe70102{}", f.to_hex())
+    }]);
+    keyed["authentication"] = json!(["#k"]);
+    assert!(jss_binds(&keyed, &f, &doc), "the port misses a bound key");
+    // And the raw sameAs reader is case-insensitive and sees string values.
+    let mut shouting = card;
+    shouting["sameAs"] = json!(f.to_string().to_uppercase());
+    assert!(jss_binds(&shouting, &f, &doc));
+}
+
 // ---------------------------------------------------------------- mutants
 
 struct Rng(u64);
@@ -981,7 +1509,14 @@ fn apply(v: &mut Value, n: &mut usize, f: &mut dyn FnMut(&mut Value)) {
 }
 
 fn pool_strings() -> Vec<String> {
+    let url = card_url(&owner());
     vec![
+        foreign_web_id(),
+        format!("{url}#me"),
+        format!("{url}#frag"),
+        url,
+        "#frag".into(),
+        "#oidc".into(),
         owner().to_string(),
         other().to_string(),
         owner().to_string().to_uppercase(),
@@ -1032,6 +1567,13 @@ fn pool_keys() -> Vec<String> {
         "foaf:nick",
         "inbox",
         "service",
+        "oidcIssuer",
+        "serviceEndpoint",
+        "vcard:hasKey",
+        "vcard:key",
+        "foaf:openid",
+        "foaf:mbox",
+        "vcard:note",
         "d",
         "http://www.w3.org/2002/07/owl#sameAs",
         "nostr:pubkey",
@@ -1043,8 +1585,13 @@ fn pool_keys() -> Vec<String> {
 
 fn pool_value(rng: &mut Rng, strings: &[String]) -> Value {
     let s = strings[rng.below(strings.len())].clone();
-    match rng.below(6) {
+    match rng.below(11) {
         0 => json!(s),
+        10 => json!({"@id": "#frag", "controller": "#me"}),
+        6 => json!({"@id": s, "controller": s}),
+        7 => json!({"@id": s, "foaf:nick": "x", "oidcIssuer": s}),
+        8 => json!({"@list": [{"@id": s}, {}, {"@type": "foaf:Person"}]}),
+        9 => json!([{"@id": s}, {"@id": "#me"}]),
         1 => json!({ "@id": s }),
         2 => json!([{ "@id": s }]),
         3 => json!({ "@value": s }),
@@ -1121,15 +1668,24 @@ fn duplicate_line(text: &str, rng: &mut Rng) -> String {
 fn accepted_mutants_are_safe_to_a_json_ld_processor() {
     let url = card_url(&owner());
     let seeds = [
-        serde_json::to_value(a1()).expect("a1"),
+        a1(),
         jss_profile(&format!("{url}#me"), "schema:sameAs"),
         rich_card(),
+        review_card(&[
+            ("foaf:knows", json!({"@id": "#frag", "foaf:nick": "x"})),
+            ("controller", json!("#me")),
+            (
+                "service",
+                json!([{"@id": "#oidc", "serviceEndpoint": "https://example.org/"}]),
+            ),
+        ]),
     ];
     let strings = pool_strings();
     let keys = pool_keys();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut accepted = 0_usize;
     let mut accepted_changed = 0_usize;
+    let mut generated = [0_usize; 3];
     for round in 0..10_000 {
         let seed = &seeds[round % seeds.len()];
         let mut mutant = seed.clone();
@@ -1139,6 +1695,20 @@ fn accepted_mutants_are_safe_to_a_json_ld_processor() {
         let mut text = serde_json::to_string_pretty(&mutant).expect("json");
         if rng.below(8) == 0 {
             text = duplicate_line(&text, &mut rng);
+        }
+        // The generator can reach the shapes the review found.
+        let foreign = foreign_web_id();
+        for (slot, hit) in [
+            text.contains(&foreign),
+            ["vcard:hasKey", "vcard:key", "foaf:openid"]
+                .iter()
+                .any(|k| text.contains(k)),
+            text.contains("\"owl:sameAs\": [") || text.contains("\"schema:sameAs\": ["),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            generated[slot] += usize::from(hit);
         }
         for card_url in [None, Some(url.as_str())] {
             if card_names_owner(text.as_bytes(), &owner(), card_url) {
@@ -1150,6 +1720,10 @@ fn accepted_mutants_are_safe_to_a_json_ld_processor() {
             }
         }
     }
+    assert!(
+        generated.iter().all(|&n| n > 50),
+        "the generator rarely reaches the reviewed shapes: {generated:?}"
+    );
     assert!(accepted > 100, "only {accepted} mutants were accepted");
     assert!(
         accepted_changed > 10,

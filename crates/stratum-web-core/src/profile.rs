@@ -10,12 +10,13 @@ use stratum_node_core::{
 /// Why an existing card is not served as the member's public profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardProblem {
-    /// It is stored with a media type other than `application/ld+json`.
+    /// It is stored with a media type other than exactly `application/ld+json`
+    /// (a parameter such as `charset` counts as another).
     NotJsonLd,
     /// It is larger than the 64 KiB the gate serves unsigned.
     TooLarge,
-    /// It does not name this key, and no other identity, as the owner of
-    /// `#me`, by the strict rule of `card_names_owner`.
+    /// It does not link `#me` to this key's DID and to no other DID, key or
+    /// sameAs target, by the strict rule of `card_names_owner`.
     NamesSomeoneElse,
 }
 
@@ -51,7 +52,7 @@ pub enum CardState {
 /// and is the caller's to report), `content_type` and `body` are the
 /// answer's, and `card_url` is the card's own address (see
 /// [`public_card_url`]). The rules are `stratum profile init`'s: stored as
-/// `application/ld+json`, at most 64 KiB, and naming the owner by
+/// exactly `application/ld+json` (no parameters, as the gate requires), at most 64 KiB, and naming the owner by
 /// `stratum-node-core`'s `card_names_owner`.
 ///
 /// # Examples
@@ -86,11 +87,9 @@ pub fn assess_card(
     if status == 404 {
         return CardState::Missing;
     }
-    let essence = content_type
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .unwrap_or_default();
-    if !essence.eq_ignore_ascii_case(PROFILE_CONTENT_TYPE) {
+    // The gate serves only the exact type, with no parameters, so that is
+    // what counts as published.
+    if !content_type.is_some_and(|value| value.eq_ignore_ascii_case(PROFILE_CONTENT_TYPE)) {
         return CardState::Conflict(CardProblem::NotJsonLd);
     }
     if body.len() > PROFILE_MAX_BYTES {
@@ -178,12 +177,23 @@ mod tests {
         assert_eq!(
             assess_card(
                 200,
-                Some("application/ld+json; charset=utf-8"),
+                Some("application/ld+json"),
                 custom.as_bytes(),
                 &owner,
                 URL
             ),
             CardState::NamesOwner
+        );
+        // A parameter on the type means the gate would not serve it.
+        assert_eq!(
+            assess_card(
+                200,
+                Some("application/ld+json; charset=utf-8"),
+                custom.as_bytes(),
+                &owner,
+                URL
+            ),
+            CardState::Conflict(CardProblem::NotJsonLd)
         );
         // The card's own address as its subject is the same card.
         let absolute = custom.replace("\"#me\"", &format!("\"{URL}#me\""));

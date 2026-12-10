@@ -80,7 +80,8 @@
 //!   [`profile_card`] and [`profile_acl`] are the document and ACL a client
 //!   writes (plain JSON-LD, `application/ld+json`), [`profile_webid`] is
 //!   the `WebID` they give, and [`card_names_owner`] is the strict rule that
-//!   decides whether a card names exactly its owner.
+//!   decides whether a card links its `WebID` to the owner's DID and to no
+//!   other DID, key or sameAs target, and speaks only of its own subject.
 //! - **Memory access from a federated node (Step 4e).**
 //!   [`MemoryGrantRequest`] is the body a member signs to grant one
 //!   principal on a trusted peer read access to named memory namespaces,

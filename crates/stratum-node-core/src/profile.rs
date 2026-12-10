@@ -1,6 +1,7 @@
 //! The public profile document: its fixed path, the exact matcher the gate
 //! uses for the unsigned read, the document and ACL a client writes, and
-//! the rule that decides whether a card names exactly its owner.
+//! the rule that decides whether a card links its `WebID` to the owner's DID
+//! and to no other DID, key or sameAs target.
 //!
 //! The card is plain JSON-LD at `profile/card.jsonld`, as JSS
 //! (`JSS`) writes it, stored and served as `application/ld+json`. Every function here
@@ -71,6 +72,25 @@ const DID_SCHEME: &[u8] = b"did:";
 
 /// The deepest nesting of arrays and objects a card may have.
 const MAX_DEPTH: usize = 8;
+
+/// The fragment of the root subject, `#me`. No embedded node may take it.
+const ROOT_FRAGMENT: &str = "me";
+
+/// Properties in an allowed prefix that a card may not use, on any node.
+///
+/// Each one binds a key or a login identity to its subject, which the card
+/// may do only through the root's `owl:sameAs` link to the owner's DID:
+///
+/// - `vcard:hasKey` and `vcard:key` attach key material (a key document or
+///   the key itself) to the subject, which a consumer reading vCard could
+///   take as a key the `WebID` holds;
+/// - `foaf:openid` names a login identifier for the subject and is
+///   inverse-functional, so a reasoner merges it with whatever else holds
+///   the same value.
+///
+/// `foaf:mbox` stays allowed: it is ordinary contact data, and the rule
+/// does not claim to say who holds a mailbox.
+const BANNED_PROPERTIES: &[&str] = &["vcard:hasKey", "vcard:key", "foaf:openid"];
 
 /// The context prefixes a card may declare, each only with exactly this IRI.
 const PREFIXES: &[(&str, &str)] = &[
@@ -359,8 +379,16 @@ pub fn profile_acl(owner: &DidNostr) -> String {
     )
 }
 
-/// Returns `true` when a profile card names exactly `owner` and no other
-/// identity: the check `profile init`, the web app and the gate make.
+/// Returns `true` when a profile card links its `WebID` to `owner`'s DID and to
+/// no other DID, key or sameAs target, and says nothing about any subject but
+/// the card's own: the check `profile init`, the web app and the gate make.
+///
+/// That is the whole guarantee. An accepted card makes statements only about
+/// its own subject (`#me`, or `card_url` plus `#me`) and about fragment or
+/// blank nodes inside this document; it contains no `did:` identifier but the
+/// owner's, and that one only as the root's `owl:sameAs` or `schema:sameAs`
+/// target. It says nothing about whether the content is true, or about what a
+/// URL it points at will serve.
 ///
 /// The check is a strict structural rule over the JSON text, not a JSON-LD
 /// processor. The readers that matter disagree by design: JSS
@@ -380,16 +408,27 @@ pub fn profile_acl(owner: &DidNostr) -> String {
 /// - the root `@id` is `#me`, or `card_url` followed by `#me` when the caller
 ///   passes the card's absolute URL;
 /// - every property is a compact name with a declared prefix (`owl` only for
-///   `sameAs`; `cid` never), or one of JSS's link terms;
-///   key material (`verificationMethod`, `authentication` and the rest) is
-///   refused, and so are `@graph`, `@reverse`, `@included` and every other
-///   keyword member;
-/// - `owl:sameAs` and `schema:sameAs` hold only `{"@id": …}` references, never
-///   strings, and the owner's DID appears only there, under the root;
-/// - every `controller` is the root subject;
+///   `sameAs`; `cid` never), or one of JSS's link terms; key material
+///   (`verificationMethod`, `authentication` and the rest) is refused, and so
+///   are `@graph`, `@reverse`, `@included` and every other keyword member,
+///   and the properties that bind a key or login identity (`vcard:hasKey`,
+///   `vcard:key`, `foaf:openid`);
+/// - an embedded node (an object with members other than a lone `@id`) has no
+///   `@id`, or `#frag`, or `card_url` plus `#frag`, and never the root's own
+///   `#me`; a lone `{"@id": …}` reference may point anywhere the IRI rule
+///   allows, because it states nothing about its target;
+/// - `owl:sameAs`, `schema:sameAs` and `controller` appear on the root node
+///   only, and every `controller` is the root subject;
+/// - `owl:sameAs` and `schema:sameAs` hold exactly `{"@id": "<owner DID>"}`,
+///   or a non-empty array of only that, and nothing else is a sameAs target;
+/// - a `@list` item is a `{"@id": …}` reference, a value object with a
+///   `@value`, or a literal; and
 /// - no string anywhere begins with `did:` (any case, after trimming) unless
-///   it is exactly the owner's DID in that one position; and
-/// - the root's `owl:sameAs` or `schema:sameAs` contains the owner's DID.
+///   it is exactly the owner's DID in the root's sameAs link.
+///
+/// A card that is public but fails the rule is read and parsed before it is
+/// refused, while a missing one is refused at once, so an observer may be
+/// able to tell the two apart by timing. Both answer the same 404.
 ///
 /// # Examples
 ///
@@ -556,6 +595,13 @@ fn is_did_like(s: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(DID_SCHEME))
 }
 
+/// Returns `true` when `f` is a permitted fragment identifier.
+fn is_fragment(f: &str) -> bool {
+    !f.is_empty()
+        && f.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+}
+
 /// Returns `true` when `l` is a permitted local name of a compact IRI.
 fn is_local_name(l: &str) -> bool {
     let mut chars = l.chars();
@@ -608,6 +654,8 @@ struct Rule<'a> {
     terms: Vec<&'static str>,
     /// The root subject, `#me` or the card URL plus `#me`.
     root_id: &'a str,
+    /// The card's absolute URL, when the caller knows it.
+    card_url: Option<&'a str>,
 }
 
 /// Runs the whole rule, returning `Some(())` only on acceptance.
@@ -665,6 +713,7 @@ fn check_card(card: &[u8], owner: &DidNostr, card_url: Option<&str>) -> Option<(
         prefixes,
         terms,
         root_id,
+        card_url,
     };
 
     // R2, R4 to R9: the members.
@@ -711,12 +760,10 @@ impl Rule<'_> {
             .is_some_and(|(p, l)| self.prefixes.contains(&p) && is_local_name(l))
     }
 
-    /// R7: returns `true` when `s` is an acceptable IRI string. The owner's
-    /// DID passes only at the root's sameAs, which is `place` `Root`.
-    fn iri(&self, s: &str, place: Option<Place>) -> bool {
-        if s == self.owner_did {
-            return place == Some(Place::Root);
-        }
+    /// R7: returns `true` when `s` is an acceptable IRI string. No `did:`
+    /// identifier passes, the owner's included: the owner is named only by
+    /// the root's sameAs link, which does not come through here.
+    fn iri(&self, s: &str) -> bool {
         if is_did_like(s) {
             return false;
         }
@@ -724,10 +771,7 @@ impl Rule<'_> {
             return true;
         }
         if let Some(fragment) = s.strip_prefix('#') {
-            return !fragment.is_empty()
-                && fragment
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'));
+            return is_fragment(fragment);
         }
         for scheme in ["https://", "http://", "mailto:"] {
             if let Some(rest) = s.strip_prefix(scheme) {
@@ -742,10 +786,16 @@ impl Rule<'_> {
         self.is_compact_any(s)
     }
 
-    /// R7 for every position that is not a sameAs link: the owner's DID
-    /// never passes.
-    fn plain_iri(&self, s: &str) -> bool {
-        self.iri(s, None)
+    /// F1: returns `true` when `s` may be the `@id` of an embedded node: a
+    /// fragment of this document (`#frag`, or the card URL plus `#frag` when
+    /// the caller passes it), and not the root subject's own fragment.
+    fn local_subject(&self, s: &str) -> bool {
+        let fragment = s.strip_prefix('#').or_else(|| {
+            self.card_url
+                .and_then(|u| s.strip_prefix(u))
+                .and_then(|rest| rest.strip_prefix('#'))
+        });
+        fragment.is_some_and(|f| is_fragment(f) && f != ROOT_FRAGMENT)
     }
 
     /// R6b: checks an `@type` value.
@@ -764,6 +814,7 @@ impl Rule<'_> {
     fn kind(&self, name: &str) -> Option<Kind> {
         if let Some((p, l)) = name.split_once(':') {
             if p == "cid"
+                || BANNED_PROPERTIES.contains(&name)
                 || !self.prefixes.contains(&p)
                 || !is_local_name(l)
                 || (p == "owl" && l != "sameAs")
@@ -789,6 +840,10 @@ impl Rule<'_> {
     /// Checks one property of a node: its name and every value.
     fn property(&self, name: &str, value: &Strict, place: Place) -> Option<()> {
         let kind = self.kind(name)?;
+        // F1: identity links belong to the root node alone.
+        if place == Place::Embedded && matches!(kind, Kind::Controller | Kind::SameAs) {
+            return None;
+        }
         match value {
             Strict::Arr(items) if !items.is_empty() => items
                 .iter()
@@ -804,7 +859,7 @@ impl Rule<'_> {
         for (name, v) in members {
             match name.as_str() {
                 "@id" => {
-                    if !self.plain_iri(v.as_str()?) {
+                    if !self.local_subject(v.as_str()?) {
                         return None;
                     }
                 }
@@ -818,18 +873,19 @@ impl Rule<'_> {
     /// R9: returns `true` when `s` is an acceptable IRI for a property of
     /// `kind`: a plain IRI, and for `controller` the root subject.
     fn link(&self, s: &str, kind: Kind) -> bool {
-        self.plain_iri(s) && (kind != Kind::Controller || s == self.root_id)
+        self.iri(s) && (kind != Kind::Controller || s == self.root_id)
     }
 
     /// R6 and R8: checks one value of a property that is not an array.
     fn value(&self, item: &Strict, kind: Kind, place: Place) -> Option<()> {
         if kind == Kind::SameAs {
-            // R8: a reference object only; the owner only at the root.
+            // R8: a reference to the owner's DID, at the root, and nothing
+            // else.
             let Strict::Obj(members) = item else {
                 return None;
             };
-            return match members.as_slice() {
-                [(k, Strict::Str(s))] if k == "@id" && self.iri(s, Some(place)) => Some(()),
+            return match single_id(members) {
+                Some(Strict::Str(s)) if place == Place::Root && *s == self.owner_did => Some(()),
                 _ => None,
             };
         }
@@ -846,11 +902,11 @@ impl Rule<'_> {
             Strict::Number | Strict::Bool => Some(()),
             Strict::Null | Strict::Arr(_) => None,
             Strict::Obj(members) => {
-                if kind == Kind::Service {
-                    return self.node(members);
-                }
                 if let Some(Strict::Str(s)) = single_id(members) {
                     return self.link(s, kind).then_some(());
+                }
+                if kind == Kind::Service {
+                    return self.node(members);
                 }
                 if expects_iri {
                     return None;
@@ -859,7 +915,7 @@ impl Rule<'_> {
                     return self.value_object(members);
                 }
                 if member(members, "@list").is_some() {
-                    return self.list(members, kind);
+                    return self.list(members);
                 }
                 self.node(members)
             }
@@ -868,6 +924,7 @@ impl Rule<'_> {
 
     /// R6: checks a value object.
     fn value_object(&self, members: &[(String, Strict)]) -> Option<()> {
+        member(members, "@value")?;
         let mut modifiers = 0;
         for (name, v) in members {
             match (name.as_str(), v) {
@@ -881,18 +938,14 @@ impl Rule<'_> {
         (modifiers <= 1).then_some(())
     }
 
-    /// R6: checks a `{"@list": […]}` object.
-    fn list(&self, members: &[(String, Strict)], kind: Kind) -> Option<()> {
+    /// R6 and F4: checks a `{"@list": […]}` object. Only properties that
+    /// take literals and nodes reach here, never the IRI-valued terms.
+    fn list(&self, members: &[(String, Strict)]) -> Option<()> {
         let [(_, Strict::Arr(items))] = members else {
             return None;
         };
         for item in items {
             match item {
-                Strict::Str(s) if matches!(kind, Kind::Iri | Kind::Controller) => {
-                    if !self.link(s, kind) {
-                        return None;
-                    }
-                }
                 Strict::Str(s) => {
                     if is_did_like(s) {
                         return None;
@@ -900,7 +953,7 @@ impl Rule<'_> {
                 }
                 Strict::Number | Strict::Bool => {}
                 Strict::Obj(o) => match single_id(o) {
-                    Some(Strict::Str(s)) if self.plain_iri(s) => {}
+                    Some(Strict::Str(s)) if self.iri(s) => {}
                     Some(_) => return None,
                     None => self.value_object(o)?,
                 },

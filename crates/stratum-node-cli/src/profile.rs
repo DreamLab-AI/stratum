@@ -168,7 +168,7 @@ impl ProfileOutcome {
 /// Reads before it writes, so a repeat sends no write at all:
 ///
 /// 1. `GET` the card. On 404, `PUT` the standard card with
-///    `If-None-Match: *`. On 200, the card is kept if it is `application/ld+json`,
+///    `If-None-Match: *`. On 200, the card is kept if its type is exactly `application/ld+json`,
 ///    at most [`PROFILE_MAX_BYTES`] and names the owner
 ///    ([`card_names_owner`], given the card's own URL); otherwise it is a conflict, which with
 ///    [`Conflicting::Replace`] is resolved by a `PUT` with `If-Match: <etag read>`.
@@ -345,13 +345,11 @@ fn card_problem(card: &Buffered, owner: &DidNostr, card_url: &str) -> Option<Str
     None
 }
 
-/// Returns `true` when a `Content-Type` value's media type is
-/// `application/ld+json`, whatever its parameters.
+/// Returns `true` when a `Content-Type` value is `application/ld+json` and
+/// nothing more, as the gate requires: a card stored with a parameter such
+/// as `charset` is not served, so it is not published.
 fn is_jsonld(content_type: &str) -> bool {
-    content_type
-        .split(';')
-        .next()
-        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case(PROFILE_CONTENT_TYPE))
+    content_type.eq_ignore_ascii_case(PROFILE_CONTENT_TYPE)
 }
 
 /// What `profile init` says when a card from before 0.1.0-alpha.16 is still
@@ -574,9 +572,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_ld_is_recognised_with_parameters_and_in_any_case() {
+    fn json_ld_is_recognised_in_any_case_and_without_parameters() {
         assert!(is_jsonld("application/ld+json"));
-        assert!(is_jsonld("application/ld+json; charset=utf-8"));
+        assert!(!is_jsonld("application/ld+json; charset=utf-8"));
+        assert!(!is_jsonld("application/ld+json;"));
         assert!(is_jsonld("Application/LD+JSON"));
         assert!(!is_jsonld("text/turtle"));
         assert!(!is_jsonld("application/json"));

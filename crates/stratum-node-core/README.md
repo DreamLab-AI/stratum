@@ -59,7 +59,7 @@ nodes, shared by the node controller and the `stratum` command-line client:
   `profile_webid` and `card_names_owner`: the one public profile document
   per pod (plain JSON-LD at `profile/card.jsonld`), the gate's byte-exact
   matcher for its path, the document and ACL a client writes, the `WebID` they
-  give, and a strict structural rule that a card names exactly its owner.
+  give, and a strict structural rule that a card links its WebID to the owner's DID and to no other DID, key or sameAs target, and speaks only of its own subject.
 - `MemoryGrantRequest`, `MemoryGrantView`, `MemoryRequestEnvelope`,
   `MemoryRequestBody`, `MemoryAnswer` and `fit_memory_answer`: memory access
   from a federated node. A member signs a grant of read access to named
