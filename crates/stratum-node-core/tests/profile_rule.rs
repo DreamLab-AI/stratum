@@ -140,12 +140,14 @@ fn rich_card() -> Value {
         "@type": "foaf:Person",
         "owl:sameAs": owner_ref(),
         "foaf:nick": "ada",
-        "foaf:title": "Steward of this node",
-        "dct:description": "I keep the lights on at stratum.example: a node where members hold their own files.",
-        "rdfs:comment": "If you can read this without signing, the gate is doing its job.",
-        "foaf:interest": ["sovereign data", "Nostr identity", "Solid pods", "Rust"],
+        "foaf:title": "Maintainer",
+        "dct:description": "Example text for a test card: it mentions stratum.example: and nothing else.",
+        "rdfs:comment": "A comment with a colon: and a semicolon; and nothing more.",
+        "foaf:interest": ["gardening", "chess", "typography", "rowing"],
+        "foaf:age": 36,
+        "foaf:openid": true,
         "foaf:workplaceHomepage": {"@id": "https://example.org/"},
-        "foaf:homepage": {"@id": "https://example.org/community/"},
+        "foaf:homepage": {"@id": "https://example.org/people/ada/"},
         "foaf:account": {"@id": "https://example.org/ada"}
     })
 }

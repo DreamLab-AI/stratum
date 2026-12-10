@@ -55,18 +55,18 @@ fn the_refusal_table_is_refused_byte_for_byte() {
         format!("{base}/profile/card%2ejsonld"),
         format!("{base}/profile/card.jsonld.acl"),
         format!("{base}/profile/card.jsonld/"),
-        format!("{base}/profile/Card"),
+        format!("{base}/profile/Card.jsonld"),
         format!("{base}/profile/"),
         format!("{base}/profile"),
         format!("{base}/profile/card.jsonld.meta"),
         format!("{base}/profile/card.jsonld.meta.json"),
-        format!("{base}/profile//card"),
+        format!("{base}/profile//card.jsonld"),
         format!("{base}//profile/card.jsonld"),
-        format!("{base}/profile/./card"),
+        format!("{base}/profile/./card.jsonld"),
         format!("{base}/./profile/card.jsonld"),
-        format!("{base}/profile/x/../card"),
-        format!("{base}/profile/%2e/card"),
-        format!("{base}/profile/%63ard"),
+        format!("{base}/profile/x/../card.jsonld"),
+        format!("{base}/profile/%2e/card.jsonld"),
+        format!("{base}/profile/%63ard.jsonld"),
         format!("{base}/profile/card.jsonld%00"),
         format!("/pods/{upper}/profile/card.jsonld"),
         format!("{base}/profile/card.jsonld?"),
@@ -74,7 +74,7 @@ fn the_refusal_table_is_refused_byte_for_byte() {
         format!("{base}/profile/card.jsonld#me"),
         format!("{base}/profile/card.jsonld "),
         format!(" {base}/profile/card.jsonld"),
-        format!("{base}/PROFILE/card"),
+        format!("{base}/PROFILE/card.jsonld"),
         format!("{base}.acl"),
         format!("{base}/"),
         format!("/pods/{hex}0/profile/card.jsonld"),
@@ -90,7 +90,7 @@ fn the_refusal_table_is_refused_byte_for_byte() {
     .chain([
         [base.as_bytes(), b"/profile/card.jsonld\0"].concat(),
         [base.as_bytes(), b"/profile/card.jsonld\r\n"].concat(),
-        [base.as_bytes(), b"/profile/c\xc3\xa1rd"].concat(),
+        [base.as_bytes(), b"/profile/c\xc3\xa1rd.jsonld"].concat(),
     ])
     .collect();
     for target in refused {
@@ -127,7 +127,7 @@ proptest! {
     #[test]
     fn single_edits_of_a_valid_path_are_refused(
         byte in 1u8..=0xfe,
-        at in 0usize..83,
+        at in 0usize..90,
         edit in 0u8..3,
         insert in any::<u8>(),
     ) {
