@@ -599,6 +599,23 @@ impl Effect {
 }
 
 impl Model {
+    /// The address at which anyone may read the member's public card, or
+    /// `None` while the member's card is not known to exist.
+    ///
+    /// The gate answers an address with no card behind it with its plain
+    /// "no such route" error, so an address is offered only once the signed
+    /// read of the card has found one that names its owner. A card that
+    /// conflicts is not the member's to share either.
+    #[must_use]
+    pub fn public_card_address(&self) -> Option<String> {
+        let owner = self.session.member()?;
+        matches!(
+            self.profile.card,
+            Load::Ready(CardState::Standard | CardState::NamesOwner)
+        )
+        .then(|| public_card_url(&self.origin, owner))
+    }
+
     /// Starts at `fragment` on a page served from `origin`, whose host is
     /// `host`.
     ///

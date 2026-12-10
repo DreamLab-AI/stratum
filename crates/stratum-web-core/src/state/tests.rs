@@ -1270,6 +1270,38 @@ fn profile_page(card: Result<Reply, Failure>) -> (Model, Vec<Effect>) {
 }
 
 #[test]
+fn the_public_card_address_is_offered_only_for_a_card_that_exists() {
+    // Nothing is offered while the card is being read.
+    let (mut model, _) = member("#/profile");
+    assert_eq!(model.public_card_address(), None, "still reading");
+
+    // A member with no card yet is not shown an address that would answer
+    // with the gate's plain "no such route" error.
+    let read = Tag::Card(Purpose::Profile, CardStep::ReadCard);
+    send(&mut model, Msg::Response(read, refusal(404, "not_found")));
+    assert_eq!(model.profile.card, Load::Ready(CardState::Missing));
+    assert_eq!(model.public_card_address(), None, "no card, no address");
+
+    // Once the card is written it is.
+    let write = Tag::Card(Purpose::Profile, CardStep::WriteCard);
+    let acl = Tag::Card(Purpose::Profile, CardStep::ReadAcl);
+    send(
+        &mut model,
+        Msg::Response(acl.clone(), refusal(404, "not_found")),
+    );
+    send(&mut model, Msg::PublishProfile);
+    send(&mut model, Msg::Response(write, reply(201, "")));
+    send(&mut model, Msg::Response(acl, refusal(404, "not_found")));
+    let write_acl = Tag::Card(Purpose::Profile, CardStep::WriteAcl);
+    send(&mut model, Msg::Response(write_acl, reply(201, "")));
+    assert_eq!(model.profile.card, Load::Ready(CardState::Standard));
+    assert_eq!(
+        model.public_card_address(),
+        Some(public_card_url(ORIGIN, &me()))
+    );
+}
+
+#[test]
 fn the_profile_screen_reads_and_writes_only_when_asked() {
     let (mut model, effects) = profile_page(refusal(404, "not_found"));
     assert_eq!(model.profile.card, Load::Ready(CardState::Missing));

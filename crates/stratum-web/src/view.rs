@@ -2,9 +2,9 @@
 
 use stratum_node_core::{CatalogueEntry, DidNostr, InstallationView, JobView, PodPath};
 use stratum_web_core::{
-    attach_command, bytes, installation_schedule, public_card_url, short_key, utc, AclState,
-    BannerKind, CardState, Entry, EntryKind, Field, InstallationDetail, JoinStage, KeyRefusal,
-    Load, Model, Msg, Preview, Route, Session, UploadStage, MAX_UPLOAD_BYTES,
+    attach_command, bytes, installation_schedule, short_key, utc, AclState, BannerKind, CardState,
+    Entry, EntryKind, Field, InstallationDetail, JoinStage, KeyRefusal, Load, Model, Msg, Preview,
+    Route, Session, UploadStage, MAX_UPLOAD_BYTES,
 };
 use web_sys::Element;
 
@@ -716,19 +716,29 @@ fn profile(ui: &Ui, model: &Model, key: &DidNostr) -> Element {
     append(&screen, &ui.text("h1", "", "Profile"));
     append(&screen, &ui.text("h2", "", "Your identifier"));
     append(&screen, &ui.copyable(&key.to_string(), "copy-did"));
-    append(&screen, &ui.text("h2", "", "Public card address"));
-    append(
-        &screen,
-        &ui.copyable(&public_card_url(&model.origin, key), "copy-card"),
-    );
-    append(
-        &screen,
-        &ui.text(
-            "p",
-            "hint",
-            "Anyone can read the card at that address without signing, once it is published.",
+    match model.public_card_address() {
+        Some(address) => {
+            append(&screen, &ui.text("h2", "", "Public card address"));
+            append(&screen, &ui.copyable(&address, "copy-card"));
+            append(
+                &screen,
+                &ui.text(
+                    "p",
+                    "hint",
+                    "Anyone can read the card at that address without signing, once it is \
+                     published.",
+                ),
+            );
+        }
+        None => append(
+            &screen,
+            &ui.text(
+                "p",
+                "hint",
+                "Your public card address appears here once your card exists.",
+            ),
         ),
-    );
+    }
 
     let card = ui.el("section", "card");
     append(&card, &ui.text("h2", "", "Card"));
