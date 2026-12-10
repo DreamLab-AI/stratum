@@ -17,10 +17,11 @@ use stratum_node_core::{DidNostr, SignedEvent};
 use crate::http;
 use crate::wire::{
     BootId, BootResponse, ChallengeKey, ChallengeRequest, CreateKeyRequest, CreateKeyResponse,
-    ErrorBody, ExportRequest, ExportResponse, FederationUnwrapRequest, FederationUnwrapResponse,
-    FederationWrapRequest, FederationWrapResponse, KeyListResponse, KeyState, KeyStateResponse,
-    LeaseId, Nip98Request, Nip98Response, NodeSignRequest, OpenWindowRequest, RevisionRequest,
-    StaleRevision,
+    DeleteSecretAnswer, ErrorBody, ExportRequest, ExportResponse, FederationUnwrapRequest,
+    FederationUnwrapResponse, FederationWrapRequest, FederationWrapResponse, KeyListResponse,
+    KeyState, KeyStateResponse, LeaseId, Nip98Request, Nip98Response, NodeSignRequest,
+    OpenWindowRequest, ReleaseSecretRequest, ReleaseSecretResponse, RevisionRequest,
+    SecretListResponse, SetSecretAnswer, SetSecretWire, StaleRevision,
 };
 
 /// The default time a client allows one call: connect, send, answer.
@@ -272,6 +273,44 @@ impl AdminClient {
         self.call::<(), _>("GET", "/v1/keys", None)
     }
 
+    /// `POST /v1/secrets`: gives the signer the member's signed request to
+    /// set a secret, for it to verify and store.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with `unknown_key`, `secret_invalid`,
+    /// `secret_stale` or `secrets_unavailable`.
+    pub fn set_secret(&self, request: &SetSecretWire) -> Result<SetSecretAnswer, ClientError> {
+        self.call("POST", "/v1/secrets", Some(request))
+    }
+
+    /// `GET /v1/secrets`: every record, as names and request identities.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with `secrets_unavailable`.
+    pub fn list_secrets(&self) -> Result<SecretListResponse, ClientError> {
+        self.call::<(), _>("GET", "/v1/secrets", None)
+    }
+
+    /// `DELETE /v1/secrets/{pk}/{name}`: removes one record.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with `secret_invalid` or
+    /// `secrets_unavailable`.
+    pub fn delete_secret(
+        &self,
+        pk: &DidNostr,
+        name: &str,
+    ) -> Result<DeleteSecretAnswer, ClientError> {
+        self.call::<(), _>(
+            "DELETE",
+            &format!("/v1/secrets/{}/{name}", pk.to_hex()),
+            None,
+        )
+    }
+
     /// `POST /v1/node/sign`: a node signature for one purpose.
     ///
     /// # Errors
@@ -429,6 +468,38 @@ impl AppClient {
             Some(&request),
         )?;
         Ok(answer.authorization)
+    }
+
+    /// `POST /v1/secret`: the value of one secret, for one lease, once.
+    /// The bytes are cleared when the returned buffer is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with `secret_invalid`, `key_disabled`,
+    /// `no_window`, `secret_released`, `no_secret` or `secrets_unavailable`;
+    /// [`ClientError::Protocol`] when the answer is not base64.
+    pub fn release_secret(
+        &self,
+        pk: &DidNostr,
+        lease: LeaseId,
+        name: &str,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, ClientError> {
+        let request = ReleaseSecretRequest {
+            pk: *pk,
+            lease,
+            name: name.to_owned(),
+        };
+        let answer: ReleaseSecretResponse = call(
+            &self.socket,
+            self.timeout,
+            "POST",
+            "/v1/secret",
+            Some(&request),
+        )?;
+        base64::engine::general_purpose::STANDARD
+            .decode(&answer.value)
+            .map(zeroize::Zeroizing::new)
+            .map_err(|_| ClientError::Protocol)
     }
 }
 

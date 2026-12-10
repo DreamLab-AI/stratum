@@ -257,6 +257,31 @@ pub(crate) fn check_archive_bounds_within(
     Ok(())
 }
 
+/// Refuses an `age` file for a secret that is longer than `max_len`, or
+/// whose header holds more than `max_stanzas` stanzas, before `age` parses
+/// or decapsulates anything. The same count as [`check_archive_bounds`]'s.
+pub(crate) fn check_secret_bounds(
+    ciphertext: &[u8],
+    max_len: usize,
+    max_stanzas: usize,
+) -> Result<(), ()> {
+    if ciphertext.len() > max_len {
+        return Err(());
+    }
+    let header_end = ciphertext
+        .windows(5)
+        .position(|window| window == b"\n--- ")
+        .ok_or(())?;
+    let stanzas = ciphertext[..header_end]
+        .windows(4)
+        .filter(|window| *window == b"\n-> ")
+        .count();
+    if stanzas > max_stanzas {
+        return Err(());
+    }
+    Ok(())
+}
+
 /// A key decrypted from a backup and held in memory, not yet installed.
 ///
 /// It is zeroised on drop, cannot be cloned or serialised, and its `Debug`

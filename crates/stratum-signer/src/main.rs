@@ -20,6 +20,9 @@ use stratum_signer::{keymove, recipients, set_recipients, Custody, PqRecipient};
 /// The `keys` volume's mount point in the signer's container.
 const DEFAULT_KEYS_DIR: &str = "/keys";
 
+/// The `secrets` volume's mount point in the signer's container.
+const DEFAULT_SECRETS_DIR: &str = "/secrets";
+
 /// The `signer-admin` volume's mount point in the signer's container.
 const DEFAULT_ADMIN_DIR: &str = "/run/signer-admin";
 
@@ -47,6 +50,11 @@ enum Command {
         /// The keys directory (the `keys` volume).
         #[arg(long, default_value = DEFAULT_KEYS_DIR)]
         keys: PathBuf,
+        /// The secrets directory (the `secrets` volume): the signer's own
+        /// post-quantum `age` identity and one record per secret. Only
+        /// the signer mounts it.
+        #[arg(long, default_value = DEFAULT_SECRETS_DIR)]
+        secrets: PathBuf,
         /// The administration socket.
         #[arg(long, default_value_t = format!("{DEFAULT_ADMIN_DIR}/{ADMIN_SOCKET_NAME}"))]
         admin_socket: String,
@@ -108,10 +116,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Serve {
             keys,
+            secrets,
             admin_socket,
             app_socket,
         } => serve(
             &keys,
+            &secrets,
             &PathBuf::from(admin_socket),
             &PathBuf::from(app_socket),
         ),
@@ -145,10 +155,16 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 
 fn serve(
     keys: &std::path::Path,
+    secrets: &std::path::Path,
     admin: &std::path::Path,
     app: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let custody = Arc::new(Custody::open(keys).context("opening the keys directory")?);
+    let custody = Arc::new(
+        Custody::open(keys)
+            .context("opening the keys directory")?
+            .with_secrets(secrets)
+            .context("opening the secrets directory")?,
+    );
     let listing = custody.list_keys();
     for name in &listing.damaged {
         tracing::warn!(file = %name, "damaged keystore entry; it is not used");

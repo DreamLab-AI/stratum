@@ -139,6 +139,8 @@ services:
       - serve
       - --keys
       - /keys
+      - --secrets
+      - /secrets
       - --admin-socket
       - /run/signer-admin/signer-admin.sock
       - --app-socket
@@ -147,6 +149,11 @@ services:
       # Only the signer (and offline one-off keymove/signer-recipients/restore)
       # mounts keys.
       - keys:/keys
+      # The signer's own post-quantum age identity and the members' secrets
+      # (Step 4f, slice 2). No other service mounts it: not the controller,
+      # not the proxy, not the one-offs. The export and the backup carry
+      # nothing from it.
+      - secrets:/secrets
       - signer-admin:/run/signer-admin
       - signer-app:/run/signer-app
 
@@ -386,6 +393,7 @@ volumes:
   control:
   pods:
   keys:
+  secrets:
   signer-admin:
   signer-app:
   proxy-run:
