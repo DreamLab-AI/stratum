@@ -198,3 +198,88 @@ The review is of the eight commits of revision 1. Each row names its finding, wh
 | Found while fixing: the two schedule audit names were documented as reserved and were not | Reserved, with `schedule.cursor_reset`. SJ27 | `schedules::sj27_the_schedule_records_…` |
 
 Left as they were: B4 (guided setup may set the three limits), B6 (the `overlap` reason is derived from the jobs table, and for an interval a suspension reads as `downtime`), B7 (the manifest is read before the owner check; nothing reaches a non-owner).
+
+---
+
+# Step 4f, slice 2: secrets held by the signer, released per lease
+
+Source: section 4 of the Step 4f design, with its decisions taken as recommended: backups carry no secret values (decision 4) and the signer verifies the member's signature on a secret itself (decision 11). This slice adds schema 8 (`installation_secret`), so a node upgraded from schema 7 migrates once more and cannot go back ([upgrade notes](../../deploy/README.md)). Guide: [scheduled jobs](../scheduled-jobs.md#secrets).
+
+**What a secret is.** One member's credential for a service outside the node, set by that member for one installation, under a name the application's manifest declares. The member's client encrypts the value with `age` to a post-quantum recipient that only the signer holds, and sends the ciphertext in an ordinary signed request. The signer verifies the member's signature itself, keeps the request as received, and releases the value once per lease to the pod proxy, which hands it to the job on the lease socket. No route returns a value to a member, an administrator or the controller.
+
+**What the operator can read: everything.** The operator holds root, the signer's `secrets` volume (identity and records) and the job's memory. Nothing here is confidentiality against the operator; what it gives is that the gate, the tunnel provider that terminates TLS and the controller process see ciphertext only, and that a compromised controller cannot plant or swap a value, because it cannot sign as the member. The client says so before it sends a value.
+
+**What is not defended.** A job that leaks its secret leaks it: the job can write it to any pod container it is granted, into its result, or anywhere it can reach. The remedy is rotation at the outside service. A compromised controller can delete a member's secret (it needs no member signature to ask the signer to), which is a denial of service and no more; it can also open a window for a lease of its own making and have an installation's secrets released to a container of any image already loaded on the tenant daemon (the runner checks that an image is present, not which application it belongs to). The signer does not bind a value to an image.
+
+How each case is checked, beyond the list under [Status of this contract](#status-of-this-contract): **signer** is `cargo test -p stratum-signer --test installation_secrets` (the real sockets); **e2e** is `cargo test -p stratum-e2e --test e2e secrets::` (the real binaries); **mutation** names a check that was removed by hand, the test run and seen to fail, and the source restored.
+
+## Secrets, manifest and wire
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ45 | A manifest may declare `secrets`: at most 8 entries, each `{name, required?, description?}` with a name matching `[a-z][a-z0-9_]{0,31}`, unique within the manifest, a description of at most 200 characters without control characters, and no other member. Each refusal has the rule `secrets` (or `wrong_type`, `missing_member`, `unknown_member`) and the member it concerns. A manifest without `secrets`, or with an empty list, validates and serialises exactly as at slice 1. | unit (node-core, `tests/app_secrets.rs`) |
+| SJ46 | A value is 1 to 4,096 bytes: the signer refuses 0 and 4,097 bytes (`secret_invalid`), measured on the decrypted value, and stops reading the decrypted stream at 4,097 so a ciphertext cannot make it allocate more. | signer |
+| SJ47 | `GET /api/v1/installations/<id>/secrets` answers the declared names with their state (`set`, `missing`, `unset`) and when each was set, and the recipient with the node key's signature over it (kind 30078, one tag `["d", "stratum/secret-recipient/v1"]`, content the `age1pq1…` recipient). The signer builds the content itself under the new node-signing purpose `secret_recipient`; the caller supplies nothing. A client verifies the signature against the node DID in its admission notice before it encrypts, and refuses a recipient another key signed, one under another domain tag, and one that is not post-quantum. | unit (node-core); signer; e2e; client |
+| SJ48 | A name the manifest does not declare is 400 `secret_undeclared` at the controller and nothing is stored or sent to the signer; a name outside the grammar is refused again by the signer before it touches the file system, so a name is never a path. | e2e; signer; mutation (the controller's declared-name check) |
+
+## Submission
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ49 | The signer verifies the request itself, with the verifier every member route uses: signed by the key record's `owner`, method `POST`, the URL the record's origin followed by `/api/v1/installations/<installation>/secret` (built by the signer from its own record, never taken from the controller), the `payload` tag equal to the SHA-256 of the exact body bytes, and `created_at` within 60 s of the signer's own clock. Each of these is refused on its own: another signer, a changed body, another installation's path, another origin, a method other than `POST`, 61 s old, 61 s ahead; and a body naming another node. Nothing is stored. | signer; mutation (the signer's own signature check, and the origin) |
+| SJ50 | A request signed before the one stored for that name is refused 409 `secret_stale`; a resend of the stored request (the same event) answers the stored result and changes nothing; a different request signed in the same second as the stored one is refused `secret_stale` too. After a delete the signer keeps the time of the last request for that name until it restarts, so the request just replaced cannot be replayed inside its 60 s; after a restart that floor is the 60 s window alone, which is the same limit. | signer; mutation (the stale comparison) |
+| SJ51 | The controller, the gate and the log see ciphertext only: after a set whose value carries a marker, the marker is in no byte of the store file, its WAL, the audit rows or the controller's and the signer's logs, and the audit records of a set carry the name and the event identifier but no part of the value or the ciphertext. | e2e |
+| SJ52 | A value cannot be read back: the signer's admin socket has no route that returns a value or a ciphertext (`GET /v1/secrets` answers names and revisions only); the release route is on the app socket only and the set and list routes on the admin socket only (each is 404 on the other); the controller has no route that returns a secret; the member's list returns names and states. | signer; e2e |
+| SJ53 | A hostile value is refused `secret_invalid` and stores nothing: not base64; not an `age` file; an `age` file for another recipient; a classical X25519 recipient stanza; more than one recipient stanza (checked before `age` parses the header, as an import's bound is); a body with a carriage return or a line feed anywhere (the record is two lines, so a body that holds a line break cannot be stored); a body over the signer's 16 KiB. | signer; mutation (the stanza bound) |
+| SJ54 | The largest value that passes the signer's 16 KiB request bound is measured, not assumed, through the controller's real framing (the member's body forwarded byte for byte as a JSON string, beside the member's `Authorization` and the installation). The test steps the value size up, records the size at which the answer changes from stored to 413, and asserts that 4,096 bytes pass. The measured figure is recorded under [Measured](#measured). | signer |
+| SJ55 | A replacement is whole-file: after a set that fails between writing and renaming, the earlier record stands intact; a record is never half written. | signer |
+
+## Release
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ56 | `GET /_lease/v1/secrets/<name>` on the lease socket answers the value only for a lease that is `started` in the proxy's view and a name that lease's view lists; a `claimed` lease is 503 `lease_starting`, an `ended` one 403 `lease_revoked`, a name not listed 404, a missing or wrong lease secret 401, a method other than `GET` 405. The proxy asks the controller first, and the signer second. | proxy; e2e |
+| SJ57 | The signer releases only for an enabled key with an open window for that lease, and only once per lease and name: the second ask for the same lease and name is refused `secret_released`. A window that is closed, expired, never opened, a lease of another key, a disabled key, a destroyed key and a name with no record are each refused and release nothing. The memory of what was released is dropped with the window, so it is bounded. | signer; mutation (the window check, and the once-only check) |
+| SJ58 | `secret.released` (installation, lease, name) is written by the controller, in the transaction that re-checks the member, the installation, the lease and the declared name, before the signer is asked: a refusal at the controller writes none and asks the signer nothing, and a signer that then fails leaves the record, so the log can over-report and never under-report. | e2e; store; mutation (the order) |
+| SJ59 | A secret released is never in an environment variable, never in the container's configuration, and never in the runner's create request; the lease view and the proxy's logs carry names only. The proxy holds the value in a buffer that is cleared (`zeroize`) when the answer is written. | e2e (the create request); review (the clearing) |
+| SJ60 | Suspension, disablement and withdrawal release nothing: the key is disabled, so no window opens and the signer refuses the ask; nothing is deleted. | e2e |
+
+## Missing, rotation, deletion
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ61 | A job whose installation lacks a required secret fails at the candidate step with the outcome `secret_missing`, no lease and no container, as `limit_above_ceiling` does; a secret that is not required and not set fails nothing, and its release is 404. The check reads the store, not the signer. | e2e; store; mutation (the check) |
+| SJ62 | Rotation is a new `secret set`: effective for the next lease; a running job keeps what it was given. | e2e |
+| SJ63 | `POST …/secret-delete` removes the record, is idempotent, and the state becomes `unset`; a job started afterwards that requires it fails `secret_missing`. | e2e; signer |
+| SJ64 | Destroying the application key (withdrawal, removal) removes every record of that key, before the key's own record is unlinked, so a failure leaves something a retry cleans; a record whose key is gone is removed when the signer starts. | signer; e2e |
+
+## Backups, restore
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ65 | The signer's export carries no secret value and no identity; the keystore export and its size bounds are as they were. After a restore of the controller's store onto a node whose signer holds no secrets (a fresh node), the controller's reconcile against the signer's list finds every row it had as `set` absent, marks it `missing` and writes one `secret.lost` per secret; the member's list shows `missing`, and a required one fails its jobs `secret_missing` until the member sets it again. A secret the signer holds that the store has as `missing` is marked `set` again. | e2e; store |
+
+## Store, client, gate
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ66 | A schema 7 database opens at schema 8 in one transaction with one `store.migrated` record; the table `installation_secret` exists and is empty; every earlier row is as it was; the schema 7 binary refuses the migrated file. The audit names `secret.set`, `secret.deleted`, `secret.released` and `secret.lost` are reserved, so `append_audit` cannot forge them. | store |
+| SJ67 | `stratum app secret list|set|delete <installation> [<name>]`: the value is read from `--file` or standard input, never an argument; the client verifies the node's signature over the recipient before it encrypts anything (exit 60 on a failure, nothing sent), prints that the operator can read everything, and sends the route of SJ49; `list` prints names and states and exits 61 when a required secret is not set. Exit 60 is `secret_refused` (`secret_undeclared`, `secret_invalid`, `secret_stale`, and a recipient that does not verify), 61 is `secret_missing`. The value never appears in the client's output, errors or logs. | client; unit (node-cli) |
+| SJ68 | The gate forwards `GET …/secrets`, `POST …/secret` and `POST …/secret-delete` under its existing tenant rule, with no change to `stratum-gate`'s source. | gate |
+| SJ69 | The new public items of `stratum-node-core`, `stratum-node-config` and `stratum-node-cli` carry rustdoc, and the doc tests compile. | `cargo doc --no-deps`, `cargo test --doc` |
+
+## On the host (not run)
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ70 | The `secrets` volume is created with the signer's ownership and mode, only the signer mounts it, and the signer starts on a node that has never had one. | host |
+| SJ71 | A real job in a real container reads its secret over the lease socket and the value is in no environment variable, no `docker inspect` output and no runner log. | host |
+| SJ72 | An in-place restore (the `secrets` volume survives and the restored keys keep their public keys) leaves the secrets live, where a restore onto a fresh node leaves them missing: what a node's operator should expect in each case. | host |
+
+## Measured
+
+To be filled in from the test of SJ54.
+
+## Where this differs from the design
+
+To be filled in with the build.

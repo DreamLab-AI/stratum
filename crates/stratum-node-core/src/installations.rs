@@ -506,7 +506,9 @@ named_enum!(
     /// workspace and its owner has no assigned slot, or the runner refused
     /// to mount it; and `late` when a calendar job under the `skip` policy
     /// waited more than 300 s for its first lease and was recorded
-    /// `skipped` instead of run.
+    /// `skipped` instead of run; and `secret_missing` when a secret the
+    /// manifest requires was not set, so the job was failed before it had
+    /// a lease or a container.
     ///
     /// # Examples
     ///
@@ -520,6 +522,8 @@ named_enum!(
     /// assert!(!JobOutcome::WorkspaceUnavailable.is_reportable());
     /// assert_eq!(JobOutcome::Late.as_str(), "late");
     /// assert!(!JobOutcome::Late.is_reportable());
+    /// assert_eq!(JobOutcome::SecretMissing.as_str(), "secret_missing");
+    /// assert!(!JobOutcome::SecretMissing.is_reportable());
     /// ```
     JobOutcome {
         /// The job created its result.
@@ -550,14 +554,18 @@ named_enum!(
         /// policy is `skip` and no lease was claimed within 300 s of the
         /// scheduled time (Step 4f).
         Late => "late",
+        /// The controller failed the job without launching it: the
+        /// manifest requires a secret and no value is set for this
+        /// installation (Step 4f, slice 2).
+        SecretMissing => "secret_missing",
     }
 );
 
 impl JobOutcome {
     /// Returns `true` for the outcomes a job may report itself, every one
     /// but `limits_not_applied`, `limit_above_ceiling`,
-    /// `workspace_unavailable` and `late`, which only the controller
-    /// records.
+    /// `workspace_unavailable`, `late` and `secret_missing`, which only
+    /// the controller records.
     pub fn is_reportable(self) -> bool {
         !matches!(
             self,
@@ -565,6 +573,7 @@ impl JobOutcome {
                 | Self::LimitAboveCeiling
                 | Self::WorkspaceUnavailable
                 | Self::Late
+                | Self::SecretMissing
         )
     }
 }

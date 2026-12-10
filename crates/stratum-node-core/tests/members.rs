@@ -46,6 +46,10 @@ fn error_codes_have_the_contract_statuses() {
         ("schedule_too_frequent", 409),
         ("schedule_fixed", 409),
         ("member_limit", 409),
+        // Step 4f, slice 2.
+        ("secret_undeclared", 400),
+        ("secret_invalid", 400),
+        ("secret_stale", 409),
     ];
     assert_eq!(ErrorCode::ALL.len(), expected.len(), "defined error codes");
     for (code, status) in expected {
