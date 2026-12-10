@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# The RVF export tooling is a sidecar with its own workspace, lockfile and
+# supply-chain policy (sidecars/stratum-rvf/README.md).
+exclude = ["sidecars/stratum-rvf"]
 
 [workspace.package]
 version = "0.1.0-alpha.16"

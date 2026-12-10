@@ -1,0 +1,68 @@
+# cargo-deny policy of the stratum-rvf sidecar. It is the root workspace's
+# policy (../../deny.toml) with two exceptions, each narrower than a change to
+# the shared lists, each with its reason and a review date. Run in CI by the
+# `rvf-sidecar` job. Anything else that fails is not to be added here without
+# the same: a reason, the evidence and a date.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # RUSTSEC-2026-0620: the AVX-512 backend of curve25519-dalek can compute a
+    # scalar multiplication wrongly on an attacker-chosen point. The advisory's
+    # patched range is >= 5.1.0 only; 4.1.3 is the newest usable 4.x (4.2.0 is
+    # yanked), and ed25519-dalek 2, which rvf-crypto and rvf-types use, needs
+    # ^4. For 4.0.0 to 4.1.3 the advisory says the backend needs a nightly
+    # compiler, and its workaround is "compile on stable". In 4.1.3 every
+    # AVX-512 path is under cfg(all(curve25519_dalek_backend = "simd", nightly))
+    # and build.rs sets `nightly` only when rustc's channel is Nightly. This
+    # sidecar builds on stable (CI pins 1.99.1; rust-version is 1.89) and
+    # nothing here sets RUSTFLAGS. The worst effect the advisory names for
+    # ed25519-dalek is a valid signature that looks invalid, which `verify`
+    # reports as a refusal. Evidence: sidecars/stratum-rvf/README.md.
+    # Reviewed 2026-12-10; review again by 2027-03-10, or when rvf-crypto
+    # moves to ed25519-dalek 3 (whichever is first), and then drop this entry.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs nightly (cfg nightly); this sidecar builds on stable; no 4.x patch exists" },
+]
+
+[licenses]
+version = 2
+# Permissive licences plus this project's own. Anything else fails the build
+# and needs a deliberate entry here.
+allow = [
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    # webpki-roots: Mozilla's root certificate list, shipped as data in the
+    # client for TLS to a public origin. A permissive data licence.
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# xxhash-rust (the checksum of rvf-wire, via rvf-runtime) is Boost Software
+# Licence 1.0: OSI-approved and permissive. It is allowed for that crate alone,
+# not for the sidecar's whole tree. Reviewed 2026-12-10; review again by
+# 2027-03-10 or when rvf-wire changes its checksum crate.
+exceptions = [
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal crates that are never published depend on siblings by path only.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
