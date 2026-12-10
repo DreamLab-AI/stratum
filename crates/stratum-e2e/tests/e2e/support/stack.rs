@@ -31,6 +31,9 @@ const SUN_PATH_MAX: usize = 107;
 pub(crate) struct Dirs {
     pub(crate) state: PathBuf,
     pub(crate) keys: PathBuf,
+    /// The signer's own volume: its post-quantum identity and the secrets
+    /// (Step 4f, slice 2). Left for `stratum-signer` to create, mode 0700.
+    pub(crate) secrets: PathBuf,
     pub(crate) signer_admin: PathBuf,
     pub(crate) signer_app: PathBuf,
     pub(crate) run: PathBuf,
@@ -72,6 +75,7 @@ impl Dirs {
         let dirs = Self {
             state: at("state"),
             keys: at("keys"),
+            secrets: at("secrets"),
             signer_admin: at("s-adm"),
             signer_app: at("s-app"),
             run: at("run"),
@@ -470,6 +474,8 @@ impl Stack {
             .arg("serve")
             .arg("--keys")
             .arg(&self.dirs.keys)
+            .arg("--secrets")
+            .arg(&self.dirs.secrets)
             .arg("--admin-socket")
             .arg(self.dirs.signer_admin_sock())
             .arg("--app-socket")

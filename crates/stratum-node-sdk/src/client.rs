@@ -281,6 +281,33 @@ impl LeaseClient {
         }
     }
 
+    /// Asks for the secret `name` on `GET /_lease/v1/secrets/<name>`
+    /// (Step 4f, slice 2), under the retry table, and returns its value in
+    /// a buffer that is cleared when dropped.
+    ///
+    /// The value is given once per lease and name: asking again is refused
+    /// with 409 `secret_released`, so a job that needs it twice keeps it.
+    /// It is the job's own memory from here on: write it nowhere, put it in
+    /// no result and no log.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseClient::send`], and [`JobError::Unexpected`] for any answer
+    /// but 200: 404 for a name the manifest does not declare or no value
+    /// set, 409 for a secret already given to this lease.
+    pub fn secret(&self, name: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, JobError> {
+        let request = Request::new(
+            Method::Get,
+            &format!("{}{name}", stratum_work_wire::proxy::LEASE_SECRETS_PREFIX),
+        )
+        .map_err(|err| JobError::Protocol(err.to_string()))?;
+        let response = self.send(&request)?;
+        if response.status() != 200 {
+            return Err(JobError::unexpected(&response));
+        }
+        Ok(zeroize::Zeroizing::new(response.into_body()))
+    }
+
     /// Reports the attempt's result on `POST /_lease/v1/result`, under the
     /// retry table. The controller's answer for an identical resubmission is
     /// the stored acknowledgement, so a retry after a lost answer is safe.

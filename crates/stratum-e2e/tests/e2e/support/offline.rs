@@ -146,6 +146,8 @@ pub(crate) fn restore(backup: &Path, identity: &str, node: &str) -> Restored {
         .arg("serve")
         .arg("--keys")
         .arg(&dirs.keys)
+        .arg("--secrets")
+        .arg(&dirs.secrets)
         .arg("--admin-socket")
         .arg(dirs.signer_admin_sock())
         .arg("--app-socket")

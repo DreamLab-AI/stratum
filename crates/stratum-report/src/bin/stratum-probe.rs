@@ -116,6 +116,13 @@ enum Probe {
         #[arg(long, default_value_t = 65_537)]
         bytes: usize,
     },
+    /// Ask for one secret: its status, and for a 200 its length and
+    /// SHA-256, never the value.
+    Secret {
+        /// The secret's name.
+        #[arg(long)]
+        name: String,
+    },
     /// A write the grant allows, into `probe/`.
     Write {
         /// The resource name's suffix.
@@ -218,6 +225,7 @@ fn run(
                 .collect();
             json!({ "probe": "refusals", "cases": cases })
         }
+        Probe::Secret { name } => probe::secret(&client(lease_dir)?, name),
         Probe::Write { name } => probe::write(&client(lease_dir)?, name, b"{\"probe\":\"write\"}"),
         Probe::WorkspaceStat => probe::workspace_stat(workspace_dir),
         Probe::WorkspaceWrite { name, body } => {

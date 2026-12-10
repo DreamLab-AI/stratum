@@ -612,7 +612,8 @@ enum AppCommand {
     ///
     /// A value is encrypted on this machine to the node's signer and never
     /// printed. The node's operator can read every secret.
-    Secret(SecretArgs),
+    #[command(subcommand)]
+    Secret(SecretCommand),
     /// Withdraw an installation, then remove its authorisation from each
     /// granted container's ACL and report the cleanup.
     Withdraw(InstallationArgs),
@@ -764,23 +765,11 @@ struct ScheduleToggleArgs {
     yes: bool,
 }
 
-#[derive(Debug, Args)]
-struct SecretArgs {
-    /// The installation (32 hex characters).
-    installation: InstallationId,
-
-    #[command(subcommand)]
-    action: SecretAction,
-}
-
 #[derive(Debug, Subcommand)]
-enum SecretAction {
+enum SecretCommand {
     /// List the secrets the application declares and whether each has a
     /// value. Exits 66 when a required one has none. Never prints a value.
-    List {
-        #[command(flatten)]
-        gate: GateArgs,
-    },
+    List(SecretListArgs),
     /// Set or replace a secret. The value is read from --file or standard
     /// input, exactly as it is (a trailing newline is part of it: use
     /// printf '%s'), never from an argument. It is encrypted here, to the
@@ -792,7 +781,19 @@ enum SecretAction {
 }
 
 #[derive(Debug, Args)]
+struct SecretListArgs {
+    /// The installation (32 hex characters).
+    installation: InstallationId,
+
+    #[command(flatten)]
+    gate: GateArgs,
+}
+
+#[derive(Debug, Args)]
 struct SecretSetArgs {
+    /// The installation (32 hex characters).
+    installation: InstallationId,
+
     /// The secret's name, one the application declares: a lower-case
     /// letter, then up to 31 lower-case letters, digits or underscores.
     name: String,
@@ -811,6 +812,9 @@ struct SecretSetArgs {
 
 #[derive(Debug, Args)]
 struct SecretDeleteArgs {
+    /// The installation (32 hex characters).
+    installation: InstallationId,
+
     /// The secret's name.
     name: String,
 
@@ -2077,15 +2081,16 @@ fn run_app_schedule(session: &Session, args: ScheduleArgs) -> Result<u8, CliErro
 }
 
 /// Runs `app secret`.
-fn run_app_secret(session: &Session, args: SecretArgs) -> Result<u8, CliError> {
-    let installation = args.installation;
-    match args.action {
-        SecretAction::List { gate } => session.app_secret_list(&gate.target()?, &installation),
-        SecretAction::Set(set) => {
+fn run_app_secret(session: &Session, command: SecretCommand) -> Result<u8, CliError> {
+    match command {
+        SecretCommand::List(list) => {
+            session.app_secret_list(&list.gate.target()?, &list.installation)
+        }
+        SecretCommand::Set(set) => {
             let confirmation = set.confirmation();
             session.app_secret_set(
                 &set.gate.target()?,
-                &installation,
+                &set.installation,
                 &SecretSetOptions {
                     name: set.name,
                     source: set.file.map_or(SecretSource::Stdin, SecretSource::File),
@@ -2093,11 +2098,11 @@ fn run_app_secret(session: &Session, args: SecretArgs) -> Result<u8, CliError> {
                 },
             )
         }
-        SecretAction::Delete(delete) => {
+        SecretCommand::Delete(delete) => {
             let confirmation = delete.confirmation();
             session.app_secret_delete(
                 &delete.gate.target()?,
-                &installation,
+                &delete.installation,
                 &SecretDeleteOptions {
                     name: delete.name,
                     operation_id: delete.operation_id,
@@ -2141,7 +2146,7 @@ fn run_app(session: &Session, command: AppCommand) -> Result<u8, CliError> {
             )
         }
         AppCommand::Schedule(args) => run_app_schedule(session, args),
-        AppCommand::Secret(args) => run_app_secret(session, args),
+        AppCommand::Secret(command) => run_app_secret(session, command),
         AppCommand::Withdraw(args) => {
             let confirmation = args.confirmation();
             session.app_withdraw(

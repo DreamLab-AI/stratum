@@ -391,7 +391,13 @@ impl SignerBridge {
 
     /// Signs the post-quantum recipient secrets are encrypted to, through
     /// `POST /v1/node/sign` with the purpose `secret_recipient`.
+    ///
+    /// The signer's boot identifier is read first, so that a signer that
+    /// restarted (with or without its secrets volume) is noticed and the
+    /// key sync worker, which also reconciles the secret rows (SJ65), is
+    /// woken.
     pub(crate) fn secret_recipient(&self) -> Result<SignedEvent, ClientError> {
+        let _ = self.list_keys();
         self.client.sign_node(&NodeSignRequest::SecretRecipient)
     }
 
