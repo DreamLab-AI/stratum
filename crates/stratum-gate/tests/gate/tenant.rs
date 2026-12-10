@@ -755,3 +755,58 @@ async fn mg10_the_memory_routes_refuse_as_the_other_tenant_routes_do() {
     assert_eq!(r.status, 200);
     assert_eq!(h.controller.tenant_requests().len(), 1);
 }
+
+/// SJ68: the three secret routes of Step 4f, slice 2 are forwarded under
+/// the existing tenant rule (an installation and one action segment of
+/// lower-case letters, digits and `-`, so `secret-delete` passes), target
+/// and body as sent, with no change to the gate's source. The body is the
+/// member's signed request: the gate forwards it byte for byte and reads
+/// no part of it.
+#[tokio::test]
+async fn sj68_the_secret_routes_are_forwarded_under_the_existing_tenant_rule() {
+    let h = harness().await;
+    let node = "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let set = format!(
+        r#"{{"node":"{node}","name":"api_token","value_age":"YWdlLWVuY3J5cHRpb24ub3JnL3YxCg==","operation_id":"k-1"}}"#
+    );
+    let delete = format!(r#"{{"node":"{node}","name":"api_token","operation_id":"k-2"}}"#);
+    for (suffix, body) in [
+        ("secret", set.as_bytes()),
+        ("secret-delete", delete.as_bytes()),
+    ] {
+        let target = format!("{INSTALLATION}/{suffix}");
+        let r = post(&h, &h.a, &target, body).await;
+        assert_eq!(r.status, 200, "{suffix}: forwarded");
+        let got = h.controller.tenant_requests();
+        let last = got.last().expect("it reached tenant.sock");
+        assert_eq!(last.method, "POST", "{suffix}: method as sent");
+        assert_eq!(last.uri, target, "{suffix}: target as sent");
+        assert_eq!(last.body, body, "{suffix}: body as sent, byte for byte");
+    }
+    let before = h.controller.tenant_requests().len();
+    // The read route: a GET of the same shape.
+    let target = format!("{INSTALLATION}/secrets");
+    let r = get(&h, &h.a, &target).await;
+    assert_eq!(r.status, 200, "secrets: forwarded");
+    let got = h.controller.tenant_requests();
+    assert_eq!(got.len(), before + 1);
+    assert_eq!(got[before].method, "GET");
+    assert_eq!(got[before].uri, target);
+
+    // Not forwarded: a suspended member, a name segment, a query.
+    let secret = format!("{INSTALLATION}/secret");
+    let r = post(&h, &key(SUSPENDED), &secret, set.as_bytes()).await;
+    assert_eq!(r.status, 403, "a suspended member is refused at the gate");
+    for not_a_route in [
+        format!("{secret}/api_token"),
+        format!("{secret}?name=api_token"),
+    ] {
+        let r = post(&h, &h.a, &not_a_route, set.as_bytes()).await;
+        assert_ne!(r.status, 200, "{not_a_route}: not a tenant route");
+    }
+    assert_eq!(
+        h.controller.tenant_requests().len(),
+        before + 1,
+        "nothing else reached tenant.sock"
+    );
+}
