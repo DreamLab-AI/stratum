@@ -355,7 +355,7 @@ fn e3b_8a_direct_signing_app_key_grants_and_gate_confinement() {
     for acl in [
         a.root_acl(),
         a.pod("profile.acl"),
-        a.pod("profile/card.acl"),
+        a.pod("profile/card.jsonld.acl"),
     ] {
         let resp = stack.signed_as(&a, "GET", &acl, None);
         match resp.status {
@@ -373,13 +373,13 @@ fn e3b_8a_direct_signing_app_key_grants_and_gate_confinement() {
     let write_card = send_app(
         stack.proxy_gate(),
         "PUT",
-        &a.pod("profile/card"),
-        Some((b"<#me> <#p> <#o> .", "text/turtle")),
+        &a.pod("profile/card.jsonld"),
+        Some((b"{}", "application/ld+json")),
     );
     assert_eq!(
         write_card.status,
         403,
-        "the key cannot write profile/card: {}",
+        "the key cannot write profile/card.jsonld: {}",
         write_card.text()
     );
 
