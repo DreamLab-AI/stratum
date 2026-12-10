@@ -1,8 +1,9 @@
 //! The public profile document: writing it during `stratum join` and with
 //! `stratum profile init`, and reading anyone's with `stratum profile show`.
 //!
-//! The card is `/pods/<pk>/profile/card`, Turtle, with exactly the text
-//! [`profile_card`] gives; its ACL, `/pods/<pk>/profile/card.acl`, has
+//! The card is `/pods/<pk>/profile/card.jsonld`, plain JSON-LD stored as
+//! `application/ld+json`, with exactly the text [`profile_card`] gives; its
+//! ACL, `/pods/<pk>/profile/card.jsonld.acl`, also JSON-LD, has
 //! exactly the two rules [`profile_acl`] gives: the owner with read, write
 //! and control, and everyone with read. Both come from `stratum-node-core`,
 //! so the client and the node share one definition.
@@ -64,7 +65,7 @@ pub(crate) enum Conflicting {
 pub(crate) enum CardOutcome {
     /// There was none; the standard card was created.
     Written,
-    /// One exists, is Turtle within the size limit and names the owner; it
+    /// One exists, is JSON-LD within the size limit and names the owner; it
     /// was left alone.
     Kept,
     /// One existed that did not name the owner; it was replaced (only with
@@ -167,9 +168,9 @@ impl ProfileOutcome {
 /// Reads before it writes, so a repeat sends no write at all:
 ///
 /// 1. `GET` the card. On 404, `PUT` the standard card with
-///    `If-None-Match: *`. On 200, the card is kept if it is `text/turtle`,
+///    `If-None-Match: *`. On 200, the card is kept if it is `application/ld+json`,
 ///    at most [`PROFILE_MAX_BYTES`] and names the owner
-///    ([`card_names_owner`]); otherwise it is a conflict, which with
+///    ([`card_names_owner`], given the card's own URL); otherwise it is a conflict, which with
 ///    [`Conflicting::Replace`] is resolved by a `PUT` with `If-Match: <etag read>`.
 /// 2. Unless the card is in conflict, `GET` the ACL beside it. On 404,
 ///    `PUT` the standard ACL with `If-None-Match: *`. An existing ACL is
@@ -211,6 +212,7 @@ fn ensure_card(
     conflicting: Conflicting,
 ) -> Result<CardOutcome, CliError> {
     let standard = profile_card(owner);
+    let card_url = gate.target().origin().url(path.as_str());
     for _attempt in 0..2 {
         let existing = gate.fetch(
             &Request::new("GET", path.as_str(), ANY),
@@ -218,7 +220,7 @@ fn ensure_card(
             CARD_READ_LIMIT,
         )?;
         if existing.head.status == 404 {
-            let put = put_turtle(gate, key, path, &standard, Precondition::CreateOnly)?;
+            let put = put_profile_doc(gate, key, path, &standard, Precondition::CreateOnly)?;
             if put.head.status == 412 {
                 continue;
             }
@@ -230,7 +232,7 @@ fn ensure_card(
         if !existing.head.is_success() {
             return Err(existing.into_error(Route::Pod));
         }
-        let Some(why) = card_problem(&existing, owner) else {
+        let Some(why) = card_problem(&existing, owner, &card_url) else {
             return Ok(CardOutcome::Kept);
         };
         if conflicting == Conflicting::Report {
@@ -242,7 +244,7 @@ fn ensure_card(
                  without risking a change made meanwhile"
             )));
         };
-        let put = put_turtle(gate, key, path, &standard, Precondition::IfMatch(etag))?;
+        let put = put_profile_doc(gate, key, path, &standard, Precondition::IfMatch(etag))?;
         if put.head.status == 412 {
             return Err(CliError::Refused(format!(
                 "{path} changed while it was being replaced; nothing was written, run the \
@@ -275,7 +277,7 @@ fn ensure_acl(
             ACL_READ_LIMIT,
         )?;
         if existing.head.status == 404 {
-            let put = put_turtle(gate, key, path, &standard, Precondition::CreateOnly)?;
+            let put = put_profile_doc(gate, key, path, &standard, Precondition::CreateOnly)?;
             if put.head.status == 412 {
                 continue;
             }
@@ -297,8 +299,9 @@ fn ensure_acl(
     )))
 }
 
-/// `PUT`s Turtle text under a precondition.
-fn put_turtle(
+/// `PUT`s a profile document (the card or its ACL, both JSON-LD) under a
+/// precondition.
+fn put_profile_doc(
     gate: &GateClient,
     key: &NostrSecretKey,
     path: &PodPath,
@@ -315,11 +318,12 @@ fn put_turtle(
 }
 
 /// Why an existing card does not qualify, or `None` when it does: it must
-/// be stored as `text/turtle` (what the gate serves unsigned), within
-/// [`PROFILE_MAX_BYTES`], and name its owner.
-fn card_problem(card: &Buffered, owner: &DidNostr) -> Option<String> {
+/// be stored as `application/ld+json` (what the gate serves unsigned),
+/// within [`PROFILE_MAX_BYTES`], and name its owner. `card_url` is the
+/// card's own address, which a card may use as its subject.
+fn card_problem(card: &Buffered, owner: &DidNostr, card_url: &str) -> Option<String> {
     let content_type = card.head.content_type.as_deref().unwrap_or("");
-    if !is_turtle(content_type) {
+    if !is_jsonld(content_type) {
         return Some(format!(
             "exists but is stored as {:?}, not {PROFILE_CONTENT_TYPE}, so it is never served \
              publicly",
@@ -332,21 +336,43 @@ fn card_problem(card: &Buffered, owner: &DidNostr) -> Option<String> {
             card.body.len()
         ));
     }
-    if !card_names_owner(&card.body, owner) {
+    if !card_names_owner(&card.body, owner, Some(card_url)) {
         return Some(format!(
-            "exists but does not name {owner} as its owner (`<#me> owl:sameAs <{owner}>`)"
+            "exists but does not name {owner} as its only identity (`#me` with an \
+             `owl:sameAs` link to it)"
         ));
     }
     None
 }
 
 /// Returns `true` when a `Content-Type` value's media type is
-/// `text/turtle`, whatever its parameters.
-fn is_turtle(content_type: &str) -> bool {
+/// `application/ld+json`, whatever its parameters.
+fn is_jsonld(content_type: &str) -> bool {
     content_type
         .split(';')
         .next()
         .is_some_and(|essence| essence.trim().eq_ignore_ascii_case(PROFILE_CONTENT_TYPE))
+}
+
+/// What `profile init` says when a card from before 0.1.0-alpha.16 is still
+/// at the older path.
+const LEGACY_NOTE: &str = "a profile card from before 0.1.0-alpha.16 is still at profile/card; it \
+     is no longer published. Remove it with `stratum pod rm profile/card --yes` and \
+     `stratum pod rm profile/card.acl --yes`";
+
+/// Returns `true` when the older card, `/pods/<pk>/profile/card`, still
+/// exists. The check is advisory: a 404, a refusal or any failure says
+/// nothing, so it never turns a finished `profile init` into a failure.
+fn legacy_card_exists(gate: &GateClient, key: &NostrSecretKey, owner: &DidNostr) -> bool {
+    let Ok(path) = PodPath::pod_root(owner).join("profile/card") else {
+        return false;
+    };
+    gate.fetch(
+        &Request::new("GET", path.as_str(), ANY),
+        Some(key),
+        CARD_READ_LIMIT,
+    )
+    .is_ok_and(|answer| answer.head.status == 200)
 }
 
 impl Session {
@@ -358,10 +384,11 @@ impl Session {
     /// write:
     ///
     /// - With no card, it writes the standard card
-    ///   (`PUT /pods/<pk>/profile/card`, `If-None-Match: *`, `text/turtle`)
+    ///   (`PUT /pods/<pk>/profile/card.jsonld`, `If-None-Match: *`,
+    ///   `application/ld+json`)
     ///   and then the ACL beside it if that is missing.
     /// - With a card that names the owner, it leaves the card and writes
-    ///   only a missing ACL (`PUT /pods/<pk>/profile/card.acl`,
+    ///   only a missing ACL (`PUT /pods/<pk>/profile/card.jsonld.acl`,
     ///   `If-None-Match: *`). An existing ACL is never changed; the output
     ///   says when it is not the standard one.
     /// - With a card that does not name the owner, or that the gate would
@@ -369,6 +396,10 @@ impl Session {
     ///   conflict and changes nothing, unless `--replace` is given; then
     ///   the card is replaced with `If-Match: <etag read>` and a missing
     ///   ACL is written.
+    /// - Afterwards it sends one signed `GET /pods/<pk>/profile/card`. A
+    ///   200 means a card from before 0.1.0-alpha.16 is still there; it is
+    ///   no longer published, and the output says how to remove it
+    ///   (`legacy_card: true` under `--json`). Nothing is ever deleted.
     ///
     /// # Errors
     ///
@@ -411,15 +442,28 @@ impl Session {
         let outcome = ensure_profile(&gate, &key, conflicting)?;
         let card = profile_card_path(&me);
         let acl = acl_of_card(&card)?;
+        let legacy = legacy_card_exists(&gate, &key, &me);
+        // The `--json` report: the outcome plus whether an older card is
+        // still at `profile/card`.
+        let report = |outcome: &ProfileOutcome| {
+            let mut report = outcome.to_json(&card, &acl);
+            if let Some(fields) = report.as_object_mut() {
+                fields.insert("legacy_card".to_owned(), json!(legacy));
+            }
+            report
+        };
         if let CardOutcome::Conflict(why) = &outcome.card {
-            self.output().json(&outcome.to_json(&card, &acl))?;
+            self.output().json(&report(&outcome))?;
             return Err(CliError::Refused(format!(
                 "{card} {why}; nothing was changed. Pass --replace to replace it with the \
                  standard card"
             )));
         }
-        self.output().json(&outcome.to_json(&card, &acl))?;
+        self.output().json(&report(&outcome))?;
         outcome.note(*self.output(), &card)?;
+        if legacy {
+            self.output().note(LEGACY_NOTE)?;
+        }
         let url = target.origin().url(card.as_str());
         self.output().line(&format!("profile: {url}"))?;
         self.output().line(&format!(
@@ -433,12 +477,13 @@ impl Session {
     /// `stratum profile show <did> --origin … [--connect …]`: reads any
     /// member's public profile, without a key.
     ///
-    /// Sends an unsigned `GET /pods/<pk>/profile/card` with
-    /// `Accept: text/turtle` to the gate, the one request the gate forwards
-    /// without a signature. A 200 must be `text/turtle` and at most
-    /// [`PROFILE_MAX_BYTES`]; its text is printed with control characters
-    /// escaped (under `--json`: the DID, URL, content type, entity tag and
-    /// text). A 404 is reported as "no public profile" with exit code
+    /// Sends an unsigned `GET /pods/<pk>/profile/card.jsonld` with
+    /// `Accept: application/ld+json` to the gate, the one request the gate
+    /// forwards without a signature. A 200 must be `application/ld+json`
+    /// and at most [`PROFILE_MAX_BYTES`]; its text is printed with control
+    /// characters escaped, followed by a line `names owner: yes` or `no`
+    /// from [`card_names_owner`] (under `--json`: the DID, URL, content
+    /// type, entity tag, text and `names_owner`). A 404 is reported as "no public profile" with exit code
     /// [`exit::NOT_FOUND`]: the key is not a member, or the member never
     /// wrote one, deleted it or made it private; the gate does not say
     /// which.
@@ -496,24 +541,30 @@ impl Session {
             return Err(response.into_error(Route::Pod));
         }
         let content_type = response.head.content_type.clone().unwrap_or_default();
-        if !is_turtle(&content_type) {
+        if !is_jsonld(&content_type) {
             return Err(CliError::Protocol(format!(
                 "the profile was served as {:?}, not {PROFILE_CONTENT_TYPE}",
                 sanitize(&content_type)
             )));
         }
         let text = sanitize(&String::from_utf8_lossy(&response.body));
+        let names_owner = card_names_owner(&response.body, member, Some(&url));
         self.output().json(&json!({
             "did": member,
             "url": url,
             "content_type": PROFILE_CONTENT_TYPE,
             "etag": response.head.etag.as_deref().map(sanitize),
             "profile": text,
+            "names_owner": names_owner,
         }))?;
         self.output().note(&format!("profile of {member}: {url}"))?;
         for line in text.lines() {
             self.output().line(line)?;
         }
+        self.output().line(&format!(
+            "names owner: {}",
+            if names_owner { "yes" } else { "no" }
+        ))?;
         Ok(exit::OK)
     }
 }
@@ -523,12 +574,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn turtle_is_recognised_with_parameters_and_in_any_case() {
-        assert!(is_turtle("text/turtle"));
-        assert!(is_turtle("text/turtle; charset=utf-8"));
-        assert!(is_turtle("Text/Turtle"));
-        assert!(!is_turtle("application/ld+json"));
-        assert!(!is_turtle("text/turtles"));
-        assert!(!is_turtle(""));
+    fn json_ld_is_recognised_with_parameters_and_in_any_case() {
+        assert!(is_jsonld("application/ld+json"));
+        assert!(is_jsonld("application/ld+json; charset=utf-8"));
+        assert!(is_jsonld("Application/LD+JSON"));
+        assert!(!is_jsonld("text/turtle"));
+        assert!(!is_jsonld("application/json"));
+        assert!(!is_jsonld("application/ld+jsons"));
+        assert!(!is_jsonld(""));
     }
 }

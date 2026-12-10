@@ -1651,9 +1651,12 @@ fn json_reply(status: u16, body: String) -> Reply {
 }
 
 /// The unsigned profile read, as the Step 3a gate forwards it: only a
-/// `GET` or `HEAD` whose target is byte for byte `/pods/<pk>/profile/card`,
-/// for an owner who is `provisioned`, `active` or `suspended`, served when
-/// the card is Turtle and its ACL grants `foaf:Agent` read. Every other
+/// `GET` or `HEAD` whose target is byte for byte
+/// `/pods/<pk>/profile/card.jsonld`, for an owner who is `provisioned`,
+/// `active` or `suspended`, served when the card is `application/ld+json`,
+/// and its JSON-LD ACL grants `foaf:Agent` read. The real gate also checks
+/// that the card names its owner; this stand-in does not, so that the
+/// client's own handling of what a gate sends is tested. Every other
 /// answer is the same bare 404. `None` for a request that is not this read.
 fn unsigned_profile(req: &GateRequest, st: &GateState) -> Option<Reply> {
     if !matches!(req.method.as_str(), "GET" | "HEAD") {
@@ -1673,20 +1676,21 @@ fn unsigned_profile(req: &GateRequest, st: &GateState) -> Option<Reply> {
     });
     let card = st.pods.get(&req.target);
     let acl = st.pods.get(&format!("{}.acl", req.target));
-    let public = acl.is_some_and(|acl| {
-        String::from_utf8_lossy(&acl.bytes).contains("acl:agentClass foaf:Agent")
-    });
+    let public =
+        acl.is_some_and(|acl| String::from_utf8_lossy(&acl.bytes).contains("\"acl:agentClass\""));
     match card {
-        Some(card) if listed && public && card.content_type == "text/turtle" => Some(Reply {
-            status: 200,
-            headers: vec![
-                ("Content-Type".to_owned(), "text/turtle".to_owned()),
-                ("ETag".to_owned(), etag(&card.bytes)),
-                ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
-                ("Cache-Control".to_owned(), "no-store".to_owned()),
-            ],
-            body: card.bytes.clone(),
-        }),
+        Some(card) if listed && public && card.content_type == "application/ld+json" => {
+            Some(Reply {
+                status: 200,
+                headers: vec![
+                    ("Content-Type".to_owned(), "application/ld+json".to_owned()),
+                    ("ETag".to_owned(), etag(&card.bytes)),
+                    ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+                    ("Cache-Control".to_owned(), "no-store".to_owned()),
+                ],
+                body: card.bytes.clone(),
+            })
+        }
         _ => Some(not_found),
     }
 }
